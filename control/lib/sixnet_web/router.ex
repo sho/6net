@@ -74,5 +74,13 @@ defmodule SixnetWeb.Router do
 
     put "/networks/:network_id/subjects/:subject_id", RosterController, :put_subject
     delete "/networks/:network_id/subjects/:subject_id", RosterController, :remove_subject
+
+    post "/networks/:network_id/subjects/:subject_id/enrollments",
+         RosterController,
+         :enroll_machine
+
+    post "/networks/:network_id/members/:person_id/enrollments", RosterController, :enroll_person
+    get "/networks/:network_id/nodes", RosterController, :list_nodes
+    delete "/networks/:network_id/nodes/:node_id", RosterController, :revoke_node
   end
 end

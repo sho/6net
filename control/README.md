@@ -88,6 +88,10 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
+| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true. The network's gateway is placed with the first enrolment |
+| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
+| `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network |
+| `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network it is in |
 
 The client chooses every id, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.

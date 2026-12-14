@@ -537,6 +537,26 @@ defmodule Sixnet.Overlay do
   end
 
   @doc """
+  The network's gateway endpoint, placing the platform's gateway there first
+  if the network has none and the platform has one. A network gets its
+  gateway with its first enrolment. `{:error, :no_gateway}` when the
+  installation has no gateway, or it could not be placed.
+  """
+  @spec ensure_gateway(Network.t()) ::
+          {:ok, %{address: String.t(), port: pos_integer()}} | {:error, :no_gateway}
+  def ensure_gateway(%Network{id: id} = network) do
+    with {:error, :no_gateway} <- gateway_endpoint(id),
+         %Node{} = gateway <- Platform.gateway_node() do
+      actor = Actor.system(:overlay_enrolment, network_id: Network.platform_id())
+      :ok = UserGrants.place_gateway_in(actor, gateway, network)
+      gateway_endpoint(id)
+    else
+      {:ok, endpoint} -> {:ok, endpoint}
+      nil -> {:error, :no_gateway}
+    end
+  end
+
+  @doc """
   The platform organization — the tenant `place_gateway/3`'s authority is
   checked against.
 
