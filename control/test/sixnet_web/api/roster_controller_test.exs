@@ -356,4 +356,130 @@ defmodule SixnetWeb.Api.RosterControllerTest do
       assert removed
     end
   end
+
+  describe "closing a network" do
+    defp member!(conn, credential, network_id) do
+      person = UUIDv7.generate()
+      assert conn |> call(credential, :put, "/people/#{person}", %{}) |> json_response(200)
+
+      assert conn
+             |> call(credential, :put, "/networks/#{network_id}/members/#{person}")
+             |> json_response(200)
+
+      person
+    end
+
+    test "a close ends every membership at its own instant, and is safe to send again", ctx do
+      id = network!(ctx.conn, ctx.credential)
+      person = member!(ctx.conn, ctx.credential, id)
+
+      closed =
+        ctx.conn |> call(ctx.credential, :put, "/networks/#{id}/closure") |> json_response(200)
+
+      assert %{"id" => ^id, "closed_at" => at} = closed
+      assert is_binary(at)
+
+      assert Subjects.live_membership(id, person) == nil
+
+      assert Repo.get!(Network, id).closed_at ==
+               Repo.get_by!(Sixnet.Subjects.Membership, user_id: person).ended_at
+
+      again =
+        ctx.conn |> call(ctx.credential, :put, "/networks/#{id}/closure") |> json_response(200)
+
+      assert again["closed_at"] == at
+    end
+
+    test "a closed network takes no new member", ctx do
+      id = network!(ctx.conn, ctx.credential)
+
+      assert ctx.conn
+             |> call(ctx.credential, :put, "/networks/#{id}/closure")
+             |> json_response(200)
+
+      person = UUIDv7.generate()
+
+      assert ctx.conn
+             |> call(ctx.credential, :put, "/people/#{person}", %{})
+             |> json_response(200)
+
+      assert ctx.conn
+             |> call(ctx.credential, :put, "/networks/#{id}/members/#{person}")
+             |> json_response(409) == %{"error" => "network_closed"}
+    end
+
+    test "a reopen restores the memberships the close ended, and only those", ctx do
+      id = network!(ctx.conn, ctx.credential)
+      stays = member!(ctx.conn, ctx.credential, id)
+      left_before = member!(ctx.conn, ctx.credential, id)
+      leaves_while_closed = member!(ctx.conn, ctx.credential, id)
+
+      assert ctx.conn
+             |> call(ctx.credential, :delete, "/networks/#{id}/members/#{left_before}")
+             |> json_response(200)
+
+      assert ctx.conn
+             |> call(ctx.credential, :put, "/networks/#{id}/closure")
+             |> json_response(200)
+
+      assert ctx.conn
+             |> call(ctx.credential, :delete, "/networks/#{id}/members/#{leaves_while_closed}")
+             |> json_response(200)
+
+      reopened =
+        ctx.conn |> call(ctx.credential, :delete, "/networks/#{id}/closure") |> json_response(200)
+
+      assert reopened["closed_at"] == nil
+      assert %{} = Subjects.live_membership(id, stays)
+      assert Subjects.live_membership(id, left_before) == nil
+      assert Subjects.live_membership(id, leaves_while_closed) == nil
+
+      assert ctx.conn
+             |> call(ctx.credential, :delete, "/networks/#{id}/closure")
+             |> json_response(200)
+    end
+
+    test "a member's node keeps its address through a close and a reopen", ctx do
+      id = network!(ctx.conn, ctx.credential)
+      person = member!(ctx.conn, ctx.credential, id)
+      stub_head!()
+      scope = Sixnet.Actor.system(:test, network_id: id)
+      {node, grant} = granted_node_fixture(scope, %{user_id: person})
+
+      assert ctx.conn
+             |> call(ctx.credential, :put, "/networks/#{id}/closure")
+             |> json_response(200)
+
+      assert Repo.reload!(grant).status == :active
+      assert Repo.reload!(node).status == node.status
+      assert Sixnet.Overlay.node_control_closed?(node)
+
+      assert ctx.conn
+             |> call(ctx.credential, :delete, "/networks/#{id}/closure")
+             |> json_response(200)
+
+      assert Repo.reload!(grant).status == :active
+      refute Sixnet.Overlay.node_control_closed?(node)
+    end
+
+    test "another tenant can neither close nor reopen it", ctx do
+      id = network!(ctx.conn, ctx.credential)
+
+      assert ctx.conn
+             |> call(ctx.other_credential, :put, "/networks/#{id}/closure")
+             |> json_response(404)
+
+      assert Repo.get!(Network, id).closed_at == nil
+
+      assert ctx.conn
+             |> call(ctx.credential, :put, "/networks/#{id}/closure")
+             |> json_response(200)
+
+      assert ctx.conn
+             |> call(ctx.other_credential, :delete, "/networks/#{id}/closure")
+             |> json_response(404)
+
+      assert Repo.get!(Network, id).closed_at
+    end
+  end
 end

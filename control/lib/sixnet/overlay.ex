@@ -439,6 +439,15 @@ defmodule Sixnet.Overlay do
   @doc "Ends a person's membership and the addresses it gave: `Sixnet.Overlay.Roster.end_membership/2`."
   defdelegate end_membership(user, network), to: Sixnet.Overlay.Roster
 
+  @doc "Closes a network: `Sixnet.Overlay.Roster.close_network/1`."
+  defdelegate close_network(network), to: Sixnet.Overlay.Roster
+
+  @doc "Reopens a closed network: `Sixnet.Overlay.Roster.reopen_network/1`."
+  defdelegate reopen_network(network), to: Sixnet.Overlay.Roster
+
+  @doc "Queues a render of every node with an address in the network: `Sixnet.Overlay.RenderWorker.enqueue_organization/1`."
+  defdelegate enqueue_network_render(network_id), to: RenderWorker, as: :enqueue_organization
+
   @doc "Locks the complete organization set before a machine's deletion or admission takes subject locks: `Sixnet.Overlay.NodeSubject.lock_machine_organizations/1`."
   defdelegate lock_machine_organizations(org_ids), to: NodeSubject
 

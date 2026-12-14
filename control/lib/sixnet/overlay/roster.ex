@@ -29,6 +29,19 @@ defmodule Sixnet.Overlay.Roster do
   closed there is no live membership: the close ended them all at one
   instant, and a reopen restores exactly those. Ending one then moves its
   end from that instant to now, so a reopen leaves it ended.
+
+  ## A network
+
+  `close_network/1` stops the network carrying anything: every live
+  membership ends at the instant of the close, and every node with an
+  address there is rendered again without it. No node is revoked and no
+  address withdrawn, so `reopen_network/1` restores the memberships the
+  close ended and the network is as it was. A node whose every network is
+  closed is refused on the control channel until one reopens.
+
+  Both take the network's row, then each member's lock in ascending id, then
+  the network locks of every network those members are in: the order a join
+  and a removal take them in.
   """
 
   import Ecto.Query
@@ -90,6 +103,137 @@ defmodule Sixnet.Overlay.Roster do
            {:ok, added} <- Subjects.add_member(network_id, user_id),
            {:ok, _job} <- Overlay.enqueue_user_grant_reconciliation(user_id) do
         {:ok, added}
+      end
+    end)
+  end
+
+  @spec close_network(Network.t()) :: {:ok, Network.t()} | {:error, :already_closed | term()}
+  def close_network(%Network{id: network_id}) do
+    AfterCommit.transact(fn ->
+      with :ok <- lock_network(network_id),
+           :ok <- lock_members(live_member_ids(network_id), network_id),
+           {:ok, closed} <- mark_closed(network_id),
+           :ok <- end_for_close(closed),
+           {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
+        {:ok, closed}
+      end
+    end)
+  end
+
+  @spec reopen_network(Network.t()) :: {:ok, Network.t()} | {:error, :not_closed | term()}
+  def reopen_network(%Network{id: network_id}) do
+    AfterCommit.transact(fn ->
+      with :ok <- lock_network(network_id),
+           %DateTime{} = closed_at <- closed_at(network_id) || {:error, :not_closed},
+           :ok <- lock_members(ended_by_close_ids(network_id, closed_at), network_id),
+           {:ok, reopened} <- mark_reopened(network_id),
+           :ok <- restore_ended_by_close(network_id, closed_at),
+           {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
+        {:ok, reopened}
+      end
+    end)
+  end
+
+  # A join reads the row `FOR SHARE` and waits behind this.
+  defp lock_network(network_id) do
+    query =
+      from(n in Network, where: n.id == ^network_id, select: n.id, lock: "FOR NO KEY UPDATE")
+
+    if Repo.all(query) == [network_id], do: :ok, else: {:error, :not_found}
+  end
+
+  defp live_member_ids(network_id) do
+    Repo.all(
+      from(m in Membership,
+        where: m.organization_id == ^network_id and is_nil(m.ended_at),
+        order_by: m.user_id,
+        select: m.user_id
+      )
+    )
+  end
+
+  defp ended_by_close_ids(network_id, closed_at) do
+    Repo.all(
+      from(m in Membership,
+        where: m.organization_id == ^network_id and m.ended_at == ^closed_at,
+        order_by: m.user_id,
+        select: m.user_id
+      )
+    )
+  end
+
+  # The row lock keeps a join out, so the members read before these locks are
+  # the members after them; a membership ended meanwhile is simply not found
+  # live by the update that follows.
+  defp lock_members(user_ids, network_id) do
+    with :ok <- each(user_ids, &Overlay.lock_user_admission/1) do
+      Overlay.lock_machine_organizations([
+        network_id | Overlay.organization_ids_for_users(user_ids)
+      ])
+    end
+  end
+
+  defp mark_closed(network_id) do
+    now = DateTime.utc_now()
+
+    from(n in Network, where: n.id == ^network_id and is_nil(n.closed_at), select: n)
+    |> Repo.update_all(set: [closed_at: now, updated_at: now])
+    |> case do
+      {1, [closed]} -> {:ok, closed}
+      {0, []} -> {:error, :already_closed}
+    end
+  end
+
+  defp mark_reopened(network_id) do
+    from(n in Network, where: n.id == ^network_id and not is_nil(n.closed_at), select: n)
+    |> Repo.update_all(set: [closed_at: nil, updated_at: DateTime.utc_now()])
+    |> case do
+      {1, [reopened]} -> {:ok, reopened}
+      {0, []} -> {:error, :not_closed}
+    end
+  end
+
+  # Stamped with the close's own instant, which is how a reopen finds them.
+  defp end_for_close(%Network{id: network_id, closed_at: closed_at}) do
+    {_count, user_ids} =
+      from(m in Membership,
+        where: m.organization_id == ^network_id and is_nil(m.ended_at),
+        select: m.user_id
+      )
+      |> Repo.update_all(set: [ended_at: closed_at, updated_at: closed_at])
+
+    reconcile(user_ids)
+  end
+
+  # After `closed_at` is cleared, so each pass reads the membership as live
+  # in an open network.
+  defp restore_ended_by_close(network_id, closed_at) do
+    {_count, user_ids} =
+      from(m in Membership,
+        where: m.organization_id == ^network_id and m.ended_at == ^closed_at,
+        select: m.user_id
+      )
+      |> Repo.update_all(set: [ended_at: nil, updated_at: DateTime.utc_now()])
+
+    reconcile(user_ids)
+  end
+
+  defp reconcile(user_ids) do
+    user_ids
+    |> Enum.sort()
+    |> each(fn user_id ->
+      with {:ok, _reconciled} <- Overlay.reconcile_locked_user_grants(Subjects.get(user_id)),
+           {:ok, _job} <- Overlay.enqueue_user_grant_reconciliation(user_id) do
+        :ok
+      end
+    end)
+  end
+
+  defp each(items, fun) do
+    Enum.reduce_while(items, :ok, fn item, :ok ->
+      case fun.(item) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
   end
