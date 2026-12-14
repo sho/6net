@@ -65,6 +65,31 @@ Settings for the pieces it talks to:
 | `LOGIN_ORIGIN` | Where a node is sent to sign in |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
+## The control API
+
+A client is a tenant. Make one, and note the credential it prints, which is
+shown once:
+
+    bin/sixnet eval 'Sixnet.Release.create_tenant("name")'
+
+Send the credential as `Authorization: Bearer ...`. To record who acted, add
+`x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
+`x-sixnet-actor-display`.
+
+| Call | What it does |
+|---|---|
+| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made |
+| `GET /api/v1/networks/:id` | Reads it, with its address prefix |
+| `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
+| `DELETE /api/v1/people/:id` | Ends their memberships and removes them |
+| `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
+| `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there |
+| `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label` |
+| `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
+
+The client chooses every id, so it can use its own. An id that belongs to
+another tenant answers 404, the same as one that does not exist.
+
 ## Licence
 
 MIT.

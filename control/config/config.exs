@@ -108,6 +108,9 @@ config :sixnet, Sixnet.Overlay.ComputerRunners, runners: "", retired: ""
 
 # Rate limits, each a token bucket per caller.
 
+# Refused control API calls, per address.
+config :sixnet, SixnetWeb.ApiRateLimiter, capacity: 30, refill_window_ms: 60_000
+
 # A node withdrawing itself, per address, before its credential is checked.
 config :sixnet, SixnetWeb.NodeRevokeRateLimiter, capacity: 30, refill_window_ms: 60_000
 

@@ -251,6 +251,17 @@ Work for phase C, found while cutting:
   served the node listener. `control/README.md` lists every setting. The
   deploy config for the hosts is not in this repository; it is the
   infrastructure owner's.
+- 2026-12-14, staging: the infrastructure owner reports the service running
+  on staging, private, with an empty database and its own backups. No
+  client data, head or relay is connected to it.
+- 2026-12-14, API, first part (phase B.1 and part of B.2): tenants with a
+  bearer credential, and the calls a client uses to say who and what is in
+  its networks: `PUT`/`GET` a network, `PUT`/`DELETE` a person, a membership,
+  and a machine, runtime or computer. Networks and subjects carry the
+  tenant that made them, and another tenant's id answers 404. Still to do
+  in phase B: closing and reopening a network, the node, reach, service,
+  exit and inspection calls, idempotency keys for the calls that are not
+  `PUT`s, and the events feed, which today is in-process only.
 
 ## Known gaps after the copy
 
