@@ -59,6 +59,28 @@ defmodule SixnetWeb.Api.RosterController do
     answer(conn, Api.remove_subject(tenant, actor, network_id, id), &subject/1)
   end
 
+  def enroll_machine(conn, %{"network_id" => network_id, "subject_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    created(conn, Api.enroll_machine(tenant, actor, network_id, id, params), &enrolment/1)
+  end
+
+  def enroll_person(conn, %{"network_id" => network_id, "person_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    created(conn, Api.enroll_person(tenant, actor, network_id, id, params), &enrolment/1)
+  end
+
+  def list_nodes(conn, %{"network_id" => network_id}) do
+    answer(conn, Api.list_nodes(conn.assigns.tenant, network_id), &%{nodes: &1})
+  end
+
+  def revoke_node(conn, %{"network_id" => network_id, "node_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(conn, Api.revoke_node(tenant, actor, network_id, id, params), &node_view/1)
+  end
+
+  defp created(conn, {:ok, record}, view), do: conn |> put_status(201) |> json(view.(record))
+  defp created(conn, {:error, reason}, _view), do: refuse(conn, reason)
+
   defp answer(conn, {:ok, record}, view), do: json(conn, view.(record))
   defp answer(conn, {:error, reason}, _view), do: refuse(conn, reason)
 
@@ -68,6 +90,12 @@ defmodule SixnetWeb.Api.RosterController do
   defp refuse(conn, :organization_closed), do: error(conn, 409, "network_closed")
   defp refuse(conn, :computer_machine), do: error(conn, 409, "computer_machine")
   defp refuse(conn, :machine_access_changed), do: error(conn, 503, "retry")
+  defp refuse(conn, :no_gateway), do: error(conn, 409, "no_gateway")
+  defp refuse(conn, :head_unavailable), do: error(conn, 503, "head_unavailable")
+
+  defp refuse(conn, {:machine_has_live_node, %{node_ids: node_ids}}) do
+    conn |> put_status(409) |> json(%{error: "machine_has_live_node", node_ids: node_ids})
+  end
 
   defp refuse(conn, %Ecto.Changeset{} = changeset) do
     fields =
@@ -95,6 +123,14 @@ defmodule SixnetWeb.Api.RosterController do
       prefix: network.overlay_prefix && to_string(network.overlay_prefix),
       closed_at: network.closed_at
     }
+  end
+
+  defp enrolment(%{enrollment: material} = done) do
+    %{enrollment: material, replaced: Map.get(done, :replaced, [])}
+  end
+
+  defp node_view(node) do
+    %{id: node.id, name: node.name, status: node.status}
   end
 
   defp subject(subject) do

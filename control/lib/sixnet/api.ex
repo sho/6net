@@ -219,6 +219,105 @@ defmodule Sixnet.Api do
     end
   end
 
+  ## Nodes
+
+  @doc """
+  Mints the join material for a machine: the one-time key its connector
+  joins with, the head to dial and the gateway to exchange with. It is
+  returned once and not stored.
+
+  A machine that already has a live node is
+  `{:error, {:machine_has_live_node, %{node_ids: ids}}}` unless `"replace"`
+  is true, which revokes those nodes first. Each call mints a new key; one
+  that is never used expires.
+  """
+  @spec enroll_machine(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | error()
+  def enroll_machine(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
+    with {:ok, network} <- get_network(tenant, network_id),
+         {:ok, %Subject{kind: "machine", computer_id: nil, removed_at: nil} = machine} <-
+           subject(tenant, network, id),
+         {:ok, _gateway} <- Overlay.ensure_gateway(network),
+         {:ok, done} <-
+           Overlay.enroll_machine(
+             %{actor | network_id: network.id},
+             %{machine_id: machine.id, name: nil},
+             enrol_options(attrs)
+           ) do
+      {:ok, Map.take(done, [:enrollment, :replaced])}
+    else
+      {:ok, %Subject{}} -> {:error, :not_found}
+      other -> other
+    end
+  end
+
+  defp enrol_options(attrs) do
+    reason =
+      if is_binary(attrs["reason"]), do: [reason: String.slice(attrs["reason"], 0, 500)], else: []
+
+    [replace: attrs["replace"] == true] ++ reason
+  end
+
+  @doc """
+  Mints the join material for a device of a person who is a member of the
+  network. `"label"` names the device.
+  """
+  @spec enroll_person(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, %{enrollment: map()}} | error()
+  def enroll_person(%Tenant{} = tenant, %Actor{} = actor, network_id, person_id, attrs) do
+    with {:ok, network} <- get_network(tenant, network_id),
+         {:ok, person} <- live_person(tenant, person_id),
+         {:ok, label} <- device_label(attrs["label"]),
+         {:ok, gateway} <- Overlay.ensure_gateway(network),
+         {:ok, minted} <-
+           Overlay.create_enrollment_for_user(%{actor | network_id: network.id}, person, label) do
+      {:ok, %{enrollment: Overlay.join_material(minted, gateway)}}
+    else
+      {:error, :subject_not_in_organization} -> {:error, :not_found}
+      other -> other
+    end
+  end
+
+  defp device_label(label) when is_binary(label) do
+    case String.trim(label) do
+      "" -> {:error, :invalid}
+      trimmed -> {:ok, String.slice(trimmed, 0, 100)}
+    end
+  end
+
+  defp device_label(_other), do: {:error, :invalid}
+
+  @doc "The nodes holding an address in the network, with their owner, address and last-seen time."
+  @spec list_nodes(Tenant.t(), term()) :: {:ok, [map()]} | error()
+  def list_nodes(%Tenant{} = tenant, network_id) do
+    with {:ok, network} <- get_network(tenant, network_id) do
+      {:ok, Overlay.machines_for_display(network)}
+    end
+  end
+
+  @doc """
+  Revokes a node the network carries. The node loses its place in every
+  network at once: a revocation is about the machine. Revoking a revoked node
+  answers it as it is.
+  """
+  @spec revoke_node(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, Overlay.Node.t()} | error()
+  def revoke_node(%Tenant{} = tenant, %Actor{} = actor, network_id, node_id, attrs) do
+    reason =
+      if is_binary(attrs["reason"]),
+        do: String.slice(attrs["reason"], 0, 500),
+        else: "revoked through the control API"
+
+    with {:ok, network} <- get_network(tenant, network_id),
+         {:ok, node_id} <- uuid(node_id),
+         %Overlay.Node{} = node <- Repo.get(Overlay.Node, node_id) || {:error, :not_found} do
+      case Overlay.revoke_node(%{actor | network_id: network.id}, node, network, reason) do
+        {:error, :node_not_in_organization} -> {:error, :not_found}
+        other -> other
+      end
+    end
+  end
+
   ## Lookups
 
   defp person(%Tenant{id: tenant_id}, id) do

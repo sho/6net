@@ -266,6 +266,11 @@ Work for phase C, found while cutting:
   `closure`. A close ends every membership at one instant and revokes
   nothing, so a reopen restores exactly those. A client that closes a
   network must also shut its own doors for that network's members.
+- 2026-12-14, API, nodes: enrolling a machine or a member's device,
+  listing a network's nodes and revoking one. The two enrolment calls are
+  `POST`s that mint a new single-use key each time; an unused key expires,
+  so a retry is safe without an idempotency key. Still to do: enrolment for
+  runtimes and computers, and the reach, service, exit and inspection calls.
 
 ## Known gaps after the copy
 
