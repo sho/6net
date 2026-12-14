@@ -68,3 +68,7 @@ config :sixnet, Sixnet.Overlay.Ingress,
   ingress_secret: "test-overlay-ingress-secret"
 
 config :sixnet, :deploy_destination, "test"
+
+# The node listener: the one test that binds a socket starts it itself on a
+# free port, so the application supervisor leaves it off.
+config :sixnet, :overlay, enabled: false, port: 0

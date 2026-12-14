@@ -210,7 +210,6 @@ defmodule Sixnet.Overlay.ProvisioningRevocationConcurrencyTest do
            end)
   end
 
-  @tag skip: "needs the node and head endpoints, which are not copied yet"
   test "self-revoke answers 503 on org growth without partial revocation, then retries", ctx do
     org = unboxed(fn -> organization_fixture() end)
     on_exit(fn -> unboxed(fn -> Repo.delete!(Repo.get!(Network, org.id)) end) end)

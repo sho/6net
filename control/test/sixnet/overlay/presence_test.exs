@@ -6,7 +6,6 @@ defmodule Sixnet.Overlay.PresenceTest do
 
   alias Sixnet.Overlay
   alias Sixnet.Overlay.NodePresence
-  alias Sixnet.Events
 
   setup do
     scope = workos_user_org_scope_fixture()
