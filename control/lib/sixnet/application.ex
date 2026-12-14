@@ -7,11 +7,20 @@ defmodule Sixnet.Application do
 
   @impl true
   def start(_type, _args) do
+    :ok = Sixnet.Overlay.ComputerRunners.load!()
+
     children = [
       SixnetWeb.Telemetry,
+      Sixnet.Vault,
       Sixnet.Repo,
       {DNSCluster, query: Application.get_env(:sixnet, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Sixnet.PubSub},
+      {Oban, Application.fetch_env!(:sixnet, Oban)},
+      # Traffic: one process holds what has been reported and not yet
+      # written; one per network, started on demand, holds its live bytes.
+      Sixnet.Overlay.Traffic.Coverage,
+      {Registry, keys: :unique, name: Sixnet.Overlay.Traffic.Registry},
+      {DynamicSupervisor, name: Sixnet.Overlay.Traffic.Supervisor, strategy: :one_for_one},
       # Start a worker by calling: Sixnet.Worker.start_link(arg)
       # {Sixnet.Worker, arg},
       # Start to serve requests, typically the last entry

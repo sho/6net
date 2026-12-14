@@ -1,0 +1,275 @@
+defmodule Sixnet.Overlay.Renders do
+  @moduledoc """
+  Which nodes are owed a render, asked of the ledgers rather than of a queue.
+
+  `Sixnet.Overlay.RenderWorker.enqueue/1` is the outbox: every fact that
+  moves a document queues its render inside the transaction that wrote the
+  fact, so a render owed cannot be lost to a process that died. This is the
+  second net, and it is not a copy of the first — it derives the answer from
+  the facts themselves, which is the only thing that survives a queue that lost
+  a row, a job discarded past `max_attempts`, a deploy that shipped a renderer
+  bug and a fix behind it, or a `mix ledger.rebuild` that moved a projection
+  underneath documents nobody re-rendered.
+
+  `Sixnet.Overlay.ReconcileWorker` runs it every minute.
+
+  ## The comparison
+
+  For each active node: the newest signal that can move its documents, against
+  `overlay_render_marks.rendered_at`. Newer means owed.
+
+  Five of the seven signals are ledgers, and each one reaches the node
+  differently:
+
+    * `node_events` — the node's own stream, by `node_id`;
+    * `node_grant_events` — through `node_grants`, its place in each tenant;
+    * `node_service_events` — through `node_services`, what it publishes;
+    * `reach_grant_events` — through `reach_grants` at **either** end: the
+      paths it holds as grantee, and the paths pointing at a service it hosts.
+      A World carries both directions, so both move it. The two ends are two
+      arms of the union rather than one arm with an `OR`, because they are
+      reached by two different indexes and a disjunction across them leaves the
+      planner no index it can drive the arm from;
+    * `org_egress_events` — through its live grants, for every organization it
+      is placed in.
+
+  The other two are not events at all, and that is the point of them: they are
+  the two ways a node's World can stop being true while every ledger stays
+  silent.
+
+    * **A path that lapsed by the clock.** A `reach_grant` with an
+      `expires_at` renders a filter until that instant and none afterwards, and
+      the instant arriving writes no event — nothing happened, something merely
+      stopped being true. So an active grant whose expiry falls between the
+      node's watermark and now is a render owed at either end.
+      `reach_grants_expires_at_index` is what makes that arm a range scan of
+      the handful of paths that lapsed in the last few minutes rather than a
+      scan of the table.
+    * **An organization renamed.** A World carries each tenant's **slug** — in
+      the node's own names, in its peers' names, in every DNS answer — so
+      renaming an organization moves the document of every node placed in it,
+      and the rename is an `UPDATE` on `organizations`, not an overlay fact.
+      `updated_at` is the only signal there is, and it is a wide one: any
+      column of that row moving re-renders the tenant's nodes. That is
+      accepted. The cheap direction is a render that reports `:unchanged`.
+
+  A node with **no mark at all** is owed one unconditionally. That is the
+  ordinary state of a node whose first render has not run yet, and it is also
+  what makes the reconciler self-starting on an installation that had no marks
+  before this landed.
+
+  ## Why the comparison carries slack
+
+  The mark is compared against `rendered_at` minus
+  `:reconcile_slack_seconds` (five minutes by default), which makes every
+  render look that much older than it was. Two skews it absorbs, and both are
+  real:
+
+    * **Transaction start.** A ledger event's `inserted_at` is stamped by Ecto
+      when the INSERT is issued, not when it commits. An event inserted at T
+      inside a transaction that commits at T+20s was invisible to a render
+      whose watermark reads T+5s, and comparing raw timestamps would call that
+      render current. The slack is the longest write transaction we are willing
+      to be wrong about.
+    * **Two clocks.** The mark is the database's `clock_timestamp()`; the
+      events carry the writer's. In production those are different hosts, and a
+      few hundred milliseconds of NTP disagreement between them would otherwise
+      decide whether a node gets re-rendered.
+
+  It errs towards re-rendering, which is the cheap direction: a render of
+  unmoved facts writes nothing, spends no change seq and wakes no head — it
+  costs a handful of reads and reports `:unchanged`. The expensive direction is
+  a node left holding a World that no longer describes the network.
+
+  The visible consequence is that a node whose facts moved inside the slack is
+  re-enqueued on every pass. Oban's unique key coalesces those into one job, so
+  the cost is bounded at one render per node per minute for five minutes after
+  its last event.
+
+  ## The shape, and the shape it would take next
+
+  This is one query per pass — a scan of the active nodes with a correlated
+  `EXISTS` per node — bounded by `:reconcile_batch` and ordered by `n.id`, so a
+  pass does a fixed amount of work whatever the fleet has been doing. The
+  ledgers' `inserted_at` indexes
+  (`20260829032157_index_overlay_reconcile_scan.exs`) are what keep each arm to
+  the tail of its stream.
+
+  If that cost ever bites, the next step is the **inversion**: instead of
+  asking every node whether anything has happened, ask each ledger for the
+  events of the last few minutes and map those to nodes — a recent slice, once,
+  driven by the same `inserted_at` indexes, with the node scan gone entirely.
+  It is strictly narrower and it is deliberately not what is written here: the
+  recent slice can only find nodes whose facts moved inside the window it
+  looks at, so it needs a second, slower sweep beside it for the node whose
+  render was lost rather than merely owed — which is the whole reason this
+  module exists. Invert when the scan is the cost; keep a full pass on a
+  longer period when you do.
+  """
+
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.WorldRevision
+  alias Sixnet.Repo
+
+  # `EXISTS` rather than `max(...)`: the question is whether ANY signal
+  # outruns the mark, so the predicate goes inside and Postgres stops at the
+  # first row that answers it. The arms are `UNION ALL` and not `UNION` for the
+  # same reason — nothing here needs the signals de-duplicated, only counted to
+  # one.
+  #
+  # `clock_timestamp()` and not `now()`, for the same reason
+  # `Sixnet.Overlay.Render.Store.clock/1` uses it: inside a transaction
+  # `now()` is the instant the transaction STARTED, and a pass that opened its
+  # transaction a minute ago would ask whether a path had lapsed as of a minute
+  # ago. `AT TIME ZONE 'UTC'` because every timestamp column here is
+  # `timestamp without time zone` holding UTC, and comparing one against a
+  # `timestamptz` casts it through the SESSION's TimeZone — whatever the
+  # connecting host happens to be set to.
+  #
+  # It is a filter and not the arm's scan boundary, which is what keeps it off
+  # the index: the LOWER bound is `expires_at > m.rendered_at - slack`, a value
+  # fixed for each outer row, so `reach_grants_expires_at_index` is driven from
+  # there and the volatile upper bound only rejects the tail.
+  @stale_sql """
+  SELECT n.id
+  FROM nodes n
+  LEFT JOIN overlay_render_marks m ON m.node_id = n.id
+  WHERE n.status = 'active'
+    AND (
+      m.node_id IS NULL
+      OR EXISTS (
+        SELECT 1
+        FROM (
+          SELECT e.inserted_at AS at
+            FROM node_events e
+           WHERE e.node_id = n.id
+          UNION ALL
+          SELECT e.inserted_at
+            FROM node_grant_events e
+            JOIN node_grants g ON g.id = e.node_grant_id
+           WHERE g.node_id = n.id
+          UNION ALL
+          SELECT e.inserted_at
+            FROM node_service_events e
+            JOIN node_services s ON s.id = e.node_service_id
+           WHERE s.node_id = n.id
+          UNION ALL
+          SELECT e.inserted_at
+            FROM reach_grant_events e
+            JOIN reach_grants r ON r.id = e.reach_grant_id
+           WHERE r.grantee_node_id = n.id
+          UNION ALL
+          SELECT e.inserted_at
+            FROM reach_grant_events e
+            JOIN reach_grants r ON r.id = e.reach_grant_id
+            JOIN node_services s ON s.id = r.service_id
+           WHERE s.node_id = n.id
+          UNION ALL
+          SELECT e.inserted_at
+            FROM org_egress_events e
+            JOIN node_grants g ON g.organization_id = e.organization_id
+           WHERE g.node_id = n.id AND g.status = 'active'
+          UNION ALL
+          SELECT r.expires_at
+            FROM reach_grants r
+            LEFT JOIN node_services s ON s.id = r.service_id
+           WHERE r.status = 'active'
+             AND r.expires_at IS NOT NULL
+             AND r.expires_at <= (clock_timestamp() AT TIME ZONE 'UTC')
+             AND (r.grantee_node_id = n.id OR s.node_id = n.id)
+          UNION ALL
+          SELECT o.updated_at
+            FROM networks o
+            JOIN node_grants g ON g.organization_id = o.id
+           WHERE g.node_id = n.id AND g.status = 'active'
+        ) t
+        WHERE t.at > m.rendered_at - make_interval(secs => $1::int)
+      )
+    )
+  ORDER BY n.id
+  LIMIT $2
+  """
+
+  @doc """
+  Every active node whose newest signal outruns its render watermark, oldest
+  node id first, at most `:limit` of them.
+
+  `:slack_seconds` overrides the configured cushion described in the
+  moduledoc, and exists so a test can ask the comparison itself rather than the
+  comparison plus a cushion wide enough to swallow the test. `:limit` overrides
+  `:reconcile_batch`.
+
+  The order is `n.id` and not "most stale first", deliberately. A UUIDv7 id
+  sorts by the instant the node was enrolled, so a batch is a stable prefix of
+  the fleet rather than a sample that reshuffles every minute: the same nodes
+  are queued until they are rendered, and only then does the pass reach the
+  next ones. A pass ordered by staleness would starve nothing but would make
+  "which nodes is the reconciler working through?" unanswerable.
+
+  Active nodes only. A revoked node has no document in any tenant and never
+  will — its removal reaches the head as a `DELETE`, not as a render — so it is
+  not owed one however many events its stream carries.
+  """
+  @spec stale_node_ids(keyword()) :: [Ecto.UUID.t()]
+  def stale_node_ids(opts \\ []) do
+    slack = Keyword.get(opts, :slack_seconds, slack_seconds())
+    limit = Keyword.get(opts, :limit, batch())
+
+    %Postgrex.Result{rows: rows} =
+      Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])
+
+    Enum.map(rows, fn [node_id] -> Ecto.UUID.load!(node_id) end)
+  end
+
+  @doc """
+  The World the head serves for `head_node_id`, or why there is none.
+
+  The head addresses a node by its own id and nothing else, so this is the
+  only place `nodes.head_node_id` is a lookup key rather than a column
+  somebody stored.
+
+  Four answers, and only the first carries a document:
+
+    * `{:ok, %WorldRevision{}}` — the newest revision rendered for that node;
+    * `{:error, :unknown_node}` — no node carries that head node id. This is
+      not evidence of removal: registration or routing may be incomplete;
+    * `{:error, :removed}` — the recorded node is revoked. This is explicit
+      authority for the head to forget its registration and cached World;
+    * `{:error, :not_rendered}` — the node exists and no render has written a
+      World for it yet. The ordinary state of a node between its registration
+      and the render queued in that same transaction, and of every node in an
+      organization that has no gateway listener. There is nothing to serve and
+      nothing to synthesise: the change stream delivers the real document when
+      the render lands.
+  """
+  @spec world_for_head(String.t()) ::
+          {:ok, WorldRevision.t()} | {:error, :unknown_node | :removed | :not_rendered}
+  def world_for_head(head_node_id) when is_binary(head_node_id) do
+    case Repo.get_by(Node, head_node_id: head_node_id) do
+      nil -> {:error, :unknown_node}
+      %Node{status: :revoked} -> {:error, :removed}
+      %Node{id: id} -> rendered(Store.latest_world(id))
+    end
+  end
+
+  defp rendered(nil), do: {:error, :not_rendered}
+  defp rendered(%WorldRevision{} = world), do: {:ok, world}
+
+  @doc "The cushion `stale_node_ids/1` applies by default, in seconds."
+  @spec slack_seconds() :: non_neg_integer()
+  def slack_seconds, do: setting(:reconcile_slack_seconds)
+
+  @doc "The most nodes one `stale_node_ids/1` call will name."
+  @spec batch() :: pos_integer()
+  def batch, do: setting(:reconcile_batch)
+
+  # Read on every call rather than into a module attribute: an operator
+  # widening the slack or the batch on a running installation should not need a
+  # deploy to be believed.
+  defp setting(key) do
+    :sixnet
+    |> Application.fetch_env!(Sixnet.Overlay)
+    |> Keyword.fetch!(key)
+  end
+end

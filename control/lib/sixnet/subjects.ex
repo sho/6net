@@ -1,0 +1,140 @@
+defmodule Sixnet.Subjects do
+  @moduledoc """
+  The machines, people and runtimes a client has told 6net about.
+
+  A client pushes these: it puts a subject when one is created or renamed,
+  removes it when it is gone, and adds or ends a person's membership of a
+  network. 6net reads them to name a node, to check that a node's subject is
+  in the network it is joining, and to work out which networks a person's
+  devices belong in.
+  """
+
+  import Ecto.Query
+
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Membership
+  alias Sixnet.Subjects.Subject
+
+  @doc "The subject with this id, removed or not, or `nil`."
+  @spec get(Ecto.UUID.t()) :: Subject.t() | nil
+  def get(id) when is_binary(id), do: Repo.get(Subject, id)
+
+  @doc """
+  Creates the subject, or updates the one with this id.
+
+  The kind and the network of an existing subject do not change.
+  """
+  @spec put(map()) :: {:ok, Subject.t()} | {:error, Ecto.Changeset.t()}
+  def put(%{} = attrs) do
+    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+
+    case attrs["id"] && get(attrs["id"]) do
+      %Subject{} = subject ->
+        subject |> Subject.changeset(Map.take(attrs, ~w(label removed_at))) |> Repo.update()
+
+      _none ->
+        %Subject{} |> Subject.changeset(attrs) |> Repo.insert()
+    end
+  end
+
+  @doc "Marks the subject removed. A second call keeps the first time."
+  @spec remove(Subject.t(), DateTime.t()) :: {:ok, Subject.t()}
+  def remove(subject, at \\ DateTime.utc_now())
+  def remove(%Subject{removed_at: %DateTime{}} = subject, _at), do: {:ok, subject}
+
+  def remove(%Subject{} = subject, %DateTime{} = at),
+    do: subject |> Ecto.Changeset.change(removed_at: at) |> Repo.update()
+
+  @doc "Adds a person to a network, or restores a membership that had ended."
+  @spec add_member(Ecto.UUID.t(), Ecto.UUID.t()) ::
+          {:ok, Membership.t()} | {:error, Ecto.Changeset.t()}
+  def add_member(organization_id, user_id) do
+    case Repo.get_by(Membership, organization_id: organization_id, user_id: user_id) do
+      nil ->
+        %Membership{}
+        |> Membership.changeset(%{organization_id: organization_id, user_id: user_id})
+        |> Repo.insert()
+
+      %Membership{} = membership ->
+        membership |> Ecto.Changeset.change(ended_at: nil) |> Repo.update()
+    end
+  end
+
+  @doc "Ends a person's membership of a network. `:ok` when there was none."
+  @spec end_member(Ecto.UUID.t(), Ecto.UUID.t(), DateTime.t()) :: :ok
+  def end_member(organization_id, user_id, at \\ DateTime.utc_now()) do
+    Repo.update_all(
+      from(m in Membership,
+        where: m.organization_id == ^organization_id and m.user_id == ^user_id
+      ),
+      set: [ended_at: at, updated_at: DateTime.utc_now()]
+    )
+
+    :ok
+  end
+
+  @doc "The live membership a person holds in a network, or `nil`."
+  @spec live_membership(Ecto.UUID.t() | nil, Ecto.UUID.t() | nil) :: Membership.t() | nil
+  def live_membership(nil, _user_id), do: nil
+  def live_membership(_organization_id, nil), do: nil
+
+  def live_membership(organization_id, user_id) do
+    Repo.one(
+      from(m in Membership,
+        where:
+          m.organization_id == ^organization_id and m.user_id == ^user_id and
+            is_nil(m.ended_at)
+      )
+    )
+  end
+
+  @doc "The networks a person holds a live membership in, by name."
+  @spec networks_of(Subject.t() | nil) :: [Network.t()]
+  def networks_of(nil), do: []
+
+  def networks_of(%Subject{id: user_id}) do
+    Repo.all(
+      from(network in Network,
+        join: m in Membership,
+        on: m.organization_id == network.id,
+        where: m.user_id == ^user_id and is_nil(m.ended_at),
+        order_by: network.name
+      )
+    )
+  end
+
+  @doc """
+  The ids of the networks where any of these people holds a live membership,
+  as a query. Whatever the network's state: a lock set built from it must
+  hold a closed network's members too.
+  """
+  @spec live_organization_ids([Ecto.UUID.t()]) :: Ecto.Query.t()
+  def live_organization_ids(user_ids) when is_list(user_ids) do
+    from(m in Membership,
+      where: m.user_id in ^user_ids and is_nil(m.ended_at),
+      select: m.organization_id
+    )
+  end
+
+  @doc """
+  The ids of the closed networks where one of these people holds a membership
+  the close itself ended, as a query: its `ended_at` is the network's
+  `closed_at`, so a reopen will restore it.
+
+  Such a membership still holds its person's place. A close revokes no node
+  and ends no grant, so the reopen finds them whole. A membership ended
+  before the close, or ended again since, is not here.
+  """
+  @spec closed_with_organization_ids([Ecto.UUID.t()]) :: Ecto.Query.t()
+  def closed_with_organization_ids(user_ids) when is_list(user_ids) do
+    from(m in Membership,
+      join: network in Network,
+      on: network.id == m.organization_id,
+      where:
+        m.user_id in ^user_ids and not is_nil(network.closed_at) and
+          m.ended_at == network.closed_at,
+      select: m.organization_id
+    )
+  end
+end

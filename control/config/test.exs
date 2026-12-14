@@ -29,3 +29,42 @@ config :phoenix, :plug_init_mode, :runtime
 # Sort query params output of verified routes for robust url comparisons
 config :phoenix,
   sort_verified_routes_query_params: true
+
+# A fixed key for tests only.
+config :sixnet, Sixnet.Vault, key: "uJSy9vr2kJCOgTaI8VQPRYCIT+VqwQZXRBtgerZXNAA="
+
+config :sixnet, Oban, testing: :manual
+
+config :sixnet, Sixnet.Overlay.Traffic.Coverage, autoflush: false
+
+config :sixnet, Sixnet.Overlay,
+  head_shared_secret: "test-overlay-head-secret",
+  derp: [
+    host: "derp.test",
+    derp_port: 443,
+    stun_port: 3478,
+    region_id: 900,
+    region_code: "sixnet",
+    region_name: "6net"
+  ],
+  derp_signing_key: {"sixnet-test", :binary.copy(<<0x10>>, 32)}
+
+config :sixnet, Sixnet.Overlay.Head,
+  base_url: "http://head.test",
+  api_key: "hs-key",
+  user_id: "1",
+  plug: {Req.Test, Sixnet.Overlay.Head.Client}
+
+config :sixnet, Sixnet.Overlay.DerpMetricsWorker,
+  token: "test-derp-operations-token",
+  plug: {Req.Test, Sixnet.Overlay.DerpMetricsWorker}
+
+config :sixnet, Sixnet.Overlay.Gateway,
+  lease_url: "http://gateway.test",
+  plug: {Req.Test, Sixnet.Overlay.Gateway.Lease}
+
+config :sixnet, Sixnet.Overlay.Ingress,
+  insecure_loopback: true,
+  ingress_secret: "test-overlay-ingress-secret"
+
+config :sixnet, :deploy_destination, "test"

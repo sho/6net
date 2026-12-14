@@ -1,7 +1,7 @@
 # Lifting the control plane out of gentility
 
 Plan for step 2 of [the drivable 6net design](../specs/2026-12-11-drivable-6net-design.md).
-Written 2026-12-13. Not started.
+Written 2026-12-13. Phase A is under way; see "Progress" at the end.
 
 ## What is being moved
 
@@ -51,6 +51,7 @@ Gentility's callers do not change. They already go through the facade.
      decides and calls
    - notify-after-commit → rows in an `events` table
    - loop computers, runners, session doors, the desk gateway → not copied
+     (see "What is cut out of the copy")
 5. Encryption of the CA key and enrolment material gets its own key.
 
 Done when the copied tests pass in `control/` with no reference to gentility.
@@ -125,38 +126,35 @@ facade before phase C starts. It is the first task of phase C.
 
 ## Where it runs
 
-Recommended by the infrastructure owner on 2026-12-13. Nothing is provisioned.
+Decided 2026-12-14: for the first client the control plane runs on the
+client's existing staging and production hosts, as its own service with its
+own database and database role. Dedicated machines were costed and not
+taken; they are revisited before a second client, and the move costs one
+planned outage.
 
-- **Hosts.** One dedicated Hetzner machine per environment, in Singapore,
-  each with Docker and Kamal, Caddy, and its own PostgreSQL 18. Production
-  stays off gentility's hosts and shared database machines, because a
-  separate database role does not keep a host's administrators or its backup
-  readers out.
-- **Names.** `control.6net.io` and `control.staging.6net.io`, DNS-only at
-  Cloudflare, TLS at Caddy. `6net.io` is also gentility's overlay base
-  domain and gentility mirrors its public records, so both names are checked
-  against that mirror before they are created. Proxies allow at least 120
-  seconds for a response, for the 60-second long polls.
-- **The node listener.** Its own port, never public: bound to the
-  environment's overlay address only, and kept off the main listener.
-- **What this app provides.** A release Dockerfile, a Kamal config per
-  environment, `GET /healthz`, a one-off migration command, separately
-  configurable listener addresses and ports, and a list of setting and
-  secret names.
-- **Backups.** Not the shared nightly dump, which is unencrypted and
-  readable by other projects' operators. Encrypted off-host backups with
-  restore limited to named people, continuous WAL archiving in production so
-  a restore does not lose a day of revocations, and the CA key encrypted
-  before it reaches the database with a key held separately.
+What the owner asked for:
+
+- Backups are restored by the owner only, for now.
+- Recovery within about an hour, read as up to an hour of outage and at most
+  an hour of lost data.
+- No warm standby yet.
+
+What the service must have before anything is provisioned: a linux/amd64
+release image, a health check, its database extensions and pool size stated,
+the address the node listener binds, the head's URL, and a proxy timeout
+long enough for the 60 second polls. Provisioning also needs the owner's
+go-ahead. The node listener gets its own port, never public: bound to the
+environment's overlay address only, and kept off the main listener. The
+names are `control.6net.io` and `control.staging.6net.io`; `6net.io` is also
+the first client's overlay base domain, so both are checked against its
+record of public names before they are created. Sizes, backup arrangements and conditions are kept with the
+infrastructure owner, not in this repository.
 
 ## Not decided
 
 1. **Who operates it in production.** The cut-over touches gentility's
    production and needs its owner's go-ahead at each step of phase D.
-2. **Before anything is provisioned:** who may restore a backup, how long an
-   outage and how much lost data are acceptable, whether production needs a
-   warm standby, and the budget.
-3. **How the service starts when the overlay is down**, since its node
+2. **How the service starts when the overlay is down**, since its node
    listener is bound to an overlay address.
 
 ## Decided 2026-12-13
@@ -166,3 +164,85 @@ Recommended by the infrastructure owner on 2026-12-13. Nothing is provisioned.
 - **Nodes may re-enrol.** The plan still aims to carry keys, addresses and
   names over, because that is less disruptive. If the copy in phase D proves
   hard, re-enrolling the nodes is an accepted fallback.
+
+## What is cut out of the copy
+
+Four of gentility's own features are written into the network code's core
+files, not beside them. Each is removed as its own step, with the tests that
+cover the files it touches passing before and after:
+
+1. **Operator reach.** Gentility derives some reach from its own record of
+   who operates which machine. In 6net a client grants reach directly, so the
+   derivation and its three call sites go.
+2. **The exit listener.** A local proxy gentility uses to send its own
+   requests out through an exit node. It is client-side and stays in
+   gentility.
+3. **Loop computers and runners.** Not removed after all. Only one module
+   read gentility's computer record, so the feature stays and the record
+   becomes a pushed subject: a `computer` subject carries the runner it is
+   placed on and is live until removed; a machine made for it carries its id.
+4. **Desk installs.** The service kind stays. The three calls into
+   gentility's own record of which install is linked to which person are
+   gone: the client checks that before it declares, and unlinks the previous
+   install when it reads the withdrawal in the events feed.
+
+Also removed: a one-time import from gentility's old `egress_routes` table.
+
+## What the client now owes
+
+Work for phase C, found while cutting:
+
+- Grant operator reach itself, on events. It is no longer derived in the
+  same transaction as the address grant.
+- Say what the actor may do. `Sixnet.Access` checks only that the record is
+  in the actor's network and that the actor's stated role (`:read` or
+  `:manage`) covers the action. Deciding the role is the client's.
+- Push people with a label (the node name uses it; 6net holds no email).
+- Remove a machine and end a membership through 6net
+  (`Sixnet.Overlay.Roster`), which takes the locks and revokes the nodes
+  that gentility's account code used to.
+- Wake a paused runtime when asked. Today that is a configured function
+  call, which only works in one process.
+
+## Progress
+
+- 2026-12-13: `control/` exists with the ledger, the actor, events, networks
+  and its own tests (merged).
+- 2026-12-13: the 126 network files are copied on the `control-network`
+  branch and do not compile yet. Done so far: scope and principal replaced
+  by the actor; organisations by networks; machines, users and agent runs by
+  `subjects` and `memberships`; the outbound HTTP gate, slugs, URLs, the
+  encryption vault and the one paid job feature replaced. Still to do: the
+  four cuts above, the facade's authorization helpers, then the tests.
+- 2026-12-13, later: the copy compiles with no warnings. One migration
+  creates the 30 tables from a schema dump of gentility at `4392856ffb`.
+  Jobs, config and supervision are in. 124 of gentility's 127 network test
+  files are ported; on a clean database 1,130 of 1,277 tests pass. Eleven
+  files are set aside as `*.exs.todo`: three wait for the web layer (head,
+  relay and node endpoints), which is not copied yet, and eight need hand
+  work (computers, desk installs, the lock-order test, the role tests, and
+  two that use test libraries 6net does not have).
+- 2026-12-14: 1,278 tests pass on a clean database and none leaves rows
+  behind. Three are skipped and twelve files are set aside as `*.exs.todo`:
+  the skipped three and four of the files wait for the web layer (head,
+  relay and node endpoints) or a deploy config; eight need hand work
+  (computers, desk installs, the lock-order test, the role tests, and two
+  that use test libraries 6net does not have). Adding a membership is now
+  an operation here too (`Sixnet.Overlay.Roster.add_membership/2`), with the
+  locks gentility's account code took. Names, hosts and addresses in the
+  copy were made neutral before it was pushed. A CI job compiles and tests
+  `control/`.
+
+## Known gaps after the copy
+
+- **Bulk job inserts.** The open-source job engine ignores the unique key
+  on a bulk insert, so renders and probes are queued one insert at a time.
+  A reconciler pass is at most 500 nodes.
+- **Comments.** About forty doc comments still name modules that stayed in
+  the client (its sessions, accounts and web code). The code does not call
+  them.
+- **Web layer.** The head, relay and node endpoints, their plugs and rate
+  limiters are not copied. Nothing can talk to this service yet.
+- **Dependency advisories.** `cloak` and `cloak_ecto` have open advisories
+  for the AES-CTR cipher and the PBKDF2 field. This app uses neither: it
+  encrypts with AES-GCM through the plain binary and map fields.
