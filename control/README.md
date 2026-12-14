@@ -80,6 +80,8 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 |---|---|
 | `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix |
+| `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
+| `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |

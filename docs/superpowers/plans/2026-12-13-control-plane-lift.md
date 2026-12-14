@@ -259,9 +259,13 @@ Work for phase C, found while cutting:
   its networks: `PUT`/`GET` a network, `PUT`/`DELETE` a person, a membership,
   and a machine, runtime or computer. Networks and subjects carry the
   tenant that made them, and another tenant's id answers 404. Still to do
-  in phase B: closing and reopening a network, the node, reach, service,
-  exit and inspection calls, idempotency keys for the calls that are not
-  `PUT`s, and the events feed, which today is in-process only.
+  in phase B: the node, reach, service, exit and inspection calls,
+  idempotency keys for the calls that are not `PUT`s, and the events feed,
+  which today is in-process only.
+- 2026-12-14, API, closing a network: `PUT` and `DELETE` on a network's
+  `closure`. A close ends every membership at one instant and revokes
+  nothing, so a reopen restores exactly those. A client that closes a
+  network must also shut its own doors for that network's members.
 
 ## Known gaps after the copy
 

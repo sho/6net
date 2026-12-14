@@ -26,6 +26,14 @@ defmodule SixnetWeb.Api.RosterController do
     end
   end
 
+  def close_network(conn, %{"network_id" => id}) do
+    answer(conn, Api.close_network(conn.assigns.tenant, id), &network/1)
+  end
+
+  def reopen_network(conn, %{"network_id" => id}) do
+    answer(conn, Api.reopen_network(conn.assigns.tenant, id), &network/1)
+  end
+
   def put_person(conn, %{"person_id" => id} = params) do
     answer(conn, Api.put_person(conn.assigns.tenant, id, params), &subject/1)
   end

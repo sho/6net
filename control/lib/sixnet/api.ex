@@ -104,6 +104,32 @@ defmodule Sixnet.Api do
     end
   end
 
+  @doc """
+  Closes a network. Its members' and machines' nodes keep their credentials
+  and addresses but the network carries nothing until it is reopened. Closing
+  a closed network changes nothing and answers it as it is.
+  """
+  @spec close_network(Tenant.t(), term()) :: {:ok, Network.t()} | error()
+  def close_network(%Tenant{} = tenant, id) do
+    with {:ok, network} <- get_network(tenant, id) do
+      case Overlay.close_network(network) do
+        {:error, :already_closed} -> get_network(tenant, id)
+        other -> other
+      end
+    end
+  end
+
+  @doc "Reopens a closed network, restoring the memberships the close ended."
+  @spec reopen_network(Tenant.t(), term()) :: {:ok, Network.t()} | error()
+  def reopen_network(%Tenant{} = tenant, id) do
+    with {:ok, network} <- get_network(tenant, id) do
+      case Overlay.reopen_network(network) do
+        {:error, :not_closed} -> get_network(tenant, id)
+        other -> other
+      end
+    end
+  end
+
   ## People
 
   @doc "Creates the person with this id, or changes their label."
