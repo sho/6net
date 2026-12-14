@@ -1,0 +1,90 @@
+defmodule Sixnet.Overlay.DerpAccessoryTest do
+  @moduledoc """
+  The staging relay's environment, as `config/deploy.staging.yml` and
+  `.kamal/secrets.staging` give it to DERPEX and to the app (T-642 closure 1,
+  DA-3). The relay ignores a name it does not know, and enforces when it is not
+  told otherwise, so a mistyped name is a refused fleet.
+  """
+
+  use ExUnit.Case, async: true
+
+  # The settings DERPEX v0.2.0's config/runtime.exs reads that this accessory
+  # may set.
+  @known ~w(
+    DERPEX_GENTILITY_ADAPTER DERPEX_GENTILITY_CACHE_PATH
+    DERPEX_GENTILITY_ENFORCE DERPEX_GENTILITY_INSTANCE_ID
+    DERPEX_GENTILITY_REGION_ID DERPEX_GENTILITY_TOKEN DERPEX_GENTILITY_URL
+    DERPEX_GENTILITY_USAGE_SPOOL_PATH DERPEX_GENTILITY_VERIFY_KEYS
+    DERPEX_IDENTITY_PATH DERPEX_LISTEN_PORT DERPEX_OPERATIONS_TOKEN
+    DERPEX_STUN_PORT DERPEX_TLS_CERTFILE DERPEX_TLS_KEYFILE
+  )
+
+  setup_all do
+    deploy = YamlElixir.read_from_file!("config/deploy.staging.yml")
+    relay = deploy["accessories"]["derp"]
+
+    %{
+      app: deploy["env"],
+      relay: relay,
+      clear: relay["env"]["clear"],
+      secret: relay["env"]["secret"],
+      kamal: File.read!(".kamal/secrets.staging")
+    }
+  end
+
+  test "the relay runs v0.2.0 and sets only names it reads", %{relay: relay} = context do
+    assert relay["image"] == "ghcr.io/gentility-ai/derpex:0.2.0"
+    assert names(context) -- @known == []
+  end
+
+  test "the relay observes: it refuses nothing", %{clear: clear} do
+    assert clear["DERPEX_GENTILITY_ENFORCE"] == "0"
+  end
+
+  test "the relay confines no source and joins no mesh", context do
+    assert Enum.filter(names(context), &(&1 =~ "CONFINED" or &1 =~ "MESH")) == []
+  end
+
+  test "the lease cache and usage spool are on the persisted volume", context do
+    assert context.relay["volumes"] == ["/var/lib/derpex:/var/lib/derpex"]
+
+    for name <- ~w(DERPEX_GENTILITY_CACHE_PATH DERPEX_GENTILITY_USAGE_SPOOL_PATH) do
+      assert "/var/lib/derpex/" <> _ = context.clear[name]
+    end
+  end
+
+  test "the relay's region is the one the app signs leases for", context do
+    assert context.clear["DERPEX_GENTILITY_REGION_ID"] ==
+             context.app["clear"]["OVERLAY_DERP_REGION_ID"]
+  end
+
+  test "the relay calls an app host over https", context do
+    assert "https://" <> host = context.clear["DERPEX_GENTILITY_URL"]
+    assert host == "core.staging.6net.io"
+  end
+
+  test "the relay trusts the key the app signs with", context do
+    assert [key_id, public] = String.split(context.clear["DERPEX_GENTILITY_VERIFY_KEYS"], ":")
+    assert key_id == context.app["clear"]["OVERLAY_DERP_SIGNING_KEY_ID"]
+    assert {:ok, <<_::256>>} = Base.decode64(public)
+  end
+
+  test "the relay's bearer and the app's are one value, as the operations tokens are",
+       %{kamal: kamal} = context do
+    instance = context.clear["DERPEX_GENTILITY_INSTANCE_ID"]
+    lines = String.split(kamal, "\n")
+
+    assert ~s(OVERLAY_DERP_SECRET="#{instance}=$OVERLAY_DERP_BEARER") in lines
+    assert "DERPEX_GENTILITY_TOKEN=$OVERLAY_DERP_BEARER" in lines
+    assert "DERPEX_OPERATIONS_TOKEN=$OVERLAY_DERP_OPERATIONS_TOKEN" in lines
+  end
+
+  test "each secret the relay and the plane read is passed to them", context do
+    assert context.secret == ~w(DERPEX_GENTILITY_TOKEN DERPEX_OPERATIONS_TOKEN)
+
+    assert ~w(OVERLAY_DERP_SECRET OVERLAY_DERP_SIGNING_KEY OVERLAY_DERP_OPERATIONS_TOKEN) --
+             context.app["secret"] == []
+  end
+
+  defp names(%{clear: clear, secret: secret}), do: Map.keys(clear) ++ secret
+end

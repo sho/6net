@@ -124,14 +124,14 @@ defmodule Sixnet.LedgerTest do
         AfterCommit.transact(fn ->
           {:ok, _} = add(ctx, [1, 2])
           {:ok, _} = add(ctx, [3])
-          refute_received {:sixnet_event, _}
+          refute_received {:resource_changed, _}
           {:ok, :done}
         end)
 
-      assert_received {:sixnet_event, %Events{} = event}
-      refute_received {:sixnet_event, _}
+      assert_received {:resource_changed, %Events{} = event}
+      refute_received {:resource_changed, _}
 
-      assert event.network_id == ctx.org
+      assert event.organization_id == ctx.org
       assert event.table == "test_counter_events"
       assert event.operation == "insert"
       assert event.id == ctx.counter
@@ -141,7 +141,7 @@ defmodule Sixnet.LedgerTest do
     test "broadcast: false sends nothing", ctx do
       :ok = Events.subscribe(ctx.org)
       assert {:ok, _events} = add(ctx, [1], nil, broadcast: false)
-      refute_received {:sixnet_event, _}
+      refute_received {:resource_changed, _}
     end
   end
 

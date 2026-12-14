@@ -1,0 +1,737 @@
+defmodule Sixnet.Overlay.Render do
+  @moduledoc """
+  The two documents the overlay is made of, rendered from facts already loaded.
+
+  `world_for/6` is what the head serves a node (master §2.4) and `config_for/6`
+  is what the node pulls for itself (master §2.5). Both are **pure**: they
+  issue no query, read no application config, and take no clock of their own.
+  Everything they need arrives in their arguments, which is what makes a World
+  reproducible from a set of rows and testable with plain structs.
+
+  Every key in both documents is a **string**. The rendered map is stored as
+  JSON and compared byte-for-byte against the previous revision to decide
+  whether a revision is worth writing at all, so it may not depend on the
+  ordering of atom keys.
+
+  ## The arguments are the loaded facts, not the answer
+
+  `grants`, `services` and `reach_grants` are the rows this render needs —
+  this node's, and the far end of every path it touches. Each renderer selects
+  what its own document wants out of them: `addresses`, `names` and the config's
+  `grants` are this node's rows, while a filter's two ends, every service's
+  `address` and the config's `egress.via` are read out of the same lists by node
+  and organization. `Sixnet.Overlay.RenderWorker` therefore loads one set of
+  inputs and renders both documents from it, and a caller cannot hand the two
+  renderers facts that disagree.
+
+  Rows must arrive preloaded: a `NodeGrant`'s `:organization` (for its slug and
+  its `/64`) and a `NodeService`'s `:organization` (for its slug, and for the
+  `/64` the config orders its services by). An address is never stored — it is
+  the organization's prefix plus the grant's `host_index`, rendered here through
+  `Sixnet.Overlay.Prefix.address/2` and nowhere else.
+
+  A row this render needs and was not handed is a **loader that did not load
+  it**, and it raises: `fetch_grant!/3` and `fetch_service!/2` name the
+  endpoint that is missing and nothing else. That is a different thing entirely
+  from a row that is present and dead, which renders nothing.
+
+  ## Filters, and the two gates on them
+
+  **Every edge comes from `reach_grants` and from nothing else** (design §8:
+  the renderer has no implicit edges). That is a rule about what may ADD a
+  path, not about which tables are read — `filters_for/1` also reads
+  `node_grants` for the two addresses an edge runs between and `node_services`
+  for the port and the status. Two gates close over the rows it reads:
+
+    * **approval** — a service is rendered only while its status is `approved`.
+      A path pointing at a still-`declared` listener renders nothing, which is
+      why `Sixnet.Overlay.ReachGrants.grant/2` happily accepts a declared
+      service: approval is what the renderer waits for, not what opening a path
+      waits for.
+    * **liveness** — a path is rendered only while it is `:active` *and* its
+      `expires_at` has not passed. The expiry sweeper is S5's, so until it
+      lands a lapsed path keeps an `:active` row; the clock is what keeps it out
+      of a filter either way. `Sixnet.Overlay.ReachGrants.active_for_org/2`
+      applies the same predicate in SQL when the worker loads, and the renderer
+      applies it again on the rows it was handed — a row is only as fresh as
+      the job that last swept it.
+
+  An endpoint whose grant is `:inactive` renders no edge for the same reason
+  `Sixnet.Overlay.Grants.deactivate/3` gives: a deactivated grant leaves no
+  address to render the path from.
+
+  ### The service is the authority on its own organization
+
+  `reach_grants.organization_id` is **copied** from the service the path points
+  at (`Sixnet.Overlay.ReachGrants.grant/2` reads it off the row), so both
+  ends of an edge are looked up under `service.organization_id` and never under
+  the path's own copy of it. A path whose copy disagrees with its service is a
+  replicated column that has drifted from its source — corruption, not a
+  policy — so it renders nothing and **raises**, naming the path. Rendering it
+  under the path's own organization would draw a filter in a tenant the
+  listener does not live in, which is exactly the leak a node holding grants in
+  two organizations would exploit. `reach_grants_service_org_fkey` is the
+  database saying the same thing one layer down; this is the renderer refusing
+  to paper over a row that somehow got past it.
+
+  ### Both directions, always
+
+  Master §2.4's example lists a rule whose `src` is the node's own address, so a
+  World carries the rules where its node is the **source**. A Tailscale client
+  enforces its packet filter on **inbound** traffic, so a World must also carry
+  the rules where its node is the **destination**, or default-deny is enforced
+  nowhere. `world_for/6` renders the union: every path where the node is the
+  grantee, plus every path whose service lives on the node.
+
+  ### The platform's own edges are rows like any other
+
+  Design §8's three platform edges — every node → the gateway on 443, the
+  gateway → every approved service in the organization on its declared port,
+  the gateway → every node's `api` port — are persisted `platform_default`
+  grants written by `Sixnet.Overlay.Grants.derive_platform_defaults/3`, not
+  a special case in here. Re-confirmed against design §8 while writing this:
+  "every approved service" is **every kind**, `db` and `egress` included, so
+  the gateway holds a path to a customer's database listener and to their
+  egress relay as soon as either is approved. That is as designed — the
+  gateway is the mothership's one door onto the overlay and `Sixnet.DB` and
+  the relay's own admit call are the second boundary in front of each (design
+  §8 invariant 5) — and it is written down here because it is the edge a
+  reviewer is most likely to read as an accident.
+
+  ## `services` is what a node hosts; `leasable` is what the gateway may reach
+
+  Two lists, and the separation is the point. `services` means *this node's own
+  listeners* in every document, exactly as v1 meant it. `leasable` is the
+  gateway's directory: every approved service on the far end of a live path it
+  holds as grantee, which is the same set `world_for/6` renders as the filters
+  it may open. The gateway's lease API resolves a `node_service_id` to an
+  address and a port (`node/internal/gateway/lease.go`), and a document naming
+  only the gateway's own listener resolves every other node to a 404 — which is
+  what S4's Task 7 found, and why the fix is here rather than in Go.
+
+  Merging the two would have been shorter and is the thing not to do. The lease
+  surface would then be *whatever `services` happens to contain*, so a renderer
+  bug that over-populated a node's own list would widen what a lease authorises;
+  and the gateway's own listener, which is in `services` and must never be
+  leasable, would need an exception rather than simply not being in the other
+  list. Two lists means the Go side reads `leasable` and only `leasable`, and
+  nothing a bug does to `services` can be leased.
+
+  `leasable` is `[]` for every node that is not the gateway. Every other node
+  dials by the addresses its World's filters and its DNS answers already carry.
+  `gateway?/2` is the test — an approved listener of kind `gateway` on this
+  node — because the kind is the identity (design §8).
+
+  Four conditions gate an entry, and `leasable?/4` takes them in that order: the
+  path is live, the service is approved, the node hosting it is `:active`, and
+  both ends hold an active grant in its organization. The first, second and
+  fourth are `edge/3`'s, so the directory cannot name what the filters would
+  drop. The third is redundant against a database nothing has broken — a revoked
+  node's grants and services go with it in one transaction — and it is here
+  because this list is the one that authorises a connection.
+
+  Entries in both lists have the same shape, including `address`: the HOST's
+  address in the service's organization, a node's own in `services` and the far
+  node's in `leasable`. That is what a lease dials; `grants[]` answers a
+  different question and only ever about this node. It is a field the pinned Go
+  decoder already knows (`config.Service.Address`), so one struct decodes both
+  lists — and an empty address there is `ErrNotReachable`, which is what a
+  half-rendered document should be.
+
+  ## Sixnet owns the node's name, and the head is told what it is
+
+  A node's fully-qualified overlay name is composed **here**, out of the
+  label on its grant, the organization's slug and `opts.base_domain`, and it
+  is carried on every `names[]` entry as `fqdn` — `<label>.<slug>.<base>.`,
+  trailing dot and all. The World carries `base_domain` at the top level too,
+  because the head needs the name space itself to build the search domains it
+  hands a client, and deriving it back out of an `fqdn` would be a second
+  answer to what the base domain is.
+
+  The alternative was the head composing the name from its own
+  `dns.base_domain`, which is what the fork did: one identity owned by two
+  systems, agreeing only for as long as two configurations happen to match. A
+  node's name is a fact about the grant it is named by, so it is rendered
+  beside the address that grant gives it and the head is a consumer of both.
+
+  Label and slug are rendered exactly as stored — each is already lowercase by
+  its own constraint — so a name in a document is the one a query for those
+  rows would predict.
+
+  ## Peers are derived, not listed
+
+  Master §2.4 carries no `peers` array. The head derives the visible peer set
+  from `filters` — every address appearing as `src` or `dst`, minus the node's
+  own — and reads each peer's own World for its addresses and names. Nothing
+  peer-shaped is added here.
+
+  ## Ordering is part of the contract
+
+  Organizations come out in prefix-index order everywhere they appear — the
+  World's `addresses`, `names` and `dns`, and the config's `grants` and
+  `services`. Not string order: `…:10::` sorts before `…:2::` as text and that
+  is not the order an operator reading two organizations expects, and not slug
+  order either, or one document would carry two. Filters are collapsed per
+  `{src, dst}` with a sorted, deduped `ports` list and then sorted by
+  `{src, dst, ports}`; services by `{organization prefix index, port, id}`. Two
+  renders of one set of facts are therefore the same bytes, and a revision is
+  written only when something really moved.
+  """
+
+  alias Sixnet.Overlay.Egress.Allowlist
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.OrgEgress
+  alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.ReachGrant
+
+  @renderer_version 1
+
+  @doc """
+  The version of the document shapes this module renders.
+
+  It is a property of the renderer rather than of a row, which is why
+  `Sixnet.Overlay.Render.Store` takes it as an argument instead of reaching
+  for it: a rebuild of an old revision is stamped with the version that wrote
+  it.
+  """
+  @spec renderer_version() :: pos_integer()
+  def renderer_version, do: @renderer_version
+
+  @doc """
+  The World document the head serves for this node — master §2.4, v1.
+
+  `opts` carries what the renderer may not read for itself:
+
+    * `:revision` — the number `Sixnet.Overlay.Render.Store` allocated;
+    * `:platform_hostname` and `:gateway_addresses` — the `dns` records. The
+      hostname is one string; the addresses are a map from organization id to
+      that organization's gateway address, and it must carry every organization
+      this node holds a live grant in. One missing is a loader that did not
+      load it, and raises.
+    * `:base_domain` — the overlay's own name space. It is what every
+      `names[]` entry is qualified under and what the document carries at the
+      top level; see the moduledoc for why Sixnet composes the name rather
+      than the head.
+    * `:public_records` — `{name, ipv6_address}` pairs mirroring the public
+      DNS for names under the base domain; see "Public records" below.
+    * `:derp_map` — rendered verbatim, it is configuration;
+    * `:now` — the clock the liveness gate is judged against.
+
+  `org_egress` is not read. It is in the signature so the worker holds one
+  input tuple for both documents: an egress path is an ordinary reach grant
+  with basis `org_egress_selection`, so it is already in `reach_grants`, and
+  the World carries no egress material of its own.
+
+  ## One name, one record per organization
+
+  `dns` carries **one record per live grant this node holds**: the same
+  platform hostname, resolving to a different gateway in each organization's
+  own `/64`. Several answers for one name is the point rather than a
+  duplication — `tsnode`'s `SourceFor` (`node/internal/tsnode/addr.go`) picks
+  the source address by the DESTINATION's `/64` and has no fallback, so each
+  answer is dialled from the address of the organization it belongs to, and the
+  gateway's filter admits it. A single record would send every dial out of one
+  tenant's `/64` and the other tenant's gateway would drop it.
+
+  The record has a **name and an address and no type** (design §13): the pinned
+  client ignores an extra record whose type is non-empty, and the fork's
+  `Type string` field is `json:",omitempty"`, so the absent key decodes to `""`.
+  The v0 fork emitted `"AAAA"` here and the records were silently dropped.
+
+  ## Public records
+
+  A joined node routes the whole base domain to 6net's resolver, so a public
+  name under it — the 6net.io website — would not resolve there at all.
+  `:public_records` mirrors those names: each is rendered once per World, after
+  the platform records, with the same name-and-address shape. They are AAAA
+  only by design, and a name outside the base domain would never be asked of
+  6net's resolver, so either is a misconfiguration and raises.
+
+  ## A computer's own node
+
+  `"computer"` is `true` on the World of a computer's own node
+  (`Sixnet.Overlay.ComputerNodes`, passed as `:computer`) and absent from
+  every other. Head refuses any other node on a session that came through the
+  computer listener.
+  """
+  @spec world_for(
+          Node.t(),
+          [NodeGrant.t()],
+          [NodeService.t()],
+          [ReachGrant.t()],
+          OrgEgress.t() | nil,
+          map()
+        ) :: map()
+  def world_for(%Node{} = node, grants, services, reach_grants, _org_egress, opts) do
+    own = own_grants(grants, node.id)
+    services_by_id = by_id(services)
+
+    %{
+      "renderer_version" => @renderer_version,
+      "revision" => opts.revision,
+      "head_node_id" => node.head_node_id,
+      "base_domain" => opts.base_domain,
+      "addresses" => Enum.map(own, &address/1),
+      "names" => Enum.map(own, &name(&1, opts.base_domain)),
+      "dns" =>
+        Enum.map(
+          own,
+          &%{
+            "name" => opts.platform_hostname,
+            "addr" => fetch_gateway!(opts.gateway_addresses, &1.organization_id)
+          }
+        ) ++ Enum.map(opts.public_records, &public_record!(&1, opts.base_domain)),
+      "filters" =>
+        filters_for(%{
+          reach_grants: Enum.filter(reach_grants, &touches?(&1, node.id, services_by_id)),
+          grants: grants,
+          services: services,
+          now: opts.now
+        }),
+      "derp_map" => opts.derp_map
+    }
+    |> computer(opts.computer)
+  end
+
+  # Written only when true: a `false` on every World would move every World.
+  defp computer(world, true), do: Map.put(world, "computer", true)
+  defp computer(world, false), do: world
+
+  @doc """
+  The config document the node pulls for itself — master §2.5, v1.
+
+  `opts` carries `:revision`, `:capver_floor` (`Sixnet.Overlay.Capver.floor/0`,
+  passed rather than read so this stays pure), `:now` — the same clock the
+  World's liveness gate is judged against — `:gateway`, a map of `:address`,
+  `:port` and `:ca_pem`, the last of which is S4's internal CA and is `nil`
+  until it lands, `:update`, a map of `:latest_version`, `:min_version` and
+  `:manifest_url` — and `:nodes`, the nodes hosting the services this render was
+  handed. Those are loaded rows rather than configuration, and they travel in
+  `opts` for the reason `:gateway_addresses` does in `world_for/6`: one document
+  reads them, and widening both signatures for one of them would put a list in
+  the World's arguments that the World never looks at.
+
+  ## `services` is this node's own; `leasable` is the gateway's directory
+
+  See the moduledoc. `services` is what this node hosts, in every document, and
+  every entry carries the `address` its host listens on; an approved `vmrunner`
+  entry, and no other, also carries `"forwardable": true`, the one listener the
+  node's connector may hand to a local socket (T-642 D3, N-4). `leasable` is the far
+  end of every live path the GATEWAY holds as grantee — what its lease API may
+  resolve — and `[]` in every other node's document. `opts.nodes` is the rows
+  the third of `leasable?/4`'s four conditions is read from, and a service whose
+  node was not loaded raises like any other missing row.
+
+  ## The World is the authority, and this document never argues with it
+
+  `org_egress` is the organization's policy — which relay it selected, and what
+  the relay's preflight will show — and `reach_grants` is what says **this
+  node** may use it. `"egress"` is rendered only where this node holds a live
+  `org_egress_selection` path to the selected service, which is the same row
+  `world_for/6` turns into the filter that carries the traffic. So the config
+  never advertises a relay the filter would drop: a node told about an egress
+  it may not reach spends its requests on a connection the destination's
+  packet filter discards, and reports a network fault for a policy decision.
+
+  The relay carries two allow lists, both drawn from the org's `allowed_hosts`
+  and neither the whole of it. `preflight_allow` is the hostnames and wildcards,
+  and is UX only — the node's local preflight proxy uses it to refuse a doomed
+  request fast and legibly in the sandbox (§10), while the relay's admit call
+  stays the sole authority. `literal_allow` is the IP-literal entries, and is
+  NOT UX: design §6 refuses an IP-literal CONNECT target unless it was
+  allowlisted *as a literal*, so the relay reads this list to know which
+  literals it may dial at all — without it every allowlisted IP the org wrote is
+  silently refused. `Allowlist.literal?/1` draws the line between the two.
+
+  `"egress" => nil` is a **refusal and not a default** — an organization that
+  has selected no relay has no egress, and does not fall back to the
+  mothership. It is `nil` for a missing `org_egress`, a row selecting nothing,
+  a relay that is not approved, a relay whose own grant is no longer active, a
+  node holding no path to it, and the node that **hosts** the selected relay: a
+  relay does not exit through itself.
+
+  Every key is present even where its value is `nil`. The node decodes against
+  `renderer_version`, and a missing key is indistinguishable from a renderer
+  that broke.
+  """
+  @spec config_for(
+          Node.t(),
+          [NodeGrant.t()],
+          [NodeService.t()],
+          [ReachGrant.t()],
+          OrgEgress.t() | nil,
+          map()
+        ) :: map()
+  def config_for(%Node{} = node, grants, services, reach_grants, org_egress, opts) do
+    grants_by_place = by_place(grants)
+
+    %{
+      "renderer_version" => @renderer_version,
+      "revision" => opts.revision,
+      "capver_floor" => opts.capver_floor,
+      "node_id" => node.id,
+      "grants" =>
+        Enum.map(
+          own_grants(grants, node.id),
+          &%{
+            "org" => &1.organization.slug,
+            "org_id" => &1.organization_id,
+            "address" => address(&1),
+            "label" => &1.dns_label
+          }
+        ),
+      "services" => own_services(services, grants_by_place, node.id),
+      "leasable" => leasable(node, services, grants_by_place, reach_grants, opts),
+      "egress" =>
+        egress(node, grants_by_place, by_id(services), reach_grants, org_egress, opts.now),
+      "gateway" => %{
+        "address" => opts.gateway.address,
+        "port" => opts.gateway.port,
+        "ca_pem" => opts.gateway.ca_pem
+      },
+      "update" => %{
+        "latest_version" => opts.update.latest_version,
+        "min_version" => opts.update.min_version,
+        "manifest_url" => opts.update.manifest_url,
+        "checksums" => opts.update.checksums
+      }
+    }
+    |> then(fn config ->
+      if opts[:origin], do: Map.put(config, "origin", opts.origin), else: config
+    end)
+  end
+
+  @doc """
+  The single filter builder: reach grants in, master §2.4 `filters` out.
+
+  There is one of these and every caller uses it — `world_for/6` for the
+  document, and S9's `net_check` and isolation ratchet for the question "which
+  paths exist right now", which must be answered by the code that renders them
+  or it is answering about a different network.
+
+  The input is one map so the function stays self-contained: `:reach_grants`
+  are the paths to consider, `:grants` and `:services` the rows their two ends
+  and their ports are read from, `:now` the clock the liveness gate uses. See
+  the moduledoc for the two gates and for why an absent grant raises where an
+  inactive one renders nothing.
+  """
+  @spec filters_for(%{
+          reach_grants: [ReachGrant.t()],
+          grants: [NodeGrant.t()],
+          services: [NodeService.t()],
+          now: DateTime.t()
+        }) :: [map()]
+  def filters_for(%{reach_grants: reach_grants, grants: grants, services: services, now: now}) do
+    grants_by_place = by_place(grants)
+    services_by_id = by_id(services)
+
+    reach_grants
+    |> Enum.filter(&live?(&1, now))
+    |> Enum.flat_map(&edge(&1, grants_by_place, services_by_id))
+    |> collapse()
+  end
+
+  # Both halves of Reading 1's union, asked of one path.
+  defp touches?(%ReachGrant{} = reach, node_id, services_by_id) do
+    reach.grantee_node_id == node_id or
+      fetch_service!(services_by_id, reach.service_id).node_id == node_id
+  end
+
+  # Status and the clock. A missing `expires_at` is only ever one of
+  # `ReachGrant.unbounded_bases/0`, which are bounded by grants and services
+  # rather than by time — `reach_grants_expiry_unless_unbounded` says so in the
+  # database, and naming the bases here means a row that got past it renders
+  # nothing instead of living forever.
+  defp live?(%ReachGrant{status: :active, basis: basis, expires_at: nil}, _now),
+    do: basis in ReachGrant.unbounded_bases()
+
+  defp live?(%ReachGrant{status: :active, expires_at: %DateTime{} = expires_at}, now),
+    do: DateTime.compare(expires_at, now) == :gt
+
+  defp live?(%ReachGrant{}, _now), do: false
+
+  # One path, as zero or one `{src, dst, port}`. Both ends are looked up in the
+  # SERVICE's organization — see the moduledoc: the path's own copy of it is a
+  # replication of that one, and a copy that disagrees is corruption.
+  defp edge(%ReachGrant{} = reach, grants_by_place, services_by_id) do
+    service = fetch_service!(services_by_id, reach.service_id)
+
+    if reach.organization_id != service.organization_id do
+      raise "overlay render: reach grant #{reach.id} names org #{reach.organization_id}, " <>
+              "its service names org #{service.organization_id}"
+    end
+
+    src = fetch_grant!(grants_by_place, reach.grantee_node_id, service.organization_id)
+    dst = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
+
+    if service.status == :approved and src.status == :active and dst.status == :active do
+      [{"#{address(src)}/128", "#{address(dst)}/128", service.port}]
+    else
+      []
+    end
+  end
+
+  defp collapse(edges) do
+    edges
+    |> Enum.group_by(fn {src, dst, _port} -> {src, dst} end, fn {_src, _dst, port} -> port end)
+    |> Enum.map(fn {{src, dst}, ports} ->
+      %{"src" => src, "dst" => dst, "ports" => ports |> Enum.uniq() |> Enum.sort()}
+    end)
+    |> Enum.sort_by(&{&1["src"], &1["dst"], &1["ports"]})
+  end
+
+  # This node's live places, in organization prefix order — the order both
+  # documents list a node's organizations in.
+  defp own_grants(grants, node_id) do
+    grants
+    |> Enum.filter(&(&1.node_id == node_id and &1.status == :active))
+    |> Enum.sort_by(&org_index(&1.organization))
+  end
+
+  # Declared and approved, never removed: the node has to know what it
+  # advertised, and it may not serve what was withdrawn. And only where its
+  # grant in that organization is still live, for the reason `edge/3` drops an
+  # inactive endpoint: a deactivated grant leaves no address to serve on.
+  defp own_services(services, grants_by_place, node_id) do
+    services
+    |> Enum.filter(&(&1.node_id == node_id and &1.status != :removed))
+    |> Enum.filter(
+      &(fetch_grant!(grants_by_place, node_id, &1.organization_id).status == :active)
+    )
+    |> Enum.sort_by(&{org_index(&1.organization), &1.port, &1.id})
+    |> Enum.map(&own_service(&1, grants_by_place))
+  end
+
+  # A runner's door is the one listener a node's connector may hand to a local
+  # socket (`connector serve --forward`, T-642 D3 N-4), and the document says
+  # so on that entry alone, once it is approved: `"forwardable": true`, written
+  # only where it is true, so every other node's document stays as it was and a connector reads
+  # an absent key as false. Never on `leasable`, which is the gateway's
+  # directory and not a node's own listeners.
+  defp own_service(%NodeService{kind: :vmrunner, status: :approved} = service, grants_by_place),
+    do: Map.put(service(service, grants_by_place), "forwardable", true)
+
+  defp own_service(%NodeService{} = service, grants_by_place),
+    do: service(service, grants_by_place)
+
+  # The far end of every path this node holds as grantee, for the one node that
+  # is the platform's door — and `[]` for every other node. See the moduledoc:
+  # a lease resolves a service id, and only a document that carries the service
+  # can resolve it.
+  defp leasable(%Node{} = node, services, grants_by_place, reach_grants, opts) do
+    if gateway?(services, node.id) do
+      services_by_id = by_id(services)
+      nodes_by_id = by_id(opts.nodes)
+
+      reach_grants
+      |> Enum.filter(&(&1.grantee_node_id == node.id and live?(&1, opts.now)))
+      |> Enum.map(&fetch_service!(services_by_id, &1.service_id))
+      |> Enum.filter(&leasable?(&1, node.id, grants_by_place, nodes_by_id))
+      |> Enum.sort_by(&{org_index(&1.organization), &1.port, &1.id})
+      |> Enum.map(&service(&1, grants_by_place))
+    else
+      []
+    end
+  end
+
+  # What makes a node the platform's door is that it hosts an approved listener
+  # of kind `gateway` — the kind IS the identity
+  # (`Sixnet.Overlay.Grants.gateway_service/1` asks the same question of the
+  # database, and asks the machine's tenancy on top of it).
+  defp gateway?(services, node_id) do
+    Enum.any?(
+      services,
+      &(&1.node_id == node_id and &1.kind == :gateway and &1.status == :approved)
+    )
+  end
+
+  # `edge/3`'s three conditions, asked of a path this node holds — the listener
+  # is approved and both ends still have an address to be reached at — and the
+  # host's own liveness on top of them. A revoked node's grants are deactivated
+  # and its services removed in the same transaction
+  # (`Sixnet.Overlay.Nodes.revoke/3`), so the fourth condition can only
+  # disagree with the other three where something has gone wrong; a lease is
+  # what this list authorises, and it is the list to be paranoid on.
+  defp leasable?(%NodeService{} = service, node_id, grants_by_place, nodes_by_id) do
+    service.status == :approved and
+      fetch_node!(nodes_by_id, service.node_id).status == :active and
+      fetch_grant!(grants_by_place, service.node_id, service.organization_id).status == :active and
+      fetch_grant!(grants_by_place, node_id, service.organization_id).status == :active
+  end
+
+  # One service, as both lists spell it. `address` is the HOST's address in the
+  # service's organization — its own for a node's own listener — because that
+  # is what a lease dials; the node's `grants[]` answer a different question and
+  # only about itself.
+  defp service(%NodeService{} = service, grants_by_place) do
+    %{
+      "id" => service.id,
+      "kind" => to_string(service.kind),
+      "org" => service.organization.slug,
+      "port" => service.port,
+      "state" => to_string(service.status),
+      "address" =>
+        address(fetch_grant!(grants_by_place, service.node_id, service.organization_id))
+    }
+  end
+
+  defp egress(_node, _grants_by_place, _services_by_id, _reach_grants, nil, _now), do: nil
+
+  defp egress(
+         _node,
+         _grants_by_place,
+         _services_by_id,
+         _reach_grants,
+         %OrgEgress{selected_service_id: nil},
+         _now
+       ),
+       do: nil
+
+  defp egress(
+         %Node{} = node,
+         grants_by_place,
+         services_by_id,
+         reach_grants,
+         %OrgEgress{} = org_egress,
+         now
+       ) do
+    service = fetch_service!(services_by_id, org_egress.selected_service_id)
+    grant = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
+
+    cond do
+      service.node_id == node.id -> nil
+      service.status != :approved -> nil
+      grant.status != :active -> nil
+      not selects?(reach_grants, node.id, org_egress.selected_service_id, now) -> nil
+      true -> relay(service, grant, org_egress)
+    end
+  end
+
+  # The org's allowlist, split by `Allowlist.literal?/1` into the two lists the
+  # node reads differently. `preflight_allow` is the hostnames and wildcards and
+  # is display/preflight only; `literal_allow` is the IP-literal entries and is
+  # the permission the relay's `CheckTarget` reads to dial a literal at all
+  # (design §6, Task 2's amendment). Order within each list is the org's own, so
+  # two renders of one allowlist are the same bytes.
+  defp relay(%NodeService{} = service, %NodeGrant{} = grant, %OrgEgress{} = org_egress) do
+    {literal_allow, preflight_allow} =
+      Enum.split_with(org_egress.allowed_hosts, &Allowlist.literal?/1)
+
+    %{
+      "org" => service.organization.slug,
+      "via" => address(grant),
+      "port" => service.port,
+      "preflight_allow" => preflight_allow,
+      "literal_allow" => literal_allow
+    }
+  end
+
+  # The one path that carries an organization's egress, held by THIS node: the
+  # same row `world_for/6` turns into the filter the relay's packets travel on.
+  defp selects?(reach_grants, node_id, service_id, now) do
+    Enum.any?(reach_grants, fn %ReachGrant{} = reach ->
+      reach.grantee_node_id == node_id and
+        reach.service_id == service_id and
+        reach.basis == :org_egress_selection and
+        live?(reach, now)
+    end)
+  end
+
+  @doc """
+  The address a grant names, as both documents render it.
+
+  The organization's `/64` plus the grant's host index, as a string. Public
+  because the moduledoc's claim — an address is rendered *here and nowhere
+  else* — has to survive its first caller outside a document:
+  `Sixnet.Overlay.RenderWorker` builds `opts.gateway_addresses` out of the
+  gateway's own grant, and a second `:inet.ntoa/1` there would be a second
+  answer to what a grant's address is.
+
+  The grant's `:organization` must be loaded, and the error tuple
+  `Prefix.address/2` answers a bad index with is not a value to render.
+  """
+  @spec address(NodeGrant.t()) :: String.t()
+  def address(%NodeGrant{organization: organization, host_index: host_index}) do
+    %Postgrex.INET{address: address} = Prefix.address(organization.overlay_prefix, host_index)
+    address |> :inet.ntoa() |> to_string()
+  end
+
+  # One place, as the name it answers to. `fqdn` is `hostname/2` with the
+  # trailing dot a DNS record carries.
+  defp name(%NodeGrant{} = grant, base_domain) do
+    %{
+      "org" => grant.organization.slug,
+      "label" => grant.dns_label,
+      "fqdn" => hostname(grant, base_domain) <> "."
+    }
+  end
+
+  @doc """
+  The name a grant answers to, `<label>.<slug>.<base_domain>`, with no trailing
+  dot: what a person types after `ssh`.
+
+  Composed HERE and nowhere else — see the moduledoc — from the label and slug
+  exactly as they are stored, both of which are already lowercase by their own
+  constraints. The grant's `organization` must be loaded.
+  """
+  @spec hostname(NodeGrant.t(), String.t()) :: String.t()
+  def hostname(%NodeGrant{} = grant, base_domain),
+    do: "#{grant.dns_label}.#{grant.organization.slug}.#{base_domain}"
+
+  defp org_index(%{overlay_prefix: overlay_prefix}) do
+    {:ok, index} = Prefix.index_of(overlay_prefix)
+    index
+  end
+
+  defp by_id(rows), do: Map.new(rows, &{&1.id, &1})
+
+  # A grant is looked up by the PAIR — a node holds one grant per organization
+  # and its address is the organization's, so `node_id` alone is not a key.
+  defp by_place(grants), do: Map.new(grants, &{{&1.node_id, &1.organization_id}, &1})
+
+  # The three "the loader did not load it" raises. Each names the endpoint it
+  # was asked for and nothing else: a `Map.fetch!` here inspects the whole map,
+  # which on these maps is every organization's prefix and every service's row
+  # in one line nobody can read.
+  defp fetch_grant!(grants_by_place, node_id, org_id) do
+    case Map.fetch(grants_by_place, {node_id, org_id}) do
+      {:ok, grant} -> grant
+      :error -> raise "overlay render: no grant loaded for node #{node_id} in org #{org_id}"
+    end
+  end
+
+  defp fetch_node!(nodes_by_id, node_id) do
+    case Map.fetch(nodes_by_id, node_id) do
+      {:ok, node} -> node
+      :error -> raise "overlay render: no node loaded for #{node_id}"
+    end
+  end
+
+  defp fetch_service!(services_by_id, service_id) do
+    case Map.fetch(services_by_id, service_id) do
+      {:ok, service} -> service
+      :error -> raise "overlay render: no service loaded for #{service_id}"
+    end
+  end
+
+  defp public_record!({name, addr}, base_domain) do
+    unless match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(addr))) do
+      raise "overlay render: public record #{name} has a non-IPv6 address #{inspect(addr)}"
+    end
+
+    unless name == base_domain or String.ends_with?(name, "." <> base_domain) do
+      raise "overlay render: public record #{name} is outside the base domain #{base_domain}"
+    end
+
+    %{"name" => name, "addr" => addr}
+  end
+
+  defp fetch_gateway!(gateway_addresses, org_id) do
+    case Map.fetch(gateway_addresses, org_id) do
+      {:ok, address} -> address
+      :error -> raise "overlay render: no gateway address loaded for org #{org_id}"
+    end
+  end
+end

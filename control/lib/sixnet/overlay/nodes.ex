@@ -1,0 +1,630 @@
+defmodule Sixnet.Overlay.Nodes do
+  @moduledoc """
+  The only writer of `nodes`, `node_keys`, `runtime_tokens` and
+  `derp_revocations`.
+
+  Every entry point appends to `node_events` and lets the ledger's projection
+  write the rows. Nothing here updates a projection column directly: a repair
+  is `mix ledger.rebuild --ledger overlay_nodes`, never an `UPDATE`.
+
+  ## A rebuild that cannot be written refuses, loudly
+
+  `project/2` re-derives all three tables from the stream, and the stream can
+  name a row the database will not accept: an enrollment or a case runtime that
+  has since been deleted nilifies the token's column but not the event that
+  named it. That is `{:error, changeset}` out of the projection — which rolls
+  the append back, and makes `mix ledger.rebuild` say so — and it is the
+  designed outcome, not a gap. A projection that quietly dropped the reference
+  would leave the row disagreeing with its own stream, which is the one thing
+  a disposable cache may never do. `Sixnet.Overlay.RuntimeToken`'s changeset
+  carries the two `foreign_key_constraint`s that make the refusal a two-tuple.
+  """
+
+  import Ecto.Query
+  require Logger
+
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Connections
+  alias Sixnet.Actor
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay.DerpRevocations
+  alias Sixnet.Overlay.Enrollments
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeKey
+  alias Sixnet.Overlay.NodeReducer
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ResourceChanges
+  alias Sixnet.Overlay.RuntimeToken
+  alias Sixnet.Overlay.NodeSubject
+  alias Sixnet.AfterCommit
+  alias Sixnet.Repo
+
+  @doc """
+  Records a node's enrolment and returns the row the projection wrote.
+
+  `attrs` names the owner (exactly one of `:machine_id`, `:user_id`,
+  `:case_runtime_id`), the node's `:name`, its `:head_node_id` and, when the
+  head's registration callback carried one, its first `:node_key`.
+
+  A node carries no `organization_id` — its tenancy is its grants (design §3)
+  — but the scope enrolling it has one, and the owner must belong to it:
+  `{:error, :subject_not_in_organization}` otherwise, refused before anything
+  is appended (`Sixnet.Overlay.NodeSubject`).
+  """
+  @spec enroll(Actor.t(), map()) :: {:ok, Node.t()} | {:error, term()}
+  def enroll(%Actor{} = actor, attrs) do
+    AfterCommit.transact(fn ->
+      with :ok <- NodeSubject.lock(actor, attrs),
+           :ok <- NodeSubject.in_organization(actor, attrs) do
+        node_id = UUIDv7.generate()
+
+        payload =
+          attrs
+          |> Map.take([:name, :head_node_id, :machine_id, :user_id, :case_runtime_id, :node_key])
+          |> Map.new(fn {key, value} -> {to_string(key), value} end)
+
+        append(actor, node_id, [%{kind: "enrolled", payload: payload}])
+      end
+    end)
+  end
+
+  @doc "Issues the node's bearer credential, recording only its hash."
+  @spec issue_credential(term(), Node.t(), String.t()) :: {:ok, Node.t()} | {:error, term()}
+  def issue_credential(actor, %Node{id: node_id}, credential_hash) do
+    append(actor, node_id, [
+      %{kind: "credential_issued", payload: %{"node_credential_hash" => credential_hash}}
+    ])
+  end
+
+  @doc """
+  Issues a runtime token against a node.
+
+  `attrs` carries `:jti` and, where the token names them, `:enrollment_id` and
+  `:case_runtime_id`. The `runtime_tokens` row is written by the projection,
+  not here.
+  """
+  @spec issue_token(term(), Node.t(), map()) :: {:ok, Node.t()} | {:error, term()}
+  def issue_token(actor, %Node{id: node_id}, attrs) do
+    payload =
+      attrs
+      |> Map.take([:jti, :enrollment_id, :case_runtime_id])
+      |> Map.new(fn {key, value} -> {to_string(key), value} end)
+
+    append(actor, node_id, [%{kind: "token_issued", payload: payload}])
+  end
+
+  @doc """
+  Records the head node id the head has allocated for a node it already
+  enrolled, replacing the one it had.
+
+  This is the head coming round again. It allocates its node id inside its own
+  write transaction and calls back before committing, so a transaction it then
+  abandons leaves Sixnet holding an id no node will ever use — and the
+  retry brings a different one. A World is served BY head node id (master
+  §2.3), so a node still carrying the abandoned one is a node the head cannot
+  look up. `Sixnet.Overlay.EnrollmentFlow.register/1` is what decides that a
+  callback is that retry rather than somebody else holding the pre-auth key,
+  and it is the only caller.
+
+  It appends `enrolled` — the vocabulary in master §2.6 is closed and this is
+  what "the head enrolled this node, again" is called — carrying the node's own
+  name and owner unchanged beside the new id, because
+  `Sixnet.Overlay.NodeReducer` reads all of them off that event and a
+  payload that omitted them would blank the columns. It carries **no**
+  `node_key`: the machine is the same machine and its key interval is still
+  open, and opening a second interval for a key that already has one is what
+  the `node_keys` exclusion constraint exists to refuse.
+
+  A node that is not `:active` is `{:error, :node_not_active}` and nothing is
+  appended, for the reason `Sixnet.Overlay.Grants.grant/3` refuses one an
+  address: revocation is terminal, and a second `enrolled` on a revoked node's
+  stream is the one event that would argue otherwise. The fold absorbs it, so
+  the row would not move — but a stream saying "enrolled" after "revoked" is a
+  stream that has to be read carefully to be believed, and that is the property
+  a disposable projection cannot afford to lose. Read from the row, not from
+  the struct the caller is holding, which may have been read before the
+  revocation landed.
+  """
+  @spec rebind_head(term(), Node.t(), String.t()) :: {:ok, Node.t()} | {:error, term()}
+  def rebind_head(actor, %Node{} = node, head_node_id) when is_binary(head_node_id) do
+    with :ok <- active(node.id) do
+      append(actor, node.id, [
+        %{
+          kind: "enrolled",
+          payload: %{
+            "name" => node.name,
+            "head_node_id" => head_node_id,
+            "machine_id" => node.machine_id,
+            "user_id" => node.user_id,
+            "case_runtime_id" => node.case_runtime_id
+          }
+        }
+      ])
+    end
+  end
+
+  defp active(node_id) do
+    status = Repo.one(from(node in Node, where: node.id == ^node_id, select: node.status))
+
+    if status == :active, do: :ok, else: {:error, :node_not_active}
+  end
+
+  @doc "Renames a node."
+  @spec rename(term(), Node.t(), String.t()) :: {:ok, Node.t()} | {:error, term()}
+  def rename(actor, %Node{id: node_id}, name) do
+    append(actor, node_id, [%{kind: "renamed", payload: %{"name" => name}}])
+  end
+
+  @doc """
+  Records a key rotation: closes the previous interval, opens the next.
+
+  The head does not commit a new key until this has been appended (design §4),
+  so this call is on the synchronous path and must not be made asynchronous.
+  """
+  @spec rotate_key(term(), Node.t(), String.t(), String.t()) :: {:ok, Node.t()} | {:error, term()}
+  def rotate_key(actor, %Node{id: node_id}, old_key, new_key) do
+    append(actor, node_id, [
+      %{kind: "key_rotated", payload: %{"old_key" => old_key, "new_key" => new_key}}
+    ])
+  end
+
+  @doc """
+  Revokes a node: the row, every key it holds, every token it holds — and its
+  place in **every organization it had one in**.
+
+  Revocation is terminal and it is terminal everywhere at once. A node that has
+  been taken away has not been taken away from one tenant: it holds no address
+  anywhere afterwards, publishes nothing anywhere, and is the grantee of no
+  path anywhere. So this appends `revoked` to the node's own stream and then
+  deactivates every grant it holds — and `Sixnet.Overlay.Grants.deactivate/3`
+  is what takes each organization's half down, services first and the paths the
+  node held as grantee second. Design §8 invariant 4 — a withdrawn decision
+  takes its paths **in the same transaction** — and a revoked node is the most
+  upstream decision there is.
+
+  **Every** grant, not only the `:active` ones. A path may be opened against an
+  inactive grant — `Sixnet.Overlay.ReachGrants.grant/2` asks whether the
+  grant ROW exists, which is exactly what the composite foreign key enforces —
+  so "no address anywhere" is only true if every grant hears this.
+
+  The grants are walked in `organization_id` order, which is the cheapest way
+  to keep two revocations of two nodes that share two tenants from taking the
+  same two org locks in opposite orders.
+
+  ## Every lock this needs, before the node's own — and the org set it seeds
+
+  **Every organization's locks are taken up front**, in `organization_id` order
+  and in `Sixnet.Overlay.Grants`' inter-ledger order, before the `revoked`
+  append takes the node's subject lock. That is `Sixnet.Overlay`'s moduledoc
+  rule — the node subject lock comes after every org lock — and this is the one
+  call that would otherwise break it: taking `node_events:<id>` first and
+  reaching the four org ledgers afterwards puts a node lock underneath four org
+  locks in a context where every other writer holds the org lock first.
+
+  The org set it locks — `S` — is **the orgs of the node's existing grants
+  (read best-effort, before the locks) plus the orgs of its durable enrollment
+  binding** (`Sixnet.Overlay.Enrollments.organization_ids_for_node/1`, any
+  state). The enrollment half matters because a first registration now defers
+  its grant to `Sixnet.Overlay.GrantWorker`, so a `registered` node may hold
+  **no grant row yet** while a grant into its enrollment's org is in flight:
+  seeding `S` with the enrollment's org means the revoke locks the tenant the
+  worker will grant into, and a zero-grant pending node is still revocable.
+
+  ## Re-read under `node_events` before appending
+
+  Both grant writers hold the node lock through their persisted liveness
+  check. Revocation re-reads its org set under that same lock. If a grant
+  expanded `S`, nothing is appended: the outer transaction releases its locks
+  and retries with a fresh, sorted set, at most three attempts. Nested callers
+  receive a tagged error and must roll back their whole owner transaction.
+  Taking an additional org lock beneath `node_events` would invert the order.
+
+  **Every** grant in `S`, not only the `:active` ones. A path may be opened
+  against an inactive grant — `Sixnet.Overlay.ReachGrants.grant/2` asks
+  whether the grant ROW exists, which the composite foreign key enforces — so
+  "no address anywhere" holds only if every grant in `S` hears this.
+
+  After the commit the node's control socket is told
+  (`Sixnet.Overlay.Connections.node_revoked/1`) and closes 4401 at once,
+  rather than at the node's next connect.
+  """
+  @spec revoke(term(), Node.t(), String.t()) :: {:ok, Node.t()} | {:error, term()}
+  def revoke(actor, %Node{id: node_id}, reason) do
+    if Repo.in_transaction?() do
+      Logger.error(
+        "Nested overlay revocation missing locked org set - node_id: #{node_id}, org_count: 0"
+      )
+
+      {:error, :revocation_locks_required}
+    else
+      revoke_attempt(actor, node_id, reason, 3)
+    end
+  end
+
+  @doc "Revokes inside an owner transaction using only its already-locked organization set."
+  def revoke(actor, %Node{id: node_id}, reason, %MapSet{} = seeded) do
+    true = Repo.in_transaction?()
+
+    with :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
+      case Repo.get!(Node, node_id) do
+        %Node{status: :revoked} = node ->
+          {:ok, node}
+
+        node ->
+          with :ok <- check_revocation_orgs(node_id, seeded),
+               do: revoke_locked(actor, node, reason, seeded)
+      end
+    end
+  end
+
+  defp revoke_attempt(actor, node_id, reason, attempts) do
+    case revoke_transaction(actor, node_id, reason) do
+      {:error, {:revocation_orgs_changed, ^node_id}} when attempts > 1 ->
+        revoke_attempt(actor, node_id, reason, attempts - 1)
+
+      result ->
+        result
+    end
+  end
+
+  defp revoke_transaction(actor, node_id, reason) do
+    AfterCommit.transact(fn ->
+      seeded = MapSet.new(revocation_org_ids(node_id))
+
+      with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
+           :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
+        revoke(actor, Repo.get!(Node, node_id), reason, seeded)
+      end
+    end)
+  end
+
+  @doc "Checks a caller's locked org set under the node lock, without acquiring more locks."
+  def check_revocation_orgs(node_id, seeded) do
+    current = MapSet.new(revocation_org_ids(node_id))
+
+    if MapSet.subset?(current, seeded) do
+      :ok
+    else
+      Logger.error(
+        "Overlay revocation org set changed - node_id: #{node_id}, org_count: #{MapSet.size(current)}"
+      )
+
+      {:error, {:revocation_orgs_changed, node_id}}
+    end
+  end
+
+  defp revoke_locked(actor, node, reason, seeded) do
+    # Render inserts take a foreign-key lock on the node. Take its lock before
+    # the projection updates the row, so render and revoke cannot invert them.
+    Store.lock!(Repo)
+
+    with {:ok, node} <-
+           append(actor, node.id, [%{kind: "revoked", payload: %{"reason" => reason}}]),
+         cascadable = Enum.filter(grants_of(node.id), &MapSet.member?(seeded, &1.organization_id)),
+         :ok <- deactivate_grants(actor, cascadable, "the node was revoked: #{reason}"),
+         {:ok, _removal} <- Store.remove_node(Repo, node.id),
+         {:ok, _job} <- Sixnet.Overlay.HeadRemovalWorker.enqueue(node.id) do
+      :ok = Connections.node_revoked(node.id)
+      {:ok, node}
+    end
+  end
+
+  @doc """
+  Whether this node's control channel is refused because its organization is
+  closed. See `Sixnet.Overlay.node_for_control/2` for which closure
+  counts: a live machine's organization for a machine's node, and every
+  organization it holds a live grant in for any other.
+  """
+  @spec control_closed?(Node.t()) :: boolean()
+  def control_closed?(%Node{} = node) do
+    case machine_closed(node) do
+      nil -> every_place_closed?(node.id)
+      closed? -> closed?
+    end
+  end
+
+  # nil for a node no live machine owns.
+  defp machine_closed(%Node{machine_id: nil}), do: nil
+
+  defp machine_closed(%Node{machine_id: machine_id}) do
+    Repo.one(
+      from(machine in Subject,
+        join: org in Network,
+        on: org.id == machine.organization_id,
+        where: machine.id == ^machine_id and is_nil(machine.removed_at),
+        select: not is_nil(org.closed_at)
+      )
+    )
+  end
+
+  defp every_place_closed?(node_id) do
+    closed =
+      Repo.all(
+        from(grant in NodeGrant,
+          join: org in assoc(grant, :organization),
+          where: grant.node_id == ^node_id and grant.status == :active,
+          select: not is_nil(org.closed_at)
+        )
+      )
+
+    closed != [] and Enum.all?(closed)
+  end
+
+  @doc """
+  The organizations a revoke of this node must lock — the seed `S`
+  `Sixnet.Overlay.Nodes.revoke/3` uses and `Sixnet.Overlay.Revocation`
+  mirrors so a runtime revocation serializes identically.
+
+  The orgs of the node's existing grants, **plus** the orgs of its durable
+  enrollment binding (`Sixnet.Overlay.Enrollments.organization_ids_for_node/1`,
+  any state), de-duplicated. Read best-effort — outside any lock — because it is
+  only the *seed*: `revoke/3` re-reads under `node_events`. If the set grew,
+  it aborts without appending and retries the whole transaction, at most three
+  attempts. A nested caller receives `{:revocation_orgs_changed, node_id}` and
+  must roll back its owner transaction; its locks cannot be released here.
+  No additional org lock is ever acquired beneath the node lock.
+  """
+  @spec revocation_org_ids(Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def revocation_org_ids(node_id) do
+    grant_org_ids =
+      Repo.all(
+        from(grant in NodeGrant,
+          where: grant.node_id == ^node_id,
+          distinct: true,
+          select: grant.organization_id
+        )
+      )
+
+    Enum.uniq(grant_org_ids ++ Enrollments.organization_ids_for_node(node_id))
+  end
+
+  @doc """
+  Whether this node has a place in this organization — `:ok`, or
+  `{:error, :node_not_in_organization}`.
+
+  A node carries no `organization_id` (design §3), so this is the only way to
+  ask which tenants may take a decision about it, and it is what
+  `Sixnet.Overlay.revoke_node/4` asks before it authorizes one.
+
+  The grant ROW, not an active one: a node whose grant here was deactivated
+  last month is still a node this organization has been carrying, and the
+  address it spent is still spent (slots are never recycled). Refusing the
+  revocation of a node whose grant has already ended would leave the one
+  organization that knows about it unable to say so.
+  """
+  @spec granted_in(Node.t(), Network.ref()) :: :ok | {:error, :node_not_in_organization}
+  def granted_in(%Node{id: node_id}, %{id: org_id}) do
+    in_org? =
+      Repo.exists?(
+        from(grant in NodeGrant,
+          where: grant.node_id == ^node_id,
+          where: grant.organization_id == ^org_id
+        )
+      )
+
+    if in_org?, do: :ok, else: {:error, :node_not_in_organization}
+  end
+
+  @doc """
+  Whether this organization may revoke this node — `:ok`, or
+  `{:error, :node_not_in_organization}`.
+
+  The **union** of two bindings, and it supplements `granted_in/2` rather than
+  replacing it: a node is revocable in an organization if it holds a grant row
+  there **or** it has a durable enrollment binding there
+  (`Sixnet.Overlay.Enrollments.organization_ids_for_node/1`, any state).
+
+  Both halves are load-bearing. A grant row with no enrollment in the org is a
+  laptop granted a second address through `Sixnet.Overlay.grant_address/3` —
+  the first half keeps it revocable there. An enrollment binding with no grant
+  row is a node the head registered whose grant is still queued on
+  `Sixnet.Overlay.GrantWorker`, or one whose enrollment was compromised in
+  the pending window (terminal, but the binding is kept) — the second half is
+  what makes such a node revocable at all, so the queued grant is neutralised
+  (`ensure/4` rechecks status under `node_events` and declines `:obsolete`)
+  rather than stranded.
+
+  This is what `Sixnet.Overlay.revoke_node/4` asks before it authorizes a
+  revocation.
+  """
+  @spec revocable_in(Node.t(), Network.ref()) :: :ok | {:error, :node_not_in_organization}
+  def revocable_in(%Node{id: node_id} = node, %{id: org_id} = organization) do
+    case granted_in(node, organization) do
+      :ok ->
+        :ok
+
+      {:error, :node_not_in_organization} ->
+        if org_id in Enrollments.organization_ids_for_node(node_id),
+          do: :ok,
+          else: {:error, :node_not_in_organization}
+    end
+  end
+
+  @doc """
+  The machine's nodes that are still on the network — `status: :active`.
+
+  What `Sixnet.Overlay.enroll_machine/3` asks before it mints: two live
+  nodes for one machine is a mistake, not a feature, and the second one is
+  usually a re-enrolment of a host whose old identity nobody ended. Ordered by
+  insertion so a refusal names them in the order they joined.
+
+  A `:revoked` node is not one of these. Revocation is terminal and the row
+  stays for the record, so a machine coming back after a decommission finds
+  nothing in its way.
+  """
+  @spec active_for_machine(Ecto.UUID.t()) :: [Node.t()]
+  def active_for_machine(machine_id) do
+    Repo.all(
+      from(node in Node,
+        where: node.machine_id == ^machine_id and node.status == :active,
+        order_by: [asc: node.inserted_at, asc: node.id]
+      )
+    )
+  end
+
+  @doc """
+  The person's nodes that are still on the network — `status: :active`.
+
+  What `Sixnet.Overlay.UserGrants.reconcile/1` walks: every machine a
+  person has enrolled from and not had revoked holds a grant in each of the
+  person's live memberships. Ordered by insertion, as `active_for_machine/1`
+  is.
+  """
+  @spec active_for_user(Ecto.UUID.t()) :: [Node.t()]
+  def active_for_user(user_id) do
+    Repo.all(
+      from(node in Node,
+        where: node.user_id == ^user_id and node.status == :active,
+        order_by: [asc: node.inserted_at, asc: node.id]
+      )
+    )
+  end
+
+  @doc """
+  The sprite name of a case node's runtime, or `nil`.
+
+  A case node is owned by an `AgentRun` (`case_runtime_id`), and a build's
+  sprite name lives on that run. Gateway, machine and user nodes carry no
+  `case_runtime_id` and no sprite, so they answer `nil` — as does a case node
+  whose run has no `sprite_name` recorded. The gateway lease path reads this to
+  decide whether to wake a paused sprite before dialling it (spike finding,
+  §16): a case node's sandbox pauses on idle and does not wake on overlay
+  traffic.
+  """
+  @spec sprite_name_for_node(Node.t()) :: String.t() | nil
+  def sprite_name_for_node(%Node{case_runtime_id: nil}), do: nil
+
+  def sprite_name_for_node(%Node{case_runtime_id: run_id}) do
+    Repo.one(from(run in Subject, where: run.id == ^run_id, select: run.label))
+  end
+
+  defp grants_of(node_id) do
+    Repo.all(
+      from(grant in NodeGrant,
+        where: grant.node_id == ^node_id,
+        order_by: [asc: grant.organization_id]
+      )
+    )
+  end
+
+  defp deactivate_grants(actor, grants, reason) do
+    Enum.reduce_while(grants, :ok, fn grant, :ok ->
+      case Grants.deactivate(actor, grant, reason) do
+        {:ok, _grant} -> {:cont, :ok}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  # The render is queued in the SAME transaction as the fact that owes it —
+  # see `Sixnet.Overlay.RenderWorker.enqueue/1`. This node and no other:
+  # its own stream is what carries the `head_node_id` its World is keyed by
+  # and the revocation that ends it, and every cascade a revocation sets off
+  # queues its own from the stream it lands on.
+  defp append(actor, node_id, events) do
+    AfterCommit.transact(fn ->
+      with {:ok, _appended, node} <-
+             Ledger.append_now_projected(Repo, NodeEvent.ledger_spec(), node_id, actor, events),
+           {:ok, _renders} <- RenderWorker.enqueue([node_id]) do
+        ResourceChanges.node_changed(node_id)
+        {:ok, node}
+      end
+    end)
+  end
+
+  @doc false
+  # The projection AND the rebuild. Folds the whole stream and writes the four
+  # tables it describes, so a projection row is always a cache of its stream
+  # and never an independent opinion.
+  @spec project(Ecto.Repo.t(), Ecto.UUID.t()) :: {:ok, Node.t()} | {:error, term()}
+  def project(repo, node_id) do
+    state =
+      NodeEvent.ledger_spec()
+      |> Ledger.stream(node_id, repo)
+      |> NodeReducer.reduce()
+
+    with {:ok, node} <- upsert_node(repo, node_id, state),
+         :ok <- replace_keys(repo, node_id, state.keys),
+         :ok <- replace_tokens(repo, node_id, state.runtime_tokens),
+         :ok <- DerpRevocations.project(repo, node_id, state.keys) do
+      {:ok, node}
+    end
+  end
+
+  defp upsert_node(repo, node_id, state) do
+    attrs = %{
+      name: state.name,
+      head_node_id: state.head_node_id,
+      node_credential_hash: state.node_credential_hash,
+      status: state.status,
+      version: state.version,
+      last_update_failure: state.last_update_failure,
+      machine_id: state.machine_id,
+      user_id: state.user_id,
+      case_runtime_id: state.case_runtime_id
+    }
+
+    # An empty stream folds to `name: nil, status: nil`, and `Node.changeset`
+    # requires both — so rebuilding a subject that has no events is
+    # `{:error, changeset}` by design. A node with nothing said about it is not
+    # a node with default columns.
+    node = repo.get(Node, node_id) || %Node{id: node_id}
+
+    node
+    |> Node.changeset(attrs)
+    |> repo.insert_or_update()
+  end
+
+  # Rewritten wholesale rather than diffed: the stream is the truth, the rows
+  # are the cache, and deleting a cache is not a mutation of a fact. The
+  # EXCLUDE constraint is not deferrable, so the delete must precede the insert.
+  defp replace_keys(repo, node_id, intervals) do
+    repo.delete_all(from(key in NodeKey, where: key.node_id == ^node_id))
+
+    Enum.reduce_while(intervals, :ok, fn interval, :ok ->
+      %NodeKey{}
+      |> NodeKey.changeset(Map.put(interval, :node_id, node_id))
+      |> repo.insert()
+      |> case do
+        {:ok, _key} -> {:cont, :ok}
+        {:error, changeset} -> {:halt, {:error, changeset}}
+      end
+    end)
+  end
+
+  # Reconciled against the stream rather than rewritten wholesale, and that is
+  # the difference between the tokens and the key intervals: a key interval has
+  # no identity of its own, and a token has one the stream chose. `jti` comes
+  # off `token_issued`'s payload and is never generated here, so the same
+  # token is the same row across every reprojection — an id S3's ingress and
+  # any later audit trail may reference, rather than one that changes every
+  # time an unrelated event lands on this node.
+  #
+  # So: upsert on `jti`, and delete only what the stream has stopped naming.
+  defp replace_tokens(repo, node_id, tokens) do
+    named = Enum.map(tokens, & &1.jti)
+
+    repo.delete_all(
+      from(token in RuntimeToken, where: token.node_id == ^node_id and token.jti not in ^named)
+    )
+
+    Enum.reduce_while(tokens, :ok, fn token, :ok ->
+      %RuntimeToken{}
+      |> RuntimeToken.changeset(Map.put(token, :node_id, node_id))
+      |> repo.insert(
+        on_conflict:
+          {:replace, [:enrollment_id, :case_runtime_id, :issued_at, :revoked_at, :updated_at]},
+        conflict_target: :jti
+      )
+      |> case do
+        {:ok, _token} -> {:cont, :ok}
+        {:error, changeset} -> {:halt, {:error, changeset}}
+      end
+    end)
+  end
+end

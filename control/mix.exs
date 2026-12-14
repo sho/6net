@@ -49,7 +49,12 @@ defmodule Sixnet.MixProject do
       {:dns_cluster, "~> 0.2.0"},
       {:bandit, "~> 1.5"},
       {:uuidv7, "~> 1.0"},
-      {:ecto_network, "~> 1.6.0"}
+      {:ecto_network, "~> 1.6.0"},
+      {:oban, "~> 2.0"},
+      {:cloak_ecto, "~> 1.3"},
+      {:req, "~> 0.5"},
+      {:tz, "~> 0.28"},
+      {:bypass, "~> 2.1", only: :test}
     ]
   end
 

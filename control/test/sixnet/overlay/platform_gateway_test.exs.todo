@@ -1,0 +1,360 @@
+defmodule Sixnet.Overlay.PlatformGatewayTest do
+  @moduledoc """
+  The platform's authority over its own gateway.
+
+  Every other decision in this context is the tenant's, checked against the
+  organization it acts on. Standing Sixnet's gateway up inside a customer's
+  organization cannot be: the node is a machine the platform owns, the address
+  it needs is spent out of the customer's `/64`, and there is no customer admin
+  in the loop when a deployment brings its own mothership up. Until S4 the only
+  recipe was `Sixnet.OverlayFixtures.gateway_fixture/1` borrowing the
+  customer's own admin, which is a shape a real deployment has no way to
+  produce.
+
+  Two doors, one authority each:
+
+    * `Sixnet.Overlay.create_enrollment_for_machine/2` — the trio the
+      `connector gateway` accessory is booted with, gated on `:overlay_manage`
+      against the MACHINE's organization, which for the gateway is the
+      platform's;
+    * `Sixnet.Overlay.place_gateway/3` — the address and the approved
+      listener, gated on `:overlay_platform_manage` against the platform
+      organization, whoever the tenant being placed into is.
+
+  Both halves are tested: that the rules resolve, and that the doors consult
+  them — including the two ways of not being the platform, an admin of the
+  wrong organization and a member of the right one.
+  """
+
+  use Sixnet.DataCase, async: true
+
+  import Ecto.Query
+  import Sixnet.AccountsFixtures
+  import Sixnet.OverlayFixtures
+
+  alias Sixnet.Access
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.EnrollmentFlow
+  alias Sixnet.Overlay.Head.Client
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Services
+
+  setup do
+    customer = overlay_scope_fixture()
+    platform = platform_scope(customer)
+
+    %{
+      customer: customer,
+      platform: platform,
+      organization: customer.organization,
+      machine: machine_fixture(%{organization: platform.organization})
+    }
+  end
+
+  # A fresh key id per call: the head mints a fresh key per call and
+  # `enrollments.preauth_key_id` is unique installation-wide.
+  defp mints do
+    Req.Test.stub(Client, fn conn ->
+      ordinal = System.unique_integer([:positive, :monotonic])
+
+      Req.Test.json(conn, %{
+        "preAuthKey" => %{"id" => "pak-#{ordinal}", "key" => "hskey-auth-#{ordinal}"}
+      })
+    end)
+  end
+
+  # A gateway node as the head would have left one: enrolled against a
+  # platform-owned machine, holding no grant anywhere yet. That is the state
+  # `place_gateway/3` is handed one in.
+  defp gateway_node(ctx, machine \\ nil) do
+    machine = machine || ctx.machine
+
+    {:ok, node} =
+      Overlay.enroll_node(ctx.platform, %{
+        name: "gateway-#{System.unique_integer([:positive])}",
+        machine_id: machine.id,
+        head_node_id: "hn-#{System.unique_integer([:positive])}"
+      })
+
+    node
+  end
+
+  describe "the platform rule resolves" do
+    test "an owner or admin of the platform organization holds it", ctx do
+      assert Access.check(ctx.platform, :overlay_platform_manage, Platform.organization()) == :ok
+    end
+
+    test "a customer's own admin does not, and it is a tenant mismatch", ctx do
+      assert Access.check(ctx.customer, :overlay_platform_manage, Platform.organization()) ==
+               {:error, :tenant_mismatch}
+    end
+
+    test "a member of the platform organization may not manage it", ctx do
+      user = user_fixture()
+      organization_membership_fixture(ctx.platform.organization, user, %{role: :member})
+      member = %Actor{user: user, organization: ctx.platform.organization}
+
+      assert Access.check(member, :overlay_platform_manage, Platform.organization()) ==
+               {:error, :forbidden}
+    end
+  end
+
+  describe "place_gateway/3" do
+    test "gives the gateway an address and an approved listener in the tenant", ctx do
+      node = gateway_node(ctx)
+
+      assert {:ok, %{grant: grant, service: service}} =
+               Overlay.place_gateway(ctx.platform, node, ctx.organization)
+
+      assert grant.node_id == node.id
+      assert grant.organization_id == ctx.organization.id
+      assert grant.status == :active
+
+      assert service.node_id == node.id
+      assert service.organization_id == ctx.organization.id
+      assert service.kind == :gateway
+      assert service.port == 443
+      assert service.status == :approved
+    end
+
+    test "the organization can now find its gateway", ctx do
+      node = gateway_node(ctx)
+      {:ok, %{service: service}} = Overlay.place_gateway(ctx.platform, node, ctx.organization)
+
+      assert %NodeService{id: found} =
+               Sixnet.Overlay.Grants.gateway_service(ctx.organization.id)
+
+      assert found == service.id
+    end
+
+    test "a second call finds what the first wrote rather than minting again", ctx do
+      node = gateway_node(ctx)
+      {:ok, first} = Overlay.place_gateway(ctx.platform, node, ctx.organization)
+      {:ok, again} = Overlay.place_gateway(ctx.platform, node, ctx.organization)
+
+      assert again.grant.id == first.grant.id
+      assert again.service.id == first.service.id
+
+      assert Repo.aggregate(
+               from(grant in NodeGrant, where: grant.node_id == ^node.id),
+               :count
+             ) == 1
+
+      assert Repo.aggregate(
+               from(service in NodeService, where: service.node_id == ^node.id),
+               :count
+             ) == 1
+    end
+
+    test "an address the node already holds is used rather than re-minted", ctx do
+      node = gateway_node(ctx)
+      {:ok, grant} = Overlay.grant_address(ctx.customer, node, ctx.organization)
+
+      assert {:ok, %{grant: placed}} = Overlay.place_gateway(ctx.platform, node, ctx.organization)
+      assert placed.id == grant.id
+      assert placed.host_index == grant.host_index
+    end
+
+    # A placement is three transactions. One that died after the declaration
+    # committed and before the approval did leaves a `declared` listener, which
+    # the one-gateway-per-organization index counts: declaring again would be
+    # refused on every run, so the run that finds it approves it instead.
+    test "a declared listener left by a half-finished placement is approved, not re-declared",
+         ctx do
+      node = gateway_node(ctx)
+      {:ok, grant} = Overlay.grant_address(ctx.customer, node, ctx.organization)
+
+      {:ok, declared} =
+        Services.declare(ctx.platform, node, %{
+          organization_id: ctx.organization.id,
+          kind: :gateway,
+          port: 443,
+          destination: nil
+        })
+
+      assert {:ok, %{grant: placed, service: service}} =
+               Overlay.place_gateway(ctx.platform, node, ctx.organization)
+
+      assert placed.id == grant.id
+      assert service.id == declared.id
+      assert service.status == :approved
+    end
+
+    test "a listener another node has only declared still refuses the placement", ctx do
+      standing = gateway_node(ctx)
+      {:ok, _grant} = Overlay.grant_address(ctx.customer, standing, ctx.organization)
+
+      {:ok, _declared} =
+        Services.declare(ctx.platform, standing, %{
+          organization_id: ctx.organization.id,
+          kind: :gateway,
+          port: 443,
+          destination: nil
+        })
+
+      second = gateway_node(ctx, machine_fixture(%{organization: ctx.platform.organization}))
+
+      assert Overlay.place_gateway(ctx.platform, second, ctx.organization) ==
+               {:error, :gateway_already_placed}
+    end
+
+    test "a gateway already standing in this organization on another node is refused", ctx do
+      standing = gateway_node(ctx)
+      {:ok, _placed} = Overlay.place_gateway(ctx.platform, standing, ctx.organization)
+
+      second = gateway_node(ctx, machine_fixture(%{organization: ctx.platform.organization}))
+
+      assert Overlay.place_gateway(ctx.platform, second, ctx.organization) ==
+               {:error, :gateway_already_placed}
+    end
+
+    test "a node whose machine is the customer's cannot be made the mothership", ctx do
+      {node, _grant} = machine_node_fixture(ctx.customer)
+
+      assert Overlay.place_gateway(ctx.platform, node, ctx.organization) ==
+               {:error, :gateway_not_platform_owned}
+    end
+
+    test "the same node is placed in a second organization, one at a time", ctx do
+      node = gateway_node(ctx)
+      other = overlay_scope_fixture().organization
+
+      {:ok, here} = Overlay.place_gateway(ctx.platform, node, ctx.organization)
+      {:ok, there} = Overlay.place_gateway(ctx.platform, node, other)
+
+      assert here.grant.id != there.grant.id
+      assert there.grant.organization_id == other.id
+      assert there.service.organization_id == other.id
+    end
+  end
+
+  describe "place_gateway/3 consults the platform rule" do
+    test "a customer's own admin may not place the platform's gateway", ctx do
+      node = gateway_node(ctx)
+
+      assert Overlay.place_gateway(ctx.customer, node, ctx.organization) ==
+               {:error, :tenant_mismatch}
+    end
+
+    test "a member of the platform organization may not either", ctx do
+      user = user_fixture()
+      organization_membership_fixture(ctx.platform.organization, user, %{role: :member})
+      member = %Actor{user: user, organization: ctx.platform.organization}
+      node = gateway_node(ctx)
+
+      assert Overlay.place_gateway(member, node, ctx.organization) == {:error, :forbidden}
+    end
+
+    test "a refusal writes nothing at all", ctx do
+      node = gateway_node(ctx)
+
+      assert {:error, :tenant_mismatch} =
+               Overlay.place_gateway(ctx.customer, node, ctx.organization)
+
+      assert Repo.aggregate(from(grant in NodeGrant, where: grant.node_id == ^node.id), :count) ==
+               0
+
+      assert Repo.aggregate(
+               from(service in NodeService, where: service.node_id == ^node.id),
+               :count
+             ) == 0
+    end
+  end
+
+  describe "create_enrollment_for_machine/2" do
+    test "a platform admin mints the gateway's join environment", ctx do
+      mints()
+
+      assert {:ok, %{enrollment: enrollment, preauth_key: key, nonce: nonce}} =
+               Overlay.create_enrollment_for_machine(ctx.platform, ctx.machine)
+
+      assert enrollment.state == :issued
+      assert enrollment.machine_id == ctx.machine.id
+      assert enrollment.organization_id == ctx.platform.organization.id
+      assert enrollment.preauth_key_id =~ "pak-"
+      assert key =~ "hskey-auth-"
+      assert enrollment.nonce_hash == EnrollmentFlow.hash(nonce)
+    end
+
+    test "a customer's admin may not enrol the platform's machine", ctx do
+      assert Overlay.create_enrollment_for_machine(ctx.customer, ctx.machine) ==
+               {:error, :tenant_mismatch}
+
+      assert Repo.aggregate(
+               from(enrollment in Enrollment, where: enrollment.machine_id == ^ctx.machine.id),
+               :count
+             ) == 0
+    end
+
+    test "a member of the machine's organization may not either", ctx do
+      user = user_fixture()
+      organization_membership_fixture(ctx.platform.organization, user, %{role: :member})
+      member = %Actor{user: user, organization: ctx.platform.organization}
+
+      assert Overlay.create_enrollment_for_machine(member, ctx.machine) == {:error, :forbidden}
+    end
+
+    test "a customer's own admin enrols a machine of their own", ctx do
+      mints()
+      machine = machine_fixture(%{organization: ctx.organization})
+
+      assert {:ok, %{enrollment: enrollment}} =
+               Overlay.create_enrollment_for_machine(ctx.customer, machine)
+
+      assert enrollment.machine_id == machine.id
+      assert enrollment.organization_id == ctx.organization.id
+    end
+  end
+
+  describe "the whole path, as the runbook walks it" do
+    test "mint, register, place — and the node is the organization's gateway", ctx do
+      mints()
+
+      {:ok, minted} = Overlay.create_enrollment_for_machine(ctx.platform, ctx.machine)
+
+      # The head's callback is what creates the node, and it grants it an
+      # address in the enrollment's own organization — the platform's. That is
+      # why the gateway has to be placed THERE too: the renderer is all or
+      # nothing across a node's organizations, so a gateway holding a grant in
+      # an organization with no gateway renders no document anywhere.
+      assert {:ok, %{node_id: node_id}} =
+               Overlay.head_register(%{
+                 preauth_key_id: minted.enrollment.preauth_key_id,
+                 node_key: "nodekey:#{System.unique_integer([:positive])}",
+                 machine_key: "mkey:#{System.unique_integer([:positive])}",
+                 head_node_id: "hn-#{System.unique_integer([:positive])}"
+               })
+
+      node = Repo.get!(Node, node_id)
+
+      # The grant is deferred to `Sixnet.Overlay.GrantWorker` (OVL-HARDEN-01
+      # slice 2): draining the `:overlay` queue is what places the node in the
+      # enrollment's own organization — the platform's.
+      Oban.drain_queue(queue: :overlay, with_recursion: true)
+
+      assert %NodeGrant{} =
+               Repo.get_by(NodeGrant,
+                 node_id: node.id,
+                 organization_id: ctx.platform.organization.id
+               )
+
+      {:ok, platform_placement} =
+        Overlay.place_gateway(ctx.platform, node, ctx.platform.organization)
+
+      {:ok, customer_placement} = Overlay.place_gateway(ctx.platform, node, ctx.organization)
+
+      assert platform_placement.service.status == :approved
+      assert customer_placement.service.status == :approved
+
+      assert Sixnet.Overlay.Grants.gateway_service(ctx.organization.id).node_id == node.id
+
+      assert Sixnet.Overlay.Grants.gateway_service(ctx.platform.organization.id).node_id ==
+               node.id
+    end
+  end
+end

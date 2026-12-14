@@ -1,0 +1,369 @@
+defmodule Sixnet.Overlay.PolicyTest do
+  @moduledoc """
+  Who may change an organization's overlay.
+
+  The `:overlay` LetMe object mirrors `:looper_codebase_grant` — `read` is any
+  member, `manage` is owners and admins — and the six decisions that change
+  what the network looks like ask `Sixnet.Access.check/3` before they append
+  anything. Both halves are tested: that the rules resolve at all, and that the
+  doors actually consult them.
+  """
+
+  use Sixnet.DataCase, async: true
+
+  import Sixnet.AccountsFixtures
+  import Sixnet.OverlayFixtures
+
+  alias Sixnet.Access
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.ReachGrant
+
+  @expires_at ~U[2036-08-28 10:00:00.000000Z]
+
+  setup do
+    stub_head!()
+
+    admin = overlay_scope_fixture()
+    organization = network_of(admin)
+
+    scopes =
+      Map.new([:owner, :member, :guest], fn role ->
+        user = user_fixture()
+        organization_membership_fixture(organization, user, %{role: role})
+        {role, %Actor{user: user, organization: organization}}
+      end)
+
+    outsider = %Actor{user: user_fixture(), organization: organization}
+
+    {server, _grant} = machine_node_fixture(admin)
+    {laptop, _grant} = user_node_fixture(admin)
+
+    {:ok, service} =
+      Overlay.declare_service(admin, server, %{
+        organization_id: organization.id,
+        kind: :db,
+        port: 5432,
+        destination: "10.0.0.4:5432"
+      })
+
+    %{
+      admin: admin,
+      owner: scopes.owner,
+      member: scopes.member,
+      guest: scopes.guest,
+      outsider: outsider,
+      organization: organization,
+      server: server,
+      laptop: laptop,
+      service: service
+    }
+  end
+
+  describe "the rules resolve" do
+    test "reading an organization's overlay is any member's", ctx do
+      for scope <- [ctx.admin, ctx.owner, ctx.member] do
+        assert Access.check(scope, :overlay_read, ctx.organization) == :ok
+      end
+    end
+
+    test "someone with no membership reads nothing", ctx do
+      assert Access.check(ctx.outsider, :overlay_read, ctx.organization) == {:error, :forbidden}
+    end
+
+    test "managing it is the owner's and the admin's", ctx do
+      for scope <- [ctx.admin, ctx.owner] do
+        assert Access.check(scope, :overlay_manage, ctx.organization) == :ok
+      end
+    end
+
+    test "a member and a guest may look but not change", ctx do
+      for scope <- [ctx.member, ctx.guest] do
+        assert Access.check(scope, :overlay_manage, ctx.organization) == {:error, :forbidden}
+      end
+    end
+
+    test "an actor from another organization is a tenant mismatch, not a refusal", ctx do
+      elsewhere = overlay_scope_fixture()
+
+      # Decided before any rule runs, and it is a different answer on purpose:
+      # `:forbidden` says "you may not", `:tenant_mismatch` says "this is not
+      # yours to ask about".
+      assert Access.check(elsewhere, :overlay_manage, ctx.organization) ==
+               {:error, :tenant_mismatch}
+    end
+  end
+
+  describe "the doors consult them" do
+    test "approving a service", ctx do
+      assert Overlay.approve_service(ctx.member, ctx.service, "let me in") ==
+               {:error, :forbidden}
+
+      assert Repo.get!(NodeService, ctx.service.id).status == :declared
+
+      assert {:ok, approved} = Overlay.approve_service(ctx.owner, ctx.service, "reviewed")
+      assert approved.status == :approved
+    end
+
+    test "removing a service", ctx do
+      {:ok, service} = Overlay.approve_service(ctx.admin, ctx.service, "reviewed")
+
+      assert Overlay.remove_service(ctx.member, service, "off you go") == {:error, :forbidden}
+      assert Repo.get!(NodeService, service.id).status == :approved
+
+      assert {:ok, removed} = Overlay.remove_service(ctx.owner, service, "stopped listening")
+      assert removed.status == :removed
+    end
+
+    test "opening a path", ctx do
+      attrs = %{
+        grantee_node_id: ctx.laptop.id,
+        service_id: ctx.service.id,
+        basis: :explicit,
+        basis_ref: nil,
+        expires_at: @expires_at
+      }
+
+      assert Overlay.grant_reach(ctx.member, attrs) == {:error, :forbidden}
+      assert Repo.aggregate(ReachGrant, :count) == 0
+
+      assert {:ok, reach} = Overlay.grant_reach(ctx.owner, attrs)
+      assert reach.status == :active
+    end
+
+    test "withdrawing a path", ctx do
+      {:ok, reach} =
+        Overlay.grant_reach(ctx.admin, %{
+          grantee_node_id: ctx.laptop.id,
+          service_id: ctx.service.id,
+          basis: :explicit,
+          basis_ref: nil,
+          expires_at: @expires_at
+        })
+
+      assert Overlay.revoke_reach(ctx.member, reach, "no longer needed") ==
+               {:error, :forbidden}
+
+      assert Repo.get!(ReachGrant, reach.id).status == :active
+
+      assert {:ok, revoked} = Overlay.revoke_reach(ctx.owner, reach, "no longer needed")
+      assert revoked.status == :revoked
+    end
+
+    test "selecting an egress relay", ctx do
+      {:ok, relay} =
+        Overlay.declare_service(ctx.admin, ctx.server, %{
+          organization_id: ctx.organization.id,
+          kind: :egress,
+          port: 1080,
+          destination: nil
+        })
+
+      {:ok, relay} = Overlay.approve_service(ctx.admin, relay, "the relay we run")
+
+      assert Overlay.select_egress_service(ctx.member, ctx.organization, relay.id) ==
+               {:error, :forbidden}
+
+      assert {:ok, egress} = Overlay.egress_for(ctx.admin, ctx.organization)
+      assert is_nil(egress.selected_service_id)
+
+      assert {:ok, egress} =
+               Overlay.select_egress_service(ctx.owner, ctx.organization, relay.id)
+
+      assert egress.selected_service_id == relay.id
+    end
+
+    test "replacing the egress allowlist", ctx do
+      assert Overlay.set_egress_allowlist(ctx.member, ctx.organization, ["api.stripe.com"]) ==
+               {:error, :forbidden}
+
+      assert {:ok, egress} = Overlay.egress_for(ctx.admin, ctx.organization)
+      assert egress.allowed_hosts == []
+
+      assert {:ok, egress} =
+               Overlay.set_egress_allowlist(ctx.owner, ctx.organization, ["api.stripe.com"])
+
+      assert egress.allowed_hosts == ["api.stripe.com"]
+    end
+
+    test "a decision refused writes nothing at all", ctx do
+      # Not "wrote and rolled back": the check runs before the transaction, so
+      # a refused caller leaves no stream behind for an operator to explain.
+      assert Overlay.approve_service(ctx.guest, ctx.service, "let me in") ==
+               {:error, :forbidden}
+
+      assert Sixnet.Ledger.stream(
+               Sixnet.Overlay.NodeServiceEvent.ledger_spec(),
+               ctx.service.id,
+               Repo,
+               organization_id: ctx.organization.id
+             )
+             |> Enum.map(& &1.kind) == ["declared"]
+    end
+  end
+
+  describe "the doors that take a person-taken decision about a node" do
+    test "granting an address is the TARGET organization's decision", ctx do
+      # Not the actor's own organization: a laptop is granted into every
+      # organization its owner belongs to, one at a time, and each of those
+      # tenants decides for itself who may hold an address in it.
+      assert Overlay.grant_address(ctx.member, ctx.laptop, ctx.organization) ==
+               {:error, :forbidden}
+
+      elsewhere = overlay_scope_fixture()
+
+      assert Overlay.grant_address(elsewhere, ctx.laptop, ctx.organization) ==
+               {:error, :tenant_mismatch}
+
+      {node, _grant} = user_node_fixture(ctx.admin)
+      second = bound_to(ctx.admin, organization_fixture())
+
+      assert {:ok, grant} = Overlay.grant_address(second, node, second.organization)
+      assert grant.organization_id == second.organization.id
+    end
+
+    test "ending an address is its own organization's decision", ctx do
+      {_node, grant} = user_node_fixture(ctx.admin)
+
+      assert Overlay.deactivate_address(ctx.member, grant, "returned") == {:error, :forbidden}
+      assert Repo.get!(NodeGrant, grant.id).status == :active
+
+      elsewhere = overlay_scope_fixture()
+
+      assert Overlay.deactivate_address(elsewhere, grant, "returned") ==
+               {:error, :tenant_mismatch}
+
+      assert {:ok, deactivated} = Overlay.deactivate_address(ctx.owner, grant, "returned")
+      assert deactivated.status == :inactive
+    end
+
+    test "opening a path is the SERVICE's organization's decision", ctx do
+      # The tenant a path is written into comes off the service, so that is the
+      # organization the decision is checked against — never the one the actor
+      # happens to be bound to. An admin of one organization is nobody in
+      # another, and is refused here, at the door, rather than three statements
+      # later by the writer's own tenant check.
+      elsewhere = overlay_scope_fixture()
+      {server, _grant} = machine_node_fixture(elsewhere)
+
+      {:ok, theirs} =
+        Overlay.declare_service(elsewhere, server, %{
+          organization_id: elsewhere.organization.id,
+          kind: :db,
+          port: 5432,
+          destination: "10.0.0.9:5432"
+        })
+
+      attrs = %{
+        grantee_node_id: ctx.laptop.id,
+        service_id: theirs.id,
+        basis: :explicit,
+        basis_ref: nil,
+        expires_at: @expires_at
+      }
+
+      assert Overlay.grant_reach(ctx.admin, attrs) == {:error, :tenant_mismatch}
+      assert Repo.aggregate(ReachGrant, :count) == 0
+
+      # And a service id naming nothing is refused before any rule runs: there
+      # is no organization to check the actor against.
+      assert Overlay.grant_reach(ctx.admin, %{attrs | service_id: UUIDv7.generate()}) ==
+               {:error, :unknown_service}
+    end
+
+    test "lapsing a path is the path's organization's decision", ctx do
+      {:ok, reach} =
+        Overlay.grant_reach(ctx.admin, %{
+          grantee_node_id: ctx.laptop.id,
+          service_id: ctx.service.id,
+          basis: :explicit,
+          basis_ref: nil,
+          expires_at: @expires_at
+        })
+
+      assert Overlay.expire_reach(ctx.member, reach, "it lapsed") == {:error, :forbidden}
+      assert Repo.get!(ReachGrant, reach.id).status == :active
+
+      elsewhere = overlay_scope_fixture()
+      assert Overlay.expire_reach(elsewhere, reach, "it lapsed") == {:error, :tenant_mismatch}
+
+      assert {:ok, expired} = Overlay.expire_reach(ctx.owner, reach, "it lapsed")
+      assert expired.status == :expired
+    end
+
+    test "revoking a node is a decision in an organization the node is actually in", ctx do
+      assert Overlay.revoke_node(ctx.member, ctx.server, ctx.organization, "seized") ==
+               {:error, :forbidden}
+
+      elsewhere = overlay_scope_fixture()
+
+      assert Overlay.revoke_node(elsewhere, ctx.server, ctx.organization, "seized") ==
+               {:error, :tenant_mismatch}
+
+      # An admin of an organization the node holds no grant in manages that
+      # organization perfectly well, and still may not reach this node: the
+      # decision is about a machine somebody else's tenant is carrying.
+      assert Overlay.revoke_node(elsewhere, ctx.server, elsewhere.organization, "seized") ==
+               {:error, :node_not_in_organization}
+
+      assert Repo.get!(Node, ctx.server.id).status == :active
+
+      assert {:ok, revoked} =
+               Overlay.revoke_node(ctx.owner, ctx.server, ctx.organization, "seized")
+
+      assert revoked.status == :revoked
+    end
+
+    test "one organization's admin revokes a node the other organization also holds", ctx do
+      second = bound_to(ctx.admin, organization_fixture())
+      {:ok, _there} = Overlay.grant_address(second, ctx.laptop, second.organization)
+
+      # The stolen-laptop semantics: the decision is taken in ONE tenant and the
+      # effect is every tenant. There is no per-organization half-revocation.
+      assert {:ok, _node} =
+               Overlay.revoke_node(ctx.admin, ctx.laptop, ctx.organization, "the laptop was lost")
+
+      assert Repo.all(from(grant in NodeGrant, where: grant.node_id == ^ctx.laptop.id))
+             |> Enum.all?(&(&1.status == :inactive))
+    end
+  end
+
+  describe "the reads consult the rules too" do
+    test "every live path in an organization is any member's to read", ctx do
+      {:ok, reach} =
+        Overlay.grant_reach(ctx.admin, %{
+          grantee_node_id: ctx.laptop.id,
+          service_id: ctx.service.id,
+          basis: :explicit,
+          basis_ref: nil,
+          expires_at: @expires_at
+        })
+
+      assert {:ok, [read]} = Overlay.active_reach_grants(ctx.member, ctx.organization)
+      assert read.id == reach.id
+
+      assert Overlay.active_reach_grants(ctx.outsider, ctx.organization) == {:error, :forbidden}
+
+      elsewhere = overlay_scope_fixture()
+
+      assert Overlay.active_reach_grants(elsewhere, ctx.organization) ==
+               {:error, :tenant_mismatch}
+    end
+
+    test "an organization's egress policy is any member's to read", ctx do
+      {:ok, _egress} =
+        Overlay.set_egress_allowlist(ctx.admin, ctx.organization, ["api.stripe.com"])
+
+      assert {:ok, egress} = Overlay.egress_for(ctx.member, ctx.organization)
+      assert egress.allowed_hosts == ["api.stripe.com"]
+
+      assert Overlay.egress_for(ctx.outsider, ctx.organization) == {:error, :forbidden}
+
+      elsewhere = overlay_scope_fixture()
+      assert Overlay.egress_for(elsewhere, ctx.organization) == {:error, :tenant_mismatch}
+    end
+  end
+end

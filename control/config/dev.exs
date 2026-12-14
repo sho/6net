@@ -61,3 +61,6 @@ config :phoenix, :stacktrace_depth, 20
 
 # Initialize plugs at runtime for faster development compilation
 config :phoenix, :plug_init_mode, :runtime
+
+# A fixed key for development only. Production reads SIXNET_ENCRYPTION_KEY.
+config :sixnet, Sixnet.Vault, key: "i5Tmgf25wTRoFyqgc7twdmiDwdpITzIqzu/xI7nW+MI="

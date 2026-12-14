@@ -1,0 +1,305 @@
+defmodule Sixnet.Overlay.RenderClosedOrganizationTest do
+  @moduledoc """
+  A closed organization's grants stay `active` rows, so a reopen needs nothing
+  restored, but the network stops carrying them: every query the render reads
+  grants, services and paths from leaves a closed organization out
+  (`Sixnet.Overlay.RenderWorker`, "A closed organization"). One laptop in
+  two tenants shows it: closing one drops that tenant's address, name, path
+  and gateway from the laptop's documents, and clearing `closed_at` brings
+  them back.
+  """
+
+  use Sixnet.DataCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Sixnet.AccountsFixtures
+  import Sixnet.OverlayFixtures
+
+  alias Sixnet.Accounts
+  alias Sixnet.Accounts.AdminScope
+  alias Sixnet.Accounts.OrganizationMemberships
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Change
+  alias Sixnet.Overlay.NodeConfigRevision
+  alias Sixnet.Overlay.ReachGrants
+  alias Sixnet.Overlay.RenderMark
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.WorldRevision
+
+  setup do
+    previous = Application.get_env(:sixnet, :deploy_mcp_base_url)
+    Application.put_env(:sixnet, :deploy_mcp_base_url, "https://mcp.example")
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:sixnet, :deploy_mcp_base_url, previous),
+        else: Application.delete_env(:sixnet, :deploy_mcp_base_url)
+    end)
+
+    stub_head!()
+
+    home = overlay_scope_fixture()
+    home_gateway = gateway_fixture(home)
+    other = bound_to(home, organization_fixture())
+    other_gateway = gateway_fixture(other)
+
+    {laptop, _grant} = user_node_fixture(home)
+    {:ok, _grant} = Overlay.grant_address(other, laptop, network_of(other))
+
+    %{
+      home: home,
+      other: other,
+      home_gateway: home_gateway,
+      other_gateway: other_gateway,
+      laptop: laptop
+    }
+  end
+
+  defp render(node), do: perform_job(RenderWorker, %{"node_id" => node.id})
+
+  defp latest_world(node),
+    do:
+      Repo.one!(
+        from(w in WorldRevision,
+          where: w.node_id == ^node.id,
+          order_by: [desc: w.revision],
+          limit: 1
+        )
+      ).rendered
+
+  defp latest_config(node),
+    do:
+      Repo.one!(
+        from(c in NodeConfigRevision,
+          where: c.node_id == ^node.id,
+          order_by: [desc: c.revision],
+          limit: 1
+        )
+      ).rendered
+
+  defp org_ids(config), do: config["grants"] |> Enum.map(& &1["org_id"]) |> Enum.sort()
+
+  defp reopen!(organization) do
+    {1, _} =
+      from(o in Sixnet.Overlay.Network, where: o.id == ^organization.id)
+      |> Repo.update_all(set: [closed_at: nil])
+  end
+
+  test "a closed organization's grants drop out of a rendered config and come back at the reopen",
+       ctx do
+    both = Enum.sort([ctx.home.organization.id, ctx.other.network_id])
+
+    assert :ok = render(ctx.laptop)
+    assert org_ids(latest_config(ctx.laptop)) == both
+    open_world = latest_world(ctx.laptop)
+    assert length(open_world["addresses"]) == 2
+    assert length(open_world["names"]) == 2
+    assert length(open_world["filters"]) == 2
+
+    mark_organization_closed(network_of(ctx.other))
+    assert :ok = render(ctx.laptop)
+
+    closed_config = latest_config(ctx.laptop)
+    assert org_ids(closed_config) == [ctx.home.organization.id]
+    closed_world = latest_world(ctx.laptop)
+    assert length(closed_world["addresses"]) == 1
+    assert [%{"org" => org}] = closed_world["names"]
+    assert org == ctx.home.organization.slug
+    # The path to the closed tenant's gateway is gone; the home one stays.
+    assert [%{"ports" => [443]}] = closed_world["filters"]
+    assert length(closed_world["dns"]) == 1
+
+    # The rows themselves are untouched: the reopen restores nothing.
+    assert Enum.all?(
+             Repo.all(from(g in Overlay.NodeGrant, where: g.node_id == ^ctx.laptop.id)),
+             &(&1.status == :active)
+           )
+
+    reopen!(network_of(ctx.other))
+    assert :ok = render(ctx.laptop)
+
+    assert org_ids(latest_config(ctx.laptop)) == both
+    reopened_world = latest_world(ctx.laptop)
+    assert Map.delete(reopened_world, "revision") == Map.delete(open_world, "revision")
+  end
+
+  test "a closed organization's gateway renders nothing of it", ctx do
+    assert :ok = render(ctx.other_gateway.node)
+    assert Repo.get!(RenderMark, ctx.other_gateway.node.id).outcome == :rendered
+
+    mark_organization_closed(network_of(ctx.other))
+    assert :ok = render(ctx.other_gateway.node)
+    assert Repo.get!(RenderMark, ctx.other_gateway.node.id).outcome == :closed
+    assert_empty_world(latest_world(ctx.other_gateway.node))
+  end
+
+  test "a node granted only in a closed organization that never had a World is given none",
+       ctx do
+    {fresh, _grant} = machine_node_fixture(ctx.other)
+    mark_organization_closed(network_of(ctx.other))
+
+    assert :ok = render(fresh)
+    assert Repo.get!(RenderMark, fresh.id).outcome == :closed
+    assert Repo.all(from(w in WorldRevision, where: w.node_id == ^fresh.id)) == []
+    assert Repo.all(from(c in Change, where: c.node_id == ^fresh.id)) == []
+  end
+
+  describe "a real close and reopen" do
+    # The closed organization `other` holds two machine nodes, a path from one
+    # to a service on the other, and its own gateway. The laptop is in both
+    # organizations. Only `Accounts.close_organization/2` and
+    # `Accounts.reopen_organization/3` move anything below: the renders they
+    # owe are the ones they enqueued.
+    setup ctx do
+      {1, _} =
+        Repo.update_all(
+          from(m in OrganizationMemberships,
+            where:
+              m.organization_id == ^ctx.other.network_id and
+                m.user_id == ^ctx.other.id
+          ),
+          set: [role: :owner]
+        )
+
+      {a, _grant} = machine_node_fixture(ctx.other)
+      {b, _grant} = machine_node_fixture(ctx.other)
+
+      {:ok, service} =
+        Overlay.declare_service(ctx.other, b, %{
+          organization_id: ctx.other.network_id,
+          kind: :egress,
+          port: 8443,
+          destination: nil
+        })
+
+      {:ok, service} = Overlay.approve_service(ctx.other, service, "B's listener")
+
+      {:ok, _reach} =
+        Overlay.grant_reach(ctx.other, %{
+          grantee_node_id: a.id,
+          service_id: service.id,
+          basis: :explicit,
+          basis_ref: nil,
+          expires_at: ~U[2036-08-28 10:00:00.000000Z]
+        })
+
+      nodes = [a, b, ctx.laptop, ctx.other_gateway.node]
+      Enum.each(nodes, &render/1)
+
+      %{a: a, b: b, nodes: nodes}
+    end
+
+    defp run_renders do
+      for job <- all_enqueued(worker: RenderWorker),
+          do: assert(:ok = perform_job(RenderWorker, job.args))
+
+      Repo.delete_all(
+        from(job in Oban.Job, where: job.worker == "Sixnet.Overlay.RenderWorker")
+      )
+    end
+
+    defp last_change(node),
+      do:
+        Repo.one(
+          from(c in Change, where: c.node_id == ^node.id, order_by: [desc: c.seq], limit: 1)
+        )
+
+    test "two machine nodes granted only there are given an empty World, and the head is told",
+         ctx do
+      a_open = latest_world(ctx.a)
+      b_open = latest_world(ctx.b)
+      assert [_] = a_open["addresses"]
+      assert [_ | _] = a_open["filters"]
+      assert [_] = b_open["addresses"]
+      before = Map.new([ctx.a, ctx.b], &{&1.id, last_change(&1).seq})
+
+      Repo.delete_all(Oban.Job)
+      :ok = Store.subscribe_changes()
+      assert {:ok, _closed} = Accounts.close_organization(ctx.other, network_of(ctx.other).slug)
+      run_renders()
+
+      assert_receive {:resource_changed, %{table: "overlay_changes"}}
+
+      for node <- [ctx.a, ctx.b, ctx.other_gateway.node] do
+        assert_empty_world(latest_world(node))
+        assert Repo.get!(RenderMark, node.id).outcome == :closed
+      end
+
+      for node <- [ctx.a, ctx.b] do
+        change = last_change(node)
+        assert change.seq > before[node.id]
+        assert change.kind == "world"
+        assert change.world_revision == latest_world(node)["revision"]
+      end
+
+      # Nothing about them changed but that: the nodes are still enrolled.
+      assert Repo.reload!(ctx.a).status == :active
+      assert Overlay.head_world(ctx.a.head_node_id) |> elem(0) == :ok
+    end
+
+    test "a node also granted in an open organization keeps that World, without the closed one",
+         ctx do
+      assert length(latest_world(ctx.laptop)["addresses"]) == 2
+
+      Repo.delete_all(Oban.Job)
+      assert {:ok, _closed} = Accounts.close_organization(ctx.other, network_of(ctx.other).slug)
+      run_renders()
+
+      world = latest_world(ctx.laptop)
+      assert [_] = world["addresses"]
+      assert [%{"org" => org}] = world["names"]
+      assert org == ctx.home.organization.slug
+      assert [%{"ports" => [443]}] = world["filters"]
+      assert Repo.get!(RenderMark, ctx.laptop.id).outcome == :rendered
+    end
+
+    test "the reopen gives every node its World back, and tells the head", ctx do
+      open = Map.new(ctx.nodes, &{&1.id, latest_world(&1)})
+
+      Repo.delete_all(Oban.Job)
+      assert {:ok, closed} = Accounts.close_organization(ctx.other, network_of(ctx.other).slug)
+      run_renders()
+      closed_seq = Map.new([ctx.a, ctx.b], &{&1.id, last_change(&1).seq})
+
+      staff = AdminScope.for_staff_user(staff_user_fixture())
+      Repo.delete_all(Oban.Job)
+      :ok = Store.subscribe_changes()
+      assert {:ok, _reopened} = Accounts.reopen_organization(staff, closed.id)
+      run_renders()
+
+      assert_receive {:resource_changed, %{table: "overlay_changes"}}
+
+      for node <- ctx.nodes do
+        assert Map.delete(latest_world(node), "revision") ==
+                 Map.delete(open[node.id], "revision")
+      end
+
+      for node <- [ctx.a, ctx.b] do
+        assert last_change(node).seq > closed_seq[node.id]
+        assert Repo.get!(RenderMark, node.id).outcome == :rendered
+      end
+    end
+  end
+
+  # A World with nothing of any organization in it: no address, no name, no
+  # path, and no record for the platform hostname. What stays is what is not
+  # an organization's: the DERP map and the configured public records.
+  defp assert_empty_world(world) do
+    assert world["addresses"] == []
+    assert world["names"] == []
+    assert world["filters"] == []
+    assert world["dns"] == []
+  end
+
+  test "active_for_node/2 leaves a closed organization's paths out", ctx do
+    assert length(ReachGrants.active_for_node(ctx.laptop.id)) == 2
+
+    mark_organization_closed(network_of(ctx.other))
+    assert [reach] = ReachGrants.active_for_node(ctx.laptop.id)
+    assert reach.organization_id == ctx.home.organization.id
+
+    reopen!(network_of(ctx.other))
+    assert length(ReachGrants.active_for_node(ctx.laptop.id)) == 2
+  end
+end
