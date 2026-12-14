@@ -1,0 +1,17 @@
+defmodule Sixnet.Tenants.Tenant do
+  @moduledoc """
+  A client of the control API: an organisation's own system, such as the
+  product 6net was first built inside. It owns the networks and subjects it
+  creates and can act on nothing else.
+  """
+
+  use Sixnet.Schema
+
+  schema "tenants" do
+    field :name, :string
+    field :secret_hash, :binary, redact: true
+    field :disabled_at, :utc_datetime_usec
+
+    timestamps()
+  end
+end
