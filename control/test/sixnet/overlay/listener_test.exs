@@ -56,7 +56,9 @@ defmodule Sixnet.Overlay.ListenerTest do
           ],
           retry: false
         )
-        |> then(&Net.request(Net.Policy.unrestricted(), nil, &1))
+        |> then(
+          &Net.request(%Net.Policy{allowed_urls: ["http://127.0.0.1:#{ctx.port}"]}, nil, &1)
+        )
 
       assert response.status == 200
       assert response.body == ctx.revision.rendered
@@ -71,7 +73,9 @@ defmodule Sixnet.Overlay.ListenerTest do
           headers: [{"x-node-capver", "1"}],
           retry: false
         )
-        |> then(&Net.request(Net.Policy.unrestricted(), nil, &1))
+        |> then(
+          &Net.request(%Net.Policy{allowed_urls: ["http://127.0.0.1:#{ctx.port}"]}, nil, &1)
+        )
 
       assert response.status == 401
       assert response.body["error"] == "no_overlay_peer"

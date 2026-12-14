@@ -269,7 +269,6 @@ defmodule Sixnet.Overlay.LiveFire.MissedEventTest do
 
     defp bounded(conn, opts), do: put_private(conn, :overlay_changes_opts, opts)
 
-    @tag skip: "needs the node and head endpoints, which are not copied yet"
     test "a change appended while paused is refused, then served, then converged", ctx do
       node = rendered_node(ctx.scope)
       _cursor = cursor_at(Store.tail(), DateTime.utc_now())

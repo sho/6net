@@ -201,6 +201,11 @@ Work for phase C, found while cutting:
 - Remove a machine and end a membership through 6net
   (`Sixnet.Overlay.Roster`), which takes the locks and revokes the nodes
   that gentility's account code used to.
+- Serve its own routes that nodes reached through the node listener. Two
+  were cut from the listener because they are the client's: the file tree
+  routes under `/overlay/self/tree` and the usage report at
+  `/desk/gateway/usage`. The client needs its own listener on the network
+  for them, or a route 6net forwards.
 - Wake a paused runtime when asked. Today that is a configured function
   call, which only works in one process.
 
@@ -232,6 +237,14 @@ Work for phase C, found while cutting:
   locks gentility's account code took. Names, hosts and addresses in the
   copy were made neutral before it was pushed. A CI job compiles and tests
   `control/`.
+- 2026-12-14, later: the web layer is in. The head's four routes, the
+  relay's three, a node's self-revoke, and the node listener's routes
+  (enrolment exchange, config poll, presence, refusals, traffic, egress
+  admit and close, and the gateway's certificate request) are served, with
+  their plugs and rate limits. `GET /healthz` answers for a load balancer.
+  The platform network is one seeded row. 1,512 tests pass with none
+  skipped; nine files stay set aside (eight need hand work, one waits for a
+  deploy config).
 
 ## Known gaps after the copy
 
@@ -241,8 +254,6 @@ Work for phase C, found while cutting:
 - **Comments.** About forty doc comments still name modules that stayed in
   the client (its sessions, accounts and web code). The code does not call
   them.
-- **Web layer.** The head, relay and node endpoints, their plugs and rate
-  limiters are not copied. Nothing can talk to this service yet.
 - **Dependency advisories.** `cloak` and `cloak_ecto` have open advisories
   for the AES-CTR cipher and the PBKDF2 field. This app uses neither: it
   encrypts with AES-GCM through the plain binary and map fields.

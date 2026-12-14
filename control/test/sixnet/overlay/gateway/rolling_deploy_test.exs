@@ -91,7 +91,6 @@ defmodule Sixnet.Overlay.Gateway.RollingDeployTest do
     assert {:error, :bad_signature} = IngressSignature.verify(peer, unix_ts, signature)
   end
 
-  @tag skip: "needs the node and head endpoints, which are not copied yet"
   test "the listener's boot config is there, so the next container binds the same port" do
     overlay = Application.get_env(:sixnet, :overlay)
 
