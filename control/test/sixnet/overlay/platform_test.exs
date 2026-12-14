@@ -6,15 +6,11 @@ defmodule Sixnet.Overlay.PlatformTest do
 
   import Sixnet.AccountsFixtures
 
-  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Platform
-  alias Sixnet.Repo
 
-  describe "gateway_node/0 before the platform organization exists" do
+  describe "gateway_node/0 before a gateway is placed" do
     test "is nil, not a crash" do
-      refute Repo.get(Network, Network.platform_id())
-
       assert Platform.gateway_node() == nil
     end
 

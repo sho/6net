@@ -21,7 +21,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Overlay.Network
-  alias Sixnet.Identity.Principal
+  alias Sixnet.Actor
   alias Sixnet.Overlay
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.Inspection
@@ -153,7 +153,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
 
     for event <- events do
       assert event.actor_kind == "system"
-      assert event.actor_principal["principal"]["source"] == "computer_runner_config"
+      assert event.actor_principal["detail"]["source"] == "computer_runner_config"
     end
   end
 
@@ -285,7 +285,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
     # An address in the platform organization too, so only the machine's tenancy
     # stands between this node and a door.
     {:ok, _platform_grant} =
-      Overlay.grant_address(ctx.platform, customer, ctx.platform.organization)
+      Overlay.grant_address(ctx.platform, customer, network_of(ctx.platform))
 
     {ungranted, grant} = machine_node_fixture(ctx.platform)
     {:ok, _ended} = Overlay.deactivate_address(ctx.platform, grant, "moved")
@@ -333,7 +333,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
     configure([ctx.runner.id])
 
     {:ok, _revoked} =
-      Overlay.revoke_node(ctx.platform, ctx.runner, ctx.platform.organization, "gone")
+      Overlay.revoke_node(ctx.platform, ctx.runner, network_of(ctx.platform), "gone")
 
     assert pass() =~ "[error] Computer runner r0 has no vmrunner door"
     assert doors(ctx.runner) == []
@@ -379,7 +379,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
              Jason.decode!(route.resp_body)["services"]
 
     {:ok, %{config: %{rendered: inspected}}} =
-      Inspection.world(ctx.platform.organization, ctx.runner.id, :current)
+      Inspection.world(network_of(ctx.platform), ctx.runner.id, :current)
 
     assert [%{"forwardable" => true}] = inspected["services"]
 

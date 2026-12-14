@@ -28,20 +28,8 @@ defmodule Sixnet.AccountsFixtures do
     )
   end
 
-  @doc "The platform network, made once."
-  def system_org_fixture do
-    case Repo.get(Network, Network.platform_id()) do
-      %Network{} = network ->
-        network
-
-      nil ->
-        Repo.insert!(%Network{id: Network.platform_id(), name: "6net", slug: "sixnet"},
-          on_conflict: :nothing
-        )
-
-        Repo.get!(Network, Network.platform_id())
-    end
-  end
+  @doc "The platform network. `test_helper.exs` commits it before any test runs."
+  def system_org_fixture, do: Repo.get!(Network, Network.platform_id())
 
   def mark_organization_closed(%Network{id: id}, closed_at \\ DateTime.utc_now()) do
     {1, _} = Repo.update_all(from(n in Network, where: n.id == ^id), set: [closed_at: closed_at])
