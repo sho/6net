@@ -18,6 +18,8 @@ defmodule Sixnet.Overlay.Network do
     field :slug, :string
     field :overlay_prefix, EctoNetwork.INET
     field :closed_at, :utc_datetime_usec
+    # The client that made it. Nil on the platform's own network.
+    field :tenant_id, :binary_id
 
     timestamps()
   end

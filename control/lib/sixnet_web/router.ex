@@ -52,7 +52,25 @@ defmodule SixnetWeb.Router do
     get "/reconcile", DerpController, :reconcile
   end
 
-  scope "/api", SixnetWeb do
-    pipe_through :api
+  # The control API: a tenant's own system, with its credential.
+  pipeline :tenant do
+    plug :accepts, ["json"]
+    plug SixnetWeb.Plugs.TenantAuth
+  end
+
+  scope "/api/v1", SixnetWeb.Api do
+    pipe_through :tenant
+
+    put "/networks/:network_id", RosterController, :put_network
+    get "/networks/:network_id", RosterController, :show_network
+
+    put "/people/:person_id", RosterController, :put_person
+    delete "/people/:person_id", RosterController, :remove_person
+
+    put "/networks/:network_id/members/:person_id", RosterController, :add_member
+    delete "/networks/:network_id/members/:person_id", RosterController, :end_member
+
+    put "/networks/:network_id/subjects/:subject_id", RosterController, :put_subject
+    delete "/networks/:network_id/subjects/:subject_id", RosterController, :remove_subject
   end
 end

@@ -33,6 +33,8 @@ defmodule Sixnet.Subjects.Subject do
     field :computer_id, Ecto.UUID
     # On a computer: the id of the runner it is placed on, once placed.
     field :runner, :string
+    # The client that pushed it. Nil for subjects the service made itself.
+    field :tenant_id, :binary_id
 
     belongs_to :organization, Network
 
@@ -45,7 +47,16 @@ defmodule Sixnet.Subjects.Subject do
   @doc false
   def changeset(subject, attrs) do
     subject
-    |> cast(attrs, [:id, :kind, :label, :organization_id, :removed_at, :computer_id, :runner])
+    |> cast(attrs, [
+      :id,
+      :kind,
+      :label,
+      :organization_id,
+      :removed_at,
+      :computer_id,
+      :runner,
+      :tenant_id
+    ])
     |> validate_required([:id, :kind])
     |> validate_inclusion(:kind, @kinds)
     |> validate_network()

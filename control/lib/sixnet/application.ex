@@ -22,6 +22,7 @@ defmodule Sixnet.Application do
       {Registry, keys: :unique, name: Sixnet.Overlay.Traffic.Registry},
       {DynamicSupervisor, name: Sixnet.Overlay.Traffic.Supervisor, strategy: :one_for_one},
       # One token-bucket process per rate-limited endpoint.
+      SixnetWeb.ApiRateLimiter,
       SixnetWeb.NodeRevokeRateLimiter,
       SixnetWeb.OverlayHeadRateLimiter,
       SixnetWeb.OverlayDerpRateLimiter,
