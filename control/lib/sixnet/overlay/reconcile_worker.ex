@@ -1,0 +1,162 @@
+defmodule Sixnet.Overlay.ReconcileWorker do
+  @moduledoc """
+  Every minute, queues a render for every node whose facts have outrun it.
+
+  `Sixnet.Overlay.RenderWorker.enqueue/1` is the outbox and this is the net
+  under it. The outbox is transactional, so it cannot lose a render to a
+  process that died after commit — but it can lose one to a job discarded past
+  `max_attempts`, to a renderer bug fixed by a later deploy, to a
+  `mix ledger.rebuild` that moved a projection underneath documents nobody
+  re-rendered, and to a node that existed before any of this shipped.
+  `Sixnet.Overlay.Renders.stale_node_ids/1` derives the answer from the
+  ledgers instead of trusting the queue, which is what makes it a second
+  opinion rather than a second copy.
+
+  Every minute because master §4 measures a revocation in seconds: a minute is
+  the longest a lost render may leave a filter standing.
+
+  Enqueueing is free of duplicates — `RenderWorker`'s unique key coalesces a
+  node already queued — so a pass that finds the same node twice in a row
+  queues one job, and a node the outbox already queued costs this nothing. The
+  whole batch goes in one `Oban.insert_all/2`; see
+  `Sixnet.Overlay.RenderWorker.enqueue/1` for why that is safe here.
+
+  One question the ledgers cannot answer is asked beside it: whether a
+  computer's own node still has the World its computer's state calls for
+  (`Sixnet.Overlay.ComputerNodes.mismatched_node_ids/1`).
+
+  ## A pass is bounded
+
+  Each of the two answers at most `:reconcile_batch` nodes (500 by
+  default, `config :sixnet, Sixnet.Overlay`), oldest node id first. So a
+  pass costs the same whatever the fleet has been doing, and an installation
+  where everything is stale at once — the day this ships, the morning after a
+  `mix ledger.rebuild` — works through the fleet at 500 nodes a minute instead
+  of trying to queue all of it in one statement.
+
+  Nothing is lost by the cap. A node the pass did not reach is still stale on
+  the next one, and the order is stable, so the batch is a prefix that advances
+  rather than a sample that reshuffles.
+
+  ## The discard ceiling
+
+  A node whose LAST render was `discarded` inside the last hour is skipped.
+
+  A discard means five attempts failed, and the thing that failed them is
+  almost always about that node: a document it cannot render, a row the loader
+  raises on. Without a ceiling this worker would re-queue it sixty times an
+  hour, each one burning five attempts, and the queue would fill with retries
+  of a job nobody has fixed yet. The skip is counted into the
+  `#{inspect([:sixnet, :overlay, :reconcile])}` telemetry event, so a node
+  stuck behind it is visible rather than silent — as a count in the
+  measurements, and by id in the metadata, because "one node was skipped" and
+  "which node" are different questions and only the second one can be acted on.
+
+  An hour, and it is the LAST job that decides: a fix deployed now is picked up
+  at the top of the next hour without anybody touching the queue, and a node
+  whose render has since succeeded is not held back by a discard from before it.
+  """
+
+  use Oban.Worker, queue: :overlay, max_attempts: 3
+
+  import Ecto.Query
+
+  alias Sixnet.Overlay.ComputerNodes
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.Renders
+  alias Sixnet.Repo
+
+  @telemetry [:sixnet, :overlay, :reconcile]
+
+  # How long a discarded render holds its node back. See the moduledoc.
+  @discard_ceiling_seconds 3_600
+
+  @doc """
+  Queues the renders the ledgers say are owed, and reports what it found.
+
+  Always `:ok` once the enqueue succeeds — a pass that finds nothing stale is
+  not a failure, and neither is one that skips every node it found. What
+  happened is the `#{inspect(@telemetry)}` telemetry event: `stale` is what was
+  found owed, `skipped` how many of those are behind the discard
+  ceiling, and `enqueued` the rest. The metadata carries `skipped_node_ids` —
+  the ids themselves, because a count tells an operator that something is stuck
+  and nothing else, and this is the only place the answer exists.
+  """
+  @impl Oban.Worker
+  def perform(%Oban.Job{}) do
+    started = System.monotonic_time(:millisecond)
+
+    stale =
+      Enum.uniq(Renders.stale_node_ids() ++ ComputerNodes.mismatched_node_ids(Renders.batch()))
+
+    skipped = recently_discarded(stale, DateTime.utc_now())
+    owed = Enum.reject(stale, &MapSet.member?(skipped, &1))
+
+    {:ok, _jobs} = RenderWorker.enqueue(owed)
+
+    :telemetry.execute(
+      @telemetry,
+      %{
+        stale: length(stale),
+        skipped: MapSet.size(skipped),
+        enqueued: length(owed),
+        duration_ms: System.monotonic_time(:millisecond) - started
+      },
+      # In the order the pass found them, which is the order
+      # `Renders.stale_node_ids/1` answers in, so two passes reporting the same
+      # stuck nodes report the same list.
+      %{skipped_node_ids: Enum.filter(stale, &MapSet.member?(skipped, &1))}
+    )
+
+    :ok
+  end
+
+  # The newest render job per node, and the ones among them that are a discard
+  # from inside the ceiling. `DISTINCT ON` rather than a filter on state,
+  # because "the last job is a discard" and "there is a discard somewhere in
+  # this node's history" are different questions and only the first one should
+  # hold a node back.
+  #
+  # COUPLING: `oban_jobs_overlay_node_id_idx` is a PARTIAL expression index on
+  # `((args->>'node_id'), id DESC)` whose predicate is
+  # `worker = 'Sixnet.Overlay.RenderWorker'`. Three things below are what
+  # let Postgres read it, and none of them is decoration:
+  #
+  #   * the `job.worker ==` clause — a partial index is only read when the
+  #     query provably implies its predicate, and without this clause this
+  #     becomes a sequential scan of every job the installation has ever run,
+  #     once a minute. The worker name is a bound PARAMETER here, not a
+  #     literal, so the implication is proved on a CUSTOM plan, where the
+  #     parameter's value is known at planning time. Postgres only replaces a
+  #     custom plan with a generic one when the generic one is not more
+  #     expensive, and a generic plan here loses the index and with it the
+  #     whole point — so it stays custom. Spell the worker as a literal in a
+  #     `fragment/1` if that ever stops being true;
+  #   * `distinct` and `order_by` leading on `args->>'node_id'` ASC, which is
+  #     the index's first column, so the groups are walked rather than sorted;
+  #   * `id` DESC second, which is the index's second column, so the first row
+  #     of each group is that node's newest job and no sort is needed at all.
+  #
+  # Changing any of the three means reading the migration
+  # (20260829032154_index_oban_jobs_overlay_node_id.exs) first.
+  defp recently_discarded([], _now), do: MapSet.new()
+
+  defp recently_discarded(node_ids, now) do
+    cutoff = DateTime.add(now, -@discard_ceiling_seconds, :second)
+
+    from(job in Oban.Job,
+      where: job.worker == ^inspect(RenderWorker),
+      where: fragment("?->>'node_id'", job.args) in ^node_ids,
+      distinct: [asc: fragment("?->>'node_id'", job.args)],
+      order_by: [asc: fragment("?->>'node_id'", job.args), desc: job.id],
+      select: %{
+        node_id: fragment("?->>'node_id'", job.args),
+        state: job.state,
+        discarded_at: job.discarded_at
+      }
+    )
+    |> Repo.all()
+    |> Enum.filter(&(&1.state == "discarded" and DateTime.after?(&1.discarded_at, cutoff)))
+    |> MapSet.new(& &1.node_id)
+  end
+end

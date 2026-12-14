@@ -1,0 +1,70 @@
+defmodule Sixnet.Subjects.Subject do
+  @moduledoc """
+  Something a node can belong to: a machine, a person or a runtime. A fourth
+  kind, a computer, is a guest a client runs on one of its own hosts; a
+  machine made for it carries its id.
+
+  6net does not know what these are to the client. It keeps what it needs to
+  place a node and to stop placing it: an id the client chose, the kind, the
+  network, a label to build the node's name from, and when the client removed
+  it. A computer also carries the runner it is placed on, and is live until the
+  client removes it.
+
+  A machine, a runtime or a computer belongs to one network. A person belongs to none
+  here; the networks a person is in are their `Sixnet.Subjects.Membership`s.
+  """
+
+  use Sixnet.Schema
+
+  import Ecto.Changeset
+
+  alias Sixnet.Overlay.Network
+
+  @kinds ~w(machine user runtime computer)
+
+  @primary_key {:id, Ecto.UUID, autogenerate: false}
+
+  schema "subjects" do
+    field :kind, :string
+    field :label, :string
+    field :removed_at, :utc_datetime_usec
+    # On a machine: the computer it was made for. Not a foreign key, so a
+    # machine may arrive before its computer.
+    field :computer_id, Ecto.UUID
+    # On a computer: the id of the runner it is placed on, once placed.
+    field :runner, :string
+
+    belongs_to :organization, Network
+
+    timestamps()
+  end
+
+  @doc "Every valid kind."
+  def kinds, do: @kinds
+
+  @doc false
+  def changeset(subject, attrs) do
+    subject
+    |> cast(attrs, [:id, :kind, :label, :organization_id, :removed_at, :computer_id, :runner])
+    |> validate_required([:id, :kind])
+    |> validate_inclusion(:kind, @kinds)
+    |> validate_network()
+    |> foreign_key_constraint(:organization_id)
+  end
+
+  defp validate_network(changeset) do
+    case {get_field(changeset, :kind), get_field(changeset, :organization_id)} do
+      {"user", nil} ->
+        changeset
+
+      {"user", _id} ->
+        add_error(changeset, :organization_id, "a person belongs to no one network")
+
+      {_kind, nil} ->
+        add_error(changeset, :organization_id, "can't be blank")
+
+      {_kind, _id} ->
+        changeset
+    end
+  end
+end

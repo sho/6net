@@ -1,0 +1,976 @@
+defmodule Sixnet.Overlay.Grants do
+  @moduledoc """
+  The only writer of `node_grants` and `node_grant_slots`.
+
+  A grant is a node's place in one organization. Every entry point appends to
+  `node_grant_events` and lets the ledger's projection write the row. Nothing
+  here updates a projection column directly: a repair is
+  `mix ledger.rebuild --ledger overlay_node_grants`, never an `UPDATE`.
+
+  ## Host index allocation
+
+  Sequential from 1 under the organization's advisory lock, taken through
+  `Sixnet.Ledger.lock_now/4` so it is the ledger's own org lock and not a
+  second one — two locks for one aggregate is two lock orders, and two lock
+  orders is a deadlock waiting for load. The `max(host_index)` that decides the
+  next slot is read under that lock, which is the whole of the concurrency
+  story: two nodes granted at once serialize, and at our volumes that is free.
+
+  **Slots are never recycled.** A deactivated grant keeps its host index
+  forever, so an address never names two nodes in any log or filter (design
+  §2) — and so does a grant whose node has been deleted, which is why the
+  high-water mark is read from `Sixnet.Overlay.Grants.Slot` and not from
+  `node_grants`. That table cascades away with its node; the slot table does
+  not.
+
+  The space is 32 bits wide (`Sixnet.Overlay.Prefix.max_host_index/0`): four
+  billion lifetime nodes per organization, and an organization that spends them
+  all gets `{:error, :host_space_exhausted}` rather than a second node on an
+  address that is already in a filter somewhere.
+
+  ## Lock order
+
+  The global `overlay:prefix` lock first, then the ledger's per-org lock. So
+  `grant/3` calls `Sixnet.Overlay.Prefix.ensure/1` **before** it opens the
+  ledger's transaction, never inside it: one installation-wide lock taken
+  underneath one of thousands of per-org locks is an inversion waiting for a
+  writer that orders them the other way round. `address/1` takes neither — it
+  reads.
+
+  ## The address is not stored
+
+  It is the organization's `/64` plus the grant's host index, rendered on
+  demand by `address/1` out of `Sixnet.Overlay.Prefix`. An org's prefix and
+  a node's address cannot disagree when only one of them is written down.
+
+  ## The label is minted once
+
+  `dns_label` is the node's name as it stood at grant time, slugified and made
+  unique within the organization. **A rename does not relabel**: `renamed` is
+  an event on the node's own stream, and this stream never hears it. Making a
+  rename propagate would be a new `relabelled` kind here — a future amendment,
+  not something a reader should assume is already true.
+
+  ## The platform's own edges
+
+  `derive_platform_defaults/3` materialises design §8's three platform paths as
+  `reach_grants` rows. It lives here because a grant is what they hang off:
+  each one is an edge between the gateway and a node's place in one
+  organization, and both ends of any path need a grant. `grant/3` calls it, and
+  so does `Sixnet.Overlay.Services.approve/3` — which is the only moment the
+  second and third edges can appear, since a service cannot exist before its
+  node holds the grant this derives from.
+  """
+
+  import Ecto.Query
+
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Slug
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay.Grants.Slot
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.NodeGrantReducer
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.OrgEgress
+  alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrantEvent
+  alias Sixnet.Overlay.ReachGrants
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ResourceChanges
+  alias Sixnet.Overlay.Services
+  alias Sixnet.AfterCommit
+  alias Sixnet.Repo
+
+  # The one order this context's organization-scoped ledgers take their org
+  # locks in — `Sixnet.Overlay`'s moduledoc says why it is this order and
+  # what breaks without it. `deactivate/3` takes all four up front; every other
+  # writer here reaches them in this order anyway.
+  @lock_order [NodeGrantEvent, NodeServiceEvent, ReachGrantEvent, OrgEgressEvent]
+
+  @doc "The organizations in which a node currently holds an active grant."
+  @spec active_organization_ids(Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def active_organization_ids(node_id) do
+    Repo.all(
+      from(grant in NodeGrant,
+        where: grant.node_id == ^node_id and grant.status == :active,
+        select: grant.organization_id
+      )
+    )
+  end
+
+  @doc """
+  Gives a node an address in an organization, and returns the row the
+  projection wrote.
+
+  The organization is explicit rather than the scope's, because that is the
+  fact being written: a laptop is granted into every organization its owner
+  belongs to, one grant at a time.
+
+  A node that already holds a grant here is `{:error, changeset}` on the
+  `(node_id, organization_id)` unique index — one node, one address, one
+  organization.
+
+  A node that is not `:active` gets no address anywhere:
+  `{:error, :node_not_active}`. Revocation is terminal and terminal everywhere
+  (`Sixnet.Overlay.Nodes.revoke/3`), so an organization that has never seen
+  this node must refuse it too — otherwise a seized laptop re-enters the
+  network through the one tenant that had no reason to know. Read from the row
+  rather than from the struct the caller is holding, which may have been
+  enrolled long enough ago to be wrong.
+  """
+  @spec grant(term(), Node.t(), Network.ref()) :: {:ok, NodeGrant.t()} | {:error, term()}
+  def grant(actor, %Node{} = node, %{id: org_id} = organization) do
+    grant_id = UUIDv7.generate()
+
+    # Outside the transaction below, and that is the lock order: see the
+    # moduledoc. An organization is addressed once and every later grant finds
+    # the prefix already there.
+    with :ok <- node_active(node.id),
+         {:ok, _prefix} <- Prefix.ensure(organization) do
+      AfterCommit.transact(fn ->
+        # Org locks precede the node lock, as in ensure/4. Recheck liveness
+        # after waiting: a revoke may have committed since the initial read.
+        # The unique index still supplies the strict duplicate refusal.
+        with :ok <-
+               Ledger.lock_now(NodeGrantEvent.ledger_spec(), grant_id, Repo,
+                 organization_id: org_id
+               ),
+             :ok <- lock_org(NodeServiceEvent, org_id),
+             :ok <- lock_org(ReachGrantEvent, org_id),
+             :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node.id, Repo),
+             :ok <- node_active(node.id) do
+          place_grant(actor, grant_id, node, org_id, [])
+        end
+      end)
+    end
+  end
+
+  @doc """
+  The concurrency-safe, idempotent grant the (future) `GrantWorker` runs — a
+  `granted` that is safe to retry and safe to race against a revoke.
+
+  `grant/3` is the synchronous door a human decision takes and it is strict:
+  a duplicate is `{:error, changeset}` and a non-active node is
+  `{:error, :node_not_active}`. `ensure/3` is the async writer's door and its
+  contract is the worker's: a node already granted is `{:ok, grant}` (an
+  idempotent no-op, no second append and no second slot), a node revoked out
+  from under it is `{:error, :obsolete}` (the worker maps that to `:ok` — an
+  obsolete job is done, not failed), and a node whose grant here was
+  deactivated while the node stayed active is **reactivated**: the same row,
+  the same slot, the same label, with a `reactivated` event and its platform
+  edges derived afresh (the amendment's 'Several organisations': a membership
+  that ends and returns is the same name at the same address).
+
+  ## The locks, and why all four before any decision
+
+  `Prefix.ensure/1` runs OUTSIDE the transaction, so the installation-wide
+  `overlay:prefix` lock is never taken underneath a per-org lock (the moduledoc
+  rule `grant/3` obeys too). Inside, four locks in the canonical order
+  (`Sixnet.Overlay`'s moduledoc): `node_grant_events` (org, and this call's
+  candidate grant subject) → `node_service_events` (org — pre-acquired because
+  `Sixnet.Overlay.OwnerReach.for_grant/3` reads the person's services under
+  it) → `reach_grant_events` (org — pre-acquired because both derivations
+  append there, and taking either *after* the node's own lock would invert the
+  order) → `node_events` (the node's subject lock, last).
+
+  All four are held **before** the node's status is read, so the liveness
+  check and the grant append are atomic against a concurrent revoke:
+  `node_events` is the one lock a revoker also takes, so a node revoked first is
+  `:obsolete` **before** any grant is read or written — no provisional append,
+  no rollback, no leaked slot. The status check precedes the existing-grant
+  branches, so a provisioned-then-revoked node's retried job is `:obsolete`,
+  never a reactivation.
+
+  `:causation_id` in `opts` is stamped on the `granted` event — the enrollment
+  `registered` event the worker carries — or on the `reactivated`. The platform
+  edges keep their own causation, the event this appends.
+  """
+  @spec ensure(term(), Node.t(), Network.ref(), keyword()) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def ensure(actor, node, organization, opts \\ [])
+
+  def ensure(actor, %Node{} = node, %{id: org_id} = organization, opts) do
+    grant_id = UUIDv7.generate()
+
+    # Prefix first and outside, exactly as `grant/3` does — see its comment.
+    with {:ok, _prefix} <- Prefix.ensure(organization) do
+      AfterCommit.transact(fn ->
+        # The four canonical locks, in order, before any decision: the grant
+        # ledger's (org + this call's candidate subject), the service and reach
+        # ledgers' org locks (pre-acquired for the derivations below), then the
+        # node's own subject lock last.
+        with :ok <-
+               Ledger.lock_now(NodeGrantEvent.ledger_spec(), grant_id, Repo,
+                 organization_id: org_id
+               ),
+             :ok <- lock_org(NodeServiceEvent, org_id),
+             :ok <- lock_org(ReachGrantEvent, org_id),
+             :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node.id, Repo) do
+          ensure_under_locks(actor, grant_id, node.id, org_id, opts)
+        end
+      end)
+    end
+  end
+
+  # The whole decision, under all three locks. The node is RELOADED here, not
+  # taken from the caller's struct: the worker loaded it before this transaction,
+  # so a concurrent revoke or `Nodes.rename/3` may have committed under the
+  # `node_events` lock we now hold. Liveness FIRST — a revoked (or deleted) node
+  # is `:obsolete` before any grant branch, so a provisioned-then-revoked node's
+  # retry is `:obsolete`, not a reactivation — and the fresh row is what
+  # `place_grant/5` mints the `dns_label` from, so the label reflects the name as
+  # it stands at grant time (the moduledoc rule) and not a pre-lock snapshot.
+  defp ensure_under_locks(actor, grant_id, node_id, org_id, opts) do
+    case Repo.get(Node, node_id) do
+      %Node{status: :active} = node ->
+        case existing_grant(node_id, org_id) do
+          %NodeGrant{status: :active} = grant -> {:ok, grant}
+          %NodeGrant{} = grant -> reactivate(actor, grant, Keyword.take(opts, [:causation_id]))
+          nil -> place_grant(actor, grant_id, node, org_id, Keyword.take(opts, [:causation_id]))
+        end
+
+      _revoked_or_gone ->
+        {:error, :obsolete}
+    end
+  end
+
+  defp existing_grant(node_id, org_id) do
+    Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id)
+  end
+
+  @doc """
+  Takes one overlay ledger's ORG lock, and only it, inside the caller's
+  transaction.
+
+  For a writer that must hold a ledger's organization lock before it reads, or
+  before a lock that comes later in `Sixnet.Overlay`'s order, with no
+  subject to name: a path that does not exist yet, a set of services about to
+  be read. `event` is the ledger's event schema (`ReachGrantEvent`,
+  `NodeServiceEvent`, …). Re-entrant, so a writer below that takes the same
+  lock again takes nothing.
+  """
+  @spec lock_org(module(), Ecto.UUID.t()) :: :ok | {:error, term()}
+  def lock_org(event, org_id) do
+    spec = event.ledger_spec()
+
+    # `lock_now/4` takes the org lock and then the subject's. There is no
+    # subject here, so the subject key is overridden to the org's own, and the
+    # second take is that same re-entrant lock rather than a hash for a subject
+    # that does not exist.
+    Ledger.lock_now(spec, org_id, Repo,
+      organization_id: org_id,
+      key: spec.org_lock_key.(org_id)
+    )
+  end
+
+  # The `granted` append shared by both doors: spend the org's next slot, append
+  # the `granted` (carrying whatever causation the caller knows — the
+  # enrollment's `registered` for `ensure/3`, none for `grant/3`), and derive
+  # the paths caused by that `granted`. The caller has already taken the grant
+  # ledger's org lock, so the slot read-then-write below is serialized. A node
+  # that has an address but cannot reach the mothership is a node nobody can
+  # manage, and there is no window in which it is one.
+  defp place_grant(actor, grant_id, %Node{} = node, org_id, opts) do
+    with {:ok, host_index} <- spend_slot(org_id, node.id) do
+      payload = %{
+        "node_id" => node.id,
+        "organization_id" => org_id,
+        "host_index" => host_index,
+        "dns_label" => mint_dns_label(node, org_id)
+      }
+
+      with {:ok, appended, grant} <-
+             append_projected(
+               actor,
+               grant_id,
+               org_id,
+               [%{kind: "granted", payload: payload}],
+               Keyword.take(opts, [:causation_id])
+             ),
+           {:ok, _derived} <- derive_for_grant(actor, grant, List.last(appended).id) do
+        {:ok, grant}
+      end
+    end
+  end
+
+  # A grant deactivated while its node stayed active — a membership that ended
+  # and came back — is the same grant again: the slot was never given up and
+  # the label was never freed, so the node returns at the address and under
+  # the name it had. The paths `deactivate/3` withdrew are derived afresh,
+  # caused by the `reactivated` itself; a reopened path keeps its own stream.
+  defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id}, opts) do
+    # This grant's subject lock is taken here, after `node_events`. Safe: we
+    # already hold its org lock, and every holder of that subject lock takes
+    # the org lock first, so no one can hold it while waiting on us.
+    with {:ok, appended, grant} <-
+           append_projected(actor, grant_id, org_id, [%{kind: "reactivated", payload: %{}}], opts),
+         {:ok, _derived} <- derive_for_grant(actor, grant, List.last(appended).id) do
+      {:ok, grant}
+    end
+  end
+
+  # Every path a grant's arrival makes derivable, caused by the `granted` or
+  # `reactivated` that arrived: the platform's edges, and — for a person's
+  # machine — its paths to the services its owner's other machines serve to it
+  # (`Sixnet.Overlay.OwnerReach`). Both
+  # callers hold the service and reach ledgers' org locks already, so no
+  # derivation takes a lock out of order.
+  defp derive_for_grant(actor, %NodeGrant{} = grant, causation_id) do
+    with {:ok, defaults} <- derive_platform_defaults(actor, grant, causation_id: causation_id),
+         {:ok, owned} <- OwnerReach.for_grant(actor, grant, causation_id: causation_id) do
+      {:ok, defaults ++ owned}
+    end
+  end
+
+  @doc """
+  Materialises design §8's platform edges for one node grant, as `reach_grants`
+  rows with basis `platform_default`.
+
+  Three edges, and no more:
+
+    * this node → the organization's `gateway` listener, on the port that
+      listener declares and no other;
+    * the gateway → every **approved** service this node publishes in the org,
+      except the kinds `Sixnet.Overlay.OwnerReach.owner_only_kinds/0`
+      names (`ssh` and `desk`);
+    * the gateway → this node's own `api` service, which is the second edge
+      read for one particular kind.
+
+  Those kinds are the one exception to "the gateway reaches every approved
+  service". Such a service is a person's machine opened to that person's other
+  machines alone (`same_owner`), and nothing inbound reaches a person's
+  machine unless they turned it on for that reach (outpost design, decision
+  2). They turned it on for their machines, not for the platform.
+
+  They are rows rather than a rule inside the renderer because the renderer has
+  no implicit edges: every path it draws is a persisted grant with a basis, a
+  causation and an expiry, and the platform's own are not exempt.
+
+  Idempotent — see `Sixnet.Overlay.ReachGrants.grant_default/4` — so calling
+  it on every grant and every approval is safe. Returns only the paths it
+  actually opened, so `{:ok, []}` is the answer both for "already done" and for
+  an organization with **no gateway yet**, which is the ordinary state of a dev
+  worktree before S4.
+
+  Neither a grant that is not `:active` nor a node that is not `:active`
+  derives anything: the first had its paths withdrawn by `deactivate/3`, the
+  second by `Sixnet.Overlay.Nodes.revoke/3`, and re-deriving is not how
+  either comes back — a grant comes back through `ensure/4`'s `reactivated`,
+  which derives afresh once the grant is active again.
+  """
+  @spec derive_platform_defaults(term(), NodeGrant.t(), keyword()) ::
+          {:ok, [ReachGrant.t()]} | {:error, term()}
+  def derive_platform_defaults(actor, grant, opts \\ [])
+
+  def derive_platform_defaults(_actor, %NodeGrant{status: status}, _opts) when status != :active,
+    do: {:ok, []}
+
+  def derive_platform_defaults(actor, %NodeGrant{} = grant, opts) do
+    AfterCommit.transact(fn ->
+      with true <- active_node?(grant.node_id),
+           gateway = %NodeService{} <- gateway_service(grant.organization_id) do
+        open_each(actor, edges(grant, gateway), opts)
+      else
+        _no_gateway_or_no_node -> {:ok, []}
+      end
+    end)
+  end
+
+  # The node's status is read rather than taken off the grant: a grant stays
+  # `:active` in an organization the node was never removed from, and a revoked
+  # node holds no address anywhere.
+  defp active_node?(node_id) do
+    Repo.exists?(from(node in Node, where: node.id == ^node_id, where: node.status == :active))
+  end
+
+  # The same question where the answer is a refusal rather than "nothing to
+  # derive": `grant/3` is a decision somebody took and gets told why it failed,
+  # `derive_platform_defaults/3` is a consequence and simply has no work.
+  defp node_active(node_id) do
+    if active_node?(node_id), do: :ok, else: {:error, :node_not_active}
+  end
+
+  @doc """
+  The platform gateway in one organization, or `nil` while it has none.
+
+  The approved `gateway` listener declared there. The kind IS the identity — a
+  shape (an `api` service on 443) was one anybody could copy, and one the
+  gateway lost by moving port.
+
+  `nil` is an ordinary answer and not a failure: an organization gets its
+  gateway when S4 stands one up, and until then `derive_platform_defaults/3`
+  opens no platform edges and `Sixnet.Overlay.RenderWorker` renders no
+  documents. Both read this, which is why it is a door rather than a private
+  helper — "which listener is the mothership here" has one answer.
+  """
+  @spec gateway_service(Ecto.UUID.t()) :: NodeService.t() | nil
+  def gateway_service(org_id)
+
+  # The machine join stays as defence in depth. `Sixnet.Overlay.Services.declare/3`
+  # already refuses the kind to a node whose machine is not the platform's, so
+  # this can only ever narrow a set of one; what it buys is that a row inserted
+  # around that door — a bad migration, a hand-written repair — still cannot
+  # make a customer's listener the mothership.
+  #
+  # `status == :approved` is also what makes the gateway's own grant live
+  # without a join: `deactivate/3` removes every service a grant carried, so an
+  # approved service cannot outlive the grant behind it.
+  def gateway_service(org_id) do
+    Repo.one(
+      from(service in NodeService,
+        join: node in Node,
+        on: node.id == service.node_id,
+        join: machine in Subject,
+        on: machine.id == node.machine_id,
+        where: service.organization_id == ^org_id,
+        where: service.kind == :gateway,
+        where: service.status == :approved,
+        where: machine.organization_id == ^Network.platform_id(),
+        # `node_services_one_gateway_per_org` says there is at most one, so the
+        # ordering decides nothing today. The id breaks the tie anyway: two rows
+        # inserted in the same transaction share an `inserted_at`, and a query
+        # that answers differently on two runs is a query nobody can debug.
+        order_by: [asc: service.inserted_at, asc: service.id],
+        limit: 1
+      )
+    )
+  end
+
+  @doc """
+  Where to dial the organization's gateway: `%{address: , port: }`.
+
+  `gateway_service/1` says WHICH listener is the mothership; this says how to
+  reach it, which takes two more rows — the gateway node's grant in this
+  organization for the address, and the service itself for the port.
+
+  The grant must be `:active`. A deactivated grant's address is worse than no
+  address at all: a node handed one dials it, waits out its exchange timeout and
+  restarts, forever, with nothing said. So an inactive grant is
+  `{:error, :no_gateway}` — the same answer as an organization that never had
+  one, because there is nothing here a caller could reach either way.
+
+  A door rather than a private helper because every caller must agree — the
+  device flow's token response hands it to an external server. Two lookups
+  drifting apart is how one of them came to ignore `status` (review P2-6).
+  """
+  @spec gateway_endpoint(Ecto.UUID.t()) ::
+          {:ok, %{address: String.t(), port: pos_integer()}} | {:error, :no_gateway}
+  def gateway_endpoint(org_id) do
+    with %NodeService{node_id: node_id, port: port} <- gateway_service(org_id),
+         %NodeGrant{} = grant <-
+           Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id, status: :active),
+         {:ok, %Postgrex.INET{address: address}} <- address(grant) do
+      {:ok, %{address: address |> :inet.ntoa() |> to_string(), port: port}}
+    else
+      _unreachable -> {:error, :no_gateway}
+    end
+  end
+
+  # `{grantee_node_id, service}` for every edge design §8 names, minus the ones
+  # that would point a node at itself: the gateway holds a grant like any other
+  # node, so deriving ITS defaults would otherwise draw a path from the gateway
+  # to its own listener.
+  defp edges(%NodeGrant{} = grant, %NodeService{} = gateway) do
+    [{grant.node_id, gateway} | Enum.map(published(grant), &{gateway.node_id, &1})]
+    |> Enum.reject(fn {grantee_node_id, service} -> grantee_node_id == service.node_id end)
+  end
+
+  # Every service this node has approved in this organization — which is the
+  # second and third edges at once: a node's own `api` listener is one of them.
+  # The owner-only kinds are not the gateway's: see `derive_platform_defaults/3`.
+  defp published(%NodeGrant{node_id: node_id, organization_id: org_id}) do
+    Repo.all(
+      from(service in NodeService,
+        where: service.node_id == ^node_id,
+        where: service.organization_id == ^org_id,
+        where: service.status == :approved,
+        where: service.kind not in ^OwnerReach.owner_only_kinds()
+      )
+    )
+  end
+
+  defp open_each(actor, edges, opts) do
+    edges
+    |> Enum.reduce_while({:ok, []}, fn {grantee_node_id, service}, {:ok, opened} ->
+      case ReachGrants.grant_default(actor, grantee_node_id, service, opts) do
+        {:ok, :exists} -> {:cont, {:ok, opened}}
+        {:ok, reach} -> {:cont, {:ok, [reach | opened]}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:ok, opened} -> {:ok, Enum.reverse(opened)}
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  # The reason stamped on a case runtime's egress path when the runtime ends.
+  # Distinct from a `deactivate/3` withdrawal so an operator reading the row can
+  # tell "the case finished" from "the node's grant was pulled".
+  @runtime_ended_reason "the case runtime ended"
+
+  @doc """
+  The reach grant a starting case runtime earns from its org's egress selection.
+
+  Design §8: there are **no implicit edges**. "The org selected a relay" does
+  not by itself open a path — the renderer reads `reach_grants` and nothing
+  else — so the path is this row, with basis `org_egress_selection`, a
+  `basis_ref` at the selected service, a causation at the `service_selected`
+  event that implied it, and an expiry the caller gives (`:expires_at` in
+  `opts`, required only once a selection is found). A case that outlives its
+  grant loses its exit, which is the correct failure.
+
+  There is **no `expires_at` on `agent_runs`** and no `case_runtimes` table
+  (master §6): the design's "expires when the runtime ends" is honoured by
+  `withdraw_for_runtime_end/2`, which withdraws the path in the same transaction
+  the runtime ends in. `:expires_at` here is the backstop for the runtime that
+  never signals its end — a dead VM — and the reach-grant expiry sweeper
+  (`Sixnet.Overlay.ReachGrantSweeper`) reaps it. S6, which wires the case
+  lifecycle, supplies the runtime's own deadline.
+
+  Idempotent, through `Sixnet.Overlay.ReachGrants.grant_egress_selection/4`:
+  a re-derive on a restart finds the live path and appends nothing when it
+  already lasts at least as long; a later `:expires_at` extends it on its own
+  stream, and a dead one is reopened. Returns the
+  live `org_egress_selection` paths the runtime's case nodes hold afterwards, so
+  a first derive and an idempotent re-derive answer the same row.
+
+  Returns `{:ok, []}` when the org has selected nothing — not an error: a case
+  in an org with no egress simply has no exit, and the relay would refuse it
+  anyway (`Sixnet.Overlay.Egress.admit/2` → `not_selected`). The runtime's
+  node is resolved through `node → case_runtime_id → agent_runs`, the only
+  direction that linkage runs.
+  """
+  @spec derive_for_runtime_start(term(), Subject.t(), keyword()) ::
+          {:ok, [ReachGrant.t()]} | {:error, term()}
+  def derive_for_runtime_start(actor, %Subject{kind: "runtime"} = runtime, opts \\ []) do
+    AfterCommit.transact(fn ->
+      case selected_egress(runtime.organization_id) do
+        nil ->
+          {:ok, []}
+
+        {%NodeService{} = service, causation_id} ->
+          expires_at = Keyword.fetch!(opts, :expires_at)
+
+          runtime.id
+          |> case_node_ids()
+          |> Enum.reduce_while({:ok, :opened}, fn node_id, {:ok, :opened} ->
+            case ReachGrants.grant_egress_selection(actor, node_id, service,
+                   expires_at: expires_at,
+                   causation_id: causation_id
+                 ) do
+              {:ok, _reach} -> {:cont, {:ok, :opened}}
+              {:error, error} -> {:halt, {:error, error}}
+            end
+          end)
+          |> case do
+            {:ok, :opened} -> {:ok, active_egress_grants(runtime.id)}
+            {:error, error} -> {:error, error}
+          end
+      end
+    end)
+  end
+
+  @doc """
+  Withdraws the egress paths a case runtime holds, in the caller's transaction.
+
+  Design §8 invariant 4 is "synchronously, in the same transaction" — so this
+  takes no transaction of its own and is meant to be called from inside the one
+  that ends the runtime (S6 wires that). Each `Sixnet.Overlay.ReachGrants.revoke/3`
+  appends `revoked` and queues the render that closes the path; a job that
+  revoked a moment later would be a moment during which a finished case still
+  had an exit.
+
+  Only the runtime's own `org_egress_selection` paths are withdrawn. A case
+  node's `platform_default` edges to the gateway are the node's, not the
+  runtime's, and go when the node's grant is deactivated
+  (`Sixnet.Overlay.Nodes.revoke/3`). Withdrawing on a runtime that holds no
+  such path is `{:ok, []}`, not an error.
+  """
+  @spec withdraw_for_runtime_end(term(), Subject.t()) ::
+          {:ok, [ReachGrant.t()]} | {:error, term()}
+  def withdraw_for_runtime_end(actor, %Subject{kind: "runtime"} = runtime) do
+    runtime.id
+    |> active_egress_grants()
+    |> Enum.reduce_while({:ok, []}, fn reach, {:ok, revoked} ->
+      case ReachGrants.revoke(actor, reach, @runtime_ended_reason) do
+        {:ok, reach} -> {:cont, {:ok, [reach | revoked]}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:ok, revoked} -> {:ok, Enum.reverse(revoked)}
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  # The org's current egress selection as `{service, causation_event_id}`, or
+  # `nil` when nothing is selected. The causation is the latest
+  # `org_egress_events.service_selected` — the decision currently in effect, and
+  # the one whose `selected_service_id` this projection reflects.
+  defp selected_egress(org_id) do
+    case Repo.get_by(OrgEgress, organization_id: org_id) do
+      %OrgEgress{selected_service_id: service_id} when not is_nil(service_id) ->
+        {Repo.get!(NodeService, service_id), current_selection_event(org_id)}
+
+      _no_selection ->
+        nil
+    end
+  end
+
+  defp current_selection_event(org_id) do
+    Repo.one(
+      from(event in OrgEgressEvent,
+        where: event.organization_id == ^org_id and event.kind == "service_selected",
+        order_by: [desc: event.org_seq],
+        limit: 1,
+        select: event.id
+      )
+    )
+  end
+
+  # The runtime's case nodes — `node → case_runtime_id → agent_runs` is the only
+  # direction the linkage runs (there is no `node_id` on `agent_runs`). Active
+  # only: a revoked node holds no address to render a path's `src` from.
+  defp case_node_ids(run_id) do
+    Repo.all(
+      from(node in Node,
+        where: node.case_runtime_id == ^run_id,
+        where: node.status == :active,
+        select: node.id
+      )
+    )
+  end
+
+  # The live egress paths the runtime's case nodes hold — the derivation's
+  # result and the withdrawal's subject. Basis `org_egress_selection` only, so
+  # the platform's own edges are left to the node's own lifecycle.
+  defp active_egress_grants(run_id) do
+    node_ids = case_node_ids(run_id)
+
+    Repo.all(
+      from(reach in ReachGrant,
+        where: reach.grantee_node_id in ^node_ids,
+        where: reach.basis == :org_egress_selection,
+        where: reach.status == :active
+      )
+    )
+  end
+
+  @doc """
+  Ends a grant, keeping its slot — and takes both ends of every path that grant
+  was holding up down with it.
+
+  The row stays and so does its host index: the address it named is spent
+  forever (design §2). What does not stay is anything the grant was the reason
+  for, and there are two halves of that, because a rendered path needs a grant
+  at **each** end:
+
+    * the **service** end — a service exists only where its node holds a grant,
+      so every service the node published in this tenant is `removed`, which
+      withdraws the paths pointing at it;
+    * the **grantee** end — a path's `src` is rendered from the grantee's
+      address in this organization, and a deactivated grant leaves no address
+      to render, so every path the node holds here as grantee is `revoked`.
+
+  Both in this transaction (design §8 invariant 4), so the renderer never sees
+  the in-between. In this organization and no other: the same node keeps the
+  addresses and the paths it holds elsewhere.
+
+  The grant row is not deleted, which is why this is the writer's job rather
+  than a foreign key's: `node_services`' and `reach_grants`' composite keys
+  only fire on a DELETE.
+
+  A grant already ended is `{:ok, grant}` and appends no second `deactivated`.
+  The status is re-read under the locks below, not taken from the caller's
+  struct, exactly as `ensure/4` re-decides under its own: two writers that
+  both read the grant as active — `Sixnet.Overlay.UserGrants.reconcile/1`
+  and a node revocation, say — end it once. The withdrawal still runs for an
+  ended grant, and finds nothing to do unless something was opened against it
+  after it ended: a path's composite key asks whether the grant row exists,
+  not whether it is active, and `Sixnet.Overlay.Nodes.revoke/3` relies on
+  this call to sweep those too. Both halves act only on live rows, so on a
+  clean ended grant they write nothing.
+
+  ## Why the four org locks are taken up front
+
+  This is the widest cascade in the context — it writes all four
+  organization-scoped streams — and the order it would take their locks in
+  *emergently* is not stable: `remove_services/4` reaches `reach_grant_events`
+  only when a path exists and `org_egress_events` always, so a grant carrying a
+  selected relay that nothing reaches, on a node that is itself a grantee
+  somewhere, would take org egress **before** the reach grants and invert the
+  order in `Sixnet.Overlay`'s moduledoc. Taking all four here, in that
+  order, before anything else, makes every lock below a re-entrant no-op and
+  the order structural rather than a property of which rows happen to exist.
+  An advisory lock nobody contends is a hash and a memory write; four of them
+  are cheaper than one deadlock.
+  """
+  @spec deactivate(term(), NodeGrant.t(), String.t()) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def deactivate(
+        actor,
+        %NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id},
+        reason
+      ) do
+    withdrawal = "the node's grant was deactivated: #{reason}"
+
+    AfterCommit.transact(fn ->
+      with :ok <- lock_ledgers_in_order(org_id),
+           {:ok, grant} <- end_once(actor, grant_id, org_id, reason),
+           :ok <- remove_services(actor, node_id, org_id, withdrawal),
+           {:ok, _withdrawn} <-
+             ReachGrants.revoke_for_grantee_in_org(actor, node_id, org_id, withdrawal) do
+        {:ok, grant}
+      end
+    end)
+  end
+
+  defp end_once(actor, grant_id, org_id, reason) do
+    case Repo.get!(NodeGrant, grant_id) do
+      %NodeGrant{status: :active} ->
+        append(actor, grant_id, org_id, [%{kind: "deactivated", payload: %{"reason" => reason}}])
+
+      %NodeGrant{} = ended ->
+        {:ok, ended}
+    end
+  end
+
+  @doc """
+  Takes every organization-scoped overlay lock, for every organization named,
+  in the two orders that matter: `organization_id` ascending, and within each
+  organization the inter-ledger order above.
+
+  For a caller whose decision cascades into more than one tenant and which must
+  hold a lock of its own — `Sixnet.Overlay.Nodes.revoke/3` and the node
+  subject lock — so that every org lock is taken before it rather than after.
+  A caller acting on ONE organization does not need this: `deactivate/3` takes
+  the same locks itself and every other writer here reaches them in order
+  anyway.
+
+  Duplicates are folded and the list is sorted here rather than trusted from
+  the caller, because an order the caller has to remember is an order that
+  eventually gets remembered wrong.
+  """
+  @spec lock_organizations([Ecto.UUID.t()]) :: :ok | {:error, term()}
+  def lock_organizations(organization_ids) when is_list(organization_ids) do
+    organization_ids
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> Enum.reduce_while(:ok, fn org_id, :ok ->
+      case lock_ledgers_in_order(org_id) do
+        :ok -> {:cont, :ok}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  defp lock_ledgers_in_order(org_id) do
+    Enum.reduce_while(@lock_order, :ok, fn event, :ok ->
+      case lock_org(event, org_id) do
+        :ok -> {:cont, :ok}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  # Every service the node still publishes in this organization, withdrawn.
+  # `Services.remove/3` is what withdraws the paths to each of them, so this
+  # walks one level and the reach grants follow from there.
+  defp remove_services(actor, node_id, org_id, reason) do
+    from(service in NodeService,
+      where: service.node_id == ^node_id,
+      where: service.organization_id == ^org_id,
+      where: service.status != :removed
+    )
+    |> Repo.all()
+    |> Enum.reduce_while(:ok, fn service, :ok ->
+      case Services.remove(actor, service, reason) do
+        {:ok, _service} -> {:cont, :ok}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  @doc """
+  The address this grant names: the organization's `/64` plus its host index.
+
+  Derived on every read, never stored. **The arithmetic lives in
+  `Sixnet.Overlay.Prefix.address/2`**, and this is the row-shaped door onto
+  it: S3's ingress resolves an attributed address back to a node through here,
+  and `Sixnet.Overlay.Render` calls the same `Prefix` function directly on
+  the rows it was already handed rather than issuing a query per grant.
+
+  A **read**: an organization that somehow holds a grant without a prefix is
+  `{:error, :organization_has_no_prefix}`, not an allocation. Allocating here
+  would take the installation-wide prefix lock on the ingress path, and the
+  organization was addressed by `grant/3` before this grant existed.
+  """
+  @spec address(NodeGrant.t()) :: {:ok, Postgrex.INET.t()} | {:error, term()}
+  def address(%NodeGrant{organization_id: org_id, host_index: host_index}) do
+    # A grant's organization_id is a foreign key: a missing row is a broken
+    # database, not a case to handle.
+    case Repo.get!(Network, org_id) do
+      %{overlay_prefix: nil} ->
+        {:error, :organization_has_no_prefix}
+
+      %{overlay_prefix: %Postgrex.INET{} = prefix} ->
+        with %Postgrex.INET{} = address <- Prefix.address(prefix, host_index) do
+          {:ok, address}
+        end
+    end
+  end
+
+  # The next slot, taken. Read and written under the ledger's org lock, which
+  # is the only thing that makes `max + 1` safe — and read from the slot table,
+  # whose rows outlive the nodes that spent them.
+  defp spend_slot(org_id, node_id) do
+    with {:ok, host_index} <- next_host_index(org_id) do
+      %Slot{organization_id: org_id, host_index: host_index, node_id: node_id}
+      |> Repo.insert()
+      |> case do
+        {:ok, _slot} -> {:ok, host_index}
+        {:error, changeset} -> {:error, changeset}
+      end
+    end
+  end
+
+  @doc false
+  # The high-water mark over the org's slots, plus one. Every index ever issued
+  # has a row here, including the ones whose node is gone: that is what "never
+  # recycled" means in code.
+  @spec next_host_index(Ecto.UUID.t()) ::
+          {:ok, pos_integer()} | {:error, :host_space_exhausted}
+  def next_host_index(org_id) do
+    high_water =
+      Repo.one(
+        from(slot in Slot,
+          where: slot.organization_id == ^org_id,
+          select: coalesce(max(slot.host_index), 0)
+        )
+      )
+
+    candidate = high_water + 1
+
+    if candidate > Prefix.max_host_index() do
+      {:error, :host_space_exhausted}
+    else
+      {:ok, candidate}
+    end
+  end
+
+  # The node's name, as a label the organization has not used. Read under the
+  # same lock as the host index, for the same reason. Minted once: see the
+  # moduledoc on why a rename does not reach this.
+  #
+  # Slugged one segment at a time, so `harbor.ada` keeps its dot — the dot
+  # is what says which segment is the machine and which the person — and made
+  # unique on the FIRST segment: two Macs called harbor are `harbor.ada` and
+  # `harbor-2.ada`, and the person's own name is never the thing misspelt.
+  defp mint_dns_label(%Node{name: name}, org_id) do
+    taken =
+      Repo.all(
+        from(grant in NodeGrant,
+          where: grant.organization_id == ^org_id,
+          select: grant.dns_label
+        )
+      )
+      |> MapSet.new()
+
+    [head | rest] = name |> String.split(".") |> Enum.map(&Slug.slugify/1)
+    rest = Enum.join(rest, ".")
+
+    Stream.iterate(1, &(&1 + 1))
+    |> Stream.map(fn
+      1 -> head
+      n -> "#{head}-#{n}"
+    end)
+    |> Enum.find(fn candidate -> not MapSet.member?(taken, join(candidate, rest)) end)
+    |> join(rest)
+  end
+
+  defp join(head, ""), do: head
+  defp join(head, rest), do: "#{head}.#{rest}"
+
+  defp append(actor, grant_id, org_id, events) do
+    with {:ok, _appended, grant} <- append_projected(actor, grant_id, org_id, events) do
+      {:ok, grant}
+    end
+  end
+
+  # `append/4` for the one caller that needs the events back as well as the
+  # row: `grant/3` passes the `granted` it just wrote as the causation of the
+  # platform edges it derives, and nothing derives a causation for it.
+  #
+  # The render is queued in the SAME transaction as the fact that owes it —
+  # see `Sixnet.Overlay.RenderWorker.enqueue/1`. The granted node and no
+  # other: a grant is its address, its name and its DNS answer in one tenant,
+  # all three of them its own. What the grant CARRIES — the services it
+  # publishes, the paths that end on it — is withdrawn by `deactivate/3`
+  # through the writers that own those streams, and each of those queues the
+  # far ends from the stream it lands on.
+  defp append_projected(actor, grant_id, org_id, events, opts \\ []) do
+    AfterCommit.transact(fn ->
+      with {:ok, appended, grant} <-
+             Ledger.append_now_projected(
+               Repo,
+               NodeGrantEvent.ledger_spec(),
+               grant_id,
+               actor,
+               events,
+               [organization_id: org_id] ++ Keyword.take(opts, [:causation_id])
+             ),
+           {:ok, _renders} <- RenderWorker.enqueue([grant.node_id]) do
+        ResourceChanges.announce(org_id, "node_grants")
+        ResourceChanges.refusals_changed(org_id)
+        {:ok, {appended, grant}}
+      end
+    end)
+    |> case do
+      {:ok, {appended, grant}} -> {:ok, appended, grant}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  # The projection AND the rebuild. Folds the whole stream and writes the
+  # `node_grants` row it describes, so the row is always a cache of its stream
+  # and never an independent opinion.
+  #
+  # The organization narrows the stream: this ledger has an org column, and a
+  # fold that does not say which tenant it is folding is one schema change away
+  # from folding two.
+  @spec project(Ecto.Repo.t(), Ecto.UUID.t(), Ecto.UUID.t()) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def project(repo, grant_id, org_id) do
+    state =
+      NodeGrantEvent.ledger_spec()
+      |> Ledger.stream(grant_id, repo, organization_id: org_id)
+      |> NodeGrantReducer.reduce()
+
+    attrs = %{
+      node_id: state.node_id,
+      organization_id: state.organization_id,
+      host_index: state.host_index,
+      dns_label: state.dns_label,
+      status: state.status
+    }
+
+    # An empty stream folds to `node_id: nil, status: nil`, and
+    # `NodeGrant.changeset` requires both — so rebuilding a subject that has no
+    # events is `{:error, changeset}` by design.
+    grant = repo.get(NodeGrant, grant_id) || %NodeGrant{id: grant_id}
+
+    grant
+    |> NodeGrant.changeset(attrs)
+    |> repo.insert_or_update()
+  end
+end

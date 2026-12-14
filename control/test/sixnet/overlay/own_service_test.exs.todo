@@ -1,0 +1,427 @@
+defmodule Sixnet.Overlay.OwnServiceTest do
+  @moduledoc """
+  A person opens `ssh`, `api` or `desk` on their own machine through
+  `Sixnet.Overlay.declare_own_service/3`, and withdraws it through
+  `remove_own_service/3`.
+
+  The door's own check is ownership, read off the node row; an admin's
+  declaration is approved in the same call and a member's waits. Every refusal
+  appends nothing, and a re-serve re-enters the same service and reopens the
+  same paths.
+  """
+
+  use Sixnet.DataCase, async: true
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Sixnet.AccountsFixtures
+  import Sixnet.OverlayFixtures
+
+  alias Sixnet.Actor
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Inspection
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrantEvent
+  alias Sixnet.Overlay.Services
+
+  setup do
+    stub_head!()
+
+    scope = overlay_scope_fixture()
+    gateway = gateway_fixture(scope)
+    {mac, _mac_grant} = user_node_fixture(scope, name: "mac")
+    {ryzen, ryzen_grant} = user_node_fixture(scope, name: "ryzen")
+
+    %{scope: scope, gateway: gateway, mac: mac, ryzen: ryzen, ryzen_grant: ryzen_grant}
+  end
+
+  defp ssh, do: %{kind: :ssh, port: 22}
+
+  defp member_scope(%Actor{organization: organization}, role \\ :member) do
+    user = user_fixture()
+    organization_membership_fixture(organization, user, %{role: role})
+    scope_for_user(user, organization, :inertia)
+  end
+
+  # A member's node is enrolled and granted by an admin, as a real join is.
+  defp node_of(%Actor{} = admin, %Actor{user: user}),
+    do: granted_node_fixture(admin, %{user_id: user.id})
+
+  defp path(grantee_node_id, %NodeService{id: service_id}) do
+    Repo.get_by(ReachGrant, grantee_node_id: grantee_node_id, service_id: service_id)
+  end
+
+  defp service_events(%NodeService{id: id, organization_id: org_id}) do
+    NodeServiceEvent.ledger_spec()
+    |> Ledger.stream(id, Repo, organization_id: org_id)
+    |> Enum.map(& &1.kind)
+  end
+
+  # An `api` a member's machine declared on its own heartbeat, which an admin
+  # then approved: the listener a person's `net unserve` must not take away.
+  defp approved_api(ctx, port) do
+    {:ok, [api]} = Services.declare_advertised(ctx.box, [%{kind: "api", port: port}])
+    {:ok, api} = Overlay.approve_service(ctx.scope, api, "the box's api")
+    api
+  end
+
+  defp service_reasons(%NodeService{id: id, organization_id: org_id}) do
+    NodeServiceEvent.ledger_spec()
+    |> Ledger.stream(id, Repo, organization_id: org_id)
+    |> Enum.map(& &1.payload["reason"])
+  end
+
+  defp event_counts,
+    do: {Repo.aggregate(NodeServiceEvent, :count), Repo.aggregate(ReachGrantEvent, :count)}
+
+  describe "an admin declaring on their own machine" do
+    test "by address, by label and by node id: approved at once, and the mac reaches it", ctx do
+      refs = [
+        &grant_address_string/1,
+        & &1.dns_label,
+        & &1.node_id
+      ]
+
+      for ref <- refs do
+        {box, grant} = user_node_fixture(ctx.scope)
+
+        assert {:ok, %{service: service, approved?: true, name: name}} =
+                 Overlay.declare_own_service(ctx.scope, ref.(grant), ssh())
+
+        assert service.node_id == box.id
+        assert service.kind == :ssh
+        assert service.port == 22
+        assert service.status == :approved
+        assert name == "#{grant.dns_label}.#{network_of(ctx.scope).slug}.overlay.internal"
+
+        assert %ReachGrant{status: :active, basis: :same_owner} = path(ctx.mac.id, service)
+        refute path(ctx.gateway.node.id, service)
+      end
+    end
+
+    test "desk is a person's own kind: same_owner from the mac, never the gateway", ctx do
+      assert {:ok, %{service: service, approved?: true}} =
+               Overlay.declare_own_service(ctx.scope, grant_address_string(ctx.ryzen_grant), %{
+                 kind: :desk,
+                 port: 7_801
+               })
+
+      assert service.kind == :desk
+      assert %ReachGrant{status: :active, basis: :same_owner} = path(ctx.mac.id, service)
+      refute path(ctx.gateway.node.id, service)
+      refute path(ctx.ryzen.id, service)
+    end
+
+    test "desk on the port ssh already holds is port_taken, and appends nothing", ctx do
+      ref = grant_address_string(ctx.ryzen_grant)
+      {:ok, _} = Overlay.declare_own_service(ctx.scope, ref, ssh())
+      before = Repo.aggregate(NodeServiceEvent, :count)
+
+      assert {:error, {:port_taken, %{kind: :ssh}}} =
+               Overlay.declare_own_service(ctx.scope, ref, %{kind: :desk, port: 22})
+
+      assert Repo.aggregate(NodeServiceEvent, :count) == before
+    end
+
+    test "desk on a machine node is declared, awaiting approval: a host's door is a machine kind",
+         ctx do
+      {machine, _grant} = machine_node_fixture(ctx.scope, name: "server")
+
+      assert {:ok, %NodeService{kind: :desk, status: :declared}} =
+               Overlay.declare_service(ctx.scope, machine, %{
+                 organization_id: ctx.scope.network_id,
+                 kind: :desk,
+                 port: 7_801
+               })
+    end
+
+    test "an api, approved at once, and the mac reaches it as the gateway does", ctx do
+      assert {:ok, %{service: api, approved?: true}} =
+               Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, %{kind: :api, port: 8080})
+
+      assert api.kind == :api
+      assert api.status == :approved
+      assert %ReachGrant{status: :active, basis: :same_owner} = path(ctx.mac.id, api)
+
+      assert %ReachGrant{status: :active, basis: :platform_default} =
+               path(ctx.gateway.node.id, api)
+    end
+
+    test "the approval names its reason and is caused by this call", ctx do
+      {:ok, %{service: service}} =
+        Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+
+      assert service_events(service) == ["declared", "approved"]
+
+      approved =
+        NodeServiceEvent.ledger_spec()
+        |> Ledger.stream(service.id, Repo, organization_id: service.organization_id)
+        |> List.last()
+
+      assert approved.payload["reason"] == "declared and approved by its owner, an admin"
+    end
+
+    test "declaring twice is one service and one declaration", ctx do
+      {:ok, %{service: first}} = Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+      counts = event_counts()
+
+      assert {:ok, %{service: second, approved?: true}} =
+               Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+
+      assert second.id == first.id
+      assert event_counts() == counts
+    end
+
+    test "removed then declared again: the same service, approved, the mac's path reopened on its own stream",
+         ctx do
+      {:ok, %{service: served}} = Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+      reach = path(ctx.mac.id, served)
+
+      assert {:ok, %NodeService{status: :removed}} =
+               Overlay.remove_own_service(ctx.scope, ctx.ryzen.id, ssh())
+
+      assert %ReachGrant{status: :revoked} = path(ctx.mac.id, served)
+
+      assert {:ok, %{service: again, approved?: true}} =
+               Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+
+      assert again.id == served.id
+      assert service_events(again) == ["declared", "approved", "removed", "declared", "approved"]
+
+      reopened = path(ctx.mac.id, again)
+      assert reopened.id == reach.id
+      assert reopened.status == :active
+      assert Repo.aggregate(from(r in ReachGrant, where: r.service_id == ^served.id), :count) == 1
+    end
+
+    test "a port holding a live service of another kind is refused, and nothing is appended",
+         ctx do
+      {:ok, _api} =
+        Overlay.declare_service(ctx.scope, ctx.ryzen, %{
+          organization_id: ctx.scope.network_id,
+          kind: :api,
+          port: 22
+        })
+
+      counts = event_counts()
+
+      assert {:error, {:port_taken, %{kind: :api}}} =
+               Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+
+      assert event_counts() == counts
+    end
+
+    test "a machine whose address here has ended is not granted", ctx do
+      {:ok, _grant} = Overlay.deactivate_address(ctx.scope, ctx.ryzen_grant, "left")
+      counts = event_counts()
+
+      assert {:error, :node_not_granted} =
+               Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, ssh())
+
+      assert event_counts() == counts
+    end
+  end
+
+  describe "a member declaring on their own machine" do
+    test "waits as declared, opens nothing, and an admin's approval opens the path", ctx do
+      member = member_scope(ctx.scope)
+      {laptop, _} = node_of(ctx.scope, member)
+      {box, _} = node_of(ctx.scope, member)
+
+      assert {:ok, %{service: service, approved?: false}} =
+               Overlay.declare_own_service(member, box.id, ssh())
+
+      assert service.status == :declared
+      refute path(laptop.id, service)
+
+      {:ok, _approved} = Overlay.approve_service(ctx.scope, service, "their own machines")
+
+      assert %ReachGrant{status: :active, basis: :same_owner, basis_ref: basis_ref} =
+               path(laptop.id, service)
+
+      assert basis_ref == member.id
+      refute path(ctx.mac.id, service)
+    end
+
+    # A member's own `desk` door, opened by their core, needs no admin
+    # (Ada, 2026-10-26): it is approved at once, and the approval opens the
+    # member's own machines and nothing else, the gateway least of all.
+    test "a member's desk door is approved at once and opens their machines, never the gateway",
+         ctx do
+      member = member_scope(ctx.scope)
+      {laptop, _} = node_of(ctx.scope, member)
+      {box, _} = node_of(ctx.scope, member)
+      desk = %{kind: :desk, port: 7_801}
+
+      assert {:ok, %{service: service, approved?: true}} =
+               Overlay.declare_own_service(member, box.id, desk, approve: :desk_door)
+
+      assert service.status == :approved
+      assert %ReachGrant{status: :active, basis: :same_owner} = path(laptop.id, service)
+      refute path(ctx.gateway.node.id, service)
+      refute path(ctx.mac.id, service)
+
+      org = network_of(ctx.scope)
+      assert {:allowed, %{basis: :same_owner}} = Inspection.check(org, laptop.id, box.id, 7_801)
+      assert {:denied, _} = Inspection.check(org, ctx.gateway.node.id, box.id, 7_801)
+    end
+
+    # Without the core's word a desk is any listener on any port the member
+    # names, sshd's included, so it waits for an admin as ssh does.
+    test "a member's desk declared without the door's word waits on sshd's port too", ctx do
+      member = member_scope(ctx.scope)
+      {laptop, _} = node_of(ctx.scope, member)
+      {box, _} = node_of(ctx.scope, member)
+
+      assert {:ok, %{service: service, approved?: false}} =
+               Overlay.declare_own_service(member, box.id, %{kind: :desk, port: 22})
+
+      assert service.status == :declared
+      refute path(laptop.id, service)
+
+      assert {:denied, _} =
+               Inspection.check(network_of(ctx.scope), laptop.id, box.id, 22)
+    end
+  end
+
+  describe "refusals append nothing" do
+    test "someone else's machine is not yours", ctx do
+      member = member_scope(ctx.scope)
+      counts = event_counts()
+
+      assert {:error, :not_your_machine} =
+               Overlay.declare_own_service(member, ctx.ryzen.id, ssh())
+
+      assert event_counts() == counts
+    end
+
+    test "a node in another organization is not found, by id or by address", ctx do
+      elsewhere = bound_to(ctx.scope, organization_fixture())
+      {laptop, grant} = user_node_fixture(elsewhere)
+      counts = event_counts()
+
+      for ref <- [laptop.id, grant_address_string(grant), grant.dns_label] do
+        assert {:error, :node_not_found} = Overlay.declare_own_service(ctx.scope, ref, ssh())
+      end
+
+      assert event_counts() == counts
+    end
+
+    test "a kind a person may not declare is not allowed", ctx do
+      counts = event_counts()
+
+      for kind <- [:db, :egress, :gateway, :preview] do
+        assert {:error, :kind_not_allowed} =
+                 Overlay.declare_own_service(ctx.scope, ctx.ryzen.id, %{kind: kind, port: 22})
+      end
+
+      assert event_counts() == counts
+    end
+
+    test "an API key is not a person", ctx do
+      key = api_scope_fixture(organization: network_of(ctx.scope))
+      counts = event_counts()
+
+      assert {:error, :person_required} = Overlay.declare_own_service(key, ctx.ryzen.id, ssh())
+      assert event_counts() == counts
+    end
+
+    test "a server's node is nobody's own machine", ctx do
+      {server, _grant} = machine_node_fixture(ctx.scope)
+
+      assert {:error, :not_your_machine} =
+               Overlay.declare_own_service(ctx.scope, server.id, ssh())
+    end
+  end
+
+  describe "withdrawing" do
+    setup ctx do
+      member = member_scope(ctx.scope)
+      {laptop, _} = node_of(ctx.scope, member)
+      {box, _} = node_of(ctx.scope, member)
+      {:ok, %{service: service}} = Overlay.declare_own_service(member, box.id, ssh())
+      {:ok, service} = Overlay.approve_service(ctx.scope, service, "their own machines")
+
+      %{member: member, laptop: laptop, box: box, service: service}
+    end
+
+    test "by its owner, the service and the path go together", ctx do
+      assert {:ok, %NodeService{status: :removed}} =
+               Overlay.remove_own_service(ctx.member, ctx.box.id, ssh())
+
+      assert %ReachGrant{status: :revoked} = path(ctx.laptop.id, ctx.service)
+
+      [_declared, _approved, removed] =
+        NodeServiceEvent.ledger_spec()
+        |> Ledger.stream(ctx.service.id, Repo, organization_id: ctx.service.organization_id)
+
+      assert removed.payload["reason"] == "withdrawn by its owner"
+    end
+
+    test "by an admin who does not own it", ctx do
+      assert {:ok, %NodeService{status: :removed}} =
+               Overlay.remove_own_service(ctx.scope, ctx.box.id, ssh())
+
+      assert %ReachGrant{status: :revoked} = path(ctx.laptop.id, ctx.service)
+    end
+
+    test "by a third member it is refused, and nothing moves", ctx do
+      third = member_scope(ctx.scope)
+      counts = event_counts()
+
+      assert {:error, :not_your_machine} = Overlay.remove_own_service(third, ctx.box.id, ssh())
+      assert event_counts() == counts
+      assert %ReachGrant{status: :active} = path(ctx.laptop.id, ctx.service)
+    end
+
+    test "a port with nothing live on it is not found", ctx do
+      assert {:error, :service_not_found} =
+               Overlay.remove_own_service(ctx.member, ctx.box.id, %{kind: :ssh, port: 2222})
+
+      {:ok, _removed} = Overlay.remove_own_service(ctx.member, ctx.box.id, ssh())
+
+      assert {:error, :service_not_found} =
+               Overlay.remove_own_service(ctx.member, ctx.box.id, ssh())
+    end
+
+    test "a kind named that the port does not carry is left alone, by owner and admin alike",
+         ctx do
+      api = approved_api(ctx, 8080)
+      counts = event_counts()
+
+      for actor <- [ctx.member, ctx.scope] do
+        assert {:error, {:kind_mismatch, %{kind: :api}}} =
+                 Overlay.remove_own_service(actor, ctx.box.id, %{kind: :ssh, port: 8080})
+      end
+
+      assert event_counts() == counts
+      assert %NodeService{status: :approved} = Repo.reload!(api)
+    end
+
+    test "the owner withdraws an api an admin approved on their machine, and its path goes",
+         ctx do
+      api = approved_api(ctx, 8080)
+      assert %ReachGrant{status: :active, basis: :same_owner} = path(ctx.laptop.id, api)
+
+      assert {:ok, %NodeService{status: :removed, kind: :api}} =
+               Overlay.remove_own_service(ctx.member, ctx.box.id, %{port: 8080})
+
+      assert List.last(service_reasons(api)) == "withdrawn by its owner"
+      assert %ReachGrant{status: :revoked} = path(ctx.laptop.id, api)
+    end
+
+    test "with no kind named, the owner withdraws their own ssh", ctx do
+      assert {:ok, %NodeService{status: :removed, kind: :ssh}} =
+               Overlay.remove_own_service(ctx.member, ctx.box.id, %{port: 22})
+    end
+
+    test "a node in another organization is not found", ctx do
+      elsewhere = bound_to(ctx.scope, organization_fixture())
+      {laptop, _grant} = user_node_fixture(elsewhere)
+
+      assert {:error, :node_not_found} = Overlay.remove_own_service(ctx.scope, laptop.id, ssh())
+    end
+  end
+end
