@@ -13,6 +13,9 @@ config :sixnet,
 
 config :elixir, :time_zone_database, Tz.TimeZoneDatabase
 
+# The head's change stream is served as `text/event-stream`.
+config :mime, :types, %{"text/event-stream" => ["event-stream"]}
+
 # Configure the endpoint
 config :sixnet, SixnetWeb.Endpoint,
   url: [host: "localhost"],
@@ -86,6 +89,9 @@ config :sixnet, :overlay,
   enabled: false,
   port: 24081,
   ip: "127.0.0.1",
+  plug: SixnetWeb.OverlayRouter,
+  # Each connected node holds one socket open for the whole config poll, so
+  # acceptors times connections is the ceiling on connected nodes.
   num_acceptors: 100,
   num_connections: 16_384
 
@@ -95,6 +101,32 @@ config :sixnet, Sixnet.Overlay.Ingress,
   ingress_secret: nil
 
 config :sixnet, Sixnet.Overlay.Gateway, lease_url: nil
+
+# The runners computers are placed on, and the retired ones, each as the
+# text a deployment supplies. Empty here: no runners.
+config :sixnet, Sixnet.Overlay.ComputerRunners, runners: "", retired: ""
+
+# Rate limits, each a token bucket per caller.
+
+# A node withdrawing itself, per address, before its credential is checked.
+config :sixnet, SixnetWeb.NodeRevokeRateLimiter, capacity: 30, refill_window_ms: 60_000
+
+# One head calls `/overlay/head/*`. Generous: this bounds an unauthenticated
+# flood, not the head.
+config :sixnet, SixnetWeb.OverlayHeadRateLimiter, capacity: 600, refill_window_ms: 60_000
+
+# Refused calls to `/overlay/derp/*`, per address. Bounds the log a stranger
+# can write.
+config :sixnet, SixnetWeb.OverlayDerpRefusalRateLimiter, capacity: 30, refill_window_ms: 60_000
+
+# Per relay, after its bearer: 500 a second sustained, a minute of burst.
+config :sixnet, SixnetWeb.OverlayDerpRateLimiter, capacity: 30_000, refill_window_ms: 60_000
+
+# One refusal report a minute per node, and one that arrives a little early.
+config :sixnet, SixnetWeb.OverlayRefusalsRateLimiter, capacity: 2, refill_window_ms: 120_000
+
+# One traffic batch per 900 ms per node, and a resend right behind it.
+config :sixnet, SixnetWeb.OverlayTrafficRateLimiter, capacity: 2, refill_window_ms: 1_800
 
 # Import environment specific config. This must remain at the bottom
 # of this file so it overrides the configuration defined above.

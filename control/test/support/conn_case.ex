@@ -28,6 +28,7 @@ defmodule SixnetWeb.ConnCase do
       import Plug.Conn
       import Phoenix.ConnTest
       import SixnetWeb.ConnCase
+      import Sixnet.ActorHelpers
     end
   end
 
