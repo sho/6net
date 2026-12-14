@@ -245,8 +245,18 @@ Work for phase C, found while cutting:
   The platform network is one seeded row. 1,512 tests pass with none
   skipped; nine files stay set aside (eight need hand work, one waits for a
   deploy config).
+- 2026-12-14, release: a Dockerfile builds a linux/amd64 release image, and
+  CI builds it on every change. A release built from it migrated an empty
+  database, answered `/healthz`, refused an unauthenticated head call and
+  served the node listener. `control/README.md` lists every setting. The
+  deploy config for the hosts is not in this repository; it is the
+  infrastructure owner's.
 
 ## Known gaps after the copy
+
+- **Encryption key at cut-over.** Secrets the first client encrypted are
+  readable here only with the same key, so phase D either brings that key
+  across or re-encrypts on import.
 
 - **Bulk job inserts.** The open-source job engine ignores the unique key
   on a bulk insert, so renders and probes are queued one insert at a time.

@@ -1,102 +1,211 @@
 import Config
 
-# config/runtime.exs is executed for all environments, including
-# during releases. It is executed after compilation and before the
-# system starts, so it is typically used to load production configuration
-# and secrets from environment variables or elsewhere. Do not define
-# any compile-time configuration in here, as it won't be applied.
-# The block below contains prod specific runtime configuration.
+# Read when the system starts, in every environment and in a release. The
+# names of the network's settings are the ones its first deployment already
+# uses, so a move brings its environment across unchanged.
 
-# ## Using releases
-#
-# If you use `mix release`, you need to explicitly enable the server
-# by passing the PHX_SERVER=true when you start it:
-#
-#     PHX_SERVER=true bin/sixnet start
-#
-# Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
-# script that automatically sets the env var above.
-if System.get_env("PHX_SERVER") do
+get = fn name -> System.get_env(name) end
+
+text = fn name, default ->
+  case get.(name) do
+    nil -> default
+    "" -> default
+    value -> value
+  end
+end
+
+int = fn name, default ->
+  case text.(name, nil) do
+    nil -> default
+    value -> String.to_integer(value)
+  end
+end
+
+bool = fn name, default ->
+  case text.(name, nil) do
+    nil -> default
+    value -> value in ~w(true 1)
+  end
+end
+
+if bool.("PHX_SERVER", false) do
   config :sixnet, SixnetWeb.Endpoint, server: true
 end
 
-config :sixnet, SixnetWeb.Endpoint,
-  http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+config :sixnet, SixnetWeb.Endpoint, http: [port: int.("PORT", 4000)]
+
+# The network's own names: the base domain nodes resolve under, and public
+# records mirrored inside it as `name=address,name=address`.
+config :sixnet, Sixnet.Overlay,
+  overlay_base_domain: text.("OVERLAY_BASE_DOMAIN", "overlay.internal"),
+  public_records:
+    "OVERLAY_PUBLIC_RECORDS"
+    |> text.("")
+    |> String.split(",", trim: true)
+    |> Enum.map(fn pair ->
+      [name, address] = pair |> String.trim() |> String.split("=")
+      {name, address}
+    end),
+  reconcile_slack_seconds: int.("OVERLAY_RECONCILE_SLACK_SECONDS", 300),
+  reconcile_batch: int.("OVERLAY_RECONCILE_BATCH", 500)
+
+if insecure = bool.("OVERLAY_GATEWAY_INSECURE", nil) do
+  config :sixnet, Sixnet.Overlay.Ingress, insecure_loopback: insecure
+end
+
+# The secret the gateway signs the peer header with. A second, previous
+# secret is accepted while it is being rotated.
+if ingress_secret = text.("OVERLAY_INGRESS_SECRET", nil) do
+  previous = text.("OVERLAY_INGRESS_SECRET_PREVIOUS", nil)
+
+  config :sixnet, Sixnet.Overlay.Ingress,
+    ingress_secret: Enum.reject([ingress_secret, previous], &is_nil/1)
+end
+
+if lease_url = text.("OVERLAY_GATEWAY_LEASE_URL", nil) do
+  config :sixnet, Sixnet.Overlay.Gateway, lease_url: lease_url
+end
+
+# The relay nodes are told to use. Unset values keep the defaults.
+derp =
+  Enum.reject(
+    [
+      host: text.("OVERLAY_DERP_HOST", nil),
+      derp_port: int.("OVERLAY_DERP_PORT", nil),
+      stun_port: int.("OVERLAY_DERP_STUN_PORT", nil),
+      region_id: int.("OVERLAY_DERP_REGION_ID", nil),
+      region_code: text.("OVERLAY_DERP_REGION_CODE", nil),
+      region_name: text.("OVERLAY_DERP_REGION_NAME", nil)
+    ],
+    fn {_key, value} -> is_nil(value) end
+  )
+
+if derp != [] do
+  defaults = Application.get_env(:sixnet, Sixnet.Overlay, [])[:derp] || []
+  config :sixnet, Sixnet.Overlay, derp: Keyword.merge(defaults, derp)
+end
+
+# One bearer per relay instance: `<instance id>=<secret>;<instance id>=<secret>`.
+derp_secrets =
+  "OVERLAY_DERP_SECRET"
+  |> text.("")
+  |> String.split(";", trim: true)
+  |> Map.new(fn pair ->
+    case String.split(pair, "=", parts: 2) do
+      [instance, secret] when instance != "" and secret != "" ->
+        {instance, secret}
+
+      _malformed ->
+        raise "OVERLAY_DERP_SECRET must be <instance id>=<secret> pairs separated by ';'"
+    end
+  end)
+
+if config_env() == :prod do
+  for {instance, secret} <- derp_secrets, byte_size(secret) < 32 do
+    raise "OVERLAY_DERP_SECRET for relay instance #{instance} must be at least 32 bytes"
+  end
+end
+
+if derp_secrets != %{} do
+  config :sixnet, Sixnet.Overlay, derp_secrets: derp_secrets
+end
+
+# What the relay's answers are signed with: an id, and a 32-byte Ed25519
+# seed in base64.
+derp_signing_key =
+  case {text.("OVERLAY_DERP_SIGNING_KEY_ID", nil), text.("OVERLAY_DERP_SIGNING_KEY", nil)} do
+    {nil, nil} ->
+      nil
+
+    {key_id, seed} when is_binary(key_id) and byte_size(key_id) in 1..64 and is_binary(seed) ->
+      case Base.decode64(seed) do
+        {:ok, <<_::256>> = bytes} -> {key_id, bytes}
+        _other -> raise "OVERLAY_DERP_SIGNING_KEY must be a 32-byte Ed25519 seed in base64"
+      end
+
+    _partial ->
+      raise "OVERLAY_DERP_SIGNING_KEY and OVERLAY_DERP_SIGNING_KEY_ID (1 to 64 bytes) go together"
+  end
+
+if derp_secrets != %{} and is_nil(derp_signing_key) do
+  raise "OVERLAY_DERP_SECRET is set, so OVERLAY_DERP_SIGNING_KEY and its id are needed too"
+end
+
+if derp_signing_key do
+  config :sixnet, Sixnet.Overlay, derp_signing_key: derp_signing_key
+end
+
+if token = text.("OVERLAY_DERP_OPERATIONS_TOKEN", nil) do
+  config :sixnet, Sixnet.Overlay.DerpMetricsWorker, token: token
+end
+
+if runners = text.("COMPUTER_RUNNERS", nil) do
+  config :sixnet, Sixnet.Overlay.ComputerRunners,
+    runners: runners,
+    retired: text.("COMPUTER_RUNNERS_RETIRED", "")
+end
+
+# Where a node is sent to sign in, written into its config.
+if login_origin = text.("LOGIN_ORIGIN", nil) do
+  config :sixnet, :login_origin, login_origin
+end
 
 if config_env() == :prod do
   database_url =
-    System.get_env("DATABASE_URL") ||
-      raise """
-      environment variable DATABASE_URL is missing.
-      For example: ecto://USER:PASS@HOST/DATABASE
-      """
-
-  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+    get.("DATABASE_URL") ||
+      raise "DATABASE_URL is missing. For example: ecto://USER:PASS@HOST/DATABASE"
 
   config :sixnet, Sixnet.Repo,
-    # ssl: true,
     url: database_url,
-    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
-    # For machines with several cores, consider starting multiple pools of `pool_size`
-    # pool_count: 4,
-    socket_options: maybe_ipv6
+    pool_size: int.("POOL_SIZE", 5),
+    socket_options: if(bool.("ECTO_IPV6", false), do: [:inet6], else: [])
 
-  # The secret key base is used to sign/encrypt cookies and other secrets.
-  # A default value is used in config/dev.exs and config/test.exs but you
-  # want to use a different value for prod and you most likely don't want
-  # to check this value into version control, so we use an environment
-  # variable instead.
   secret_key_base =
-    System.get_env("SECRET_KEY_BASE") ||
-      raise """
-      environment variable SECRET_KEY_BASE is missing.
-      You can generate one by calling: mix phx.gen.secret
-      """
-
-  host = System.get_env("PHX_HOST") || "example.com"
-
-  config :sixnet, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+    get.("SECRET_KEY_BASE") ||
+      raise "SECRET_KEY_BASE is missing. Make one with: mix phx.gen.secret"
 
   config :sixnet, SixnetWeb.Endpoint,
-    url: [host: host, port: 443, scheme: "https"],
-    http: [
-      # Enable IPv6 and bind on all interfaces.
-      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
-      # See the documentation on https://bandit.hexdocs.pm/Bandit.html#t:options/0
-      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
-      ip: {0, 0, 0, 0, 0, 0, 0, 0}
-    ],
+    url: [host: text.("PHX_HOST", "control.6net.io"), port: 443, scheme: "https"],
+    http: [ip: {0, 0, 0, 0, 0, 0, 0, 0}],
     secret_key_base: secret_key_base
 
-  # ## SSL Support
-  #
-  # To get SSL working, you will need to add the `https` key
-  # to your endpoint configuration:
-  #
-  #     config :sixnet, SixnetWeb.Endpoint,
-  #       https: [
-  #         ...,
-  #         port: 443,
-  #         cipher_suite: :strong,
-  #         keyfile: System.get_env("SOME_APP_SSL_KEY_PATH"),
-  #         certfile: System.get_env("SOME_APP_SSL_CERT_PATH")
-  #       ]
-  #
-  # The `cipher_suite` is set to `:strong` to support only the
-  # latest and more secure SSL ciphers. This means old browsers
-  # and clients may not be supported. You can set it to
-  # `:compatible` for wider support.
-  #
-  # `:keyfile` and `:certfile` expect an absolute path to the key
-  # and cert in disk or a relative path inside priv, for example
-  # "priv/ssl/server.key". For all supported SSL configuration
-  # options, see https://plug.hexdocs.pm/Plug.SSL.html#configure/1
-  #
-  # We also recommend setting `force_ssl` in your config/prod.exs,
-  # ensuring no data is ever sent via http, always redirecting to https:
-  #
-  #     config :sixnet, SixnetWeb.Endpoint,
-  #       force_ssl: [hsts: true]
-  #
-  # Check `Plug.SSL` for all available options in `force_ssl`.
+  config :sixnet, :dns_cluster_query, get.("DNS_CLUSTER_QUERY")
+
+  # `production` or `staging`: named in relay answers and guards.
+  config :sixnet, :deploy_destination, text.("DEPLOY_DESTINATION", "production")
+
+  # The gateway's peer header is believed only when it is signed.
+  config :sixnet, Sixnet.Overlay.Ingress, peer_verifier: Sixnet.Overlay.Ingress.SignedPeer
+
+  ingress_secret =
+    get.("OVERLAY_INGRESS_SECRET") || raise "OVERLAY_INGRESS_SECRET is missing"
+
+  if byte_size(ingress_secret) < 32 do
+    raise "OVERLAY_INGRESS_SECRET must be at least 32 bytes. Make one with: openssl rand -base64 48"
+  end
+
+  # The listener nodes reach through the gateway. Off unless turned on.
+  config :sixnet, :overlay,
+    enabled: bool.("OVERLAY_ENABLED", false),
+    port: int.("OVERLAY_PORT", 24081),
+    ip: text.("OVERLAY_BIND_IP", "0.0.0.0"),
+    plug: SixnetWeb.OverlayRouter,
+    num_acceptors: int.("OVERLAY_NUM_ACCEPTORS", 100),
+    num_connections: int.("OVERLAY_NUM_CONNECTIONS", 16_384)
+
+  # The head: where it is called, and the secret it calls back with.
+  config :sixnet, Sixnet.Overlay.Head,
+    base_url: text.("OVERLAY_HEAD_URL", nil),
+    public_url: text.("OVERLAY_HEAD_PUBLIC_URL", nil),
+    api_key: text.("OVERLAY_HEAD_API_KEY", nil),
+    user_id: text.("OVERLAY_HEAD_USER_ID", "1")
+
+  head_shared_secret =
+    get.("OVERLAY_HEAD_SHARED_SECRET") || raise "OVERLAY_HEAD_SHARED_SECRET is missing"
+
+  if byte_size(head_shared_secret) < 32 do
+    raise "OVERLAY_HEAD_SHARED_SECRET must be at least 32 bytes"
+  end
+
+  config :sixnet, Sixnet.Overlay, head_shared_secret: head_shared_secret
 end
