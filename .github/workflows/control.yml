@@ -1,0 +1,65 @@
+name: control
+
+# Compiles and tests the control plane in control/.
+
+on:
+  pull_request:
+    paths:
+      - 'control/**'
+      - '.github/workflows/control.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'control/**'
+      - '.github/workflows/control.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: control-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: control
+    env:
+      MIX_ENV: test
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20.5'
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            control/deps
+            control/_build
+          key: control-${{ runner.os }}-otp29-elixir1.20.5-${{ hashFiles('control/mix.lock') }}
+
+      - run: mix deps.get
+
+      - run: mix format --check-formatted
+
+      - run: mix compile --warnings-as-errors
+
+      - run: mix test

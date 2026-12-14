@@ -1,0 +1,347 @@
+defmodule Sixnet.Overlay.ComputerNodesTest do
+  @moduledoc """
+  Whether a node is a computer's own (T-642 J5, the AM's condition 1), and
+  what each reader makes of the one answer (P6). Each case runs every
+  reader on the same node, so they cannot drift apart.
+  """
+
+  # Configures the runner list in the application env, so not async.
+  use Sixnet.DataCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import ExUnit.CaptureLog
+  import Sixnet.OverlayFixtures
+
+  import Sixnet.SessionsFixtures,
+    only: [loop_computer_fixture: 2, append_computer_facts: 3]
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.ComputerNodes
+  alias Sixnet.Overlay.ComputerRunners
+  alias Sixnet.Overlay.DerpAdmission
+  alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.EnrollmentEvent
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.ReconcileWorker
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.WorldRevision
+
+  @runner "ryzen"
+
+  setup do
+    stub_head!()
+    previous = Application.get_env(:sixnet, ComputerRunners)
+    on_exit(fn -> Application.put_env(:sixnet, ComputerRunners, previous) end)
+    configure_runners([@runner])
+
+    scope = overlay_scope_fixture()
+    scope = scope_for_user(person_of(scope), network_of(scope), :inertia)
+    gateway_fixture(scope)
+    {computer, machine} = loop_computer_fixture(scope, %{id: UUIDv7.generate()})
+
+    {:ok, _events, computer} =
+      append_computer_facts(scope, computer, [
+        %{
+          kind: "placement_observed",
+          provider_instance: @runner,
+          provider_vm_id: UUIDv7.generate(),
+          image_version: "2026.11.24-1",
+          libvirt_state: "running"
+        }
+      ])
+
+    %{scope: scope, computer: computer, machine: machine}
+  end
+
+  defp configure_runners(ids) do
+    runners = Enum.map(ids, &%{"id" => &1, "node_id" => UUIDv7.generate()})
+    Application.put_env(:sixnet, ComputerRunners, runners: Jason.encode!(runners), retired: "")
+  end
+
+  # A granted node bound to an enrollment of the computer's machine, carrying
+  # `computer_id` when one is given (the trade's mark).
+  defp node(ctx, mark) do
+    bytes = :crypto.strong_rand_bytes(32)
+
+    enrollment =
+      enrollment_fixture(
+        ctx.scope,
+        Map.merge(
+          %{
+            machine_id: ctx.machine.id,
+            state: :exchanged,
+            node_key: "nodekey:" <> Base.encode16(bytes, case: :lower)
+          },
+          mark
+        )
+      )
+
+    node = Repo.get!(Node, enrollment.node_id)
+    {:ok, _grant} = Overlay.grant_address(ctx.scope, node, network_of(ctx.scope))
+
+    %{node: node, enrollment: enrollment, bytes: bytes}
+  end
+
+  # What each of the three readers makes of one node.
+  defp readers(%{node: node, enrollment: enrollment, bytes: bytes}) do
+    %{lease: lease(bytes), world: world(node), register: register(enrollment)}
+  end
+
+  defp lease(bytes) do
+    case DerpAdmission.authorize(bytes, DateTime.utc_now()) do
+      {:lease, %{owner_kind: kind}} -> kind
+      other -> other
+    end
+  end
+
+  defp world(node) do
+    assert :ok = perform_job(RenderWorker, %{"node_id" => node.id})
+    Map.fetch(Store.latest_world(node.id).rendered, "computer")
+  end
+
+  # Head repeats a registration with the same keys, and the check reads the
+  # enrollment whatever its state.
+  defp register(enrollment, marked? \\ true) do
+    callback =
+      enrollment
+      |> Map.take([:preauth_key_id, :node_key, :machine_key, :head_node_id])
+      |> Map.put(:computer_listener, marked?)
+
+    case Overlay.head_register(callback) do
+      {:ok, _answer} -> :ok
+      error -> error
+    end
+  end
+
+  @computers %{lease: "computer@" <> @runner, world: {:ok, true}, register: :ok}
+  @machines %{lease: "machine", world: :error, register: {:error, :not_a_computer}}
+
+  test "the trade's node is the computer's to every reader", ctx do
+    marked = node(ctx, %{computer_id: ctx.computer.id})
+
+    assert ComputerNodes.computer(marked.enrollment) == {:computer, @runner}
+    assert ComputerNodes.of(marked.node) == {:computer, @runner}
+    assert readers(marked) == @computers
+  end
+
+  test "a node a manager enrolled by hand for the same machine is machine", ctx do
+    by_hand = node(ctx, %{})
+
+    assert by_hand.enrollment.computer_id == nil
+    assert readers(by_hand) == @machines
+  end
+
+  test "an enrollment marked for another computer is not this machine's computer", ctx do
+    {other, _other_machine} = loop_computer_fixture(ctx.scope, %{id: UUIDv7.generate()})
+
+    assert readers(node(ctx, %{computer_id: other.id})) == @machines
+  end
+
+  test "a computer placed on a runner this deployment does not know is machine, said loudly",
+       ctx do
+    marked = node(ctx, %{computer_id: ctx.computer.id})
+    configure_runners(["another-runner"])
+
+    log = capture_log(fn -> assert readers(marked) == @machines end)
+
+    assert log =~ "Computer placed on an unconfigured runner"
+  end
+
+  # The lease alone knows check 3: it goes by the machine, so it refuses.
+  test "a retired computer's node gets no lease and is no computer's", ctx do
+    marked = node(ctx, %{computer_id: ctx.computer.id})
+    by_hand = node(ctx, %{})
+    retire(ctx)
+
+    for ended <- [marked, by_hand] do
+      assert ComputerNodes.ended?(ended.node)
+      assert readers(ended) == %{@machines | lease: {:error, :unknown_node}}
+    end
+  end
+
+  test "a revoked node is no computer's, whatever its enrollment says", ctx do
+    marked = node(ctx, %{computer_id: ctx.computer.id})
+    {:ok, revoked} = Overlay.revoke_node(ctx.scope, marked.node, network_of(ctx.scope), "seized")
+
+    assert ComputerNodes.computer(marked.enrollment) == {:computer, @runner}
+    assert ComputerNodes.of(revoked) == :none
+    assert {:revocation, _row} = lease(marked.bytes)
+    assert register(marked.enrollment) == {:error, :refused}
+    assert ComputerNodes.mismatched_node_ids(10) == []
+  end
+
+  test "a compromised enrollment is not a computer's, however it is marked", ctx do
+    marked = node(ctx, %{computer_id: ctx.computer.id})
+
+    Repo.update_all(
+      from(e in Enrollment, where: e.id == ^marked.enrollment.id),
+      set: [state: :compromised]
+    )
+
+    assert readers(marked) == %{@machines | register: {:error, :compromised}}
+  end
+
+  describe "head's register check" do
+    test "asks nothing of an unmarked session", ctx do
+      by_hand = node(ctx, %{})
+
+      assert register(by_hand.enrollment, false) == :ok
+      assert register(by_hand.enrollment, true) == {:error, :not_a_computer}
+    end
+
+    test "refuses before it binds: a key that is not a computer's stays issued", ctx do
+      issued =
+        enrollment_fixture(ctx.scope, %{machine_id: ctx.machine.id, state: :issued})
+
+      callback = %{
+        preauth_key_id: issued.preauth_key_id,
+        node_key: "nodekey:first",
+        machine_key: "mkey:first",
+        head_node_id: "hn-first",
+        computer_listener: true
+      }
+
+      assert Overlay.head_register(callback) == {:error, :not_a_computer}
+
+      assert %Enrollment{state: :issued, node_id: nil, node_key: nil} =
+               Repo.get!(Enrollment, issued.id)
+    end
+
+    # `exchanged` is terminal, so the fact is the record and not the state.
+    test "a stolen key is still recorded as compromised", ctx do
+      %{enrollment: enrollment} = node(ctx, %{})
+
+      assert register(%{enrollment | machine_key: "mkey:thief"}) == {:error, :compromised}
+
+      assert Repo.exists?(
+               from(e in EnrollmentEvent,
+                 where: e.enrollment_id == ^enrollment.id and e.kind == "compromised"
+               )
+             )
+    end
+  end
+
+  describe "a World follows the lease" do
+    test "a runner configured after the render is found by the next pass", ctx do
+      configure_runners(["another-runner"])
+      marked = node(ctx, %{computer_id: ctx.computer.id})
+      assert world(marked.node) == :error
+
+      configure_runners([@runner])
+      assert ComputerNodes.mismatched_node_ids(10) == [marked.node.id]
+
+      Repo.delete_all(Oban.Job)
+      assert :ok = perform_job(ReconcileWorker, %{})
+      assert_enqueued(worker: RenderWorker, args: %{"node_id" => marked.node.id})
+
+      assert world(marked.node) == {:ok, true}
+      assert ComputerNodes.mismatched_node_ids(10) == []
+    end
+
+    test "a computer that ends after the render is found too", ctx do
+      marked = node(ctx, %{computer_id: ctx.computer.id})
+      assert world(marked.node) == {:ok, true}
+
+      retire(ctx)
+      assert ComputerNodes.mismatched_node_ids(10) == [marked.node.id]
+
+      assert world(marked.node) == :error
+      assert ComputerNodes.mismatched_node_ids(10) == []
+    end
+
+    # The compromise writes a fact on the enrollment and revokes no node, so
+    # nothing queues a render and the World keeps what it said.
+    test "an enrollment compromised after the render is found too", ctx do
+      %{node: node, enrollment: enrollment} =
+        marked = node(ctx, %{computer_id: ctx.computer.id, state: :registered})
+
+      assert world(node) == {:ok, true}
+
+      assert register(%{enrollment | machine_key: "mkey:thief"}) == {:error, :compromised}
+      assert Repo.get!(Enrollment, enrollment.id).state == :compromised
+      assert lease(marked.bytes) == "machine"
+
+      assert ComputerNodes.mismatched_node_ids(10) == [node.id]
+      assert world(node) == :error
+      assert ComputerNodes.mismatched_node_ids(10) == []
+    end
+
+    test "a node with no World, and one that is no computer's, are not named", ctx do
+      _unrendered = node(ctx, %{computer_id: ctx.computer.id})
+      by_hand = node(ctx, %{})
+      assert world(by_hand.node) == :error
+
+      assert ComputerNodes.mismatched_node_ids(10) == []
+    end
+  end
+
+  # Head maps a computer's node on a marked session only from a World that says
+  # `computer`, and caches the World the register reply carries. So the reply
+  # must not carry one from before the bind, and the first one rendered must
+  # say it, with no reconcile pass between.
+  describe "a guest's first map" do
+    test "has no World until the bind's own render, which says computer", ctx do
+      enrollment = issued(ctx, %{computer_id: ctx.computer.id})
+
+      assert {:ok, %{node_id: node_id, world: nil}} = Overlay.head_register(marked(enrollment))
+      assert worlds(node_id) == []
+
+      drain_overlay()
+      assert [%{"computer" => true}] = worlds(node_id)
+
+      # Head repeats a registration whose answer it lost.
+      assert {:ok, %{node_id: ^node_id, world: %{rendered: %{"computer" => true}}}} =
+               Overlay.head_register(marked(enrollment))
+    end
+
+    test "unmarked, a node enrolled by hand is rendered without it", ctx do
+      enrollment = issued(ctx, %{})
+
+      assert {:ok, %{node_id: node_id, world: nil}} =
+               Overlay.head_register(%{marked(enrollment) | computer_listener: false})
+
+      drain_overlay()
+      assert [world] = worlds(node_id)
+      refute Map.has_key?(world, "computer")
+    end
+  end
+
+  defp issued(ctx, mark) do
+    enrollment_fixture(
+      ctx.scope,
+      Map.merge(%{machine_id: ctx.machine.id, state: :issued}, mark)
+    )
+  end
+
+  defp marked(enrollment) do
+    %{
+      preauth_key_id: enrollment.preauth_key_id,
+      node_key: "nodekey:guest",
+      machine_key: "mkey:guest",
+      head_node_id: "hn-guest",
+      computer_listener: true
+    }
+  end
+
+  defp drain_overlay do
+    assert %{failure: 0, discard: 0} =
+             Oban.drain_queue(queue: :overlay, with_recursion: true)
+  end
+
+  defp worlds(node_id) do
+    Repo.all(
+      from(w in WorldRevision,
+        where: w.node_id == ^node_id,
+        order_by: w.revision,
+        select: w.rendered
+      )
+    )
+  end
+
+  defp retire(ctx) do
+    {:ok, _events, _computer} =
+      append_computer_facts(ctx.scope, ctx.computer, [%{kind: "revoked"}, %{kind: "retired"}])
+  end
+end

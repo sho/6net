@@ -1,0 +1,421 @@
+defmodule Sixnet.Overlay.UserGrants do
+  @moduledoc """
+  The organizations a person's node belongs in, and the reconciliation that
+  keeps its grants there.
+
+  A person's node holds a grant wherever the person does — every live
+  membership — less the platform organization, which every staff member
+  belongs to and which is the gateway operator's own, never a tenant a laptop
+  is addressed in. An organization with no placed gateway is left out too,
+  because `Sixnet.Overlay.RenderWorker` renders no World for a node until
+  every organization it is granted in has one, so a single gateway-less
+  membership would strand the node everywhere. `reconcile/1` closes that gap
+  rather than leaving it standing: for a person with a node, it places the
+  platform's gateway first wherever they belong and there is none. `organizations_for/1` is the
+  set, in organization prefix order — `Sixnet.Overlay.RenderWorker`'s order,
+  whose first is the node's home — so the organization a person's machine
+  enrolls through is the one its rendered config pins.
+
+  `reconcile/1` is a reconciliation rather than a reaction to one change, so
+  any run converges whatever it missed, in three steps:
+
+    * it **places** the platform's gateway, through
+      `Sixnet.Overlay.Platform.place_gateway/3`, in every organization the
+      person belongs to that has none — skipped for a person with no active
+      node, so an organization's `/64` and gateway arrive with its first
+      machine and not with a signup, and on an installation whose platform has
+      no gateway yet. A placement that is refused is logged and that
+      organization left as it was; a gateway standing on another node is the
+      operator's to swap, so placement asks only of an organization with no
+      gateway at all.
+    * it **ensures** a grant in every organization of `organizations_for/1`
+      that lacks an active one. A grant that reconciliation itself ended
+      (its last `deactivated` says "membership ended") is reactivated, see
+      `Sixnet.Overlay.Grants.ensure/4`; a grant an admin ended, through
+      `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
+    * it **ends** the active grants in organizations where the person has no
+      live membership at all, as "membership ended". A membership the close
+      of its organization ended counts as held here: a close ends no grant
+      and revokes no node, so a reopen finds them whole (see
+      `Sixnet.Accounts.Subjects.closed_with_organization_ids/1`). A live membership whose
+      organization has no gateway right now keeps its grant: ending it would
+      withdraw the reach grants an admin made there for good, while an active
+      grant there only delays the World until the gateway returns.
+
+  Idempotent; a second run answers `{:ok, %{ensured: [], ended: []}}`.
+
+  Run by `Sixnet.Overlay.UserGrantWorker`, enqueued by every membership
+  insert and soft delete in `Sixnet.Accounts`, in the same transaction.
+  The two places a person's client speaks to the mothership — the socket
+  connect and the organizations endpoint — enqueue it too, as the second net.
+  Not from a node's config poll, which is per node and every thirty seconds.
+
+  The actor is `Principal.system(source: :overlay_membership)`: no person
+  decided this — the membership did, with the node. A grant's is bound to the organization the
+  grant is in; a placement's to the platform organization, whose authority
+  placement is. Both are cascades in `Sixnet.Overlay`'s sense and are gated
+  nowhere: `Sixnet.Overlay.place_gateway/3`'s `:overlay_platform_manage`
+  rule is a role rule, and a system principal holds no role.
+  """
+
+  import Ecto.Query
+
+  alias Sixnet.Subjects
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Actor
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.NodeSubject
+  alias Sixnet.AfterCommit
+  alias Sixnet.Repo
+
+  require Logger
+
+  # The reason reconciliation ends a grant with, and the mark by which it
+  # knows a grant is its own to bring back.
+  @membership_ended "membership ended"
+
+  @type outcome :: %{ensured: [NodeGrant.t()], ended: [NodeGrant.t()]}
+
+  @doc """
+  The organizations the person's node is granted in, in organization prefix
+  order: the order the renderer lists a node's grants in, so the first is the
+  node's home.
+  """
+  @spec organizations_for(Subject.t()) :: [Network.ref()]
+  def organizations_for(%Subject{kind: "user"} = user) do
+    platform = Network.platform_id()
+
+    user
+    |> Subjects.networks_of()
+    |> Enum.reject(&(&1.id == platform))
+    |> Enum.filter(&match?({:ok, _gateway}, Grants.gateway_endpoint(&1.id)))
+    # Re-read after the gateway check: the structs above were read before it,
+    # and an organization whose first gateway was placed in between carries a
+    # stale nil prefix.
+    |> Enum.map(&Repo.reload!/1)
+    |> Enum.sort_by(&prefix_index/1)
+  end
+
+  # Every organization here has a gateway, which holds a grant, which needs a
+  # prefix: the index is always there to read.
+  defp prefix_index(%{overlay_prefix: prefix}) do
+    {:ok, index} = Prefix.index_of(prefix)
+    index
+  end
+
+  @doc """
+  Places the platform's gateway where the person belongs and none stands — if
+  they have an active node at all — then makes the person's grants match their
+  memberships, as the moduledoc says.
+
+  Returns what changed in the person's grants; a placement is not among them.
+  A person with no active node, or none of whose grants is out of step, is
+  `{:ok, %{ensured: [], ended: []}}`.
+
+  Placement runs first and outside the transaction below:
+  `Sixnet.Overlay.Platform` writes its three facts as three transactions in
+  lock order on purpose, and folding them into one would invert that order. A
+  placement that fails — another node's gateway landed in between, the gateway
+  node holds a deactivated grant there that `Platform` will not reuse, the
+  gateway node is revoked — is a warning in the log and leaves that
+  organization as it was, out of the person's grants until an operator places
+  a gateway; the person's other organizations are granted all the same, and
+  the next run tries again. A refusal after which a gateway does stand is
+  another member's run placing it at the same moment, and is only a debug
+  line. Nothing about one organization's gateway may stop
+  a person's grants from following their memberships everywhere else.
+
+  The grants are one transaction under the person's advisory lock, taken
+  before the memberships are read: two runs for one person — a membership
+  written while a run is already executing queues a second — would otherwise
+  read the memberships at different moments and undo each other, one ending a
+  grant the other had just ensured. Nothing else takes this lock, and the grant
+  writers' organization locks are taken inside it, so there is one lock
+  order. The first refusal from a writer rolls the run back as
+  `{:error, reason}`, and the next run does it all again; it is idempotent.
+  """
+  @spec reconcile(Ecto.UUID.t()) :: {:ok, outcome()} | {:error, term()}
+  def reconcile(user_id) do
+    user = Repo.get!(Subject, user_id)
+    # Read here only to ask whether the person has a node at all; the locked
+    # step below reads them again under the lock, as it always has.
+    place_gateways(user, Nodes.active_for_user(user_id), Platform.gateway_node())
+
+    AfterCommit.transact(fn ->
+      with :ok <- lock(user_id) do
+        reconcile_locked(user)
+      end
+    end)
+  end
+
+  # A person with no node has nothing to bring onto 6net: an organization's /64
+  # and its gateway arrive with its first machine. An installation whose
+  # platform has no gateway yet has nothing to place.
+  defp place_gateways(%Subject{kind: "user"}, [], _gateway), do: :ok
+  defp place_gateways(%Subject{kind: "user"}, _nodes, nil), do: :ok
+
+  defp place_gateways(%Subject{kind: "user"} = user, _nodes, %Node{} = gateway) do
+    platform = Platform.organization()
+    actor = Actor.system(:overlay_membership, network_id: platform.id)
+
+    user
+    |> Subjects.networks_of()
+    |> Enum.reject(&(&1.id == platform.id))
+    |> Enum.filter(&is_nil(Grants.gateway_service(&1.id)))
+    |> Enum.each(&place_gateway_in(actor, gateway, &1))
+  end
+
+  @doc false
+  # One organization's placement. Public, undocumented, so the race-path test
+  # can drive the slower of two concurrent runs directly: two members of one
+  # organization reconciling at once both read no gateway, and the slower
+  # one's grant or declaration is refused by the unique index the faster one's
+  # satisfied. The re-read tells that apart from a refusal an operator must see.
+  @spec place_gateway_in(Actor.t(), Node.t(), Network.ref()) :: :ok
+  def place_gateway_in(%Actor{} = actor, %Node{} = gateway, %{id: _} = organization) do
+    with {:error, reason} <- Platform.place_gateway(actor, gateway, organization) do
+      if Grants.gateway_service(organization.id) do
+        Logger.debug(
+          "UserGrants: the platform gateway #{gateway.id} in organization " <>
+            "#{organization.id} was placed by a concurrent run (#{inspect(reason)})"
+        )
+      else
+        Logger.warning(
+          "UserGrants: could not place the platform gateway #{gateway.id} in organization " <>
+            "#{organization.id}: #{inspect(reason)}; it stays off 6net until an operator places one"
+        )
+      end
+    end
+
+    :ok
+  end
+
+  @doc "Serializes membership and personal-node admission before organization locks."
+  def lock(user_id) do
+    case Ecto.Adapters.SQL.query(
+           Repo,
+           "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+           ["user_grants:" <> user_id]
+         ) do
+      {:ok, _result} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Locks the full organization set after the person lock, enrollment before grant ledgers."
+  def lock_organizations(user_id, extra_org_ids \\ []) do
+    user = Repo.get!(Subject, user_id)
+    member_orgs = Enum.map(Subjects.networks_of(user), & &1.id)
+    node_orgs = Enum.flat_map(Nodes.active_for_user(user_id), &Nodes.revocation_org_ids(&1.id))
+
+    NodeSubject.lock_machine_organizations(
+      extra_org_ids ++ member_orgs ++ closed_with(user_id) ++ node_orgs
+    )
+  end
+
+  # The closed organizations whose close ended this person's membership: they
+  # hold the person's place until a reopen restores it or a deprovision
+  # re-stamps the row. See `Sixnet.Accounts.Subjects.closed_with_organization_ids/1`.
+  defp closed_with(user_id), do: Repo.all(Subjects.closed_with_organization_ids([user_id]))
+
+  @doc """
+  The organizations `lock_organizations/2` would lock for each of these
+  people, as one set, in one query: their live memberships and those the
+  close of a still-closed organization ended, plus every
+  organization their active nodes hold a grant row in or enrolled through
+  (`Sixnet.Overlay.Nodes.revocation_org_ids/1`). For a writer that locks
+  many people's sets at once, the close of an organization, which hands it to
+  one `Sixnet.Overlay.NodeSubject.lock_machine_organizations/1`. Unordered;
+  that function sorts.
+  """
+  @spec organization_ids_for_users([Ecto.UUID.t()]) :: [Ecto.UUID.t()]
+  def organization_ids_for_users([]), do: []
+
+  def organization_ids_for_users(user_ids) when is_list(user_ids) do
+    nodes =
+      from(node in Node,
+        where: node.user_id in ^user_ids and node.status == :active,
+        select: node.id
+      )
+
+    grants =
+      from(grant in NodeGrant,
+        where: grant.node_id in subquery(nodes),
+        select: grant.organization_id
+      )
+
+    enrollments =
+      from(enrollment in Enrollment,
+        where: enrollment.node_id in subquery(nodes),
+        select: enrollment.organization_id
+      )
+
+    user_ids
+    |> Subjects.live_organization_ids()
+    |> union(^Subjects.closed_with_organization_ids(user_ids))
+    |> union(^grants)
+    |> union(^enrollments)
+    |> Repo.all()
+  end
+
+  @doc "Reconciles inside a membership transaction; caller must already hold the person lock."
+  def reconcile_locked(%Subject{kind: "user"} = user) do
+    by_id = user |> organizations_for() |> Map.new(&{&1.id, &1})
+    platform = Network.platform_id()
+
+    # A membership the close of its organization ended still holds the
+    # person's place there: its grant is neither ended nor, were it the last,
+    # its node revoked, so a reopen finds both as the close left them. While
+    # closed, the render leaves the organization out
+    # (`Sixnet.Overlay.RenderWorker`) and the node's control channel is
+    # refused if every place it holds is closed (`Nodes.control_closed?/1`).
+    live = for organization <- Subjects.networks_of(user), do: organization.id
+
+    member_of =
+      for org_id <- live ++ closed_with(user.id),
+          org_id != platform,
+          into: MapSet.new(),
+          do: org_id
+
+    nodes = Nodes.active_for_user(user.id)
+    org_ids = MapSet.to_list(member_of) ++ Enum.flat_map(nodes, &Nodes.revocation_org_ids(&1.id))
+    :ok = NodeSubject.lock_machine_organizations(org_ids)
+    :ok = lock_nodes_to_revoke(nodes, member_of)
+
+    nodes
+    |> Enum.reduce_while({:ok, %{ensured: [], ended: []}}, fn node, {:ok, acc} ->
+      case reconcile_node(node, by_id, member_of, MapSet.new(org_ids)) do
+        {:ok, outcome} ->
+          {:cont,
+           {:ok, %{ensured: acc.ensured ++ outcome.ensured, ended: acc.ended ++ outcome.ended}}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  # Every node this call will revoke is locked before the first revoke, as a
+  # machine's removal does (`Sixnet.Accounts`). Each revoke's projection
+  # takes `overlay:render` and `overlay:derp_revocations` and holds them to the
+  # commit, so a second node's lock taken after them would invert the order a
+  # rotation from head takes, and the two would deadlock.
+  defp lock_nodes_to_revoke(nodes, member_of) do
+    if MapSet.size(member_of) == 0 do
+      nodes
+      |> Enum.sort_by(& &1.id)
+      |> Enum.reduce_while(:ok, fn node, :ok ->
+        case Ledger.lock_now(NodeEvent.ledger_spec(), node.id, Repo) do
+          :ok -> {:cont, :ok}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+    else
+      :ok
+    end
+  end
+
+  defp reconcile_node(%Node{id: node_id} = node, by_id, member_of, seeded) do
+    grants = Repo.all(from(g in NodeGrant, where: g.node_id == ^node_id))
+
+    if MapSet.size(member_of) == 0 do
+      actor = Actor.system(:overlay_membership)
+
+      with {:ok, _} <- Nodes.revoke(actor, node, "last membership ended", seeded) do
+        ended = grants |> Enum.filter(&(&1.status == :active)) |> Enum.map(&Repo.reload!/1)
+        {:ok, %{ensured: [], ended: ended}}
+      end
+    else
+      reconcile_grants(node, grants, by_id, member_of)
+    end
+  end
+
+  defp reconcile_grants(node, grants, by_id, member_of) do
+    by_org = Map.new(grants, &{&1.organization_id, &1})
+
+    to_ensure =
+      by_id
+      |> Map.keys()
+      |> Enum.filter(&ours_to_ensure?(Map.get(by_org, &1)))
+
+    with {:ok, ensured} <- ensure_each(node, to_ensure, by_id),
+         {:ok, ended} <- end_each(grants, member_of) do
+      {:ok, %{ensured: ensured, ended: ended}}
+    end
+  end
+
+  # No grant yet is placed; an ended one is brought back only if
+  # reconciliation ended it.
+  defp ours_to_ensure?(nil), do: true
+  defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
+
+  defp ours_to_ensure?(%NodeGrant{id: grant_id}),
+    do: last_end_reason(grant_id) == @membership_ended
+
+  defp last_end_reason(grant_id) do
+    Repo.one(
+      from(e in NodeGrantEvent,
+        where: e.node_grant_id == ^grant_id and e.kind == "deactivated",
+        order_by: [desc: e.seq],
+        limit: 1,
+        select: e.payload["reason"]
+      )
+    )
+  end
+
+  # `:obsolete` is a node revoked between the read above and the grant's own
+  # lock: nothing to ensure, and not a failure.
+  defp ensure_each(node, org_ids, by_id) do
+    org_ids
+    |> Enum.sort()
+    |> Enum.reduce_while({:ok, []}, fn org_id, {:ok, done} ->
+      organization = Map.fetch!(by_id, org_id)
+
+      # `Grants.ensure/4` calls `Prefix.ensure/1` first, and that must return
+      # at once here, never reaching `Prefix.assign/2`. A caller of
+      # `reconcile_locked/1` may hold a lock on the organizations row: the
+      # close's `FOR NO KEY UPDATE`, or `insert_membership/1`'s `FOR SHARE`,
+      # taken before `UserGrants.lock/1`. An assign would then wait for the
+      # installation-wide `overlay:prefix` advisory lock, while a
+      # `Grants.grant/3` for the same organization holds `overlay:prefix` and
+      # waits for that row (assign's update of `overlay_prefix`, a key
+      # column): a deadlock. It can't happen while every organization in
+      # `by_id` has a prefix, which `organizations_for/1` guarantees by
+      # keeping only organizations with a gateway (a gateway implies a
+      # prefix). `UserGrantsTest` pins it: `reconcile_locked/1` spends no
+      # prefix slot.
+      case Grants.ensure(actor(organization), node, organization) do
+        {:ok, grant} -> {:cont, {:ok, done ++ [grant]}}
+        {:error, :obsolete} -> {:cont, {:ok, done}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp end_each(grants, member_of) do
+    grants
+    |> Enum.filter(&(&1.status == :active and not MapSet.member?(member_of, &1.organization_id)))
+    |> Enum.sort_by(& &1.organization_id)
+    |> Enum.reduce_while({:ok, []}, fn grant, {:ok, done} ->
+      organization = Repo.get!(Network, grant.organization_id)
+
+      case Grants.deactivate(actor(organization), grant, @membership_ended) do
+        {:ok, ended} -> {:cont, {:ok, done ++ [ended]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp actor(%{id: _} = organization),
+    do: Actor.system(:overlay_membership, network_id: organization.id)
+end

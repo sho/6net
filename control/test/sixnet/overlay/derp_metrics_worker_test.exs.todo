@@ -1,0 +1,215 @@
+defmodule Sixnet.Overlay.DerpMetricsWorkerTest do
+  @moduledoc """
+  The relay metrics cron: what it reads, and each alert, including telling a
+  cold start from a flood (the AM's item 2). Each test runs the cron for
+  successive minutes against a stubbed `/metrics`, so the comparison with the
+  minute before goes through the recorded output of a real completed job.
+  """
+
+  use Sixnet.DataCase, async: true
+  use Oban.Pro.Testing, repo: Sixnet.Repo
+
+  import ExUnit.CaptureLog
+
+  alias Sixnet.Overlay.DerpMetricsWorker
+
+  @t0 1_764_000_000
+
+  # A body in DERPEX's own text format, with other series around ours.
+  defp body(opts) do
+    connected = Keyword.get(opts, :connected, 1)
+    expiry = Keyword.get(opts, :expiry, 480)
+
+    counts =
+      for {{lane, outcome, reason}, count} <- Keyword.get(opts, :authorize, []) do
+        ~s(derpex_gentility_authorize_total{lane="#{lane}",outcome="#{outcome}",reason="#{reason}"} #{count})
+      end
+
+    Enum.join(
+      [
+        "# HELP derpex_connections current connections",
+        "derpex_connections 12",
+        "derpex_gentility_events_connected #{connected}",
+        "derpex_gentility_nearest_lease_expiry_seconds #{expiry}",
+        "derpex_gentility_cache_entries 7"
+        | counts
+      ],
+      "\n"
+    )
+  end
+
+  # One minute of the cron, at `at`, against this body.
+  defp minute(at, opts) do
+    Req.Test.stub(DerpMetricsWorker, &Req.Test.text(&1, body(opts)))
+
+    capture_log(fn ->
+      assert %{completed: 1} = run_jobs([DerpMetricsWorker.new(%{"at" => at})])
+    end)
+  end
+
+  test "keeps only the relay's admission series" do
+    parsed = DerpMetricsWorker.parse(body(authorize: [{{"known", "live", "ok"}, 3}]))
+
+    assert parsed == %{
+             {"derpex_gentility_events_connected", %{}} => 1.0,
+             {"derpex_gentility_nearest_lease_expiry_seconds", %{}} => 480.0,
+             {"derpex_gentility_cache_entries", %{}} => 7.0,
+             {"derpex_gentility_authorize_total",
+              %{"lane" => "known", "outcome" => "live", "reason" => "ok"}} => 3.0
+           }
+  end
+
+  # Verbatim from DERPEX's "exports fixed-cardinality admission metrics through
+  # operations" (test/derpex/admission/gentility_test.exs), so a change to the
+  # exporter's lines there is made here too.
+  test "reads the exporter's own lines" do
+    lines = [
+      ~s(derpex_gentility_authorize_total{outcome="live",reason="ok",lane="unknown"} 1),
+      ~s(derpex_gentility_authorize_total{outcome="cached",reason="ok",lane="known"} 0),
+      ~s(derpex_gentility_authorize_total{outcome="denied",reason="cache_full",lane="known"} 0),
+      ~s(derpex_gentility_authorize_total{outcome="would_deny",reason="confined_source",lane="unknown"} 0),
+      "derpex_gentility_nearest_lease_expiry_seconds 1"
+    ]
+
+    total = fn outcome, reason, lane ->
+      {"derpex_gentility_authorize_total",
+       %{"outcome" => outcome, "reason" => reason, "lane" => lane}}
+    end
+
+    assert DerpMetricsWorker.parse(Enum.join(lines, "\n")) == %{
+             total.("live", "ok", "unknown") => 1.0,
+             total.("cached", "ok", "known") => 0.0,
+             total.("denied", "cache_full", "known") => 0.0,
+             total.("would_deny", "confined_source", "unknown") => 0.0,
+             {"derpex_gentility_nearest_lease_expiry_seconds", %{}} => 1.0
+           }
+  end
+
+  describe "the unknown lane shedding" do
+    test "is a cold start when most unknown-lane answers are leases" do
+      minute(@t0, authorize: [])
+
+      log =
+        minute(@t0 + 60,
+          authorize: [
+            {{"unknown", "denied", "overloaded"}, 12},
+            {{"unknown", "live", "ok"}, 40},
+            {{"unknown", "denied", "no_cached_lease"}, 2}
+          ]
+        )
+
+      assert log =~ "DERP relay cold start"
+      refute log =~ "no usable record"
+    end
+
+    test "is an error when most unknown-lane answers are no usable record, observed or enforced" do
+      minute(@t0, authorize: [{{"unknown", "live", "ok"}, 5}])
+
+      log =
+        minute(@t0 + 60,
+          authorize: [
+            {{"unknown", "would_deny", "overloaded"}, 30},
+            {{"unknown", "live", "ok"}, 6},
+            {{"unknown", "would_deny", "no_cached_lease"}, 300}
+          ]
+        )
+
+      assert log =~ "shed 30 calls in a minute, and 300 got no usable record"
+      assert log =~ "(revocation stream up)"
+      refute log =~ "cold start"
+    end
+
+    test "a tie, or shedding with nothing let through, is the error" do
+      minute(@t0, authorize: [])
+
+      log = minute(@t0 + 60, authorize: [{{"unknown", "denied", "overloaded"}, 7}])
+
+      assert log =~ "0 got no usable record"
+    end
+
+    test "does not call a plane that is not answering a flood of unknown keys" do
+      minute(@t0, authorize: [])
+
+      log =
+        minute(@t0 + 60,
+          connected: 0,
+          authorize: [
+            {{"unknown", "denied", "overloaded"}, 7},
+            {{"unknown", "denied", "no_cached_lease"}, 40}
+          ]
+        )
+
+      assert log =~ "or the plane not answering it (revocation stream down)"
+    end
+
+    test "is not raised on a first reading, which has nothing to compare with" do
+      log = minute(@t0, authorize: [{{"unknown", "denied", "overloaded"}, 99}])
+      refute log =~ "DERP relay"
+    end
+  end
+
+  # `capture_log` also catches other async tests' lines, so a quiet minute is
+  # asserted as no relay alert, never as an empty log.
+  test "the stream down is raised after five minutes, not before" do
+    refute minute(@t0, connected: 1) =~ "DERP relay"
+    refute minute(@t0 + 60, connected: 0) =~ "stream has been down"
+    refute minute(@t0 + 240, connected: 0) =~ "stream has been down"
+    assert minute(@t0 + 360, connected: 0) =~ "revocation stream has been down for 300 s"
+    refute minute(@t0 + 420, connected: 1) =~ "DERP relay"
+  end
+
+  test "leases running out are raised only while cached answers climb" do
+    minute(@t0, authorize: [{{"known", "cached", "ok"}, 10}])
+
+    refute minute(@t0 + 60, expiry: 150, authorize: [{{"known", "cached", "ok"}, 10}]) =~
+             "cached leases"
+
+    assert minute(@t0 + 120, expiry: 90, authorize: [{{"known", "cached", "ok"}, 25}]) =~
+             "serving cached leases and the nearest expires in 90 s"
+  end
+
+  test "records the rollout's exit numbers" do
+    body = """
+    derpex_gentility_authorize_total{outcome="would_deny",reason="no_cached_lease",lane="unknown"} 2
+    derpex_gentility_cache_entries 7
+    derpex_gentility_cache_load_error 0
+    derpex_gentility_cache_persist_error 0
+    derpex_gentility_close_peer_total{cause="expiry",outcome="closed"} 0
+    derpex_gentility_close_peer_total{cause="revocation",outcome="would_close"} 1
+    derpex_gentility_enforce 0
+    derpex_gentility_events_connected 1
+    derpex_gentility_events_reconciliations_total 1
+    derpex_gentility_events_revocations_total 3
+    derpex_gentility_nearest_lease_expiry_seconds 480
+    """
+
+    Req.Test.stub(DerpMetricsWorker, &Req.Test.text(&1, body))
+    assert %{completed: 1} = run_jobs([DerpMetricsWorker.new(%{"at" => @t0})])
+
+    job = Repo.get_by!(Oban.Job, worker: inspect(DerpMetricsWorker))
+    assert {:ok, reading} = DerpMetricsWorker.fetch_recorded(job)
+
+    assert reading == %{
+             at: @t0,
+             authorize: %{{"unknown", "would_deny", "no_cached_lease"} => 2},
+             cache_entries: 7,
+             cache_load_error: 0,
+             cache_persist_error: 0,
+             close_peer: %{
+               {"expiry", "closed"} => 0,
+               {"revocation", "would_close"} => 1
+             },
+             connected: true,
+             down_since: nil,
+             enforce: 0,
+             nearest_lease_expiry_s: 480,
+             reconciliations: 1,
+             revocations: 3
+           }
+  end
+
+  test "a relay without the plane's series records nothing and raises nothing" do
+    Req.Test.stub(DerpMetricsWorker, &Req.Test.text(&1, "derpex_connections 3\n"))
+    assert %{completed: 1} = run_jobs([DerpMetricsWorker.new(%{"at" => @t0})])
+  end
+end

@@ -1,0 +1,633 @@
+defmodule Sixnet.Overlay.RenderWorker do
+  require Logger
+
+  @moduledoc """
+  Renders one node's World and config documents, and stores whatever moved.
+
+  `Sixnet.Overlay.Render` decides what the documents say,
+  `Sixnet.Overlay.Render.Store` decides how they are numbered, and this is
+  the job that puts the two together: it loads the facts, renders both
+  documents, compares each against the one already stored, and writes only the
+  ones that changed. It is the only caller of `Store`'s writes that renders
+  anything — `Sixnet.Overlay.LiveFire.republish_world/0` re-serves one
+  node's current document, unchanged, to give a head that was away something to
+  catch up on, and says there why it is allowed to.
+
+  ## Durable, never `AfterCommit`
+
+  Every ledger append that affects reachability inserts one of these **in the
+  same transaction** (`enqueue/1`), so a fact that committed leaves a render
+  owed even if the process that owed it died a microsecond later. A hint queued
+  on the process dictionary — `Sixnet.AfterCommit` — is exactly the
+  wrong tool: it announces to whoever is listening and is gone if nobody is,
+  which is fine for a browser that can pull the truth back and useless for a
+  head that would never learn the World had moved.
+
+  `Sixnet.Overlay.ReconcileWorker` is the second net, for the render whose
+  job was lost rather than merely delayed.
+
+  ## The unique key stops at `:executing`
+
+  The job is unique per node across `:available`, `:scheduled` and
+  `:retryable` — the incomplete states MINUS `:executing`. A fact that commits
+  while a render of that node is already running therefore queues a second job
+  rather than being coalesced into the one already in flight, which had loaded
+  its rows before that fact existed and would render a World that never carried
+  it.
+
+  The bound that buys is two jobs per node, not an unbounded pile: at most one
+  executing and at most one waiting, because every further append while those
+  two exist finds the waiting one and coalesces into it. And the waiting one
+  runs after the executing one — they serialise behind the `overlay:render`
+  lock — so it reads the fact and either writes a revision or reports
+  `:unchanged`. Including `:executing` in the key instead would make a
+  committed fact wait on the reconciler's next minute for no saving.
+
+  ## One global lock, taken before the first row is read
+
+  `perform/1` opens one transaction, takes the `overlay:render` lock through
+  `Store.lock!/1` — the lock has one home and this is not a second — and only
+  then loads anything. The lock precedes the LOAD and not just the write,
+  because "did this World move?" is decided against rows read under it: a
+  render that loaded its facts, waited on the lock while another render
+  committed, and then compared against a document written since would decide
+  about a state that no longer exists. Everything from the first read to the
+  last write is inside it.
+
+  That lock is also what makes `overlay_changes.seq` commit-ordered and
+  gap-free, which is the property the head's cursor rests on. See `Store`.
+
+  ## What it renders nothing for
+
+  Five states, and none of them is a failure:
+
+    * `:revoked` — a revoked node has no place anywhere (design §3). Its
+      removal is written by `Nodes.revoke/3` in the revocation transaction,
+      as a durable `removed` change. The head DELETE is the fast path.
+    * `:ungranted` — a node that has been enrolled and granted nothing has no
+      address, no name and no path. There is no document to write, and the
+      grant that gives it one enqueues the render that writes it.
+    * `:awaiting_gateway` — an organization the node holds a live grant in has
+      no gateway listener yet, which is the ordinary state of a dev worktree
+      before S4. Both documents name the gateway — the World resolves the
+      platform hostname to it, the config pins its CA — so there is nothing
+      honest to render until one exists.
+
+      It is **all or nothing across the node's organizations**: a laptop live
+      in two tenants renders no document at all while EITHER of them is
+      without a gateway, including for the tenant that has one. A node has one
+      World and one config carrying every organization it is in, so there is
+      no half-document to write — and a document naming one tenant's addresses
+      and silently omitting another's would be read as the truth about both.
+      The gateway's approval is what ends it, and it re-renders every node in
+      its organization (`Sixnet.Overlay.Services.approve/3`).
+
+      **During a gateway swap it keeps serving the previous World, and that is
+      the decision.** Removing an organization's gateway before its replacement
+      is approved puts every node in that tenant back into this state, and this
+      state writes nothing — so each node goes on serving the document it
+      already holds, pointing at a gateway that has gone. The alternative was
+      to render the absence: a World with no path to the mothership and no
+      platform hostname, which takes every node in the tenant off the network
+      for the length of the swap and takes with it the connection the operator
+      is doing the swap over. Between a document that is stale and a document
+      that is empty, the stale one is the one a node can still be reached on,
+      and it is the one an operator can still fix. There is nothing honest to
+      render, so nothing is rendered.
+
+      What that costs is silence, and the silence is what the later slices owe:
+      S4's gateway backfill must not treat "every node already has a World" as
+      "every node is current", and S9's `net_health` has to surface a tenant
+      sitting in `:awaiting_gateway` as a fault rather than as quiet. The mark
+      is where they read it — `overlay_render_marks.outcome` says
+      `awaiting_gateway` for exactly these nodes, on every pass, for as long as
+      it lasts.
+    * `:closed` — every live grant the node holds is in a closed
+      organization. This one may write: an empty World over the one the node
+      held, once. See "A closed organization" below.
+    * `:unchanged` — the facts moved but the documents did not. No revision is
+      written and no change seq is spent, so a head walking the cursor is not
+      woken for a document identical to the one it holds.
+
+  All six leave a watermark. `Store.mark_rendered/4` writes
+  `overlay_render_marks` on every outcome, which is what lets
+  `Sixnet.Overlay.ReconcileWorker` tell a node nobody has rendered from one
+  whose render came to nothing — see `Sixnet.Overlay.RenderMark`.
+
+  ## A closed organization
+
+  Its rows stay `active` in the database, so a reopen needs nothing restored,
+  but the network stops carrying them. Every query this load reads grants,
+  services and paths from — `live_places/1`, `services/4`, `grants/3` and
+  `Sixnet.Overlay.ReachGrants.active_for_node/2` — joins the organization
+  and leaves a closed one out, so its addresses, names, filters, gateway and
+  egress drop out of every document together, and the renderer is never
+  handed a path whose far end was left behind.
+
+  A node whose every live grant is in a closed organization renders
+  `:closed`, and is given an **empty World**: no address, no name, no path,
+  no platform record. Writing nothing would leave the head serving the World
+  from before the close, and two of that organization's machines would keep
+  their paths to each other and to its gateway. It is a `world` change like
+  any other, so the head refetches it; it is not a `removed` one, which would
+  deregister the node on the head for good. Overlay ingress refuses the node's
+  polls meanwhile (`organization_closed`), and its config document is left as
+  it was. Clearing `closed_at` and rendering again writes the full World back
+  over the empty one, so the head is told by the same change stream.
+
+  ## The home organization
+
+  A node holds one config document however many organizations it is in, and
+  master §2.5 has room for one `gateway` and one `egress` in it. Those come
+  from the node's **home**: the first of its live grants in organization prefix
+  order, which is the same order the document lists its `grants` in, so the
+  gateway a node is told to trust is the one belonging to the organization at
+  the top of its own list. Enrolment uses the same order, through
+  `Sixnet.Overlay.UserGrants.organizations_for/1`, so a person's machine
+  joins through the gateway its config then pins. Its World is unaffected — that carries every
+  organization's addresses, names, DNS answers and filters.
+  """
+
+  # The incomplete states a render may coalesce into, spelled out rather than
+  # taken from `Oban.Job.unique_states(:incomplete)` — which includes
+  # `:executing`, and a render already executing has loaded its rows. See the
+  # moduledoc: the omission is the point, and a state added by a later Oban
+  # release must be considered rather than inherited.
+  @unique_states [:available, :scheduled, :retryable]
+
+  use Oban.Worker,
+    queue: :overlay,
+    max_attempts: 5,
+    unique: [
+      period: :infinity,
+      fields: [:worker, :args],
+      keys: [:node_id],
+      states: @unique_states
+    ]
+
+  import Ecto.Query
+
+  alias Sixnet.Overlay.CA
+  alias Sixnet.Overlay.Capver
+  alias Sixnet.Overlay.ComputerNodes
+  alias Sixnet.Overlay.DerpMap
+  alias Sixnet.Overlay.EgressSelection
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeUpdate
+  alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.ReachGrants
+  alias Sixnet.Overlay.Render
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.AfterCommit
+  alias Sixnet.Urls
+  alias Sixnet.Repo
+
+  @telemetry [:sixnet, :overlay, :render]
+
+  @doc """
+  Renders the node named in `args`, and reports what it wrote.
+
+  Always `:ok` on a render that completed, whether or not it wrote anything —
+  a node with nothing to render is not a job that failed. What actually
+  happened is the `#{inspect(@telemetry)}` telemetry event: `world_revisions`
+  and `config_revisions` count the rows written (0 or 1 each) and `outcome`
+  names one of the six states the moduledoc lists — `:rendered`,
+  `:unchanged`, `:revoked`, `:ungranted`, `:awaiting_gateway` or `:closed`.
+
+  A seventh, `:error`, names the one failure this can report: a write that came
+  back `{:error, reason}` and rolled the transaction back, which is also what
+  the job returns so Oban retries it. A **raise** emits nothing here at all —
+  the process is gone before the event line — and needs nothing: Oban's own
+  `[:oban, :job, :exception]` carries the job, the args and the stacktrace,
+  which is more than this event could say.
+  """
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"node_id" => node_id}}) do
+    started = System.monotonic_time(:millisecond)
+
+    # `AfterCommit.transact/1` and not `Repo.transact/1`: `Store.put_world/4`
+    # announces that the change stream moved, and this frame is the outermost
+    # one — the hint has to be flushed after THIS commit, not left on the
+    # queue for whatever calls `AfterCommit` next.
+    result = AfterCommit.transact(fn -> render(node_id) end)
+    {written, outcome} = report(result)
+
+    :telemetry.execute(
+      @telemetry,
+      Map.put(written, :duration_ms, System.monotonic_time(:millisecond) - started),
+      %{node_id: node_id, outcome: outcome}
+    )
+
+    case result do
+      {:ok, _written} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Queues one render per node, inside the caller's transaction.
+
+  Call it in the SAME transaction as the `Sixnet.Ledger` append that caused
+  the change — the append funnels in `Sixnet.Overlay.Nodes`,
+  `Sixnet.Overlay.Grants`, `Sixnet.Overlay.Services`,
+  `Sixnet.Overlay.ReachGrants` and `Sixnet.Overlay.EgressSelection` all
+  do — and never after the commit. A render owed by a fact that committed must
+  not be lost because the process that owed it died, and a job inserted here is
+  a transactional outbox: it rolls back with the fact or it commits with it.
+
+  `node_ids` is every node whose documents the fact could have moved, and the
+  caller is what knows that. A path has two ends; a service has a host and a
+  grantee for every path pointing at it; an organization's egress reaches every
+  node in it.
+
+  A duplicate is not an error and is not reported as one. Oban's unique key
+  hands back the job already queued, and that job renders whatever the newest
+  state is by the time it runs — which is exactly what was wanted.
+
+  ## One insert per node
+
+  This is a fold of `Oban.insert/2`, not one `Oban.insert_all/2`. Oban's
+  open-source engine enforces the unique key on a single insert only; a bulk
+  insert ignores it and would queue a duplicate per fact. Each insert returns
+  the job already queued with `conflict?: true` when there is one.
+
+  The cost is a round trip per node. A reconciler pass names at most
+  `reconcile_batch` nodes, so that is bounded.
+  """
+  @spec enqueue([Ecto.UUID.t()]) :: {:ok, [Oban.Job.t()]}
+  @spec enqueue([Ecto.UUID.t()], Oban.name()) :: {:ok, [Oban.Job.t()]}
+  def enqueue(node_ids, oban \\ Oban) when is_list(node_ids) do
+    jobs =
+      node_ids
+      |> Enum.uniq()
+      |> Enum.map(&new(%{node_id: &1}))
+      |> Enum.map(&Oban.insert!(oban, &1))
+
+    {:ok, jobs}
+  end
+
+  @doc """
+  Queues a render of every node holding a live grant in the organization, in
+  the caller's transaction. For a change to what the network carries that no
+  overlay ledger records, so `Sixnet.Overlay.ReconcileWorker` would never
+  find it stale: the close of an organization, whose grants, services and
+  paths drop out of every document (see "A closed organization" above), and
+  its reopen, which brings them back.
+  """
+  @spec enqueue_organization(Ecto.UUID.t()) :: {:ok, [Oban.Job.t()]}
+  def enqueue_organization(organization_id) when is_binary(organization_id) do
+    from(grant in NodeGrant,
+      where: grant.organization_id == ^organization_id and grant.status == :active,
+      distinct: true,
+      select: grant.node_id
+    )
+    |> Repo.all()
+    |> enqueue()
+  end
+
+  # The lock first, then the clock, then the first row. See the moduledoc for
+  # why the lock precedes the load; the clock is between the two because that
+  # is the only instant a watermark can honestly claim — everything that had
+  # committed by then is visible to every query below it, and nothing read
+  # below it can be older. `Store.clock/1` is the database's, and the same one
+  # the render's own liveness gate is judged against, so a path that expires
+  # mid-render expires by one clock rather than two.
+  defp render(node_id) do
+    Store.lock!(Repo)
+    rendered_at = Store.clock(Repo)
+
+    with {:ok, written} <- documents(Repo.get!(Node, node_id), rendered_at),
+         {:ok, _mark} <- Store.mark_rendered(Repo, node_id, rendered_at, outcome(written)) do
+      {:ok, written}
+    end
+  end
+
+  defp documents(%Node{} = node, now) do
+    case inputs(node, now) do
+      {:ok, inputs} -> write(node, inputs)
+      :closed -> withdraw(node, now)
+      {:skip, reason} -> {:ok, reason}
+    end
+  end
+
+  # ── The load ──────────────────────────────────────────────────────────────
+  #
+  # One set of inputs for both documents, which is what stops the two
+  # renderers being handed facts that disagree. It has to be COMPLETE: the
+  # renderer raises on a row it needs and was not given, by design, so
+  # everything an edge, a lease or an egress selection points at is loaded
+  # here — the far end of every path, the node hosting it, every gateway, and
+  # the relay the organization selected whether or not this node may reach it.
+
+  defp inputs(%Node{status: :revoked}, _now), do: {:skip, :revoked}
+
+  defp inputs(%Node{} = node, now) do
+    with {:ok, places} <- live_places(node.id),
+         {:ok, gateways} <- gateways(places) do
+      home = hd(places)
+      reach_grants = ReachGrants.active_for_node(node.id, now)
+      org_egress = EgressSelection.get(home.organization_id)
+      services = services(node.id, reach_grants, org_egress, gateways)
+      grants = grants(node.id, reach_grants, services)
+
+      gateway_addresses =
+        Map.new(gateways, fn {org_id, service} ->
+          {org_id, Render.address(place!(grants, service.node_id, org_id))}
+        end)
+
+      {:ok,
+       %{
+         now: now,
+         grants: grants,
+         services: services,
+         nodes: hosts(services),
+         reach_grants: reach_grants,
+         org_egress: org_egress,
+         gateway_addresses: gateway_addresses,
+         gateway: %{
+           address: Map.fetch!(gateway_addresses, home.organization_id),
+           port: Map.fetch!(gateways, home.organization_id).port,
+           # The CA row rather than a configured PEM: S4 mints the root the
+           # gateway's leaf chains to, and `root_pem/0` mints it on first ask,
+           # so the first document ever written already carries the bytes a
+           # node will pin. A `gateway_ca_pem` setting alongside it would be a
+           # second answer to what a node should trust.
+           ca_pem: CA.root_pem()
+         }
+       }}
+    end
+  end
+
+  # This node's live grants, in organization prefix order — the order both
+  # documents list a node's organizations in, and therefore the order that
+  # decides which of them is home. A closed organization is no place: see
+  # "A closed organization" in the moduledoc.
+  #
+  # A node whose every live grant is in a closed organization is not
+  # `:ungranted`: it HAD a place, and its World still says so. It answers
+  # `:closed`, and `withdraw/2` renders the absence.
+  defp live_places(node_id) do
+    NodeGrant
+    |> where([grant], grant.node_id == ^node_id and grant.status == :active)
+    |> preload(:organization)
+    |> Repo.all()
+    |> Enum.split_with(&is_nil(&1.organization.closed_at))
+    |> case do
+      {[], []} -> {:skip, :ungranted}
+      {[], [_ | _]} -> :closed
+      {places, _closed} -> {:ok, Enum.sort_by(places, &org_index/1)}
+    end
+  end
+
+  # One gateway per organization the node is live in, or nothing to render.
+  defp gateways(places) do
+    gateways =
+      Map.new(places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
+
+    if Enum.any?(gateways, fn {_org_id, service} -> is_nil(service) end) do
+      {:skip, :awaiting_gateway}
+    else
+      {:ok, gateways}
+    end
+  end
+
+  # Everything both documents read a port, a kind or a status off: this node's
+  # own listeners, the far end of every path it is an end of, every gateway,
+  # and the relay its home organization selected.
+  defp services(node_id, reach_grants, org_egress, gateways) do
+    named =
+      Enum.map(reach_grants, & &1.service_id) ++
+        Enum.map(gateways, fn {_org_id, service} -> service.id end) ++
+        List.wrap(org_egress.selected_service_id)
+
+    NodeService
+    |> where([service], service.node_id == ^node_id or service.id in ^Enum.uniq(named))
+    |> join(:inner, [service], org in assoc(service, :organization), on: is_nil(org.closed_at))
+    |> preload(:organization)
+    |> Repo.all()
+  end
+
+  # The node behind every service loaded above. The config's `leasable`
+  # directory refuses a service whose host is no longer on the network, and the
+  # renderer can only decide that about a row it was handed — a service whose
+  # node is missing raises rather than quietly failing open. Every status, not
+  # only the active ones, for the same reason `grants/3` loads every grant.
+  defp hosts(services) do
+    node_ids = Enum.uniq(Enum.map(services, & &1.node_id))
+
+    Repo.all(from(node in Node, where: node.id in ^node_ids))
+  end
+
+  # Every grant held by every node either document names — this one, the
+  # grantee of every path, and the host of every service above. All of them,
+  # not only the live ones: an inactive grant renders no edge, and the renderer
+  # can only decide that about a row it was handed.
+  defp grants(node_id, reach_grants, services) do
+    node_ids =
+      [node_id | Enum.map(reach_grants, & &1.grantee_node_id) ++ Enum.map(services, & &1.node_id)]
+
+    NodeGrant
+    |> where([grant], grant.node_id in ^Enum.uniq(node_ids))
+    |> join(:inner, [grant], org in assoc(grant, :organization), on: is_nil(org.closed_at))
+    |> preload(:organization)
+    |> Repo.all()
+  end
+
+  # ── The withdrawal ────────────────────────────────────────────────────────
+  #
+  # A node placed only in closed organizations: the World it holds names
+  # peers, addresses and paths the network no longer carries, so it is
+  # replaced by one carrying nothing of any organization — the empty inputs a
+  # render with no place is handed. It goes through `put_world/4` like any
+  # other World, so it is a `world` change on the head's cursor and the head
+  # refetches it. It is not a `removed` change (`Store.remove_node/2`): that
+  # deregisters the node on the head for good, and a reopen must give the
+  # same node its World back, which the next render does by writing the full
+  # one over this.
+  #
+  # A node that never had a World is given none: there is nothing to
+  # withdraw, and the reopen's render writes its first.
+  #
+  # The config document is left as it is. It names the home gateway and its
+  # CA, which `config_for/6` cannot render without a place, and the node's
+  # polls for it are refused while closed (`Sixnet.Overlay.Ingress`).
+  defp withdraw(%Node{} = node, now) do
+    case Store.latest_world(node.id) do
+      nil ->
+        {:ok, :closed}
+
+      latest ->
+        world =
+          Render.world_for(node, [], [], [], nil, %{
+            revision: next_revision(latest),
+            platform_hostname: setting(:platform_hostname),
+            base_domain: setting(:overlay_base_domain),
+            public_records: setting(:public_records),
+            gateway_addresses: %{},
+            derp_map: DerpMap.build(setting(:derp)),
+            computer: computer?(node),
+            now: now
+          })
+
+        if moved?(world, latest) do
+          with {:ok, {_revision, _change}} <-
+                 Store.put_world(Repo, node.id, Render.renderer_version(), world),
+               do: {:ok, {:closed, true}}
+        else
+          {:ok, :closed}
+        end
+    end
+  end
+
+  # ── The write ─────────────────────────────────────────────────────────────
+
+  # The lock is already held — `render/1` took it before the load — and
+  # `Store`'s writes take it again, which is free: advisory transaction locks
+  # are re-entrant.
+  defp write(%Node{} = node, inputs) do
+    with {:ok, world} <- write_world(node, inputs),
+         {:ok, config} <- write_config(node, inputs) do
+      {:ok, {world, config}}
+    end
+  end
+
+  defp write_world(%Node{} = node, inputs) do
+    latest = Store.latest_world(node.id)
+
+    world =
+      Render.world_for(
+        node,
+        inputs.grants,
+        inputs.services,
+        inputs.reach_grants,
+        inputs.org_egress,
+        %{
+          revision: next_revision(latest),
+          platform_hostname: setting(:platform_hostname),
+          base_domain: setting(:overlay_base_domain),
+          public_records: setting(:public_records),
+          gateway_addresses: inputs.gateway_addresses,
+          derp_map: DerpMap.build(setting(:derp)),
+          computer: computer?(node),
+          now: inputs.now
+        }
+      )
+
+    if moved?(world, latest) do
+      with {:ok, {_revision, _change}} <-
+             Store.put_world(Repo, node.id, Render.renderer_version(), world),
+           do: {:ok, true}
+    else
+      {:ok, false}
+    end
+  end
+
+  defp computer?(%Node{} = node), do: ComputerNodes.of(node) != :none
+
+  defp write_config(%Node{} = node, inputs) do
+    latest = Store.latest_config(node.id)
+
+    origin =
+      case Urls.login_origin() do
+        {:ok, origin} ->
+          origin
+
+        {:error, reason} ->
+          Logger.error("Login origin unavailable: #{reason}; rendering without it")
+
+          nil
+      end
+
+    config =
+      Render.config_for(
+        node,
+        inputs.grants,
+        inputs.services,
+        inputs.reach_grants,
+        inputs.org_egress,
+        %{
+          revision: next_revision(latest),
+          capver_floor: Capver.floor(),
+          origin: origin,
+          now: inputs.now,
+          nodes: inputs.nodes,
+          gateway: inputs.gateway,
+          update: NodeUpdate.release()
+        }
+      )
+
+    if moved?(config, latest) do
+      with {:ok, _revision} <-
+             Store.put_config(Repo, node.id, Render.renderer_version(), config),
+           do: {:ok, true}
+    else
+      {:ok, false}
+    end
+  end
+
+  # The number `Store` is about to allocate, computed here because the
+  # renderer stamps it INTO the document and the comparison below has to
+  # ignore it. Both reads happen under the one render lock this transaction
+  # holds, so they cannot disagree.
+  defp next_revision(nil), do: 1
+  defp next_revision(%{revision: revision}), do: revision + 1
+
+  # Everything but the revision: a document whose only difference is the number
+  # we were about to stamp on it has not moved, and writing it would spend a
+  # change seq telling the head to re-fetch what it already has.
+  defp moved?(_rendered, nil), do: true
+
+  defp moved?(rendered, %{rendered: stored}),
+    do: Map.delete(rendered, "revision") != Map.delete(stored, "revision")
+
+  defp org_index(%NodeGrant{organization: organization}) do
+    {:ok, index} = Prefix.index_of(organization.overlay_prefix)
+    index
+  end
+
+  # A service cannot exist in an organization its node holds no grant in — the
+  # composite foreign key says so — so a missing one here is a broken database
+  # rather than a case to handle. It raises naming both ids, because the two
+  # things that could have gone wrong are indistinguishable from the `nil` this
+  # used to return: a broken key, or a loader in this module that did not load
+  # the grant it was about to read. The message says which node and which
+  # tenant, so the query to run next is obvious.
+  defp place!(grants, node_id, org_id) do
+    Enum.find(grants, &(&1.node_id == node_id and &1.organization_id == org_id)) ||
+      raise "no node_grants row for node #{node_id} in organization #{org_id}; " <>
+              "a service exists only where its node holds a grant, so either the " <>
+              "composite foreign key has been broken or this render did not load it"
+  end
+
+  defp setting(key) do
+    :sixnet
+    |> Application.fetch_env!(Sixnet.Overlay)
+    |> Keyword.fetch!(key)
+  end
+
+  # What the render came to, from what it wrote. The mark records it inside the
+  # transaction and the telemetry event reports it outside, and they are the
+  # same answer because they are the same function.
+  defp outcome({:closed, _world}), do: :closed
+  defp outcome({world, config}), do: if(world or config, do: :rendered, else: :unchanged)
+  defp outcome(reason) when is_atom(reason), do: reason
+
+  defp report({:ok, {:closed, world} = written}) do
+    {%{world_revisions: count(world), config_revisions: 0}, outcome(written)}
+  end
+
+  defp report({:ok, {world, config} = written}) do
+    {%{world_revisions: count(world), config_revisions: count(config)}, outcome(written)}
+  end
+
+  defp report({:ok, reason}) when is_atom(reason),
+    do: {%{world_revisions: 0, config_revisions: 0}, reason}
+
+  defp report({:error, _reason}), do: {%{world_revisions: 0, config_revisions: 0}, :error}
+
+  defp count(true), do: 1
+  defp count(false), do: 0
+end

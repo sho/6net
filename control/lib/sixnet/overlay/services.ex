@@ -1,0 +1,1181 @@
+defmodule Sixnet.Overlay.Services do
+  @moduledoc """
+  The only writer of `node_services`.
+
+  A service is a **declared listener of a fixed kind on a declared port**.
+  Undeclared ports do not exist to the network (design §1), and there is no
+  generic "grant access to this machine": the target of a reach grant is always
+  one of these rows (design §8).
+
+  Every entry point appends to `node_service_events` and lets the ledger's
+  projection write the row. Nothing here updates a projection column directly:
+  a repair is `mix ledger.rebuild --ledger overlay_node_services`, never an
+  `UPDATE`.
+
+  `remove/3` writes two streams more: a service that is gone is upstream of
+  every path that pointed at it, and design §8 invariant 4 says a withdrawn
+  decision takes its paths in the **same transaction**. So it appends `revoked`
+  to each of those reach grants through `Sixnet.Overlay.ReachGrants`, which
+  is still their only writer — and, when the organization's egress was pointed
+  at this very relay, `service_selected nil` through
+  `Sixnet.Overlay.EgressSelection`, which is still the only writer of
+  `org_egress`.
+
+  ## Where a service may exist
+
+  In an organization the node holds a grant in, and nowhere else. That is the
+  composite foreign key `(node_id, organization_id) → node_grants`, and it is
+  the database's answer rather than this module's: a declaration into a tenant
+  the node has no address in comes back `{:error, changeset}` from the
+  projection, with the constraint named.
+
+  ## And on a node that is still there
+
+  Revocation is terminal, and it is terminal in every organization at once
+  (`Sixnet.Overlay.Nodes.revoke/3`). So `declare/3` and `approve/3` both
+  refuse a node that is not `:active` — `{:error, :node_not_active}` — read
+  from the row rather than from the struct the caller is holding, which may
+  have been enrolled long enough ago to be wrong. Without it, re-approving a
+  service on a revoked node would hand the platform gateway a path back to a
+  machine somebody has already taken away.
+
+  `approve/3` also refuses a `:removed` service, `{:error, :service_removed}`:
+  re-entry is `declare_or_reenter/3` then `approve/3`, on the same stream, so
+  that the event that put the listener back is written down rather than
+  inferred from an approval with no declaration under it.
+  """
+
+  import Ecto.Query
+
+  require Logger
+
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Actor
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay.ComputerRunners
+  alias Sixnet.Overlay.EgressSelection
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.NodeServiceReducer
+  alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrantEvent
+  alias Sixnet.Overlay.ReachGrants
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ResourceChanges
+  alias Sixnet.AfterCommit
+  alias Sixnet.Repo
+
+  # Service declarations are typed (design §10). A case node may declare
+  # `preview` services only, to ports the node did not itself open; it must
+  # never publish its own proxy, API or management ports, and `db` and `egress`
+  # are server-node kinds. The node runs INSIDE the sandbox the agent
+  # controls, so this refusal is on the mothership where the agent cannot
+  # reach it — never in the node binary.
+  @case_runtime_kinds [:preview, :api]
+
+  # A `db` target and an egress relay are things an operator runs on a server
+  # the organization owns. A preview is a case runtime's, and belongs to one.
+  # `gateway` is here because the platform's own listener runs on a machine
+  # too — the machine's tenancy is what narrows it further, below. `ssh` is
+  # the Desk binding's and `desk` the host's door (`declare_machine_service/3`,
+  # `Sixnet.Sessions.Door`): reached by the machine's designated operators
+  # alone (`Sixnet.Overlay.OperatorReach`), never the platform's gateway.
+  # `vmrunner` is a computer runner's door on its host's node, narrowed below
+  # to a registered runner's node in the platform organization (T-642 D3, X5).
+  @machine_kinds [:db, :egress, :api, :gateway, :ssh, :desk, :vmrunner]
+
+  # A laptop publishes its own listeners and nothing else: it is the thing
+  # being reached, not a route to anything behind it. All three are reachable
+  # from the same person's other machines (`Sixnet.Overlay.OwnerReach`);
+  # `ssh` and `desk` from those alone, never the platform's gateway.
+  @user_kinds [:api, :ssh, :desk]
+
+  # What a laptop's HEARTBEAT may declare, which is narrower than what its
+  # person may. Opening ssh is the person's decision, made through the
+  # mothership with their own credential; a node claiming it from a beat is
+  # the node deciding on the person's behalf. So `declarable_kind/2` has no
+  # "ssh" clause and a beat naming it is `kind_refused`.
+  @user_self_declarable [:api]
+
+  @doc """
+  The kinds a person may declare on their own machine, through the
+  mothership: what `Sixnet.Overlay.OwnerReach` opens to that person's other
+  machines. Wider than what the machine's heartbeat may claim.
+  """
+  @spec user_kinds() :: [atom()]
+  def user_kinds, do: @user_kinds
+
+  @doc """
+  The service a `service_id` names, or `{:error, :unknown_service}`.
+
+  The read `Sixnet.Overlay.grant_reach/2` authorizes against: a path's
+  tenant is the service's, so the door has to hold the row before it can ask
+  whether this actor may decide anything about it. It answers a `removed`
+  service like any other — whether a withdrawn listener may still be pointed
+  at is `Sixnet.Overlay.ReachGrants.grant/2`'s question, and it is asked
+  after the actor has been let through the door.
+  """
+  @spec fetch(Ecto.UUID.t()) :: {:ok, NodeService.t()} | {:error, :unknown_service}
+  def fetch(service_id) do
+    case Repo.get(NodeService, service_id) do
+      nil -> {:error, :unknown_service}
+      %NodeService{} = service -> {:ok, service}
+    end
+  end
+
+  @doc """
+  The live service — declared or approved — on a port of a node in an
+  organization, or `{:error, :service_not_found}`. A withdrawn one is not
+  found: there is nothing left on that port to withdraw.
+  """
+  @spec live_on_port(Ecto.UUID.t(), Ecto.UUID.t(), pos_integer()) ::
+          {:ok, NodeService.t()} | {:error, :service_not_found}
+  def live_on_port(node_id, org_id, port) do
+    NodeService
+    |> where([service], service.node_id == ^node_id and service.organization_id == ^org_id)
+    |> where([service], service.port == ^port and service.status != :removed)
+    |> Repo.one()
+    |> case do
+      nil -> {:error, :service_not_found}
+      %NodeService{} = service -> {:ok, service}
+    end
+  end
+
+  @doc "An organization's node services, newest first, node preloaded."
+  @spec list(Ecto.UUID.t()) :: [NodeService.t()]
+  def list(org_id) do
+    NodeService
+    |> where([service], service.organization_id == ^org_id)
+    |> order_by([service], desc: service.inserted_at)
+    |> preload(:node)
+    |> Repo.all()
+  end
+
+  @doc """
+  How many of an organization's services are declared and not yet decided on —
+  the number the console's nav badge shows.
+  """
+  @spec count_declared(Ecto.UUID.t()) :: non_neg_integer()
+  def count_declared(org_id) do
+    NodeService
+    |> where([service], service.organization_id == ^org_id and service.status == :declared)
+    |> Repo.aggregate(:count)
+  end
+
+  @typedoc "What a person deciding on a waiting runner's door needs to know."
+  @type waiting_door :: %{
+          registered: boolean(),
+          removed: %{at: DateTime.t(), by: Subject.t() | nil, agent: boolean()} | nil
+        }
+
+  @doc """
+  The organization's `vmrunner` services that wait for a person, by id: whether
+  a configured runner still names the node, so that `approve/3` would admit it,
+  and the latest `removed`, which is what a returned one waits after. `by` is
+  the person who removed it, or whom an agent removed it for (`agent`), and
+  `nil` when it was neither.
+  """
+  @spec waiting_runner_doors(Ecto.UUID.t()) :: %{Ecto.UUID.t() => waiting_door()}
+  def waiting_runner_doors(org_id) do
+    NodeService
+    |> where([service], service.organization_id == ^org_id)
+    |> where([service], service.kind == :vmrunner and service.status == :declared)
+    |> preload(:node)
+    |> Repo.all()
+    |> Map.new(fn service ->
+      {service.id,
+       %{
+         registered: registered_runner(service.node, service) == :ok,
+         removed: service.id |> latest_removed() |> removed_by()
+       }}
+    end)
+  end
+
+  @doc "The latest `removed` event of a service, or `nil` for one never removed."
+  @spec latest_removed(Ecto.UUID.t()) :: %NodeServiceEvent{} | nil
+  def latest_removed(service_id) do
+    NodeServiceEvent
+    |> where([event], event.node_service_id == ^service_id and event.kind == "removed")
+    |> order_by([event], desc: event.seq)
+    |> limit(1)
+    |> Repo.one()
+  end
+
+  @person_kinds ~w(user admin)
+  @agent_kinds ~w(llm_on_behalf_of_user llm_on_behalf_of_admin)
+
+  defp removed_by(nil), do: nil
+
+  defp removed_by(%NodeServiceEvent{actor_kind: kind, actor_subject_id: user_id} = removed)
+       when kind in @person_kinds or kind in @agent_kinds do
+    %{at: removed.occurred_at, by: Repo.get(Subject, user_id), agent: kind in @agent_kinds}
+  end
+
+  defp removed_by(%NodeServiceEvent{} = removed),
+    do: %{at: removed.occurred_at, by: nil, agent: false}
+
+  @doc """
+  Declares a listener on a node, and returns the row the projection wrote.
+
+  `attrs` names the `:organization_id` the service is declared in, its `:kind`,
+  its `:port` and its `:destination` — the `host:port` on the node's own LAN a
+  `db` or `preview` forwards to. That only `db` and `preview` carry a
+  destination is documentary here: the writer records whatever `:destination` it
+  is handed and does NOT refuse one on a kind that should have none. TODO:
+  enforce destination-only-for-`db`/`preview`.
+
+  The kind must be one the node's owner may declare: `{:error,
+  :kind_not_allowed_for_owner}` otherwise, refused before anything is appended.
+  `:gateway` is narrower still — it belongs to the platform's own machine, and
+  a node whose machine is a customer's is `{:error, :gateway_not_platform_owned}`.
+  `:vmrunner` is narrower again: only on a configured runner's host node
+  (`Sixnet.Overlay.ComputerRunners`) whose machine is the platform's, in the
+  platform organization, and otherwise `{:error, :runner_not_registered}`.
+  A revoked node declares nothing at all: `{:error, :node_not_active}`.
+  A node the organization has not granted an address to is refused by the
+  database, as `{:error, changeset}` on `:node_id`.
+  """
+  @spec declare(term(), Node.t(), map()) :: {:ok, NodeService.t()} | {:error, term()}
+  def declare(actor, %Node{} = node, attrs) do
+    with {:ok, node} <- declarable(node, attrs) do
+      append(actor, UUIDv7.generate(), attrs.organization_id, [
+        %{kind: "declared", payload: declared_payload(node, attrs.organization_id, attrs)}
+      ])
+    end
+  end
+
+  # What `declare/3` and a re-entry both ask of the node, read fresh: that it is
+  # still there, and that its owner may declare this kind at all, here.
+  defp declarable(%Node{id: node_id}, %{kind: kind} = attrs) do
+    with {:ok, node} <- active_node(node_id),
+         :ok <- allowed_kind(node, kind),
+         :ok <- platform_owned_gateway(node, kind),
+         :ok <- registered_runner(node, attrs) do
+      {:ok, node}
+    end
+  end
+
+  @doc """
+  Declares a listener on a port, idempotently: the listener a port already
+  names, a withdrawn one put back, or a fresh one.
+
+  `attrs` is `declare/3`'s. Three outcomes, by what the port of this node in
+  this organization holds:
+
+    * a **live** service (declared or approved): returned untouched — no
+      second `declared`, no second row. Its kind and destination stay as first
+      declared, whatever `attrs` says: a declaration that keeps the port is the
+      same listener, and repurposing a port is not something a repeated
+      declaration gets to do (`remove/3` retires it first). A caller that cares
+      which kind it got back compares. The one thing a repeat may move is the
+      Desk install a door records: a live door of the same kind that another
+      install now declares (a non-nil `:desk_machine_id`) gets a fresh
+      `declared` naming it, so its next door replaces this one and the
+      install that left it does not (T-135). That `declared` takes the
+      service back to `declared`, and the caller's approval, idempotent,
+      approves it again in the same transaction.
+    * a **removed** service of the same kind: re-entered on its OWN stream
+      with a fresh `declared`. `UNIQUE (node_id, organization_id, port)` is
+      not partial, so the withdrawn row still holds the port and a second
+      service on it would collide; the reducer re-opens a `removed` service on
+      a later `declared`, which is also what lets every path to it reopen on
+      its original stream when it is approved again. The node is checked as
+      `declare/3` checks it.
+    * a **removed** service of another kind: `{:error, {:port_taken, %{kind:
+      held, withdrawn: true}}}`, and nothing is appended — unless `opts` says
+      `rekind: :listener`. That is the one declaration evidence outranks: the
+      process that has just bound the port and listens on it (a Desk core's
+      door, `Sixnet.Sessions.Door`). It re-enters the withdrawn row as its
+      own kind, and the `declared` records `rekinded_from`, so the history
+      says the row changed kind and why. A live row of another kind is never
+      re-kinded. A row's kind is part of what it is:
+      a withdrawn listener's owner may come back to its port — a Desk core
+      that stopped, its door withdrawn, starts again — and finds it as it
+      left it, not re-entered as whatever somebody allowed meanwhile (T-241).
+    * **nothing**: `declare/3`.
+
+  The port is read under the `node_service_events` org lock, which every
+  `declared` append also takes before it inserts. So two declarations of one
+  fresh port serialize — the second reads the first's row — rather than both
+  reading nothing and racing to the unique index, whose loser would otherwise
+  poison whatever transaction it was called in.
+  """
+  @spec declare_or_reenter(term(), Node.t(), map(), [{:rekind, :listener}]) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def declare_or_reenter(
+        actor,
+        %Node{} = node,
+        %{organization_id: org_id, kind: kind, port: port} = attrs,
+        opts \\ []
+      ) do
+    AfterCommit.transact(fn ->
+      with :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+           :ok <- lock_install_links(kind, node.id, org_id) do
+        case existing_on_port(node, org_id, port) do
+          %NodeService{status: :removed, kind: ^kind, id: service_id} ->
+            reenter(actor, node, service_id, attrs)
+
+          %NodeService{status: :removed, kind: held, id: service_id} ->
+            if Keyword.get(opts, :rekind) == :listener,
+              do: reenter(actor, node, service_id, Map.put(attrs, :rekinded_from, held)),
+              else: {:error, {:port_taken, %{kind: held, withdrawn: true}}}
+
+          %NodeService{} = live ->
+            if reclaimed?(live, attrs) and may_reclaim?(node, attrs),
+              do: reenter(actor, node, live.id, attrs),
+              else: {:ok, live}
+
+          nil ->
+            declare(actor, node, attrs)
+        end
+      end
+    end)
+  end
+
+  defp reclaimed?(%NodeService{kind: kind, desk_machine_id: held}, %{
+         kind: kind,
+         desk_machine_id: claim
+       })
+       when is_binary(claim),
+       do: held != claim
+
+  defp reclaimed?(%NodeService{}, _attrs), do: false
+
+  # Whether this install may take its predecessor's service is the client's
+  # to decide before it declares: the record of which install is linked to
+  # which person is the client's, not the network's.
+  defp may_reclaim?(%Node{}, _attrs), do: true
+
+  defp reenter(actor, %Node{} = node, service_id, %{organization_id: org_id} = attrs) do
+    with {:ok, node} <- declarable(node, attrs) do
+      append(actor, service_id, org_id, [
+        %{kind: "declared", payload: declared_payload(node, org_id, attrs)}
+      ])
+    end
+  end
+
+  @doc """
+  Declares a listener on an organisation machine's node and approves it, for
+  the server to call when a Desk host is bound to the machine
+  (`Sixnet.Sessions.Bindings`): `declare_machine_service(machine, :ssh, 22)`.
+
+  The platform's decision rather than a person's, so there is no `%Actor{}`:
+  the binding was authorised by the operator relation before it got here, and
+  what this records is that the bound machine serves `ssh` to its operators.
+  The actor is the binding itself.
+
+  Idempotent through `declare_or_reenter/3`: the live listener a port already
+  names, a withdrawn one put back, or a fresh one — and approved in the same
+  transaction unless it already is, which is what makes the operators' paths
+  derivable (`Sixnet.Overlay.OperatorReach.for_service/3`). A machine with
+  no active node is `{:error, :no_node}`; a port already holding a live
+  listener of another kind is `{:error, {:port_taken, %{kind: kind}}}`.
+
+  When the bound host's door is the one declaring (`Sixnet.Sessions.Door`),
+  `opts` names its Desk install, `desk_machine_id:`, recorded on the
+  `declared` so its next door replaces this one (`withdraw_earlier_doors/3`),
+  and says `rekind: :listener`, as `declare_or_reenter/4` reads it.
+  """
+  @spec declare_machine_service(Subject.t(), atom(), pos_integer(), keyword()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def declare_machine_service(
+        %Subject{kind: "machine", id: machine_id, organization_id: org_id},
+        kind,
+        port,
+        opts \\ []
+      )
+      when kind in @machine_kinds do
+    case machine_node(machine_id) do
+      nil ->
+        {:error, :no_node}
+
+      %Node{} = node ->
+        actor = Actor.system(:desk_binding)
+
+        AfterCommit.transact(fn ->
+          with {:ok, service} <-
+                 declare_or_reenter(
+                   actor,
+                   node,
+                   %{
+                     organization_id: org_id,
+                     kind: kind,
+                     port: port,
+                     desk_machine_id: Keyword.get(opts, :desk_machine_id)
+                   },
+                   Keyword.take(opts, [:rekind])
+                 ),
+               :ok <- declared_kind(service, kind) do
+            approve_declared(actor, service)
+          end
+        end)
+    end
+  end
+
+  @doc """
+  Withdraws the live `desk` service on `port` of `node` in an organization,
+  for a Desk core closing its door (`Sixnet.Sessions.Door.withdraw/4`):
+  through `remove/3`, every path to it in the same transaction. Read under
+  the organization's lock, so a sibling install's declaration of the same
+  port is either before it or after it.
+
+  Only `desk_machine_id`'s own door: one another install declared since —
+  a sibling that bound the port as this core let it go — is not this core's
+  to withdraw, and is `{:error, :service_not_found}`, as nothing live on the
+  port is. A door that records no install (declared before installs were
+  recorded) is withdrawn. A port holding another kind is
+  `{:error, {:kind_mismatch, %{kind: held}}}`, and is left alone.
+  """
+  @spec remove_door(term(), Node.t(), Ecto.UUID.t(), pos_integer(), Ecto.UUID.t() | nil) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def remove_door(actor, %Node{id: node_id}, org_id, port, desk_machine_id) do
+    AfterCommit.transact(fn ->
+      with :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+           {:ok, service} <- live_on_port(node_id, org_id, port),
+           :ok <- door_kind(service),
+           :ok <- declared_by(service, desk_machine_id) do
+        remove(actor, service, "its Desk core closed the door")
+      end
+    end)
+  end
+
+  defp door_kind(%NodeService{kind: :desk}), do: :ok
+  defp door_kind(%NodeService{kind: held}), do: {:error, {:kind_mismatch, %{kind: held}}}
+
+  defp declared_by(%NodeService{desk_machine_id: nil}, _desk_machine_id), do: :ok
+  defp declared_by(%NodeService{desk_machine_id: id}, id), do: :ok
+  defp declared_by(%NodeService{}, _another), do: {:error, :service_not_found}
+
+  @doc """
+  Withdraws the doors a Desk install declared before `door` on `door`'s node in
+  its organization: every live `desk` service there whose latest `declared`
+  named `desk_machine_id`, but `door` itself. A core that crashed never
+  withdrew its door, so the next one it opens replaces it, and a stale port
+  never outlives the install's next start (T-135).
+
+  Only the install's own: two Desk cores may share a node, and a sibling's
+  door is live however stale it looks from here. A service no install
+  declared, or one declared before installs were recorded, is left alone; an
+  install of `nil` withdraws nothing. Run inside the declaring transaction,
+  which holds the organization's `node_service_events` lock; a withdrawal
+  that fails rolls the whole declaration back, and the door is refused.
+  """
+  @spec withdraw_earlier_doors(term(), NodeService.t(), Ecto.UUID.t() | nil) ::
+          {:ok, [NodeService.t()]} | {:error, term()}
+  def withdraw_earlier_doors(_actor, %NodeService{}, nil), do: {:ok, []}
+
+  def withdraw_earlier_doors(actor, %NodeService{kind: :desk} = door, desk_machine_id) do
+    NodeService
+    |> where([service], service.node_id == ^door.node_id)
+    |> where([service], service.organization_id == ^door.organization_id)
+    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where([service], service.desk_machine_id == ^desk_machine_id and service.id != ^door.id)
+    |> Repo.all()
+    |> Enum.reduce_while({:ok, []}, fn earlier, {:ok, withdrawn} ->
+      case remove(actor, earlier, "replaced by its Desk's door on port #{door.port}") do
+        {:ok, earlier} -> {:cont, {:ok, [earlier | withdrawn]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  @doc """
+  The live `desk` services on a port other than `door_port`, oldest first, node
+  preloaded: the doors no released Desk core listens on, for an operator to
+  review before `withdraw_stale_door/2` (T-135). A released core binds its
+  door on one port alone (`DOOR_PORT` in `desk/core/src/door.rs`), so one
+  elsewhere was opened on an ephemeral port by a proof harness, and stayed
+  approved after it stopped. A `desk` someone declared by hand on another
+  port (`net_service_declare`) is listed too: the review is what tells the
+  two apart. Reads only.
+  """
+  @spec stale_doors(pos_integer()) :: [NodeService.t()]
+  def stale_doors(door_port) do
+    NodeService
+    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where([service], service.port != ^door_port)
+    |> order_by([service], asc: service.inserted_at, asc: service.id)
+    |> preload(:node)
+    |> Repo.all()
+  end
+
+  @doc """
+  Withdraws one service `stale_doors/1` lists, through `remove/3`, as an
+  operator: read again under its organization's lock, so a service no longer
+  stale when this runs — withdrawn, or not a `desk` off `door_port` — is
+  `{:error, :not_stale}` and nothing is appended.
+  """
+  @spec withdraw_stale_door(Ecto.UUID.t(), pos_integer()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def withdraw_stale_door(service_id, door_port) do
+    AfterCommit.transact(fn ->
+      with {:ok, %NodeService{organization_id: org_id}} <- fetch(service_id),
+           :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+           {:ok, service} <- fetch(service_id),
+           :ok <- stale(service, door_port) do
+        remove(
+          Actor.system(:cli),
+          service,
+          "a stale Desk door on an ephemeral port, withdrawn by an operator"
+        )
+      end
+    end)
+  end
+
+  defp stale(%NodeService{kind: :desk, status: status, port: port}, door_port)
+       when status != :removed and port != door_port,
+       do: :ok
+
+  defp stale(%NodeService{}, _door_port), do: {:error, :not_stale}
+
+  @doc """
+  Whether organization machine `machine` has an active node on 6net, which
+  any door declared on it needs.
+  """
+  @spec on_network?(Subject.t()) :: boolean()
+  def on_network?(%Subject{kind: "machine", id: machine_id}),
+    do: not is_nil(machine_node(machine_id))
+
+  defp machine_node(machine_id) do
+    Repo.one(
+      from(node in Node,
+        where: node.machine_id == ^machine_id and node.status == :active,
+        order_by: [asc: node.inserted_at, asc: node.id],
+        limit: 1
+      )
+    )
+  end
+
+  defp declared_kind(%NodeService{kind: kind}, kind), do: :ok
+  defp declared_kind(%NodeService{kind: held}, _kind), do: {:error, {:port_taken, %{kind: held}}}
+
+  defp approve_declared(_actor, %NodeService{status: :approved} = service), do: {:ok, service}
+
+  defp approve_declared(actor, %NodeService{} = service),
+    do: approve(actor, service, "declared by the Desk binding")
+
+  # The `declared` payload a fresh declaration or a re-entry writes. The reducer
+  # takes `node_id`, `organization_id` and `port` from the FIRST `declared` and
+  # inherits them forever after, so on a re-entry these three are along for the
+  # ride and only `kind`, `destination` and `desk_machine_id` can move — but the
+  # same shape serves both writers, so there is one builder.
+  defp declared_payload(%Node{} = node, organization_id, attrs) do
+    %{
+      "node_id" => node.id,
+      "organization_id" => organization_id,
+      "kind" => to_string(attrs.kind),
+      "port" => attrs.port,
+      "destination" => Map.get(attrs, :destination),
+      "desk_machine_id" => Map.get(attrs, :desk_machine_id)
+    }
+    |> rekinded(attrs)
+  end
+
+  # Only a listener's re-entry of a withdrawn row of another kind says so.
+  defp rekinded(payload, %{rekinded_from: held}),
+    do: Map.put(payload, "rekinded_from", to_string(held))
+
+  defp rekinded(payload, _attrs), do: payload
+
+  @doc """
+  Declares the listeners a node advertised in its presence heartbeat.
+
+  The node's own door, not a person's: the caller is the node the overlay
+  ingress resolved from its credential (`Sixnet.Overlay.record_presence/2`
+  runs on the same authentication), so there is no `%Actor{}` and no tenant
+  role. What authorizes each declaration is instead the node's *owner* — design
+  §10: a case runtime's node may declare `preview` and its own `api`, a
+  machine's may declare `db`, `egress` and `api`, a laptop's only `api`. A kind
+  outside its owner's set — or an unrecognised word, or `gateway`, which is the
+  platform's and belongs to `Sixnet.Overlay.place_gateway/3` alone and no
+  node may ever mint for itself, or `ssh`, which only the person who owns the
+  machine may open — is refused as `{:error, {:kind_refused, %{kind:
+  kind}}}`, loudly and before anything is appended. Refused loudly rather than
+  filtered out, because a compromised case probing the boundary is a thing an
+  operator must be able to see, and one refused kind refuses the whole batch:
+  the heartbeat is a claim about the node, and a claim with a forbidden part is
+  not a claim to act on in part.
+
+  **Idempotent per `(node, organization, port)`.** A heartbeat arrives every few
+  seconds and re-advertises the node's whole set each time. A listener already
+  declared on a port is left exactly as it is — no second `declared` event, no
+  second row — so `declare/3`'s once-only "this port is taken" refusal is the
+  wrong tool here. A port already holding its live listener is read and
+  returned without a lock; anything else goes through `declare_or_reenter/3`,
+  which reads the port again under the org lock before it writes anything.
+
+  **Presence declares; it never withdraws.** A listener the node has stopped
+  advertising stays `declared` until a human removes it (`remove/3`) or its
+  grant cascades it away. Auto-withdrawing on a beat that did not mention it
+  would strip a paused case node of a listener that is perfectly healthy — the
+  node is frozen, not gone (`Sixnet.Overlay.Presence`, "silence is not
+  death"), and a listener is not the sort of thing a missed heartbeat should
+  retract. The presence row itself keeps the node's verbatim current set; this
+  is only the ledger of what it has ever declared.
+
+  Declares into every organization the node holds a live grant in: the composite
+  foreign key means a service exists only where its node has an address, and a
+  node reachable in two tenants offers its listeners to both. A node holding no
+  live grant at all is `{:error, :node_not_granted}` — it is off the network and
+  has nowhere to declare.
+  """
+  @spec declare_advertised(Node.t(), [map()]) :: {:ok, [NodeService.t()]} | {:error, term()}
+  def declare_advertised(%Node{}, []), do: {:ok, []}
+
+  def declare_advertised(%Node{} = node, advertised) when is_list(advertised) do
+    with {:ok, node} <- active_node(node.id),
+         {:ok, declarations} <- parse_advertised(node, advertised),
+         {:ok, organization_ids} <- declaring_organizations(node) do
+      declare_into_each(node, organization_ids, declarations)
+    end
+  end
+
+  # Each `(organization, declaration)` is declared in its OWN transaction —
+  # `ensure_declared/3` appends through `declare/3`, which opens its own
+  # `AfterCommit.transact`, and this loop deliberately does not wrap them in one.
+  # So a batch that fails partway leaves the earlier orgs committed. That is
+  # safe here specifically because the beat is idempotent: a heartbeat
+  # re-advertises the node's whole set every few seconds and `ensure_declared/3`
+  # appends no second `declared` for a listener it already knows, so a partial
+  # batch is "fewer orgs THIS beat" and the next beat re-declares the rest with
+  # no new events for the ones that already landed ("silence is not death"). The
+  # kinds are still all-or-nothing up front (`parse_advertised/2`), because a
+  # forbidden kind is a claim about the node we refuse to act on in part; a
+  # mid-loop projection error, by contrast, is a transient the next beat heals.
+  # Wrapping every org's edges in one transaction to roll a later org's failure
+  # back over the earlier ones would buy nothing the next beat does not already
+  # buy, at the cost of holding a lock across tenants for the whole batch.
+  #
+  # And the recurring paths cannot crash: a live port is returned untouched,
+  # and through `declare_or_reenter/3` a re-advertised `removed` port re-enters
+  # its own stream and a fresh port is read and inserted under the org lock,
+  # so two beats never race to the unique index. Only a genuinely
+  # different projection error surfaces, so a partial batch is never a raise.
+  defp declare_into_each(%Node{} = node, organization_ids, declarations) do
+    for(
+      organization_id <- organization_ids,
+      declaration <- declarations,
+      do: {organization_id, declaration}
+    )
+    |> Enum.reduce_while({:ok, []}, fn {organization_id, declaration}, {:ok, acc} ->
+      case ensure_declared(node, organization_id, declaration) do
+        {:ok, service} -> {:cont, {:ok, acc ++ [service]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  # Every advertised entry turned into a `{kind, port, destination}` the node's
+  # owner may declare, or the first one it may not — the whole batch fails on
+  # it. `gateway` is refused for every owner (`self_declarable/1` strips it):
+  # the platform's own listener is placed by `Sixnet.Overlay.place_gateway/3`
+  # with the platform's authority, and a node that could declare itself the
+  # gateway from a heartbeat is the "compromised node promotes itself into the
+  # org's exit" this two-phase split exists to prevent.
+  defp parse_advertised(%Node{} = node, advertised) do
+    Enum.reduce_while(advertised, {:ok, []}, fn entry, {:ok, acc} ->
+      raw_kind = Map.fetch!(entry, :kind)
+
+      case declarable_kind(node, raw_kind) do
+        {:ok, kind} ->
+          declaration = %{
+            kind: kind,
+            port: Map.fetch!(entry, :port),
+            destination: Map.get(entry, :destination)
+          }
+
+          {:cont, {:ok, acc ++ [declaration]}}
+
+        :refused ->
+          {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
+      end
+    end)
+  end
+
+  # The advertised kind is a string off the wire; the vocabulary is closed and
+  # spelled out rather than reached through `String.to_atom/1` on node input.
+  # An unknown word is `:refused`, not a crash.
+  defp declarable_kind(%Node{} = node, "db"), do: gate(node, :db)
+  defp declarable_kind(%Node{} = node, "preview"), do: gate(node, :preview)
+  defp declarable_kind(%Node{} = node, "egress"), do: gate(node, :egress)
+  defp declarable_kind(%Node{} = node, "api"), do: gate(node, :api)
+  defp declarable_kind(%Node{} = node, "gateway"), do: gate(node, :gateway)
+  defp declarable_kind(%Node{}, _unknown), do: :refused
+
+  defp gate(%Node{} = node, kind) do
+    if kind in self_declarable(node), do: {:ok, kind}, else: :refused
+  end
+
+  defp self_declarable(%Node{case_runtime_id: id}) when not is_nil(id), do: @case_runtime_kinds
+
+  # Neither the gateway, `ssh`, `desk` nor `vmrunner`: opening a server's ssh
+  # to its operators is the binding's decision, its Desk door the host's own
+  # declaration through the lobby (`Sixnet.Sessions.Door`), and a runner's
+  # door the server's, from its configuration
+  # (`Sixnet.Overlay.RunnerDoorWorker`), all made through the mothership,
+  # not the connector's heartbeat deciding on the organisation's behalf.
+  # `declarable_kind/2` has no "vmrunner" clause either.
+  defp self_declarable(%Node{machine_id: id}) when not is_nil(id),
+    do: @machine_kinds -- [:gateway, :ssh, :desk, :vmrunner]
+
+  defp self_declarable(%Node{user_id: id}) when not is_nil(id), do: @user_self_declarable
+
+  defp declaring_organizations(%Node{} = node) do
+    NodeGrant
+    |> where([grant], grant.node_id == ^node.id)
+    |> where([grant], grant.status == :active)
+    |> select([grant], grant.organization_id)
+    |> Repo.all()
+    |> case do
+      [] -> {:error, :node_not_granted}
+      organization_ids -> {:ok, organization_ids}
+    end
+  end
+
+  # A beat's one declaration in one organization, on the node's own authority.
+  #
+  # Almost every beat re-advertises a port that already holds its live
+  # listener, so that case is read without the lock and returned as it is: a
+  # live row is never un-made except by a `removed`, after which the next beat
+  # re-enters it, so a stale read costs at most one beat. Only a port holding
+  # nothing or a withdrawn service needs a write, and that goes through
+  # `declare_or_reenter/3`, which takes the org lock and reads again before it
+  # appends. Every beat taking the lock would serialize each organization's
+  # nodes on their heartbeats for nothing.
+  #
+  # A withdrawn listener of another kind keeps its port (`declare_or_reenter/3`
+  # refuses `port_taken`), and the beat leaves it as it leaves a live one of
+  # another kind: one port refused must not halt the rest of the batch on every
+  # beat.
+  defp ensure_declared(%Node{} = node, organization_id, %{port: port} = declaration) do
+    case existing_on_port(node, organization_id, port) do
+      %NodeService{status: status} = live when status != :removed ->
+        {:ok, live}
+
+      existing ->
+        node_actor()
+        |> declare_or_reenter(node, Map.put(declaration, :organization_id, organization_id))
+        |> kept(existing)
+    end
+  end
+
+  defp kept({:error, {:port_taken, _held}}, %NodeService{} = withdrawn) do
+    Logger.info(
+      "A heartbeat left port #{withdrawn.port} of node #{withdrawn.node_id} as it was: " <>
+        "its withdrawn #{withdrawn.kind} service keeps the port (organization " <>
+        "#{withdrawn.organization_id})"
+    )
+
+    {:ok, withdrawn}
+  end
+
+  defp kept(declared, _existing), do: declared
+
+  # At most one row per `(node, organization, port)` — that is what the unique
+  # index says — so this reads the port's listener whatever its status, the
+  # `removed` ones included: a re-entry needs the removed row.
+  defp existing_on_port(%Node{} = node, organization_id, port) do
+    Repo.one(
+      from(service in NodeService,
+        where: service.node_id == ^node.id,
+        where: service.organization_id == ^organization_id,
+        where: service.port == ^port
+      )
+    )
+  end
+
+  # A node-authored fact's actor. The node acts as an autonomous Connector on
+  # the overlay, not a person holding a role, so its actor is the overlay
+  # channel itself — the same shape `Sixnet.Overlay.EnrollmentFlow` gives a
+  # node-driven append. Who declared *what* is the fact's subject and its
+  # payload's `node_id`; the actor is how, not who.
+  defp node_actor, do: Actor.system(:overlay_presence)
+
+  @doc """
+  Admits a declared service — and gives the platform gateway its path to it.
+
+  Approval is the only moment design §8's second and third platform edges can
+  appear. A service cannot exist before its node holds a grant (the composite
+  foreign key), so at grant time the node publishes nothing and there is
+  nothing for the gateway to reach; and the renderer draws a service only once
+  it is approved. So `Sixnet.Overlay.Grants.derive_platform_defaults/3` runs
+  here too, in the same transaction, caused by the `approved` this appended.
+
+  It is idempotent, so a re-approval opens nothing a second time, and it is
+  `{:ok, []}` in an organization with no gateway.
+
+  The same moment makes a person's own paths derivable: an approved `ssh` on
+  one of their machines is reached from each of their other machines here,
+  through `Sixnet.Overlay.OwnerReach.for_service/3`, in the same transaction
+  and caused by the same `approved`. It reads the person's grants under this
+  ledger's org lock, which the `approved` append has already taken, so a
+  sibling being granted at the same moment is seen by whichever commits second.
+  An approved `ssh` on an organisation machine's node is reached the same way
+  by each of its designated operators' machines, through
+  `Sixnet.Overlay.OperatorReach.for_service/3`.
+
+  ## Approving the gateway is the whole organization's news
+
+  For every other kind this derives one grant's edges — the service's own
+  node's. For a `:gateway` it derives **every active grant in the
+  organization**, and re-renders every node holding one.
+
+  Because until that moment the organization had no mothership. Every earlier
+  `derive_platform_defaults/3` in this tenant — one per grant, one per
+  approval — found no gateway and opened nothing, and
+  `Sixnet.Overlay.RenderWorker` answered `:awaiting_gateway` for every node
+  in it and wrote no documents at all. The gateway's approval is what makes
+  all of that derivable, and deriving only its own grant's edges would leave
+  every node that was granted an address first with no path to the mothership
+  and no World, waiting for an unrelated fact to move.
+
+  Three refusals come before any of that. Two are about the thing being
+  admitted still existing: a `:removed` service is `{:error, :service_removed}`
+  — re-entry is `declare_or_reenter/3` then `approve/3` — and a service whose node has
+  been revoked is `{:error, :node_not_active}`. The third is `declare/3`'s own
+  rule asked again: a `vmrunner` service whose node is no configured runner's
+  any longer is `{:error, :runner_not_registered}`.
+  """
+  @spec approve(term(), NodeService.t(), String.t()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def approve(actor, %NodeService{} = service, reason) do
+    %NodeService{id: service_id, organization_id: org_id, node_id: node_id} = service
+
+    AfterCommit.transact(fn ->
+      with {:ok, standing} <- approvable(service_id),
+           {:ok, node} <- active_node(node_id),
+           :ok <- registered_runner(node, standing),
+           {:ok, appended, approved} <-
+             append_projected(actor, service_id, org_id, [
+               %{kind: "approved", payload: %{"reason" => reason}}
+             ]),
+           {:ok, _defaults} <-
+             derive_platform_defaults(actor, approved, List.last(appended).id),
+           {:ok, _owned} <-
+             OwnerReach.for_service(actor, approved, causation_id: List.last(appended).id) do
+        {:ok, approved}
+      end
+    end)
+  end
+
+  @doc """
+  The `approved` event that made this service live, the latest one, or `nil`
+  for a service never approved. What a path derived later names as its
+  causation.
+  """
+  @spec approval_event_id(NodeService.t()) :: Ecto.UUID.t() | nil
+  def approval_event_id(%NodeService{id: service_id}) do
+    Repo.one(
+      from(event in NodeServiceEvent,
+        where: event.node_service_id == ^service_id and event.kind == "approved",
+        order_by: [desc: event.seq],
+        limit: 1,
+        select: event.id
+      )
+    )
+  end
+
+  # Read from the row, not from the struct the caller handed us: a service is
+  # removed by three different upstream decisions (the node, its grant, the
+  # service itself) and a caller holding one from before any of them would
+  # otherwise re-approve a listener that is gone.
+  defp approvable(service_id) do
+    case Repo.get!(NodeService, service_id) do
+      %NodeService{status: :removed} -> {:error, :service_removed}
+      %NodeService{} = standing -> {:ok, standing}
+    end
+  end
+
+  # Likewise read fresh. Revocation is terminal in every organization at once,
+  # so "is this node still there" has exactly one answer and it is the row's.
+  defp active_node(node_id) do
+    case Repo.get!(Node, node_id) do
+      %Node{status: :active} = node -> {:ok, node}
+      %Node{} -> {:error, :node_not_active}
+    end
+  end
+
+  # What makes a listener *the gateway* is that the machine behind it belongs
+  # to the platform organization — a fact the database already holds, which is
+  # why there is no `nodes.role` column. A node with no machine at all (a
+  # laptop, a case runtime) never reaches here: `@user_kinds` and
+  # `@case_runtime_kinds` do not carry `:gateway`.
+  defp platform_owned_gateway(%Node{} = node, :gateway) do
+    if platform_machine?(node), do: :ok, else: {:error, :gateway_not_platform_owned}
+  end
+
+  defp platform_owned_gateway(%Node{}, _kind), do: :ok
+
+  # A runner's door exists only where a runner is registered: on the host node
+  # `Sixnet.Overlay.ComputerRunners` names, whose machine is the platform's,
+  # and in the platform organization alone (T-642 D3, X5). Anything else is
+  # `{:error, :runner_not_registered}`, the one refusal for all three.
+  defp registered_runner(%Node{} = node, %{kind: :vmrunner, organization_id: org_id}) do
+    if org_id == Network.platform_id() and ComputerRunners.host_node?(node.id) and
+         platform_machine?(node),
+       do: :ok,
+       else: {:error, :runner_not_registered}
+  end
+
+  defp registered_runner(%Node{}, _attrs), do: :ok
+
+  defp platform_machine?(%Node{machine_id: machine_id}) do
+    Repo.exists?(
+      from(machine in Subject,
+        where: machine.id == ^machine_id,
+        where: machine.organization_id == ^Network.platform_id()
+      )
+    )
+  end
+
+  # A gateway's approval is the organization's, not one node's: see the doc on
+  # `approve/3`. Every active grant here, in host-index order — the order they
+  # were issued in, so a failure is reproducible rather than a property of how
+  # Postgres felt about the scan.
+  defp derive_platform_defaults(
+         actor,
+         %NodeService{kind: :gateway, organization_id: org_id},
+         causation_id
+       ) do
+    NodeGrant
+    |> where([grant], grant.organization_id == ^org_id)
+    |> where([grant], grant.status == :active)
+    |> order_by([grant], asc: grant.host_index)
+    |> Repo.all()
+    |> Enum.reduce_while({:ok, []}, fn grant, {:ok, opened} ->
+      case Grants.derive_platform_defaults(actor, grant, causation_id: causation_id) do
+        {:ok, reaches} -> {:cont, {:ok, reaches ++ opened}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  # The grant this service hangs off is what the platform edges are derived
+  # from — both ends of a path need one. A service whose node holds no grant
+  # here cannot exist (the composite foreign key), so a missing row is a broken
+  # database and `get_by!` says so.
+  defp derive_platform_defaults(
+         actor,
+         %NodeService{node_id: node_id, organization_id: org_id},
+         causation_id
+       ) do
+    NodeGrant
+    |> Repo.get_by!(node_id: node_id, organization_id: org_id)
+    |> then(&Grants.derive_platform_defaults(actor, &1, causation_id: causation_id))
+  end
+
+  @doc """
+  Withdraws a service, and every path that was pointing at it.
+
+  The row stays: a node that re-advertises after a restart appends `declared`
+  to this same stream rather than opening a second one.
+
+  The reach grants do not stay. Design §8 invariant 4 — upstream revocation
+  withdraws a path **synchronously, in the same transaction** — and a removed
+  service is exactly that upstream: the `removed` event and the `revoked`
+  events on every path to it commit together, so no window exists in which the
+  renderer could read a path to a listener that is gone.
+
+  Nor does the organization's egress selection, when it was pointed here. The
+  same commit appends `service_selected nil`, so an organization whose relay is
+  withdrawn is **deselected** — which is a refusal, not a fallback to whatever
+  it used before.
+  """
+  @spec remove(term(), NodeService.t(), String.t()) :: {:ok, NodeService.t()} | {:error, term()}
+  def remove(actor, %NodeService{id: service_id, organization_id: org_id}, reason) do
+    AfterCommit.transact(fn ->
+      with {:ok, service} <-
+             append(actor, service_id, org_id, [
+               %{kind: "removed", payload: %{"reason" => reason}}
+             ]),
+           {:ok, _withdrawn} <-
+             ReachGrants.revoke_for_service(
+               actor,
+               service_id,
+               "the service was removed: #{reason}"
+             ),
+           {:ok, _egress} <- EgressSelection.deselect_removed_service(actor, service) do
+        {:ok, service}
+      end
+    end)
+  end
+
+  # Which kinds this node's owner may declare. A node is owned by exactly one
+  # machine, user or case runtime — `nodes_exactly_one_owner` is the CHECK that
+  # says so — and each owner publishes a different kind of thing.
+  defp allowed_kind(%Node{case_runtime_id: run_id} = node, kind) when not is_nil(run_id),
+    do: allowed_kind(node, kind, @case_runtime_kinds)
+
+  defp allowed_kind(%Node{machine_id: machine_id} = node, kind) when not is_nil(machine_id),
+    do: allowed_kind(node, kind, @machine_kinds)
+
+  defp allowed_kind(%Node{user_id: user_id} = node, kind) when not is_nil(user_id),
+    do: allowed_kind(node, kind, @user_kinds)
+
+  defp allowed_kind(_node, kind, allowed) do
+    if kind in allowed, do: :ok, else: {:error, :kind_not_allowed_for_owner}
+  end
+
+  defp append(actor, service_id, org_id, events) do
+    with {:ok, _appended, service} <- append_projected(actor, service_id, org_id, events) do
+      {:ok, service}
+    end
+  end
+
+  # `append/4` for the one caller that needs the events back as well as the
+  # row: `approve/3` passes the `approved` it just wrote as the causation of
+  # the platform edges it derives, and nothing derives a causation for it.
+  #
+  # The render is queued in the SAME transaction as the fact that owes it —
+  # see `Sixnet.Overlay.RenderWorker.enqueue/1`.
+  defp append_projected(actor, service_id, org_id, events) do
+    AfterCommit.transact(fn ->
+      with :ok <- Grants.lock_org(NodeServiceEvent, org_id) do
+        previous = Repo.get(NodeService, service_id)
+
+        with :ok <- lock_previous_install(previous, events, org_id),
+             {:ok, appended, service} <-
+               Ledger.append_now_projected(
+                 Repo,
+                 NodeServiceEvent.ledger_spec(),
+                 service_id,
+                 actor,
+                 events,
+                 organization_id: org_id
+               ),
+             {:ok, _renders} <- RenderWorker.enqueue(render_targets(service)) do
+          release_previous_install(previous)
+          ResourceChanges.announce(org_id, "node_services")
+          ResourceChanges.refusals_changed(org_id)
+          {:ok, {appended, service}}
+        end
+      end
+    end)
+    |> case do
+      {:ok, {appended, service}} -> {:ok, appended, service}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp lock_previous_install(%NodeService{kind: :desk, node_id: node_id}, _events, org_id),
+    do: lock_install_links(:desk, node_id, org_id)
+
+  defp lock_previous_install(_previous, [%{kind: "declared", payload: payload} | _], org_id) do
+    if payload["kind"] == "desk",
+      do: lock_install_links(:desk, payload["node_id"], org_id),
+      else: :ok
+  end
+
+  defp lock_previous_install(%NodeService{}, _events, _org_id), do: :ok
+
+  # Approval and withdrawal can reach both ledgers after the service append.
+  # Take them before the per-node link lock, as node revocation does.
+  defp lock_install_links(:desk, node_id, org_id) do
+    _ = node_id
+    lock_door_organizations([org_id])
+  end
+
+  defp lock_install_links(_kind, _node_id, _org_id), do: :ok
+
+  @doc "Takes the organization locks preceding Desk link changes; see Machines' lock order."
+  def lock_door_organizations(org_ids) do
+    org_ids
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> Enum.reduce_while(:ok, fn org_id, :ok ->
+      with :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+           :ok <- Grants.lock_org(ReachGrantEvent, org_id),
+           :ok <- Grants.lock_org(OrgEgressEvent, org_id) do
+        {:cont, :ok}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp release_previous_install(nil), do: :ok
+
+  # The client unlinks the previous install when it reads the withdrawal in
+  # the events feed.
+  defp release_previous_install(%NodeService{}), do: :ok
+
+  # A service moved: the host's own config document lists it, and the World of
+  # everything holding a path to it carries the filter that names its port and
+  # its approval. Read while those paths are still live — `remove/3` appends
+  # here first and withdraws them second, so this is the last moment the set is
+  # knowable, and a grantee told nothing would keep enforcing a filter to a
+  # listener that is gone.
+  defp render_targets(%NodeService{id: service_id, node_id: node_id} = service) do
+    grantees =
+      Repo.all(
+        from(reach in ReachGrant,
+          where: reach.service_id == ^service_id,
+          where: reach.status == :active,
+          select: reach.grantee_node_id
+        )
+      )
+
+    [node_id | grantees] ++ gateway_dependents(service)
+  end
+
+  # The gateway is the one service every other node's documents name without
+  # holding a path to it: the World resolves the platform hostname to its
+  # address in each organization and the config pins its port and its CA. So a
+  # gateway that appears or disappears moves every document in the tenant, and
+  # the grantee query above — which knows only about paths — would miss all of
+  # them. Live grants only: a node whose grant here ended has no address to
+  # render a gateway record beside.
+  defp gateway_dependents(%NodeService{kind: :gateway, organization_id: org_id}) do
+    Repo.all(
+      from(grant in NodeGrant,
+        where: grant.organization_id == ^org_id,
+        where: grant.status == :active,
+        select: grant.node_id
+      )
+    )
+  end
+
+  defp gateway_dependents(%NodeService{}), do: []
+
+  @doc false
+  # The projection AND the rebuild. Folds the whole stream and writes the
+  # `node_services` row it describes, so the row is always a cache of its
+  # stream and never an independent opinion.
+  #
+  # The organization narrows the stream: this ledger has an org column, and a
+  # fold that does not say which tenant it is folding is one schema change away
+  # from folding two.
+  @spec project(Ecto.Repo.t(), Ecto.UUID.t(), Ecto.UUID.t()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def project(repo, service_id, org_id) do
+    state =
+      NodeServiceEvent.ledger_spec()
+      |> Ledger.stream(service_id, repo, organization_id: org_id)
+      |> NodeServiceReducer.reduce()
+
+    attrs = %{
+      node_id: state.node_id,
+      organization_id: state.organization_id,
+      kind: state.kind,
+      port: state.port,
+      destination: state.destination,
+      status: state.status,
+      desk_machine_id: state.desk_machine_id
+    }
+
+    # An empty stream folds to `kind: nil, status: nil`, and
+    # `NodeService.changeset` requires both — so rebuilding a subject that has
+    # no events is `{:error, changeset}` by design.
+    service = repo.get(NodeService, service_id) || %NodeService{id: service_id}
+
+    service
+    |> NodeService.changeset(attrs)
+    |> repo.insert_or_update()
+  end
+end

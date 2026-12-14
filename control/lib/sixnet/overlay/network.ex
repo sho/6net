@@ -40,6 +40,21 @@ defmodule Sixnet.Overlay.Network do
     where(queryable, [n], is_nil(n.closed_at))
   end
 
+  @doc """
+  Whether a background job for this network should still run.
+
+  `nil` is `:ok`: the job names no network, and its own lookup says what to do
+  about that. A network that is closed, or gone, cancels the job.
+  """
+  @spec check_open(Ecto.UUID.t() | nil) :: :ok | {:cancel, :organization_closed}
+  def check_open(nil), do: :ok
+
+  def check_open(id) when is_binary(id) do
+    if Sixnet.Repo.exists?(from(n in open(), where: n.id == ^id)),
+      do: :ok,
+      else: {:cancel, :organization_closed}
+  end
+
   @doc "Whether this loaded row was closed when it was read."
   @spec closed?(ref()) :: boolean()
   def closed?(%{closed_at: closed_at}), do: not is_nil(closed_at)

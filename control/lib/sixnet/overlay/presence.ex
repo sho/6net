@@ -1,0 +1,239 @@
+defmodule Sixnet.Overlay.Presence do
+  @moduledoc """
+  One ephemeral row per node: last seen, running version, declared capver,
+  legacy endpoint/home-relay summary, and measured per-peer observations.
+
+  A heartbeat is an upsert on `node_id` — the row is overwritten in place, and
+  `last_seen_at` is stamped here rather than taken from the node, because a
+  clock the thing being measured controls is not a measurement. It writes only
+  what the node says about itself: `last_probe_at` and `last_probe_ok` are S4's
+  gateway probe's and this call leaves them exactly as it found them.
+
+  Deliberately **not** a ledger, and `Sixnet.Overlay.NodePresence` says why.
+
+  ## What a heartbeat announces
+
+  A heartbeat whose node-said columns differ from the row it replaces — or
+  the first one, or the first after more than 120 s of silence, when the page
+  had drawn the node stale — announces `node_presence` to every organization
+  the node holds an active grant in, so a Network page redraws its topology
+  now rather than at its 30-second refresh. An unchanged heartbeat announces
+  nothing: `last_seen_at`, `network_reported_at` and `updated_at` move on
+  every beat and are not what anybody is looking at.
+
+  ## A heartbeat is total, not a patch
+
+  Every column in `@heartbeat_columns` is written on **every** beat, from the
+  attrs the node sent. A field the node leaves out is not "unchanged", it is
+  `nil` — because a heartbeat is the node's whole current answer to "what are
+  you and what are you listening on", and merging it with the last one would
+  leave a service the node has stopped publishing in the row forever, looking
+  live. The row is a snapshot of the last thing we heard, and half a snapshot
+  is worse than none.
+
+  So a node with less to say must still say all of it. The two probe columns
+  are the exception that proves the rule: they are not the node's to speak
+  for, so they are not in the set at all.
+
+  ## Silence is not death
+
+  A sprite pauses when idle and **overlay traffic does not wake it**
+  (`protocol/spikes/2026-08-28-tsnet-in-sprite.md`): after ~90 s with no exec
+  output the tsnet process is frozen and every dial from outside times out. One
+  exec unfroze it and the path recovered in ~10 s.
+
+  So heartbeats from a paused case node stop while the case is perfectly
+  healthy, and "isolated since T" would fire for it. Only the Sprites API can
+  tell **suspended** from **isolated**, never silence; this table only reports
+  what it last heard.
+  """
+
+  import Ecto.Changeset
+  import Ecto.Query
+
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodePresence
+  alias Sixnet.AfterCommit
+  alias Sixnet.Events
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
+
+  # Everything a heartbeat is allowed to overwrite, and nothing else. The two
+  # probe columns are absent on purpose: a node's heartbeat may not silently
+  # rewrite the mothership's own measurement of it.
+  @heartbeat_columns [
+    :last_seen_at,
+    :version,
+    :capver,
+    :endpoint,
+    :relayed,
+    :addresses,
+    :services,
+    :network_report_version,
+    :network_reported_at,
+    :home_derp,
+    :peer_paths,
+    :local_addresses,
+    :updated_at
+  ]
+
+  # Four missed 30-second heartbeats: where the Network page draws a node's
+  # report stale (`Sixnet.Overlay.Inspection`).
+  @stale_seconds 120
+
+  # What a heartbeat says that a person on the Network page can see change.
+  @observed [
+    :version,
+    :capver,
+    :endpoint,
+    :relayed,
+    :addresses,
+    :services,
+    :network_report_version,
+    :home_derp,
+    :peer_paths,
+    :local_addresses
+  ]
+
+  @doc """
+  Records a heartbeat from `node`, and returns the row it wrote.
+
+  `attrs` carries what the node says about itself: its `:version`, its
+  `:capver`, the `:endpoint` it is reachable at, whether the path is
+  `:relayed`, its `:addresses` and the `:services` it is listening on. String
+  keys are accepted, because a heartbeat arrives as decoded JSON and nothing
+  between the wire and here atomises it.
+
+  The node's claims are cast first and the two server-owned columns are put on
+  after, so neither can be spoken for by the heartbeat: `node_id` is the node
+  that presented the credential, and `last_seen_at` is our clock — a clock the
+  thing being measured controls is not a measurement.
+  """
+  @spec record(Node.t(), map()) :: {:ok, NodePresence.t()} | {:error, Ecto.Changeset.t()}
+  def record(%Node{id: node_id}, attrs) do
+    now = DateTime.utc_now()
+    previous = Repo.get_by(NodePresence, node_id: node_id)
+    changeset = NodePresence.changeset(%NodePresence{}, attrs)
+    report_time = if get_field(changeset, :network_report_version) == 1, do: now
+
+    changeset
+    |> put_change(:node_id, node_id)
+    |> put_change(:last_seen_at, now)
+    |> put_change(:network_reported_at, report_time)
+    |> Repo.insert(
+      on_conflict: {:replace, @heartbeat_columns},
+      conflict_target: [:node_id],
+      returning: true
+    )
+    |> announce_change(previous, now)
+  end
+
+  @doc """
+  Whether an active node of this machine's has joined the network, or been
+  heard from, since `at`. A node that joined before and has been silent since is
+  not: its row outlives the road it came by.
+  """
+  @spec machine_seen_since?(Ecto.UUID.t(), DateTime.t()) :: boolean()
+  def machine_seen_since?(machine_id, %DateTime{} = at) do
+    Repo.exists?(
+      from(node in Node,
+        left_join: presence in NodePresence,
+        on: presence.node_id == node.id,
+        where: node.machine_id == ^machine_id and node.status == :active,
+        where: node.inserted_at > ^at or presence.last_seen_at > ^at
+      )
+    )
+  end
+
+  defp announce_change({:ok, presence} = recorded, previous, now) do
+    if observed(previous) != observed(presence) or silent?(previous, now),
+      do: announce(presence.node_id)
+
+    recorded
+  end
+
+  defp announce_change(refused, _previous, _now), do: refused
+
+  defp silent?(nil, _now), do: false
+
+  defp silent?(%NodePresence{last_seen_at: last_seen_at}, now),
+    do: DateTime.diff(now, last_seen_at, :second) > @stale_seconds
+
+  defp observed(nil), do: nil
+  defp observed(%NodePresence{} = presence), do: Map.take(presence, @observed)
+
+  # One hint per organization the node is live in.
+  defp announce(node_id) do
+    node_id
+    |> Grants.active_organization_ids()
+    |> Enum.each(fn org_id ->
+      AfterCommit.run(
+        fn ->
+          Events.changed(org_id, "node_presence", :update,
+            id: node_id,
+            source: "overlay_presence"
+          )
+        end,
+        key: {:node_presence, org_id, node_id}
+      )
+    end)
+  end
+
+  @doc """
+  Records what `Sixnet.Overlay.Gateway.Probe` saw, and nothing else.
+
+  The two probe columns and `updated_at`; every column a heartbeat owns is
+  left exactly as the node last set it, which is the other half of the split
+  `@heartbeat_columns` makes from this side.
+
+  It **updates and never inserts**, so `:no_presence` is a real answer: a node
+  that has never sent a heartbeat has no row, `last_seen_at` is `NOT NULL`, and
+  the only value this could put there would be one nobody observed. A clock we
+  made up is not a measurement — the same reason `record/2` stamps its own
+  rather than the node's. The count is the caller's to report; nothing about a
+  node we have never heard from is news.
+  """
+  @spec record_probe(Ecto.UUID.t(), boolean()) :: :recorded | :no_presence
+  def record_probe(node_id, reachable?) when is_binary(node_id) and is_boolean(reachable?) do
+    now = DateTime.utc_now()
+
+    {count, nil} =
+      NodePresence
+      |> where([presence], presence.node_id == ^node_id)
+      |> Repo.update_all(set: [last_probe_at: now, last_probe_ok: reachable?, updated_at: now])
+
+    if count == 1, do: :recorded, else: :no_presence
+  end
+
+  @doc """
+  The active case node for `run` that has reported presence, or `:not_yet`.
+
+  A build waits on this after launching the connector: it is the mothership's
+  own evidence the sandbox joined, joining `nodes` (by `case_runtime_id`,
+  `status: :active`) to the ephemeral `node_presence` row. The presence row is
+  what a heartbeat writes (`record/2`), so its existence means the node has
+  spoken at least once.
+
+  Freshness is deliberately not checked here. The caller is polling a node that
+  has just joined, whose first heartbeat is the signal it is waiting for — a
+  staleness window would reject a row that is by definition seconds old.
+  """
+  @spec node_with_presence(Subject.t()) :: {:ok, Node.t()} | {:error, :not_yet}
+  def node_with_presence(%Subject{kind: "runtime", id: run_id}) do
+    query =
+      from(node in Node,
+        join: presence in NodePresence,
+        on: presence.node_id == node.id,
+        where: node.case_runtime_id == ^run_id,
+        where: node.status == :active,
+        order_by: [desc: node.inserted_at],
+        limit: 1
+      )
+
+    case Repo.one(query) do
+      nil -> {:error, :not_yet}
+      %Node{} = node -> {:ok, node}
+    end
+  end
+end
