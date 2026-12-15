@@ -44,11 +44,17 @@ defmodule Sixnet.Overlay.UserGrants do
 
   Idempotent; a second run answers `{:ok, %{ensured: [], ended: []}}`.
 
-  Run by `Sixnet.Overlay.UserGrantWorker`, enqueued by every membership
-  insert and soft delete in `Sixnet.Accounts`, in the same transaction.
-  The two places a person's client speaks to the mothership — the socket
-  connect and the organizations endpoint — enqueue it too, as the second net.
-  Not from a node's config poll, which is per node and every thirty seconds.
+  Run by `Sixnet.Overlay.UserGrantWorker`, enqueued in the same transaction
+  by every membership added or ended (`Sixnet.Overlay.Roster`) and by the
+  registration of a person's device (`Sixnet.Overlay.EnrollmentFlow`). The
+  second is what reaches the organizations the person joined before they had a
+  device, whose gateways nothing had placed.
+
+  A registration also queues a `Sixnet.Overlay.GrantWorker` for each
+  organization that already has a gateway, and that job may run long after the
+  membership it was queued for has ended. `ensure_member_grant/4` is what it
+  calls for a person's node: the membership is read again under the same lock
+  `reconcile/1` and a removal take, so the two cannot disagree.
 
   The actor is `Principal.system(source: :overlay_membership)`: no person
   decided this — the membership did, with the node. A grant's is bound to the organization the
@@ -143,19 +149,82 @@ defmodule Sixnet.Overlay.UserGrants do
   writers' organization locks are taken inside it, so there is one lock
   order. The first refusal from a writer rolls the run back as
   `{:error, reason}`, and the next run does it all again; it is idempotent.
+
+  The same lock is taken, and let go, before the nodes are read for the
+  placement. `Sixnet.Overlay.UserGrantWorker` is unique per person, so a
+  device registering while a run is starting may find that run's job still
+  queued and add none of its own. A registration holds this lock until it
+  commits, so a run that has waited for it sees the device.
   """
   @spec reconcile(Ecto.UUID.t()) :: {:ok, outcome()} | {:error, term()}
   def reconcile(user_id) do
     user = Repo.get!(Subject, user_id)
+
     # Read here only to ask whether the person has a node at all; the locked
     # step below reads them again under the lock, as it always has.
-    place_gateways(user, Nodes.active_for_user(user_id), Platform.gateway_node())
+    with {:ok, nodes} <- admitted_nodes(user_id) do
+      place_gateways(user, nodes, Platform.gateway_node())
 
+      AfterCommit.transact(fn ->
+        with :ok <- lock(user_id) do
+          reconcile_locked(user)
+        end
+      end)
+    end
+  end
+
+  defp admitted_nodes(user_id) do
     AfterCommit.transact(fn ->
-      with :ok <- lock(user_id) do
-        reconcile_locked(user)
-      end
+      with :ok <- lock(user_id), do: {:ok, Nodes.active_for_user(user_id)}
     end)
+  end
+
+  @doc """
+  Gives a person's node its place in one organization, if the person is a
+  live member of it at that moment.
+
+  For a grant decided earlier than it is made. The person's lock is taken
+  before the membership is read and held until the grant commits, and a
+  removal takes it too: a membership that ended first gives no grant, and one
+  that ends after finds the grant and ends it.
+
+  `{:error, :obsolete}` when there is nothing to grant: no live membership, a
+  node no longer active, or a grant here that an admin ended. As in
+  `reconcile/1`, only a grant that a membership's end ended is brought back.
+  """
+  @spec ensure_member_grant(Actor.t(), Node.t(), Network.ref(), keyword()) ::
+          {:ok, NodeGrant.t()} | {:error, :obsolete | term()}
+  def ensure_member_grant(
+        %Actor{} = actor,
+        %Node{id: node_id, user_id: user_id} = node,
+        %{id: org_id} = organization,
+        opts \\ []
+      )
+      when is_binary(user_id) do
+    # The prefix before the person's lock: `ensure_each/3` says what deadlocks
+    # otherwise. The membership is read first as well, so that a person who has
+    # left does not cost an organization one.
+    with :ok <- member(org_id, user_id),
+         {:ok, prefix} <- Prefix.ensure(organization) do
+      AfterCommit.transact(fn ->
+        with :ok <- lock(user_id),
+             :ok <- member(org_id, user_id),
+             :ok <- Grants.lock_organizations([org_id]),
+             :ok <- not_ended_by_admin(node_id, org_id) do
+          Grants.ensure(actor, node, %{organization | overlay_prefix: prefix}, opts)
+        end
+      end)
+    end
+  end
+
+  defp member(org_id, user_id),
+    do: if(Subjects.live_membership(org_id, user_id), do: :ok, else: {:error, :obsolete})
+
+  defp not_ended_by_admin(node_id, org_id) do
+    case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
+      %NodeGrant{status: :active} -> :ok
+      grant -> if ours_to_ensure?(grant), do: :ok, else: {:error, :obsolete}
+    end
   end
 
   # A person with no node has nothing to bring onto 6net: an organization's /64

@@ -185,6 +185,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.NodeSubject
   alias Sixnet.Overlay.UserGrants
+  alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
@@ -1214,7 +1215,9 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   # organization: a machine's or a case's is its enrollment's, a person's is
   # every organization the person belongs to that has a placed gateway, never
   # the platform organization; home first by convention, though the jobs run
-  # concurrently (`grant_organizations/1`).
+  # concurrently (`grant_organizations/1`). The organizations the person joined
+  # that have no gateway yet are `reconcile_person/1`'s: their first device is
+  # what brings a gateway there.
   # `answer(node.id, callback)` is unchanged: an ungranted node has no World,
   # so it already returns `world: nil`.
   defp bind(%Enrollment{} = enrollment, callback) do
@@ -1224,9 +1227,19 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     with {:ok, node} <- enroll(actor, enrollment, callback),
          {:ok, _enrollment, registered_event_id} <-
            record_returning(actor, enrollment, node.id, callback),
-         :ok <- enqueue_grants(node.id, grant_organizations(enrollment), registered_event_id) do
+         :ok <- enqueue_grants(node.id, grant_organizations(enrollment), registered_event_id),
+         :ok <- reconcile_person(enrollment) do
       {:ok, answer(node.id, callback)}
     end
+  end
+
+  # Placing a gateway is three transactions of its own and is not for the
+  # head's callback to wait on, so it is queued, in this transaction. The
+  # person's lock is held here, which `UserGrants.reconcile/1` relies on.
+  defp reconcile_person(%Enrollment{user_id: nil}), do: :ok
+
+  defp reconcile_person(%Enrollment{user_id: user_id}) do
+    with {:ok, _job} <- UserGrantWorker.enqueue(user_id), do: :ok
   end
 
   defp enqueue_grants(node_id, org_ids, registered_event_id) do
@@ -1239,7 +1252,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   end
 
   @doc """
-  The organizations a registration is granted in.
+  The organizations a registration is granted in at once.
 
   A machine's or a case runtime's node belongs where its enrollment does. A
   person's node belongs where the person does: every organization the person
@@ -1248,6 +1261,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   the enrollment's home organization. Home first, in organization prefix
   order; the jobs run concurrently, so nothing allocates in that order. One
   node, one grant per organization.
+
+  The organizations the person belongs to that have no gateway yet are not
+  here. The registration queues `Sixnet.Overlay.UserGrants.reconcile/1`, which
+  places one in each and grants the node there.
   """
   @spec grant_organizations(Enrollment.t()) :: [Ecto.UUID.t()]
   def grant_organizations(%Enrollment{user_id: user_id, organization_id: home})

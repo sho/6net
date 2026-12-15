@@ -141,6 +141,109 @@ defmodule Sixnet.Overlay.MembershipAdmissionConcurrencyTest do
     end)
   end
 
+  # The registration's deferred grant and the removal it may lose to, with the
+  # first one's transaction held open until the second is waiting.
+  for {first, second} <- [remove: :grant, grant: :remove] do
+    test "no grant outlives the membership when #{first} commits first", ctx do
+      {first, second} = {unquote(first), unquote(second)}
+      test = self()
+
+      Sandbox.unboxed_run(Repo, fn ->
+        organization_membership_fixture(ctx.other, person_of(ctx.scope), %{role: :owner})
+        {:ok, _prefix} = Sixnet.Overlay.prefix(ctx.other)
+      end)
+
+      holding =
+        Task.async(fn ->
+          Sandbox.unboxed_run(Repo, fn ->
+            AfterCommit.transact(fn ->
+              done = late(first, ctx)
+              send(test, :written)
+              receive do: (:commit -> {:ok, done})
+            end)
+          end)
+        end)
+
+      assert_receive :written, 5_000
+      waiting = Task.async(fn -> Sandbox.unboxed_run(Repo, fn -> late(second, ctx) end) end)
+      refute Task.yield(waiting, 200), "#{second} did not wait for #{first}"
+
+      send(holding.pid, :commit)
+      assert {:ok, _done} = Task.await(holding, 5_000)
+      Task.await(waiting, 5_000)
+
+      Sandbox.unboxed_run(Repo, fn ->
+        assert Repo.get!(Node, ctx.node.id).status == :active
+        assert is_nil(Sixnet.Subjects.live_membership(ctx.other.id, ctx.scope.id))
+
+        refute Repo.exists?(
+                 from(g in NodeGrant,
+                   where:
+                     g.node_id == ^ctx.node.id and g.organization_id == ^ctx.other.id and
+                       g.status == :active
+                 )
+               )
+      end)
+    end
+  end
+
+  defp late(:remove, ctx) do
+    {:ok, _ended} = Sixnet.Overlay.end_membership(person_of(ctx.scope), ctx.other)
+  end
+
+  defp late(:grant, ctx) do
+    args = %{"node_id" => ctx.node.id, "organization_id" => ctx.other.id}
+    :ok = Sixnet.Overlay.GrantWorker.perform(%Oban.Job{args: args})
+  end
+
+  # A reconciliation queued by a membership can be running when the person's
+  # first device registers, and the registration's own is then folded into it.
+  # It must not decide there is no device before the registration has finished.
+  test "a reconciliation waits for the admission it runs beside", ctx do
+    test = self()
+
+    admitting =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          AfterCommit.transact(fn ->
+            :ok = Sixnet.Overlay.lock_user_admission(ctx.scope.id)
+            send(test, :admitting)
+            receive do: (:commit -> {:ok, :admitted})
+          end)
+        end)
+      end)
+
+    assert_receive :admitting, 5_000
+    queries = "reconcile-#{System.unique_integer([:positive])}"
+
+    reconciling =
+      Task.async(fn ->
+        me = self()
+
+        :telemetry.attach(
+          queries,
+          [:sixnet, :repo, :query],
+          fn _event, _measurements, %{source: source}, _config ->
+            if self() == me, do: send(test, {:read, source})
+          end,
+          nil
+        )
+
+        Sandbox.unboxed_run(Repo, fn ->
+          Sixnet.Overlay.UserGrants.reconcile(ctx.scope.id)
+        end)
+      end)
+
+    refute Task.yield(reconciling, 200)
+    refute_received {:read, "nodes"}
+
+    send(admitting.pid, :commit)
+    assert {:ok, :admitted} = Task.await(admitting, 5_000)
+    assert {:ok, _outcome} = Task.await(reconciling, 5_000)
+    assert_received {:read, "nodes"}
+    :telemetry.detach(queries)
+  end
+
   defp act(:remove, ctx),
     do: Sixnet.Overlay.end_membership(person_of(ctx.scope), network_of(ctx.scope))
 
