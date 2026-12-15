@@ -5,27 +5,98 @@ defmodule Sixnet.Tenants do
   A credential is `sixnet_<tenant id>_<secret>`. The id finds the tenant; the
   secret is compared, as a hash, with the one stored. Only the hash is kept,
   so a credential is shown once, when it is made, and replaced by rotating.
+
+  ## How many networks a tenant may make
+
+  Every network takes one of about 65,500 address prefixes that the whole
+  installation shares and never gives back (`Sixnet.Overlay.Prefix`). A tenant
+  whose own users make networks is given a limit, so that it cannot spend the
+  rest of them. The limit is on networks ever made: closing one returns
+  nothing, because its prefix stays spent.
   """
 
+  import Ecto.Query
+
+  alias Sixnet.Overlay.Network
   alias Sixnet.Repo
   alias Sixnet.Tenants.Tenant
 
   @prefix "sixnet_"
 
-  @doc "Makes a tenant. Returns it with its credential, which is not stored."
-  @spec create(String.t()) :: {:ok, Tenant.t(), String.t()} | {:error, Ecto.Changeset.t()}
-  def create(name) when is_binary(name) do
+  @doc """
+  Makes a tenant. Returns it with its credential, which is not stored.
+
+  `:max_networks` limits how many networks it may ever make. Without it there
+  is no limit.
+  """
+  @spec create(String.t(), max_networks: non_neg_integer() | nil) ::
+          {:ok, Tenant.t(), String.t()} | {:error, Ecto.Changeset.t()}
+  def create(name, opts \\ []) when is_binary(name) do
+    opts = Keyword.validate!(opts, max_networks: nil)
     secret = new_secret()
 
     %Tenant{}
     |> Ecto.Changeset.change(name: String.trim(name), secret_hash: hash(secret))
     |> Ecto.Changeset.validate_length(:name, min: 1, max: 100)
+    |> put_max_networks(opts[:max_networks])
     |> Ecto.Changeset.unique_constraint(:name)
     |> Repo.insert()
     |> case do
       {:ok, tenant} -> {:ok, tenant, credential(tenant, secret)}
       {:error, changeset} -> {:error, changeset}
     end
+  end
+
+  @doc """
+  Changes how many networks a tenant may ever make; `nil` is no limit. One
+  below what it has made already stops it making more and takes none away.
+  """
+  @spec set_max_networks(Tenant.t(), non_neg_integer() | nil) ::
+          {:ok, Tenant.t()} | {:error, Ecto.Changeset.t()}
+  def set_max_networks(%Tenant{} = tenant, max),
+    do:
+      tenant
+      |> Repo.reload!()
+      |> Ecto.Changeset.change()
+      |> put_max_networks(max)
+      |> Repo.update()
+
+  defp put_max_networks(changeset, max) do
+    changeset
+    |> Ecto.Changeset.cast(%{max_networks: max}, [:max_networks])
+    |> Ecto.Changeset.validate_number(:max_networks,
+      greater_than_or_equal_to: 0,
+      # What the column holds. More than there are prefixes is no limit.
+      less_than_or_equal_to: 2_147_483_647
+    )
+  end
+
+  @doc """
+  Holds the tenant's row until the caller's transaction ends, so that its new
+  networks are made one at a time. Take it before counting them.
+  """
+  @spec lock_networks(Tenant.t()) :: :ok | {:error, :not_found}
+  def lock_networks(%Tenant{id: id}) do
+    true = Repo.in_transaction?()
+    query = from(t in Tenant, where: t.id == ^id, select: t.id, lock: "FOR NO KEY UPDATE")
+
+    if Repo.all(query) == [id], do: :ok, else: {:error, :not_found}
+  end
+
+  @doc """
+  Whether the tenant may make one more network, counting every one it has
+  made, open or closed. Only certain while `lock_networks/1` is held. The limit
+  is read here and not from the struct, which may be older than the last change
+  to it.
+  """
+  @spec network_room(Tenant.t()) :: :ok | {:error, :network_limit}
+  def network_room(%Tenant{id: id}) do
+    made = from(n in Network, where: n.tenant_id == ^id, select: count())
+
+    full? =
+      Repo.exists?(from(t in Tenant, where: t.id == ^id and t.max_networks <= subquery(made)))
+
+    if full?, do: {:error, :network_limit}, else: :ok
   end
 
   @doc "Replaces a tenant's credential. The old one stops working at once."

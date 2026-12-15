@@ -72,13 +72,25 @@ shown once:
 
     bin/sixnet eval 'Sixnet.Release.create_tenant("name")'
 
+A tenant whose own users make networks needs a limit. Every network takes one
+of about 65,500 address prefixes that all tenants share, and closing a network
+does not give its prefix back. `max_networks` is how many a tenant may ever
+make, closed ones included. A tenant made without it has no limit.
+
+    bin/sixnet eval 'Sixnet.Release.create_tenant("name", max_networks: 20_000)'
+    bin/sixnet eval 'Sixnet.Release.set_max_networks("<tenant id>", 30_000)'
+    bin/sixnet eval 'Sixnet.Release.set_max_networks("<tenant id>", nil)'
+
+The last one removes the limit. A change counts from the next call. A limit
+below what the tenant has made stops it making more and takes none away.
+
 Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
 `x-sixnet-actor-display`.
 
 | Call | What it does |
 |---|---|
-| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made |
+| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
 | `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |

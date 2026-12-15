@@ -3,6 +3,9 @@ defmodule Sixnet.Tenants.Tenant do
   A client of the control API: an organisation's own system, such as the
   product 6net was first built inside. It owns the networks and subjects it
   creates and can act on nothing else.
+
+  `max_networks` is how many networks it may ever make, closed ones included;
+  `nil` is no limit. See `Sixnet.Tenants.network_room/1`.
   """
 
   use Sixnet.Schema
@@ -11,6 +14,7 @@ defmodule Sixnet.Tenants.Tenant do
     field :name, :string
     field :secret_hash, :binary, redact: true
     field :disabled_at, :utc_datetime_usec
+    field :max_networks, :integer
 
     timestamps()
   end
