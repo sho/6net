@@ -348,15 +348,32 @@ defmodule Sixnet.Overlay.Inspection do
 
     from = Enum.filter(reach_grants, &(&1.grantee_node_id == node_id))
     to = Enum.filter(reach_grants, &(&1.service.node_id == node_id))
-
-    grants_by_node = grants_by_node(org.id)
-    node_ids = referenced_node_ids(from ++ to)
-    nodes_by_id = load_by_id(Node, node_ids)
-    causations = causations_by_grant(org.id, Enum.map(from ++ to, & &1.id))
-
-    build = &reach_row(&1, grants_by_node, nodes_by_id, causations)
+    build = row_builder(org, from ++ to)
 
     %{from: Enum.map(from, build), to: Enum.map(to, build)}
+  end
+
+  @doc """
+  Every reach grant in the organization, oldest first, in the shape `reach/2`
+  gives. Ended ones are included.
+  """
+  @spec paths(Network.ref()) :: [map()]
+  def paths(%{id: _} = org) do
+    reach_grants =
+      ReachGrant
+      |> where([reach], reach.organization_id == ^org.id)
+      |> order_by([reach], asc: reach.inserted_at, asc: reach.id)
+      |> preload(:service)
+      |> Repo.all()
+
+    Enum.map(reach_grants, row_builder(org, reach_grants))
+  end
+
+  defp row_builder(org, reach_grants) do
+    grants_by_node = grants_by_node(org.id)
+    nodes_by_id = load_by_id(Node, referenced_node_ids(reach_grants))
+    causations = causations_by_grant(org.id, Enum.map(reach_grants, & &1.id))
+    &reach_row(&1, grants_by_node, nodes_by_id, causations)
   end
 
   defp reach_row(%ReachGrant{} = reach, grants_by_node, nodes_by_id, causations) do

@@ -1,0 +1,385 @@
+defmodule Sixnet.Api.Policy do
+  @moduledoc """
+  What a tenant may decide about who reaches what in its networks: services,
+  reach, refusals and the exit. `Sixnet.Api` says how a tenant's records are
+  found and what the actor means.
+
+  A call that asks for what is already so answers it and records nothing.
+  """
+
+  alias Sixnet.Actor
+  alias Sixnet.Api.Lookup
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Tenants.Tenant
+
+  @type error :: {:error, atom() | {atom(), map()} | Ecto.Changeset.t()}
+
+  @kinds Map.new(NodeService.kinds(), &{to_string(&1), &1})
+  # The two kinds that forward to somewhere else on the node's own network.
+  @forwarding_kinds [:db, :preview]
+  @allow_reaches %{"this_machine" => :this_machine, "all_my_machines" => :all_my_machines}
+
+  ## Services
+
+  @doc "The network's services, removed ones included; `filters` is `kind`, `state` and `node_id`."
+  @spec list_services(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
+  def list_services(tenant, network_id, filters) do
+    with {:ok, network} <- Lookup.network(tenant, network_id) do
+      {:ok, matching(services(network), filters, [:kind, :state, :node_id])}
+    end
+  end
+
+  @spec get_service(Tenant.t(), term(), term()) :: {:ok, map()} | error()
+  def get_service(tenant, network_id, id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, id} <- Lookup.uuid(id),
+         do: service_view(network, id)
+  end
+
+  @doc """
+  Says what listens on a port of one of the tenant's nodes: `kind`, and for a
+  `db` or `preview` the `destination` it forwards to, as `host:port`. It
+  carries nothing until it is approved. See `Sixnet.Overlay.put_service/4`.
+  """
+  @spec put_service(Tenant.t(), Actor.t(), term(), term(), term(), map()) ::
+          {:ok, map()} | error()
+  def put_service(tenant, actor, network_id, node_id, port, attrs) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, node} <- Lookup.node(tenant, network, node_id),
+         {:ok, port} <- port(port),
+         {:ok, kind} <- kind(attrs["kind"]),
+         {:ok, destination} <- destination(kind, attrs["destination"]),
+         {:ok, service} <-
+           Overlay.put_service(in_network(actor, network), network, node, %{
+             kind: kind,
+             port: port,
+             destination: destination
+           }) do
+      service_view(network, service.id)
+    end
+  end
+
+  @spec approve_service(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def approve_service(tenant, actor, network_id, id, attrs) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, service} <- Lookup.service(tenant, network, id),
+         {:ok, service} <- approve(in_network(actor, network), service, attrs) do
+      service_view(network, service.id)
+    end
+  end
+
+  defp approve(_actor, %NodeService{status: :approved} = service, _attrs), do: {:ok, service}
+
+  defp approve(actor, service, attrs),
+    do: Overlay.approve_service(actor, service, reason(attrs, "approved"))
+
+  @doc "Withdraws a service, and with it every path to it and the exit if it was selected."
+  @spec remove_service(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def remove_service(tenant, actor, network_id, id, attrs) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, service} <- Lookup.service(tenant, network, id),
+         {:ok, service} <- remove(in_network(actor, network), service, attrs) do
+      service_view(network, service.id)
+    end
+  end
+
+  defp remove(_actor, %NodeService{status: :removed} = service, _attrs), do: {:ok, service}
+
+  defp remove(actor, service, attrs),
+    do: Overlay.remove_service(actor, service, reason(attrs, "removed"))
+
+  @doc """
+  What the tenant asks the gateway with for one connection to a service on one
+  of its nodes. Only a service the gateway has a live path to: anything else is
+  `{:error, :not_leasable}`, which the gateway would also refuse.
+  """
+  @spec lease_request(Tenant.t(), term(), term()) :: {:ok, map()} | error()
+  def lease_request(tenant, network_id, id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, service} <- Lookup.service(tenant, network, id),
+         :ok <- open(network),
+         :ok <- leasable(network, service) do
+      Overlay.gateway_lease_request(service.id)
+    end
+  end
+
+  defp open(%{closed_at: nil}), do: :ok
+  defp open(_closed), do: {:error, :organization_closed}
+
+  defp leasable(network, service) do
+    with %{id: gateway_id} <- Overlay.platform_gateway_node(),
+         {:allowed, _path} <- Overlay.check(network, gateway_id, service.node_id, service.port) do
+      :ok
+    else
+      _no_gateway_or_path -> {:error, :not_leasable}
+    end
+  end
+
+  defp services(network), do: Overlay.services(network).services
+
+  defp service_view(network, id), do: find(services(network), &(&1.id == id))
+
+  ## Reach
+
+  @doc """
+  Every path in the network, ended ones included; `filters` is `status`,
+  `basis`, `service_id` and `node_id`, which matches either end.
+  """
+  @spec list_reach(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
+  def list_reach(tenant, network_id, filters) do
+    with {:ok, network} <- Lookup.network(tenant, network_id) do
+      {:ok,
+       network
+       |> Overlay.paths()
+       |> matching(filters, [:status, :basis])
+       |> Enum.filter(fn path ->
+         filters["service_id"] in [nil, path.service.id] and
+           filters["node_id"] in [nil, path.service.node_id, path.grantee.node_id]
+       end)}
+    end
+  end
+
+  @spec get_reach(Tenant.t(), term(), term()) :: {:ok, map()} | error()
+  def get_reach(tenant, network_id, id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, id} <- Lookup.uuid(id),
+         do: path_view(network, id)
+  end
+
+  @doc """
+  Opens a path from one of the tenant's nodes to a service until `expires_at`,
+  which is required and in the future. See `Sixnet.Overlay.open_reach/5`.
+  """
+  @spec grant_reach(Tenant.t(), Actor.t(), term(), map()) ::
+          {:ok, {:opened | :exists, map()}} | error()
+  def grant_reach(tenant, actor, network_id, attrs) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, node} <- Lookup.node(tenant, network, attrs["node_id"]),
+         {:ok, service_id} <- Lookup.uuid(attrs["service_id"]),
+         {:ok, expires_at} <- future(attrs["expires_at"]),
+         {:ok, {outcome, path}} <-
+           Overlay.open_reach(in_network(actor, network), network, node, service_id, expires_at),
+         {:ok, view} <- path_view(network, path.id) do
+      {:ok, {outcome, view}}
+    end
+  end
+
+  @spec revoke_reach(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def revoke_reach(tenant, actor, network_id, id, attrs) do
+    end_path(
+      tenant,
+      actor,
+      network_id,
+      id,
+      &Overlay.revoke_reach(&1, &2, reason(attrs, "revoked"))
+    )
+  end
+
+  @doc "Ends a path now, recorded as having reached its expiry and not as revoked."
+  @spec expire_reach(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def expire_reach(tenant, actor, network_id, id, attrs) do
+    end_path(
+      tenant,
+      actor,
+      network_id,
+      id,
+      &Overlay.expire_reach(&1, &2, reason(attrs, "expired"))
+    )
+  end
+
+  defp end_path(tenant, actor, network_id, id, fun) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, path} <- Lookup.path(network, id),
+         {:ok, path} <- end_active(in_network(actor, network), path, fun) do
+      path_view(network, path.id)
+    end
+  end
+
+  defp end_active(_actor, %ReachGrant{status: status} = path, _fun) when status != :active,
+    do: {:ok, path}
+
+  # The gateway's own paths, which nodes get their settings over. They live as
+  # long as the address and the service do, and nothing here could reopen one.
+  defp end_active(_actor, %ReachGrant{basis: :platform_default}, _fun),
+    do: {:error, :platform_path}
+
+  defp end_active(actor, path, fun), do: fun.(actor, path)
+
+  defp path_view(network, id), do: find(Overlay.paths(network), &(&1.reach_grant_id == id))
+
+  ## Refusals
+
+  # These are a person's: which are listed and which are muted depend on who
+  # asks. So the actor must be a live person of this tenant.
+
+  @doc "The refused connections the acting person should hear about."
+  @spec list_refusals(Tenant.t(), Actor.t(), term()) :: {:ok, [map()]} | error()
+  def list_refusals(tenant, actor, network_id) do
+    with {:ok, actor} <- acting_person(tenant, actor, network_id),
+         do: Overlay.refused_edges(actor)
+  end
+
+  @doc "Stops listing a refusal to the acting person."
+  @spec mute_refusal(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def mute_refusal(tenant, actor, network_id, id) do
+    with {:ok, actor} <- acting_person(tenant, actor, network_id),
+         :ok <- Overlay.mute_refusal(actor, id),
+         do: {:ok, %{id: id, muted: true}}
+  end
+
+  @doc "Lists a refusal to the acting person again."
+  @spec unmute_refusal(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def unmute_refusal(tenant, actor, network_id, id) do
+    with {:ok, actor} <- acting_person(tenant, actor, network_id),
+         :ok <- Overlay.unmute_refusal(actor, id),
+         do: {:ok, %{id: id, muted: false}}
+  end
+
+  @doc """
+  Allows what a refusal names: `reach` is `this_machine`, with an
+  `expires_at`, or `all_my_machines`; `kind` is what listens on the port. See
+  `Sixnet.Overlay.allow_refusal/3`.
+  """
+  @spec allow_refusal(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def allow_refusal(tenant, actor, network_id, id, attrs) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, actor} <- acting_person(tenant, actor, network_id),
+         {:ok, reach} <- fetch(@allow_reaches, attrs["reach"]),
+         {:ok, kind} <- kind(attrs["kind"]),
+         {:ok, expires_at} <- optional_future(attrs["expires_at"]),
+         {:ok, allowed} <-
+           Overlay.allow_refusal(actor, id, %{reach: reach, kind: kind, expires_at: expires_at}),
+         {:ok, service} <- service_view(network, allowed.service.id) do
+      {:ok, %{service: service, opened: allowed.opened}}
+    end
+  end
+
+  defp acting_person(tenant, actor, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         :ok <- person(tenant, actor),
+         do: {:ok, in_network(actor, network)}
+  end
+
+  defp person(tenant, %Actor{kind: "user", id: id}) do
+    case Lookup.live_person(tenant, id) do
+      {:ok, _person} -> :ok
+      {:error, :not_found} -> {:error, :person_required}
+    end
+  end
+
+  defp person(_tenant, %Actor{}), do: {:error, :person_required}
+
+  ## The exit
+
+  @doc "The exits on offer, which is selected, the hosts allowed through it and those it refused."
+  @spec exits(Tenant.t(), Actor.t(), term()) :: {:ok, map()} | error()
+  def exits(tenant, actor, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, picture} <- Overlay.egress_picture(in_network(actor, network), network),
+         {:ok, exit} <- exit_view(in_network(actor, network), network) do
+      {:ok, Map.merge(exit, Map.take(picture, [:exits, :refusals]))}
+    end
+  end
+
+  @doc "Points the network at one approved exit, or at none with `nil`."
+  @spec select_exit(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def select_exit(tenant, actor, network_id, service_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, service_id} <- exit_id(service_id),
+         actor = in_network(actor, network),
+         {:ok, exit} <- exit_view(actor, network),
+         {:ok, _exit} <-
+           if(exit.selected_service_id == service_id,
+             do: {:ok, exit},
+             else: Overlay.select_egress_service(actor, network, service_id)
+           ) do
+      exit_view(actor, network)
+    end
+  end
+
+  defp exit_id(nil), do: {:ok, nil}
+  defp exit_id(id), do: Lookup.uuid(id)
+
+  @doc "Replaces the hosts allowed through the exit. An empty list allows none."
+  @spec allow_hosts(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def allow_hosts(tenant, actor, network_id, hosts) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         true <- (is_list(hosts) and Enum.all?(hosts, &is_binary/1)) || {:error, :invalid},
+         actor = in_network(actor, network),
+         {:ok, _exit} <- Overlay.set_egress_allowlist(actor, network, hosts) do
+      exit_view(actor, network)
+    end
+  end
+
+  defp exit_view(actor, network) do
+    with {:ok, exit} <- Overlay.egress_for(actor, network),
+         do: {:ok, Map.take(exit, [:selected_service_id, :allowed_hosts])}
+  end
+
+  ## Reading what was sent
+
+  defp in_network(%Actor{} = actor, network), do: %{actor | network_id: network.id}
+
+  defp reason(%{"reason" => reason}, _done) when is_binary(reason) and reason != "",
+    do: String.slice(reason, 0, 500)
+
+  defp reason(_attrs, done), do: "#{done} through the control API"
+
+  defp kind(kind), do: fetch(@kinds, kind)
+
+  defp fetch(allowed, value) do
+    with :error <- Map.fetch(allowed, value), do: {:error, :invalid}
+  end
+
+  defp port(port) do
+    case Integer.parse(port) do
+      {port, ""} when port in 1..65_535 -> {:ok, port}
+      _not_a_port -> {:error, :invalid}
+    end
+  end
+
+  defp destination(_kind, nil), do: {:ok, nil}
+
+  defp destination(kind, destination)
+       when kind in @forwarding_kinds and is_binary(destination) and
+              byte_size(destination) <= 255 do
+    if destination =~ ~r/\A[^\s\/@]+:\d{1,5}\z/, do: {:ok, destination}, else: {:error, :invalid}
+  end
+
+  defp destination(_kind, _destination), do: {:error, :invalid}
+
+  defp optional_future(nil), do: {:ok, nil}
+  defp optional_future(at), do: future(at)
+
+  defp future(nil), do: {:error, :expiry_required}
+
+  defp future(at) when is_binary(at) do
+    with {:ok, %DateTime{microsecond: {microsecond, _digits}} = at, _offset} <-
+           DateTime.from_iso8601(at),
+         true <- DateTime.after?(at, DateTime.utc_now()) do
+      {:ok, %{at | microsecond: {microsecond, 6}}}
+    else
+      _not_a_future_time -> {:error, :invalid}
+    end
+  end
+
+  defp future(_at), do: {:error, :invalid}
+
+  # An unknown value for a filter matches nothing.
+  defp matching(rows, filters, fields) do
+    Enum.filter(rows, fn row ->
+      Enum.all?(fields, fn field ->
+        filters[to_string(field)] in [nil, to_string(Map.fetch!(row, field))]
+      end)
+    end)
+  end
+
+  defp find(rows, fun) do
+    case Enum.find(rows, fun) do
+      nil -> {:error, :not_found}
+      row -> {:ok, row}
+    end
+  end
+end

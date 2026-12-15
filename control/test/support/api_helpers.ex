@@ -1,0 +1,103 @@
+defmodule SixnetWeb.ApiHelpers do
+  @moduledoc "Calling the control API as a tenant, and the records its tests start from."
+
+  import ExUnit.Assertions
+  import Phoenix.ConnTest
+  import Plug.Conn
+  import Sixnet.OverlayFixtures
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay.Head.Client
+  alias Sixnet.Tenants
+
+  @endpoint SixnetWeb.Endpoint
+
+  @doc "A tenant's credential."
+  def credential! do
+    {:ok, _tenant, credential} = Tenants.create("tenant-#{System.unique_integer([:positive])}")
+    credential
+  end
+
+  @doc "One call. `body` is sent as JSON and `headers` beside the credential."
+  def call(credential, method, path, body \\ %{}, headers \\ %{}) do
+    build_conn()
+    |> put_req_header("authorization", "Bearer " <> credential)
+    |> put_req_header("content-type", "application/json")
+    |> then(
+      &Enum.reduce(headers, &1, fn {name, value}, conn -> put_req_header(conn, name, value) end)
+    )
+    |> dispatch(@endpoint, method, "/api/v1" <> path, Jason.encode!(body))
+  end
+
+  @doc "One call that must answer `status`, as its decoded body."
+  def call!(credential, method, path, status, body \\ %{}, headers \\ %{}) do
+    credential |> call(method, path, body, headers) |> json_response(status)
+  end
+
+  @doc "The headers that name a person as the actor."
+  def acting(person_id), do: %{"x-sixnet-actor-kind" => "user", "x-sixnet-actor-id" => person_id}
+
+  def network!(credential) do
+    id = UUIDv7.generate()
+    slug = "net-#{System.unique_integer([:positive])}"
+    call!(credential, :put, "/networks/#{id}", 201, %{name: "Network", slug: slug})
+    id
+  end
+
+  def machine!(credential, network) do
+    id = UUIDv7.generate()
+    body = %{kind: "machine", label: "box"}
+    call!(credential, :put, "/networks/#{network}/subjects/#{id}", 200, body)
+    id
+  end
+
+  @doc "A member of the network."
+  def member!(credential, network) do
+    id = UUIDv7.generate()
+    call!(credential, :put, "/people/#{id}", 200, %{label: "Person"})
+    call!(credential, :put, "/networks/#{network}/members/#{id}", 200)
+    id
+  end
+
+  @doc "A node of `owner`, such as `%{machine_id: id}`, with an address in the network."
+  def node!(network, owner) do
+    {node, _grant} = granted_node_fixture(Actor.system(:test, network_id: network), owner)
+    node.id
+  end
+
+  def machine_node!(credential, network),
+    do: node!(network, %{machine_id: machine!(credential, network)})
+
+  @doc "An approved service on a node, through the API."
+  def service!(credential, network, node, port, kind \\ "api") do
+    path = "/networks/#{network}/nodes/#{node}/services/#{port}"
+    %{"id" => id} = call!(credential, :put, path, 200, %{kind: kind})
+    call!(credential, :put, "/networks/#{network}/services/#{id}/approval", 200)
+    id
+  end
+
+  def in_an_hour, do: DateTime.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()
+
+  @doc "The platform's gateway, and a head that mints a new key for every enrolment."
+  def platform! do
+    Req.Test.stub(Client, fn
+      %{request_path: "/api/v1/preauthkey"} = conn ->
+        ordinal = System.unique_integer([:positive, :monotonic])
+        key = %{"id" => "pak-#{ordinal}", "key" => "hskey-auth-#{ordinal}"}
+        Req.Test.json(conn, %{"preAuthKey" => key})
+
+      conn ->
+        send_resp(conn, 200, "{}")
+    end)
+
+    gateway_fixture(platform_scope(overlay_scope_fixture()))
+  end
+
+  @doc "Places the gateway in the network, which its first enrolment does."
+  def place_gateway!(credential, network) do
+    machine = machine!(credential, network)
+    path = "/networks/#{network}/subjects/#{machine}/enrollments"
+    assert %{"enrollment" => _material} = call!(credential, :post, path, 201)
+    :ok
+  end
+end

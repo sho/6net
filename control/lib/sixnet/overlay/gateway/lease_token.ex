@@ -79,6 +79,10 @@ defmodule Sixnet.Overlay.Gateway.LeaseToken do
   @key_salt "overlay gateway lease v1"
   @subject "lease"
 
+  @doc "How long a bearer is good for after it is minted, in seconds."
+  @spec ttl_seconds() :: pos_integer()
+  def ttl_seconds, do: @ttl_seconds
+
   @doc """
   A bearer asking for a lease to `node_service_id`, now.
 

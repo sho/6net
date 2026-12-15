@@ -168,6 +168,39 @@ defmodule Sixnet.Overlay.Gateway.Lease do
 
   def acquire(_node_service_id), do: {:error, :invalid_node_service_id}
 
+  @doc """
+  What a lease to `node_service_id` is asked for with, for a client that dials
+  the gateway itself: the gateway accepts only the address that asked, so a
+  lease taken here would be of no use to it. The bearer buys this one service
+  and lasts `expires_in` seconds.
+
+  **This performs no authorization either**, and wakes nothing.
+  """
+  @spec request(Ecto.UUID.t()) ::
+          {:ok,
+           %{
+             url: String.t(),
+             bearer: String.t(),
+             node_service_id: Ecto.UUID.t(),
+             expires_in: pos_integer()
+           }}
+          | {:error, :gateway_not_configured}
+  def request(node_service_id) when is_binary(node_service_id) do
+    case config()[:lease_url] do
+      nil ->
+        {:error, :gateway_not_configured}
+
+      lease_url ->
+        {:ok,
+         %{
+           url: lease_url <> "/lease",
+           bearer: LeaseToken.mint(node_service_id),
+           node_service_id: node_service_id,
+           expires_in: LeaseToken.ttl_seconds()
+         }}
+    end
+  end
+
   # Best-effort, and never fatal: a wake that fails is logged and the lease
   # proceeds. The dial will fail on its own with a real error, and refusing to
   # lease because a slow best-effort wake did not answer would turn a slow path

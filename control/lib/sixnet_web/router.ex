@@ -82,5 +82,40 @@ defmodule SixnetWeb.Router do
     post "/networks/:network_id/members/:person_id/enrollments", RosterController, :enroll_person
     get "/networks/:network_id/nodes", RosterController, :list_nodes
     delete "/networks/:network_id/nodes/:node_id", RosterController, :revoke_node
+
+    put "/networks/:network_id/nodes/:node_id/services/:port", PolicyController, :put_service
+    get "/networks/:network_id/services", PolicyController, :list_services
+    get "/networks/:network_id/services/:service_id", PolicyController, :show_service
+    put "/networks/:network_id/services/:service_id/approval", PolicyController, :approve_service
+    delete "/networks/:network_id/services/:service_id", PolicyController, :remove_service
+
+    get "/networks/:network_id/services/:service_id/lease-request",
+        PolicyController,
+        :lease_request
+
+    get "/networks/:network_id/reach", PolicyController, :list_reach
+    post "/networks/:network_id/reach", PolicyController, :grant_reach
+    get "/networks/:network_id/reach/:reach_id", PolicyController, :show_reach
+    delete "/networks/:network_id/reach/:reach_id", PolicyController, :revoke_reach
+    put "/networks/:network_id/reach/:reach_id/expiry", PolicyController, :expire_reach
+
+    get "/networks/:network_id/refusals", PolicyController, :list_refusals
+    post "/networks/:network_id/refusals/:refusal_id/allow", PolicyController, :allow_refusal
+    put "/networks/:network_id/refusals/:refusal_id/mute", PolicyController, :mute_refusal
+    delete "/networks/:network_id/refusals/:refusal_id/mute", PolicyController, :unmute_refusal
+
+    get "/networks/:network_id/exits", PolicyController, :list_exits
+    put "/networks/:network_id/exit", PolicyController, :select_exit
+    delete "/networks/:network_id/exit", PolicyController, :clear_exit
+    put "/networks/:network_id/exit/allowed-hosts", PolicyController, :allow_hosts
+
+    get "/networks/:network_id/nodes/:node_id", InspectionController, :show_node
+    get "/networks/:network_id/nodes/:node_id/world", InspectionController, :world
+    get "/networks/:network_id/map", InspectionController, :map
+    get "/networks/:network_id/health", InspectionController, :health
+    get "/networks/:network_id/traffic", InspectionController, :traffic
+    get "/networks/:network_id/check", InspectionController, :check
+
+    get "/events", EventsController, :index
   end
 end

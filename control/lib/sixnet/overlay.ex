@@ -265,6 +265,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Nodes
@@ -603,6 +604,15 @@ defmodule Sixnet.Overlay do
     as: :acquire
 
   @doc """
+  What a client asks the gateway for a lease with, when it dials the gateway
+  itself: `Sixnet.Overlay.Gateway.Lease.request/1`. It authorizes nothing,
+  as `lease_gateway_connection/1` does not.
+  """
+  defdelegate gateway_lease_request(node_service_id),
+    to: Sixnet.Overlay.Gateway.Lease,
+    as: :request
+
+  @doc """
   Ends a node's grant, keeping its slot, if the actor manages the organization
   the grant is in. See `Sixnet.Overlay.Grants.deactivate/3`.
   """
@@ -626,6 +636,50 @@ defmodule Sixnet.Overlay do
   def approve_service(actor, %NodeService{} = service, reason) do
     with :ok <- manages(actor, service), do: Services.approve(actor, service, reason)
   end
+
+  @doc """
+  Says what listens on a port of a node in an organization, if the actor
+  manages that organization. Sending it again answers the same service.
+
+  `attrs` names the `:kind`, the `:port` and the `:destination`. A withdrawn
+  service of the same kind is declared again on its own history and waits for
+  approval again. A port that holds anything else, a live service of another
+  kind or destination or a withdrawn one of another kind, is
+  `{:error, {:port_taken, held}}`: withdraw a live one first. A node with no
+  active address in the organization is `{:error, :node_not_active}`, asked
+  under the lock that ending an address takes.
+  """
+  @spec put_service(Actor.t(), Network.t(), Node.t(), map()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def put_service(actor, %Network{id: org_id} = organization, %Node{} = node, attrs) do
+    with :ok <- manages(actor, organization) do
+      AfterCommit.transact(fn ->
+        with :ok <- Grants.lock_org(NodeGrantEvent, org_id),
+             :ok <- holds_address(node, org_id),
+             {:ok, service} <-
+               Services.declare_or_reenter(actor, node, Map.put(attrs, :organization_id, org_id)),
+             :ok <- as_declared(service, attrs) do
+          {:ok, service}
+        end
+      end)
+    end
+  end
+
+  defp holds_address(%Node{id: node_id}, org_id) do
+    case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
+      %NodeGrant{status: :active} -> :ok
+      _ended_or_none -> {:error, :node_not_active}
+    end
+  end
+
+  defp as_declared(%NodeService{kind: kind, destination: destination}, %{
+         kind: kind,
+         destination: destination
+       }),
+       do: :ok
+
+  defp as_declared(%NodeService{} = held, _attrs),
+    do: {:error, {:port_taken, Map.take(held, [:kind, :destination])}}
 
   @doc """
   Withdraws a service, if the actor manages the organization it was declared
@@ -955,6 +1009,9 @@ defmodule Sixnet.Overlay do
   @doc "What one node reaches and what reaches it: `Sixnet.Overlay.Inspection.reach/2`."
   defdelegate reach(organization, node_id), to: Inspection
 
+  @doc "Every path in the organization, ended ones included. See `Sixnet.Overlay.Inspection.paths/1`."
+  defdelegate paths(organization), to: Inspection
+
   @doc "Whether `src` may reach `dst` on `port`, by the rendered filters: `Sixnet.Overlay.Inspection.check/4`."
   defdelegate check(organization, src, dst, port), to: Inspection
 
@@ -1227,6 +1284,61 @@ defmodule Sixnet.Overlay do
          organization: acting_in(actor),
          admin?: manages(actor, acting_in(actor)) == :ok
        }}
+    end
+  end
+
+  @doc """
+  Opens a path from a node to a service until `expires_at`, if the actor
+  manages the organization both are in. `{:ok, :opened | :exists, path}`:
+  `:exists` is a live path that already lasts at least as long, left as it is.
+  A shorter one is extended and an ended one opened again, so granting after a
+  revoke works, which `grant_reach/2` refuses.
+
+  Both ends are asked for under the locks that end them: a node with no active
+  address in the organization is `{:error, :node_not_active}`, and a service
+  that is withdrawn or another organization's is `{:error, :service_removed}`
+  or `{:error, :unknown_service}`.
+  """
+  @spec open_reach(Actor.t(), Network.t(), Node.t(), Ecto.UUID.t(), DateTime.t()) ::
+          {:ok, {:opened | :exists, ReachGrant.t()}} | {:error, term()}
+  def open_reach(
+        actor,
+        %Network{id: org_id} = organization,
+        %Node{} = node,
+        service_id,
+        %DateTime{} = expires_at
+      ) do
+    with :ok <- manages(actor, organization) do
+      AfterCommit.transact(fn ->
+        with :ok <- Grants.lock_org(NodeGrantEvent, org_id),
+             :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+             :ok <- holds_address(node, org_id),
+             {:ok, service} <- standing_service(service_id, org_id),
+             {:ok, path} <- ReachGrants.grant_explicit(actor, node.id, service, expires_at) do
+          case path do
+            :exists ->
+              {:ok,
+               {:exists,
+                Repo.get_by!(ReachGrant, grantee_node_id: node.id, service_id: service.id)}}
+
+            %ReachGrant{} = opened ->
+              {:ok, {:opened, opened}}
+          end
+        end
+      end)
+    end
+  end
+
+  defp standing_service(service_id, org_id) do
+    case Services.fetch(service_id) do
+      {:ok, %NodeService{organization_id: ^org_id, status: :removed}} ->
+        {:error, :service_removed}
+
+      {:ok, %NodeService{organization_id: ^org_id} = service} ->
+        {:ok, service}
+
+      _another_or_none ->
+        {:error, :unknown_service}
     end
   end
 
