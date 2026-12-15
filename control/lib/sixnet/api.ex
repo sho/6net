@@ -15,6 +15,7 @@ defmodule Sixnet.Api do
   import Ecto.Query
 
   alias Sixnet.Actor
+  alias Sixnet.Api.Lookup
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Network
   alias Sixnet.Repo
@@ -39,7 +40,7 @@ defmodule Sixnet.Api do
   @spec put_network(Tenant.t(), Ecto.UUID.t(), map()) ::
           {:ok, :created | :updated, Network.t()} | error()
   def put_network(%Tenant{} = tenant, id, attrs) do
-    with {:ok, id} <- uuid(id) do
+    with {:ok, id} <- Lookup.uuid(id) do
       case Repo.get(Network, id) do
         nil ->
           create_network(tenant, id, attrs)
@@ -95,14 +96,7 @@ defmodule Sixnet.Api do
   end
 
   @spec get_network(Tenant.t(), term()) :: {:ok, Network.t()} | error()
-  def get_network(%Tenant{id: tenant_id}, id) do
-    with {:ok, id} <- uuid(id),
-         %Network{} = network <- Repo.get_by(Network, id: id, tenant_id: tenant_id) do
-      {:ok, network}
-    else
-      _missing -> {:error, :not_found}
-    end
-  end
+  defdelegate get_network(tenant, id), to: Lookup, as: :network
 
   @doc """
   Closes a network. Its members' and machines' nodes keep their credentials
@@ -135,7 +129,7 @@ defmodule Sixnet.Api do
   @doc "Creates the person with this id, or changes their label."
   @spec put_person(Tenant.t(), term(), map()) :: {:ok, Subject.t()} | error()
   def put_person(%Tenant{} = tenant, id, attrs) do
-    with {:ok, id} <- uuid(id), :ok <- free_or_own(tenant, id, "user") do
+    with {:ok, id} <- Lookup.uuid(id), :ok <- free_or_own(tenant, id, "user") do
       Subjects.put(%{id: id, kind: "user", label: attrs["label"], tenant_id: tenant.id})
     end
   end
@@ -146,7 +140,7 @@ defmodule Sixnet.Api do
   """
   @spec remove_person(Tenant.t(), term()) :: {:ok, Subject.t()} | error()
   def remove_person(%Tenant{} = tenant, id) do
-    with {:ok, person} <- person(tenant, id) do
+    with {:ok, person} <- Lookup.person(tenant, id) do
       for network <- Subjects.networks_of(person) do
         {:ok, _ended} = Overlay.end_membership(person, network)
       end
@@ -160,7 +154,7 @@ defmodule Sixnet.Api do
   @spec add_member(Tenant.t(), term(), term()) :: {:ok, Membership.t()} | error()
   def add_member(%Tenant{} = tenant, network_id, person_id) do
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, person} <- live_person(tenant, person_id) do
+         {:ok, person} <- Lookup.live_person(tenant, person_id) do
       Overlay.add_membership(person, network)
     end
   end
@@ -169,7 +163,7 @@ defmodule Sixnet.Api do
   @spec end_member(Tenant.t(), term(), term()) :: {:ok, Membership.t()} | error()
   def end_member(%Tenant{} = tenant, network_id, person_id) do
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, person} <- person(tenant, person_id) do
+         {:ok, person} <- Lookup.person(tenant, person_id) do
       case Overlay.end_membership(person, network) do
         {:error, :membership_not_found} -> {:error, :not_found}
         other -> other
@@ -186,7 +180,7 @@ defmodule Sixnet.Api do
   @spec put_subject(Tenant.t(), term(), term(), map()) :: {:ok, Subject.t()} | error()
   def put_subject(%Tenant{} = tenant, network_id, id, attrs) do
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, id} <- uuid(id),
+         {:ok, id} <- Lookup.uuid(id),
          {:ok, kind} <- network_kind(attrs["kind"]),
          :ok <- free_or_own(tenant, id, kind, network.id) do
       Subjects.put(%{
@@ -266,7 +260,7 @@ defmodule Sixnet.Api do
           {:ok, %{enrollment: map()}} | error()
   def enroll_person(%Tenant{} = tenant, %Actor{} = actor, network_id, person_id, attrs) do
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, person} <- live_person(tenant, person_id),
+         {:ok, person} <- Lookup.live_person(tenant, person_id),
          {:ok, label} <- device_label(attrs["label"]),
          {:ok, gateway} <- Overlay.ensure_gateway(network),
          {:ok, minted} <-
@@ -296,9 +290,10 @@ defmodule Sixnet.Api do
   end
 
   @doc """
-  Revokes a node the network carries. The node loses its place in every
-  network at once: a revocation is about the machine. Revoking a revoked node
-  answers it as it is.
+  Revokes one of the tenant's nodes that the network carries. The node loses
+  its place in every network at once: a revocation is about the machine.
+  Revoking a revoked node answers it as it is. The platform's gateway is in
+  the network too and is not the tenant's to revoke.
   """
   @spec revoke_node(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, Overlay.Node.t()} | error()
@@ -309,8 +304,7 @@ defmodule Sixnet.Api do
         else: "revoked through the control API"
 
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, node_id} <- uuid(node_id),
-         %Overlay.Node{} = node <- Repo.get(Overlay.Node, node_id) || {:error, :not_found} do
+         {:ok, node} <- Lookup.node(tenant, node_id) do
       case Overlay.revoke_node(%{actor | network_id: network.id}, node, network, reason) do
         {:error, :node_not_in_organization} -> {:error, :not_found}
         other -> other
@@ -320,24 +314,8 @@ defmodule Sixnet.Api do
 
   ## Lookups
 
-  defp person(%Tenant{id: tenant_id}, id) do
-    with {:ok, id} <- uuid(id),
-         %Subject{} = person <- Repo.get_by(Subject, id: id, tenant_id: tenant_id, kind: "user") do
-      {:ok, person}
-    else
-      _missing -> {:error, :not_found}
-    end
-  end
-
-  defp live_person(tenant, id) do
-    case person(tenant, id) do
-      {:ok, %Subject{removed_at: nil} = person} -> {:ok, person}
-      _removed_or_missing -> {:error, :not_found}
-    end
-  end
-
   defp subject(%Tenant{id: tenant_id}, %Network{id: network_id}, id) do
-    with {:ok, id} <- uuid(id),
+    with {:ok, id} <- Lookup.uuid(id),
          %Subject{} = subject <-
            Repo.one(
              from(s in Subject,
@@ -369,11 +347,4 @@ defmodule Sixnet.Api do
 
   defp network_kind(kind) when kind in @network_kinds, do: {:ok, kind}
   defp network_kind(_other), do: {:error, :invalid}
-
-  defp uuid(id) do
-    case Ecto.UUID.cast(id) do
-      {:ok, id} -> {:ok, id}
-      :error -> {:error, :not_found}
-    end
-  end
 end
