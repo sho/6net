@@ -57,7 +57,8 @@ config :sixnet, Oban,
        {"* * * * *", Sixnet.Overlay.RunnerDoorWorker},
        {"17 4 * * *", Sixnet.Overlay.ReachRefusalSweeper},
        {"7 * * * *", Sixnet.Overlay.Traffic.RollupWorker},
-       {"29 4 * * *", Sixnet.Overlay.Traffic.PruneWorker}
+       {"29 4 * * *", Sixnet.Overlay.Traffic.PruneWorker},
+       {"41 4 * * *", Sixnet.Idempotency.PruneWorker}
      ]}
   ]
 
