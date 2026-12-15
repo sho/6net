@@ -61,6 +61,24 @@ defmodule SixnetWeb.GatewayBootstrapTest do
     {conn.status, Jason.decode!(conn.resp_body)}
   end
 
+  # The head answers as usual, once `fun` has run while it is asked for a key.
+  defp while_minting(fun) do
+    test = self()
+
+    Req.Test.stub(Client, fn
+      %{request_path: "/api/v1/preauthkey"} = conn ->
+        fun.()
+        send(test, :minted)
+
+        Req.Test.json(conn, %{"preAuthKey" => %{"id" => "pak-raced", "key" => "hskey-auth-raced"}})
+
+      conn ->
+        Plug.Conn.send_resp(conn, 200, "{}")
+    end)
+  end
+
+  defp mode(path), do: File.lstat!(path).mode &&& 0o777
+
   defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
 
   defp machines do
@@ -118,7 +136,7 @@ defmodule SixnetWeb.GatewayBootstrapTest do
              "OVERLAY_NONCE" => nonce
            } = env(path)
 
-    assert (File.stat!(path).mode &&& 0o777) == 0o600
+    assert mode(path) == 0o600
 
     assert printed =~ id
     for secret <- [key, nonce], do: refute(printed <> logged =~ secret)
@@ -157,6 +175,74 @@ defmodule SixnetWeb.GatewayBootstrapTest do
     refute Repo.exists?(Enrollment)
   end
 
+  test "what happens at the path while the key is minted cannot open it to others", ctx do
+    while_minting(fn ->
+      # Everything there is removed, and nothing but an empty path is left.
+      File.rm(ctx.path)
+      refute File.exists?(ctx.path)
+    end)
+
+    assert bootstrap(ctx.path) =~ "wrote"
+    assert_received :minted
+    assert mode(ctx.path) == 0o600
+    assert env(ctx.path)["OVERLAY_PREAUTH_KEY"] == "hskey-auth-raced"
+    assert File.ls!(ctx.tmp_dir) == ["gateway.env"]
+  end
+
+  for racer <- [:file, :link_to_file, :dangling_link] do
+    test "a #{racer} that arrives while the key is minted is kept, and the key is not", ctx do
+      %{path: path, tmp_dir: dir} = ctx
+      other = Path.join(dir, "other")
+
+      while_minting(fn ->
+        File.rm(path)
+
+        case unquote(racer) do
+          :file ->
+            File.write!(path, "theirs")
+            File.chmod!(path, 0o644)
+
+          :link_to_file ->
+            File.write!(other, "theirs")
+            File.ln_s!(other, path)
+
+          :dangling_link ->
+            File.ln_s!(other, path)
+        end
+      end)
+
+      logged =
+        capture_log(fn ->
+          assert_raise RuntimeError, ~r/exists and no gateway has joined/, fn ->
+            bootstrap(path)
+          end
+        end)
+
+      assert_received :minted
+      refute logged =~ "hskey-auth-raced"
+
+      case unquote(racer) do
+        :file ->
+          assert File.lstat!(path).type == :regular
+          assert File.read!(path) == "theirs"
+          assert mode(path) == 0o644
+          assert File.ls!(dir) == ["gateway.env"]
+
+        :link_to_file ->
+          assert File.read_link!(path) == other
+          assert File.read!(other) == "theirs"
+          assert Enum.sort(File.ls!(dir)) == ["gateway.env", "other"]
+
+        :dangling_link ->
+          assert File.read_link!(path) == other
+          assert File.ls!(dir) == ["gateway.env"]
+      end
+
+      # Nobody holds its key, so it is withdrawn.
+      assert [%Enrollment{state: :expired}] = Repo.all(Enrollment)
+    end
+  end
+
   test "a head that gives no key leaves no file, and the command works once it does", ctx do
     Req.Test.stub(Client, &Plug.Conn.send_resp(&1, 500, "{}"))
 
@@ -166,7 +252,7 @@ defmodule SixnetWeb.GatewayBootstrapTest do
       end
     end)
 
-    refute File.exists?(ctx.path)
+    assert File.ls!(ctx.tmp_dir) == []
     assert [%Enrollment{state: :expired}] = Repo.all(Enrollment)
 
     platform_head!()

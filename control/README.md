@@ -88,9 +88,11 @@ that is not kept in an image or a backup.
 **The file is a secret.** Whoever has it before the gateway joins can join in
 its place. It is made so that only the user the service runs as can read it,
 and nothing in it is printed or logged. To copy it out, keep it out of the
-terminal and of other users' reach:
+terminal and of other users' reach. This refuses a `gateway.env` that is
+already there, because writing to one would leave it as readable as it was. If
+a copy fails, delete what it left before trying again:
 
-    (umask 077; docker exec CONTAINER cat /tmp/gateway.env > gateway.env)
+    (umask 077; set -C; docker exec CONTAINER cat /tmp/gateway.env > gateway.env)
 
 The command does whichever step is due, so it is safe to run again:
 

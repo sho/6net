@@ -46,9 +46,10 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
       listener.
     * `{:minted, enrollment}`: no gateway has joined. `path` holds a new key.
 
-  The file is made before the key, readable by its owner alone, and never
-  written over: a key is shown once, so `{:error, :file_exists}` rather than
-  lose one that may be in use. Nothing is left at `path` when a step fails.
+  The file appears at `path` whole, readable by its owner alone, and never in
+  place of another: a key is shown once, so `{:error, :file_exists}` rather
+  than lose one that may be in use. A step that fails puts nothing at `path`
+  and removes nothing from it.
   """
   @spec run(Path.t()) :: {:ok, result()} | {:error, term()}
   def run(path) when is_binary(path) do
@@ -114,32 +115,34 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
   end
 
   defp mint(actor, machine, path) do
-    with :ok <- create_private(path) do
+    with :ok <- vacant(path),
+         {:ok, staging} <- private_directory(Path.dirname(path)) do
       try do
         with {:ok, minted} <- Overlay.create_enrollment_for_machine(actor, machine),
-             :ok <- keep(actor, minted, path) do
+             :ok <- keep(actor, minted, staging, path) do
           enrollment = minted.enrollment
 
           {:ok,
            {:minted, %{enrollment_id: enrollment.id, expires_at: enrollment.preauth_expires_at}}}
-        else
-          {:error, reason} ->
-            File.rm(path)
-            {:error, reason}
         end
-      rescue
-        error ->
-          File.rm(path)
-          reraise error, __STACKTRACE__
+      after
+        # Never `path`: what is there after a failure is somebody else's.
+        File.rm_rf(staging)
       end
     end
   end
 
   # A key that could not be kept is one nobody holds, so it is withdrawn.
-  defp keep(actor, minted, path) do
-    with {:error, reason} <- File.write(path, contents(minted)) do
-      EnrollmentFlow.abandon(actor, minted.enrollment, "its key could not be written down")
-      {:error, {:file, reason}}
+  defp keep(actor, minted, staging, path) do
+    file = Path.join(staging, "key")
+
+    with :ok <- write_private(file, contents(minted)),
+         :ok <- File.ln(file, path) do
+      :ok
+    else
+      {:error, reason} ->
+        EnrollmentFlow.abandon(actor, minted.enrollment, "its key could not be written down")
+        {:error, if(reason == :eexist, do: :file_exists, else: {:file, reason})}
     end
   end
 
@@ -155,19 +158,38 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
     """
   end
 
-  # The shell makes it, because `File` cannot say who may read a file until
-  # after it has made one that others can open. `set -C` refuses one that is
-  # there.
-  defp create_private(path) do
-    if match?({:ok, _stat}, File.lstat(path)) do
-      {:error, :file_exists}
-    else
-      script = ~S(umask 077; set -C; : > "$1")
+  # Asked before the key is minted, to spare one. What settles it is the link
+  # in `keep/4`, which fails on anything at `path`, a symlink included.
+  defp vacant(path) do
+    if match?({:ok, _stat}, File.lstat(path)), do: {:error, :file_exists}, else: :ok
+  end
 
-      case System.cmd("sh", ["-c", script, "sh", path], stderr_to_stdout: true) do
-        {_output, 0} -> :ok
-        {output, _status} -> {:error, {:file, String.trim(output)}}
-      end
+  # Where the file is written before it is linked to its name. A new file can be
+  # opened by others until its mode is set, and stays open to whoever did, so
+  # it is made where nobody else can reach it. Beside `path`, because a link
+  # cannot cross file systems, and before the key, because a place that cannot
+  # be written to should not cost one.
+  defp private_directory(parent) do
+    name = ".gateway-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    directory = Path.join(parent, name)
+
+    with :ok <- File.mkdir(directory),
+         :ok <- File.chmod(directory, 0o700) do
+      {:ok, directory}
+    else
+      {:error, reason} -> {:error, {:file, reason}}
+    end
+  end
+
+  # The mode is set before the secret is written, and the secret goes to the
+  # file that was opened, whatever has its name by then.
+  defp write_private(file, contents) do
+    with {:ok, device} <- File.open(file, [:write, :exclusive, :raw]) do
+      written =
+        with :ok <- File.chmod(file, 0o600), do: :file.write(device, contents)
+
+      closed = :file.close(device)
+      with :ok <- written, do: closed
     end
   end
 end
