@@ -25,8 +25,10 @@ defmodule SixnetWeb.Overlay.HeadController do
     * **409** — the request contradicts what is recorded: a head node id moved
       after the node has already exchanged its material, a rotation computed
       against a key the node has moved on from, an enrollment somebody has
-      already ended, a key that is not a computer's on a session head marked
-      as through the computer listener (`computer_listener: true`,
+      already ended, a person or machine no longer in the network its key was
+      minted for (`not_in_network`), a node key or head node id another node
+      holds (`conflict`), a key that is not a computer's on a session head
+      marked as through the computer listener (`computer_listener: true`,
       `not_a_computer`), or a World asked for on a node the renderer has not
       written yet. All but the last are for a human to look at; the last one is
       the only 409 here the head simply waits out, because the change stream
@@ -262,6 +264,20 @@ defmodule SixnetWeb.Overlay.HeadController do
   defp registered(conn, {:error, :compromised}), do: refuse(conn, 403, "compromised")
   defp registered(conn, {:error, :refused}), do: refuse(conn, 409, "refused")
   defp registered(conn, {:error, :not_a_computer}), do: refuse(conn, 409, "not_a_computer")
+
+  # Revoked while this call was deciding: what `:refused` says a moment later.
+  defp registered(conn, {:error, :node_not_active}), do: refuse(conn, 409, "refused")
+
+  defp registered(conn, {:error, :subject_not_in_organization}),
+    do: refuse(conn, 409, "not_in_network")
+
+  # The database refusing a second holder of a node key or head node id. Any
+  # other invalid row is our own bug and still raises.
+  defp registered(conn, {:error, %Ecto.Changeset{errors: errors}} = result) do
+    if Enum.any?(errors, fn {_field, {_message, opts}} -> opts[:constraint] == :unique end),
+      do: refuse(conn, 409, "conflict"),
+      else: raise("a registration was not recorded: #{inspect(result)}")
+  end
 
   defp rotated(conn, :ok), do: send_resp(conn, 204, "")
   defp rotated(conn, {:error, :unknown_node}), do: refuse(conn, 404, "unknown_node")
