@@ -86,6 +86,7 @@ defmodule Sixnet.Overlay.EgressSelection do
   alias Sixnet.Overlay.OrgEgressReducer
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
 
@@ -302,6 +303,7 @@ defmodule Sixnet.Overlay.EgressSelection do
                organization_id: org_id
              ),
            {:ok, _renders} <- RenderWorker.enqueue(egress_nodes(org_id)) do
+        ResourceChanges.announce(org_id, "org_egress", nil)
         {:ok, egress}
       end
     end)

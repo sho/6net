@@ -243,6 +243,8 @@ defmodule Sixnet.Overlay do
   no tenant answers nothing.
   """
 
+  require Logger
+
   alias Sixnet.Access
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Subject
@@ -265,6 +267,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Nodes
@@ -603,6 +606,15 @@ defmodule Sixnet.Overlay do
     as: :acquire
 
   @doc """
+  What a client asks the gateway for a lease with, when it dials the gateway
+  itself: `Sixnet.Overlay.Gateway.Lease.request/1`. It authorizes nothing,
+  as `lease_gateway_connection/1` does not.
+  """
+  defdelegate gateway_lease_request(node_service_id),
+    to: Sixnet.Overlay.Gateway.Lease,
+    as: :request
+
+  @doc """
   Ends a node's grant, keeping its slot, if the actor manages the organization
   the grant is in. See `Sixnet.Overlay.Grants.deactivate/3`.
   """
@@ -626,6 +638,50 @@ defmodule Sixnet.Overlay do
   def approve_service(actor, %NodeService{} = service, reason) do
     with :ok <- manages(actor, service), do: Services.approve(actor, service, reason)
   end
+
+  @doc """
+  Says what listens on a port of a node in an organization, if the actor
+  manages that organization. Sending it again answers the same service.
+
+  `attrs` names the `:kind`, the `:port` and the `:destination`. A withdrawn
+  service of the same kind is declared again on its own history and waits for
+  approval again. A port that holds anything else, a live service of another
+  kind or destination or a withdrawn one of another kind, is
+  `{:error, {:port_taken, held}}`: withdraw a live one first. A node with no
+  active address in the organization is `{:error, :node_not_active}`, asked
+  under the lock that ending an address takes.
+  """
+  @spec put_service(Actor.t(), Network.t(), Node.t(), map()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def put_service(actor, %Network{id: org_id} = organization, %Node{} = node, attrs) do
+    with :ok <- manages(actor, organization) do
+      AfterCommit.transact(fn ->
+        with :ok <- Grants.lock_org(NodeGrantEvent, org_id),
+             :ok <- holds_address(node, org_id),
+             {:ok, service} <-
+               Services.declare_or_reenter(actor, node, Map.put(attrs, :organization_id, org_id)),
+             :ok <- as_declared(service, attrs) do
+          {:ok, service}
+        end
+      end)
+    end
+  end
+
+  defp holds_address(%Node{id: node_id}, org_id) do
+    case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
+      %NodeGrant{status: :active} -> :ok
+      _ended_or_none -> {:error, :node_not_active}
+    end
+  end
+
+  defp as_declared(%NodeService{kind: kind, destination: destination}, %{
+         kind: kind,
+         destination: destination
+       }),
+       do: :ok
+
+  defp as_declared(%NodeService{} = held, _attrs),
+    do: {:error, {:port_taken, Map.take(held, [:kind, :destination])}}
 
   @doc """
   Withdraws a service, if the actor manages the organization it was declared
@@ -955,6 +1011,9 @@ defmodule Sixnet.Overlay do
   @doc "What one node reaches and what reaches it: `Sixnet.Overlay.Inspection.reach/2`."
   defdelegate reach(organization, node_id), to: Inspection
 
+  @doc "Every path in the organization, ended ones included. See `Sixnet.Overlay.Inspection.paths/1`."
+  defdelegate paths(organization), to: Inspection
+
   @doc "Whether `src` may reach `dst` on `port`, by the rendered filters: `Sixnet.Overlay.Inspection.check/4`."
   defdelegate check(organization, src, dst, port), to: Inspection
 
@@ -1227,6 +1286,61 @@ defmodule Sixnet.Overlay do
          organization: acting_in(actor),
          admin?: manages(actor, acting_in(actor)) == :ok
        }}
+    end
+  end
+
+  @doc """
+  Opens a path from a node to a service until `expires_at`, if the actor
+  manages the organization both are in. `{:ok, :opened | :exists, path}`:
+  `:exists` is a live path that already lasts at least as long, left as it is.
+  A shorter one is extended and an ended one opened again, so granting after a
+  revoke works, which `grant_reach/2` refuses.
+
+  Both ends are asked for under the locks that end them: a node with no active
+  address in the organization is `{:error, :node_not_active}`, and a service
+  that is withdrawn or another organization's is `{:error, :service_removed}`
+  or `{:error, :unknown_service}`.
+  """
+  @spec open_reach(Actor.t(), Network.t(), Node.t(), Ecto.UUID.t(), DateTime.t()) ::
+          {:ok, {:opened | :exists, ReachGrant.t()}} | {:error, term()}
+  def open_reach(
+        actor,
+        %Network{id: org_id} = organization,
+        %Node{} = node,
+        service_id,
+        %DateTime{} = expires_at
+      ) do
+    with :ok <- manages(actor, organization) do
+      AfterCommit.transact(fn ->
+        with :ok <- Grants.lock_org(NodeGrantEvent, org_id),
+             :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+             :ok <- holds_address(node, org_id),
+             {:ok, service} <- standing_service(service_id, org_id),
+             {:ok, path} <- ReachGrants.grant_explicit(actor, node.id, service, expires_at) do
+          case path do
+            :exists ->
+              {:ok,
+               {:exists,
+                Repo.get_by!(ReachGrant, grantee_node_id: node.id, service_id: service.id)}}
+
+            %ReachGrant{} = opened ->
+              {:ok, {:opened, opened}}
+          end
+        end
+      end)
+    end
+  end
+
+  defp standing_service(service_id, org_id) do
+    case Services.fetch(service_id) do
+      {:ok, %NodeService{organization_id: ^org_id, status: :removed}} ->
+        {:error, :service_removed}
+
+      {:ok, %NodeService{organization_id: ^org_id} = service} ->
+        {:ok, service}
+
+      _another_or_none ->
+        {:error, :unknown_service}
     end
   end
 
@@ -1763,11 +1877,17 @@ defmodule Sixnet.Overlay do
        made for a loop's computer is not found, and its node stays as it was.
     4. Its live nodes. Without `replace: true`, a machine still holding one is
        `{:error, {:machine_has_live_node, %{node_ids: ids}}}`: two live nodes
-       for one machine is a mistake, not a feature. With it, each is revoked
-       BEFORE anything is minted, so a revocation that fails cannot strand a
-       live key.
+       for one machine is a mistake, not a feature. With it, each must be one
+       this organization may revoke.
     5. The mint, through `create_enrollment_for_machine/2` — gated again, on
        the machine's own organization.
+    6. With `replace: true`, the live nodes are revoked, all or none. Only now:
+       the head can refuse a mint, and a machine whose node went first would be
+       off the network with nothing to rejoin with. If this fails the new
+       enrollment is ended and its key withdrawn.
+
+  So a refusal changes nothing the machine is using and leaves no enrollment
+  open, and the call can be made again.
   """
   @spec enroll_machine(Actor.t(), enrolment_subject(), keyword()) ::
           {:ok, %{machine: Subject.t(), enrollment: map(), replaced: [Ecto.UUID.t()]}}
@@ -1780,9 +1900,14 @@ defmodule Sixnet.Overlay do
     with :ok <- manages(actor, organization),
          {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, machine} <- enrolment_machine(actor, subject),
-         {:ok, replaced} <- clear_live_nodes(actor, machine, organization, replace?, reason),
-         {:ok, minted} <- create_enrollment_for_machine(actor, machine) do
-      {:ok, %{machine: machine, enrollment: join_material(minted, gateway), replaced: replaced}}
+         :ok <- replaceable(machine, organization, replace?),
+         {:ok, minted} <- create_enrollment_for_machine(actor, machine),
+         {:ok, replaced} <-
+           replace_or_abandon(actor, minted, fn ->
+             replace_live_nodes(actor, machine, organization, replace?, reason)
+           end) do
+      material = join_material(minted, gateway)
+      {:ok, %{machine: machine, enrollment: material, replaced: replaced}}
     end
   end
 
@@ -1806,7 +1931,7 @@ defmodule Sixnet.Overlay do
   succeeded are the nodes that were active before it revoked. A second run of
   the installer re-enrolls the same machine and replaces the node the first
   run joined; a mint that fails leaves that node, and the working install, on
-  the network.
+  the network. A replacement that fails ends the new enrollment.
   """
   @spec enroll_for_share(Actor.t(), Subject.t()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | {:error, term()}
@@ -1823,7 +1948,10 @@ defmodule Sixnet.Overlay do
 
     with {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, minted} <- EnrollmentFlow.create_for_machine(actor, machine),
-         {:ok, replaced} <- replace_share_nodes(actor, earlier, organization) do
+         {:ok, replaced} <-
+           replace_or_abandon(actor, minted, fn ->
+             replace_share_nodes(actor, earlier, organization)
+           end) do
       {:ok, %{enrollment: join_material(minted, gateway), replaced: replaced}}
     end
   end
@@ -1989,27 +2117,62 @@ defmodule Sixnet.Overlay do
 
   defp presence(nil), do: nil
 
-  defp clear_live_nodes(
-         actor,
-         %Subject{kind: "machine", id: machine_id},
-         organization,
-         replace?,
-         reason
-       ) do
+  defp replaceable(%Subject{kind: "machine", id: machine_id}, organization, replace?) do
     case {Nodes.active_for_machine(machine_id), replace?} do
-      {[], _replace?} -> {:ok, []}
-      {nodes, true} -> revoke_all(actor, nodes, organization, reason)
+      {[], _replace?} -> :ok
+      {nodes, true} -> revocable(nodes, organization)
       {nodes, false} -> {:error, {:machine_has_live_node, %{node_ids: Enum.map(nodes, & &1.id)}}}
     end
   end
 
-  defp revoke_all(actor, nodes, organization, reason) do
-    Enum.reduce_while(nodes, {:ok, []}, fn node, {:ok, revoked} ->
-      case revoke_node(actor, node, organization, reason) do
-        {:ok, node} -> {:cont, {:ok, revoked ++ [node.id]}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
+  defp revocable(nodes, organization) do
+    Enum.find_value(nodes, :ok, fn node ->
+      with :ok <- Nodes.revocable_in(node, organization), do: nil
     end)
+  end
+
+  # Replaces the nodes once their successor's enrollment is minted. If that is
+  # refused or raises, nobody is given the new key: its enrollment is ended and
+  # the failure is the caller's, as it was.
+  defp replace_or_abandon(actor, %{enrollment: enrollment}, replace) do
+    result =
+      try do
+        replace.()
+      catch
+        kind, reason ->
+          abandon_after_crash(actor, enrollment)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    with {:error, reason} <- result do
+      :ok = EnrollmentFlow.abandon(actor, enrollment, "its replacement failed")
+      {:error, reason}
+    end
+  end
+
+  # What broke the replacement, such as a lost database, can break this too. It
+  # must not hide the first failure; the sweeper ends what is left.
+  defp abandon_after_crash(actor, enrollment) do
+    EnrollmentFlow.abandon(actor, enrollment, "its replacement failed")
+  catch
+    kind, reason ->
+      Logger.error(
+        "overlay enrollment left open by a failed replacement - " <>
+          "enrollment_id: #{enrollment.id}, #{Exception.format_banner(kind, reason)}"
+      )
+  end
+
+  # Read again, after the mint: nobody holds the new key yet, so every node
+  # the machine has now is one it replaces.
+  defp replace_live_nodes(_actor, _machine, _organization, false, _reason), do: {:ok, []}
+
+  defp replace_live_nodes(actor, %Subject{id: machine_id}, organization, true, reason) do
+    nodes = Nodes.active_for_machine(machine_id)
+
+    with :ok <- revocable(nodes, organization),
+         {:ok, revoked} <- Nodes.revoke_together(actor, nodes, reason) do
+      {:ok, Enum.map(revoked, & &1.id)}
+    end
   end
 
   @doc """

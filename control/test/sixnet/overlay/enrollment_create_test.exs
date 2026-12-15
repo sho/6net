@@ -510,16 +510,17 @@ defmodule Sixnet.Overlay.EnrollmentCreateTest do
       assert Repo.aggregate(EnrollmentEvent, :count) == 0
     end
 
-    test "a head that refuses leaves the enrollment in minting, for the sweeper", ctx do
+    test "a head that refuses leaves nothing open, because the next mint ends nothing", ctx do
       Req.Test.stub(Client, fn conn -> Plug.Conn.send_resp(conn, 503, "no") end)
       machine = machine_fixture(%{organization: network_of(ctx.scope)})
 
       assert {:error, :head_unavailable} = EnrollmentFlow.create_for_machine(ctx.scope, machine)
 
-      stranded = Repo.one!(Enrollment)
-      assert stranded.state == :minting
-      assert stranded.machine_id == machine.id
-      assert stranded.preauth_key_id == nil
+      ended = Repo.one!(Enrollment)
+      assert ended.state == :expired
+      assert ended.reason == "the mint failed"
+      assert ended.machine_id == machine.id
+      assert ended.preauth_key_id == nil
     end
   end
 

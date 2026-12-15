@@ -271,6 +271,17 @@ Work for phase C, found while cutting:
   `POST`s that mint a new single-use key each time; an unused key expires,
   so a retry is safe without an idempotency key. Still to do: enrolment for
   runtimes and computers, and the reach, service, exit and inspection calls.
+- 2026-12-15, API, the rest of phase B: services, reach, refusals, exits and
+  inspection; `Idempotency-Key` on every changing call; and the events feed,
+  over a new `events` table. `control/README.md` lists the calls. An event's
+  position is given when the feed is read and not when it is written, so one
+  that commits late is never behind a cursor (`Sixnet.Events.Feed`). The
+  gateway's lease test runs here again; eight files stay set aside. Found and
+  closed on the way: a tenant could revoke the platform's gateway, which is a
+  node in every network, through the node call above. Not served: the merged
+  timeline and the change stream, whose counters and actors are not one
+  tenant's. Reach without an expiry cannot be granted over HTTP, so operator
+  reach still has no call. Events are kept for good; nothing prunes them yet.
 
 ## Known gaps after the copy
 

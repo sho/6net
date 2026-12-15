@@ -147,6 +147,29 @@ defmodule SixnetWeb.Api.NodeCallsTest do
                %{"nodes" => []}
     end
 
+    test "the platform's gateway is in the network, but no tenant can revoke it", ctx do
+      assert ctx.conn
+             |> call(
+               ctx.credential,
+               :post,
+               "/networks/#{ctx.network}/subjects/#{ctx.machine}/enrollments"
+             )
+             |> json_response(201)
+
+      gateway = ctx.gateway.node.id
+
+      assert %{"nodes" => [%{"node_id" => ^gateway}]} =
+               ctx.conn
+               |> call(ctx.credential, :get, "/networks/#{ctx.network}/nodes")
+               |> json_response(200)
+
+      assert ctx.conn
+             |> call(ctx.credential, :delete, "/networks/#{ctx.network}/nodes/#{gateway}")
+             |> json_response(404)
+
+      assert Repo.get!(Node, gateway).status == :active
+    end
+
     test "another tenant can do none of it", ctx do
       scope = Sixnet.Actor.system(:test, network_id: ctx.network)
       {node, _grant} = granted_node_fixture(scope, %{machine_id: ctx.machine})

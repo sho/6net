@@ -1051,7 +1051,7 @@ defmodule Sixnet.Overlay.Services do
                ),
              {:ok, _renders} <- RenderWorker.enqueue(render_targets(service)) do
           release_previous_install(previous)
-          ResourceChanges.announce(org_id, "node_services")
+          ResourceChanges.announce(org_id, "node_services", service_id)
           ResourceChanges.refusals_changed(org_id)
           {:ok, {appended, service}}
         end

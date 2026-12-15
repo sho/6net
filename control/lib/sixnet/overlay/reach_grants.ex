@@ -639,7 +639,7 @@ defmodule Sixnet.Overlay.ReachGrants do
                Keyword.merge(opts, organization_id: org_id)
              ),
            {:ok, _renders} <- RenderWorker.enqueue(ends_of(reach)) do
-        ResourceChanges.announce(org_id, "reach_grants")
+        ResourceChanges.announce(org_id, "reach_grants", reach_grant_id)
         ResourceChanges.refusals_changed(org_id)
         {:ok, reach}
       end

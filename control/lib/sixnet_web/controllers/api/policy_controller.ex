@@ -1,0 +1,127 @@
+defmodule SixnetWeb.Api.PolicyController do
+  @moduledoc """
+  The control API's calls for who reaches what in a tenant's networks:
+  services, reach, refusals and the exit.
+  """
+
+  use SixnetWeb.Api.Reply
+
+  alias Sixnet.Api.Policy
+
+  ## Services
+
+  def list_services(conn, %{"network_id" => network_id} = params) do
+    answer(Policy.list_services(conn.assigns.tenant, network_id, params), &%{services: &1})
+  end
+
+  def show_service(conn, %{"network_id" => network_id, "service_id" => id}) do
+    answer(Policy.get_service(conn.assigns.tenant, network_id, id), & &1)
+  end
+
+  def put_service(conn, %{"network_id" => network_id, "node_id" => node_id, "port" => port}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.put_service(tenant, actor, network_id, node_id, port, conn.body_params), & &1)
+  end
+
+  def approve_service(conn, %{"network_id" => network_id, "service_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.approve_service(tenant, actor, network_id, id, params), & &1)
+  end
+
+  def remove_service(conn, %{"network_id" => network_id, "service_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.remove_service(tenant, actor, network_id, id, params), & &1)
+  end
+
+  def lease_request(conn, %{"network_id" => network_id, "service_id" => id}) do
+    answer(Policy.lease_request(conn.assigns.tenant, network_id, id), & &1)
+  end
+
+  ## Reach
+
+  def list_reach(conn, %{"network_id" => network_id} = params) do
+    answer(Policy.list_reach(conn.assigns.tenant, network_id, params), &%{reach: views(&1)})
+  end
+
+  def show_reach(conn, %{"network_id" => network_id, "reach_id" => id}) do
+    answer(Policy.get_reach(conn.assigns.tenant, network_id, id), &path/1)
+  end
+
+  def grant_reach(conn, %{"network_id" => network_id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+
+    case Policy.grant_reach(tenant, actor, network_id, params) do
+      {:ok, {:opened, path}} -> {201, path(path)}
+      {:ok, {:exists, path}} -> {200, path(path)}
+      {:error, reason} -> refuse(reason)
+    end
+  end
+
+  def revoke_reach(conn, %{"network_id" => network_id, "reach_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.revoke_reach(tenant, actor, network_id, id, params), &path/1)
+  end
+
+  def expire_reach(conn, %{"network_id" => network_id, "reach_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.expire_reach(tenant, actor, network_id, id, params), &path/1)
+  end
+
+  ## Refusals
+
+  def list_refusals(conn, %{"network_id" => network_id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+
+    answer(Policy.list_refusals(tenant, actor, network_id), fn refusals ->
+      %{refusals: Enum.map(refusals, &Map.drop(&1, [:key, :organization_slug]))}
+    end)
+  end
+
+  def allow_refusal(conn, %{"network_id" => network_id, "refusal_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.allow_refusal(tenant, actor, network_id, id, params), & &1)
+  end
+
+  def mute_refusal(conn, %{"network_id" => network_id, "refusal_id" => id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.mute_refusal(tenant, actor, network_id, id), & &1)
+  end
+
+  def unmute_refusal(conn, %{"network_id" => network_id, "refusal_id" => id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.unmute_refusal(tenant, actor, network_id, id), & &1)
+  end
+
+  ## The exit
+
+  def list_exits(conn, %{"network_id" => network_id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.exits(tenant, actor, network_id), & &1)
+  end
+
+  # Clearing the exit has its own call, so a body that names none is a mistake.
+  def select_exit(conn, %{"network_id" => network_id, "service_id" => id}) when is_binary(id) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.select_exit(tenant, actor, network_id, id), & &1)
+  end
+
+  def select_exit(_conn, _params), do: refuse(:invalid)
+
+  def clear_exit(conn, %{"network_id" => network_id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.select_exit(tenant, actor, network_id, nil), & &1)
+  end
+
+  def allow_hosts(conn, %{"network_id" => network_id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.allow_hosts(tenant, actor, network_id, params["hosts"]), & &1)
+  end
+
+  defp views(paths), do: Enum.map(paths, &path/1)
+
+  defp path(path) do
+    path
+    |> Map.take([:basis, :basis_ref, :granted_at, :expires_at, :status, :grantee, :service])
+    |> Map.put(:id, path.reach_grant_id)
+  end
+end

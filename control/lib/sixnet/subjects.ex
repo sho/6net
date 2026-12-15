@@ -21,22 +21,44 @@ defmodule Sixnet.Subjects do
   def get(id) when is_binary(id), do: Repo.get(Subject, id)
 
   @doc """
-  Creates the subject, or updates the one with this id.
+  Creates the subject, or changes the label of the one with this id.
 
-  The kind and the network of an existing subject do not change.
+  Only the label of an existing subject changes. One of another tenant, kind
+  or network is not the subject the caller means: it is left as it is, and the
+  answer is `{:error, :not_found}`.
+
+  Whose the id is gets decided by the statement that writes the row. Reading
+  it first would leave a moment in which another tenant could take the id and
+  have its record overwritten.
   """
-  @spec put(map()) :: {:ok, Subject.t()} | {:error, Ecto.Changeset.t()}
+  @spec put(map()) :: {:ok, Subject.t()} | {:error, :not_found | Ecto.Changeset.t()}
   def put(%{} = attrs) do
-    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+    same_subject =
+      from(s in Subject,
+        where: fragment("? IS NOT DISTINCT FROM EXCLUDED.tenant_id", s.tenant_id),
+        where: fragment("? = EXCLUDED.kind", s.kind),
+        where: fragment("? IS NOT DISTINCT FROM EXCLUDED.organization_id", s.organization_id),
+        update: [
+          set: [label: fragment("EXCLUDED.label"), updated_at: fragment("EXCLUDED.updated_at")]
+        ]
+      )
 
-    case attrs["id"] && get(attrs["id"]) do
-      %Subject{} = subject ->
-        subject |> Subject.changeset(Map.take(attrs, ~w(label removed_at))) |> Repo.update()
-
-      _none ->
-        %Subject{} |> Subject.changeset(attrs) |> Repo.insert()
+    %Subject{}
+    |> Subject.changeset(attrs)
+    |> Repo.insert(
+      on_conflict: same_subject,
+      conflict_target: :id,
+      returning: true,
+      stale_error_field: :id
+    )
+    |> case do
+      {:ok, subject} -> {:ok, subject}
+      {:error, changeset} -> {:error, if(stale?(changeset), do: :not_found, else: changeset)}
     end
   end
+
+  # The id was taken, and not by this subject.
+  defp stale?(changeset), do: match?({_message, [stale: true]}, changeset.errors[:id])
 
   @doc "Marks the subject removed. A second call keeps the first time."
   @spec remove(Subject.t(), DateTime.t()) :: {:ok, Subject.t()}

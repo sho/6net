@@ -1,0 +1,112 @@
+defmodule Sixnet.Api.Lookup do
+  @moduledoc """
+  Finds a tenant's records for `Sixnet.Api` and the modules beside it.
+
+  Everything is found through the tenant, and anything that is not the
+  tenant's is `{:error, :not_found}`, the same as an id that does not exist.
+
+  A node has no tenant of its own: it is its owner's. That matters for one
+  node, the platform's gateway, which holds an address in every network. A
+  tenant sees it there, but `node/3` does not find it, so no call that changes
+  a node, or reads what only its owner should, can reach it.
+  """
+
+  import Ecto.Query
+
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Tenants.Tenant
+
+  @type missing :: {:error, :not_found}
+
+  @spec network(Tenant.t(), term()) :: {:ok, Network.t()} | missing()
+  def network(%Tenant{id: tenant_id}, id) do
+    with {:ok, id} <- uuid(id), do: found(Repo.get_by(Network, id: id, tenant_id: tenant_id))
+  end
+
+  @doc "A person, removed or not."
+  @spec person(Tenant.t(), term()) :: {:ok, Subject.t()} | missing()
+  def person(%Tenant{id: tenant_id}, id) do
+    with {:ok, id} <- uuid(id),
+         do: found(Repo.get_by(Subject, id: id, tenant_id: tenant_id, kind: "user"))
+  end
+
+  @spec live_person(Tenant.t(), term()) :: {:ok, Subject.t()} | missing()
+  def live_person(tenant, id) do
+    case person(tenant, id) do
+      {:ok, %Subject{removed_at: nil} = person} -> {:ok, person}
+      _removed_or_missing -> {:error, :not_found}
+    end
+  end
+
+  @doc "A node one of the tenant's subjects owns, whatever network it is in."
+  @spec node(Tenant.t(), term()) :: {:ok, Node.t()} | missing()
+  def node(%Tenant{} = tenant, id) do
+    with {:ok, id} <- uuid(id),
+         do: found(Repo.one(from(n in owned_nodes(tenant), where: n.id == ^id)))
+  end
+
+  @doc "A node the tenant owns that has, or had, an address in the network."
+  @spec node(Tenant.t(), Network.t(), term()) :: {:ok, Node.t()} | missing()
+  def node(%Tenant{} = tenant, %Network{id: network_id}, id) do
+    with {:ok, node} <- node(tenant, id) do
+      if Repo.exists?(
+           from(g in NodeGrant, where: g.node_id == ^node.id and g.organization_id == ^network_id)
+         ),
+         do: {:ok, node},
+         else: {:error, :not_found}
+    end
+  end
+
+  @doc "The ids of the tenant's own nodes that have, or had, an address in the network."
+  @spec node_ids(Tenant.t(), Network.t()) :: MapSet.t(Ecto.UUID.t())
+  def node_ids(%Tenant{} = tenant, %Network{id: network_id}) do
+    from(n in owned_nodes(tenant),
+      join: g in NodeGrant,
+      on: g.node_id == n.id and g.organization_id == ^network_id,
+      select: n.id
+    )
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  defp owned_nodes(%Tenant{id: tenant_id}) do
+    from(n in Node,
+      join: owner in Subject,
+      on: owner.id in [n.machine_id, n.user_id, n.case_runtime_id],
+      where: owner.tenant_id == ^tenant_id
+    )
+  end
+
+  @doc "A service on one of the tenant's own nodes."
+  @spec service(Tenant.t(), Network.t(), term()) :: {:ok, NodeService.t()} | missing()
+  def service(tenant, %Network{id: network_id} = network, id) do
+    with {:ok, id} <- uuid(id),
+         {:ok, service} <- found(Repo.get_by(NodeService, id: id, organization_id: network_id)),
+         {:ok, _node} <- node(tenant, network, service.node_id) do
+      {:ok, service}
+    end
+  end
+
+  @spec path(Network.t(), term()) :: {:ok, ReachGrant.t()} | missing()
+  def path(%Network{id: network_id}, id) do
+    with {:ok, id} <- uuid(id),
+         do: found(Repo.get_by(ReachGrant, id: id, organization_id: network_id))
+  end
+
+  @spec uuid(term()) :: {:ok, Ecto.UUID.t()} | missing()
+  def uuid(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> {:ok, id}
+      :error -> {:error, :not_found}
+    end
+  end
+
+  defp found(nil), do: {:error, :not_found}
+  defp found(record), do: {:ok, record}
+end

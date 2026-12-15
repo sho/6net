@@ -117,7 +117,9 @@ defmodule Sixnet.Overlay.Roster do
            {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
         {:ok, closed}
       end
+      |> unless_already(:already_closed)
     end)
+    |> already()
   end
 
   @spec reopen_network(Network.t()) :: {:ok, Network.t()} | {:error, :not_closed | term()}
@@ -131,8 +133,19 @@ defmodule Sixnet.Overlay.Roster do
            {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
         {:ok, reopened}
       end
+      |> unless_already(:not_closed)
     end)
+    |> already()
   end
+
+  # A network that is already so has had nothing written, so its transaction
+  # ends and is not rolled back. A rollback would take with it the transaction
+  # of a caller that answers this as done.
+  defp unless_already({:error, reason}, reason), do: {:ok, {:already, reason}}
+  defp unless_already(result, _reason), do: result
+
+  defp already({:ok, {:already, reason}}), do: {:error, reason}
+  defp already(result), do: result
 
   # A join reads the row `FOR SHARE` and waits behind this.
   defp lock_network(network_id) do

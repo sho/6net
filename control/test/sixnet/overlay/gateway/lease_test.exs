@@ -8,13 +8,13 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
   so a rename on either side fails here rather than as a probe that quietly
   reports every node unreachable.
 
-  `async: false`: one test removes the configured lease URL, and that setting
-  is installation-wide.
+  `async: false`: one test removes the configured lease URL and others name
+  what wakes a runtime, and both settings are installation-wide.
   """
 
   use Sixnet.DataCase, async: false
 
-  import Mox
+  import ExUnit.CaptureLog
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Net
@@ -22,9 +22,6 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
   alias Sixnet.Overlay.Gateway
   alias Sixnet.Overlay.Gateway.Lease
   alias Sixnet.Overlay.Gateway.LeaseToken
-  alias Sixnet.Sprites.ClientMock
-
-  setup :verify_on_exit!
 
   # The lease URL and the stub's NAME both come from `config/test.exs` and are
   # never written here, for the reason `Sixnet.Overlay.Head.ClientTest`
@@ -203,7 +200,7 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
                  )
                )
 
-      assert {:error, %Net.ReqGuard.RefusedError{}} =
+      assert {:error, %Net.RefusedError{}} =
                Net.request(
                  policy,
                  nil,
@@ -222,6 +219,25 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
     # platform Probe, which leases gateway nodes (no `case_runtime_id`) — so in
     # practice this is a no-op until inbound/preview leasing of case nodes
     # arrives, and both shapes are proved here.
+    #
+    # The network does not know how a runtime is woken; the application names a
+    # function in `:wake_runtime`. Here it tells the test it was called.
+    defp wake_with(answer) do
+      configured = Application.get_env(:sixnet, Overlay, [])
+      on_exit(fn -> Application.put_env(:sixnet, Overlay, configured) end)
+
+      Application.put_env(
+        :sixnet,
+        Overlay,
+        Keyword.put(configured, :wake_runtime, {__MODULE__, :wake, [self(), answer]})
+      )
+    end
+
+    def wake(name, test, answer) do
+      send(test, {:woken, name})
+      answer
+    end
+
     defp lease_ok(conn),
       do: Req.Test.json(conn, %{host: "172.18.0.9", port: 41_000, expires_in: 10})
 
@@ -242,12 +258,13 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
       node = node_for_runtime_fixture(scope, run)
       service = service_for(node, scope)
 
-      # The exec that wakes it fires, and it names the runtime's sprite.
-      expect(ClientMock, :exec_oneshot, fn "sprite-wake-me", ["bash", "-lc", "true"], _opts ->
-        {:ok, %{"exit_code" => 0, "stdout" => "", "stderr" => ""}}
-      end)
+      wake_with(:ok)
 
-      Req.Test.stub(Lease, &lease_ok/1)
+      # It is awake by the time the gateway is asked, and it is this runtime.
+      Req.Test.stub(Lease, fn conn ->
+        assert_received {:woken, "sprite-wake-me"}
+        lease_ok(conn)
+      end)
 
       assert {:ok, %{host: "172.18.0.9"}} = Lease.acquire(service.id)
     end
@@ -257,10 +274,11 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
       {node, _grant} = machine_node_fixture(scope)
       service = service_for(node, scope)
 
-      # No `expect` at all: a call to ClientMock here fails `verify_on_exit!`.
+      wake_with(:ok)
       Req.Test.stub(Lease, &lease_ok/1)
 
       assert {:ok, %{host: "172.18.0.9"}} = Lease.acquire(service.id)
+      refute_received {:woken, _name}
     end
 
     test "a wake that fails is logged and the lease proceeds anyway" do
@@ -269,11 +287,16 @@ defmodule Sixnet.Overlay.Gateway.LeaseTest do
       node = node_for_runtime_fixture(scope, run)
       service = service_for(node, scope)
 
-      expect(ClientMock, :exec_oneshot, fn "sprite-gone", _, _ -> {:error, :not_found} end)
-
+      wake_with({:error, :not_found})
       Req.Test.stub(Lease, &lease_ok/1)
 
-      assert {:ok, %{host: "172.18.0.9"}} = Lease.acquire(service.id)
+      log =
+        capture_log(fn ->
+          assert {:ok, %{host: "172.18.0.9"}} = Lease.acquire(service.id)
+        end)
+
+      assert_received {:woken, "sprite-gone"}
+      assert log =~ "wake"
     end
   end
 end

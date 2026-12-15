@@ -14,6 +14,8 @@ defmodule Sixnet.Overlay.Traffic.Store do
 
   import Ecto.Query
 
+  alias Sixnet.AfterCommit
+  alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Overlay.Traffic.Bucket
   alias Sixnet.Overlay.Traffic.CoverageBucket
   alias Sixnet.Repo
@@ -75,10 +77,29 @@ defmodule Sixnet.Overlay.Traffic.Store do
   Writes `entries`, adding bytes and seconds into any row already holding the
   same bucket, keeping the later handshake and filling in a peer node a later
   write resolved. The count of rows inserted or updated.
+
+  Each organization the batch names is told its traffic changed, in the same
+  transaction. Once for the batch and for no one node: a summary is written
+  every minute for every pair that spoke, and an event for each would make the
+  feed as long as the table. The rollup tells nobody, because it changes how
+  the same bytes are kept and not what a reader is answered.
   """
   @spec add([entry()]) :: non_neg_integer()
-  def add(entries) when is_list(entries),
-    do: insert_chunked(Bucket, entries, merge(), @conflict_target)
+  def add(entries) when is_list(entries) do
+    {:ok, written} =
+      AfterCommit.transact(fn ->
+        written = insert_chunked(Bucket, entries, merge(), @conflict_target)
+
+        entries
+        |> Enum.map(& &1.organization_id)
+        |> Enum.uniq()
+        |> Enum.each(&ResourceChanges.announce(&1, "overlay_traffic", nil))
+
+        {:ok, written}
+      end)
+
+    written
+  end
 
   defp merge do
     from(bucket in Bucket,

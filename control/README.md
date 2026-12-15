@@ -88,13 +88,84 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
-| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true. The network's gateway is placed with the first enrolment |
+| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. The network's gateway is placed with the first enrolment |
 | `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
 | `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network |
-| `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network it is in |
+| `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
+| `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network it is in. The platform's gateway is listed too and cannot be revoked |
 
-The client chooses every id, so it can use its own. An id that belongs to
+The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
+
+Who reaches what, under `/api/v1/networks/:id`:
+
+| Call | What it does |
+|---|---|
+| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first |
+| `GET /services`, `GET /services/:service_id` | Reads them, removed ones included. Filters: `kind`, `state`, `node_id` |
+| `PUT /services/:service_id/approval` | Approves one |
+| `DELETE /services/:service_id` | Removes one, with every path to it |
+| `GET /services/:service_id/lease-request` | What to ask the gateway with for one connection to an approved service: send `{"node_service_id": ...}` to `url` with `bearer` within a minute, from the host that will dial |
+| `POST /reach` | Opens a path from `node_id` to `service_id` until `expires_at`, which is required. 201 when that opened or extended it, 200 when a live path already lasts as long |
+| `GET /reach`, `GET /reach/:reach_id` | Reads paths, ended ones included. Filters: `status`, `basis`, `service_id`, `node_id` (either end) |
+| `DELETE /reach/:reach_id` | Revokes one. The gateway's own paths (`platform_default`) cannot be ended |
+| `PUT /reach/:reach_id/expiry` | Ends one now, recorded as expired and not as revoked |
+| `GET /refusals` | The refused connections the acting person should hear about |
+| `POST /refusals/:refusal_id/allow` | Opens what it names: `kind`, and `reach` as `this_machine` with an `expires_at`, or `all_my_machines` |
+| `PUT`, `DELETE /refusals/:refusal_id/mute` | Stops, or starts again, listing it to the acting person |
+| `GET /exits` | The exits on offer, which is selected, and the hosts allowed and refused |
+| `PUT /exit`, `DELETE /exit` | Selects the approved exit `service_id`, or none |
+| `PUT /exit/allowed-hosts` | Replaces the list: `hosts` |
+
+The refusal calls are one person's, so the actor headers must name a person
+of this tenant; anything else is 422 `person_required`.
+
+How a network is doing, under the same path:
+
+| Call | What it answers |
+|---|---|
+| `GET /map` | The nodes and the connections policy permits |
+| `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not |
+| `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only |
+| `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
+| `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
+
+### Sending a call again
+
+Every call that changes something takes an `Idempotency-Key` of up to 255
+printable characters. A repeat with the same key is answered with the first
+answer, marked `idempotency-replayed: true`, and does nothing. Keys last seven
+days.
+
+- The same key with a different call or actor is 422 `idempotency_key_reused`.
+- 409 `idempotency_key_in_use` means the first is still running: send it again
+  later. If the service died during an enrolment or a node's revocation this
+  lasts up to five minutes, and the call then runs again.
+- A call that was refused does not spend its key. Nothing it began is left
+  open, so it can be sent again with the same key.
+
+### Events
+
+`GET /api/v1/events?after=&limit=&wait=` answers what changed in any of the
+tenant's networks, oldest first: `{"events": [...], "cursor": n}`. Keep
+`cursor` once the events are dealt with and send it as `after`. `limit` is up
+to 500 (100 if absent). `wait` holds the call for up to 30 seconds when there
+is nothing yet.
+
+An event names a `network_id`, a `resource` (`nodes`, `services`, `reach`,
+`refusals`, `exit` or `traffic`) and the `record_id` that changed, where it is
+one record. It does not say what the record became: read that.
+
+`traffic` means new byte counts were kept for the network, and `GET /traffic`
+now answers with them. Counts are kept once a minute while nodes report any, so
+a busy network has about one such event a minute. It names no record: ask for
+the nodes you are showing.
+
+A node's last-seen time, and the client's own changes to networks, people and
+subjects, are not events.
+
+410 `unknown_cursor` means the database was restored to before that cursor.
+Read everything again, and start from 0.
 
 ## Licence
 

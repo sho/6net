@@ -242,8 +242,18 @@ defmodule Sixnet.Overlay.Nodes do
 
       {:error, :revocation_locks_required}
     else
-      revoke_attempt(actor, node_id, reason, 3)
+      with {:ok, [node]} <- revoke_attempt(actor, [node_id], reason, 3), do: {:ok, node}
     end
+  end
+
+  @doc """
+  Revokes several nodes in one transaction: all of them, or none. Each is
+  `revoke/3`, under every lock any of them needs.
+  """
+  @spec revoke_together(term(), [Node.t()], String.t()) :: {:ok, [Node.t()]} | {:error, term()}
+  def revoke_together(actor, nodes, reason) do
+    false = Repo.in_transaction?()
+    revoke_attempt(actor, Enum.map(nodes, & &1.id), reason, 3)
   end
 
   @doc "Revokes inside an owner transaction using only its already-locked organization set."
@@ -262,23 +272,38 @@ defmodule Sixnet.Overlay.Nodes do
     end
   end
 
-  defp revoke_attempt(actor, node_id, reason, attempts) do
-    case revoke_transaction(actor, node_id, reason) do
-      {:error, {:revocation_orgs_changed, ^node_id}} when attempts > 1 ->
-        revoke_attempt(actor, node_id, reason, attempts - 1)
+  defp revoke_attempt(actor, node_ids, reason, attempts) do
+    case revoke_transaction(actor, node_ids, reason) do
+      {:error, {:revocation_orgs_changed, _node_id}} when attempts > 1 ->
+        revoke_attempt(actor, node_ids, reason, attempts - 1)
 
       result ->
         result
     end
   end
 
-  defp revoke_transaction(actor, node_id, reason) do
+  # Every node's lock before the first is revoked: a revocation takes the
+  # render lock, which comes after them.
+  defp revoke_transaction(actor, node_ids, reason) do
     AfterCommit.transact(fn ->
-      seeded = MapSet.new(revocation_org_ids(node_id))
+      seeded = node_ids |> Enum.flat_map(&revocation_org_ids/1) |> MapSet.new()
 
       with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
-           :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
-        revoke(actor, Repo.get!(Node, node_id), reason, seeded)
+           {:ok, _locked} <- each_node(Enum.sort(node_ids), &lock_node/1) do
+        each_node(node_ids, &revoke(actor, Repo.get!(Node, &1), reason, seeded))
+      end
+    end)
+  end
+
+  defp lock_node(node_id) do
+    with :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo), do: {:ok, node_id}
+  end
+
+  defp each_node(node_ids, fun) do
+    Enum.reduce_while(node_ids, {:ok, []}, fn node_id, {:ok, done} ->
+      case fun.(node_id) do
+        {:ok, result} -> {:cont, {:ok, done ++ [result]}}
+        {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
   end
@@ -309,7 +334,7 @@ defmodule Sixnet.Overlay.Nodes do
          :ok <- deactivate_grants(actor, cascadable, "the node was revoked: #{reason}"),
          {:ok, _removal} <- Store.remove_node(Repo, node.id),
          {:ok, _job} <- Sixnet.Overlay.HeadRemovalWorker.enqueue(node.id) do
-      :ok = Connections.node_revoked(node.id)
+      :ok = AfterCommit.run(fn -> Connections.node_revoked(node.id) end)
       {:ok, node}
     end
   end

@@ -12,6 +12,7 @@ defmodule Sixnet.Overlay.ReachRefusalSweeper do
 
   import Ecto.Query
 
+  alias Sixnet.AfterCommit
   alias Sixnet.Overlay.ReachRefusal
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Repo
@@ -31,14 +32,22 @@ defmodule Sixnet.Overlay.ReachRefusalSweeper do
   def sweep(now \\ DateTime.utc_now()) do
     cutoff = DateTime.add(now, -@retention_days, :day)
 
-    {deleted, organizations} =
-      Repo.delete_all(
-        from(r in ReachRefusal, where: r.inserted_at < ^cutoff, select: r.organization_id)
-      )
+    {:ok, deleted} =
+      AfterCommit.transact(fn ->
+        {deleted, organizations} =
+          Repo.delete_all(
+            from(r in ReachRefusal, where: r.inserted_at < ^cutoff, select: r.organization_id)
+          )
 
-    # Once a day, so every organization that lost a row hears it, whether or
-    # not a whole edge went.
-    organizations |> Enum.uniq() |> Enum.each(&ResourceChanges.refusals_changed/1)
+        # Once a day, so every organization that lost a row hears it, whether or
+        # not a whole edge went.
+        organizations
+        |> Enum.uniq()
+        |> Enum.each(&ResourceChanges.announce(&1, "reach_refusals", nil))
+
+        {:ok, deleted}
+      end)
+
     Logger.info("reach refusal sweep: deleted #{deleted} row(s) recorded before #{cutoff}")
     {:ok, %{deleted: deleted}}
   end
