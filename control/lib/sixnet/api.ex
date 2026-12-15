@@ -129,7 +129,7 @@ defmodule Sixnet.Api do
   @doc "Creates the person with this id, or changes their label."
   @spec put_person(Tenant.t(), term(), map()) :: {:ok, Subject.t()} | error()
   def put_person(%Tenant{} = tenant, id, attrs) do
-    with {:ok, id} <- Lookup.uuid(id), :ok <- free_or_own(tenant, id, "user") do
+    with {:ok, id} <- Lookup.uuid(id) do
       Subjects.put(%{id: id, kind: "user", label: attrs["label"], tenant_id: tenant.id})
     end
   end
@@ -181,8 +181,7 @@ defmodule Sixnet.Api do
   def put_subject(%Tenant{} = tenant, network_id, id, attrs) do
     with {:ok, network} <- get_network(tenant, network_id),
          {:ok, id} <- Lookup.uuid(id),
-         {:ok, kind} <- network_kind(attrs["kind"]),
-         :ok <- free_or_own(tenant, id, kind, network.id) do
+         {:ok, kind} <- network_kind(attrs["kind"]) do
       Subjects.put(%{
         id: id,
         kind: kind,
@@ -327,21 +326,6 @@ defmodule Sixnet.Api do
       {:ok, subject}
     else
       _missing -> {:error, :not_found}
-    end
-  end
-
-  # An id is free, or already this tenant's subject of the same kind (and
-  # network). Anything else is `:not_found`: the id is someone else's.
-  defp free_or_own(tenant, id, kind, network_id \\ nil) do
-    case Repo.get(Subject, id) do
-      nil ->
-        :ok
-
-      %Subject{tenant_id: tid, kind: ^kind, organization_id: ^network_id} when tid == tenant.id ->
-        :ok
-
-      %Subject{} ->
-        {:error, :not_found}
     end
   end
 
