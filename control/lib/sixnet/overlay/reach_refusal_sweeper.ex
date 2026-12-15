@@ -38,7 +38,10 @@ defmodule Sixnet.Overlay.ReachRefusalSweeper do
 
     # Once a day, so every organization that lost a row hears it, whether or
     # not a whole edge went.
-    organizations |> Enum.uniq() |> Enum.each(&ResourceChanges.refusals_changed/1)
+    organizations
+    |> Enum.uniq()
+    |> Enum.each(&ResourceChanges.announce(&1, "reach_refusals", nil))
+
     Logger.info("reach refusal sweep: deleted #{deleted} row(s) recorded before #{cutoff}")
     {:ok, %{deleted: deleted}}
   end

@@ -110,7 +110,7 @@ defmodule Sixnet.Overlay.Refusals do
 
     AfterCommit.transact(fn ->
       with {:ok, recorded} <- insert_each(rows) do
-        Enum.each(changed, &ResourceChanges.refusals_changed/1)
+        Enum.each(changed, &ResourceChanges.announce(&1, "reach_refusals", nil))
         {:ok, recorded}
       end
     end)
@@ -474,7 +474,7 @@ defmodule Sixnet.Overlay.Refusals do
         ]
       )
 
-      ResourceChanges.refusals_changed(viewer.organization.id)
+      ResourceChanges.announce(viewer.organization.id, "reach_refusals", refusal.id)
     end
   end
 
@@ -493,7 +493,7 @@ defmodule Sixnet.Overlay.Refusals do
         )
       )
 
-      ResourceChanges.refusals_changed(viewer.organization.id)
+      ResourceChanges.announce(viewer.organization.id, "reach_refusals", refusal.id)
     end
   end
 

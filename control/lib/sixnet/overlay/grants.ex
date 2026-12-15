@@ -929,7 +929,7 @@ defmodule Sixnet.Overlay.Grants do
                [organization_id: org_id] ++ Keyword.take(opts, [:causation_id])
              ),
            {:ok, _renders} <- RenderWorker.enqueue([grant.node_id]) do
-        ResourceChanges.announce(org_id, "node_grants")
+        ResourceChanges.announce(org_id, "node_grants", grant.node_id)
         ResourceChanges.refusals_changed(org_id)
         {:ok, {appended, grant}}
       end
