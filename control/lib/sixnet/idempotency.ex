@@ -3,8 +3,8 @@ defmodule Sixnet.Idempotency do
   Runs a tenant's call once per key, and answers a repeat with the first
   answer.
 
-  A key is spent by a call that took effect. One that was refused changed
-  nothing, so its key stays free and the same call may be sent again.
+  A key is spent by a call that took effect. One that was refused leaves
+  nothing in force, so its key stays free and the same call may be sent again.
 
   ## `:atomic`
 
@@ -14,12 +14,16 @@ defmodule Sixnet.Idempotency do
 
   ## `:claimed`
 
-  Some calls cannot run inside a transaction, because they ask the head for a
-  key part way through. They commit a claim on the key first, run, and then
-  write the answer. If the process dies in between, whether the call took
-  effect is not known, so a retry is `:in_progress` until the claim is
-  five minutes old, and then runs again. Use it only where running
-  twice is safe: an enrolment nobody received expires unused.
+  Some calls cannot run inside a transaction. An enrolment asks the head for a
+  key part way through; a node's revocation lets go of its locks and starts
+  again when the networks it must lock have changed. They commit a claim on the
+  key first, run, and then write the answer. If the process dies in between,
+  whether the call took effect is not known, so a retry is `:in_progress` until
+  the claim is five minutes old, and then runs again.
+
+  Use it only where running twice is safe, whether the first run died or was
+  refused: an enrolment nobody received expires unused and one that failed ends
+  what it began, and a revoked node is answered as it is.
 
   Keys are kept for seven days (`Sixnet.Idempotency.PruneWorker`).
   """

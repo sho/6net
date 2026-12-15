@@ -7,7 +7,7 @@ defmodule SixnetWeb.Api.RosterController do
   is safe. An id the tenant does not own answers 404, as an unknown one does.
   """
 
-  use SixnetWeb.Api.Reply, claimed: [:enroll_machine, :enroll_person]
+  use SixnetWeb.Api.Reply, claimed: [:enroll_machine, :enroll_person, :revoke_node]
 
   alias Sixnet.Api
 

@@ -10,8 +10,9 @@ defmodule SixnetWeb.Api.Reply do
 
       use SixnetWeb.Api.Reply
 
-  `claimed:` names the actions that cannot share a transaction with their key,
-  because they call the head part way through.
+  `claimed:` names the actions that cannot share a transaction with their key:
+  an enrolment calls the head part way through, and a revocation starts again
+  when the networks it must lock have changed.
   """
 
   import Plug.Conn

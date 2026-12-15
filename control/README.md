@@ -139,9 +139,10 @@ days.
 
 - The same key with a different call or actor is 422 `idempotency_key_reused`.
 - 409 `idempotency_key_in_use` means the first is still running: send it again
-  later. If the service died during an enrolment this lasts up to five minutes,
-  and the enrolment then runs again.
-- A call that was refused does not spend its key.
+  later. If the service died during an enrolment or a node's revocation this
+  lasts up to five minutes, and the call then runs again.
+- A call that was refused does not spend its key. Nothing it began is left
+  open, so it can be sent again with the same key.
 
 ### Events
 
