@@ -221,8 +221,9 @@ defmodule Sixnet.Api do
 
   A machine that already has a live node is
   `{:error, {:machine_has_live_node, %{node_ids: ids}}}` unless `"replace"`
-  is true, which revokes those nodes first. Each call mints a new key; one
-  that is never used expires.
+  is true, which revokes those nodes once the new key is minted: an enrolment
+  that fails leaves them as they were. Each call mints a new key; one that is
+  never used expires.
   """
   @spec enroll_machine(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | error()

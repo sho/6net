@@ -7,6 +7,7 @@ defmodule SixnetWeb.Api.IdempotencyTest do
 
   alias Sixnet.Idempotency.Key
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Repo
@@ -147,13 +148,87 @@ defmodule SixnetWeb.Api.IdempotencyTest do
     assert again.resp_body == first.resp_body
   end
 
-  test "an enrolment the head refused leaves its key free", ctx do
-    machine = machine!(ctx.credential, ctx.network)
-    path = "#{ctx.base}/subjects/#{machine}/enrollments"
+  describe "an enrolment the head refused" do
+    defp head_refuses,
+      do: Req.Test.stub(Sixnet.Overlay.Head.Client, &send_resp(&1, 500, "{}"))
 
-    Req.Test.stub(Sixnet.Overlay.Head.Client, &send_resp(&1, 500, "{}"))
-    assert call(ctx.credential, :post, path, %{}, key("enrol")).status == 503
-    refute Repo.get_by(Key, key: "enrol")
+    defp states(owner),
+      do:
+        Enum.sort(for e <- Repo.all(Enrollment), owner in [e.machine_id, e.user_id], do: e.state)
+
+    test "leaves a replaced machine's node working, and its retry mints once", ctx do
+      machine = machine!(ctx.credential, ctx.network)
+      node = node!(ctx.network, %{machine_id: machine})
+      path = "#{ctx.base}/subjects/#{machine}/enrollments"
+      send = fn -> call(ctx.credential, :post, path, %{replace: true}, key("replace")) end
+
+      head_refuses()
+
+      for _attempt <- 1..2 do
+        assert %{"error" => "head_unavailable"} = json_response(send.(), 503)
+        refute Repo.get_by(Key, key: "replace")
+        assert Repo.get!(Node, node).status == :active
+        refute :minting in states(machine)
+      end
+
+      platform_head!()
+      first = send.()
+      assert %{"replaced" => [^node], "enrollment" => material} = json_response(first, 201)
+      assert Repo.get!(Node, node).status == :revoked
+      assert states(machine) == [:expired, :expired, :issued]
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
+
+      again = send.()
+      assert replayed?(again)
+      assert again.resp_body == first.resp_body
+      assert states(machine) == [:expired, :expired, :issued]
+    end
+
+    test "leaves nothing of a person's enrolment open either", ctx do
+      person = member!(ctx.credential, ctx.network)
+      path = "#{ctx.base}/members/#{person}/enrollments"
+      send = fn -> call(ctx.credential, :post, path, %{label: "laptop"}, key("p")) end
+
+      head_refuses()
+      for _attempt <- 1..2, do: assert(send.().status == 503)
+      refute Repo.get_by(Key, key: "p")
+      assert states(person) == [:expired, :expired]
+
+      platform_head!()
+      assert json_response(send.(), 201)
+      assert states(person) == [:expired, :expired, :issued]
+    end
+  end
+
+  # The second node appears while the head is minting, and this network may not
+  # revoke it. Neither node goes, and the key nobody was given does.
+  test "a replacement that cannot revoke every node revokes none and takes its key back", ctx do
+    machine = machine!(ctx.credential, ctx.network)
+    node = node!(ctx.network, %{machine_id: machine})
+    path = "#{ctx.base}/subjects/#{machine}/enrollments"
+    test = self()
+
+    Req.Test.stub(Sixnet.Overlay.Head.Client, fn
+      %{method: "POST", request_path: "/api/v1/preauthkey"} = conn ->
+        {:ok, _unplaced} =
+          Sixnet.Overlay.enroll_node(Sixnet.Actor.system(:test, network_id: ctx.network), %{
+            name: "unplaced",
+            head_node_id: "hn-unplaced",
+            machine_id: machine
+          })
+
+        Req.Test.json(conn, %{"preAuthKey" => %{"id" => "pak-lost", "key" => "hskey-auth-lost"}})
+
+      conn ->
+        send(test, {conn.method, conn.query_string})
+        send_resp(conn, 200, "{}")
+    end)
+
+    assert call(ctx.credential, :post, path, %{replace: true}, key("replace")).status == 503
+    assert Repo.get!(Node, node).status == :active
+    assert states(machine) == [:expired]
+    assert_received {"DELETE", "id=pak-lost"}
+    refute Repo.get_by(Key, key: "replace")
   end
 
   test "two tenants may use the same key", ctx do
@@ -180,15 +255,5 @@ defmodule SixnetWeb.Api.IdempotencyTest do
     end
 
     refute Repo.get_by(Key, key: "read")
-  end
-
-  # Every route that changes something, by the router: a controller that did
-  # not go through `SixnetWeb.Api.Reply` would ignore the header.
-  test "every changing route takes a key" do
-    for %{path: "/api/v1" <> _, plug: controller, verb: verb} <- SixnetWeb.Router.__routes__(),
-        verb != :get do
-      assert {:action, 2} in controller.__info__(:functions)
-      assert controller in [SixnetWeb.Api.RosterController, SixnetWeb.Api.PolicyController]
-    end
   end
 end

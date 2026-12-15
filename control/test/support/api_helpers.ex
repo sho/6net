@@ -80,6 +80,12 @@ defmodule SixnetWeb.ApiHelpers do
 
   @doc "The platform's gateway, and a head that mints a new key for every enrolment."
   def platform! do
+    platform_head!()
+    gateway_fixture(platform_scope(overlay_scope_fixture()))
+  end
+
+  @doc "A head that mints a new key for every enrolment."
+  def platform_head! do
     Req.Test.stub(Client, fn
       %{request_path: "/api/v1/preauthkey"} = conn ->
         ordinal = System.unique_integer([:positive, :monotonic])
@@ -89,8 +95,6 @@ defmodule SixnetWeb.ApiHelpers do
       conn ->
         send_resp(conn, 200, "{}")
     end)
-
-    gateway_fixture(platform_scope(overlay_scope_fixture()))
   end
 
   @doc "Places the gateway in the network, which its first enrolment does."

@@ -29,8 +29,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
     * a crash between the append and the call leaves a `minting` enrollment
       with no key id, which `Sixnet.Overlay.EnrollmentSweeper` ends;
-    * a head that refuses leaves the same row, for the same sweeper, and the
-      caller gets `{:error, :head_unavailable}`;
+    * a head that refuses a runtime's mint leaves the same row, for the same
+      sweeper or the runtime's next mint. A machine's or a person's is ended
+      before the caller hears (`abandon/3`). Either way the caller gets
+      `{:error, :head_unavailable}`;
     * an enrollment that ENDED while the call was in flight — the sweeper
       reaching it first — fails the guard, and the key that was nevertheless
       minted is withdrawn on the way out rather than left to its own
@@ -349,7 +351,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   def create_for_machine(%Actor{} = actor, %Subject{kind: "machine", id: machine_id}) do
     subject = %{machine_id: machine_id}
 
-    with :ok <- NodeSubject.in_organization(actor, subject), do: mint_and_issue(actor, subject)
+    with :ok <- NodeSubject.in_organization(actor, subject), do: mint_or_abandon(actor, subject)
   end
 
   @doc """
@@ -377,7 +379,57 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       when is_binary(machine_label) do
     subject = %{user_id: user_id, machine_label: machine_label}
 
-    with :ok <- NodeSubject.in_organization(actor, subject), do: mint_and_issue(actor, subject)
+    with :ok <- NodeSubject.in_organization(actor, subject), do: mint_or_abandon(actor, subject)
+  end
+
+  # For a machine or a person. Their next mint supersedes nothing, so one that
+  # fails ends its own enrollment: a caller that tries again would otherwise
+  # leave another `minting` beside it each time. A runtime's next mint ends
+  # whatever it finds (`supersede_live/2`).
+  defp mint_or_abandon(%Actor{} = actor, subject) do
+    with {:ok, %{enrollment: enrollment} = begun} <- begin(actor, subject),
+         {:error, reason} <- finish(actor, begun) do
+      :ok = abandon(actor, enrollment, "the mint failed")
+      {:error, reason}
+    end
+  end
+
+  @doc """
+  Ends an enrollment whose secrets nobody was given, and withdraws its key if
+  it has one. One that has moved on or is gone is left alone, and one that
+  cannot be ended is left to `Sixnet.Overlay.EnrollmentSweeper`. Always `:ok`:
+  the caller has a refusal to give already.
+  """
+  @spec abandon(Actor.t(), Enrollment.t(), String.t()) :: :ok
+  def abandon(%Actor{} = actor, %Enrollment{id: id, organization_id: org_id}, reason) do
+    false = Repo.in_transaction?()
+
+    AfterCommit.transact(fn ->
+      with :ok <-
+             Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo, organization_id: org_id),
+           %Enrollment{state: state} = open when state in [:minting, :issued] <-
+             Repo.get(Enrollment, id) do
+        Enrollments.expire(actor, open, reason)
+      else
+        {:error, reason} -> {:error, reason}
+        _gone_or_moved_on -> {:error, :moved_on}
+      end
+    end)
+    |> case do
+      {:ok, %Enrollment{preauth_key_id: key_id}} ->
+        withdraw(key_id)
+
+      {:error, :moved_on} ->
+        :ok
+
+      {:error, refusal} ->
+        Logger.warning(
+          "overlay enrollment could not be abandoned - " <>
+            "enrollment_id: #{id}, refusal: #{inspect(refusal)}"
+        )
+
+        :ok
+    end
   end
 
   # The three steps both doors share, and the one place either of them produces
