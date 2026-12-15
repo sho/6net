@@ -41,27 +41,7 @@ defmodule SixnetWeb.Api.DeviceMembershipTest do
   defp register_laptop!(ctx, network) do
     path = "/networks/#{network}/members/#{ctx.ada}/enrollments"
     %{"enrollment" => material} = call!(ctx.credential, :post, path, 201, %{label: "laptop"})
-    "hskey-auth-" <> ordinal = material["preauth_key"]
-
-    registration = %{
-      preauth_key_id: "pak-" <> ordinal,
-      node_key: "nodekey:#{ordinal}",
-      machine_key: "mkey:#{ordinal}",
-      head_node_id: "hn-#{ordinal}"
-    }
-
-    %{"node_id" => node} = as_head(:post, "/register", registration)
-    %{id: node, head_node_id: registration.head_node_id}
-  end
-
-  defp as_head(method, path, body \\ %{}) do
-    secret = Application.get_env(:sixnet, Sixnet.Overlay)[:head_shared_secret]
-
-    build_conn()
-    |> put_req_header("authorization", "Bearer " <> secret)
-    |> put_req_header("content-type", "application/json")
-    |> dispatch(@endpoint, method, "/overlay/head" <> path, Jason.encode!(body))
-    |> json_response(200)
+    register!(material)
   end
 
   defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)

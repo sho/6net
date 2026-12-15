@@ -65,6 +65,44 @@ Settings for the pieces it talks to:
 | `LOGIN_ORIGIN` | Where a node is sent to sign in |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
+## The gateway
+
+A new installation has no gateway, and until it has one every enrolment is
+409 `no_gateway`. Do this once, after `bin/migrate`, with the service and the
+head running. The command needs the same settings as the service, so run it in
+the service's container. The path is inside that container; choose a directory
+that is not kept in an image or a backup.
+
+1. Mint the key the gateway joins with:
+
+       bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/tmp/gateway.env")'
+
+2. Start the gateway within ten minutes with that file as its environment
+   (`docker run --env-file`). It holds `OVERLAY_ENROLLMENT_ID`,
+   `OVERLAY_PREAUTH_KEY` and `OVERLAY_NONCE`, and names the head to join in a
+   comment.
+3. When the gateway has joined, run the same command again. It gives the
+   gateway its address and listener, and prints its node id and address.
+4. Delete the file, and any copy made for the gateway's host.
+
+**The file is a secret.** Whoever has it before the gateway joins can join in
+its place. It is made so that only the user the service runs as can read it,
+and nothing in it is printed or logged. To copy it out, keep it out of the
+terminal and of other users' reach:
+
+    (umask 077; docker exec CONTAINER cat /tmp/gateway.env > gateway.env)
+
+The command does whichever step is due, so it is safe to run again:
+
+- If it fails, it exits with an error, leaves no file, and can be run again.
+- If the file is there and no gateway has joined, it refuses, so that it does
+  not lose a key in use. If the key has expired, delete the file and run it
+  again.
+- Once the gateway is in place it says so and changes nothing.
+
+There is no more to do for other networks: each is given the gateway with its
+first enrolment.
+
 ## The control API
 
 A client is a tenant. Make one, and note the credential it prints, which is

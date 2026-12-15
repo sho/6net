@@ -97,6 +97,33 @@ defmodule SixnetWeb.ApiHelpers do
     end)
   end
 
+  @doc "One call from the head, which must answer 200, as its decoded body."
+  def as_head(method, path, body \\ %{}) do
+    secret = Application.get_env(:sixnet, Sixnet.Overlay)[:head_shared_secret]
+
+    build_conn()
+    |> put_req_header("authorization", "Bearer " <> secret)
+    |> put_req_header("content-type", "application/json")
+    |> dispatch(@endpoint, method, "/overlay/head" <> path, Jason.encode!(body))
+    |> json_response(200)
+  end
+
+  @doc """
+  The head of `platform_head!/0` reports the node that joined with this
+  material. What the registration queued is left queued.
+  """
+  def register!(%{"preauth_key" => "hskey-auth-" <> ordinal}) do
+    registration = %{
+      preauth_key_id: "pak-" <> ordinal,
+      node_key: "nodekey:#{ordinal}",
+      machine_key: "mkey:#{ordinal}",
+      head_node_id: "hn-#{ordinal}"
+    }
+
+    %{"node_id" => node} = as_head(:post, "/register", registration)
+    %{id: node, head_node_id: registration.head_node_id}
+  end
+
   @doc "Places the gateway in the network, which its first enrolment does."
   def place_gateway!(credential, network) do
     machine = machine!(credential, network)

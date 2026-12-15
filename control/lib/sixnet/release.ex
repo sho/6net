@@ -3,6 +3,7 @@ defmodule Sixnet.Release do
   Used for executing DB release tasks when run in production without Mix
   installed.
   """
+  alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
@@ -65,6 +66,78 @@ defmodule Sixnet.Release do
 
       {:error, changeset} ->
         raise "The limit was not changed: #{inspect(changeset.errors)}"
+    end
+  end
+
+  @doc """
+  Stands up the platform's gateway. Until it has one, every enrolment is
+  refused `no_gateway`. Run it, start the gateway with the file it writes, and
+  run it again once the gateway has joined:
+
+      bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/run/gateway.env")'
+
+  It does the next step that is due, so it can be run again after a failure and
+  does nothing once the gateway is in place. The key goes to the file, which
+  only its owner can read, and is never printed. `README.md` has the whole
+  procedure; `Sixnet.Overlay.GatewayBootstrap` says what each step does.
+  """
+  def bootstrap_gateway(path) when is_binary(path) do
+    case with_services(fn -> GatewayBootstrap.run(path) end) do
+      {:ok, {:minted, %{enrollment_id: id, expires_at: expires_at}}} ->
+        IO.puts("""
+        wrote #{path} (enrollment #{id})
+        Start the gateway with it before #{DateTime.to_iso8601(expires_at)}, then run this again.
+        """)
+
+      {:ok, {:placed, %{node_id: id, address: address}}} ->
+        IO.puts("""
+        gateway placed: node #{id}, address #{address}
+        Delete the file it joined with. Networks get the gateway with their first enrolment.
+        """)
+
+      {:ok, {:already_placed, %{node_id: id, address: address}}} ->
+        IO.puts("gateway already in place: node #{id}, address #{address}. Nothing was changed.")
+
+      {:error, :file_exists} ->
+        raise "#{path} exists and no gateway has joined. If its key is still good, start the " <>
+                "gateway with it and run this again. If not, delete the file first."
+
+      {:error, reason} ->
+        raise "The gateway was not bootstrapped: #{inspect(reason)}"
+    end
+  end
+
+  # What the network's writers need and no more: nothing listens, and jobs are
+  # only queued, for the running service to do. On a service that is already
+  # running, its own are used.
+  defp with_services(fun) do
+    if Process.whereis(Sixnet.Supervisor) do
+      fun.()
+    else
+      load_app()
+
+      for app <- Application.spec(@app, :applications),
+          do: {:ok, _started} = Application.ensure_all_started(app)
+
+      oban =
+        @app
+        |> Application.fetch_env!(Oban)
+        |> Keyword.merge(queues: false, plugins: false, peer: false)
+
+      children = [
+        Sixnet.Vault,
+        {Repo, pool_size: 2},
+        {Phoenix.PubSub, name: Sixnet.PubSub},
+        {Oban, oban}
+      ]
+
+      {:ok, supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
+
+      try do
+        fun.()
+      after
+        Supervisor.stop(supervisor)
+      end
     end
   end
 

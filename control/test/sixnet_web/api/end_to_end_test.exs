@@ -50,16 +50,6 @@ defmodule SixnetWeb.Api.EndToEndTest do
     key
   end
 
-  defp as_head(method, path, body \\ %{}) do
-    secret = Application.get_env(:sixnet, Sixnet.Overlay)[:head_shared_secret]
-
-    build_conn()
-    |> put_req_header("authorization", "Bearer " <> secret)
-    |> put_req_header("content-type", "application/json")
-    |> dispatch(@endpoint, method, "/overlay/head" <> path, Jason.encode!(body))
-    |> json_response(200)
-  end
-
   defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
 
   # The ports `to` is open on for `from`, in the document the head enforces,
