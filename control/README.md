@@ -153,9 +153,16 @@ to 500 (100 if absent). `wait` holds the call for up to 30 seconds when there
 is nothing yet.
 
 An event names a `network_id`, a `resource` (`nodes`, `services`, `reach`,
-`refusals` or `exit`) and the `record_id` that changed, where it is one record.
-It does not say what the record became: read that. A node's last-seen time,
-and the client's own changes to networks, people and subjects, are not events.
+`refusals`, `exit` or `traffic`) and the `record_id` that changed, where it is
+one record. It does not say what the record became: read that.
+
+`traffic` means new byte counts were kept for the network, and `GET /traffic`
+now answers with them. Counts are kept once a minute while nodes report any, so
+a busy network has about one such event a minute. It names no record: ask for
+the nodes you are showing.
+
+A node's last-seen time, and the client's own changes to networks, people and
+subjects, are not events.
 
 410 `unknown_cursor` means the database was restored to before that cursor.
 Read everything again, and start from 0.

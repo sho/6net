@@ -453,47 +453,41 @@ defmodule Sixnet.Overlay.Refusals do
   @doc "Stops listing this refusal's edge to the viewer. Idempotent."
   @spec mute(viewer(), String.t()) :: :ok | {:error, :not_found | :machine_gone}
   def mute(viewer, refusal_id) do
-    with {:ok, edge, %{refusal: refusal}} <- visible_edge(viewer, refusal_id) do
-      Repo.insert!(
-        %ReachRefusalMute{
-          user_id: viewer.user.id,
-          organization_id: viewer.organization.id,
-          source_node_id: edge.source_node_id,
-          destination_node_id: edge.destination_node_id,
-          protocol: refusal.protocol,
-          port: edge.port
-        },
+    change_mute(viewer, refusal_id, fn muted ->
+      Repo.insert!(struct!(ReachRefusalMute, muted),
         on_conflict: :nothing,
-        conflict_target: [
-          :user_id,
-          :organization_id,
-          :source_node_id,
-          :destination_node_id,
-          :protocol,
-          :port
-        ]
+        conflict_target: Map.keys(muted)
       )
-
-      ResourceChanges.announce(viewer.organization.id, "reach_refusals", refusal.id)
-    end
+    end)
   end
 
   @doc "Lists this refusal's edge to the viewer again. Idempotent."
   @spec unmute(viewer(), String.t()) :: :ok | {:error, :not_found | :machine_gone}
   def unmute(viewer, refusal_id) do
-    with {:ok, edge, %{refusal: refusal}} <- visible_edge(viewer, refusal_id) do
-      Repo.delete_all(
-        from(mute in ReachRefusalMute,
-          where: mute.user_id == ^viewer.user.id,
-          where: mute.organization_id == ^viewer.organization.id,
-          where: mute.source_node_id == ^edge.source_node_id,
-          where: mute.destination_node_id == ^edge.destination_node_id,
-          where: mute.protocol == ^refusal.protocol,
-          where: mute.port == ^edge.port
-        )
-      )
+    change_mute(viewer, refusal_id, fn muted ->
+      Repo.delete_all(where(ReachRefusalMute, ^Map.to_list(muted)))
+    end)
+  end
 
-      ResourceChanges.announce(viewer.organization.id, "reach_refusals", refusal.id)
+  # The change and its event commit together.
+  defp change_mute(viewer, refusal_id, change) do
+    with {:ok, edge, %{refusal: refusal}} <- visible_edge(viewer, refusal_id) do
+      muted = %{
+        user_id: viewer.user.id,
+        organization_id: viewer.organization.id,
+        source_node_id: edge.source_node_id,
+        destination_node_id: edge.destination_node_id,
+        protocol: refusal.protocol,
+        port: edge.port
+      }
+
+      {:ok, :ok} =
+        AfterCommit.transact(fn ->
+          change.(muted)
+          {:ok, ResourceChanges.announce(viewer.organization.id, "reach_refusals", refusal.id)}
+        end)
+
+      :ok
     end
   end
 

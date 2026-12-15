@@ -25,7 +25,8 @@ defmodule Sixnet.Overlay.ResourceChanges do
     "node_services" => "services",
     "reach_grants" => "reach",
     "org_egress" => "exit",
-    "reach_refusals" => "refusals"
+    "reach_refusals" => "refusals",
+    "overlay_traffic" => "traffic"
   }
 
   @doc "Overlay tables whose changes invalidate a consumer's machine list."

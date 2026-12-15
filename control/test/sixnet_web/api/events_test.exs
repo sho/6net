@@ -8,6 +8,8 @@ defmodule SixnetWeb.Api.EventsTest do
 
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.Traffic
+  alias Sixnet.Overlay.Traffic.Live
   alias Sixnet.Repo
 
   setup do
@@ -122,6 +124,47 @@ defmodule SixnetWeb.Api.EventsTest do
     mute = "#{base}/refusals/#{refusal.id}/mute"
     {_reply, events} = after_this.(fn -> call!(one, :put, mute, 200, %{}, acting(person)) end)
     assert events == [{"refusals", refusal.id}]
+  end
+
+  test "a traffic summary is an event of the network's own tenant, once it is kept", ctx do
+    %{one: one, two: two, network: network} = ctx
+    place_gateway!(one, network)
+    [from, to] = for _node <- 1..2, do: machine_node!(one, network)
+    machine_node!(two, ctx.other_network)
+    traffic_live!(network)
+    traffic_live!(ctx.other_network)
+    {_seen, cursor} = catch_up(one, 0, 500)
+    {_seen, other_cursor} = catch_up(two, 0, 500)
+
+    grant = Repo.get_by!(NodeGrant, node_id: to, organization_id: network)
+    address = grant |> Repo.preload(:organization) |> grant_address_string()
+    traffic = "/networks/#{network}/traffic?machine=#{from}&window=1h&top=5"
+
+    report = fn rx, tx ->
+      second = System.os_time(:second) - 5
+      peer = %{peer: address, from: second, rx: [rx], tx: [tx], last_handshake: nil}
+      covered = [{second, second}]
+      batch = %{peers: [peer], covered: covered, dropped_from: nil, dropped_to: nil}
+      {:ok, %{accepted: 1}} = Traffic.record(Repo.get!(Node, from), batch)
+    end
+
+    # Held in memory until its minute is written.
+    report.(123, 987)
+    assert {[], ^cursor} = catch_up(one, cursor, 100)
+
+    :ok = Live.flush(network)
+    assert {[event], last} = catch_up(one, cursor, 100)
+
+    assert %{"network_id" => ^network, "resource" => "traffic", "record_id" => nil} = event
+
+    assert %{"totals" => %{"in_bytes" => 123, "out_bytes" => 987}} =
+             call!(one, :get, traffic, 200)
+
+    # Nothing more to write is nothing more to hear about.
+    :ok = Live.flush(network)
+    assert {[], ^last} = catch_up(one, last, 100)
+    assert {[], ^other_cursor} = catch_up(two, other_cursor, 100)
+    call!(two, :get, traffic, 404)
   end
 
   test "a replayed call adds no event", ctx do
