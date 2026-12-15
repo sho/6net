@@ -334,7 +334,7 @@ defmodule Sixnet.Overlay.Nodes do
          :ok <- deactivate_grants(actor, cascadable, "the node was revoked: #{reason}"),
          {:ok, _removal} <- Store.remove_node(Repo, node.id),
          {:ok, _job} <- Sixnet.Overlay.HeadRemovalWorker.enqueue(node.id) do
-      :ok = Connections.node_revoked(node.id)
+      :ok = AfterCommit.run(fn -> Connections.node_revoked(node.id) end)
       {:ok, node}
     end
   end

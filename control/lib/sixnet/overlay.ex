@@ -243,6 +243,8 @@ defmodule Sixnet.Overlay do
   no tenant answers nothing.
   """
 
+  require Logger
+
   alias Sixnet.Access
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Subject
@@ -1899,16 +1901,13 @@ defmodule Sixnet.Overlay do
          {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, machine} <- enrolment_machine(actor, subject),
          :ok <- replaceable(machine, organization, replace?),
-         {:ok, minted} <- create_enrollment_for_machine(actor, machine) do
-      case replace_live_nodes(actor, machine, organization, replace?, reason) do
-        {:ok, replaced} ->
-          material = join_material(minted, gateway)
-          {:ok, %{machine: machine, enrollment: material, replaced: replaced}}
-
-        {:error, reason} ->
-          :ok = EnrollmentFlow.abandon(actor, minted.enrollment, "its replacement failed")
-          {:error, reason}
-      end
+         {:ok, minted} <- create_enrollment_for_machine(actor, machine),
+         {:ok, replaced} <-
+           replace_or_abandon(actor, minted, fn ->
+             replace_live_nodes(actor, machine, organization, replace?, reason)
+           end) do
+      material = join_material(minted, gateway)
+      {:ok, %{machine: machine, enrollment: material, replaced: replaced}}
     end
   end
 
@@ -1932,7 +1931,7 @@ defmodule Sixnet.Overlay do
   succeeded are the nodes that were active before it revoked. A second run of
   the installer re-enrolls the same machine and replaces the node the first
   run joined; a mint that fails leaves that node, and the working install, on
-  the network.
+  the network. A replacement that fails ends the new enrollment.
   """
   @spec enroll_for_share(Actor.t(), Subject.t()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | {:error, term()}
@@ -1949,7 +1948,10 @@ defmodule Sixnet.Overlay do
 
     with {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, minted} <- EnrollmentFlow.create_for_machine(actor, machine),
-         {:ok, replaced} <- replace_share_nodes(actor, earlier, organization) do
+         {:ok, replaced} <-
+           replace_or_abandon(actor, minted, fn ->
+             replace_share_nodes(actor, earlier, organization)
+           end) do
       {:ok, %{enrollment: join_material(minted, gateway), replaced: replaced}}
     end
   end
@@ -2127,6 +2129,37 @@ defmodule Sixnet.Overlay do
     Enum.find_value(nodes, :ok, fn node ->
       with :ok <- Nodes.revocable_in(node, organization), do: nil
     end)
+  end
+
+  # Replaces the nodes once their successor's enrollment is minted. If that is
+  # refused or raises, nobody is given the new key: its enrollment is ended and
+  # the failure is the caller's, as it was.
+  defp replace_or_abandon(actor, %{enrollment: enrollment}, replace) do
+    result =
+      try do
+        replace.()
+      catch
+        kind, reason ->
+          abandon_after_crash(actor, enrollment)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    with {:error, reason} <- result do
+      :ok = EnrollmentFlow.abandon(actor, enrollment, "its replacement failed")
+      {:error, reason}
+    end
+  end
+
+  # What broke the replacement, such as a lost database, can break this too. It
+  # must not hide the first failure; the sweeper ends what is left.
+  defp abandon_after_crash(actor, enrollment) do
+    EnrollmentFlow.abandon(actor, enrollment, "its replacement failed")
+  catch
+    kind, reason ->
+      Logger.error(
+        "overlay enrollment left open by a failed replacement - " <>
+          "enrollment_id: #{enrollment.id}, #{Exception.format_banner(kind, reason)}"
+      )
   end
 
   # Read again, after the mint: nobody holds the new key yet, so every node
