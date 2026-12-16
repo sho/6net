@@ -1,0 +1,142 @@
+package sixnet
+
+import (
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/supervise"
+)
+
+func fixture(t *testing.T) Enrollment {
+	s := httptest.NewTLSServer(nil)
+	defer s.Close()
+	return Enrollment{EnrollmentID: "enrollment", Nonce: "secret-nonce", PreauthKey: "secret-key", HeadURL: "https://head.example", ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339), GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, GatewayCA: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}))}
+}
+
+func TestEnrollmentEnvelopeAndTrustedOrigin(t *testing.T) {
+	e := fixture(t)
+	raw, _ := json.Marshal(e)
+	for _, wire := range []string{string(raw), `{"enrollment":` + string(raw) + `,"replaced":["other"]}`, `{"origin":"https://attacker.example",` + string(raw[1:])} {
+		if _, err := DecodeEnrollment(strings.NewReader(wire), ""); err == nil {
+			t.Error("accepted implicit origin")
+		}
+		got, err := DecodeEnrollment(strings.NewReader(wire), "https://control.example/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := e
+		want.Origin = "https://control.example"
+		if got != want {
+			t.Fatal("wrong enrollment or trusted origin")
+		}
+		c := Client{Dir: t.TempDir()}
+		if err := c.Stage(got); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(filepath.Join(c.Dir, "enrollment.json"))
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("unprotected state")
+		}
+		got.Nonce = "different"
+		if c.Stage(got) == nil {
+			t.Fatal("overwrote a staged identity")
+		}
+	}
+}
+
+func TestEnrollmentErrorsAreRedacted(t *testing.T) {
+	raw, _ := json.Marshal(fixture(t))
+	for _, wire := range []string{
+		`{"enrollment":{"nonce":"secret-nonce","gateway_port":"secret-key"}}`,
+		`{"enrollment":null,"nonce":"secret-nonce"}`,
+		string(raw) + `secret-key`,
+		strings.Replace(string(raw), "443", "98765432109876543210987654321", 1),
+		strings.Replace(string(raw), "fd06:6e7:0:1::1", "secret-nonce", 1),
+		strings.Repeat("secret-key", 8000),
+	} {
+		if _, err := DecodeEnrollment(strings.NewReader(wire), "https://control.example"); err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "987654") {
+			t.Fatalf("missing or unsafe error: %v", err)
+		}
+	}
+}
+
+func TestProductConfigIsolation(t *testing.T) {
+	p := DefaultProduct()
+	other := ProductConfig{Name: "gentility", Label: "ai.gentility.connector", StateDir: "/var/lib/gentility", LogDir: "/var/log/gentility", TunName: "gentility0", ServiceUser: "gentility", StateDirEnv: "GENTILITY_STATE_DIR", NetDebugEnv: "GENTILITY_NET_DEBUG"}
+	t.Setenv(other.StateDirEnv, "/other")
+	t.Setenv(p.StateDirEnv, "/network")
+	if p.UserDir() != "/network" || other.UserDir() != "/other" || p.TunName != "6net0" || p.NetDebugEnv != "SIXNET_NET_DEBUG" || p.Name != "6net" || p.StateDir != "/var/lib/6net" || p.LogDir != "/var/log/6net" {
+		t.Fatal("incorrect defaults")
+	}
+	for _, prod := range []ProductConfig{p, other} {
+		c := Client{Product: prod}
+		if c.store().Dir != prod.StateDir {
+			t.Error("wrong state directory")
+		}
+		unit := supervise.Unit{Product: prod, Label: prod.Label, StateDir: prod.StateDir, LogDir: prod.LogDir, BinaryPath: "/usr/local/bin/" + prod.Name}
+		text, err := supervise.RenderSystemd(unit)
+		if err != nil || !strings.Contains(text, "User="+prod.ServiceUser+"\n") || !strings.Contains(text, prod.LogDir) {
+			t.Fatalf("unit: %v %s", err, text)
+		}
+	}
+	for _, tc := range []struct{ goos, path string }{
+		{"linux", "etc/systemd/system/6net-connector.service"},
+		{"darwin", "Library/LaunchDaemons/io.6net.connector.plist"},
+	} {
+		root := t.TempDir()
+		path := filepath.Join(root, tc.path)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if (Service{Product: other}).checkOwner(tc.goos, root) == nil || (Service{}).checkOwner(tc.goos, root) != nil {
+			t.Fatal("host ownership guard")
+		}
+	}
+}
+
+func TestLeaveOnlyAfterConfirmation(t *testing.T) {
+	for _, result := range []string{"success", "refusal", "redirect", "malformed"} {
+		t.Run(result, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]string
+				if r.URL.Path != "/overlay/self/revoke" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&payload) != nil || len(payload) != 2 || payload["node_id"] != "device" || payload["credential"] != "secret" {
+					t.Error("unexpected revoke request")
+				}
+				switch result {
+				case "success":
+					w.Write([]byte(`{"status":"revoked"}`))
+				case "refusal":
+					http.Error(w, "secret", 401)
+				case "redirect":
+					http.Redirect(w, r, "/unsafe", 307)
+				case "malformed":
+					w.Write([]byte(`{"status":"revoked"} trailing`))
+				}
+			}))
+			defer s.Close()
+			c := Client{Dir: t.TempDir()}
+			if err := c.store().SaveNode(state.Node{Origin: s.URL, NodeID: "device", NodeCredential: "secret", HeadURL: "https://wrong.example"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(c.Dir, state.TSNetDir), 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := c.Leave(t.Context())
+			success := result == "success"
+			if (err == nil) != success || c.store().HoldsMachine() == success || (err != nil && strings.Contains(err.Error(), "secret")) {
+				t.Fatalf("wrong leave result %v", err)
+			}
+		})
+	}
+}
