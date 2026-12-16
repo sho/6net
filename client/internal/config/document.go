@@ -17,6 +17,7 @@ package config
 
 import (
 	"errors"
+	"net/netip"
 
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/state"
@@ -100,6 +101,9 @@ func (d *Document) Adopt(node *tsnode.Node, store *state.Store) error {
 	// Validate grants before writing state, and origin before any effect.
 	grants, err := tsnode.ParseGrants(d.Grants)
 	if err != nil {
+		return err
+	}
+	if _, err := tsnode.SourceFor(grants, netip.MustParseAddr(d.Gateway.Address)); err != nil {
 		return err
 	}
 	if d.Origin != "" {

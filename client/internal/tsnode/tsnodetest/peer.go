@@ -36,6 +36,17 @@ func PeerNode(t *testing.T, ctx context.Context) (*tsnode.Node, string, string) 
 
 // PeerNodeWithKey also returns a live observation of the tsnet public key.
 func PeerNodeWithKey(t *testing.T, ctx context.Context) (*tsnode.Node, string, string, func() key.NodePublic) {
+	return peerNode(t, ctx, nil, nil)
+}
+
+// GatewayNode delivers a live self address set and gateway DNS records.
+func GatewayNode(t *testing.T, ctx context.Context, addresses, gateways []string) *tsnode.Node {
+	t.Helper()
+	node, _, _, _ := peerNode(t, ctx, addresses, gateways)
+	return node
+}
+
+func peerNode(t *testing.T, ctx context.Context, addresses, gateways []string) (*tsnode.Node, string, string, func() key.NodePublic) {
 	t.Helper()
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
@@ -55,6 +66,17 @@ func PeerNodeWithKey(t *testing.T, ctx context.Context) (*tsnode.Node, string, s
 	response, err := control.MapResponse(&tailcfg.MapRequest{NodeKey: self.Self.PublicKey})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if addresses != nil {
+		response.Node.Addresses = nil
+		for _, addr := range addresses {
+			response.Node.Addresses = append(response.Node.Addresses, netip.PrefixFrom(netip.MustParseAddr(addr), 128))
+		}
+		response.Node.AllowedIPs = response.Node.Addresses
+		response.DNSConfig = &tailcfg.DNSConfig{}
+		for _, addr := range gateways {
+			response.DNSConfig.ExtraRecords = append(response.DNSConfig.ExtraRecords, tailcfg.DNSRecord{Name: "control.example", Type: "AAAA", Value: addr})
+		}
 	}
 	address := netip.MustParseAddr("fd06:6e7:0:1::b")
 	endpoint := netip.MustParseAddrPort("127.0.0.1:54321")

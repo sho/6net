@@ -425,3 +425,58 @@ func (n *Node) Close() {
 		closeEngine()
 	}
 }
+
+// GatewayCandidates discovers gateways and refreshes missing dial sources
+// from the same live map. DNS supplies addresses only, never trust material.
+func (n *Node) GatewayCandidates(ctx context.Context) ([]netip.Addr, error) {
+	nm, err := n.peerMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if nm == nil || !nm.SelfNode.Valid() {
+		return nil, errors.New("tsnode: no current network map")
+	}
+	sources := map[netip.Prefix]netip.Addr{}
+	seen := map[netip.Addr]bool{}
+	for _, p := range nm.SelfNode.Addresses().All() {
+		addr := p.Addr()
+		if org, err := OrgPrefix(addr); err == nil && p.IsSingleIP() {
+			sources[org] = addr
+			seen[addr] = true
+		}
+	}
+	var candidates []netip.Addr
+	for _, record := range nm.DNS.ExtraRecords {
+		if record.Type != "AAAA" {
+			continue
+		}
+		addr, err := netip.ParseAddr(record.Value)
+		if err != nil || seen[addr] {
+			continue
+		}
+		org, err := OrgPrefix(addr)
+		if err != nil || !sources[org].IsValid() {
+			continue
+		}
+		seen[addr] = true
+		candidates = append(candidates, addr)
+	}
+	slices.SortFunc(candidates, netip.Addr.Compare)
+
+	// A newly granted org can reach the head before the config channel.
+	// Bootstrap from the map just as AdoptAddresses does during first join.
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, dst := range candidates {
+		org, _ := OrgPrefix(dst)
+		if grant, err := SourceFor(n.grants, dst); err != nil || grant.Address != sources[org] {
+			grants := make([]Grant, 0, len(sources))
+			for _, src := range sources {
+				grants = append(grants, Grant{Address: src})
+			}
+			n.grants = grants
+			break
+		}
+	}
+	return candidates, nil
+}

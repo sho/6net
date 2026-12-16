@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -48,7 +49,7 @@ const (
 type Reporter struct {
 	BaseURL    string
 	Credential string
-	HTTP       *http.Client
+	HTTP       overlayhttp.Client
 
 	// Read is tsnode.Node.PeerCounters in the connector.
 	Read func(context.Context) ([]tsnode.PeerCounter, error)
@@ -213,7 +214,7 @@ func (r *Reporter) send(ctx context.Context, batch Batch, body []byte) outcome {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return outcome{batch: batch, err: fmt.Errorf("posting to %s: %w", r.BaseURL+Path, err)}
+		return outcome{batch: batch, err: fmt.Errorf("posting: %w", err)}
 	}
 	defer func() {
 		// Read to the end, so the connection carries the next send.

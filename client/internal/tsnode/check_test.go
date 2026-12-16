@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -138,5 +139,33 @@ func TestStatusDoesNotReadPrivatePeerMap(t *testing.T) {
 	}
 	if reads != 1 {
 		t.Fatalf("diagnostic status read private peer map %d times, want 1", reads)
+	}
+}
+
+func TestGatewayCandidatesRefreshLiveSources(t *testing.T) {
+	self := &tailcfg.Node{Addresses: []netip.Prefix{
+		netip.MustParsePrefix("fd06:6e7:0:2::a/128"), netip.MustParsePrefix("fd06:6e7:0:1::a/128"), netip.MustParsePrefix("100.64.0.1/32"),
+	}}
+	nm := &netmap.NetworkMap{SelfNode: self.View()}
+	nm.DNS.ExtraRecords = []tailcfg.DNSRecord{
+		{Type: "AAAA", Value: "fd06:6e7:0:2::1"},
+		{Type: "AAAA", Value: "fd06:6e7:0:1::a"},
+		{Type: "AAAA", Value: "fd06:6e7:0:3::1"},
+		{Type: "AAAA", Value: "invalid"},
+		{Type: "AAAA", Value: "100.64.0.2"},
+		{Type: "A", Value: "fd06:6e7:0:1::2"},
+		{Type: "AAAA", Value: "fd06:6e7:0:1::1"},
+		{Type: "AAAA", Value: "fd06:6e7:0:2::1"},
+	}
+	n := &Node{peerMap: func(context.Context) (*netmap.NetworkMap, error) { return nm, nil }}
+	n.SetGrants([]Grant{{Address: netip.MustParseAddr("fd06:6e7:0:1::a")}})
+	got, err := n.GatewayCandidates(t.Context())
+	want := []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::1"), netip.MustParseAddr("fd06:6e7:0:2::1")}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("gateways %v, %v", got, err)
+	}
+	src, err := SourceFor(n.grants, want[1])
+	if err != nil || src.Address != self.Addresses[0].Addr() {
+		t.Fatalf("missing new grant: %v %v", src, err)
 	}
 }

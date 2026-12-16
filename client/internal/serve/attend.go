@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +9,7 @@ import (
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/egress"
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/gateway"
 	"github.com/sho/6net/client/internal/refusal"
@@ -89,12 +89,11 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	g := &liveGateway{dial: dial}
 	initial, err := g.prepare(config.Gateway{Address: a.Env.GatewayAddr.Addr().String(), Port: int(a.Env.GatewayAddr.Port()), CAPEM: a.Identity.CAPEM})
 	if err != nil {
-		return err
+		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
 	g.publish(initial)
 	defer func() { g.current.Load().client.CloseIdleConnections() }()
 	base := initial.base.String()
-	client := &http.Client{Transport: g, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 	ctx, cancel := context.WithCancel(ctx)
 	var reporters sync.WaitGroup
@@ -105,7 +104,8 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 			opts.Lifecycle.Close()
 		}
 	}()
-	configs := config.New(base, a.Identity, a.Store, client)
+	configs := config.New(base, a.Identity, a.Store, g)
+	configs.Failover = func(ctx context.Context, cause error) (*config.Document, error) { return g.failover(ctx, a, cause) }
 	configs.Log = func(format string, args ...any) { logf(format, args...) }
 
 	advertised := &advertisement{services: offers(opts)}
@@ -117,7 +117,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	presence := &report.Reporter{
 		BaseURL:    base,
 		Credential: a.Identity.NodeCredential,
-		HTTP:       client,
+		HTTP:       g,
 		Status:     status(a, advertised, documents, logf),
 		Ready:      configs.Ready,
 		Log:        func(format string, args ...any) { logf(format, args...) },
@@ -128,7 +128,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 
 	// What this node's filter refused, and what it had no path for, once a
 	// minute (internal/refusal). Its own endpoint, not a heartbeat field.
-	refused := &refusal.Reporter{BaseURL: base, Credential: a.Identity.NodeCredential, HTTP: client, Log: logf}
+	refused := &refusal.Reporter{BaseURL: base, Credential: a.Identity.NodeCredential, HTTP: g, Log: logf}
 	refused.Ticks, refused.Attempts = ticks.refusal, ticks.attempts
 	reporters.Go(func() { refused.Run(ctx) })
 
@@ -137,7 +137,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	counted := &traffic.Reporter{
 		BaseURL:    base,
 		Credential: a.Identity.NodeCredential,
-		HTTP:       client,
+		HTTP:       g,
 		Read:       a.Session.Node.PeerCounters,
 		Ready:      configs.Ready,
 		Log:        logf,
@@ -150,7 +150,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	relay := &relayGeneration{}
 	defer relay.stop()
 
-	admit := egress.NewAdmitClient(client, base, a.Identity.NodeCredential)
+	admit := egress.NewAdmitClient(g, base, a.Identity.NodeCredential)
 
 	forwarder := forwarding(opts, a, logf)
 	if forwarder != nil {

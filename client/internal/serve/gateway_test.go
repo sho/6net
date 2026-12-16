@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sho/6net/client/internal/egress"
-
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/egress"
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/refusal"
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
@@ -60,7 +60,7 @@ type rotationHook struct {
 }
 
 func (h *rotationHook) Update(ctx context.Context, b Binding) error {
-	if b.Organization == "beta" && !h.closed {
+	if b.Organization == "acme" && !h.closed {
 		h.closed = true
 		close(h.rotated)
 		select {
@@ -90,17 +90,19 @@ func TestLiveGatewayRotation(t *testing.T) {
 		}
 	}
 	var a, b config.Gateway
-	const first = "[fd06:6e7:0:2::1]:443"
-	const second = "[fd06:6e7:0:1::1]:8443"
-	grantA := tsnode.ConfigGrant{Org: "acme", Address: "fd06:6e7:0:2::a"}
-	grantB := tsnode.ConfigGrant{Org: "beta", Address: "fd06:6e7:0:1::a"}
+	const first = "[fd06:6e7:0:1::1]:443"
+	const second = "[fd06:6e7:0:2::1]:8443"
+	grantA := tsnode.ConfigGrant{Org: "beta", Address: "fd06:6e7:0:1::a"}
+	grantB := tsnode.ConfigGrant{Org: "acme", Address: "fd06:6e7:0:2::a"}
 	check := func(r *http.Request, host string) {
 		if r.Host != host || r.Header.Get("Authorization") != "Bearer node-key" {
 			t.Errorf("wrong host or credential for %s", r.URL.Path)
 		}
 	}
+	store := &state.Store{Dir: t.TempDir()}
+	var updates atomic.Int32
 	var s1, s2 *httptest.Server
-	a, s1 = testGateway(t, "fd06:6e7:0:2::1", 443, func(w http.ResponseWriter, r *http.Request) {
+	a, s1 = testGateway(t, "fd06:6e7:0:1::1", 443, func(w http.ResponseWriter, r *http.Request) {
 		check(r, first)
 		if r.URL.Path == report.Path {
 			w.WriteHeader(204)
@@ -111,23 +113,41 @@ func TestLiveGatewayRotation(t *testing.T) {
 			t.Errorf("unexpected %s at A", r.URL.Path)
 			return
 		}
-		doc := config.Document{RendererVersion: config.RendererVersion, Revision: 1, NodeID: "device", Gateway: a, Grants: []tsnode.ConfigGrant{grantA}}
+		doc := config.Document{RendererVersion: config.RendererVersion, Revision: 1, NodeID: "device", Gateway: a, Grants: []tsnode.ConfigGrant{grantA, grantB}}
 		if r.URL.Query().Get("since") == "1" {
-			select {
-			case <-firstBeat:
-			case <-ctx.Done():
-				return
+			// The open poll removes Beta entirely. Reject two broken
+			// rotations and keep polling Beta with the same cursor and pin.
+			saved, err := store.LoadNode()
+			if err != nil || saved.GatewayAddr != a.Address || saved.CAPEM != a.CAPEM || saved.LastRevision != 1 {
+				t.Errorf("bad rotation changed persisted state: %v", err)
 			}
-			doc.Revision, doc.Gateway, doc.Grants = 2, b, []tsnode.ConfigGrant{grantA, grantB}
+			doc.Revision, doc.Gateway, doc.Grants = 2, b, []tsnode.ConfigGrant{grantB}
+			switch updates.Add(1) {
+			case 1:
+				select {
+				case <-firstBeat:
+				case <-ctx.Done():
+					return
+				}
+				doc.Gateway.CAPEM = ""
+			case 2:
+				doc.Gateway.CAPEM = "not a certificate"
+			case 3:
+			default:
+				t.Error("valid rotation did not take effect")
+			}
 		}
 		json.NewEncoder(w).Encode(doc)
 	})
-	b, s2 = testGateway(t, "fd06:6e7:0:1::1", 8443, func(w http.ResponseWriter, r *http.Request) {
+	b, s2 = testGateway(t, "fd06:6e7:0:2::1", 8443, func(w http.ResponseWriter, r *http.Request) {
 		check(r, second)
+		if updates.Load() != 3 {
+			t.Error("switched on invalid CA")
+		}
 		switch r.URL.Path {
 		case config.Path:
 			if r.URL.Query().Get("since") == "2" {
-				// Acme goes away. A further poll must carry the adopted revision.
+				// A further poll must carry the adopted revision.
 				json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 3, NodeID: "device", Gateway: b, Grants: []tsnode.ConfigGrant{grantB}})
 				return
 			}
@@ -148,7 +168,6 @@ func TestLiveGatewayRotation(t *testing.T) {
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, routes[addr])
 	}
-	store := &state.Store{Dir: t.TempDir()}
 	id := state.Node{NodeID: "device", NodeCredential: "node-key", GatewayAddr: a.Address, GatewayPort: a.Port, CAPEM: a.CAPEM}
 	if err := store.SaveNode(id); err != nil {
 		t.Fatal(err)
@@ -223,7 +242,7 @@ func TestCAOnlyRotationAndEgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.publish(first)
-	admit := egress.NewAdmitClient(&http.Client{Transport: g}, first.base.String(), "node-key")
+	admit := egress.NewAdmitClient(g, first.base.String(), "node-key")
 	call := func() {
 		d, err := admit.Admit(t.Context(), netip.MustParseAddr("fd06:6e7:0:1::a"), "example.org", 443)
 		if err != nil || !d.Admitted {
@@ -245,4 +264,183 @@ func TestCAOnlyRotationAndEgress(t *testing.T) {
 	g.publish(next)
 	defer next.client.CloseIdleConnections()
 	call()
+}
+
+func TestDaemonHomeRemoval(t *testing.T) {
+	const beta = "fd06:6e7:0:1::1"
+	const acme = "fd06:6e7:0:2::1"
+	grantBeta := tsnode.ConfigGrant{Org: "beta", Address: "fd06:6e7:0:1::a"}
+	grantAcme := tsnode.ConfigGrant{Org: "acme", Address: "fd06:6e7:0:2::a"}
+	// Share the live Acme map across sequential cases. Each daemon starts
+	// with fresh persisted state and adopts the map as it would on join.
+	live := tsnodetest.GatewayNode(t, t.Context(), []string{grantAcme.Address}, []string{acme})
+	defer live.Close()
+	for _, tc := range []struct {
+		name                     string
+		offline, single, revoked bool
+		probeStatus              int
+	}{
+		{name: "between polls"},
+		{name: "offline with only Acme", offline: true},
+		{name: "unchanged probe", probeStatus: 304},
+		{name: "render pending", probeStatus: 409},
+		{name: "transient probe", probeStatus: 503},
+		{name: "single org removed", single: true},
+		{name: "all refuse", probeStatus: 403},
+		{name: "offline and all live gateways refuse", offline: true, probeStatus: 403},
+		{name: "credential revoked", revoked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			node := live
+			if tc.single {
+				node = tsnodetest.GatewayNode(t, ctx, []string{grantBeta.Address}, []string{beta})
+				defer node.Close()
+			}
+			if _, err := node.AdoptAddresses(ctx); err != nil {
+				t.Fatal(err)
+			}
+			store := &state.Store{Dir: t.TempDir()}
+			var a, b config.Gateway
+			var sa, sb *httptest.Server
+			var probes atomic.Int32
+			polled, reported := make(chan struct{}, 1), make(chan struct{}, 2)
+			refusalResponse := func(w http.ResponseWriter) { http.Error(w, `{"error":"unknown_peer"}`, 403) }
+			a, sa = testGateway(t, beta, 443, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != config.Path {
+					w.WriteHeader(204)
+					return
+				}
+				if tc.offline {
+					t.Error("dialled removed org after restart")
+				}
+				if r.URL.Query().Get("since") == "" {
+					grants := []tsnode.ConfigGrant{grantBeta}
+					if !tc.single {
+						grants = append(grants, grantAcme)
+					}
+					json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: a, Grants: grants})
+					return
+				}
+				if tc.revoked {
+					http.Error(w, `{"error":"node_revoked"}`, 401)
+					return
+				}
+				refusalResponse(w)
+			})
+			b, sb = testGateway(t, acme, 443, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer key" || r.Host != "["+acme+"]:443" {
+					t.Error("wrong credential or target")
+				}
+				switch r.URL.Path {
+				case report.Path:
+					w.WriteHeader(204)
+					reported <- struct{}{}
+				case config.Path:
+					if r.URL.Query().Has("since") {
+						if probes.Load() == 0 || r.URL.Query().Get("since") != "1" {
+							t.Error("wrong cursor on Acme")
+						}
+						polled <- struct{}{}
+						<-ctx.Done()
+						return
+					}
+					if probes.Add(1) == 1 && tc.probeStatus != 0 {
+						if tc.probeStatus == 403 {
+							refusalResponse(w)
+							return
+						}
+						w.WriteHeader(tc.probeStatus)
+						return
+					}
+					if tc.probeStatus == 304 || tc.probeStatus == 409 {
+						saved, err := store.LoadNode()
+						if err != nil || saved.GatewayAddr != acme {
+							t.Error("accepted probe was not persisted")
+						}
+					}
+					// Even an identical revision must replace Beta's binding.
+					json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: b, Grants: []tsnode.ConfigGrant{grantAcme}})
+				default:
+					w.WriteHeader(204)
+				}
+			})
+			// Both IP certificates are verified against one previously pinned bundle.
+			a.CAPEM += b.CAPEM
+			b.CAPEM = a.CAPEM
+			id := state.Node{NodeID: "device", NodeCredential: "key", GatewayAddr: beta, GatewayPort: 443, CAPEM: a.CAPEM, LastRevision: 1}
+			if err := store.SaveNode(id); err != nil {
+				t.Fatal(err)
+			}
+			att := Attendance{Session: Session{Node: node}, Store: store, Identity: id, Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + beta + "]:443")}}
+			dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dst := sa.Listener.Addr()
+				if addr == "["+acme+"]:443" {
+					dst = sb.Listener.Addr()
+				} else if tc.offline {
+					return enroll.Dialer(node)(ctx, network, addr)
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, dst.String())
+			}
+			ticks := make(chan time.Time, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, dial, reportTicks{presence: ticks})
+			}()
+			select {
+			case err := <-done:
+				code, _ := exitcodes.Of(err)
+				if code != exitcodes.EnrollRefused || !(tc.single || tc.revoked || tc.probeStatus == 403) {
+					t.Fatalf("unexpected daemon exit %v", err)
+				}
+				if (probes.Load() > 0) != (tc.probeStatus == 403) {
+					t.Fatal("incorrect fallback attempts")
+				}
+				return
+			case <-polled:
+			case <-ctx.Done():
+				t.Fatalf("no poll at Acme: %v", <-done)
+			}
+			defer func() {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("exit: %v", err)
+				}
+			}()
+			if tc.single || tc.revoked || tc.probeStatus == 403 {
+				t.Fatal("expected fatal refusal")
+			}
+			ticks <- time.Now()
+			select {
+			case <-reported:
+			case <-ctx.Done():
+				t.Fatal("no presence at Acme")
+			}
+			saved, err := store.LoadNode()
+			if err != nil || saved.GatewayAddr != acme || saved.CAPEM != a.CAPEM || saved.LastRevision != 1 || saved.NodeCredential != id.NodeCredential {
+				t.Fatalf("wrong persisted identity: %v", err)
+			}
+		})
+	}
+}
+
+func TestTransportErrorsNameCurrentGateway(t *testing.T) {
+	g := &liveGateway{dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("offline") }}
+	target, _ := testGateway(t, "fd06:6e7:0:2::1", 443, func(http.ResponseWriter, *http.Request) {})
+	ep, err := g.prepare(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.publish(ep)
+	const old = "https://[fd06:6e7:0:1::1]:443"
+	c := config.New(old, state.Node{}, nil, g)
+	_, err = c.Pull(t.Context())
+	if err == nil || !strings.Contains(err.Error(), ep.base.String()) || strings.Contains(err.Error(), old) {
+		t.Fatalf("wrong pull error %v", err)
+	}
+	r := report.Reporter{HTTP: g, BaseURL: old, Status: func(context.Context) (report.Status, error) { return report.Status{}, nil }}
+	if err := r.Beat(t.Context()); err == nil || !strings.Contains(err.Error(), ep.base.String()) || strings.Contains(err.Error(), old) {
+		t.Fatalf("wrong report error %v", err)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -32,7 +33,7 @@ const sendTimeout = 10 * time.Second
 type Reporter struct {
 	BaseURL    string
 	Credential string
-	HTTP       *http.Client
+	HTTP       overlayhttp.Client
 
 	Attempts <-chan Attempt
 	Interval time.Duration
@@ -146,7 +147,7 @@ func (r *Reporter) send(ctx context.Context, batch Batch) (int, error) {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return 0, fmt.Errorf("posting to %s: %w", r.BaseURL+Path, err)
+		return 0, fmt.Errorf("posting: %w", err)
 	}
 	defer response.Body.Close()
 	return response.StatusCode, nil

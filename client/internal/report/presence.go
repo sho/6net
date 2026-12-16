@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -94,7 +95,7 @@ type Service struct {
 type Reporter struct {
 	BaseURL    string
 	Credential string
-	HTTP       *http.Client
+	HTTP       overlayhttp.Client
 
 	// Status reads the node's current connectivity — tsnode.Node.Status, in
 	// the connector. Version and Capver are filled in here, so a caller
@@ -225,7 +226,7 @@ func (r *Reporter) Beat(ctx context.Context) error {
 
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("report: beating at %s: %w", r.BaseURL+Path, err)
+		return fmt.Errorf("report: beating: %w", err)
 	}
 	defer response.Body.Close()
 

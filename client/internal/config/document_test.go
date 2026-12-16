@@ -48,7 +48,7 @@ func TestOriginRefusalPrecedesEffects(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, origin := range []string{"https://other.example", "https://user:secret@old.example/path", "http://remote.example"} {
-		document := &Document{Origin: origin, Revision: 13, Gateway: Gateway{Address: "fd06:6e7:0:1::1", Port: 443}}
+		document := &Document{Grants: []tsnode.ConfigGrant{{Org: "acme", Address: "fd06:6e7:0:1::a"}}, Origin: origin, Revision: 13, Gateway: Gateway{Address: "fd06:6e7:0:1::1", Port: 443}}
 		// A nil tsnode panics if the refusal permits any grant application.
 		if err := document.Adopt(nil, store); err == nil {
 			t.Fatal("expected origin refusal")
@@ -74,7 +74,7 @@ func TestUnreadableOriginStatePrecedesEffects(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(filepath.Join(directory, "node.json"), 0600)
-	document := &Document{Origin: "https://mcp.example", Gateway: Gateway{Address: "fd06:6e7:0:1::1", Port: 443}}
+	document := &Document{Grants: []tsnode.ConfigGrant{{Org: "acme", Address: "fd06:6e7:0:1::a"}}, Origin: "https://mcp.example", Gateway: Gateway{Address: "fd06:6e7:0:1::1", Port: 443}}
 	if err := document.Adopt(nil, store); err == nil {
 		t.Fatal("adopted despite unreadable identity")
 	}

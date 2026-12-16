@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -31,7 +32,7 @@ type Decision struct {
 // overlay address of its own — the client's transport is what pins the source,
 // the same way the config pull and the lease dial do.
 type AdmitClient struct {
-	http    *http.Client
+	http    overlayhttp.Client
 	baseURL string
 	cred    string
 	// Timeout is the whole-call budget. Kept as a field so the
@@ -46,7 +47,7 @@ type AdmitClient struct {
 // baseURL is where 6net answers on the overlay (the config document's
 // gateway address); credential is this node's own node credential from
 // `state.Node`.
-func NewAdmitClient(hc *http.Client, baseURL, credential string) *AdmitClient {
+func NewAdmitClient(hc overlayhttp.Client, baseURL, credential string) *AdmitClient {
 	return &AdmitClient{http: hc, baseURL: baseURL, cred: credential, Timeout: 2 * time.Second}
 }
 

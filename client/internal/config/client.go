@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -101,10 +103,15 @@ type Client struct {
 	// OnUnchanged retries optional local work after a successful unchanged poll.
 	OnUnchanged func()
 
+	// Failover probes other live organizations after a transport failure or
+	// unknown_peer. A successful probe always asks for a complete document.
+	Failover func(context.Context, error) (*Document, error)
+	full     bool // Run must fetch and apply even a previously seen revision
+
 	base       string
 	credential string
 	store      *state.Store
-	http       *http.Client
+	http       overlayhttp.Client
 
 	// MinPoll is the floor between two pulls. Exported for the tests, which
 	// would otherwise spend a second per iteration proving the loop iterates.
@@ -139,7 +146,7 @@ type Client struct {
 // node.LastRevision stays what it is: the record of what this node did apply,
 // for `6net status` and for whoever is reading an incident. It is not a
 // resume point and nothing here reads it as one.
-func New(baseURL string, node state.Node, store *state.Store, httpClient *http.Client) *Client {
+func New(baseURL string, node state.Node, store *state.Store, httpClient overlayhttp.Client) *Client {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: pullTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
@@ -175,6 +182,10 @@ func (c *Client) Revision() int64 {
 // the document has actually been taken on — a cursor moved by the decode would
 // mean a document the node failed to apply is never offered again.
 func (c *Client) Pull(ctx context.Context) (*Document, error) {
+	return c.pull(ctx, c.Revision())
+}
+
+func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	// The bound on one attempt, and it is the context's rather than the
 	// client's: the connector's HTTP client dials through the overlay and has
 	// no Timeout of its own, so without this a pull that never answers is a
@@ -189,7 +200,7 @@ func (c *Client) Pull(ctx context.Context) (*Document, error) {
 
 	// No cursor before the first document: an absent `since` asks for the
 	// whole document, and `since=0` would be a claim to hold revision 0.
-	if revision := c.Revision(); revision >= 0 {
+	if revision >= 0 {
 		query := request.URL.Query()
 		query.Set("since", strconv.FormatInt(revision, 10))
 		request.URL.RawQuery = query.Encode()
@@ -203,7 +214,7 @@ func (c *Client) Pull(ctx context.Context) (*Document, error) {
 	if err != nil {
 		// A transport failure is the overlay being unreachable, which is the
 		// thing the backoff exists for.
-		return nil, fmt.Errorf("config: pulling %s: %w", c.base+Path, err)
+		return nil, fmt.Errorf("config: pulling: %w", err)
 	}
 	defer response.Body.Close()
 
@@ -227,9 +238,8 @@ func decode(response *http.Response) (*Document, error) {
 	case http.StatusUpgradeRequired:
 		return nil, exitcodes.Wrap(exitcodes.CapverTooOld, capverTooOld(response))
 
-	// The address this request arrived from names nothing here: an address
-	// outside the scheme, or one whose grant or node is no longer live. Only
-	// enrolling again answers that.
+	// An unknown peer may still have a grant through another gateway.
+	// Run checks for that before returning this refusal to the supervisor.
 	case http.StatusForbidden:
 		return nil, exitcodes.Wrap(exitcodes.EnrollRefused, refusal(response))
 
@@ -324,6 +334,12 @@ func refusal(response *http.Response) error {
 	}
 }
 
+// UnknownPeer identifies a refusal specific to the source organization.
+func UnknownPeer(err error) bool {
+	var refused *HTTPError
+	return errors.As(err, &refused) && refused.StatusCode == http.StatusForbidden && refused.Reason == "unknown_peer"
+}
+
 // Run pulls, applies, and keeps pulling until ctx is cancelled or a fatal
 // refusal arrives.
 //
@@ -366,14 +382,26 @@ func (c *Client) Run(ctx context.Context, apply func(*Document) error) error {
 // once is one turn of the loop: what it answers is how long to wait before the
 // next one, and the error is for the caller to decide fatality on.
 func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Duration, error) {
-	doc, err := c.Pull(ctx)
+	revision := c.Revision()
+	if c.full {
+		revision = state.NoRevision
+	}
+	doc, err := c.pull(ctx, revision)
+	var transport *url.Error
+	if c.Failover != nil && ctx.Err() == nil && (UnknownPeer(err) || errors.As(err, &transport)) {
+		doc, err = c.Failover(ctx, err)
+		if err == nil || errors.Is(err, ErrUnchanged) || errors.Is(err, ErrNotRendered) {
+			// Never refresh the previous organization's binding on a probe's 304.
+			c.full = true
+		}
+	}
 
 	switch {
 	case errors.Is(err, ErrUnchanged), errors.Is(err, ErrNotRendered):
 		// The mothership answered; there is simply nothing new. Its own window
 		// is the pacing and MinPoll is only the guard against one that is not.
 		c.reset()
-		if errors.Is(err, ErrUnchanged) && c.Ready() && c.OnUnchanged != nil {
+		if !c.full && errors.Is(err, ErrUnchanged) && c.Ready() && c.OnUnchanged != nil {
 			c.OnUnchanged()
 		}
 		return c.MinPoll, err
@@ -386,7 +414,7 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 	// answers 200 to a `since` naming its own current revision is not one this
 	// loop should spin against, and re-applying costs a listener reconcile for
 	// nothing.
-	if doc.Revision == c.Revision() {
+	if !c.full && doc.Revision == c.Revision() {
 		if c.Ready() && c.OnUnchanged != nil {
 			c.OnUnchanged()
 		}
@@ -398,6 +426,7 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 		return c.backoff(), fmt.Errorf("config: applying revision %d: %w", doc.Revision, err)
 	}
 
+	c.full = false
 	c.applied(doc.Revision)
 	// Straight back for the next one: the request that follows carries the
 	// revision just applied and is held open by the mothership.
