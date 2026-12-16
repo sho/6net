@@ -447,7 +447,8 @@ func (n *Node) GatewayCandidates(ctx context.Context) ([]netip.Addr, error) {
 	}
 	var candidates []netip.Addr
 	for _, record := range nm.DNS.ExtraRecords {
-		if record.Type != "AAAA" {
+		// Head emits untyped DNS records (name + IPv6 address, no type).
+		if record.Type != "" && record.Type != "AAAA" {
 			continue
 		}
 		addr, err := netip.ParseAddr(record.Value)

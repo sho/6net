@@ -106,7 +106,7 @@ func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, 
 
 // failover uses the installation's existing port and trust root. A probe has
 // no cursor and cannot redirect reporters until the document is adopted.
-func (g *liveGateway) failover(ctx context.Context, a Attendance, cause error) (*config.Document, error) {
+func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, currentRevision int64, cause error) (*config.Document, error) {
 	candidates, err := a.Session.Node.GatewayCandidates(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("discovering gateways: %w", err)
@@ -146,6 +146,12 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, cause error) (
 		}
 		ep.client.CloseIdleConnections()
 		if err == nil {
+			// If a fallback gateway returns the same already-applied document still
+			// pointing at the failing gateway, keep backing off instead of spinning.
+			if ready && doc.Gateway == current && doc.Revision == currentRevision {
+				retry = cause
+				continue
+			}
 			return doc, nil
 		}
 		if config.UnknownPeer(err) {

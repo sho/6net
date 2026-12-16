@@ -327,7 +327,7 @@ func refusal(response *http.Response) error {
 
 	// A proxy or malformed response may echo submitted secrets.
 	switch body.Error {
-	case "material_purged", "refused", "compromised", "unknown_peer", "invalid_request", "no_overlay_peer", "ambiguous_peer", "peer_unverified", "no_credential", "bad_credential", "node_revoked":
+	case "material_purged", "refused", "compromised", "unknown_peer", "organization_closed", "invalid_request", "no_overlay_peer", "ambiguous_peer", "peer_unverified", "no_credential", "bad_credential", "node_revoked":
 		return &HTTPError{StatusCode: response.StatusCode, Reason: body.Error}
 	default:
 		return &HTTPError{StatusCode: response.StatusCode}
@@ -338,6 +338,12 @@ func refusal(response *http.Response) error {
 func UnknownPeer(err error) bool {
 	var refused *HTTPError
 	return errors.As(err, &refused) && refused.StatusCode == http.StatusForbidden && refused.Reason == "unknown_peer"
+}
+
+// OrganizationClosed identifies a retryable refusal for a closed source organization.
+func OrganizationClosed(err error) bool {
+	var refused *HTTPError
+	return errors.As(err, &refused) && refused.StatusCode == http.StatusUnauthorized && refused.Reason == "organization_closed"
 }
 
 // Run pulls, applies, and keeps pulling until ctx is cancelled or a fatal
@@ -388,7 +394,7 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 	}
 	doc, err := c.pull(ctx, revision)
 	var transport *url.Error
-	if c.Failover != nil && ctx.Err() == nil && (UnknownPeer(err) || errors.As(err, &transport)) {
+	if c.Failover != nil && ctx.Err() == nil && (UnknownPeer(err) || OrganizationClosed(err) || errors.As(err, &transport)) {
 		doc, err = c.Failover(ctx, err)
 		if err == nil || errors.Is(err, ErrUnchanged) || errors.Is(err, ErrNotRendered) {
 			// Never refresh the previous organization's binding on a probe's 304.

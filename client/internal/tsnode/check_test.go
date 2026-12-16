@@ -148,14 +148,15 @@ func TestGatewayCandidatesRefreshLiveSources(t *testing.T) {
 	}}
 	nm := &netmap.NetworkMap{SelfNode: self.View()}
 	nm.DNS.ExtraRecords = []tailcfg.DNSRecord{
-		{Type: "AAAA", Value: "fd06:6e7:0:2::1"},
-		{Type: "AAAA", Value: "fd06:6e7:0:1::a"},
-		{Type: "AAAA", Value: "fd06:6e7:0:3::1"},
-		{Type: "AAAA", Value: "invalid"},
-		{Type: "AAAA", Value: "100.64.0.2"},
+		{Value: "fd06:6e7:0:2::1"},
+		{Value: "fd06:6e7:0:1::a"},
+		{Value: "fd06:6e7:0:3::1"},
+		{Value: "invalid"},
+		{Value: "100.64.0.2"},
 		{Type: "A", Value: "fd06:6e7:0:1::2"},
+		{Type: "TXT", Value: "fd06:6e7:0:1::3"},
 		{Type: "AAAA", Value: "fd06:6e7:0:1::1"},
-		{Type: "AAAA", Value: "fd06:6e7:0:2::1"},
+		{Value: "fd06:6e7:0:2::1"},
 	}
 	n := &Node{peerMap: func(context.Context) (*netmap.NetworkMap, error) { return nm, nil }}
 	n.SetGrants([]Grant{{Address: netip.MustParseAddr("fd06:6e7:0:1::a")}})

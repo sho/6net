@@ -105,7 +105,9 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		}
 	}()
 	configs := config.New(base, a.Identity, a.Store, g)
-	configs.Failover = func(ctx context.Context, cause error) (*config.Document, error) { return g.failover(ctx, a, cause) }
+	configs.Failover = func(ctx context.Context, cause error) (*config.Document, error) {
+		return g.failover(ctx, a, configs.Ready(), configs.Revision(), cause)
+	}
 	configs.Log = func(format string, args ...any) { logf(format, args...) }
 
 	advertised := &advertisement{services: offers(opts)}

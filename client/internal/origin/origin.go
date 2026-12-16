@@ -17,7 +17,9 @@ func Normalize(raw string) (string, error) {
 		host := u.Hostname()
 		local := host == "localhost" || host == "127.0.0.1" || host == "::1" || (version.Connector == "dev" && strings.HasSuffix(host, ".localhost"))
 		if u.Scheme == "https" || (u.Scheme == "http" && local) {
-			if u.Scheme == "https" && u.Port() == "443" || u.Scheme == "http" && u.Port() == "80" {
+			if u.Port() == "" {
+				u.Host = strings.TrimSuffix(u.Host, ":")
+			} else if u.Scheme == "https" && u.Port() == "443" || u.Scheme == "http" && u.Port() == "80" {
 				u.Host = strings.TrimSuffix(u.Host, ":"+u.Port())
 			}
 			u.Path = ""

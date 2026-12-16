@@ -75,7 +75,7 @@ func peerNode(t *testing.T, ctx context.Context, addresses, gateways []string) (
 		response.Node.AllowedIPs = response.Node.Addresses
 		response.DNSConfig = &tailcfg.DNSConfig{}
 		for _, addr := range gateways {
-			response.DNSConfig.ExtraRecords = append(response.DNSConfig.ExtraRecords, tailcfg.DNSRecord{Name: "control.example", Type: "AAAA", Value: addr})
+			response.DNSConfig.ExtraRecords = append(response.DNSConfig.ExtraRecords, tailcfg.DNSRecord{Name: "control.example", Value: addr})
 		}
 	}
 	address := netip.MustParseAddr("fd06:6e7:0:1::b")

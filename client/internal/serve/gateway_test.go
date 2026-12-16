@@ -276,11 +276,12 @@ func TestDaemonHomeRemoval(t *testing.T) {
 	live := tsnodetest.GatewayNode(t, t.Context(), []string{grantAcme.Address}, []string{acme})
 	defer live.Close()
 	for _, tc := range []struct {
-		name                     string
-		offline, single, revoked bool
-		probeStatus              int
+		name                             string
+		offline, single, revoked, closed bool
+		probeStatus                      int
 	}{
 		{name: "between polls"},
+		{name: "home org closed", closed: true},
 		{name: "offline with only Acme", offline: true},
 		{name: "unchanged probe", probeStatus: 304},
 		{name: "render pending", probeStatus: 409},
@@ -325,6 +326,10 @@ func TestDaemonHomeRemoval(t *testing.T) {
 				}
 				if tc.revoked {
 					http.Error(w, `{"error":"node_revoked"}`, 401)
+					return
+				}
+				if tc.closed {
+					http.Error(w, `{"error":"organization_closed"}`, 401)
 					return
 				}
 				refusalResponse(w)
@@ -442,5 +447,93 @@ func TestTransportErrorsNameCurrentGateway(t *testing.T) {
 	r := report.Reporter{HTTP: g, BaseURL: old, Status: func(context.Context) (report.Status, error) { return report.Status{}, nil }}
 	if err := r.Beat(t.Context()); err == nil || !strings.Contains(err.Error(), ep.base.String()) || strings.Contains(err.Error(), old) {
 		t.Fatalf("wrong report error %v", err)
+	}
+}
+
+func TestFailoverBacksOffWhenHomeGatewayStillNamed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	const beta, acme = "fd06:6e7:0:1::1", "fd06:6e7:0:2::1"
+	grantBeta := tsnode.ConfigGrant{Org: "beta", OrgID: "org-beta", Address: "fd06:6e7:0:1::a", Label: "box"}
+	grantAcme := tsnode.ConfigGrant{Org: "acme", OrgID: "org-acme", Address: "fd06:6e7:0:2::a", Label: "box"}
+	node := tsnodetest.GatewayNode(t, ctx, []string{grantBeta.Address, grantAcme.Address}, []string{beta, acme})
+	defer node.Close()
+	if _, err := node.AdoptAddresses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &state.Store{Dir: t.TempDir()}
+	var a, b config.Gateway
+	var sa, sb *httptest.Server
+	var failBeta atomic.Bool
+	var acmeHits, loggedErrors atomic.Int32
+	doc := func() config.Document {
+		return config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: a, Grants: []tsnode.ConfigGrant{grantBeta, grantAcme}}
+	}
+	a, sa = testGateway(t, beta, 443, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != config.Path {
+			w.WriteHeader(204)
+			return
+		}
+		if r.URL.Query().Get("since") == "" {
+			json.NewEncoder(w).Encode(doc())
+			failBeta.Store(true)
+			return
+		}
+		w.WriteHeader(500)
+	})
+	b, sb = testGateway(t, acme, 443, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == config.Path {
+			acmeHits.Add(1)
+			json.NewEncoder(w).Encode(doc())
+			return
+		}
+		w.WriteHeader(204)
+	})
+	a.CAPEM += b.CAPEM
+	b.CAPEM = a.CAPEM
+	id := state.Node{NodeID: "device", NodeCredential: "key", GatewayAddr: beta, GatewayPort: 443, CAPEM: a.CAPEM}
+	if err := store.SaveNode(id); err != nil {
+		t.Fatal(err)
+	}
+	att := Attendance{Session: Session{Node: node}, Store: store, Identity: id, Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + beta + "]:443")}}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == "["+beta+"]:443" && failBeta.Load() {
+			return nil, errors.New("connection refused")
+		}
+		dst := sa.Listener.Addr()
+		if addr == "["+acme+"]:443" {
+			dst = sb.Listener.Addr()
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, dst.String())
+	}
+	errLogged := make(chan struct{}, 1)
+	logf := func(format string, args ...any) {
+		if strings.HasPrefix(format, "error:") {
+			if loggedErrors.Add(1) == 1 {
+				select {
+				case errLogged <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemon(ctx, Options{Interface: true}, att, logf, dial, reportTicks{})
+	}()
+	select {
+	case <-errLogged:
+	case err := <-done:
+		t.Fatalf("unexpected exit: %v", err)
+	case <-ctx.Done():
+		t.Fatal("expected config loop to log retryable error and back off")
+	}
+	time.Sleep(1500 * time.Millisecond)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("exit: %v", err)
+	}
+	if hits := acmeHits.Load(); hits > 3 {
+		t.Fatalf("failover spun without backoff: %d Acme polls in 1.5s", hits)
 	}
 }
