@@ -1,0 +1,34 @@
+name: client
+
+on:
+  push:
+    paths: ['client/**', '.github/workflows/client.yml']
+  pull_request:
+    paths: ['client/**', '.github/workflows/client.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    env:
+      CGO_ENABLED: '0'
+      TAGS: ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress
+        env:
+          CGO_ENABLED: '1'
+      - run: go build ./cmd/6net
+      - run: go test -tags "$TAGS" ./...
+      - run: go build -tags "$TAGS" ./cmd/6net

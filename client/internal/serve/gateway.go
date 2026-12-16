@@ -1,0 +1,178 @@
+package serve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"sync/atomic"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
+)
+
+// Lifecycle receives serialized updates after adoption and on unchanged polls.
+// Errors are logged and retried on the next poll. Close runs after cancellation
+// and must drain any workers before the overlay session shuts down.
+type Lifecycle interface {
+	Update(context.Context, Binding) error
+	Close()
+}
+
+// Binding is a snapshot for a trusted extension. HTTP is pinned to this
+// generation. Replace the whole snapshot on Update, including the credential.
+type Binding struct {
+	BaseURL, Credential, Origin, Interface string
+	HTTP                                   *http.Client
+	Gateway                                config.Gateway
+	Organization, OrganizationID           string
+}
+
+type dialFunc func(context.Context, string, string) (net.Conn, error)
+
+type endpoint struct {
+	gateway config.Gateway
+	base    *url.URL
+	client  *http.Client
+}
+
+// One config writer publishes a matched target and trust root. Every request,
+// including those made by an already running relay, takes exactly one snapshot.
+type liveGateway struct {
+	current atomic.Pointer[endpoint]
+	dial    dialFunc
+}
+
+func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
+	if prev := g.current.Load(); prev != nil && prev.gateway == target {
+		return prev, nil
+	}
+	if err := state.ValidateGateway(target.Address, target.Port); err != nil {
+		return nil, err
+	}
+	addr := netip.AddrPortFrom(netip.MustParseAddr(target.Address), uint16(target.Port))
+	base, tlsConfig, err := enroll.Gateway(addr, target.CAPEM, false)
+	if err != nil {
+		// A bad document is retryable. Only startup assigns a usage exit code.
+		return nil, fmt.Errorf("gateway: %v", err)
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, err
+	}
+	return &endpoint{target, u, enroll.Client(g.dial, tlsConfig, netip.Addr{})}, nil
+}
+
+func (g *liveGateway) publish(next *endpoint) {
+	if old := g.current.Swap(next); old != nil && old != next {
+		old.client.CloseIdleConnections()
+	}
+}
+
+// Rewrite before http.Client.Do so even its url.Error names the actual target.
+func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
+	ep := g.current.Load()
+	req := r.Clone(r.Context())
+	req.URL.Scheme, req.URL.Host, req.Host = ep.base.Scheme, ep.base.Host, ep.base.Host
+	return ep.client.Do(req)
+}
+
+func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, doc *config.Document) error {
+	ep := g.current.Load()
+	n, err := a.Store.LoadNode()
+	if err != nil {
+		return err
+	}
+	grants, err := tsnode.ParseGrants(doc.Grants)
+	if err != nil {
+		return err
+	}
+	grant, err := tsnode.SourceFor(grants, netip.MustParseAddr(ep.gateway.Address))
+	if err != nil {
+		return err
+	}
+	return hook.Update(ctx, Binding{
+		BaseURL: ep.base.String(), HTTP: ep.client, Gateway: ep.gateway,
+		Credential: n.NodeCredential, Origin: n.Origin, Interface: a.Session.Node.Interface(),
+		Organization: grant.Org, OrganizationID: grant.OrgID,
+	})
+}
+
+// failover uses the installation's existing port and trust root. A probe has
+// no cursor and cannot redirect reporters until the document is adopted.
+func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, currentRevision int64, cause error) (*config.Document, error) {
+	candidates, err := a.Session.Node.GatewayCandidates(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("discovering gateways: %w", err)
+	}
+	current := g.current.Load().gateway
+	currentAddr := netip.MustParseAddr(current.Address)
+	var retry, refused error
+	if config.OrganizationClosed(cause) {
+		retry = cause
+	}
+	for _, addr := range candidates {
+		if addr == currentAddr {
+			// A transport failure on a still-live gateway proves nothing about
+			// its grant, even if every other gateway refuses.
+			if !config.UnknownPeer(cause) {
+				retry = cause
+			}
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		target := current
+		target.Address = addr.String()
+		ep, err := g.prepare(target)
+		if err != nil {
+			return nil, err
+		}
+		probe := config.New(ep.base.String(), a.Identity, a.Store, ep.client)
+		doc, err := probe.Pull(ctx)
+		if errors.Is(err, config.ErrUnchanged) || errors.Is(err, config.ErrNotRendered) {
+			// A pinned, authenticated gateway can carry the next full poll even
+			// when the renderer has no document yet. Keep readiness and revision.
+			if saveErr := a.Store.RecordGateway(target.Address, target.Port, target.CAPEM); saveErr != nil {
+				ep.client.CloseIdleConnections()
+				return nil, saveErr
+			}
+			g.publish(ep)
+			return nil, err
+		}
+		ep.client.CloseIdleConnections()
+		if err == nil {
+			// If a fallback gateway returns the same already-applied document still
+			// pointing at the failing gateway, keep backing off instead of spinning,
+			// and strip any fatal exit code (such as 403 unknown_peer during render lag).
+			if ready && doc.Gateway == current && doc.Revision == currentRevision {
+				retry = fmt.Errorf("gateway %s still named after failover probe: %v", current.Address, cause)
+				continue
+			}
+			return doc, nil
+		}
+		if config.UnknownPeer(err) {
+			refused = err
+			continue
+		}
+		if _, fatal := exitcodes.Of(err); fatal {
+			return nil, err
+		}
+		retry = err
+	}
+	// A transient failure in any live org leaves revocation unconfirmed.
+	if retry != nil {
+		return nil, retry
+	}
+	if refused != nil {
+		return nil, refused
+	}
+	return nil, cause
+}

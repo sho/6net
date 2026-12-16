@@ -1,0 +1,220 @@
+// Package sixnet runs one persistent overlay identity across all its organizations.
+package sixnet
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/origin"
+	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/serve"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/status"
+	"golang.org/x/sys/unix"
+)
+
+type ProductConfig = product.ProductConfig
+type Lifecycle = serve.Lifecycle
+type Binding = serve.Binding
+type Gateway = config.Gateway
+type Status = status.Snapshot
+type Enrollment = state.Enrollment
+
+func DefaultProduct() ProductConfig { return product.Default() }
+
+// DecodeEnrollment accepts the inner object or a control API response. The
+// caller supplies the trusted self-revocation origin separately. Neither the
+// head nor an origin embedded in the untrusted document can select it.
+func DecodeEnrollment(r io.Reader, trustedOrigin string) (Enrollment, error) {
+	const limit = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil || len(raw) > limit {
+		return Enrollment{}, errors.New("cannot read enrollment (maximum 64 KiB)")
+	}
+	var envelope struct {
+		Enrollment json.RawMessage `json:"enrollment"`
+	}
+	invalid := errors.New("invalid enrollment JSON")
+	if json.Unmarshal(raw, &envelope) != nil {
+		return Enrollment{}, invalid
+	}
+	if envelope.Enrollment != nil {
+		raw = envelope.Enrollment
+	}
+	var e Enrollment
+	if json.Unmarshal(raw, &e) != nil {
+		return Enrollment{}, invalid
+	}
+	e.Origin, err = origin.Normalize(trustedOrigin)
+	if err != nil {
+		return Enrollment{}, err
+	}
+	if err = validate(e); err != nil {
+		return Enrollment{}, err
+	}
+	return e, nil
+}
+
+func validate(e Enrollment) error {
+	if e.EnrollmentID == "" || e.Nonce == "" || e.PreauthKey == "" {
+		return errors.New("incomplete enrollment")
+	}
+	if o, err := origin.Normalize(e.Origin); err != nil || o != e.Origin {
+		return errors.New("invalid revocation origin")
+	}
+	if _, err := origin.Normalize(e.HeadURL); err != nil {
+		return errors.New("invalid head URL")
+	}
+	expiry, err := time.Parse(time.RFC3339, e.ExpiresAt)
+	if err != nil || !expiry.After(time.Now()) {
+		return exitcodes.Wrap(exitcodes.MaterialExpired, errors.New("expired or invalid enrollment expiry"))
+	}
+	if err := state.ValidateGateway(e.GatewayAddr, e.GatewayPort); err != nil {
+		return err
+	}
+	_, _, err = enroll.Gateway(netip.AddrPortFrom(netip.MustParseAddr(e.GatewayAddr), uint16(e.GatewayPort)), e.GatewayCA, false)
+	return err
+}
+
+// Client uses the product daemon directory unless Dir is set. The zero value
+// uses 6net's standalone defaults. Interface mode requires root.
+type Client struct {
+	Product       ProductConfig
+	Dir, Hostname string
+	Interface     bool
+	Lifecycle     Lifecycle
+	// EgressPort explicitly opts a userspace server into offering a relay.
+	EgressPort int
+	Log        func(string, ...any)
+}
+
+func (c Client) store() *state.Store {
+	dir := c.Dir
+	if dir == "" {
+		dir = c.Product.Resolve().StateDir
+	}
+	return &state.Store{Dir: dir}
+}
+
+// Exclusive ownership covers staging, the entire session and leave. Lock the
+// directory itself so unlinking state never lets another writer slip in.
+func (c Client) exclusive(fn func(*state.Store) error) error {
+	store := c.store()
+	if !filepath.IsAbs(store.Dir) || filepath.Clean(store.Dir) == "/" {
+		return errors.New("use an absolute, dedicated state directory")
+	}
+	if err := os.MkdirAll(store.Dir, 0711); err != nil {
+		return err
+	}
+	d, err := os.OpenFile(store.Dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
+		return err
+	}
+	if int(stat.Uid) != os.Geteuid() || stat.Mode&0022 != 0 {
+		return errors.New("state directory must be owned by the running account and writable only by it")
+	}
+	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return errors.New("device state busy, stop the running daemon first")
+	}
+	return fn(store)
+}
+
+// Stage saves enrollment for a later Run. A fresh join must never replace a
+// live identity or reuse a key left by an interrupted first exchange.
+func (c Client) Stage(e Enrollment) error {
+	if err := validate(e); err != nil {
+		return err
+	}
+	return c.exclusive(func(store *state.Store) error {
+		if store.HoldsMachine() {
+			if prior, err := store.LoadEnrollment(); err == nil && prior == e {
+				return nil
+			}
+			return errors.New("device already joined or staged, use serve to resume or leave to revoke the entire device")
+		}
+		return store.SaveEnrollment(e)
+	})
+}
+
+// Run joins or reconnects and blocks until cancellation or fatal refusal.
+// Cancel the context to stop without revoking the identity.
+func (c Client) Run(ctx context.Context) error {
+	if c.Interface {
+		if err := (Service{Product: c.Product}).CheckOwner(); err != nil {
+			return err
+		}
+		if os.Geteuid() != 0 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("system interface requires root"))
+		}
+		// One host route and DNS owner, even across distinct state directories.
+		lock, err := os.OpenFile("/var/run/6net-interface.lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			return errors.New("another connector owns the system interface")
+		}
+	}
+	return c.exclusive(func(store *state.Store) error {
+		if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
+			if e, err := store.LoadEnrollment(); err == nil {
+				if err := validate(e); err != nil {
+					return err
+				}
+			}
+		}
+		opts := serve.Options{StateDir: store.Dir, Hostname: c.Hostname, Interface: c.Interface, Product: c.Product, Lifecycle: c.Lifecycle, EgressPort: c.EgressPort}
+		return serve.Run(ctx, opts, serve.Default(c.Log))
+	})
+}
+
+func (c Client) Status() (Status, error) { return status.Load(c.store(), time.Now()) }
+func RenderStatus(s Status) string       { return status.Render(s) }
+
+// Revoke confirms whole-device withdrawal without removing local files.
+func (c Client) Revoke(ctx context.Context) error {
+	return enroll.RevokeNode(ctx, c.store())
+}
+
+// Leave discards a staged first join or revokes across every organization.
+// Failure to confirm revocation preserves credentials for a retry.
+func (c Client) Leave(ctx context.Context) error {
+	return c.exclusive(func(store *state.Store) error {
+		staged := store.Unexchanged()
+		if !staged {
+			if err := enroll.RevokeNode(ctx, store); err != nil {
+				return err
+			}
+		}
+		// Keep the staged file if cleanup of the partial node key fails.
+		if err := store.ClearIdentity(); err != nil {
+			return err
+		}
+		if err := store.ClearEnrollment(); err != nil {
+			return err
+		}
+		if c.Log != nil {
+			if staged {
+				c.Log("Staged enrollment removed. There was no exchanged node to revoke.")
+			} else {
+				c.Log("No local identity remains. Device withdrawal applies to all organizations.")
+			}
+		}
+		return nil
+	})
+}
