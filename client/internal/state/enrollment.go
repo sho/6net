@@ -85,3 +85,13 @@ func (s *Store) ClearEnrollment() error {
 	}
 	return nil
 }
+
+// Unexchanged requires an actual staged enrollment and an absent identity
+// file. A damaged or unreadable node must still go through revocation.
+func (s *Store) Unexchanged() bool {
+	if _, err := os.Lstat(filepath.Join(s.Dir, nodeFile)); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	_, err := s.LoadEnrollment()
+	return err == nil
+}

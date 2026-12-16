@@ -5,16 +5,23 @@ import (
 
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
+type PeerPath = state.PeerPath
+type UDPProbe = state.UDPProbe
+type NetCheck = state.NetCheck
+type PeerDiagnostic = tsnode.PeerDiagnostic
+type DiagnosticPath = tsnode.PeerPath
+
 type Diagnostics struct {
-	PeerPaths       []state.PeerPath `json:"peer_paths"`
-	PathsIncomplete bool             `json:"paths_incomplete,omitempty"`
-	ReadAt          time.Time        `json:"read_at"`
-	WrittenAt       time.Time        `json:"written_at"`
-	Probe           *state.UDPProbe  `json:"probe"`
-	Stale           bool             `json:"stale"`
-	Endpoints       *state.NetCheck  `json:"endpoints,omitempty"`
+	PeerPaths       []PeerPath `json:"peer_paths"`
+	PathsIncomplete bool       `json:"paths_incomplete,omitempty"`
+	ReadAt          time.Time  `json:"read_at"`
+	WrittenAt       time.Time  `json:"written_at"`
+	Probe           *UDPProbe  `json:"probe"`
+	Stale           bool       `json:"stale"`
+	Endpoints       *NetCheck  `json:"endpoints,omitempty"`
 }
 
 // Diagnostics reads observations from the daemon's sockets. Private peer

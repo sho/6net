@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/sixnet"
 )
 
 func TestCLIJoin(t *testing.T) {
@@ -97,5 +99,18 @@ func TestServiceCommands(t *testing.T) {
 		if run(t.Context(), args, nil, &out, &out) != 0 {
 			t.Fatalf("unsupported unit arguments %v", args)
 		}
+	}
+}
+
+func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
+	other := errors.New("Gentility owns the interface")
+	check := func(sixnet.Service) error { return other }
+	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
+	var out bytes.Buffer
+	if err := command(t.Context(), []string{"serve"}, nil, &out, &out, check); !errors.Is(err, other) {
+		t.Fatalf("interface guard: %v", err)
+	}
+	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check); err == nil || !strings.Contains(err.Error(), "not enrolled") {
+		t.Fatalf("userspace did not reach state check: %v", err)
 	}
 }

@@ -69,7 +69,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if len(args) >= 2 && args[0] == "net" && args[1] == "check" {
 		return netCheck(args[2:], out, stderr)
 	}
-	err := command(ctx, args, in, out, stderr)
+	err := command(ctx, args, in, out, stderr, sixnet.Service.CheckOwner)
 	if err == nil {
 		return 0
 	}
@@ -80,7 +80,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	return 1
 }
 
-func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
+func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, checkOwner func(sixnet.Service) error) error {
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
@@ -160,16 +160,12 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 				return err
 			}
 		}
-		if err := c.Leave(ctx); err != nil {
-			return err
-		}
-		fmt.Fprintln(out, "No local identity remains. Device withdrawal applies to all organizations.")
-		return nil
+		c.Log = log.New(out, "", 0).Printf
+		return c.Leave(ctx)
 	}
-	// Staging only writes an unspent file. Host ownership is required
-	// before opening a live session and before installing a supervisor.
-	if !stage {
-		if err := svc.CheckOwner(); err != nil {
+	// A userspace session does not claim host routes or DNS.
+	if !stage && c.Interface {
+		if err := checkOwner(svc); err != nil {
 			return err
 		}
 	}

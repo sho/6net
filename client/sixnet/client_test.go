@@ -140,3 +140,34 @@ func TestLeaveOnlyAfterConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestLeaveInterruptedFirstJoin(t *testing.T) {
+	for _, damaged := range []bool{true, false} {
+		var output string
+		c := Client{Dir: t.TempDir(), Log: func(format string, _ ...any) { output = format }}
+		store := c.store()
+		if err := store.SaveEnrollment(state.Enrollment{PreauthKey: "expired", ExpiresAt: "2000-01-01T00:00:00Z"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(store.Dir, state.TSNetDir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if damaged {
+			if err := store.SaveNode(state.Node{NodeID: "existing"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Leave(t.Context()); err == nil || !store.HoldsMachine() {
+				t.Fatal("forgot damaged node without revocation")
+			}
+			continue
+		}
+		if err := c.Leave(t.Context()); err != nil || store.HoldsMachine() || !strings.Contains(output, "Staged enrollment removed") || !strings.Contains(output, "no exchanged node to revoke") {
+			t.Fatalf("leave: %v %s", err, output)
+		}
+		next := fixture(t)
+		next.Origin = "https://control.example"
+		if err := c.Stage(next); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

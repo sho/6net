@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/origin"
@@ -24,6 +25,7 @@ import (
 type ProductConfig = product.ProductConfig
 type Lifecycle = serve.Lifecycle
 type Binding = serve.Binding
+type Gateway = config.Gateway
 type Status = status.Snapshot
 type Enrollment = state.Enrollment
 
@@ -189,16 +191,30 @@ func (c Client) Revoke(ctx context.Context) error {
 	return enroll.RevokeNode(ctx, c.store())
 }
 
-// Leave revokes across every organization. Failure to confirm revocation
-// preserves credentials for a retry.
+// Leave discards a staged first join or revokes across every organization.
+// Failure to confirm revocation preserves credentials for a retry.
 func (c Client) Leave(ctx context.Context) error {
 	return c.exclusive(func(store *state.Store) error {
-		if err := enroll.RevokeNode(ctx, store); err != nil {
+		staged := store.Unexchanged()
+		if !staged {
+			if err := enroll.RevokeNode(ctx, store); err != nil {
+				return err
+			}
+		}
+		// Keep the staged file if cleanup of the partial node key fails.
+		if err := store.ClearIdentity(); err != nil {
 			return err
 		}
 		if err := store.ClearEnrollment(); err != nil {
 			return err
 		}
-		return store.ClearIdentity()
+		if c.Log != nil {
+			if staged {
+				c.Log("Staged enrollment removed. There was no exchanged node to revoke.")
+			} else {
+				c.Log("No local identity remains. Device withdrawal applies to all organizations.")
+			}
+		}
+		return nil
 	})
 }

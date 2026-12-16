@@ -25,3 +25,16 @@ func TestTrustRules(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestCanonicalOrigins(t *testing.T) {
+	for input, want := range map[string]string{
+		"HTTPS://Control.Example:443///": "https://control.example",
+		"http://LOCALHOST:80/":           "http://localhost",
+		"http://[::1]:80":                "http://[::1]",
+		"https://Control.Example:8443/":  "https://control.example:8443",
+	} {
+		if got, err := Normalize(input); err != nil || got != want {
+			t.Errorf("Normalize(%q) = %q, %v", input, got, err)
+		}
+	}
+}
