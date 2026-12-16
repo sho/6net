@@ -512,9 +512,11 @@ outcome unknown), `waiting` (refused, will be tried again), `delivered`,
 - **Key rotation.** `control/` keeps a key for 7 days, and an older key no
   longer protects anything. So a command still undelivered 6 days after
   `first_sent_at` raises `key_epoch`. Only the lease holder may do it, and only
-  when the last call ended more than 5 minutes ago, which is how long `control/`
-  can hold a claim on a key. Results for the old epoch are ignored. Repeating
-  the call is safe, since nothing behind it in the lane has been sent.
+  when no HTTP call is in flight and the last call ended more than 5 minutes ago
+  (well past the 15-second HTTP timeout and the 5-minute `control/` claim
+  window). Results for the old epoch are ignored. Because no HTTP call can
+  remain in flight across the 6-day rotation window, repeating the call is safe
+  without adding distributed fencing tokens to `control/`.
 - **Delivery is immediate.** After commit the request delivers its own lane for
   up to 3 seconds. If that is not enough, the page says "saved, taking effect".
   An Oban job retries with backoff, and a sweep each minute picks up any lane
@@ -677,13 +679,17 @@ Any one of these pauses it:
 - **410 `unknown_cursor`.** The cursor is past this tenant's last event. Another
   tenant's credential gives the same answer **(checked)**, so 410 does not say
   which of the two happened.
-- **The anchor has changed.** A restored database can pass the old cursor before
-  the next poll, and then there is no 410. So the last event read is kept whole.
-  Before each poll, `GET /events?after=<cursor - 1>&limit=1` must return it with
-  the same `record_id` and `occurred_at`. Another tenant's event at that
-  position differs **(checked)**. The check is skipped until a first event has
-  been read. `control/` does not prune events today. If it starts to, this check
-  must change with it.
+- **The anchor has changed (or an operator restored a database).** A restored
+  database can pass the old cursor before the next poll, and then there is no
+  410. So the last event read is kept whole. Before each poll,
+  `GET /events?after=<cursor - 1>&limit=1` must return it with the same
+  `record_id` and `occurred_at`. Another tenant's event at that position differs
+  **(checked)**. The check is skipped until a first event has been read.
+  `control/` does not prune events today. If it starts to, this check must
+  change with it. Because a restore taken before subsequent removals can still
+  preserve the anchor row, **restoring `control/`'s database is always an
+  operator runbook trigger**: run `SixnetAccounts.Release.pause_control/1`
+  before resuming `accounts/` rather than relying on the cursor check alone.
 - **An unexpected 404, a 401 or a 429,** as in the delivery table.
 
 **Paused** means no command is sent, nothing is enrolled (503 `not_ready`), the
@@ -708,6 +714,9 @@ those checks pass. In one transaction it replaces every unfinished command with
 3. Devices marked removed: revoked.
 4. Closed organisations that had a network: closed.
 5. Open organisations: the network, then one "add" for each live member.
+6. Withdrawn shares: any share marked removed in `accounts/` gets a service
+   removal (`DELETE /networks/:id/services/:service_id`) so operator
+   reconciliation never discards a pending `unshare`.
 
 Nobody who left and came back is removed, because the pair has one live
 membership and gets one "add". Within each lane removals go first, so a restore
@@ -837,11 +846,13 @@ cancel one. If the account is closed, the key is worthless: `control/` refuses i
 **(checked)**. If only the token ended, or the person signed out everywhere, the
 person is still a member and the key would still work. So ending a token that has
 such a key sets `enrolment_hold_until` to the key's expiry. Until then the
-account cannot enrol. The events consumer removes any new device whose event's
-`occurred_at` falls inside the hold, and mails the owner. It cannot tell which
-token a device came from, so a login on another device in those 10 minutes is
-also undone, and the mail says to repeat it. A cancel route in `control/` would
-replace this, and is worth adding later for every tenant.
+account cannot enrol. The events consumer checks each new device's authoritative
+registration timestamp from `GET /networks/:id/nodes/:node_id` (not only the
+later grant event's `occurred_at`, which can land after the hold expires),
+removes any device registered during the hold window, and mails the owner. It
+cannot tell which token a device came from, so a login on another device in
+those 10 minutes is also undone, and the mail says to repeat it. A cancel route
+in `control/` would replace this, and is worth adding later for every tenant.
 
 **Secrets stay out of sight:**
 
@@ -1064,12 +1075,14 @@ gateway (G3).
    Neither events feed names the other's networks. Tenant `one`'s documents are
    byte for byte what they were after step 1.
 9. **The home organisation goes.** Bob invites Ada to Beta, and she accepts. The
-   device has three addresses, and its settings name Beta's gateway. Bob removes
-   Ada from Acme. The Acme address and the share go. The Beta and personal
-   addresses, the node id and the key stay, and the settings still name Beta's
-   gateway. Bob cannot remove Ada's device.
-10. Ada is invited back to Acme. The address returns with no new enrolment, and
-    the share does not.
+   device has three addresses, and its settings name Beta's gateway (lowest
+   prefix, so Beta is now home). Bob removes Ada from Beta while Beta is home.
+   The Beta address goes; the Acme and personal addresses, the node id and the
+   key stay, and the settings rotate back to Acme's gateway. Ada's Acme share
+   keeps working and can be toggled. Bob cannot remove Ada's device.
+10. Bob removes Ada from Acme (clearing its address and share), then invites her
+    back to Acme. The Acme address returns with no new enrolment, and the share
+    does not.
 11. Bob closes Beta. Ada deletes her account. Both her devices are revoked, and a
     third, whose key was minted before the deletion, is refused when it
     registers.
@@ -1098,11 +1111,12 @@ O-8's named verifier decides.
    is refused within 10 seconds. What happens to one already open is recorded.
 5. **Isolation.** Bob's device in Acme cannot reach the laptop, and nothing
    reaches an Acme address from the personal network.
-6. **The home organisation goes.** Ada joins Beta, with its lower prefix, and is
-   removed from Acme. The laptop keeps the same key and its other two addresses.
-   Then she shares and unshares a port in Beta. Working toggles show that the
-   daemon is still following changes through the new gateway, and not only
-   holding its old settings.
+6. **The home organisation goes.** Ada joins Beta, with its lower prefix (so
+   Beta becomes home), and is then removed from Beta while Beta is home. The
+   laptop keeps the same key and its Acme and personal addresses, and rotates
+   its live gateway back to Acme. Then she shares and unshares a port in Acme.
+   Working toggles show that the daemon rotated its running connections to the
+   new gateway rather than holding its old settings.
 
 Smaller tests cover each row of the case table, each GitHub rule, each passkey
 check with a software authenticator, every row of the delivery table, and each
@@ -1167,16 +1181,17 @@ deployment.
 touches about ten modules of event-sourced code, and needs its own review. O-8
 does not wait for it. Gentility's cut-over does.
 
-## Decisions for sign-off
+## Decisions — cleared 2026-12-16
 
-Three product calls for the owner. The spec assumes the recommended answer to
-each.
+All three product calls were cleared by James on 2026-12-16 (accepting the
+recommended answer on each). PR 1 (`sho/6net#33`, merged `7b64ab6`) implemented
+G1–G4 using `max_networks` on `tenants` and `Sixnet.Release.bootstrap_gateway/1`.
 
-| | Question | Recommended | If not |
+| | Question | Decision (2026-12-16) | If revisited |
 |---|---|---|---|
-| 1 | Does O-8 wait for one device in both tenants (PR 6)? | **No.** Ship O-8 for standalone users, and do PR 6 before Gentility cuts over. It is the largest and riskiest change here, and no standalone user needs it. | PR 6 moves ahead of the O-8 verification, for example to run native 6net and Gentility on one laptop from the first day. |
-| 2 | May the personal `/64` wait for the first device? | **Yes.** The pool is 65,532 for good, and is shared with Gentility. Allocating at sign-up lets anyone with a mail domain empty it. | Each sign-up uses one address for good, and `NEW_NETWORKS_PER_DAY` becomes a limit on sign-ups. |
-| 3 | Should v1 let a person open a port to their own devices (PR 4b)? | **Yes.** O-8's recorded criterion asks for live reach toggling, and without this a joined device can reach nothing. | O-8's criterion has to change, since it cannot be met. |
+| 1 | Does O-8 wait for one device in both tenants (PR 6)? | **No (accepted).** Ship O-8 for standalone users, and do PR 6 before Gentility cuts over. It is the largest and riskiest change here, and no standalone user needs it. | PR 6 moves ahead of the O-8 verification, for example to run native 6net and Gentility on one laptop from the first day. |
+| 2 | May the personal `/64` wait for the first device? | **Yes (accepted).** The pool is 65,532 for good, and is shared with Gentility. Allocating at sign-up lets anyone with a mail domain empty it. | Each sign-up uses one address for good, and `NEW_NETWORKS_PER_DAY` becomes a limit on sign-ups. |
+| 3 | Should v1 let a person open a port to their own devices (PR 4b)? | **Yes (accepted).** O-8's recorded criterion asks for live reach toggling, and without this a joined device can reach nothing. | O-8's criterion has to change, since it cannot be met. |
 
 ## Needed from the owner before production
 
