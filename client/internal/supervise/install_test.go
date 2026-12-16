@@ -1994,13 +1994,17 @@ func TestInstallAsRootReportsAMissingBinaryAsMissing(t *testing.T) {
 // server's daemon (which runs as the service user, not root), and an install
 // that is not root's (a test's).
 func TestInstallRunsTheBinaryWhereItIsWhenRootHasNothingToFear(t *testing.T) {
+	// Ubuntu may link env to a shared coreutils executable.
+	binary, err := filepath.EvalSymlinks("/usr/bin/env")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct {
 		name   string
 		adjust func(*Options)
 	}{
-		// /usr/bin/env is a regular file root owns under root-owned, real
-		// directories on macOS and on Linux alike.
-		{"a binary root owns", func(o *Options) { o.BinaryPath = "/usr/bin/env" }},
+		{"a binary root owns", func(o *Options) { o.BinaryPath = binary }},
 		{"a server's daemon", func(o *Options) { o.Interface = false }},
 		{"an install that is not root's", func(o *Options) { o.Euid = func() int { return 1000 } }},
 	} {

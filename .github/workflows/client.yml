@@ -24,6 +24,11 @@ jobs:
         with:
           go-version-file: client/go.mod
           cache-dependency-path: client/go.sum
+      - run: go vet ./...
       - run: go test ./...
+      - run: go test -race ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress
+        env:
+          CGO_ENABLED: '1'
+      - run: go build ./cmd/6net
       - run: go test -tags "$TAGS" ./...
       - run: go build -tags "$TAGS" ./cmd/6net

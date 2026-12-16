@@ -176,6 +176,8 @@ func TestQuoteArgSpeaksOnlyWhenItMustAndEscapesWhenItDoes(t *testing.T) {
 		{"/var/lib/6net", "/var/lib/6net"},
 		{"/usr/local/bin/6net", "/usr/local/bin/6net"},
 		{"", ""},
+		{"/var/lib/%n", "/var/lib/%%n"},
+		{"/opt/%i tools/6net", `"/opt/%%i tools/6net"`},
 		{"/var/lib/6net node", `"/var/lib/6net node"`},
 		{"/var/lib/a\tb", "\"/var/lib/a\tb\""},
 		{`/var/lib/say "hi"`, `"/var/lib/say \"hi\""`},

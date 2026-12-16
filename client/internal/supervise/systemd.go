@@ -106,6 +106,8 @@ func RenderSystemd(u Unit) (string, error) {
 // the word actually needs it, so every path a real installation uses — and
 // every golden unit — renders exactly as it did before.
 func quoteArg(s string) string {
+	// systemd expands specifiers even inside quotes.
+	s = strings.ReplaceAll(s, "%", "%%")
 	if !strings.ContainsAny(s, " \t\n\r\v\f\"'\\") {
 		return s
 	}
