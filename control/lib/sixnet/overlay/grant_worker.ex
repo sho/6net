@@ -26,13 +26,23 @@ defmodule Sixnet.Overlay.GrantWorker do
   `:obsolete` too: the registration it was owed for rolled back, or the row was
   deleted, and there is nothing left to grant.
 
+  ## A person's node is granted only where the person still is
+
+  The job is owed by a registration, and it may run after the person has left
+  the organization it names. A machine's removal revokes its node, which is
+  `:obsolete` above; a person removed from one organization keeps their node in
+  the others, so the node says nothing. Their grant therefore goes through
+  `Sixnet.Overlay.UserGrants.ensure_member_grant/4`, which reads the membership
+  under the lock its removal takes. No live membership is `:obsolete` too.
+
   ## No enrollment lock
 
-  `ensure/4` takes `node_grant_events → reach_grant_events → node_events` and no
-  enrollment lock. That lock is org-wide (`enrollment_events.org_seq`) and
-  `register/1` holds it, so a worker holding it through grant work would block
-  every OTHER enrollment's register callback — the exact contention this defer
-  removes. The node-subject lock is what serializes the job against a revoke.
+  `ensure/4` takes `node_grant_events → reach_grant_events → node_events`, after
+  the person's own lock where the node is a person's, and no enrollment lock.
+  That lock is org-wide (`enrollment_events.org_seq`) and `register/1` holds it,
+  so a worker holding it through grant work would block every OTHER
+  enrollment's register callback — the exact contention this defer removes. The
+  node-subject lock is what serializes the job against a revoke.
 
   ## Unique per node and organization, not per attempt
 
@@ -59,6 +69,7 @@ defmodule Sixnet.Overlay.GrantWorker do
   alias Sixnet.Actor
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
 
   @telemetry [:sixnet, :overlay, :grant]
@@ -92,8 +103,9 @@ defmodule Sixnet.Overlay.GrantWorker do
   Grants the node named in `args`, and reports what it came to.
 
   `:ok` whenever the node is granted or the grant is already there, and `:ok`
-  for an `:obsolete` node — one revoked or gone since the job was enqueued, which
-  is a job that is done rather than one that failed. A closed organization
+  for an `:obsolete` one — a node revoked or gone, or a person removed from the
+  organization, since the job was enqueued — which is a job that is done rather
+  than one that failed. A closed organization
   gives no new node a place: `{:cancel, :organization_closed}`, and no
   telemetry. Any other error returns
   `{:error, reason}` so Oban retries. The `#{inspect(@telemetry)}` telemetry
@@ -129,11 +141,17 @@ defmodule Sixnet.Overlay.GrantWorker do
     with %Node{} = node <- Repo.get(Node, node_id),
          %{id: _} = organization <- Repo.get(Network, org_id) do
       actor = Actor.system(:overlay_head, network_id: organization.id)
-      Grants.ensure(actor, node, organization, causation_id: registered_event_id)
+      place(actor, node, organization, causation_id: registered_event_id)
     else
       nil -> {:error, :obsolete}
     end
   end
+
+  defp place(actor, %Node{user_id: nil} = node, organization, opts),
+    do: Grants.ensure(actor, node, organization, opts)
+
+  defp place(actor, %Node{} = node, organization, opts),
+    do: UserGrants.ensure_member_grant(actor, node, organization, opts)
 
   defp outcome({:ok, _grant}), do: :granted
   defp outcome({:error, :obsolete}), do: :obsolete

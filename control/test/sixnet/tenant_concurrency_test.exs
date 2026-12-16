@@ -94,6 +94,98 @@ defmodule Sixnet.TenantConcurrencyTest do
     assert {:error, :not_found} = unboxed(fn -> put.(b) end)
   end
 
+  # The setup gave each tenant one network. Over HTTP, as a client would.
+  describe "a tenant one network short of its limit" do
+    setup %{a: a} do
+      {:ok, tenant, credential} = unboxed(fn -> Tenants.rotate(a.tenant) end)
+      {:ok, tenant} = unboxed(fn -> Tenants.set_max_networks(tenant, 2) end)
+      %{tenant: tenant, credential: credential}
+    end
+
+    defp put_network(ctx, id) do
+      body = %{name: "n", slug: "net-#{System.unique_integer([:positive])}"}
+      conn = SixnetWeb.ApiHelpers.call(ctx.credential, :put, "/networks/#{id}", body)
+      {conn.status, Jason.decode!(conn.resp_body)}
+    end
+
+    defp made(tenant) do
+      unboxed(fn ->
+        Repo.aggregate(from(n in Network, where: n.tenant_id == ^tenant.id), :count)
+      end)
+    end
+
+    test "waits for the one being made, and is then refused", ctx do
+      test = self()
+
+      first =
+        Task.async(fn ->
+          unboxed(fn ->
+            Repo.transact(fn ->
+              answer = put_network(ctx, UUIDv7.generate())
+              send(test, :written)
+              receive do: (:commit -> {:ok, answer})
+            end)
+          end)
+        end)
+
+      assert_receive :written, 5_000
+      second = Task.async(fn -> unboxed(fn -> put_network(ctx, UUIDv7.generate()) end) end)
+      refute Task.yield(second, 200), "the second network was not held back by the first"
+
+      send(first.pid, :commit)
+      assert {:ok, {201, _network}} = Task.await(first)
+      assert {409, %{"error" => "network_limit"}} = Task.await(second)
+      assert made(ctx.tenant) == 2
+    end
+
+    test "makes one of however many are asked for at once", ctx do
+      for round <- 1..10 do
+        {:ok, _} = unboxed(fn -> Tenants.set_max_networks(ctx.tenant, round + 1) end)
+
+        answers =
+          1..4
+          |> Enum.map(fn _ ->
+            Task.async(fn ->
+              unboxed(fn -> receive do: (:go -> put_network(ctx, UUIDv7.generate())) end)
+            end)
+          end)
+          |> tap(fn tasks -> Enum.each(tasks, &send(&1.pid, :go)) end)
+          |> Task.await_many()
+
+        assert Enum.sort(Enum.map(answers, &elem(&1, 0))) == [201, 409, 409, 409]
+        assert made(ctx.tenant) == round + 1
+      end
+    end
+
+    test "sent one network twice at once, makes it and answers both", ctx do
+      id = UUIDv7.generate()
+      slug = "net-#{System.unique_integer([:positive])}"
+      test = self()
+
+      put = fn -> Api.put_network(ctx.tenant, id, %{"name" => "n", "slug" => slug}) end
+
+      first =
+        Task.async(fn ->
+          unboxed(fn ->
+            Repo.transact(fn ->
+              {:ok, :created, network} = put.()
+              send(test, :written)
+              receive do: (:commit -> {:ok, network})
+            end)
+          end)
+        end)
+
+      assert_receive :written, 5_000
+      second = Task.async(fn -> unboxed(put) end)
+      refute Task.yield(second, 200)
+
+      send(first.pid, :commit)
+      assert {:ok, %Network{}} = Task.await(first)
+      assert {:ok, :updated, %Network{id: ^id}} = Task.await(second)
+      assert made(ctx.tenant) == 2
+    end
+  end
+
   for kind <- [:person, :machine] do
     # B looks while A's row is written and not yet committed, so B cannot see
     # that the id is taken until its own write meets it.

@@ -555,6 +555,61 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
                |> json_response(409)
     end
 
+    defp register(ctx, body),
+      do: ctx.conn |> authed() |> post(~p"/overlay/head/register", body)
+
+    test "a person removed since the key was minted is refused, first time and again", ctx do
+      stub_head!()
+      enrollment = issued(ctx.scope)
+      body = registration(enrollment)
+      {:ok, _ended} = Overlay.end_membership(person_of(ctx.scope), network_of(ctx.scope))
+
+      for _attempt <- 1..2 do
+        assert ctx |> register(body) |> json_response(409) == %{"error" => "not_in_network"}
+      end
+
+      assert %Enrollment{state: :issued, node_id: nil} = Repo.reload!(enrollment)
+      refute Repo.get_by(Node, head_node_id: body["head_node_id"])
+    end
+
+    for field <- ["node_key", "head_node_id"] do
+      test "a #{field} another node holds is refused, and the key is not spent", ctx do
+        first = registration(issued(ctx.scope))
+        assert %{"node_id" => node_id} = ctx |> register(first) |> json_response(200)
+
+        enrollment = issued(ctx.scope)
+        field = unquote(field)
+        taken = registration(enrollment, %{field => first[field]})
+        assert ctx |> register(taken) |> json_response(409) == %{"error" => "conflict"}
+
+        # Nothing was kept of it, so the machine can register under its own.
+        assert %Enrollment{state: :issued, node_id: nil} = Repo.reload!(enrollment)
+        own = registration(enrollment)
+        assert %{"node_id" => other_id} = ctx |> register(own) |> json_response(200)
+        refute other_id == node_id
+
+        # And each registration sent again is still itself.
+        assert %{"node_id" => ^node_id} = ctx |> register(first) |> json_response(200)
+        assert %{"node_id" => ^other_id} = ctx |> register(own) |> json_response(200)
+      end
+    end
+
+    test "a retry under a head node id another node holds is refused, and one under its own is not",
+         ctx do
+      held = registration(issued(ctx.scope))
+      assert ctx |> register(held) |> json_response(200)
+
+      body = registration(issued(ctx.scope))
+      assert %{"node_id" => node_id} = ctx |> register(body) |> json_response(200)
+
+      taken = %{body | "head_node_id" => held["head_node_id"]}
+      assert ctx |> register(taken) |> json_response(409) == %{"error" => "conflict"}
+      assert Repo.get!(Node, node_id).head_node_id == body["head_node_id"]
+
+      retried = %{body | "head_node_id" => "hn-#{unique()}"}
+      assert %{"node_id" => ^node_id} = ctx |> register(retried) |> json_response(200)
+    end
+
     test "a body missing a field the contract names is answered, not raised", ctx do
       full = registration(issued(ctx.scope))
 

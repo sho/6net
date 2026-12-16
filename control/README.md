@@ -65,6 +65,46 @@ Settings for the pieces it talks to:
 | `LOGIN_ORIGIN` | Where a node is sent to sign in |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
+## The gateway
+
+A new installation has no gateway, and until it has one every enrolment is
+409 `no_gateway`. Do this once, after `bin/migrate`, with the service and the
+head running. The command needs the same settings as the service, so run it in
+the service's container. The path is inside that container; choose a directory
+that is not kept in an image or a backup.
+
+1. Mint the key the gateway joins with:
+
+       bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/tmp/gateway.env")'
+
+2. Start the gateway within ten minutes with that file as its environment
+   (`docker run --env-file`). It holds `OVERLAY_ENROLLMENT_ID`,
+   `OVERLAY_PREAUTH_KEY` and `OVERLAY_NONCE`, and names the head to join in a
+   comment.
+3. When the gateway has joined, run the same command again. It gives the
+   gateway its address and listener, and prints its node id and address.
+4. Delete the file, and any copy made for the gateway's host.
+
+**The file is a secret.** Whoever has it before the gateway joins can join in
+its place. It is made so that only the user the service runs as can read it,
+and nothing in it is printed or logged. To copy it out, keep it out of the
+terminal and of other users' reach. This refuses a `gateway.env` that is
+already there, because writing to one would leave it as readable as it was. If
+a copy fails, delete what it left before trying again:
+
+    (umask 077; set -C; docker exec CONTAINER cat /tmp/gateway.env > gateway.env)
+
+The command does whichever step is due, so it is safe to run again:
+
+- If it fails, it exits with an error, leaves no file, and can be run again.
+- If the file is there and no gateway has joined, it refuses, so that it does
+  not lose a key in use. If the key has expired, delete the file and run it
+  again.
+- Once the gateway is in place it says so and changes nothing.
+
+There is no more to do for other networks: each is given the gateway with its
+first enrolment.
+
 ## The control API
 
 A client is a tenant. Make one, and note the credential it prints, which is
@@ -72,13 +112,25 @@ shown once:
 
     bin/sixnet eval 'Sixnet.Release.create_tenant("name")'
 
+A tenant whose own users make networks needs a limit. Every network takes one
+of about 65,500 address prefixes that all tenants share, and closing a network
+does not give its prefix back. `max_networks` is how many a tenant may ever
+make, closed ones included. A tenant made without it has no limit.
+
+    bin/sixnet eval 'Sixnet.Release.create_tenant("name", max_networks: 20_000)'
+    bin/sixnet eval 'Sixnet.Release.set_max_networks("<tenant id>", 30_000)'
+    bin/sixnet eval 'Sixnet.Release.set_max_networks("<tenant id>", nil)'
+
+The last one removes the limit. A change counts from the next call. A limit
+below what the tenant has made stops it making more and takes none away.
+
 Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
 `x-sixnet-actor-display`.
 
 | Call | What it does |
 |---|---|
-| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made |
+| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
 | `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |

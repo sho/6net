@@ -22,6 +22,7 @@ defmodule Sixnet.Api do
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Membership
   alias Sixnet.Subjects.Subject
+  alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
 
   @network_kinds ~w(machine runtime computer)
@@ -36,6 +37,11 @@ defmodule Sixnet.Api do
   A new network needs a name and a slug and is given its address prefix. The
   slug is fixed from then on, because every name in the network hangs under
   it; sending a different one later is `{:error, :slug_fixed}`.
+
+  A tenant that has made as many networks as it may, closed ones included, is
+  `{:error, :network_limit}`, and can still rename the ones it has. When the
+  installation has no prefix left for anyone it is
+  `{:error, :prefix_space_exhausted}`. Neither leaves a network behind.
   """
   @spec put_network(Tenant.t(), Ecto.UUID.t(), map()) ::
           {:ok, :created | :updated, Network.t()} | error()
@@ -57,13 +63,25 @@ defmodule Sixnet.Api do
   defp create_network(tenant, id, attrs) do
     result =
       Repo.transact(fn ->
-        with {:ok, network} <- insert_network(tenant, id, attrs),
+        with :ok <- Tenants.lock_networks(tenant),
+             false <- Repo.exists?(from(n in Network, where: n.id == ^id)),
+             :ok <- Tenants.network_room(tenant),
+             {:ok, network} <- insert_network(tenant, id, attrs),
              {:ok, _prefix} <- Overlay.prefix(network) do
-          {:ok, Repo.get!(Network, id)}
+          {:ok, {:created, Repo.get!(Network, id)}}
+        else
+          # The same call, sent twice at once: the other made it while this one
+          # waited, so it is there now and is not one network too many.
+          true -> {:ok, :made_meanwhile}
+          {:error, reason} -> {:error, reason}
         end
       end)
 
-    with {:ok, network} <- result, do: {:ok, :created, network}
+    case result do
+      {:ok, {:created, network}} -> {:ok, :created, network}
+      {:ok, :made_meanwhile} -> put_network(tenant, id, attrs)
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   defp insert_network(tenant, id, attrs) do

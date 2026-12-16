@@ -100,6 +100,29 @@ defmodule Sixnet.Overlay.GrantWorkerTest do
     end
   end
 
+  describe "perform/1 for a person's node" do
+    test "a person with no live membership there is given nothing, and it costs no prefix", ctx do
+      node = ungranted_node(ctx)
+      elsewhere = Sixnet.AccountsFixtures.organization_fixture()
+
+      assert :ok = perform_job(GrantWorker, %{args(node, ctx) | organization_id: elsewhere.id})
+
+      refute Repo.get_by(NodeGrant, node_id: node.id, organization_id: elsewhere.id)
+      assert is_nil(Repo.reload!(elsewhere).overlay_prefix)
+    end
+
+    test "a grant an admin ended is not brought back", ctx do
+      node = ungranted_node(ctx)
+      assert :ok = perform_job(GrantWorker, args(node, ctx))
+
+      {:ok, _ended} =
+        Overlay.deactivate_address(ctx.scope, grant_of(node, ctx), "taken off the network")
+
+      assert :ok = perform_job(GrantWorker, args(node, ctx))
+      assert %NodeGrant{status: :inactive} = grant_of(node, ctx)
+    end
+  end
+
   describe "transactional outbox" do
     test "the enqueue rolls back with its transaction", ctx do
       node = ungranted_node(ctx)

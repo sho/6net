@@ -43,4 +43,34 @@ defmodule Sixnet.TenantsTest do
     {:ok, _tenant, _credential} = Tenants.create("acme")
     assert {:error, %Ecto.Changeset{}} = Tenants.create("acme")
   end
+
+  describe "the limit on networks" do
+    test "is none unless it is given" do
+      {:ok, tenant, _credential} = Tenants.create("acme")
+      assert Repo.reload!(tenant).max_networks == nil
+
+      {:ok, limited, _credential} = Tenants.create("native", max_networks: 20_000)
+      assert Repo.reload!(limited).max_networks == 20_000
+    end
+
+    test "can be set, changed and lifted, whatever the caller last read" do
+      {:ok, stale, _credential} = Tenants.create("acme")
+
+      for max <- [3, 0, nil, 5, nil] do
+        assert {:ok, %{max_networks: ^max}} = Tenants.set_max_networks(stale, max)
+        assert Repo.reload!(stale).max_networks == max
+      end
+    end
+
+    test "is a whole number and not below zero" do
+      {:ok, tenant, _credential} = Tenants.create("acme")
+
+      for bad <- [-1, 1.5, "many", 3_000_000_000] do
+        assert {:error, %Ecto.Changeset{}} = Tenants.set_max_networks(tenant, bad)
+        assert {:error, %Ecto.Changeset{}} = Tenants.create("other", max_networks: bad)
+      end
+
+      assert Repo.reload!(tenant).max_networks == nil
+    end
+  end
 end

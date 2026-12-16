@@ -39,6 +39,7 @@ defmodule SixnetWeb.Api.Reply do
     gateway_not_platform_owned: {422, "kind_not_allowed"},
     runner_not_registered: {422, "kind_not_allowed"},
     slug_fixed: {409, "slug_fixed"},
+    network_limit: {409, "network_limit"},
     organization_closed: {409, "network_closed"},
     computer_machine: {409, "computer_machine"},
     no_gateway: {409, "no_gateway"},
@@ -55,7 +56,8 @@ defmodule SixnetWeb.Api.Reply do
     unknown_cursor: {410, "unknown_cursor"},
     machine_access_changed: {503, "retry"},
     head_unavailable: {503, "head_unavailable"},
-    gateway_not_configured: {503, "gateway_not_configured"}
+    gateway_not_configured: {503, "gateway_not_configured"},
+    prefix_space_exhausted: {503, "prefix_space_exhausted"}
   }
 
   defmacro __using__(opts) do
