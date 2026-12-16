@@ -537,3 +537,155 @@ func TestFailoverBacksOffWhenHomeGatewayStillNamed(t *testing.T) {
 		t.Fatalf("failover spun without backoff: %d Acme polls in 1.5s", hits)
 	}
 }
+
+func TestFailoverSurvivesRenderLagAndClosedHomeAbsentFromMap(t *testing.T) {
+	const beta, acme = "fd06:6e7:0:1::1", "fd06:6e7:0:2::1"
+	grantBeta := tsnode.ConfigGrant{Org: "beta", OrgID: "org-beta", Address: "fd06:6e7:0:1::a", Label: "box"}
+	grantAcme := tsnode.ConfigGrant{Org: "acme", OrgID: "org-acme", Address: "fd06:6e7:0:2::a", Label: "box"}
+
+	t.Run("403 unknown_peer during render lag rotates once rev 2 lands", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		node := tsnodetest.GatewayNode(t, ctx, []string{grantBeta.Address, grantAcme.Address}, []string{beta, acme})
+		defer node.Close()
+		if _, err := node.AdoptAddresses(ctx); err != nil {
+			t.Fatal(err)
+		}
+		store := &state.Store{Dir: t.TempDir()}
+		var a, b config.Gateway
+		var sa, sb *httptest.Server
+		var acmeProbes atomic.Int32
+		polled := make(chan struct{}, 1)
+		a, sa = testGateway(t, beta, 443, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != config.Path {
+				w.WriteHeader(204)
+				return
+			}
+			if r.URL.Query().Get("since") == "" {
+				json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: a, Grants: []tsnode.ConfigGrant{grantBeta, grantAcme}})
+				return
+			}
+			http.Error(w, `{"error":"unknown_peer"}`, 403)
+		})
+		b, sb = testGateway(t, acme, 443, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != config.Path {
+				w.WriteHeader(204)
+				return
+			}
+			if r.URL.Query().Has("since") {
+				polled <- struct{}{}
+				<-ctx.Done()
+				return
+			}
+			if acmeProbes.Add(1) <= 2 {
+				json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: a, Grants: []tsnode.ConfigGrant{grantBeta, grantAcme}})
+				return
+			}
+			json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 2, Gateway: b, Grants: []tsnode.ConfigGrant{grantAcme}})
+		})
+		a.CAPEM += b.CAPEM
+		b.CAPEM = a.CAPEM
+		id := state.Node{NodeID: "device", NodeCredential: "key", GatewayAddr: beta, GatewayPort: 443, CAPEM: a.CAPEM}
+		if err := store.SaveNode(id); err != nil {
+			t.Fatal(err)
+		}
+		att := Attendance{Session: Session{Node: node}, Store: store, Identity: id, Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + beta + "]:443")}}
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dst := sa.Listener.Addr()
+			if addr == "["+acme+"]:443" {
+				dst = sb.Listener.Addr()
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, dst.String())
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, dial, reportTicks{})
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("daemon exited during render lag: %v", err)
+		case <-polled:
+		case <-ctx.Done():
+			t.Fatal("daemon never rotated to Acme after render lag cleared")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("exit: %v", err)
+		}
+		saved, err := store.LoadNode()
+		if err != nil || saved.GatewayAddr != acme || saved.LastRevision != 2 {
+			t.Fatalf("wrong persisted state after render lag: %v %v", saved, err)
+		}
+	})
+
+	t.Run("organization_closed stays retryable when closed home is absent from netmap and Acme returns 403", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		// Beta was dropped from the live netmap when closed; only Acme remains in ExtraRecords.
+		node := tsnodetest.GatewayNode(t, ctx, []string{grantAcme.Address}, []string{acme})
+		defer node.Close()
+		if _, err := node.AdoptAddresses(ctx); err != nil {
+			t.Fatal(err)
+		}
+		store := &state.Store{Dir: t.TempDir()}
+		var a, b config.Gateway
+		var sa, sb *httptest.Server
+		var acmeProbes atomic.Int32
+		a, sa = testGateway(t, beta, 443, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != config.Path {
+				w.WriteHeader(204)
+				return
+			}
+			http.Error(w, `{"error":"organization_closed"}`, 401)
+		})
+		b, sb = testGateway(t, acme, 443, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != config.Path {
+				w.WriteHeader(204)
+				return
+			}
+			acmeProbes.Add(1)
+			http.Error(w, `{"error":"unknown_peer"}`, 403)
+		})
+		a.CAPEM += b.CAPEM
+		b.CAPEM = a.CAPEM
+		id := state.Node{NodeID: "device", NodeCredential: "key", GatewayAddr: beta, GatewayPort: 443, CAPEM: a.CAPEM}
+		if err := store.SaveNode(id); err != nil {
+			t.Fatal(err)
+		}
+		att := Attendance{Session: Session{Node: node}, Store: store, Identity: id, Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + beta + "]:443")}}
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dst := sa.Listener.Addr()
+			if addr == "["+acme+"]:443" {
+				dst = sb.Listener.Addr()
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, dst.String())
+		}
+		retried := make(chan struct{}, 1)
+		logf := func(format string, args ...any) {
+			if strings.HasPrefix(format, "error:") {
+				select {
+				case retried <- struct{}{}:
+				default:
+				}
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- runDaemon(ctx, Options{Interface: true}, att, logf, dial, reportTicks{})
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("daemon fatally exited on closed home org: %v", err)
+		case <-retried:
+		case <-ctx.Done():
+			t.Fatal("daemon never logged retryable error")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("exit: %v", err)
+		}
+		if acmeProbes.Load() == 0 {
+			t.Fatal("expected failover to probe Acme")
+		}
+	})
+}

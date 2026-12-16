@@ -62,13 +62,11 @@ type Relay struct {
 	// so the test can drive the path in milliseconds — nothing configures it.
 	HeaderDeadline time.Duration
 
-	wg sync.WaitGroup
-
-	// mu guards the two connection sets and the shutdown flag.
+	// mu guards the two connection sets, the in-flight counter, and the shutdown flag.
 	//
 	// accepted holds every connection the accept loop has handed to handle,
 	// from the moment it is accepted until handle returns. A connection blocked
-	// in http.ReadRequest is already counted in wg but is not yet a tunnel, so
+	// in http.ReadRequest is already counted in active but is not yet a tunnel, so
 	// without this set Shutdown would not close it and WaitIdle would never
 	// return: a peer that connects and sends nothing would stall the drain, and
 	// with it serve's whole reconcile.
@@ -77,6 +75,8 @@ type Relay struct {
 	// Shutdown can force-close them: an idle-but-open tunnel has no other
 	// interruption point, its copy loops block until one of these is closed.
 	mu       sync.Mutex
+	cond     *sync.Cond
+	active   int
 	accepted map[net.Conn]struct{}
 	conns    map[net.Conn]struct{}
 	shutdown bool
@@ -95,7 +95,16 @@ const defaultHeaderDeadline = 10 * time.Second
 // tunnels: call Shutdown first (or close the listener and then Shutdown), then
 // WaitIdle to drain the close reports. `connector` uses it on shutdown so a
 // report is not lost to exit.
-func (r *Relay) WaitIdle() { r.wg.Wait() }
+func (r *Relay) WaitIdle() {
+	r.mu.Lock()
+	for r.active > 0 {
+		if r.cond == nil {
+			r.cond = sync.NewCond(&r.mu)
+		}
+		r.cond.Wait()
+	}
+	r.mu.Unlock()
+}
 
 // Shutdown force-closes every connection the relay has accepted — established
 // tunnels and connections still reading their request headers alike — so their
@@ -118,7 +127,7 @@ func (r *Relay) Shutdown(ctx context.Context) error {
 
 	done := make(chan struct{})
 	go func() {
-		r.wg.Wait()
+		r.WaitIdle()
 		close(done)
 	}()
 	select {
@@ -129,26 +138,32 @@ func (r *Relay) Shutdown(ctx context.Context) error {
 	}
 }
 
-// accept registers a freshly accepted connection so Shutdown can close it while
-// it is still reading headers — before there is a tunnel for track to know
-// about. If Shutdown has already swept the set the connection is closed at
-// once, so it is never left open past a shutdown that will not come round again.
-func (r *Relay) accept(c net.Conn) {
+// accept registers a freshly accepted connection and increments the in-flight
+// counter under r.mu so WaitIdle and Shutdown cannot race against Serve.
+// Returns false if Shutdown has already begun, closing c immediately.
+func (r *Relay) accept(c net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.shutdown {
+		_ = c.Close()
+		return false
+	}
 	if r.accepted == nil {
 		r.accepted = make(map[net.Conn]struct{})
 	}
 	r.accepted[c] = struct{}{}
-	if r.shutdown {
-		_ = c.Close()
-	}
+	r.active++
+	return true
 }
 
 func (r *Relay) unaccept(c net.Conn) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	delete(r.accepted, c)
+	r.active--
+	if r.active == 0 && r.cond != nil {
+		r.cond.Broadcast()
+	}
+	r.mu.Unlock()
 }
 
 // track registers a tunnel's conns so Shutdown can force-close them. It returns
@@ -181,12 +196,10 @@ func (r *Relay) Serve(ln net.Listener) error {
 		if err != nil {
 			return err
 		}
-		// Counted, then registered: whatever Shutdown finds in the set, WaitIdle
-		// is already waiting for.
-		r.wg.Add(1)
-		r.accept(conn)
+		if !r.accept(conn) {
+			continue
+		}
 		go func() {
-			defer r.wg.Done()
 			defer r.unaccept(conn)
 			r.handle(conn)
 		}()

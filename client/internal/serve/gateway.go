@@ -114,6 +114,9 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 	current := g.current.Load().gateway
 	currentAddr := netip.MustParseAddr(current.Address)
 	var retry, refused error
+	if config.OrganizationClosed(cause) {
+		retry = cause
+	}
 	for _, addr := range candidates {
 		if addr == currentAddr {
 			// A transport failure on a still-live gateway proves nothing about
@@ -147,9 +150,10 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 		ep.client.CloseIdleConnections()
 		if err == nil {
 			// If a fallback gateway returns the same already-applied document still
-			// pointing at the failing gateway, keep backing off instead of spinning.
+			// pointing at the failing gateway, keep backing off instead of spinning,
+			// and strip any fatal exit code (such as 403 unknown_peer during render lag).
 			if ready && doc.Gateway == current && doc.Revision == currentRevision {
-				retry = cause
+				retry = fmt.Errorf("gateway %s still named after failover probe: %v", current.Address, cause)
 				continue
 			}
 			return doc, nil
