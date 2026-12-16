@@ -1,0 +1,7 @@
+6net 0.1.0 (node_capver 1)
+
+this machine is not enrolled in any organization.
+
+join with the trusted control origin and a private file:
+
+  6net join --origin https://control.example --file enrollment.json

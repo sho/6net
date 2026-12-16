@@ -1,0 +1,19 @@
+[Unit]
+Description=6net connector (io.6net.connector)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/6net serve --state-dir /var/lib/6net
+Restart=on-failure
+RestartPreventExitStatus=2 3 4 5
+RestartSec=2
+User=6net
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/6net /var/log/6net
+
+[Install]
+WantedBy=multi-user.target

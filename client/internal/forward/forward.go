@@ -1,0 +1,394 @@
+// Package forward carries one server-declared service from this node's own
+// overlay address to a Unix socket. Only the gateway may connect. The bytes
+// pass through untouched.
+//
+// A runner host uses `serve --forward`, limited to Kinds. A Sites guest uses
+// `proxy --site-runtime`, with a fixed port and socket. Neither can declare a
+// service by heartbeat or choose what the server marks forwardable.
+//
+// The rule: the forward is bound only while the current document carries
+// exactly one approved, marked entry of the kind; otherwise nothing is bound,
+// the node beats offering nothing, and it waits. No document ends the process:
+// a start is not special. A node may start, or restart, while the entry is
+// absent, whatever makes the server declare it, and a supervisor does not
+// restart an exit 2. The first heartbeat also waits for the first document to
+// be applied, so a node that exited on it would never be heard at all.
+//
+// Below the server's capver floor the node takes on nothing new: a binding
+// whose target is unchanged is kept, and nothing else is bound.
+package forward
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
+)
+
+// Kinds is every service kind accepted by `serve --forward`. It is a positive
+// list: a kind the server marks but that is not here is still refused.
+var Kinds = []string{"vmrunner"}
+
+// DialTimeout bounds the dial to the socket. A runner that is down answers at
+// once; one that does not answer within this is treated as down too.
+const DialTimeout = 5 * time.Second
+
+const siteRuntime = "site_runtime"
+
+// SiteRuntime is the only forward available to a guest proxy.
+func SiteRuntime() Spec {
+	return Spec{Kind: siteRuntime, Socket: "/run/6net-sites/http.sock"}
+}
+
+// Spec is the kind to forward and the socket to carry it to.
+type Spec struct {
+	Kind   string
+	Socket string
+}
+
+func (s Spec) String() string { return s.Kind + "=" + s.Socket }
+
+// Parse reads `<kind>=<absolute unix socket path>`. Every refusal is a usage
+// error, made before the node joins anything.
+func Parse(value string) (Spec, error) {
+	kind, socket, ok := strings.Cut(value, "=")
+	if !ok || kind == "" || !filepath.IsAbs(socket) || filepath.Clean(socket) != socket {
+		return Spec{}, usage("--forward wants <kind>=<socket>, with an absolute socket path, not %q", value)
+	}
+	if !slices.Contains(Kinds, kind) {
+		return Spec{}, usage("--forward forwards only %s, not %q", strings.Join(Kinds, ", "), kind)
+	}
+	return Spec{Kind: kind, Socket: socket}, nil
+}
+
+// Forwarder carries one Spec. Apply every config document to it, and the
+// current one again on an unchanged poll; it binds, rebinds and unbinds as the
+// documents say.
+type Forwarder struct {
+	Spec Spec
+
+	// Listen binds one explicit listener on this node's overlay address.
+	// tsnode.Node.Listen, outside the tests.
+	Listen func(addr netip.Addr, port uint16) (net.Listener, error)
+
+	// Attribute is who a connection came from: gateway.Attributor over
+	// tsnode.Node.WhoIs, outside the tests.
+	Attribute gateway.Attribute
+
+	// Dial reaches the socket. A unix dial bounded by DialTimeout when nil.
+	Dial func(ctx context.Context, socket string) (net.Conn, error)
+
+	// Log is where the forwarder says what it is doing. Nil is silence.
+	Log func(format string, args ...any)
+
+	// mu orders Apply and Stop. The gateway has its own atomic, because a
+	// connection reads it while Apply, holding mu, waits for connections.
+	mu      sync.Mutex
+	current *binding
+	// reason is why nothing is bound, as last logged. Empty while bound.
+	reason  string
+	gateway atomic.Pointer[netip.Addr]
+}
+
+// target is where the forward listens: this node's own address in the
+// service's organization, and the service's port.
+type target struct {
+	address netip.Addr
+	port    uint16
+}
+
+// Apply takes one config document and leaves the forward bound where it says,
+// or unbound. It says why nothing is bound once, and again only when the
+// reason changes, so a node that waits does not log once a poll.
+func (f *Forwarder) Apply(ctx context.Context, document *config.Document) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	gateway, _ := netip.ParseAddr(document.Gateway.Address)
+	want, reason := f.target(document, gateway)
+	// A Sites gateway change also withdraws its open connections. Never
+	// publish a new org's gateway to the old org's listener.
+	changedGateway := f.Spec.Kind == siteRuntime && f.currentGateway() != gateway
+	if f.current != nil && (f.current.target != want || changedGateway) {
+		f.current.stop()
+		f.current = nil
+	}
+	f.gateway.Store(&gateway)
+	if f.current != nil {
+		return
+	}
+	if want == (target{}) {
+		f.wait(reason)
+		return
+	}
+
+	if document.CapverFloor > version.NodeCapver {
+		f.wait("this connector is below the server's capver floor and takes on nothing new")
+		return
+	}
+
+	ln, err := f.Listen(want.address, want.port)
+	if err != nil {
+		// The next poll tries again, on the same document if it is unchanged.
+		f.wait(fmt.Sprintf("could not bind [%s]:%d: %v", want.address, want.port, err))
+		return
+	}
+	f.current = f.serve(ctx, want, ln)
+	f.reason = ""
+	f.logf("forward %s: serving [%s]:%d", f.Spec, want.address, want.port)
+}
+
+// wait records why nothing is bound, and says so if that is news.
+func (f *Forwarder) wait(reason string) {
+	if reason == f.reason {
+		return
+	}
+	f.reason = reason
+	f.logf("forward %s: nothing bound, %s", f.Spec, reason)
+}
+
+// Stop unbinds and closes every open connection.
+func (f *Forwarder) Stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.current != nil {
+		f.current.stop()
+		f.current = nil
+	}
+}
+
+// marked is every entry of this node's own services that is of the kind and
+// marked forwardable. Leasable is never read: it is other nodes' services.
+func (f *Forwarder) marked(document *config.Document) []config.Service {
+	var marked []config.Service
+	for _, service := range document.Services {
+		if service.Kind == f.Spec.Kind && service.Forwardable {
+			marked = append(marked, service)
+		}
+	}
+	return marked
+}
+
+// target is where the document says to listen, or the zero target and why
+// nothing is to be bound.
+func (f *Forwarder) target(document *config.Document, gateway netip.Addr) (target, string) {
+	marked := f.marked(document)
+	switch {
+	case len(marked) == 0:
+		return target{}, "the server declares no forwardable " + f.Spec.Kind + " service on this node"
+	case len(marked) > 1:
+		return target{}, fmt.Sprintf("the server marks %d forwardable %s services on this node, and none is picked",
+			len(marked), f.Spec.Kind)
+	}
+
+	service := marked[0]
+	if service.State != "approved" {
+		return target{}, fmt.Sprintf("the %s service is %s, not approved", f.Spec.Kind, service.State)
+	}
+	if service.Port < 1 || service.Port > 65535 {
+		return target{}, fmt.Sprintf("the %s service's port %d is not a TCP port", f.Spec.Kind, service.Port)
+	}
+
+	for _, grant := range document.Grants {
+		if grant.Org != service.Org {
+			continue
+		}
+		address, err := netip.ParseAddr(grant.Address)
+		if err != nil {
+			continue
+		}
+		if service.Kind == siteRuntime {
+			if f.Spec != SiteRuntime() || service.Port != 7471 {
+				return target{}, "site_runtime requires the watchdog socket and port 7471"
+			}
+			own, err := netip.ParseAddr(service.Address)
+			if err != nil || own != address {
+				return target{}, "site_runtime does not name this node's address in its organization"
+			}
+			prefix, err := tsnode.OrgPrefix(address)
+			if err != nil || !prefix.Contains(gateway) {
+				return target{}, "site_runtime has no gateway in its organization"
+			}
+		}
+		return target{address: address, port: uint16(service.Port)}, ""
+	}
+	return target{}, "this node holds no address in the service's organization " + service.Org
+}
+
+func (f *Forwarder) logf(format string, args ...any) {
+	if f.Log != nil {
+		f.Log(format, args...)
+	}
+}
+
+func (f *Forwarder) currentGateway() netip.Addr {
+	if gateway := f.gateway.Load(); gateway != nil {
+		return *gateway
+	}
+	return netip.Addr{}
+}
+
+func (f *Forwarder) dial(ctx context.Context) (net.Conn, error) {
+	if f.Dial != nil {
+		return f.Dial(ctx, f.Spec.Socket)
+	}
+	return dialUnix(ctx, f.Spec.Socket)
+}
+
+// dialUnix is the real dial: the socket, bounded by DialTimeout.
+func dialUnix(ctx context.Context, socket string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: DialTimeout}).DialContext(ctx, "unix", socket)
+}
+
+// binding is one bound listener and every connection open through it.
+type binding struct {
+	target target
+	cancel context.CancelFunc
+	ln     net.Listener
+
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
+	wg     sync.WaitGroup
+}
+
+func (f *Forwarder) serve(ctx context.Context, t target, ln net.Listener) *binding {
+	ctx, cancel := context.WithCancel(ctx)
+	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]struct{}{}}
+
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		<-ctx.Done()
+		b.closeAll()
+	}()
+
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		for {
+			peer, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if !b.track(peer) {
+				_ = peer.Close()
+				return
+			}
+			b.wg.Add(1)
+			go func() {
+				defer b.wg.Done()
+				f.carry(ctx, b, peer)
+			}()
+		}
+	}()
+	return b
+}
+
+// carry lets the gateway in, and nobody else, and then copies. Both checks
+// pass before the socket is dialled and before a byte is read from the peer.
+func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
+	defer b.untrack(peer)
+	defer peer.Close()
+
+	if err := f.admit(ctx, peer); err != nil {
+		f.logf("forward %s: closed %s: %v", f.Spec, peer.RemoteAddr(), err)
+		return
+	}
+
+	local, err := f.dial(ctx)
+	if err != nil {
+		// No retry: the gateway's caller asks again, and a runner that is
+		// down should be seen to be down.
+		f.logf("forward %s: closed %s: the socket did not answer: %v", f.Spec, peer.RemoteAddr(), err)
+		return
+	}
+	if !b.track(local) {
+		_ = local.Close()
+		return
+	}
+	defer b.untrack(local)
+	defer local.Close()
+
+	// Either side ending ends both, as the egress relay's tunnel does.
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(local, peer); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(peer, local); done <- struct{}{} }()
+	<-done
+	_ = local.Close()
+	_ = peer.Close()
+	<-done
+}
+
+// admit is the second check after the reach rules: the head attributes the
+// connection to the address it came from, and that address is the organization's
+// gateway's, as the current document names it.
+func (f *Forwarder) admit(ctx context.Context, peer net.Conn) error {
+	remote, err := netip.ParseAddrPort(peer.RemoteAddr().String())
+	if err != nil {
+		return fmt.Errorf("the peer %q is not an overlay address and port", peer.RemoteAddr())
+	}
+	local, err := netip.ParseAddrPort(peer.LocalAddr().String())
+	if err != nil {
+		return fmt.Errorf("the listener %q is not an overlay address and port", peer.LocalAddr())
+	}
+
+	attributed, err := f.Attribute(ctx, remote, local.Addr())
+	if err != nil {
+		return err
+	}
+	gateway := f.currentGateway()
+	if !gateway.IsValid() || attributed != gateway {
+		return fmt.Errorf("%s is not the gateway (%s)", attributed, gateway)
+	}
+	return nil
+}
+
+func (b *binding) track(conn net.Conn) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.conns[conn] = struct{}{}
+	return true
+}
+
+func (b *binding) untrack(conn net.Conn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.conns, conn)
+}
+
+func (b *binding) closeAll() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	_ = b.ln.Close()
+	for conn := range b.conns {
+		_ = conn.Close()
+	}
+}
+
+// stop closes the listener and every connection, and waits for them.
+func (b *binding) stop() {
+	b.cancel()
+	b.wg.Wait()
+}
+
+func usage(format string, args ...any) error {
+	return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(format, args...))
+}
