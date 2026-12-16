@@ -1,0 +1,12 @@
+<h1>Your account</h1>
+<p>You sign in as <strong><%= @account.email %></strong>. Whoever can read that mailbox can sign in to this account.</p>
+<h2>Where you are signed in</h2>
+<ul>
+<%= for session <- @sessions do %>
+  <li>Signed in <%= time(session.authenticated_at) %><%= if session.id == @current do %> (this browser)<% end %></li>
+<% end %>
+</ul>
+<form method="post" action="<%= ~p"/logout/everywhere" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit">Sign out everywhere</button>
+</form>

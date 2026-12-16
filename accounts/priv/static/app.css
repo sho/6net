@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light dark;
+  --text: light-dark(#17201c, #e6ece9);
+  --dim: light-dark(#56625c, #9aa8a1);
+  --page: light-dark(#fbfcfb, #111614);
+  --line: light-dark(#d4dcd8, #2d3733);
+  --act: light-dark(#0b6b4f, #6fd3b0);
+  --on-act: light-dark(#ffffff, #0c1512);
+  --bad: light-dark(#a32a1c, #ff9c8c);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 1rem/1.55 system-ui, sans-serif;
+}
+
+header, main { max-width: 36rem; margin: 0 auto; padding: 1rem 1.25rem; }
+header { display: flex; align-items: center; justify-content: space-between; }
+nav { display: flex; align-items: center; gap: 1.25rem; }
+main { padding-top: 2.5rem; }
+
+.name { color: var(--text); font-weight: 650; text-decoration: none; }
+h1 { margin: 0 0 1rem; font-size: 1.6rem; line-height: 1.2; overflow-wrap: anywhere; }
+h2 { margin: 2rem 0 0.5rem; font-size: 1.1rem; }
+a { color: var(--act); }
+code { font: 0.95em ui-monospace, monospace; overflow-wrap: anywhere; }
+
+label { display: block; margin: 1.5rem 0 0.35rem; font-weight: 600; }
+input[type="email"] {
+  width: 100%;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--dim);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  margin-top: 1rem;
+  padding: 0.6rem 1.1rem;
+  border: 1px solid var(--act);
+  border-radius: 4px;
+  background: var(--act);
+  color: var(--on-act);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.5; cursor: default; }
+button.quiet { margin: 0; padding: 0; border: 0; background: none; color: var(--act); font-weight: 400; text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--act); outline-offset: 2px; }
+
+.problem { margin: 0.5rem 0 0; color: var(--bad); }
+
+dl { margin: 0; border-top: 1px solid var(--line); }
+dt { padding-top: 0.75rem; color: var(--dim); font-size: 0.9rem; }
+dd { margin: 0; padding-bottom: 0.75rem; border-bottom: 1px solid var(--line); }

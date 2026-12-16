@@ -1,0 +1,12 @@
+<h1>Sign in to 6net</h1>
+<p>We will send you a link. If you are new here, it makes your account.</p>
+<form method="post" action="<%= ~p"/login" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="return_to" value="<%= @return_to %>">
+  <label for="email">Email address</label>
+  <input id="email" name="email" type="email" autocomplete="email" required autofocus>
+<%= if @problem do %>
+  <p class="problem" role="alert"><%= @problem %></p>
+<% end %>
+  <button type="submit">Send me a link</button>
+</form>

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><%= @title %> · 6net</title>
+  <link rel="stylesheet" href="<%= ~p"/app.css" %>">
+</head>
+<body>
+  <header>
+    <a class="name" href="<%= ~p"/" %>">6net</a>
+<%= if @session do %>
+    <nav>
+      <a href="<%= ~p"/account" %>">Account</a>
+      <form method="post" action="<%= ~p"/logout" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <button type="submit" class="quiet">Sign out</button>
+      </form>
+    </nav>
+<% end %>
+  </header>
+  <main>
+<%= @inner_content %>
+  </main>
+</body>
+</html>

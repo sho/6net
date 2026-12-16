@@ -1,0 +1,13 @@
+<h1><%= @org.name %></h1>
+<dl>
+  <dt>Organisation</dt>
+  <dd>Personal</dd>
+  <dt>Name on the network</dt>
+  <dd><code><%= @org.slug %></code></dd>
+  <dt>Network</dt>
+  <dd><%= status(@status) %></dd>
+<%= if @org.prefix do %>
+  <dt>Addresses</dt>
+  <dd><code><%= @org.prefix %></code></dd>
+<% end %>
+</dl>

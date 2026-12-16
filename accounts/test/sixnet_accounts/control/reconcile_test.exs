@@ -1,0 +1,349 @@
+defmodule SixnetAccounts.Control.ReconcileTest do
+  use SixnetAccounts.DataCase, async: false
+
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
+
+  alias SixnetAccounts.Control.Anchor
+  alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Control.Lane
+  alias SixnetAccounts.Control.Lanes
+  alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.Release
+
+  setup do
+    ControlStub.answer_with(fn _call -> :ok end)
+    :ok
+  end
+
+  # An account whose personal network is in force there.
+  defp settled! do
+    {account, org} = networked!()
+    assert Lanes.deliver(org.id) == :done
+    {account, Repo.reload!(org)}
+  end
+
+  # An organisation made on purpose, which the next change adds a page for.
+  defp org!(owner, fields \\ []) do
+    org =
+      Repo.insert!(
+        struct!(
+          %Org{
+            name: "Acme",
+            slug: "acme-#{System.unique_integer([:positive])}",
+            network_requested_at: DateTime.utc_now(),
+            prefix: "fd06:6e7:0:9::/64"
+          },
+          fields
+        )
+      )
+
+    membership!(org, owner, role: :owner)
+    org
+  end
+
+  defp pause!, do: capture_log(fn -> State.pause("the database was restored") end)
+
+  defp reconcile!(tenant \\ ControlStub.tenant_id()) do
+    ControlStub.full_calls()
+    {output, _log} = with_log(fn -> capture_io(fn -> Release.reconcile_control(tenant) end) end)
+    output
+  end
+
+  defp refused!(tenant \\ ControlStub.tenant_id()) do
+    before = Repo.all(from(c in Command, order_by: c.id))
+    error = assert_raise RuntimeError, fn -> Release.reconcile_control(tenant) end
+    assert Repo.all(from(c in Command, order_by: c.id)) == before
+    error.message
+  end
+
+  defp report, do: with_io(&Release.control_report/0) |> elem(0)
+
+  defp written(lane) do
+    Repo.all(
+      from(c in Command,
+        where: c.lane == ^lane and c.reconciling,
+        order_by: c.seq,
+        select: {c.kind, c.account_id}
+      )
+    )
+  end
+
+  defp deliver_all do
+    for lane <- Commands.due_lanes(), do: Lanes.deliver(lane)
+  end
+
+  describe "the report" do
+    test "says that all is well, and changes nothing" do
+      {_account, org} = settled!()
+      before = Repo.get!(State, 1)
+
+      assert %{
+               tenant: :ok,
+               paused: nil,
+               networks_made: 1,
+               networks_found: 1,
+               missing_networks: []
+             } = seen = report()
+
+      assert seen.tenant_id == ControlStub.tenant_id()
+      assert Repo.get!(State, 1) == before
+      assert {"GET", "/networks/#{org.id}"} in ControlStub.calls()
+    end
+
+    test "reads while paused, and only reads" do
+      settled!()
+      ControlStub.full_calls()
+      pause!()
+      assert %{paused: "the database was restored", networks_found: 1} = report()
+      assert Enum.all?(ControlStub.calls(), &match?({"GET", _path}, &1))
+    end
+
+    test "names what is missing there, what we do not know, and what should be gone" do
+      {account, org} = settled!()
+      {_bob, gone} = settled!()
+      removed = device!(account, removed_at: DateTime.utc_now())
+      kept = device!(account)
+      stranger = UUIDv7.generate()
+
+      nodes = [
+        %{node_id: removed.node_id, owner: %{kind: "user", id: account.id}},
+        %{node_id: kept.node_id, owner: %{kind: "user", id: account.id}},
+        %{node_id: stranger, owner: %{kind: "user", id: UUIDv7.generate()}},
+        # The platform's gateway is in every network.
+        %{node_id: UUIDv7.generate(), owner: %{kind: "machine", id: UUIDv7.generate()}}
+      ]
+
+      ControlStub.answer_with(fn call ->
+        cond do
+          call.path == "/networks/#{gone.id}" -> {404, %{error: "not_found"}}
+          String.ends_with?(call.path, "/nodes") -> {200, %{nodes: nodes}}
+          true -> :ok
+        end
+      end)
+
+      seen = report()
+      assert seen.missing_networks == [gone.id]
+      assert seen.unknown_nodes == [%{node_id: stranger, network_id: org.id}]
+      assert seen.removed_devices_active == [removed.node_id]
+    end
+
+    test "asks nothing with a credential that names another tenant" do
+      settled!()
+      ControlStub.full_calls()
+      ControlStub.configure(credential: "sixnet_0193a000-0000-7000-8000-0000000000ff_x")
+      assert %{tenant: {:error, _reason}, networks_made: 0} = report()
+      assert ControlStub.calls() == []
+    end
+  end
+
+  describe "reconciling is refused" do
+    test "unless paused, for this tenant, with answers about networks it knows" do
+      {_account, org} = settled!()
+      assert refused!() =~ "not paused"
+      pause!()
+      assert refused!("0193a000-0000-7000-8000-0000000000ff") =~ "tenant is not"
+
+      ControlStub.answer_with(fn _call -> {404, %{error: "not_found"}} end)
+      assert refused!() =~ "none of the networks"
+
+      ControlStub.answer_with(fn _call -> :no_answer end)
+      assert refused!() =~ "did not answer"
+
+      ControlStub.answer_with(fn _call -> {401, %{error: "unauthorized"}} end)
+      assert refused!() =~ "did not answer"
+
+      ControlStub.answer_with(fn _call -> :ok end)
+
+      Repo.update_all(from(l in Lane, where: l.lane == ^org.id),
+        set: [lease_expires_at: DateTime.add(DateTime.utc_now(), 30)]
+      )
+
+      assert refused!() =~ "still being made"
+
+      ControlStub.configure(credential: "sixnet_0193a000-0000-7000-8000-0000000000ff_x")
+      assert refused!("0193a000-0000-7000-8000-0000000000ff") =~ "another tenant"
+      assert State.paused?()
+    end
+  end
+
+  describe "reconciling" do
+    test "replaces every unfinished command with the state as it is now, and resumes" do
+      {ada, org} = settled!()
+      add!(org, ada)
+      stale = remove!(org, ada)
+
+      Repo.update_all(from(l in Lane, where: l.lane == ^org.id),
+        set: [stopped_at: DateTime.utc_now(), stopped_reason: "422"]
+      )
+
+      Anchor.keep(%{"position" => 9, "record_id" => "r", "occurred_at" => "t"})
+      pause!()
+
+      assert reconcile!() =~ "resumed: 2 commands written"
+      assert Repo.reload!(stale).state == :cancelled
+      assert written(org.id) == [put_network: nil, add_member: ada.id]
+      # The events are read again from the start.
+      assert %{paused_at: nil, cursor: 0, anchor: nil} = State.get()
+      assert Commands.stopped_lanes() == 0
+
+      ControlStub.full_calls()
+      assert Commands.due_lanes() == [org.id]
+      deliver_all()
+      assert Enum.map(ControlStub.full_calls(), & &1.actor.id) |> Enum.uniq() == [nil]
+      assert Commands.lane_status(org.id) == :empty
+    end
+
+    test "keeps somebody who left and came back, and does not remove them on the way" do
+      {ada, _personal} = settled!()
+      {bob, _personal} = settled!()
+      acme = org!(ada)
+      membership!(acme, bob, ended_at: DateTime.utc_now())
+      membership!(acme, bob)
+      pause!()
+      reconcile!()
+      people = Enum.sort([ada.id, bob.id])
+      assert written(acme.id) == [{:put_network, nil} | Enum.map(people, &{:add_member, &1})]
+    end
+
+    test "removes before it adds, once for each person however often they left" do
+      {ada, _personal} = settled!()
+      {bob, _personal} = settled!()
+      acme = org!(ada)
+      for _n <- 1..2, do: membership!(acme, bob, ended_at: DateTime.utc_now())
+      pause!()
+      reconcile!()
+      assert written(acme.id) == [remove_member: bob.id, put_network: nil, add_member: ada.id]
+    end
+
+    test "a 404 to any of its removals is success, whatever was known before" do
+      {ada, personal} = settled!()
+      acme = org!(ada, closed_at: DateTime.utc_now())
+      {bob, _personal} = settled!()
+      add!(acme, bob)
+      Lanes.deliver(acme.id)
+      membership!(acme, bob, ended_at: DateTime.utc_now())
+      device!(ada, removed_at: DateTime.utc_now())
+      share!(personal, ada, removed_at: DateTime.utc_now(), service_id: UUIDv7.generate())
+      share!(personal, ada, removed_at: DateTime.utc_now(), port: 80)
+      pause!()
+      reconcile!()
+
+      ControlStub.answer_with(fn call ->
+        if call.method == "DELETE" or call.path =~ ~r/closure|services/,
+          do: {404, %{error: "not_found"}},
+          else: :ok
+      end)
+
+      assert deliver_all() |> Enum.uniq() == [:done]
+      refute State.paused?()
+      assert Commands.due_lanes() == []
+    end
+
+    test "closes what was closed here, and opens nothing in it" do
+      {ada, _personal} = settled!()
+      acme = org!(ada, closed_at: DateTime.utc_now())
+      pause!()
+      reconcile!()
+      assert written(acme.id) == [close_network: nil]
+    end
+
+    test "revokes devices that were removed, through their owner's personal network" do
+      {ada, personal} = settled!()
+      acme = org!(ada)
+      device = device!(ada, removed_at: DateTime.utc_now())
+      device!(ada)
+      pause!()
+      reconcile!()
+
+      assert [remove_device: ada.id, put_network: nil, add_member: ada.id] == written(personal.id)
+      assert written(acme.id) == [put_network: nil, add_member: ada.id]
+      ControlStub.full_calls()
+      Lanes.deliver(personal.id)
+
+      assert hd(ControlStub.calls()) ==
+               {"DELETE", "/networks/#{personal.id}/nodes/#{device.node_id}"}
+    end
+
+    test "closes a withdrawn share whose command it replaced" do
+      {ada, personal} = settled!()
+      share = share!(personal, ada, service_id: UUIDv7.generate(), removed_at: DateTime.utc_now())
+      pending = command!(fn -> Commands.unshare_port(personal, share, nil) end)
+      pause!()
+      reconcile!()
+
+      assert Repo.reload!(pending).state == :cancelled
+      assert [{:unshare_port, _ada} | _rest] = written(personal.id)
+      ControlStub.full_calls()
+      Lanes.deliver(personal.id)
+
+      assert hd(ControlStub.calls()) ==
+               {"DELETE", "/networks/#{personal.id}/services/#{share.service_id}"}
+    end
+
+    test "leaves a port that has been shared again open" do
+      {ada, personal} = settled!()
+      old = share!(personal, ada, service_id: UUIDv7.generate(), removed_at: DateTime.utc_now())
+      share!(personal, ada, service_id: old.service_id, node_id: old.node_id)
+      pause!()
+      reconcile!()
+      assert written(personal.id) == [put_network: nil, add_member: ada.id]
+    end
+
+    test "removes those who have left 6net from everywhere, and only then the person" do
+      {ada, personal} = settled!()
+      {bob, _personal} = settled!()
+      acme = org!(bob)
+      membership!(acme, ada, ended_at: DateTime.utc_now())
+      state!(ada, :closing)
+      personal |> Ecto.Changeset.change(closed_at: DateTime.utc_now()) |> Repo.update!()
+      pause!()
+      reconcile!()
+
+      assert written(personal.id) == [remove_member: ada.id, close_network: nil]
+      assert [{:remove_member, left} | _rest] = written(acme.id)
+      assert left == ada.id
+      assert written(ada.id) == [remove_person: ada.id]
+
+      assert {:later, _seconds} = Lanes.deliver(ada.id)
+      for lane <- [personal.id, acme.id], do: assert(Lanes.deliver(lane) == :done)
+      assert Lanes.deliver(ada.id) == :done
+    end
+
+    test "asks for no network that was never asked for" do
+      settled!()
+      account = account!()
+      ControlStub.full_calls()
+      pause!()
+      reconcile!()
+      refute Repo.exists?(from(c in Command, where: c.account_id == ^account.id))
+      assert Repo.all(from(d in "network_days", select: d.used)) == [1]
+    end
+
+    test "takes the lane from a worker that stopped answering" do
+      {_ada, org} = settled!()
+
+      Repo.update_all(Lane,
+        set: [
+          lease_token: Ecto.UUID.generate(),
+          lease_expires_at: DateTime.add(DateTime.utc_now(), -1)
+        ]
+      )
+
+      pause!()
+      reconcile!()
+      assert Repo.get!(Lane, org.id).lease_token == nil
+    end
+  end
+
+  test "pause_control pauses, with the operator's reason" do
+    {output, log} =
+      with_log(fn -> capture_io(fn -> Release.pause_control("restoring control/") end) end)
+
+    assert output =~ "paused: restoring control/"
+    assert log =~ "ALARM control_paused"
+    assert State.get().paused_reason == "restoring control/"
+  end
+end
