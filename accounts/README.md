@@ -1,0 +1,140 @@
+# 6net accounts
+
+Where people sign in to 6net. It keeps accounts, sessions and organisations,
+and tells the control plane (`control/`) who belongs in which network.
+
+It is designed in
+[`docs/superpowers/specs/2026-12-16-native-identity-design.md`](../docs/superpowers/specs/2026-12-16-native-identity-design.md).
+What is here: signing in by mail, sessions, a personal organisation for each
+account, and the delivery of commands to the control API. Shared organisations
+and invitations, devices and the command line, and GitHub and passkeys come
+after it. It has not been deployed.
+
+It is an application of its own. It shares no code and no database with
+`control/`, and reaches it only over `/api/v1`, as one tenant. A test
+(`test/architecture/boundary_test.exs`) fails if that changes.
+
+## Development
+
+Needs Elixir 1.20, Erlang/OTP 29 and PostgreSQL 18.
+
+    mix setup
+    mix phx.server     # http://localhost:4010
+    mix test
+
+In development mail goes to the log, sign-in link and all.
+
+To have a network made, run `control/` beside it and set `CONTROL_CREDENTIAL`
+(and `CONTROL_URL`, if it is not `http://localhost:4000`). Without a credential
+the service starts paused: people can sign in, and what is meant for the
+control API waits. It stays paused once you set one. `mix ecto.reset` is the
+short way out.
+
+The tests use a stand-in for the control API. To check that it behaves as the
+real one does, run these against a `control/` you can throw away, after making
+a tenant there. They create networks and people in it.
+
+    CONTRACT_CONTROL_URL=http://localhost:4000 \
+    CONTRACT_CONTROL_CREDENTIAL=sixnet_... \
+    mix test --only contract
+
+## Running a release
+
+    docker build --platform linux/amd64 -t sixnet-accounts .
+
+The image runs `bin/server`. Run `bin/migrate` once before each new version
+starts; it is safe to run again.
+
+Make this service its tenant in `control/` first, with a limit, and keep the
+credential it prints (see [`control/README.md`](../control/README.md#the-control-api)):
+
+    bin/sixnet eval 'Sixnet.Release.create_tenant("6net", max_networks: 20_000)'
+
+The first start records which tenant that is. A credential for any other is
+refused from then on, and pauses the service.
+
+Required settings:
+
+| Name | What it is |
+|---|---|
+| `DATABASE_URL` | `ecto://USER:PASS@HOST/DATABASE`. Not the control plane's database |
+| `SECRET_KEY_BASE` | 64 bytes or more; `mix phx.gen.secret` |
+| `PHX_HOST` | The public name, such as `account.6net.io`. Sign-in links point to it |
+| `CONTROL_URL` | The control API's address, such as `https://control.6net.io` |
+| `CONTROL_CREDENTIAL` | This service's tenant credential |
+| `SMTP_URL` | `smtp://USER:PASS@HOST:587`, which must move to TLS, or `smtps://USER:PASS@HOST:465`. The server's certificate is checked against the image's CA certificates. Percent-encode a `@`, `:`, `/` or `%` in the name or password |
+| `MAIL_FROM` | Such as `6net <login@6net.io>` |
+
+Optional settings:
+
+| Name | Default | What it is |
+|---|---|---|
+| `PORT` | 4010 | Where it listens, without TLS. Cookies need HTTPS, so TLS must end at a proxy in front |
+| `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
+| `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
+| `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
+| `POOL_SIZE` | 10 | Database connections |
+| `ECTO_IPV6` | false | Reach the database over IPv6 |
+
+### What to watch
+
+- `GET /healthz` is for whatever sends people here: this instance can serve.
+- `GET /readyz` is for an alert: what people do takes effect. It is 503 while
+  the service is paused. **Do not send people by it**, because they can still
+  sign in and make changes while it fails. `stopped_lanes` above 0 also needs
+  somebody.
+- A log line that begins `ALARM` needs an operator, except
+  `control_reconciled`, which records that one acted.
+
+| Alarm | What happened |
+|---|---|
+| `control_paused` | Nothing is sent to the control API. See below |
+| `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
+| `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
+| `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
+| `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
+
+## When the control API is not what we left
+
+If the database behind `control/` is restored to an earlier time, or the
+credential is swapped for another tenant's, "not found" no longer means
+"already removed". The service stops sending when it notices, and repairs
+nothing by itself. It is then **paused**: people can sign in and make changes,
+and the changes wait.
+
+It cannot notice every restore. So **whenever either database is restored,
+pause this service before it and `control/` are running together again**:
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.pause_control("control restored to 14:00")'
+
+1. Look. This changes nothing:
+
+       bin/sixnet_accounts eval 'SixnetAccounts.Release.control_report()'
+
+   | In the report | What it means |
+   |---|---|
+   | `tenant` | `:ok`, or why this credential is not the one to use |
+   | `missing_networks` | Networks we made that it does not have. They will be made again, perhaps with another prefix |
+   | `unknown_nodes` | Devices of people we do not have. They are left alone |
+   | `removed_devices_active` | Devices that were removed here and are back there. They will be removed again |
+   | `unanswered` | Networks it did not answer for. Nothing is reconciled until there are none |
+
+2. Decide. Reconciling makes `control/` match **our** database. That is right
+   when `control/` was restored. When **ours** was, it puts back everybody who
+   was removed since the backup: remove them here first.
+
+3. Reconcile, naming the tenant id from the report:
+
+       bin/sixnet_accounts eval 'SixnetAccounts.Release.reconcile_control("<tenant id>")'
+
+   It replaces every waiting command with the state as it is now, removals
+   first, and resumes. The running service delivers them within about a
+   minute. If it cannot be sure, it says why, changes nothing and stays
+   paused.
+
+A stopped lane is freed the same way. Cure what the alarm names, then pause
+and reconcile.
+
+## Licence
+
+As the rest of this repository: see [`LICENSE`](../LICENSE).

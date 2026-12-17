@@ -1,0 +1,73 @@
+defmodule SixnetAccounts.Release do
+  @moduledoc """
+  What an operator runs in a release, where there is no Mix:
+
+      bin/sixnet_accounts eval 'SixnetAccounts.Release.control_report()'
+
+  Each works whether or not the service is running beside it. See "When the
+  control API is not what we left" in the README.
+  """
+
+  alias SixnetAccounts.Control.Reconcile
+  alias SixnetAccounts.Control.State
+
+  @app :sixnet_accounts
+
+  def migrate do
+    load_app()
+
+    for repo <- repos() do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+    end
+  end
+
+  def rollback(repo, version) do
+    load_app()
+    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
+  end
+
+  @doc """
+  Stops everything that is sent to the control API, until it is reconciled.
+  Run it before resuming this service after either database was restored.
+  """
+  def pause_control(reason) when is_binary(reason) do
+    with_repo(fn -> State.pause(reason) end)
+    IO.puts("paused: #{reason}")
+  end
+
+  @doc "Compares the control API with what we have. Changes nothing."
+  def control_report do
+    report = with_repo(&Reconcile.report/0)
+    IO.puts(inspect(report, pretty: true, limit: :infinity))
+    report
+  end
+
+  @doc """
+  Replaces every unfinished command with the state as it is now, and resumes.
+  Read `control_report/0` first. `tenant_id` is the one it shows.
+  """
+  def reconcile_control(tenant_id) when is_binary(tenant_id) do
+    case with_repo(fn -> Reconcile.run(tenant_id) end) do
+      {:ok, written} ->
+        IO.puts("resumed: #{written} commands written, which the service now delivers")
+
+      {:error, reason} ->
+        raise "Nothing was changed: #{reason}."
+    end
+  end
+
+  defp with_repo(fun) do
+    load_app()
+    {:ok, _started} = Application.ensure_all_started(:req)
+    {:ok, result, _apps} = Ecto.Migrator.with_repo(SixnetAccounts.Repo, fn _repo -> fun.() end)
+    result
+  end
+
+  defp repos, do: Application.fetch_env!(@app, :ecto_repos)
+
+  defp load_app do
+    # Many platforms require SSL when connecting to the database.
+    Application.ensure_all_started(:ssl)
+    Application.ensure_loaded(@app)
+  end
+end

@@ -1,0 +1,130 @@
+defmodule SixnetAccounts.ControlContractTest do
+  @moduledoc """
+  Runs the client and the lanes against a real control API. It is left out of
+  `mix test`, because it needs one running and a tenant's credential for it:
+
+      CONTRACT_CONTROL_URL=http://localhost:4000 \\
+      CONTRACT_CONTROL_CREDENTIAL=sixnet_... \\
+      mix test --only contract
+
+  Use a throwaway installation: it makes a network, whose prefix is never given
+  back. It fails if the credential's form changes, or an answer that the
+  delivery table depends on.
+  """
+
+  use SixnetAccounts.DataCase, async: false
+
+  import ExUnit.CaptureLog
+
+  alias SixnetAccounts.Control.Client
+  alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Control.Lanes
+  alias SixnetAccounts.Control.Reconcile
+  alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Orgs.Org
+
+  @moduletag :contract
+
+  setup do
+    url = System.fetch_env!("CONTRACT_CONTROL_URL")
+    credential = System.fetch_env!("CONTRACT_CONTROL_CREDENTIAL")
+    ControlStub.configure(base_url: url, credential: credential, plug: nil)
+    {account, org} = networked!()
+    %{account: account, org: org}
+  end
+
+  defp newest(lane) do
+    Repo.one(from(c in Command, where: c.lane == ^lane, order_by: [desc: c.seq], limit: 1))
+  end
+
+  test "a person's network is made, left, closed, and the person removed", %{
+    account: account,
+    org: org
+  } do
+    assert {:ok, _tenant} = Client.tenant_id()
+    assert Lanes.deliver(org.id) == :done
+    org = Repo.reload!(org)
+    assert org.prefix =~ ~r{/64\z}
+
+    assert %{tenant: :ok, networks_made: 1, networks_found: 1, unanswered: []} =
+             Reconcile.report()
+
+    remove!(org, account)
+    assert Lanes.deliver(org.id) == :done
+    assert newest(org.id).last_answer["status"] == 200
+
+    # It is gone now, and that is no surprise.
+    remove!(org, account)
+    assert Lanes.deliver(org.id) == :done
+    assert newest(org.id).last_answer == %{"status" => 404, "error" => "not_found"}
+
+    command!(fn -> Commands.close_network(org, nil) end)
+    assert Lanes.deliver(org.id) == :done
+
+    state!(account, :closing)
+    command!(fn -> Commands.remove_person(account.id, nil) end)
+    assert Lanes.deliver(account.id) == :done
+    refute State.paused?()
+
+    # Nobody who was removed can come back under the same id.
+    state!(Repo.reload!(account), :active)
+    add!(org, account)
+    capture_log(fn -> assert Lanes.deliver(org.id) == :paused end)
+  end
+
+  test "a lost answer is heard again, and the same key cannot mean another call", %{
+    account: account,
+    org: org
+  } do
+    assert Lanes.deliver(org.id) == :done
+    [network, member] = Repo.all(from(c in Command, order_by: c.seq))
+    Repo.update_all(from(c in Command, where: c.id == ^member.id), set: [state: :unanswered])
+    assert Lanes.deliver(org.id) == :done
+
+    key = "cmd:#{network.id}:0:network"
+    call = %{method: :put, path: "/networks/#{org.id}", body: %{"name" => "Other"}, key: key}
+    assert {:ok, %{status: 422, error: "idempotency_key_reused"}} = Client.call(call)
+    assert account
+  end
+
+  test "a slug that is taken is replaced", %{org: org} do
+    assert Lanes.deliver(org.id) == :done
+    taken = Repo.reload!(org).slug
+    {_bob, other} = networked!()
+    Repo.update_all(from(o in Org, where: o.id == ^org.id), set: [slug: "moved-aside"])
+    other = other |> Ecto.Changeset.change(slug: taken) |> Repo.update!()
+
+    Repo.update_all(from(c in Command, where: c.lane == ^other.id and c.kind == :put_network),
+      set: [body: %{"name" => other.name, "slug" => taken}]
+    )
+
+    assert Lanes.deliver(other.id) == :done
+    assert Repo.reload!(other).slug != taken
+    assert Repo.reload!(other).prefix
+  end
+
+  test "a share of a device it does not know is refused, and closing one needs nothing", %{
+    account: account,
+    org: org
+  } do
+    assert Lanes.deliver(org.id) == :done
+    share = share!(org, account)
+    command!(fn -> Commands.share_port(org, share, nil) end)
+    assert Lanes.deliver(org.id) == :done
+    assert newest(org.id).state == :refused
+    command!(fn -> Commands.unshare_port(org, share, nil) end)
+    assert Lanes.deliver(org.id) == :done
+    assert newest(org.id).state == :delivered
+  end
+
+  test "a wrong secret and a cursor it never gave out are refused as expected", %{org: org} do
+    assert {:ok, %{status: 410, error: "unknown_cursor"}} =
+             Client.call(%{method: :get, path: "/events?after=999999999&limit=1"})
+
+    {:ok, tenant} = Client.tenant_id()
+    ControlStub.configure(credential: "sixnet_#{tenant}_wrong")
+    capture_log(fn -> assert Lanes.deliver(org.id) == :paused end)
+    assert State.get().paused_reason =~ "401"
+  end
+end
