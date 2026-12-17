@@ -317,6 +317,7 @@ defmodule SixnetAccounts.Control.Lanes do
 
       :refuse ->
         write(command, state: :refused)
+        refused(command)
         :next
 
       {:stop, reason} ->
@@ -375,4 +376,16 @@ defmodule SixnetAccounts.Control.Lanes do
   end
 
   defp took_effect(_command, _org, _body), do: :ok
+
+  # A share the control API refused is not in force, so it is not live here
+  # either: the port can be shared again, and nothing will close it later.
+  defp refused(%Command{kind: :share_port, body: %{"share_id" => id}}) do
+    now = DateTime.utc_now()
+
+    Repo.update_all(from(s in Share, where: s.id == ^id and is_nil(s.removed_at)),
+      set: [removed_at: now, updated_at: now]
+    )
+  end
+
+  defp refused(_command), do: :ok
 end

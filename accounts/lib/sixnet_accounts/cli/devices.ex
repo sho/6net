@@ -32,6 +32,7 @@ defmodule SixnetAccounts.Cli.Devices do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.Enrolment
+  alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.Client
@@ -53,6 +54,7 @@ defmodule SixnetAccounts.Cli.Devices do
           first_seen_at: DateTime.t(),
           removing: boolean(),
           last_seen_at: String.t() | nil,
+          shares: [SixnetAccounts.Cli.Shares.live()],
           addresses: [
             %{org_id: Ecto.UUID.t(), slug: String.t(), name: String.t(), address: String.t()}
           ]
@@ -60,8 +62,8 @@ defmodule SixnetAccounts.Cli.Devices do
 
   @doc """
   The account's devices, the first seen first, each with its address in each
-  organisation and when the control API last saw it. `last_seen: false`
-  leaves out the call that asks.
+  organisation, and, as the control API has them now, when it last saw each
+  and the ports each shares. `live: false` leaves out the calls that ask.
   """
   @spec list(Account.t(), keyword()) :: [listed()]
   def list(%Account{id: id} = account, opts \\ []) do
@@ -89,8 +91,10 @@ defmodule SixnetAccounts.Cli.Devices do
 
     removing = MapSet.new(removing(id))
 
-    seen =
-      if devices != [] and Keyword.get(opts, :last_seen, true), do: last_seen(account), else: %{}
+    {seen, shares} =
+      if devices != [] and Keyword.get(opts, :live, true),
+        do: live(account, ids),
+        else: {%{}, %{}}
 
     for device <- devices do
       %{
@@ -99,6 +103,7 @@ defmodule SixnetAccounts.Cli.Devices do
         first_seen_at: device.first_seen_at,
         removing: device.node_id in removing,
         last_seen_at: seen[device.node_id],
+        shares: Map.get(shares, device.node_id, []),
         addresses: Map.get(addresses, device.node_id, [])
       }
     end
@@ -114,22 +119,21 @@ defmodule SixnetAccounts.Cli.Devices do
     )
   end
 
-  # Every device of a person's is in their personal network.
-  defp last_seen(account) do
+  # Each organisation's node list, read once: when each device was last seen
+  # (every device of a person's is in their personal network), and what it
+  # shares in each.
+  defp live(account, ids) do
+    listings = Shares.listings(account)
     personal = Orgs.personal(account)
 
-    with %Org{prefix: prefix} when is_binary(prefix) <- personal,
-         {:ok, %Answer{status: 200, body: %{"nodes" => nodes}}} when is_list(nodes) <-
-           Client.call(%{method: :get, path: "/networks/#{personal.id}/nodes"},
-             timeout_ms: @read_ms
-           ) do
-      for %{"node_id" => node, "presence" => %{"last_seen_at" => at}} <- nodes,
+    seen =
+      for %{"node_id" => node, "presence" => %{"last_seen_at" => at}} <-
+            Map.get(listings, personal.id, []),
           is_binary(node) and is_binary(at),
           into: %{},
           do: {node, at}
-    else
-      _no_answer -> %{}
-    end
+
+    {seen, Shares.live(listings, ids)}
   end
 
   ## Reading one node
@@ -168,6 +172,10 @@ defmodule SixnetAccounts.Cli.Devices do
 
   # How far the control API's clock may be from this one's.
   @skew_seconds 5
+
+  @doc "How far the control API's clock may be from this one's, in seconds."
+  @spec skew_seconds() :: pos_integer()
+  def skew_seconds, do: @skew_seconds
 
   @doc """
   Whether a node registered at `registered`, by the control API's clock, did
@@ -387,6 +395,7 @@ defmodule SixnetAccounts.Cli.Devices do
       )
 
     if not unfinished?, do: Commands.remove_device(personal, device, Commands.actor(account))
+    Shares.withdraw_device(device.node_id, now)
 
     for token <-
           Repo.all(

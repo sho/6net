@@ -1,0 +1,514 @@
+defmodule SixnetAccountsWeb.SharesWebTest do
+  use SixnetAccountsWeb.ConnCase, async: false
+
+  alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Control.Lanes
+  alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.DeviceAddress
+  alias SixnetAccounts.Orgs.Invites
+  alias SixnetAccounts.Orgs.Share
+
+  setup do
+    ControlStub.answer_with(fn _call -> :ok end)
+
+    bob = account!()
+    {:ok, acme} = Orgs.create(bob, "Acme")
+    assert Lanes.deliver(acme.id) == :done
+
+    ada = account!()
+    {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
+    {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    assert Lanes.deliver(acme.id) == :done
+
+    {text, token} = cli_login!(ada)
+    laptop = device!(ada)
+    bind!(token, laptop.node_id)
+    addressed!(laptop.node_id, acme)
+    ControlStub.full_calls()
+
+    %{ada: ada, bob: bob, acme: Repo.reload!(acme), text: text, laptop: laptop.node_id}
+  end
+
+  defp bind!(token, node_id),
+    do: Repo.update_all(from(t in CliToken, where: t.id == ^token.id), set: [node_id: node_id])
+
+  defp addressed!(node_id, org) do
+    now = DateTime.utc_now()
+
+    Repo.insert_all(DeviceAddress, [
+      %{node_id: node_id, org_id: org.id, address: "fd06::1", inserted_at: now, updated_at: now}
+    ])
+  end
+
+  defp cli(text), do: build_conn() |> put_req_header("authorization", "Bearer " <> text)
+
+  defp share(text, body), do: text |> cli() |> put("/cli/v1/device/shares", body)
+  defp unshare(text, body), do: text |> cli() |> delete("/cli/v1/device/shares", body)
+
+  defp commands(kind), do: Repo.all(from(c in Command, where: c.kind == ^kind, order_by: c.seq))
+
+  describe "sharing" do
+    test "opens a port in one organisation, in force at once", ctx do
+      answer =
+        ctx.text
+        |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+        |> json_response(200)
+
+      assert answer == %{
+               "org" => %{"id" => ctx.acme.id, "slug" => ctx.acme.slug, "name" => "Acme"},
+               "node_id" => ctx.laptop,
+               "port" => 22,
+               "kind" => "ssh",
+               "gateway_access" => false,
+               "in_force" => true
+             }
+
+      service = ControlStub.service_id()
+
+      assert [
+               %{
+                 method: "PUT",
+                 path: "/networks/" <> path,
+                 body: %{"kind" => "ssh"},
+                 actor: %{kind: "user", id: actor}
+               },
+               %{method: "PUT", path: approval}
+             ] = ControlStub.full_calls()
+
+      assert path == "#{ctx.acme.id}/nodes/#{ctx.laptop}/services/22"
+      assert approval == "/networks/#{ctx.acme.id}/services/#{service}/approval"
+      assert actor == ctx.ada.id
+      assert [%Share{service_id: ^service, removed_at: nil}] = Repo.all(Share)
+    end
+
+    test "says that `api` lets 6net's gateway in, and `ssh` and `desk` do not", ctx do
+      for {kind, port, gateway} <- [{"api", 8080, true}, {"desk", 7000, false}] do
+        assert %{"kind" => ^kind, "gateway_access" => ^gateway, "in_force" => true} =
+                 ctx.text
+                 |> share(%{"org" => ctx.acme.slug, "port" => port, "kind" => kind})
+                 |> json_response(200)
+      end
+    end
+
+    test "the same share again sends nothing more; another kind on the port is refused", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+      assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
+      ControlStub.full_calls()
+
+      assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
+      assert ControlStub.calls() == []
+      assert length(commands(:share_port)) == 1
+
+      assert %{"error" => "port_taken"} =
+               ctx.text |> share(%{body | "kind" => "api"}) |> json_response(409)
+    end
+
+    test "refuses what is not a share of this device in a named organisation", ctx do
+      for body <- [
+            %{"port" => 22, "kind" => "ssh"},
+            %{"org" => ctx.acme.slug, "port" => 22},
+            %{"org" => ctx.acme.slug, "port" => 22, "kind" => "db"},
+            %{"org" => ctx.acme.slug, "port" => 0, "kind" => "ssh"},
+            %{"org" => ctx.acme.slug, "port" => 65_536, "kind" => "ssh"},
+            %{"org" => ctx.acme.slug, "port" => "ssh", "kind" => "ssh"}
+          ] do
+        assert %{"error" => "invalid_request"} = ctx.text |> share(body) |> json_response(400)
+      end
+
+      # An organisation she is not in, or that does not exist.
+      {:ok, other} = Orgs.create(ctx.bob, "Other")
+
+      for slug <- [other.slug, "nowhere-12345"] do
+        assert %{"error" => "not_found"} =
+                 ctx.text
+                 |> share(%{"org" => slug, "port" => 22, "kind" => "ssh"})
+                 |> json_response(404)
+      end
+
+      assert commands(:share_port) == []
+    end
+
+    test "needs a token bound to its device", ctx do
+      {text, _token} = cli_login!(ctx.ada)
+
+      assert %{"error" => "not_joined"} =
+               text
+               |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(409)
+
+      assert %{"error" => "not_joined"} =
+               text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(409)
+    end
+
+    test "needs her membership to be in force there", ctx do
+      eve = account!()
+      {:ok, _invite, invite} = Invites.create(ctx.bob, ctx.acme.id, nil)
+      {:ok, :joined, _org} = Invites.accept(eve, invite, unique_caller())
+      {text, token} = cli_login!(eve)
+      node = device!(eve).node_id
+      bind!(token, node)
+      addressed!(node, ctx.acme)
+
+      # Her "add" has not been delivered.
+      assert %{"error" => "org_not_ready"} =
+               text
+               |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(409)
+
+      assert commands(:share_port) == []
+    end
+
+    test "needs the device to have its address there", ctx do
+      {:ok, beta} = Orgs.create(ctx.ada, "Beta")
+      assert Lanes.deliver(beta.id) == :done
+      ControlStub.full_calls()
+
+      # Not in the events' list, and not there when asked.
+      assert %{"error" => "device_not_in_org"} =
+               ctx.text
+               |> share(%{"org" => beta.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(409)
+
+      assert [%{method: "GET", path: path}] = ControlStub.full_calls()
+      assert path == "/networks/#{beta.id}/nodes/#{ctx.laptop}"
+
+      # There already, though the events have not said so yet.
+      ControlStub.answer_with(fn
+        %{method: "GET", path: "/networks/" <> _rest} ->
+          {200, ControlStub.node(ctx.laptop, ctx.ada.id, "fd06::2")}
+
+        call ->
+          ControlStub.success(call)
+      end)
+
+      assert %{"in_force" => true} =
+               ctx.text
+               |> share(%{"org" => beta.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(200)
+    end
+
+    test "tells the person what the control API refused, and the port stays unshared", ctx do
+      for {status, error, said} <- [
+            {409, "port_taken", {409, "port_taken"}},
+            {409, "node_not_active", {409, "device_not_in_org"}},
+            {404, "not_found", {409, "device_not_in_org"}},
+            {422, "kind_not_allowed", {422, "kind_not_allowed"}}
+          ] do
+        ControlStub.answer_with(fn
+          %{method: "PUT", path: "/networks/" <> rest} = call ->
+            if rest =~ "/services/",
+              do: {status, %{error: error}},
+              else: ControlStub.success(call)
+
+          call ->
+            ControlStub.success(call)
+        end)
+
+        {said_status, said_error} = said
+
+        assert %{"error" => ^said_error} =
+                 ctx.text
+                 |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+                 |> json_response(said_status)
+
+        refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+      end
+
+      assert Commands.lane_status(ctx.acme.id) == :empty
+    end
+
+    test "409 service_removed on step 2 approval refuses the share without stopping the lane",
+         ctx do
+      ControlStub.answer_with(fn
+        %{method: "PUT", path: "/networks/" <> rest} = call ->
+          if rest =~ "/approval",
+            do: {409, %{error: "service_removed"}},
+            else: ControlStub.success(call)
+
+        call ->
+          ControlStub.success(call)
+      end)
+
+      assert %{"error" => "device_not_in_org"} =
+               ctx.text
+               |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(409)
+
+      refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+      assert Commands.lane_status(ctx.acme.id) == :empty
+    end
+
+    test "undelivered org returns 409 org_not_ready without calling control", ctx do
+      {:ok, gamma} = Orgs.create(ctx.ada, "Gamma")
+      ControlStub.full_calls()
+
+      assert %{"error" => "org_not_ready"} =
+               ctx.text
+               |> share(%{"org" => gamma.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(409)
+
+      assert ControlStub.calls() == []
+    end
+
+    test "cancelled share command reports taking_effect rather than in_force", ctx do
+      {:ok, command} =
+        Repo.transact(fn ->
+          share =
+            Repo.insert!(%Share{
+              org_id: ctx.acme.id,
+              account_id: ctx.ada.id,
+              node_id: ctx.laptop,
+              port: 22,
+              kind: "ssh"
+            })
+
+          {:ok, Commands.share_port(ctx.acme, share, nil)}
+        end)
+
+      Repo.update_all(from(c in Command, where: c.id == ^command.id), set: [state: :cancelled])
+      assert SixnetAccounts.Cli.Shares.outcome(command) == :taking_effect
+    end
+
+    test "a lost answer leaves it taking effect, and it lands later", ctx do
+      ControlStub.answer_with(fn _call -> :no_answer end)
+
+      assert %{"in_force" => false} =
+               ctx.text
+               |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(200)
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      Repo.update_all(Command, set: [next_attempt_at: nil])
+      assert Lanes.deliver(ctx.acme.id) == :done
+      assert [%Command{state: :delivered}] = commands(:share_port)
+    end
+  end
+
+  describe "unsharing" do
+    test "closes it, from a body or a query, and again is nothing", ctx do
+      share(ctx.text, %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+      ControlStub.full_calls()
+
+      assert ctx.text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(200) ==
+               %{
+                 "org" => %{"id" => ctx.acme.id, "slug" => ctx.acme.slug, "name" => "Acme"},
+                 "node_id" => ctx.laptop,
+                 "port" => 22,
+                 "in_force" => true
+               }
+
+      assert ControlStub.calls() == [
+               {"DELETE", "/networks/#{ctx.acme.id}/services/#{ControlStub.service_id()}"}
+             ]
+
+      assert %{"in_force" => true, "port" => 22} =
+               ctx.text
+               |> cli()
+               |> delete("/cli/v1/device/shares?org=#{ctx.acme.slug}&port=22")
+               |> json_response(200)
+
+      assert ControlStub.calls() == []
+      assert length(commands(:unshare_port)) == 1
+
+      assert %{"error" => "invalid_request"} =
+               ctx.text |> unshare(%{"org" => ctx.acme.slug}) |> json_response(400)
+    end
+
+    test "a share never sent is cancelled, and nothing is sent", ctx do
+      # Held, so nothing is sent while the share is written.
+      Repo.insert_all(SixnetAccounts.Control.Lane, [%{lane: ctx.acme.id, next_seq: 1}],
+        on_conflict: [set: [stopped_at: DateTime.utc_now()]],
+        conflict_target: :lane
+      )
+
+      assert %{"in_force" => false} =
+               ctx.text
+               |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(200)
+
+      assert %{"in_force" => true} =
+               ctx.text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(200)
+
+      assert [%Command{state: :cancelled}] = commands(:share_port)
+      assert commands(:unshare_port) == []
+      assert ControlStub.calls() == []
+    end
+  end
+
+  describe "leaving, removal and closing" do
+    test "leaving withdraws the share, a share not sent is cancelled, and rejoining restores none",
+         ctx do
+      share(ctx.text, %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+
+      # A second share, not sent yet.
+      {:ok, unsent} =
+        Repo.transact(fn ->
+          share =
+            Repo.insert!(%Share{
+              org_id: ctx.acme.id,
+              account_id: ctx.ada.id,
+              node_id: ctx.laptop,
+              port: 80,
+              kind: "api"
+            })
+
+          {:ok, Commands.share_port(ctx.acme, share, nil)}
+        end)
+
+      {:ok, _org} = Orgs.leave(ctx.ada, ctx.acme.id)
+
+      refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+      assert Repo.reload!(unsent).state == :cancelled
+      assert commands(:unshare_port) == []
+      ControlStub.full_calls()
+      assert Lanes.deliver(ctx.acme.id) == :done
+      assert ControlStub.calls() == [{"DELETE", "/networks/#{ctx.acme.id}/members/#{ctx.ada.id}"}]
+
+      {:ok, _invite, invite} = Invites.create(ctx.bob, ctx.acme.id, nil)
+      {:ok, :joined, _org} = Invites.accept(ctx.ada, invite, unique_caller())
+      assert Lanes.deliver(ctx.acme.id) == :done
+      refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+
+      refute Enum.any?(ControlStub.calls(), fn {_method, path} -> path =~ "/services" end)
+    end
+
+    test "being removed, or removing the device, cancels a share not sent", ctx do
+      write = fn port ->
+        {:ok, command} =
+          Repo.transact(fn ->
+            share =
+              Repo.insert!(%Share{
+                org_id: ctx.acme.id,
+                account_id: ctx.ada.id,
+                node_id: ctx.laptop,
+                port: port,
+                kind: "ssh"
+              })
+
+            {:ok, Commands.share_port(ctx.acme, share, nil)}
+          end)
+
+        command
+      end
+
+      first = write.(22)
+      {:ok, _lane} = SixnetAccounts.Cli.Devices.remove(ctx.ada, ctx.laptop)
+      assert Repo.reload!(first).state == :cancelled
+
+      second = write.(23)
+      {:ok, _org} = Orgs.remove_member(ctx.bob, ctx.acme.id, ctx.ada.id)
+      assert Repo.reload!(second).state == :cancelled
+      refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+    end
+
+    test "closing the account cancels a share not sent, and its removal still goes", ctx do
+      {:ok, command} =
+        Repo.transact(fn ->
+          share =
+            Repo.insert!(%Share{
+              org_id: ctx.acme.id,
+              account_id: ctx.ada.id,
+              node_id: ctx.laptop,
+              port: 22,
+              kind: "ssh"
+            })
+
+          {:ok, Commands.share_port(ctx.acme, share, nil)}
+        end)
+
+      assert {:ok, _lanes} = Closing.close(ctx.ada.id, :deleted)
+      assert Repo.reload!(command).state == :cancelled
+      assert [%Command{state: :queued}] = commands(:remove_member)
+    end
+
+    test "closing an org withdraws live shares and cancels unsent share commands", ctx do
+      share(ctx.text, %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+
+      {:ok, unsent} =
+        Repo.transact(fn ->
+          share =
+            Repo.insert!(%Share{
+              org_id: ctx.acme.id,
+              account_id: ctx.ada.id,
+              node_id: ctx.laptop,
+              port: 80,
+              kind: "api"
+            })
+
+          {:ok, Commands.share_port(ctx.acme, share, nil)}
+        end)
+
+      assert {:ok, _org} = Orgs.close(ctx.bob, ctx.acme.id)
+      refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+      assert Repo.reload!(unsent).state == :cancelled
+    end
+  end
+
+  describe "what is shared now" do
+    test "is read from the control API, on the device list and the home page", ctx do
+      ControlStub.answer_with(fn
+        %{method: "GET", path: "/networks/" <> rest} = call ->
+          if rest == "#{ctx.acme.id}/nodes" do
+            node =
+              ControlStub.node(ctx.laptop, ctx.ada.id, "fd06::1", %{
+                "services" => [
+                  %{
+                    "id" => UUIDv7.generate(),
+                    "kind" => "ssh",
+                    "port" => 22,
+                    "state" => "approved"
+                  },
+                  %{
+                    "id" => UUIDv7.generate(),
+                    "kind" => "api",
+                    "port" => 80,
+                    "state" => "removed"
+                  },
+                  %{
+                    "id" => UUIDv7.generate(),
+                    "kind" => "db",
+                    "port" => 5432,
+                    "state" => "approved"
+                  }
+                ]
+              })
+
+            {200, %{nodes: [node]}}
+          else
+            ControlStub.success(call)
+          end
+
+        call ->
+          ControlStub.success(call)
+      end)
+
+      assert %{"devices" => [%{"shares" => shares}]} =
+               ctx.text |> cli() |> get("/cli/v1/devices") |> json_response(200)
+
+      assert shares == [
+               %{
+                 "org_id" => ctx.acme.id,
+                 "slug" => ctx.acme.slug,
+                 "name" => "Acme",
+                 "port" => 22,
+                 "kind" => "ssh"
+               }
+             ]
+
+      home = build_conn() |> sign_in(ctx.ada.email) |> get("/") |> html_response(200)
+      assert home =~ "Port 22 (ssh) shared with your devices in Acme"
+
+      # When nothing is shared, it says so.
+      ControlStub.answer_with(fn call -> ControlStub.success(call) end)
+
+      assert %{"devices" => [%{"shares" => []}]} =
+               ctx.text |> cli() |> get("/cli/v1/devices") |> json_response(200)
+
+      assert build_conn() |> sign_in(ctx.ada.email) |> get("/") |> html_response(200) =~
+               "Sharing is off"
+    end
+  end
+end

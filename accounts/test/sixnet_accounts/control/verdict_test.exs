@@ -119,6 +119,7 @@ defmodule SixnetAccounts.Control.VerdictTest do
     for {status, name} <- [
           {409, "node_not_active"},
           {409, "port_taken"},
+          {409, "service_removed"},
           {422, "kind_not_allowed"}
         ] do
       assert decide(:share, error(status, name)) == :refuse

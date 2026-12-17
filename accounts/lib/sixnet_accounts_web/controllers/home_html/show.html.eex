@@ -24,6 +24,12 @@
 <%= for address <- device.addresses do %>
     <div class="dim"><%= address.name %>: <code><%= address.address %></code></div>
 <% end %>
+<%= for share <- device.shares do %>
+    <div class="dim">Port <%= share.port %> (<%= share.kind %>) shared with your devices<%= if share.kind == "api" do %> and 6net's gateway<% end %> in <%= share.name %></div>
+<% end %>
+<%= if device.shares == [] and not device.removing do %>
+    <div class="dim">Sharing is off</div>
+<% end %>
 <%= if not device.removing do %>
     <form class="inline" method="post" action="<%= ~p"/devices/#{device.node_id}/remove" %>">
       <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">

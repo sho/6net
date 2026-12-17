@@ -25,6 +25,7 @@ defmodule SixnetAccounts.Orgs do
 
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
@@ -32,7 +33,6 @@ defmodule SixnetAccounts.Orgs do
   alias SixnetAccounts.Orgs.Membership
   alias SixnetAccounts.Orgs.NetworkBudget
   alias SixnetAccounts.Orgs.Org
-  alias SixnetAccounts.Orgs.Share
   alias SixnetAccounts.Orgs.Slug
   alias SixnetAccounts.Repo
 
@@ -430,6 +430,7 @@ defmodule SixnetAccounts.Orgs do
       set: [revoked_at: now]
     )
 
+    Shares.withdraw_org(org.id, now)
     if network?, do: Commands.close_network(org, actor, opts)
     org
   end
@@ -444,18 +445,13 @@ defmodule SixnetAccounts.Orgs do
   end
 
   # Ends a membership here, and asks the control API to end it there. The
-  # control API withdraws the member's shares in it itself.
+  # member's shares in it are withdrawn here, and any not sent yet are
+  # cancelled; the control API withdraws the rest itself as the membership
+  # ends, which follows them in the lane. Coming back restores none of them.
   defp end_membership(org, membership, actor) do
     now = DateTime.utc_now()
     membership |> Ecto.Changeset.change(ended_at: now) |> Repo.update!()
-
-    Repo.update_all(
-      from(s in Share,
-        where:
-          s.org_id == ^org.id and s.account_id == ^membership.account_id and is_nil(s.removed_at)
-      ),
-      set: [removed_at: now, updated_at: now]
-    )
+    Shares.withdraw_all(org.id, membership.account_id, now)
 
     if org.network_requested_at, do: Commands.remove_member(org, membership.account_id, actor)
     :ok

@@ -11,6 +11,12 @@ defmodule SixnetAccounts.Control.Reconcile do
   corrected before anything is opened. "Not found" is success for each of
   these removals. What the control API has that we do not know of is reported
   and left alone.
+
+  Shares are kept as they are here, whatever was still on its way: one that
+  was withdrawn is closed, unless its port has been shared again since, and
+  each one that is live is opened again after its owner's "add", so that
+  neither an unsent `unshare` nor an unsent `share` is lost with its command.
+  Opening one that is already open changes nothing there.
   """
 
   import Ecto.Query
@@ -259,7 +265,11 @@ defmodule SixnetAccounts.Control.Reconcile do
         [Commands.close_network(org, nil, opts())]
       else
         [Commands.put_network(org, nil, opts())] ++
-          for({account, _live?} <- live, do: Commands.add_member(org, account, nil, opts()))
+          for({account, _live?} <- live, do: Commands.add_member(org, account, nil, opts())) ++
+          for(
+            share <- live_shares(org, Enum.map(live, &elem(&1, 0).id)),
+            do: Commands.share_port(org, share, nil, opts())
+          )
       end
 
     length(removed) + length(rest)
@@ -297,6 +307,25 @@ defmodule SixnetAccounts.Control.Reconcile do
         where: s.org_id == ^id and not is_nil(s.removed_at) and not exists(shared_now),
         distinct: [s.node_id, s.port],
         order_by: [s.node_id, s.port, desc: s.id]
+      )
+    )
+  end
+
+  # The live shares of live members, on devices not removed. One whose
+  # `share` was not sent, or not answered, would otherwise be lost with its
+  # command, and the port left closed while it shows as shared here.
+  defp live_shares(%Org{id: id}, members) do
+    removed =
+      from(d in Device,
+        where: d.node_id == parent_as(:share).node_id and not is_nil(d.removed_at)
+      )
+
+    Repo.all(
+      from(s in Share,
+        as: :share,
+        where: s.org_id == ^id and is_nil(s.removed_at) and s.account_id in ^members,
+        where: not exists(removed),
+        order_by: [s.node_id, s.port]
       )
     )
   end

@@ -210,10 +210,14 @@ defmodule SixnetAccounts.Accounts.Closing do
   end
 
   # One that was never sent, or whose last answer was a refusal. One that is
-  # unanswered is left to be sent again, since it may have taken effect.
+  # unanswered is left to be sent again, since it may have taken effect: its
+  # removal follows it in the lane. A share is an "add" too, and its removal
+  # is the membership's.
   defp cancel_adds(account) do
     Repo.update_all(
-      from(c in unsent(), where: c.kind == :add_member and c.account_id == ^account.id),
+      from(c in unsent(),
+        where: c.kind in [:add_member, :share_port] and c.account_id == ^account.id
+      ),
       set: [state: :cancelled, updated_at: DateTime.utc_now()]
     )
   end

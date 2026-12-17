@@ -289,7 +289,71 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       share!(personal, ada, service_id: old.service_id, node_id: old.node_id)
       pause!()
       reconcile!()
-      assert written(personal.id) == [put_network: nil, add_member: ada.id]
+      assert written(personal.id) == [put_network: nil, add_member: ada.id, share_port: ada.id]
+    end
+
+    test "loses neither an unfinished share nor an unfinished unshare, and restores neither" do
+      {ada, _personal} = settled!()
+      {bob, _personal} = settled!()
+      acme = org!(ada)
+      membership!(acme, bob)
+      laptop = device!(ada)
+
+      # Shared, and its `share` not sent yet.
+      live = share!(acme, ada, node_id: laptop.node_id, port: 22)
+      sharing = command!(fn -> Commands.share_port(acme, live, nil) end)
+
+      # Withdrawn, and its `unshare` not sent yet.
+      gone =
+        share!(acme, ada,
+          node_id: laptop.node_id,
+          port: 8080,
+          kind: "api",
+          service_id: UUIDv7.generate(),
+          removed_at: DateTime.utc_now()
+        )
+
+      unsharing = command!(fn -> Commands.unshare_port(acme, gone, nil) end)
+
+      # Bob's, on a device he has since removed: not opened again.
+      bobs = device!(bob, removed_at: DateTime.utc_now())
+      share!(acme, bob, node_id: bobs.node_id, port: 22)
+      # Bob has left another organisation, and his share there went with him.
+      beta = org!(ada, name: "Beta", slug: "beta-#{System.unique_integer([:positive])}")
+      membership!(beta, bob, ended_at: DateTime.utc_now())
+      share!(beta, bob, port: 443, kind: "api")
+
+      pause!()
+      reconcile!()
+
+      assert Repo.reload!(sharing).state == :cancelled
+      assert Repo.reload!(unsharing).state == :cancelled
+
+      people = Enum.sort([ada.id, bob.id])
+
+      assert written(acme.id) ==
+               [{:unshare_port, ada.id}, {:put_network, nil}] ++
+                 Enum.map(people, &{:add_member, &1}) ++ [{:share_port, ada.id}]
+
+      refute {:share_port, bob.id} in written(beta.id)
+
+      ControlStub.full_calls()
+      assert Lanes.deliver(acme.id) == :done
+
+      calls = ControlStub.calls()
+
+      assert Enum.take(calls, 2) == [
+               {"DELETE", "/networks/#{acme.id}/services/#{gone.service_id}"},
+               {"PUT", "/networks/#{acme.id}"}
+             ]
+
+      assert Enum.take(calls, -2) == [
+               {"PUT", "/networks/#{acme.id}/nodes/#{laptop.node_id}/services/22"},
+               {"PUT", "/networks/#{acme.id}/services/#{ControlStub.service_id()}/approval"}
+             ]
+
+      assert Repo.reload!(live).service_id == ControlStub.service_id()
+      assert Repo.reload!(gone).removed_at
     end
 
     test "removes those who have left 6net from everywhere, and only then the person" do

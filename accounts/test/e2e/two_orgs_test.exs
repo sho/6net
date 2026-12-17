@@ -1,8 +1,8 @@
 defmodule SixnetAccounts.E2E.TwoOrgsTest do
   @moduledoc """
-  The integration test of the design's section 5, as far as PR 4a goes:
-  every step but the sharing in steps 6, 9 and 10. A control run beside it
-  withholds one membership command, and must fail at step 5.
+  The integration test of the design's section 5, every step of it, sharing
+  included. A control run beside it withholds one membership command, and
+  must fail at step 5.
 
   Real: a control plane built from `control/` as a release, running as its
   own process with its own database; this service's endpoint on a real port,
@@ -286,6 +286,27 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   defp net64(address), do: address |> parse() |> Tuple.to_list() |> Enum.take(4)
   defp in_prefix?(address, prefix), do: net64(address) == net64(prefix)
 
+  ## Paths
+
+  # Where the filters into `dst`'s `port` come from, in a World.
+  defp into(world, dst, port) do
+    for %{"src" => src, "dst" => to, "ports" => ports} <- world["filters"],
+        parse(to) == parse(dst),
+        port in ports,
+        do: parse(src)
+  end
+
+  # Whether any filter opens `port` on an address in the organisation's /64.
+  defp opened_in?(world, org, port) do
+    Enum.any?(world["filters"], &(in_prefix?(&1["dst"], org.prefix) and port in &1["ports"]))
+  end
+
+  defp address_in(world, org), do: Enum.find(world["addresses"], &in_prefix?(&1, org.prefix))
+
+  # The gateway's address in an organisation, as the device is told it.
+  defp gateway_in(world, org),
+    do: world["dns"] |> Enum.map(& &1["addr"]) |> Enum.find(&in_prefix?(&1, org.prefix))
+
   ## This service
 
   # Every lane, until nothing is left, as its jobs would.
@@ -387,6 +408,33 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     end)
 
     node
+  end
+
+  # `6net share`, and the lane delivered as its jobs would.
+  defp share!(ctx, token, org, port, kind) do
+    assert {200, answer} =
+             cli(ctx, token, :put, "/device/shares",
+               json: %{org: org.slug, port: port, kind: kind}
+             )
+
+    assert %{"org" => %{"id" => org_id}, "port" => ^port, "kind" => ^kind} = answer
+    assert org_id == org.id
+    assert answer["gateway_access"] == (kind == "api")
+    deliver_all()
+    answer
+  end
+
+  # `6net unshare`.
+  defp unshare!(ctx, token, org, port) do
+    assert {200, %{"port" => ^port}} =
+             cli(ctx, token, :delete, "/device/shares", json: %{org: org.slug, port: port})
+
+    deliver_all()
+  end
+
+  defp shares_of(ctx, token, node) do
+    assert {200, %{"devices" => listed}} = cli(ctx, token, :get, "/devices")
+    listed |> Enum.find(&(&1["node_id"] == node)) |> Map.fetch!("shares")
   end
 
   ## Tenant `one`
@@ -513,6 +561,59 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     spare_token = cli_login!(ctx, ada_browser, "spare")
     spare = enrol!(ctx, spare_token, "spare")["enrollment"]
 
+    # Bob's device, in Beta, Acme and his own network.
+    bob_token = cli_login!(ctx, bob_browser, "bob-laptop")
+    bob_material = enrol!(ctx, bob_token, "bob-laptop")["enrollment"]
+    bob_personal = Repo.reload!(Orgs.personal(bob))
+    bob_laptop = addressed!(native, bob_personal.id, register!(bob_material))
+    bob_docs = documents(native, bob_personal.id, bob_laptop, &(length(&1["addresses"]) == 3))
+
+    # 6. Ada shares `ssh` on her laptop in Acme. The path opens from her phone
+    #    there, and from nothing else: not Bob's device, not the gateway, and
+    #    nothing in her own network. She unshares it, and it closes; she
+    #    shares it again, and it opens again.
+    laptop_acme = address_in(laptop_docs.world, acme)
+    phone_acme = address_in(phone_docs.world, acme)
+    bob_acme = address_in(bob_docs.world, acme)
+    gateway_acme = gateway_in(laptop_docs.world, acme)
+    assert laptop_acme && phone_acme && bob_acme && gateway_acme
+    assert into(laptop_docs.world, laptop_acme, 22) == []
+
+    share!(ctx, laptop_token, acme, 22, "ssh")
+    ssh_open = &(into(&1, laptop_acme, 22) == [parse(phone_acme)])
+    shared = documents(native, personal.id, laptop, ssh_open)
+    refute opened_in?(shared.world, personal, 22)
+    assert documents(native, personal.id, phone, ssh_open)
+
+    for world <- [shared.world, documents(native, bob_personal.id, bob_laptop).world] do
+      refute Enum.any?(
+               into(world, laptop_acme, 22),
+               &(&1 in [parse(bob_acme), parse(gateway_acme)])
+             )
+    end
+
+    assert [%{"org_id" => acme_id, "port" => 22, "kind" => "ssh"}] =
+             shares_of(ctx, laptop_token, laptop)
+
+    assert acme_id == acme.id
+
+    unshare!(ctx, laptop_token, acme, 22)
+    ssh_closed = &(into(&1, laptop_acme, 22) == [])
+    documents(native, personal.id, laptop, ssh_closed)
+    assert shares_of(ctx, laptop_token, laptop) == []
+
+    share!(ctx, laptop_token, acme, 22, "ssh")
+    documents(native, personal.id, laptop, ssh_open)
+
+    # `api` lets the gateway in as well; still nobody else.
+    share!(ctx, laptop_token, acme, 8080, "api")
+    api_open = Enum.sort([parse(phone_acme), parse(gateway_acme)])
+
+    documents(native, personal.id, laptop, &(Enum.sort(into(&1, laptop_acme, 8080)) == api_open))
+
+    unshare!(ctx, laptop_token, acme, 8080)
+    documents(native, personal.id, laptop, &(into(&1, laptop_acme, 8080) == []))
+
     # 7. No path joins two networks, in any document the head is given.
     for docs <- [laptop_docs, phone_docs | Map.values(one.documents)],
         %{"src" => src, "dst" => dst} <- docs.world["filters"] do
@@ -577,14 +678,27 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme, beta], beta))
 
     assert in_beta.world["head_node_id"] == head_node
+    refute opened_in?(in_beta.world, beta, 22)
 
     {:ok, _beta} = Orgs.remove_member(bob, beta.id, ada.id)
     deliver_all()
 
     out_of_beta =
-      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme], acme))
+      documents(
+        native,
+        personal.id,
+        laptop,
+        &(addressed_in?(&1, &2, [personal, acme], acme) and ssh_open.(&1))
+      )
 
     assert out_of_beta.world["head_node_id"] == head_node
+    assert address_in(out_of_beta.world, acme) == laptop_acme
+
+    # The Acme share kept working through it, and can still be toggled.
+    unshare!(ctx, laptop_token, acme, 22)
+    documents(native, personal.id, laptop, ssh_closed)
+    share!(ctx, laptop_token, acme, 22, "ssh")
+    documents(native, personal.id, laptop, ssh_open)
 
     refute match?(
              {200, %{"address" => "fd06:" <> _}},
@@ -604,8 +718,9 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert {200, %{"node_id" => ^laptop, "status" => "active"}} =
              api(native, :get, "/networks/#{personal.id}/nodes/#{laptop}")
 
-    # 10. Bob removes Ada from Acme, and its address goes; he invites her
-    #     back, and it returns, with no new enrolment.
+    # 10. Bob removes Ada from Acme, and its address goes, and her share with
+    #     it; he invites her back, and the address returns, with no new
+    #     enrolment, and the share does not.
     {:ok, _acme} = Orgs.remove_member(bob, acme.id, ada.id)
     deliver_all()
 
@@ -613,6 +728,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal], personal))
 
     assert only_personal.world["head_node_id"] == head_node
+    refute Enum.any?(only_personal.world["filters"], &(22 in &1["ports"]))
 
     {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
     assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
@@ -621,6 +737,16 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     back = documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme], acme))
     assert back.world["head_node_id"] == head_node
     assert Repo.aggregate(Enrolment, :count) == enrolments
+
+    # Sharing is off: no path, the service is withdrawn there, and the CLI
+    # says nothing is shared.
+    refute opened_in?(back.world, acme, 22)
+
+    assert %{"services" => services} =
+             api!(native, :get, "/networks/#{acme.id}/services?node_id=#{laptop}", 200)
+
+    assert services |> Enum.filter(&(&1["port"] == 22)) |> Enum.map(& &1["state"]) == ["removed"]
+    assert shares_of(ctx, laptop_token, laptop) == []
 
     assert Events.poll(wait: 0) == :ok
     assert {200, %{"devices" => listed}} = cli(ctx, laptop_token, :get, "/devices")
@@ -661,7 +787,10 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
           {"POST", ~r{/enrollments$}},
           {"PUT", ~r{/closure$}},
           {"DELETE", ~r{/members/}},
-          {"DELETE", ~r{^/people/}}
+          {"DELETE", ~r{^/people/}},
+          {"PUT", ~r{/nodes/[^/]+/services/\d+$}},
+          {"PUT", ~r{/services/[^/]+/approval$}},
+          {"DELETE", ~r{/services/}}
         ] do
       assert Enum.any?(lost, fn {m, path} ->
                m == method and String.replace_prefix(path, "/api/v1", "") =~ pattern

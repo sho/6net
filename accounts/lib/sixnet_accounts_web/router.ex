@@ -82,6 +82,8 @@ defmodule SixnetAccountsWeb.Router do
     get "/devices", CliController, :devices
     put "/device", CliController, :bind
     delete "/device", CliController, :remove
+    put "/device/shares", CliController, :share
+    delete "/device/shares", CliController, :unshare
     post "/invites/accept", CliController, :accept_invite
     delete "/token", CliController, :end_token
   end
