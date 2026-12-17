@@ -91,6 +91,12 @@ defmodule SixnetAccounts.Cli.Tokens do
 
   defp rebind(_account, nil, _now), do: nil
 
+  # The caller holds the account's row `FOR NO KEY UPDATE`, as ending a token
+  # needs (`end_token/2`), so the hold it may set is no upgrade of a weaker
+  # lock. The device's binding lock and its tokens' rows are taken before
+  # they are ended, so two logins of one device at once, or a login and a
+  # binding, take turns: the second ends the first's token rather than
+  # inserting a second unrevoked one beside it.
   defp rebind(account, node_id, now) do
     own =
       from(d in Device,
@@ -98,13 +104,36 @@ defmodule SixnetAccounts.Cli.Tokens do
       )
 
     if Repo.exists?(own) do
+      lock_binding(node_id)
+
       for token <-
-            Repo.all(from(t in CliToken, where: t.node_id == ^node_id and is_nil(t.revoked_at))) do
+            Repo.all(
+              from(t in CliToken,
+                where: t.node_id == ^node_id and is_nil(t.revoked_at),
+                lock: "FOR UPDATE"
+              )
+            ) do
         end_token(token, now)
       end
 
       node_id
     end
+  end
+
+  @doc """
+  One binding of a CLI token to a device at a time, until the transaction
+  ends: binding a token (`SixnetAccounts.Cli.Devices`) and a login from a
+  device that has joined before both take it.
+  """
+  @spec lock_binding(Ecto.UUID.t()) :: :ok
+  def lock_binding(node_id) do
+    true = Repo.in_transaction?()
+
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "cli binding:" <> node_id
+    ])
+
+    :ok
   end
 
   @doc """
@@ -243,9 +272,7 @@ defmodule SixnetAccounts.Cli.Tokens do
 
   @doc """
   Ends a token in the caller's transaction, which holds the account's row
-  (`lock_account/1`). If join material it asked for may
-  still work, the account's enrolling is held until the last of it expires,
-  from now: a device that registers in that window is removed.
+  (`lock_account/1`), and holds enrolling as `hold_outstanding/2` does.
   """
   @spec end_token(CliToken.t(), DateTime.t()) :: :ok
   def end_token(%CliToken{} = token, now) do
@@ -255,20 +282,44 @@ defmodule SixnetAccounts.Cli.Tokens do
       set: [revoked_at: now]
     )
 
-    case outstanding_until(token.id, now) do
+    hold_outstanding(token, now)
+  end
+
+  @doc """
+  If join material an ended token asked for may still work, holds the
+  account's enrolling until the last of it expires: a device that registers
+  in that window is removed. The caller holds the account's row
+  (`lock_account/1`).
+
+  The window opens now for a token bound to a device: that device is the
+  one its key made. For a token bound to none it opens when the earliest of
+  those keys was asked for, so that a device that registered with one before
+  the token ended, and whose event is still on its way, is removed as well.
+  """
+  @spec hold_outstanding(CliToken.t(), DateTime.t()) :: :ok
+  def hold_outstanding(%CliToken{} = token, now) do
+    true = Repo.in_transaction?()
+
+    case outstanding(token.id, now) do
       nil -> :ok
-      until -> hold(token.account_id, now, until)
+      {_started, until} when token.node_id != nil -> hold(token.account_id, now, until)
+      {started, until} -> hold(token.account_id, earliest(started, now), until)
     end
   end
 
-  # The latest expiry of a key this token was given that has not expired.
-  defp outstanding_until(token_id, now) do
-    Repo.one(
-      from(e in Enrolment,
-        where: e.cli_token_id == ^token_id and not is_nil(e.minted_at) and e.expires_at > ^now,
-        select: max(e.expires_at)
-      )
-    )
+  # When the earliest key this token was given that has not expired was asked
+  # for, and the latest expiry among them.
+  defp outstanding(token_id, now) do
+    case Repo.one(
+           from(e in Enrolment,
+             where:
+               e.cli_token_id == ^token_id and not is_nil(e.minted_at) and e.expires_at > ^now,
+             select: {min(e.started_at), max(e.expires_at)}
+           )
+         ) do
+      {_started, nil} -> nil
+      {started, until} -> {started, until}
+    end
   end
 
   # A hold that is still on is widened, never narrowed.

@@ -349,8 +349,9 @@ defmodule SixnetAccounts.Control.Events do
     end)
   end
 
-  defp within?({:ok, at}, {from, until}),
-    do: DateTime.compare(at, from) != :lt and DateTime.compare(at, until) != :gt
+  # The node's time is the control API's, to the millisecond; the hold's is
+  # this host's, to the microsecond (`Devices.registered_within?/3`).
+  defp within?({:ok, at}, {from, until}), do: Devices.registered_within?(at, from, until)
 
   # A node whose time cannot be read is treated as registered in the window.
   defp within?(:error, _hold), do: true

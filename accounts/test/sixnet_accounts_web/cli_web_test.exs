@@ -161,6 +161,27 @@ defmodule SixnetAccountsWeb.CliWebTest do
                "does not work any more"
     end
 
+    test "a login decided elsewhere as its code is entered says it does not work any more" do
+      {conn, _ada} = signed_in()
+      started = start()
+
+      # Another tab denies it between the code being entered and the page
+      # being drawn: the row is denied as it is claimed.
+      Repo.query!("""
+      CREATE FUNCTION decided_elsewhere() RETURNS trigger AS $$
+      BEGIN NEW.state := 'denied'; RETURN NEW; END $$ LANGUAGE plpgsql
+      """)
+
+      Repo.query!("""
+      CREATE TRIGGER decided_elsewhere BEFORE UPDATE OF account_id ON device_authorizations
+      FOR EACH ROW EXECUTE FUNCTION decided_elsewhere()
+      """)
+
+      gone = post(conn, "/device", %{"user_code" => started["user_code"]})
+      assert html_response(gone, 410) =~ "does not work any more"
+      assert %{"error" => "access_denied"} = started |> token() |> json_response(400)
+    end
+
     test "a wrong code says so, and ten in ten minutes stop the account guessing" do
       {conn, _ada} = signed_in()
 

@@ -1,7 +1,8 @@
 defmodule SixnetAccounts.E2E.TwoOrgsTest do
   @moduledoc """
   The integration test of the design's section 5, as far as PR 4a goes:
-  every step but the sharing in steps 6, 9 and 10.
+  every step but the sharing in steps 6, 9 and 10. A control run beside it
+  withholds one membership command, and must fail at step 5.
 
   Real: a control plane built from `control/` as a release, running as its
   own process with its own database; this service's endpoint on a real port,
@@ -21,6 +22,8 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.Devices
+  alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Events
   alias SixnetAccounts.Control.Lanes
@@ -240,18 +243,35 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     end
   end
 
-  # The documents a node was last given, once its World names `fun` true.
+  # The documents a node was last given, once its World names `fun` true:
+  # `fun` is given the World, or the World and the settings.
   defp documents(tenant, network, node, fun \\ fn _world -> true end) do
     eventually(fn ->
       case api(tenant, :get, "/networks/#{network}/nodes/#{node}/world") do
         {200, %{"world" => %{"rendered" => world}, "config" => config}} = _found
         when is_map(world) ->
-          if fun.(world), do: %{world: world, config: config && config["rendered"]}
+          config = config && config["rendered"]
+          if given?(fun, world, config), do: %{world: world, config: config}
 
         _not_yet ->
           nil
       end
     end)
+  end
+
+  defp given?(fun, world, _config) when is_function(fun, 1), do: fun.(world)
+
+  defp given?(fun, world, config) when is_function(fun, 2),
+    do: is_map(config) and fun.(world, config)
+
+  # The device's addresses are in exactly these organisations' /64s, and its
+  # settings name `home`'s gateway.
+  defp addressed_in?(world, config, orgs, home) do
+    addresses = world["addresses"]
+
+    length(addresses) == length(orgs) and
+      Enum.all?(orgs, fn org -> Enum.count(addresses, &in_prefix?(&1, org.prefix)) == 1 end) and
+      in_prefix?(config["gateway"]["address"], home.prefix)
   end
 
   ## Addresses
@@ -430,7 +450,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     # 2. Ada and Bob sign up. Bob makes Beta, then Acme, so their prefixes
     #    come in that order, and Ada's personal network, not made yet, last.
     {ada_browser, ada} = signed_up("ada@example.com")
-    {_bob_browser, bob} = signed_up("bob@example.com")
+    {bob_browser, bob} = signed_up("bob@example.com")
     {:ok, beta} = Orgs.create(bob, "Beta")
     deliver_all()
     {:ok, acme} = Orgs.create(bob, "Acme")
@@ -465,19 +485,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
     # 5. One node id and one key, and exactly two addresses, in Ada's /64 and
     #    Acme's. Its settings name Acme's gateway: Acme is her home.
-    for org <- [personal, acme] do
-      assert {200, %{"node_id" => ^laptop}} =
-               api(native, :get, "/networks/#{org.id}/nodes/#{laptop}")
-    end
-
-    assert {404, _} = api(native, :get, "/networks/#{beta.id}/nodes/#{laptop}")
-
-    laptop_docs = documents(native, personal.id, laptop, &(length(&1["addresses"]) == 2))
-    addresses = laptop_docs.world["addresses"]
-    assert length(addresses) == 2
-    assert Enum.count(addresses, &in_prefix?(&1, personal.prefix)) == 1
-    assert Enum.count(addresses, &in_prefix?(&1, acme.prefix)) == 1
-    assert in_prefix?(laptop_docs.config["gateway"]["address"], acme.prefix)
+    laptop_docs = step_5!(native, laptop, personal, acme, beta)
 
     # The device list, as the events consumer has read it.
     assert Events.poll(wait: 0) == :ok
@@ -554,6 +562,73 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       assert documents(one, one.network, node) == one.documents[node]
     end
 
+    # 9. The home organisation goes. Bob invites Ada to Beta, whose prefix is
+    #    the lowest, so Beta becomes her home, and removes her while it is.
+    #    Nothing enrols again: the node id and its key (the head's node) stay.
+    enrolments = Repo.aggregate(Enrolment, :count)
+    head_node = laptop_docs.world["head_node_id"]
+    assert is_binary(head_node)
+
+    {:ok, _invite, invite} = Invites.create(bob, beta.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+
+    in_beta =
+      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme, beta], beta))
+
+    assert in_beta.world["head_node_id"] == head_node
+
+    {:ok, _beta} = Orgs.remove_member(bob, beta.id, ada.id)
+    deliver_all()
+
+    out_of_beta =
+      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme], acme))
+
+    assert out_of_beta.world["head_node_id"] == head_node
+
+    refute match?(
+             {200, %{"address" => "fd06:" <> _}},
+             api(native, :get, "/networks/#{beta.id}/nodes/#{laptop}")
+           )
+
+    for org <- [personal, acme] do
+      assert {200, %{"node_id" => ^laptop, "status" => "active"}} =
+               api(native, :get, "/networks/#{org.id}/nodes/#{laptop}")
+    end
+
+    # Bob cannot remove Ada's device, from the web or otherwise.
+    assert {:error, :not_found} = Devices.remove(bob, laptop)
+    assert redirected_to(post(bob_browser, "/devices/#{laptop}/remove")) == "/"
+    refute Repo.exists?(from(c in Command, where: c.kind == :remove_device))
+
+    assert {200, %{"node_id" => ^laptop, "status" => "active"}} =
+             api(native, :get, "/networks/#{personal.id}/nodes/#{laptop}")
+
+    # 10. Bob removes Ada from Acme, and its address goes; he invites her
+    #     back, and it returns, with no new enrolment.
+    {:ok, _acme} = Orgs.remove_member(bob, acme.id, ada.id)
+    deliver_all()
+
+    only_personal =
+      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal], personal))
+
+    assert only_personal.world["head_node_id"] == head_node
+
+    {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+
+    back = documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme], acme))
+    assert back.world["head_node_id"] == head_node
+    assert Repo.aggregate(Enrolment, :count) == enrolments
+
+    assert Events.poll(wait: 0) == :ok
+    assert {200, %{"devices" => listed}} = cli(ctx, laptop_token, :get, "/devices")
+    listed_laptop = Enum.find(listed, &(&1["node_id"] == laptop))
+
+    assert listed_laptop["addresses"] |> Enum.map(& &1["org_id"]) |> Enum.sort() ==
+             Enum.sort([personal.id, acme.id])
+
     # 11. Bob closes Beta, and Ada deletes her account. Both her devices are
     #     revoked, and the third, minted before, is refused when it registers.
     {:ok, _org} = Orgs.close(bob, beta.id)
@@ -595,5 +670,59 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     end
 
     refute State.paused?()
+  end
+
+  # 5. One node id, and exactly two addresses, in Ada's /64 and Acme's, none
+  #    in Beta; its settings name Acme's gateway.
+  defp step_5!(native, laptop, personal, acme, beta) do
+    for org <- [personal, acme] do
+      assert {200, %{"node_id" => ^laptop}} =
+               api(native, :get, "/networks/#{org.id}/nodes/#{laptop}")
+    end
+
+    assert {404, _} = api(native, :get, "/networks/#{beta.id}/nodes/#{laptop}")
+
+    laptop_docs = documents(native, personal.id, laptop, &(length(&1["addresses"]) == 2))
+    addresses = laptop_docs.world["addresses"]
+    assert length(addresses) == 2
+    assert Enum.count(addresses, &in_prefix?(&1, personal.prefix)) == 1
+    assert Enum.count(addresses, &in_prefix?(&1, acme.prefix)) == 1
+    assert in_prefix?(laptop_docs.config["gateway"]["address"], acme.prefix)
+    laptop_docs
+  end
+
+  # The design's check that the test does not pass for the wrong reason.
+  test "with Ada's membership of Acme withheld, step 5 fails", ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {_bob_browser, bob} = signed_up(unique_email())
+    {:ok, beta} = Orgs.create(bob, "Beta")
+    {:ok, acme} = Orgs.create(bob, "Acme")
+    deliver_all()
+
+    {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+
+    # Withheld: the command that makes her a member of Acme there is never
+    # sent.
+    assert {1, _} =
+             Repo.update_all(
+               from(c in Command,
+                 where:
+                   c.kind == :add_member and c.org_id == ^acme.id and c.account_id == ^ada.id,
+                 where: c.state in ^Command.unfinished()
+               ),
+               set: [state: :cancelled]
+             )
+
+    deliver_all()
+
+    token = cli_login!(ctx, ada_browser, "laptop")
+    material = enrol!(ctx, token, "laptop")["enrollment"]
+    [beta, acme] = for org <- [beta, acme], do: Repo.reload!(org)
+    personal = Repo.reload!(Orgs.personal(ada))
+    laptop = addressed!(native, personal.id, register!(material))
+
+    assert_raise ExUnit.AssertionError, fn -> step_5!(native, laptop, personal, acme, beta) end
   end
 end

@@ -1,6 +1,9 @@
 defmodule SixnetAccounts.Control.EventsHoldTest do
   use SixnetAccounts.DataCase, async: false
 
+  alias SixnetAccounts.Cli.Enrolling
+  alias SixnetAccounts.Cli.Enrolment
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Events
   alias SixnetAccounts.Control.Lanes
@@ -38,10 +41,15 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
   end
 
   # A node id minted at `at`, as the control API mints one when it registers.
-  defp node_id_at(at) do
-    ms = DateTime.to_unix(at, :millisecond)
-    <<a::12, b::62, _::6>> = :crypto.strong_rand_bytes(10)
-    Ecto.UUID.load!(<<ms::48, 7::4, a::12, 2::2, b::62>>)
+  defp node_id_at(at), do: ControlStub.node_id_at(at)
+
+  defp removed do
+    Repo.all(
+      from(c in Command,
+        where: c.kind == :remove_device,
+        select: fragment("?->>'node_id'", c.body)
+      )
+    )
   end
 
   # The feed has one `nodes` event, after the hold has ended; the network
@@ -190,5 +198,70 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     Events.poll(wait: 0)
     assert Repo.all(Device) == []
     assert State.get().cursor == 0
+  end
+
+  test "the hold's edges allow for the control API's clock, to the millisecond", %{
+    ada: ada,
+    personal: personal,
+    now: now
+  } do
+    # The hold opened at .xxx456 here, and closes at .xxx999.
+    from =
+      now
+      |> DateTime.add(-60)
+      |> DateTime.truncate(:millisecond)
+      |> DateTime.add(456, :microsecond)
+
+    until =
+      now
+      |> DateTime.add(60)
+      |> DateTime.truncate(:millisecond)
+      |> DateTime.add(999, :microsecond)
+
+    ada
+    |> Ecto.Changeset.change(enrolment_hold_from: from, enrolment_hold_until: until)
+    |> Repo.update!()
+
+    same_ms = node_id_at(from)
+    early = node_id_at(DateTime.add(from, -3))
+    late = node_id_at(DateTime.add(until, 3))
+    long_before = node_id_at(DateTime.add(from, -10))
+
+    control(personal, [
+      ControlStub.node(same_ms, ada.id, "fd06::1"),
+      ControlStub.node(early, ada.id, "fd06::2"),
+      ControlStub.node(late, ada.id, "fd06::3"),
+      ControlStub.node(long_before, ada.id, "fd06::4")
+    ])
+
+    assert Events.poll(wait: 0) == :ok
+    assert Enum.sort(removed()) == Enum.sort([same_ms, early, late])
+  end
+
+  test "a device that registered with a token's key before the token ended is removed", %{
+    ada: ada,
+    personal: personal,
+    now: now
+  } do
+    ada =
+      ada
+      |> Ecto.Changeset.change(enrolment_hold_from: nil, enrolment_hold_until: nil)
+      |> Repo.update!()
+
+    # The key was asked for half a minute ago; a device joined with it twenty
+    # seconds ago and has not bound the token, whose event is still on its
+    # way when the token is ended.
+    ControlStub.answer_with(fn _call -> :ok end)
+    {_text, token} = cli_login!(ada)
+    {:ok, _answer} = Enrolling.enrol(ada, token, "laptop", "the-key")
+    [enrolment] = Repo.all(Enrolment)
+    age(enrolment, [:started_at, :minted_at], 30)
+    assert :ok = Tokens.revoke(ada, token.id)
+
+    stolen = node_id_at(DateTime.add(now, -20))
+    control(personal, [ControlStub.node(stolen, ada.id, "fd06::1")])
+
+    assert Events.poll(wait: 0) == :ok
+    assert removed() == [stolen]
   end
 end

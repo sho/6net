@@ -37,16 +37,21 @@ defmodule SixnetAccountsWeb.DeviceController do
 
     case DeviceAuth.claim(account, params["user_code"]) do
       {:ok, authorization} ->
-        {:ok, waiting} = DeviceAuth.waiting(account, authorization.id)
+        case DeviceAuth.waiting(account, authorization.id) do
+          {:ok, waiting} ->
+            conn
+            |> SignedIn.drop_user_code()
+            |> render(:confirm,
+              title: "Does your terminal show this code?",
+              authorization: waiting.authorization,
+              code: DeviceAuth.show(waiting.authorization.user_code),
+              known_device: waiting.known_device
+            )
 
-        conn
-        |> SignedIn.drop_user_code()
-        |> render(:confirm,
-          title: "Does your terminal show this code?",
-          authorization: waiting.authorization,
-          code: DeviceAuth.show(waiting.authorization.user_code),
-          known_device: waiting.known_device
-        )
+          # It expired, or was decided, since it was claimed a moment ago.
+          {:error, :not_found} ->
+            conn |> SignedIn.drop_user_code() |> gone()
+        end
 
       {:error, :invalid_code} ->
         conn
@@ -89,12 +94,7 @@ defmodule SixnetAccountsWeb.DeviceController do
         render(conn, :done, title: title, detail: detail)
 
       {:error, :not_found} ->
-        problem(
-          conn,
-          410,
-          "This login does not work any more.",
-          "It was decided already, or it expired after #{div(DeviceAuth.expires_in(), 60)} minutes. Run 6net login again."
-        )
+        gone(conn)
 
       {:error, :account_closed} ->
         problem(conn, 403, "This account is closed.", "It cannot approve a login.")
@@ -108,6 +108,15 @@ defmodule SixnetAccountsWeb.DeviceController do
       {:ok, code} -> DeviceAuth.show(code)
       :error -> nil
     end
+  end
+
+  defp gone(conn) do
+    problem(
+      conn,
+      410,
+      "This login does not work any more.",
+      "It was decided already, or it expired after #{div(DeviceAuth.expires_in(), 60)} minutes. Run 6net login again."
+    )
   end
 
   defp too_many(conn, seconds) do

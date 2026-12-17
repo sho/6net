@@ -30,10 +30,13 @@ defmodule SixnetAccounts.Cli.Enrolling do
     3. **Minting.** `POST /networks/N/members/P/enrollments`, under the key
        `enrol:<token id>:<attempt>`. If the answer is lost it is sent once more
        with the same key, and then the answer is 503 `retry`.
-    4. **Check again.** The try's key and when it expires are written down
-       first, so that ending the token from now on holds enrolling. Then if
-       the account or the token has ended, the material is dropped and the
-       answer is 401.
+    4. **Check again.** In one transaction that takes the account's row and
+       then the token's, as ending a token does, the try's key and when it
+       expires are written down, and then the account and the token are read.
+       Ending the token either comes before, and the material is dropped, the
+       answer is 401 and, if the account is still active, enrolling is held
+       until the key expires; or it comes after, and finds the key, and holds
+       enrolling itself. It cannot fall between.
     5. **Answer.** The control API's `enrollment` object, its eight fields and
        nothing else, is passed on as it came. It is never stored or logged
        here.
@@ -112,8 +115,7 @@ defmodule SixnetAccounts.Cli.Enrolling do
          {:ok, enrolment, personal} <- record(account.id, token.id, label, key),
          {:ok, pending} <- settle(account.id, personal, deadline, false),
          {:ok, material} <- mint(account, personal, enrolment),
-         :ok <- minted(enrolment, material),
-         :ok <- still_live(account.id, token.id) do
+         :ok <- minted(account.id, token.id, enrolment, material) do
       {:ok,
        %{
          "version" => 1,
@@ -355,9 +357,13 @@ defmodule SixnetAccounts.Cli.Enrolling do
 
   ## 4. Check again
 
-  # Written before the token is checked, so that ending the token after the
-  # check holds enrolling until this key has expired. A repeat keeps the first.
-  defp minted(enrolment, material) do
+  # Under the account's row and the token's, taken in the order everything
+  # that ends a token takes them (`Tokens.revoke/2`, `Tokens.revoke_all/1`),
+  # so an ending is wholly before this or wholly after it. One after reads
+  # the key written here and holds enrolling. For one before, the key is
+  # written and enrolling held here, and the material dropped. A repeat
+  # keeps the first key's times.
+  defp minted(account_id, token_id, enrolment, material) do
     now = DateTime.utc_now()
 
     expires_at =
@@ -366,16 +372,34 @@ defmodule SixnetAccounts.Cli.Enrolling do
         _other -> DateTime.add(now, @key_minutes, :minute)
       end
 
-    Repo.update_all(from(e in Enrolment, where: e.id == ^enrolment.id and is_nil(e.minted_at)),
-      set: [minted_at: now, expires_at: expires_at]
-    )
+    {:ok, result} =
+      Repo.transact(fn ->
+        :ok = Tokens.lock_account(account_id)
+        token = Repo.one!(from(t in CliToken, where: t.id == ^token_id, lock: "FOR UPDATE"))
 
-    :ok
-  end
+        Repo.update_all(
+          from(e in Enrolment, where: e.id == ^enrolment.id and is_nil(e.minted_at)),
+          set: [minted_at: now, expires_at: expires_at]
+        )
 
-  defp still_live(account_id, token_id) do
-    active? = Repo.exists?(from(a in Account, where: a.id == ^account_id and a.state == :active))
-    if active? and Tokens.live?(token_id), do: :ok, else: {:error, :token_ended}
+        active? =
+          Repo.exists?(from(a in Account, where: a.id == ^account_id and a.state == :active))
+
+        cond do
+          active? and Tokens.live?(token_id) ->
+            {:ok, :ok}
+
+          # A closing account's keys are refused by the control API itself.
+          active? ->
+            Tokens.hold_outstanding(token, now)
+            {:ok, {:error, :token_ended}}
+
+          true ->
+            {:ok, {:error, :token_ended}}
+        end
+      end)
+
+    result
   end
 
   ## 5. Answer

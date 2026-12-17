@@ -157,6 +157,15 @@ defmodule SixnetAccounts.ControlStub do
     }
   end
 
+  @doc """
+  A node id as the control API mints one, a UUIDv7, whose time is `at`, to
+  the millisecond.
+  """
+  def node_id_at(%DateTime{} = at) do
+    {:ok, <<_ms::48, rest::bits>>} = Ecto.UUID.dump(UUIDv7.generate())
+    Ecto.UUID.load!(<<DateTime.to_unix(at, :millisecond)::48, rest::bits>>)
+  end
+
   @doc "A node of a person's, as `GET /networks/N/nodes` lists it."
   def node(node_id, owner, address, fields \\ %{}) do
     Map.merge(

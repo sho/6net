@@ -19,6 +19,11 @@ defmodule SixnetAccounts.Cli.Devices do
   registers it, so the id's time is when it registered, by the control API's
   own clock. `registered_at/1` reads it from the node the control API lists,
   and prefers a `registered_at` the control API may add to it later.
+
+  That time is to the millisecond and by another host's clock, while the
+  times it is set against here are to the microsecond and by this one's. So
+  it is compared with `registered_since?/2` and `registered_within?/3`, which
+  cut both to the millisecond and allow five seconds either way.
   """
 
   import Ecto.Query
@@ -161,6 +166,29 @@ defmodule SixnetAccounts.Cli.Devices do
   def registered_at(%{"node_id" => id}), do: uuid_time(id)
   def registered_at(_other), do: :error
 
+  # How far the control API's clock may be from this one's.
+  @skew_seconds 5
+
+  @doc """
+  Whether a node registered at `registered`, by the control API's clock, did
+  so no earlier than `since`, by this one's.
+  """
+  @spec registered_since?(DateTime.t(), DateTime.t()) :: boolean()
+  def registered_since?(registered, since),
+    do: DateTime.compare(ms(registered), DateTime.add(ms(since), -@skew_seconds)) != :lt
+
+  @doc """
+  Whether a node registered at `registered`, by the control API's clock, did
+  so between `from` and `until`, by this one's.
+  """
+  @spec registered_within?(DateTime.t(), DateTime.t(), DateTime.t()) :: boolean()
+  def registered_within?(registered, from, until) do
+    registered_since?(registered, from) and
+      DateTime.compare(ms(registered), DateTime.add(ms(until), @skew_seconds)) != :gt
+  end
+
+  defp ms(at), do: DateTime.truncate(at, :millisecond)
+
   @doc "The time in a UUIDv7, to the millisecond."
   @spec uuid_time(term()) :: {:ok, DateTime.t()} | :error
   def uuid_time(id) do
@@ -199,7 +227,7 @@ defmodule SixnetAccounts.Cli.Devices do
          {:ok, node} <- read_node(Orgs.personal(account).id, node_id),
          true <- owner(node) == account.id || {:error, :not_found},
          {:ok, registered} <- registered_at(node) |> or_error(:unknown),
-         true <- DateTime.compare(registered, enrolled_at) != :lt || {:error, :too_early} do
+         true <- registered_since?(registered, enrolled_at) || {:error, :too_early} do
       write_binding(account, token, node_id)
     else
       {:already_bound, _node} -> {:ok, :already_bound}
@@ -238,11 +266,15 @@ defmodule SixnetAccounts.Cli.Devices do
     Repo.transact(fn ->
       with {:ok, _account} <- Accounts.lock_active(account.id),
            {:ok, token} <- Tokens.lock_live(token.id),
-           :ok <- unbound(token, node_id) |> already(),
-           :ok <- lock_device(node_id),
+           :ok <- unbound(token, node_id),
+           :ok <- Tokens.lock_binding(node_id),
            :ok <- free(node_id) do
         Repo.update_all(from(t in CliToken, where: t.id == ^token.id), set: [node_id: node_id])
         {:ok, :bound}
+      else
+        # The same binding, made by the same request sent again at once.
+        {:already_bound, _node} -> {:ok, :already_bound}
+        {:error, _reason} = error -> error
       end
     end)
   rescue
@@ -253,20 +285,10 @@ defmodule SixnetAccounts.Cli.Devices do
         else: reraise(error, __STACKTRACE__)
   end
 
-  defp already({:already_bound, _node}), do: {:error, :already_joined}
-  defp already(other), do: other
-
-  # One binding to a device at a time, until this transaction ends. Without
+  # `Tokens.lock_binding/1` takes one binding to a device at a time. Without
   # it, two tokens binding the same device at once could each find it free,
   # and the second's revoking of tokens that ended by themselves would, on
   # reading the first's committed row again, revoke the first.
-  defp lock_device(node_id) do
-    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-      "cli binding:" <> node_id
-    ])
-
-    :ok
-  end
 
   # A token that ended by itself still names the device until it is revoked.
   # Only those are revoked here: a live one keeps it.

@@ -19,7 +19,10 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   given; `cli_tokens.authorization_id` is unique as well.
 
   Approving and redeeming take the account's row `FOR SHARE` first and need
-  it `active`, as everything that adds to an account does. Closing the
+  it `active`, as everything that adds to an account does. Redeeming a login
+  from a device that has joined before takes it `FOR NO KEY UPDATE` instead:
+  ending that device's old token may hold the account's enrolling, which
+  writes the row. Closing the
   account, and signing out everywhere, deny every login recorded for it that
   is `pending`, or `approved` and not picked up.
 
@@ -465,19 +468,20 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
       END
   FROM old
   WHERE d.id = old.id
-  RETURNING d.id, d.state, d.account_id, d.expires_at, d."interval" > old."interval"
+  RETURNING d.id, d.state, d.account_id, d.expires_at, d."interval" > old."interval", d.node_id
   """
 
   defp touch(hash) do
     case Repo.query!(@touch, [hash, @client_id, @slow_down]) do
-      %{rows: [[id, state, account_id, expires_at, slow]]} ->
+      %{rows: [[id, state, account_id, expires_at, slow, node_id]]} ->
         {:ok,
          %{
            id: Ecto.UUID.load!(id),
            state: String.to_existing_atom(state),
            account_id: account_id && Ecto.UUID.load!(account_id),
            expires_at: DateTime.from_naive!(expires_at, "Etc/UTC"),
-           slow: slow
+           slow: slow,
+           node_id: node_id && Ecto.UUID.load!(node_id)
          }}
 
       %{rows: []} ->
@@ -487,15 +491,17 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
 
   defp redeem(row) do
     Repo.transact(fn ->
-      with {:ok, account} <- active(row.account_id),
+      with {:ok, account} <- active(row.account_id, row.node_id),
            {:ok, authorization} <- consume(row.id) do
         Tokens.issue(account, authorization)
       end
     end)
   end
 
-  defp active(account_id) do
-    case Accounts.lock_active(account_id) do
+  defp active(account_id, node_id) do
+    lock = if node_id, do: &Accounts.lock_active_to_write/1, else: &Accounts.lock_active/1
+
+    case lock.(account_id) do
       {:ok, account} -> {:ok, account}
       {:error, :account_closed} -> {:error, :access_denied}
     end

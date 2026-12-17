@@ -253,6 +253,21 @@ defmodule SixnetAccounts.Accounts do
     end
   end
 
+  @doc """
+  The account's row, held `FOR NO KEY UPDATE` until the transaction ends, if
+  it is active: for a transaction that may go on to write it, which taking it
+  `FOR SHARE` first and then more could deadlock.
+  """
+  @spec lock_active_to_write(Ecto.UUID.t()) :: {:ok, Account.t()} | {:error, :account_closed}
+  def lock_active_to_write(account_id) do
+    true = Repo.in_transaction?()
+
+    case Repo.one(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE")) do
+      %Account{state: :active} = account -> {:ok, account}
+      _closed_or_gone -> {:error, :account_closed}
+    end
+  end
+
   ## Sessions
 
   @doc "Whether the session was authenticated within the last #{10} minutes."

@@ -6,6 +6,7 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
   alias SixnetAccounts.Cli.DeviceAuthorization
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolling
+  alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Lanes
@@ -121,6 +122,57 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       assert {:error, :not_found} = Tokens.revoke(ada, token.id)
     end
 
+    test "a token bound to no device holds from when its key was asked for", %{
+      ada: ada,
+      token: token
+    } do
+      enrolled!(ada, token)
+      [enrolment] = Repo.all(Enrolment)
+      # Its key was asked for half a minute ago, and still works.
+      age(enrolment, [:started_at, :minted_at], 30)
+      started = Repo.reload!(enrolment).started_at
+
+      assert :ok = Tokens.revoke(ada, token.id)
+      ada = Repo.reload!(ada)
+      assert ada.enrolment_hold_from == started
+      assert DateTime.compare(ada.enrolment_hold_until, Repo.reload!(enrolment).expires_at) == :eq
+    end
+
+    test "a hold already on is widened to the earliest key, never narrowed", %{
+      ada: ada,
+      token: token
+    } do
+      enrolled!(ada, token)
+      [enrolment] = Repo.all(Enrolment)
+      age(enrolment, [:started_at, :minted_at], 30)
+      now = DateTime.utc_now()
+
+      ada
+      |> Ecto.Changeset.change(
+        enrolment_hold_from: DateTime.add(now, -10),
+        enrolment_hold_until: DateTime.add(now, 3_600)
+      )
+      |> Repo.update!()
+
+      assert :ok = Tokens.revoke(ada, token.id)
+      ada = Repo.reload!(ada)
+      assert ada.enrolment_hold_from == Repo.reload!(enrolment).started_at
+      assert DateTime.compare(ada.enrolment_hold_until, DateTime.add(now, 3_600)) == :eq
+    end
+
+    test "a token bound to its device holds from when it ends", %{ada: ada, token: token} do
+      enrolled!(ada, token)
+      [enrolment] = Repo.all(Enrolment)
+      node = UUIDv7.generate()
+      control_with([ControlStub.node(node, ada.id, "fd06::1")])
+      assert {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
+      age(enrolment, [:started_at, :minted_at], 30)
+      before = DateTime.utc_now()
+
+      assert :ok = Tokens.revoke(ada, token.id)
+      assert DateTime.compare(Repo.reload!(ada).enrolment_hold_from, before) != :lt
+    end
+
     test "nobody ends another account's token", %{token: token} do
       assert {:error, :not_found} = Tokens.revoke(account!(), token.id)
       assert Repo.reload!(token).revoked_at == nil
@@ -147,8 +199,8 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
            ada: ada,
            token: token
          } do
-      early = UUIDv7.generate()
-      Process.sleep(2)
+      # Beyond the five seconds allowed for the two clocks.
+      early = ControlStub.node_id_at(DateTime.add(DateTime.utc_now(), -6))
       enrolled!(ada, token)
       bobs = UUIDv7.generate()
       missing = UUIDv7.generate()
@@ -163,6 +215,38 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       assert {:error, :not_found} = Devices.bind(ada, token, missing)
       assert {:error, :invalid_node} = Devices.bind(ada, token, "laptop")
       assert Repo.reload!(token).node_id == nil
+    end
+
+    test "a node registered in the millisecond its enrolment began, by the control API's clock",
+         %{ada: ada, token: token} do
+      enrolled!(ada, token)
+      [enrolment] = Repo.all(Enrolment)
+
+      # Begun at .818456 here; the control API's id says .818 for the same
+      # moment.
+      started =
+        DateTime.utc_now() |> DateTime.truncate(:millisecond) |> DateTime.add(456, :microsecond)
+
+      Repo.update_all(from(e in Enrolment, where: e.id == ^enrolment.id),
+        set: [started_at: started]
+      )
+
+      node = ControlStub.node_id_at(started)
+      assert {:ok, at} = Devices.uuid_time(node)
+      assert DateTime.compare(at, started) == :lt
+
+      control_with([ControlStub.node(node, ada.id, "fd06::1")])
+      assert {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
+    end
+
+    test "a node the control API's clock puts a few seconds early still binds", %{
+      ada: ada,
+      token: token
+    } do
+      enrolled!(ada, token)
+      node = ControlStub.node_id_at(DateTime.add(DateTime.utc_now(), -3))
+      control_with([ControlStub.node(node, ada.id, "fd06::1")])
+      assert {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
     end
 
     test "a token that never enrolled cannot bind", %{ada: ada, token: token} do
@@ -297,5 +381,21 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
              Devices.registered_at(%{"node_id" => id, "registered_at" => "2026-12-17T10:00:00Z"})
 
     assert :error = Devices.registered_at(%{"node_id" => Ecto.UUID.generate()})
+  end
+
+  test "a node's time and ours are compared to the millisecond, five seconds either way" do
+    started = ~U[2026-12-17 10:00:00.818456Z]
+    same_ms = ~U[2026-12-17 10:00:00.818Z]
+
+    assert Devices.registered_since?(same_ms, started)
+    assert Devices.registered_since?(~U[2026-12-17 09:59:55.818Z], started)
+    refute Devices.registered_since?(~U[2026-12-17 09:59:55.817Z], started)
+
+    until = ~U[2026-12-17 10:10:00.000999Z]
+    assert Devices.registered_within?(same_ms, started, until)
+    assert Devices.registered_within?(~U[2026-12-17 09:59:57.000Z], started, until)
+    assert Devices.registered_within?(~U[2026-12-17 10:10:05.000Z], started, until)
+    refute Devices.registered_within?(~U[2026-12-17 10:10:05.001Z], started, until)
+    refute Devices.registered_within?(~U[2026-12-17 09:59:55.000Z], started, until)
   end
 end
