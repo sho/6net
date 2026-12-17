@@ -29,8 +29,9 @@ defmodule SixnetAccountsWeb.Endpoint do
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 
   plug Plug.Parsers,
-    parsers: [:urlencoded],
+    parsers: [:urlencoded, :json],
     pass: ["*/*"],
+    json_decoder: Phoenix.json_library(),
     length: 64_000
 
   plug Plug.Head

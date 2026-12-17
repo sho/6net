@@ -11,16 +11,26 @@ defmodule SixnetAccountsWeb.LoginController do
   use SixnetAccountsWeb, :controller
 
   alias SixnetAccounts.Accounts
+  alias SixnetAccounts.Accounts.GitHub
   alias SixnetAccountsWeb.ClientAddress
   alias SixnetAccountsWeb.ReturnTo
   alias SixnetAccountsWeb.SignedIn
 
   def new(conn, params) do
     return_to = ReturnTo.name(params["return_to"])
+    reauth = params["reauth"] == "1"
 
-    if conn.assigns.session,
-      do: redirect(conn, to: ReturnTo.path(return_to)),
-      else: render(conn, :new, title: "Sign in", return_to: return_to, problem: nil)
+    if conn.assigns.session && not reauth do
+      redirect(conn, to: ReturnTo.path(return_to))
+    else
+      render(conn, :new,
+        title: "Sign in",
+        return_to: return_to,
+        problem: nil,
+        github_enabled: GitHub.enabled?(),
+        reauth: reauth
+      )
+    end
   end
 
   def create(conn, params) do
@@ -36,7 +46,9 @@ defmodule SixnetAccountsWeb.LoginController do
         |> render(:new,
           title: "Sign in",
           return_to: return_to,
-          problem: "That is not an email address."
+          problem: "That is not an email address.",
+          github_enabled: GitHub.enabled?(),
+          reauth: false
         )
 
       {:error, {:rate_limited, seconds}} ->
@@ -85,6 +97,8 @@ defmodule SixnetAccountsWeb.LoginController do
   defp minutes(seconds), do: "#{ceil(seconds / 60)} minutes"
 
   defp problem(conn, status, title, detail) do
-    conn |> put_status(status) |> render(:problem, title: title, detail: detail)
+    conn
+    |> put_status(status)
+    |> render(:problem, title: title, detail: detail, back_path: nil, back_label: nil)
   end
 end

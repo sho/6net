@@ -38,6 +38,14 @@ if config_env() != :test do
 
   config :sixnet_accounts, SixnetAccountsWeb.ClientAddress,
     trusted_proxies: text.("TRUSTED_PROXY", "")
+
+  config :sixnet_accounts, SixnetAccounts.Accounts.GitHub.Client,
+    client_id: text.("GITHUB_CLIENT_ID", nil),
+    client_secret: text.("GITHUB_CLIENT_SECRET", nil)
+
+  config :sixnet_accounts, SixnetAccounts.Accounts.Passkeys,
+    rp_id: text.("WEBAUTHN_RP_ID", nil),
+    origin: text.("WEBAUTHN_ORIGIN", nil)
 end
 
 if config_env() == :prod do

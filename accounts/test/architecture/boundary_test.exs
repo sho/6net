@@ -11,6 +11,7 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
 
   @root Path.expand("../..", __DIR__)
   @client "lib/sixnet_accounts/control/client.ex"
+  @github_client "lib/sixnet_accounts/accounts/github/client.ex"
   @runtime "config/runtime.exs"
 
   # Everything that is compiled, run or shipped, and the tests. This file
@@ -93,14 +94,22 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
     assert outside_dependency?(~s({:sixnet, in_umbrella: true}))
   end
 
-  test "only the client makes HTTP calls, and only the settings read the control API's address" do
+  test "only the allowlisted clients make HTTP calls, and only the settings read the control API's address" do
     shipped = Map.reject(files(), fn {path, _text} -> String.starts_with?(path, "test/") end)
-    assert offenders(&calls_out?/1, shipped) == [@client]
+    assert Enum.sort(offenders(&calls_out?/1, shipped)) == Enum.sort([@client, @github_client])
     assert offenders(&(&1 =~ "CONTROL_URL" and &1 =~ "System.get_env")) == [@runtime]
     assert offenders(&(&1 =~ ~r/get_env\("CONTROL_/)) == []
+    assert offenders(&(&1 =~ "GITHUB_CLIENT_" and &1 =~ "System.get_env")) == [@runtime]
 
     readers = offenders(&(&1 =~ ~r/\b(base_url|credential)\]|fetch!\(:(base_url|credential)\)/))
     assert readers == [@client]
+
+    github_secret_readers =
+      offenders(&(&1 =~ ~r/\bclient_secret\]|fetch!\(:client_secret\)/), shipped)
+
+    assert github_secret_readers == [@github_client]
+    refute shipped[@github_client] =~ "CONTROL_"
+    refute shipped[@github_client] =~ "/api/v1"
 
     assert calls_out?("Req.put(url)")
     assert calls_out?(":httpc.request(url)")

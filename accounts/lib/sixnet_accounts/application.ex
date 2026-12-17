@@ -7,6 +7,8 @@ defmodule SixnetAccounts.Application do
   def start(_type, _args) do
     # A setting that cannot be read stops the start, and not each sign-in.
     :ok = SixnetAccountsWeb.ClientAddress.check!()
+    :ok = SixnetAccounts.Accounts.GitHub.check!()
+    :ok = SixnetAccounts.Accounts.Passkeys.check!()
     mailer = Application.fetch_env!(:sixnet_accounts, SixnetAccounts.Mailer)
     _options = SixnetAccounts.Mailer.Smtp.options(mailer[:smtp_url])
 

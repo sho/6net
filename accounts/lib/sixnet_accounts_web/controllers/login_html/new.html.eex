@@ -1,5 +1,9 @@
 <h1>Sign in to 6net</h1>
+<%= if @reauth do %>
+<p>Sign in again to confirm it is you before making account security changes.</p>
+<% else %>
 <p>We will send you a link. If you are new here, it makes your account.</p>
+<% end %>
 <form method="post" action="<%= ~p"/login" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <input type="hidden" name="return_to" value="<%= @return_to %>">
@@ -10,3 +14,21 @@
 <% end %>
   <button type="submit">Send me a link</button>
 </form>
+
+<section class="auth-options">
+  <h2>Other ways to sign in</h2>
+  <form id="passkey-sign-in-form" method="post" action="<%= ~p"/auth/passkey/options" %>" data-verify-url="<%= ~p"/auth/passkey" %>">
+    <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+    <input type="hidden" name="return_to" value="<%= @return_to %>">
+    <button type="submit" id="passkey-sign-in" class="secondary">Sign in with a passkey</button>
+    <p id="passkey-problem" class="problem" role="alert" hidden></p>
+  </form>
+<%= if @github_enabled do %>
+  <form method="post" action="<%= ~p"/auth/github" %>">
+    <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+    <input type="hidden" name="return_to" value="<%= @return_to %>">
+    <button type="submit" class="secondary">Sign in with GitHub</button>
+  </form>
+<% end %>
+</section>
+<script src="<%= ~p"/passkeys.js" %>" defer></script>
