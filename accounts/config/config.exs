@@ -26,7 +26,18 @@ config :phoenix, :filter_parameters, [
   "secret",
   "device_code",
   "preauth_key",
-  "nonce"
+  "nonce",
+  "code",
+  "state",
+  "code_verifier",
+  "access_token",
+  "client_secret",
+  "credentialId",
+  "authenticatorData",
+  "signature",
+  "clientDataJSON",
+  "attestationObject",
+  "userHandle"
 ]
 
 # Background jobs. `control` delivers commands, one job for each lane;
@@ -73,5 +84,16 @@ config :swoosh, :api_client, false
 
 # The proxies whose forwarded address is believed, as addresses or ranges.
 config :sixnet_accounts, SixnetAccountsWeb.ClientAddress, trusted_proxies: ""
+
+# GitHub OAuth. GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are read in runtime.exs.
+config :sixnet_accounts, SixnetAccounts.Accounts.GitHub.Client,
+  client_id: nil,
+  client_secret: nil,
+  oauth_url: "https://github.com",
+  api_url: "https://api.github.com",
+  timeout_ms: 10_000
+
+# WebAuthn passkeys default their origin and RP ID from the endpoint host.
+config :sixnet_accounts, SixnetAccounts.Accounts.Passkeys, []
 
 import_config "#{config_env()}.exs"

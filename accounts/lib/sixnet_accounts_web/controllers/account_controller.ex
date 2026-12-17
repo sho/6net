@@ -11,19 +11,30 @@ defmodule SixnetAccountsWeb.AccountController do
 
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Accounts.GitHub
+  alias SixnetAccounts.Accounts.Passkeys
   alias SixnetAccounts.Control
   alias SixnetAccountsWeb.SignedIn
 
-  @fresh_seconds 600
-
   def show(conn, _params) do
     %{account: account} = session = conn.assigns.session
+    github_identity = GitHub.identity(account)
+    passkeys = Passkeys.list(account)
+    active_passkeys? = Enum.any?(passkeys, &is_nil(&1.suspended_at))
 
     render(conn, :show,
       title: "Your account",
       account: account,
       current: session.id,
-      sessions: Accounts.sessions(account)
+      sessions: Accounts.sessions(account),
+      fresh_session: Accounts.fresh_session?(session),
+      github_enabled: GitHub.enabled?(),
+      github_identity: github_identity,
+      passkeys: passkeys,
+      max_passkeys: Passkeys.max_passkeys(),
+      only_email: is_nil(github_identity) and not active_passkeys?,
+      info: Phoenix.Flash.get(conn.assigns.flash, :info),
+      error: Phoenix.Flash.get(conn.assigns.flash, :error)
     )
   end
 
@@ -81,6 +92,5 @@ defmodule SixnetAccountsWeb.AccountController do
     end
   end
 
-  defp fresh?(session),
-    do: DateTime.diff(DateTime.utc_now(), session.authenticated_at) <= @fresh_seconds
+  defp fresh?(session), do: Accounts.fresh_session?(session)
 end

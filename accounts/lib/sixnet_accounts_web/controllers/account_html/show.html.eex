@@ -1,9 +1,71 @@
 <h1>Your account</h1>
+<%= if @info do %>
+<p class="notice" role="status"><%= @info %></p>
+<% end %>
+<%= if @error do %>
+<p class="problem" role="alert"><%= @error %></p>
+<% end %>
 <p>You sign in as <strong><%= @account.email %></strong>. Whoever can read that mailbox can sign in to this account.</p>
+<p class="dim">If you lose access to your email, your passkeys and GitHub, your account cannot be recovered and an operator will not restore access.</p>
+<%= if @only_email do %>
+<p class="notice">You currently only have email sign-in. Add a passkey<%= if @github_enabled do %> or connect GitHub<% end %> below so you have a second way in.</p>
+<% end %>
+<%= if not @fresh_session do %>
+<p class="notice">Adding or removing passkeys and connecting or disconnecting GitHub need a sign-in within the last 10 minutes. <a href="<%= ~p"/login?return_to=account&reauth=1" %>">Sign in again</a> first.</p>
+<% end %>
+
+<h2>Passkeys</h2>
+<%= if @passkeys == [] do %>
+<p class="dim">No passkeys added yet.</p>
+<% else %>
+<ul>
+<%= for passkey <- @passkeys do %>
+  <li>
+    <strong><%= passkey.name %></strong>
+    (added <%= time(passkey.inserted_at) %><%= if passkey.suspended_at do %> · suspended<% end %>)
+    <form class="inline" method="post" action="<%= ~p"/account/passkeys/#{passkey.id}/delete" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">Remove</button>
+    </form>
+  </li>
+<% end %>
+</ul>
+<% end %>
+
+<%= if length(@passkeys) < @max_passkeys do %>
+<form id="passkey-register-form" method="post" action="<%= ~p"/account/passkeys/options" %>" data-register-url="<%= ~p"/account/passkeys" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="passkey-name">Add a passkey</label>
+  <input id="passkey-name" name="name" type="text" maxlength="64" placeholder="e.g. Laptop or YubiKey" required>
+  <p id="passkey-problem" class="problem" role="alert" hidden></p>
+  <button type="submit" id="passkey-register">Register passkey</button>
+</form>
+<noscript><p class="dim">Adding a passkey needs JavaScript.</p></noscript>
+<% else %>
+<p class="dim">You have reached the limit of <%= @max_passkeys %> passkeys. Remove one before adding another.</p>
+<% end %>
+
+<%= if @github_enabled or @github_identity do %>
+<h2>GitHub</h2>
+<%= if @github_identity do %>
+<p>GitHub is connected to this account.</p>
+<form method="post" action="<%= ~p"/account/github/disconnect" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit" class="secondary">Disconnect GitHub</button>
+</form>
+<% else %>
+<p>Connect a GitHub account to sign in with it.</p>
+<form method="post" action="<%= ~p"/account/github/connect" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit" class="secondary">Connect GitHub</button>
+</form>
+<% end %>
+<% end %>
+
 <h2>Where you are signed in</h2>
 <ul>
 <%= for session <- @sessions do %>
-  <li>Signed in <%= time(session.authenticated_at) %><%= if session.id == @current do %> (this browser)<% end %></li>
+  <li>Signed in <%= time(session.authenticated_at) %> via <%= method_label(session.method) %><%= if session.id == @current do %> (this browser)<% end %></li>
 <% end %>
 </ul>
 <form method="post" action="<%= ~p"/logout/everywhere" %>">
@@ -12,3 +74,4 @@
 </form>
 <h2>Delete your account</h2>
 <p><a href="<%= ~p"/account/delete" %>">Delete your account</a>. This cannot be undone.</p>
+<script src="<%= ~p"/passkeys.js" %>" defer></script>

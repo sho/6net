@@ -15,7 +15,9 @@ defmodule SixnetAccounts.Accounts do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.EmailToken
+  alias SixnetAccounts.Accounts.OAuthState
   alias SixnetAccounts.Accounts.Session
+  alias SixnetAccounts.Accounts.WebauthnChallenge
   alias SixnetAccounts.Email
   alias SixnetAccounts.Mailer
   alias SixnetAccounts.Orgs
@@ -24,6 +26,7 @@ defmodule SixnetAccounts.Accounts do
   alias SixnetAccounts.SecretToken
 
   @link_minutes 15
+  @fresh_auth_minutes 10
   @session_days 60
   @session_idle_days 14
   # How stale a session's last use may be before a request writes it again.
@@ -31,6 +34,9 @@ defmodule SixnetAccounts.Accounts do
 
   @doc "How long a sign-in link works, in minutes."
   def link_minutes, do: @link_minutes
+
+  @doc "How recently a person must have signed in before changing sign-in methods, in minutes."
+  def fresh_auth_minutes, do: @fresh_auth_minutes
 
   @doc "How long a session can last, in seconds."
   def session_seconds, do: @session_days * 86_400
@@ -165,25 +171,71 @@ defmodule SixnetAccounts.Accounts do
     query = from(a in Account, where: a.email == ^email, lock: "FOR SHARE")
 
     with nil <- Repo.one(query) do
-      now = DateTime.utc_now()
-
-      row = %{
-        id: UUIDv7.generate(),
-        email: email,
-        label: Email.local_part(email),
-        state: :active,
-        inserted_at: now,
-        updated_at: now
-      }
-
-      {made, _rows} =
-        Repo.insert_all(Account, [row], on_conflict: :nothing, conflict_target: :email)
-
-      account = Repo.one!(query)
-      # Nobody else made it while this waited, so its organisation is ours to make.
-      if made == 1, do: {:ok, _org} = Orgs.create_personal(account)
-      account
+      case create_account(email) do
+        {:ok, account} -> account
+        {:error, :email_taken} -> Repo.one!(query)
+      end
     end
+  end
+
+  @doc false
+  @spec create_account(String.t()) :: {:ok, Account.t()} | {:error, :email_taken}
+  def create_account(email) do
+    true = Repo.in_transaction?()
+    now = DateTime.utc_now()
+
+    row = %{
+      id: UUIDv7.generate(),
+      email: email,
+      label: Email.local_part(email),
+      state: :active,
+      webauthn_handle: :crypto.strong_rand_bytes(32),
+      inserted_at: now,
+      updated_at: now
+    }
+
+    case Repo.insert_all(Account, [row],
+           on_conflict: :nothing,
+           conflict_target: :email,
+           returning: true
+         ) do
+      {1, [account]} ->
+        {:ok, _org} = Orgs.create_personal(account)
+        {:ok, account}
+
+      {0, _taken} ->
+        {:error, :email_taken}
+    end
+  end
+
+  @doc false
+  @spec ensure_webauthn_handle(Account.t()) :: {:ok, Account.t()} | {:error, :account_closed}
+  def ensure_webauthn_handle(%Account{webauthn_handle: handle} = account)
+      when is_binary(handle) and byte_size(handle) > 0 do
+    if account.state == :active, do: {:ok, account}, else: {:error, :account_closed}
+  end
+
+  def ensure_webauthn_handle(%Account{id: id}) do
+    Repo.transact(fn ->
+      with {:ok, account} <- lock_active(id) do
+        case account.webauthn_handle do
+          handle when is_binary(handle) and byte_size(handle) > 0 ->
+            {:ok, account}
+
+          _missing ->
+            handle = :crypto.strong_rand_bytes(32)
+            now = DateTime.utc_now()
+
+            {_, _} =
+              Repo.update_all(
+                from(a in Account, where: a.id == ^id and is_nil(a.webauthn_handle)),
+                set: [webauthn_handle: handle, updated_at: now]
+              )
+
+            {:ok, Repo.get!(Account, id)}
+        end
+      end
+    end)
   end
 
   @doc """
@@ -201,7 +253,18 @@ defmodule SixnetAccounts.Accounts do
 
   ## Sessions
 
-  defp start_session(account, method) do
+  @doc "Whether the session was authenticated within the last #{10} minutes."
+  @spec fresh_session?(Session.t() | nil) :: boolean()
+  def fresh_session?(%Session{authenticated_at: authenticated_at}) do
+    DateTime.diff(DateTime.utc_now(), authenticated_at, :second) < @fresh_auth_minutes * 60
+  end
+
+  def fresh_session?(_other), do: false
+
+  @doc false
+  @spec start_session(Account.t(), String.t()) :: {Session.t(), String.t()}
+  def start_session(account, method) do
+    true = Repo.in_transaction?()
     {text, hash} = SecretToken.new()
     now = DateTime.utc_now()
 
@@ -216,6 +279,14 @@ defmodule SixnetAccounts.Accounts do
       })
 
     {session, text}
+  end
+
+  @doc false
+  @spec live_session?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  def live_session?(session_id, account_id) do
+    Repo.exists?(
+      from(s in live_sessions(), where: s.id == ^session_id and s.account_id == ^account_id)
+    )
   end
 
   @doc "The live session a cookie names, with its account, or `nil`."
@@ -276,6 +347,11 @@ defmodule SixnetAccounts.Accounts do
   def sign_out_everywhere(%Account{id: id}),
     do: revoke(from(s in Session, where: s.account_id == ^id))
 
+  @doc false
+  @spec revoke_sessions_by_method(Account.t(), String.t()) :: :ok
+  def revoke_sessions_by_method(%Account{id: id}, method),
+    do: revoke(from(s in Session, where: s.account_id == ^id and s.method == ^method))
+
   defp revoke(query) do
     Repo.update_all(from(s in query, where: is_nil(s.revoked_at)),
       set: [revoked_at: DateTime.utc_now()]
@@ -285,13 +361,17 @@ defmodule SixnetAccounts.Accounts do
   end
 
   @doc """
-  Deletes links and sessions that ended over 30 days ago. They can do nothing,
-  and the links hold addresses that may belong to nobody here.
+  Deletes links and sessions that ended over 30 days ago, and expired OAuth
+  states and WebAuthn challenges. They can do nothing, and the links hold
+  addresses that may belong to nobody here.
   """
   @spec prune() :: :ok
   def prune do
-    before = DateTime.add(DateTime.utc_now(), -30, :day)
+    now = DateTime.utc_now()
+    before = DateTime.add(now, -30, :day)
     Repo.delete_all(from(t in EmailToken, where: t.expires_at < ^before))
+    Repo.delete_all(from(s in OAuthState, where: s.expires_at < ^now))
+    Repo.delete_all(from(c in WebauthnChallenge, where: c.expires_at < ^now))
 
     Repo.delete_all(
       from(s in Session,

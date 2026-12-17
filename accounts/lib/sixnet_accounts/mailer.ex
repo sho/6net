@@ -80,6 +80,105 @@ defmodule SixnetAccounts.Mailer do
     |> send_later("a device mail")
   end
 
+  @doc "Tells the account that GitHub was connected."
+  @spec send_github_connected(String.t()) :: :ok
+  def send_github_connected(address) do
+    send_notice(
+      address,
+      "GitHub connected to your 6net account",
+      """
+      A GitHub account was connected to your 6net account.
+
+      If you did not do this, sign in to your account page, disconnect GitHub \
+      and sign out everywhere.
+      """
+    )
+  end
+
+  @doc "Tells the account that GitHub was disconnected."
+  @spec send_github_disconnected(String.t()) :: :ok
+  def send_github_disconnected(address) do
+    send_notice(
+      address,
+      "GitHub disconnected from your 6net account",
+      """
+      GitHub was disconnected from your 6net account, and any sessions started \
+      with GitHub were signed out.
+
+      If you did not do this, sign in to your account page and sign out everywhere.
+      """
+    )
+  end
+
+  @doc "Tells the account that a passkey was added."
+  @spec send_passkey_added(String.t(), String.t()) :: :ok
+  def send_passkey_added(address, passkey_name) do
+    send_notice(
+      address,
+      "Passkey added to your 6net account",
+      """
+      A passkey named "#{passkey_name}" was added to your 6net account.
+
+      If you did not do this, sign in to your account page, remove the passkey \
+      and sign out everywhere.
+      """
+    )
+  end
+
+  @doc "Tells the account that a passkey was removed."
+  @spec send_passkey_removed(String.t(), String.t()) :: :ok
+  def send_passkey_removed(address, passkey_name) do
+    send_notice(
+      address,
+      "Passkey removed from your 6net account",
+      """
+      The passkey named "#{passkey_name}" was removed from your 6net account.
+
+      If you did not do this, sign in to your account page and sign out everywhere.
+      """
+    )
+  end
+
+  @doc "Tells the account that a passkey sign-in was refused because its counter did not rise."
+  @spec send_passkey_counter_alert(String.t(), String.t(), boolean()) :: :ok
+  def send_passkey_counter_alert(address, passkey_name, suspended?) do
+    detail =
+      if suspended? do
+        """
+        This happened three times in 24 hours, so the passkey "#{passkey_name}" has been \
+        suspended. Sign in another way to review or remove it.
+        """
+      else
+        """
+        The passkey "#{passkey_name}" still works if two sign-ins arrived out of order. \
+        If you did not try to sign in, sign in to your account page, remove this passkey \
+        and sign out everywhere.
+        """
+      end
+
+    send_notice(
+      address,
+      if(suspended?,
+        do: "Passkey suspended on your 6net account",
+        else: "Passkey sign-in refused on your 6net account"
+      ),
+      """
+      A sign-in using your passkey "#{passkey_name}" was refused because its sign-in \
+      counter did not increase.
+
+      #{detail}
+      """
+    )
+  end
+
+  defp send_notice(address, subject, body) do
+    new()
+    |> to(address)
+    |> subject(subject)
+    |> text_body(body)
+    |> send_later("a notice mail")
+  end
+
   # After the request has been answered, in a process of its own. Whatever
   # happens there is caught: a crash report would print the mail, and with it
   # the address and the link.

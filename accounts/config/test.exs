@@ -36,3 +36,11 @@ config :sixnet_accounts, SixnetAccounts.Control.Client,
 config :sixnet_accounts, SixnetAccounts.Mailer,
   adapter: Swoosh.Adapters.Test,
   from: "6net <no-reply@6net.test>"
+
+config :sixnet_accounts, SixnetAccounts.Accounts.GitHub.Client,
+  client_id: nil,
+  client_secret: nil,
+  oauth_url: "https://github.test",
+  api_url: "https://api.github.test",
+  timeout_ms: 5_000,
+  plug: {Req.Test, SixnetAccounts.Accounts.GitHub.Client}

@@ -31,6 +31,17 @@ defmodule SixnetAccountsWeb.SignedIn do
     end
   end
 
+  def call(conn, :required_json) do
+    if conn.assigns.session do
+      conn
+    else
+      conn
+      |> put_status(401)
+      |> Phoenix.Controller.json(%{error: "unauthorized", message: "Sign in first."})
+      |> halt()
+    end
+  end
+
   def call(conn, _opts) do
     conn = fetch_cookies(conn)
     assign(conn, :session, Accounts.session(conn.cookies[@cookie]))

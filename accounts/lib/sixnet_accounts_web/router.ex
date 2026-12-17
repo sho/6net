@@ -3,8 +3,8 @@ defmodule SixnetAccountsWeb.Router do
 
   # Our own files only, forms to ourselves only, and no framing.
   @content_security_policy "default-src 'none'; script-src 'self'; style-src 'self'; " <>
-                             "img-src 'self'; form-action 'self'; base-uri 'none'; " <>
-                             "frame-ancestors 'none'"
+                             "img-src 'self'; connect-src 'self'; form-action 'self'; " <>
+                             "base-uri 'none'; frame-ancestors 'none'"
 
   pipeline :browser do
     plug :accepts, ["html"]
@@ -22,8 +22,26 @@ defmodule SixnetAccountsWeb.Router do
     plug SixnetAccountsWeb.SignedIn
   end
 
+  pipeline :browser_json do
+    plug :accepts, ["json"]
+    plug :fetch_session
+    plug :protect_from_forgery
+
+    plug :put_secure_browser_headers, %{
+      "content-security-policy" => @content_security_policy,
+      "referrer-policy" => "same-origin",
+      "cache-control" => "no-store"
+    }
+
+    plug SixnetAccountsWeb.SignedIn
+  end
+
   pipeline :signed_in do
     plug SixnetAccountsWeb.SignedIn, :required
+  end
+
+  pipeline :signed_in_json do
+    plug SixnetAccountsWeb.SignedIn, :required_json
   end
 
   pipeline :api do
@@ -44,6 +62,8 @@ defmodule SixnetAccountsWeb.Router do
     post "/login", LoginController, :create
     get "/login/email", LoginController, :link
     post "/login/email", LoginController, :use_link
+    post "/auth/github", GitHubController, :start_sign_in
+    get "/auth/github/callback", GitHubController, :callback
     post "/logout", LoginController, :sign_out
 
     # The token is in the fragment: opening the link shows a page and uses
@@ -53,12 +73,22 @@ defmodule SixnetAccountsWeb.Router do
   end
 
   scope "/", SixnetAccountsWeb do
+    pipe_through :browser_json
+
+    post "/auth/passkey/options", PasskeyController, :sign_in_options
+    post "/auth/passkey", PasskeyController, :sign_in
+  end
+
+  scope "/", SixnetAccountsWeb do
     pipe_through [:browser, :signed_in]
 
     get "/", HomeController, :show
     get "/account", AccountController, :show
     get "/account/delete", AccountController, :confirm_delete
     post "/account/delete", AccountController, :delete
+    post "/account/github/connect", GitHubController, :start_connect
+    post "/account/github/disconnect", GitHubController, :disconnect
+    post "/account/passkeys/:id/delete", PasskeyController, :delete
     post "/logout/everywhere", LoginController, :sign_out_everywhere
 
     get "/invites/confirm", InviteController, :confirm
@@ -74,5 +104,12 @@ defmodule SixnetAccountsWeb.Router do
     post "/orgs/:slug/members/:account_id/remove", OrgController, :remove_member
     post "/orgs/:slug/leave", OrgController, :leave
     post "/orgs/:slug/close", OrgController, :close
+  end
+
+  scope "/", SixnetAccountsWeb do
+    pipe_through [:browser_json, :signed_in_json]
+
+    post "/account/passkeys/options", PasskeyController, :register_options
+    post "/account/passkeys", PasskeyController, :register
   end
 end

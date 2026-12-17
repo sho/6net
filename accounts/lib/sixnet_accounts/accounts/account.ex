@@ -18,6 +18,7 @@ defmodule SixnetAccounts.Accounts.Account do
     field :label, :string
     field :state, Ecto.Enum, values: [:active, :closing, :closed], default: :active
     field :close_reason, Ecto.Enum, values: [:deleted, :disabled]
+    field :webauthn_handle, :binary
     field :closed_at, :utc_datetime_usec
 
     timestamps()
