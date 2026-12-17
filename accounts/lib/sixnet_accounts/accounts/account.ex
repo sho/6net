@@ -5,6 +5,10 @@ defmodule SixnetAccounts.Accounts.Account do
   `label` is the only personal fact the control API is given. It starts as the
   part of the email before the `@`, and appears in the names of the person's
   devices, which fellow members can see.
+
+  `active`, then `closing` and `closed`, and never back
+  (`SixnetAccounts.Accounts.Closing`). `close_reason` says whether it was
+  deleted, and is erased once closed, or disabled, and keeps its address.
   """
 
   use SixnetAccounts.Schema
@@ -13,6 +17,7 @@ defmodule SixnetAccounts.Accounts.Account do
     field :email, :string
     field :label, :string
     field :state, Ecto.Enum, values: [:active, :closing, :closed], default: :active
+    field :close_reason, Ecto.Enum, values: [:deleted, :disabled]
     field :closed_at, :utc_datetime_usec
 
     timestamps()

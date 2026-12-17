@@ -21,7 +21,10 @@ config :phoenix, sort_verified_routes_query_params: true
 
 config :sixnet_accounts, Oban, testing: :manual
 
-config :sixnet_accounts, SixnetAccounts.Control, request_wait_ms: 3_000, check_at_start: false
+config :sixnet_accounts, SixnetAccounts.Control,
+  request_wait_ms: 3_000,
+  check_at_start: false,
+  events_consumer: false
 
 # The tenant id inside this credential is SixnetAccounts.ControlStub.tenant_id/0.
 config :sixnet_accounts, SixnetAccounts.Control.Client,

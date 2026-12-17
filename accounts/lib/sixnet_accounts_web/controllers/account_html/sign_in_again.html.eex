@@ -1,0 +1,8 @@
+<h1>Delete your account</h1>
+<p>To delete your account, sign in again first. We will send a link to <strong><%= @account.email %></strong>.</p>
+<form method="post" action="<%= ~p"/login" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="return_to" value="delete">
+  <input type="hidden" name="email" value="<%= @account.email %>">
+  <button type="submit">Send me a link</button>
+</form>

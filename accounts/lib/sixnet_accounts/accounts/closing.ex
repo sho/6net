@@ -1,0 +1,314 @@
+defmodule SixnetAccounts.Accounts.Closing do
+  @moduledoc """
+  Deleting or disabling an account. Neither can be undone, because a person
+  removed from the control API cannot come back under the same id.
+
+  One account can have commands waiting in several lanes, and removing the
+  person must come after every one of them, so it goes in four steps.
+
+  1. **Fence** (`close/2`). One transaction takes the account's row for
+     update, then its organisations' rows in the order of their ids. It is
+     `FOR NO KEY UPDATE`: that waits for, and keeps out, every change that
+     adds to the account, which takes the row `FOR SHARE`, but not an owner
+     who is removing the account from an organisation they hold, whose
+     command's reference to the account takes `FOR KEY SHARE`. With
+     `FOR UPDATE` the two would wait for each other. Then it
+     marks the account `closing`, after which nothing can be added for it;
+     ends its sessions; ends its memberships; closes its personal organisation
+     and any it alone is in; cancels each "add" naming it that is not in
+     force; removes it by name from every network it may still be in, closed
+     ones included, since one kept place keeps every device alive; closes the
+     networks of the organisations it closed, if they may exist; and queues
+     the removal of the person, which is in a lane of its own.
+  2. **Drain.** Each lane delivers what is ahead of its removal, and then the
+     removal. An "add" with no answer is sent again until it has one, so it
+     cannot take effect later.
+  3. **Remove.** The person's removal waits until no unfinished command in any
+     lane names the account (`SixnetAccounts.Control.Lanes`). Not found is
+     success: an account that never had a device or an organisation was never
+     sent to the control API.
+  4. **Finish** (`finish/1`). The account is `closed`, and for a deletion its
+     email and label are erased, so the address may sign up again.
+
+  Ending the person's last membership is what revokes their devices: the
+  control API does it itself, under the lock a registration takes. So closing
+  never goes by our own list of devices, which can miss one that joined a
+  moment ago.
+  """
+
+  import Ecto.Query
+
+  alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.EmailToken
+  alias SixnetAccounts.Accounts.Session
+  alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Membership
+  alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.Orgs.Share
+  alias SixnetAccounts.Repo
+
+  @type reason :: :deleted | :disabled
+
+  @doc """
+  Fences the account, and writes every command its closing needs. Returns the
+  lanes written to, to deliver once this has returned.
+
+  A deletion is refused while the account is the last owner of an open
+  organisation that has other members: somebody else must be made an owner,
+  or the organisation closed, first. Disabling closes such an organisation.
+  """
+  @spec close(Ecto.UUID.t(), reason()) ::
+          {:ok, [Ecto.UUID.t()]}
+          | {:error, :account_closed | {:sole_owner, [Org.t()]}}
+  def close(account_id, reason) when reason in [:deleted, :disabled] do
+    Repo.transact(fn ->
+      case Repo.one(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE")) do
+        %Account{state: :active} = account -> fence(account, reason)
+        _closing_or_gone -> {:error, :account_closed}
+      end
+    end)
+  end
+
+  defp fence(account, reason) do
+    orgs = lock_orgs(account)
+    live = live_memberships(account)
+    sole = sole_owner_of(orgs, live, account)
+
+    if reason == :deleted and sole != [] do
+      {:error, {:sole_owner, sole}}
+    else
+      now = DateTime.utc_now()
+      # The person acts for a deletion, and nobody we can name for a disabling.
+      actor = if reason == :deleted, do: Commands.actor(account)
+
+      account
+      |> Ecto.Changeset.change(state: :closing, close_reason: reason, updated_at: now)
+      |> Repo.update!()
+
+      Repo.update_all(
+        from(s in Session, where: s.account_id == ^account.id and is_nil(s.revoked_at)),
+        set: [revoked_at: now]
+      )
+
+      Repo.update_all(from(m in Orgs.live(), where: m.account_id == ^account.id),
+        set: [ended_at: now, updated_at: now]
+      )
+
+      Repo.update_all(
+        from(s in Share, where: s.account_id == ^account.id and is_nil(s.removed_at)),
+        set: [removed_at: now, updated_at: now]
+      )
+
+      cancel_adds(account)
+      closing = Enum.filter(orgs, &closes?(&1, live, sole))
+      for org <- closing, do: forget_unsent_network(org)
+
+      removals = for org <- orgs, in_force?(org, account), do: remove(org, account, actor)
+
+      closures =
+        for org <- closing do
+          network? = may_exist?(org)
+          Orgs.close_here(org, actor, network: network?)
+          if network?, do: org.id
+        end
+
+      Commands.remove_person(account.id, actor)
+
+      lanes = Enum.map(removals, & &1.lane) ++ Enum.reject(closures, &is_nil/1) ++ [account.id]
+
+      {:ok, Enum.uniq(lanes)}
+    end
+  end
+
+  # Every organisation the account was ever in, held in the order of their
+  # ids, as everybody who holds more than one takes them.
+  defp lock_orgs(account) do
+    Repo.all(
+      from(o in Org,
+        where:
+          o.id in subquery(
+            from(m in Membership, where: m.account_id == ^account.id, select: m.org_id)
+          ),
+        order_by: o.id,
+        lock: "FOR NO KEY UPDATE"
+      )
+    )
+  end
+
+  defp live_memberships(account) do
+    Repo.all(from(m in Orgs.live(), where: m.account_id == ^account.id))
+    |> Map.new(&{&1.org_id, &1})
+  end
+
+  @doc """
+  The open organisations that stop the account being deleted: it is their
+  only owner, and they have other members. Read without holding anything, for
+  a page.
+  """
+  @spec blockers(Account.t()) :: [Org.t()]
+  def blockers(%Account{} = account) do
+    orgs =
+      Repo.all(
+        from(o in Org,
+          join: m in Membership,
+          on: m.org_id == o.id and is_nil(m.ended_at),
+          where: m.account_id == ^account.id,
+          order_by: o.name
+        )
+      )
+
+    sole_owner_of(orgs, live_memberships(account), account)
+  end
+
+  # Open shared organisations the account owns alone, that have other members.
+  defp sole_owner_of(orgs, live, account) do
+    for %Org{personal: false, closed_at: nil} = org <- orgs,
+        %Membership{role: :owner} <- [live[org.id]],
+        others = others(org, account),
+        others.members > 0 and others.owners == 0,
+        do: org
+  end
+
+  defp others(org, account) do
+    Repo.one(
+      from(m in Orgs.live(),
+        where: m.org_id == ^org.id and m.account_id != ^account.id,
+        select: %{members: count(m.id), owners: filter(count(m.id), m.role == :owner)}
+      )
+    )
+  end
+
+  # Its personal organisation, any open one it is alone in, and, when it is
+  # disabled, any it owns alone.
+  defp closes?(%Org{closed_at: closed}, _live, _sole) when closed != nil, do: false
+  defp closes?(%Org{personal: true}, _live, _sole), do: true
+
+  defp closes?(org, live, sole) do
+    Map.has_key?(live, org.id) and (org in sole or Orgs.member_count(org.id) == 0)
+  end
+
+  # One that was never sent, or whose last answer was a refusal. One that is
+  # unanswered is left to be sent again, since it may have taken effect.
+  defp cancel_adds(account) do
+    Repo.update_all(
+      from(c in unsent(), where: c.kind == :add_member and c.account_id == ^account.id),
+      set: [state: :cancelled, updated_at: DateTime.utc_now()]
+    )
+  end
+
+  defp unsent do
+    from(c in Command,
+      where: (c.state == :queued and not c.lost_answer) or c.state == :waiting
+    )
+  end
+
+  # A network that was never made needs nothing after it either: what follows
+  # its creation in its lane has not been sent, since a lane goes in order.
+  # One that may have taken effect without our hearing of it is kept.
+  defp forget_unsent_network(org) do
+    unsent_creation =
+      from(c in Command,
+        where: c.lane == ^org.id and c.kind == :put_network,
+        where: c.state in [:queued, :waiting] and not c.lost_answer
+      )
+
+    if Repo.exists?(unsent_creation) do
+      Repo.update_all(
+        from(c in Command, where: c.lane == ^org.id and c.state in ^Command.unfinished()),
+        set: [state: :cancelled, updated_at: DateTime.utc_now()]
+      )
+    end
+  end
+
+  # When its creation was sent, and was not refused: it was delivered, or it
+  # may have taken effect and is still being sent. Closing a network the
+  # control API never made would be answered "not found".
+  defp may_exist?(org) do
+    Repo.exists?(
+      from(c in Command,
+        where: c.lane == ^org.id and c.kind == :put_network,
+        where: c.state in ^Command.unfinished() or c.state == :delivered
+      )
+    )
+  end
+
+  # Whether an "add" for the account may be in force in this lane: one was
+  # delivered, or sent without an answer, and no removal has followed it.
+  defp in_force?(org, account) do
+    named = from(c in Command, where: c.lane == ^org.id and c.account_id == ^account.id)
+
+    last_add =
+      Repo.one(
+        from(c in named,
+          where: c.kind == :add_member,
+          where: c.state in [:delivered, :unanswered] or c.lost_answer,
+          select: max(c.seq)
+        )
+      )
+
+    last_add != nil and
+      not Repo.exists?(
+        from(c in named,
+          where: c.kind == :remove_member and c.seq > ^last_add,
+          where: c.state not in [:cancelled, :refused]
+        )
+      )
+  end
+
+  defp remove(org, account, actor), do: Commands.remove_member(org, account.id, actor)
+
+  @doc """
+  The last step, once the person is gone from the control API: the account is
+  closed, and a deleted one is erased. Called in the transaction that records
+  that delivery. Doing it twice changes nothing.
+  """
+  @spec finish(Ecto.UUID.t()) :: :ok
+  def finish(account_id) do
+    case Repo.one(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE")) do
+      %Account{state: :closing} = account ->
+        now = DateTime.utc_now()
+
+        erased =
+          if account.close_reason == :deleted,
+            do: [email: nil, label: nil],
+            else: []
+
+        account
+        |> Ecto.Changeset.change([state: :closed, closed_at: now, updated_at: now] ++ erased)
+        |> Repo.update!()
+
+        if account.close_reason == :deleted and account.email do
+          Repo.delete_all(from(t in EmailToken, where: t.email == ^account.email))
+        end
+
+        :ok
+
+      _other ->
+        :ok
+    end
+  end
+
+  @doc """
+  The organisations whose part of a closing is not in force yet: a lane that
+  still has a command naming the account, or closing an organisation it was
+  in.
+  """
+  @spec unfinished(Ecto.UUID.t()) :: [Org.t()]
+  def unfinished(account_id) do
+    lanes =
+      from(c in Command,
+        where: c.state in ^Command.unfinished() and not is_nil(c.org_id),
+        where:
+          c.account_id == ^account_id or
+            (c.kind == :close_network and
+               c.org_id in subquery(
+                 from(m in Membership, where: m.account_id == ^account_id, select: m.org_id)
+               )),
+        select: c.org_id
+      )
+
+    Repo.all(from(o in Org, where: o.id in subquery(lanes), order_by: [o.personal, o.name]))
+  end
+end

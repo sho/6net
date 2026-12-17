@@ -30,7 +30,7 @@ a { color: var(--act); }
 code { font: 0.95em ui-monospace, monospace; overflow-wrap: anywhere; }
 
 label { display: block; margin: 1.5rem 0 0.35rem; font-weight: 600; }
-input[type="email"] {
+input[type="email"], input[type="text"] {
   width: 100%;
   padding: 0.6rem 0.75rem;
   border: 1px solid var(--dim);
@@ -60,3 +60,9 @@ button.quiet { margin: 0; padding: 0; border: 0; background: none; color: var(--
 dl { margin: 0; border-top: 1px solid var(--line); }
 dt { padding-top: 0.75rem; color: var(--dim); font-size: 0.9rem; }
 dd { margin: 0; padding-bottom: 0.75rem; border-bottom: 1px solid var(--line); }
+
+.notice { margin: 0 0 1rem; color: var(--dim); }
+ul.rows { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+ul.rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
+ul.rows li > span { flex: 1 1 auto; }
+ul.rows form { display: inline; }

@@ -297,17 +297,22 @@ defmodule SixnetAccounts.Control.Reconcile do
     )
   end
 
-  # Those who have left 6net, after each of their memberships.
+  # Those who have left 6net, after each of their memberships. One still
+  # closing is among them even if the control API never heard of it: its
+  # removal is what finishes its closing.
   defp people do
+    networked =
+      from(m in Membership,
+        join: o in Org,
+        on: o.id == m.org_id,
+        where: m.account_id == parent_as(:account).id and not is_nil(o.network_requested_at)
+      )
+
     gone =
       Repo.all(
         from(a in Account,
-          join: m in Membership,
-          on: m.account_id == a.id,
-          join: o in Org,
-          on: o.id == m.org_id,
-          where: a.state != :active and not is_nil(o.network_requested_at),
-          distinct: true,
+          as: :account,
+          where: a.state == :closing or (a.state == :closed and exists(networked)),
           order_by: a.id,
           select: a.id
         )

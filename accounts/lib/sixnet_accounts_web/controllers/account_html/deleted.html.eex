@@ -1,0 +1,10 @@
+<h1>Your account is being deleted</h1>
+<p>You are signed out everywhere, and nothing can be added to the account. Your devices lose their addresses as each organisation finishes.</p>
+<%= if @unfinished != [] do %>
+<p>Still to finish:</p>
+<ul>
+<%= for org <- @unfinished do %>
+  <li><%= org.name %></li>
+<% end %>
+</ul>
+<% end %>

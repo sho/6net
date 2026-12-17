@@ -6,6 +6,7 @@ defmodule SixnetAccounts.CleanupWorker do
   @impl Oban.Worker
   def perform(_job) do
     SixnetAccounts.RateLimit.prune()
+    SixnetAccounts.Orgs.Invites.prune()
     SixnetAccounts.Accounts.prune()
   end
 end

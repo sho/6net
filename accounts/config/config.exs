@@ -53,8 +53,12 @@ config :sixnet_accounts, SixnetAccounts.Control.Client,
   timeout_ms: 15_000
 
 # How long a request waits for its own change to reach the control API before
-# the page says that it is still taking effect.
-config :sixnet_accounts, SixnetAccounts.Control, request_wait_ms: 3_000, check_at_start: true
+# the page says that it is still taking effect. `events_consumer` reads the
+# control API's events.
+config :sixnet_accounts, SixnetAccounts.Control,
+  request_wait_ms: 3_000,
+  check_at_start: true,
+  events_consumer: true
 
 # Address prefixes are few and never given back, so making networks is limited.
 config :sixnet_accounts, SixnetAccounts.Orgs.NetworkBudget,

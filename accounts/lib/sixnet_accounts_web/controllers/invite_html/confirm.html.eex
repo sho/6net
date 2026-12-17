@@ -1,0 +1,12 @@
+<h1>Join <%= @preview.org.name %>?</h1>
+<p><%= if @preview.invited_by do %><%= @preview.invited_by %> has invited you<% else %>You have been invited<% end %> to <strong><%= @preview.org.name %></strong> on 6net, as a member.</p>
+<p>Its members can see your name and your devices' names. Each of your devices gets an address in it, and you can leave whenever you like.</p>
+<p>The invitation works until <%= day(@preview.expires_at) %>.</p>
+<form method="post" action="<%= ~p"/invites/accept" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit">Join <%= @preview.org.name %></button>
+</form>
+<form method="post" action="<%= ~p"/invites/decline" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit" class="quiet">Not now</button>
+</form>

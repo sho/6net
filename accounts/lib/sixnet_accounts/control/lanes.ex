@@ -24,6 +24,7 @@ defmodule SixnetAccounts.Control.Lanes do
   import Ecto.Query
   import SixnetAccounts.Control.Clock
 
+  alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.Client
@@ -33,6 +34,7 @@ defmodule SixnetAccounts.Control.Lanes do
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Control.Verdict
   alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.Orgs.Share
   alias SixnetAccounts.Repo
@@ -359,6 +361,18 @@ defmodule SixnetAccounts.Control.Lanes do
          "id" => service
        }),
        do: Repo.update_all(from(s in Share, where: s.id == ^id), set: [service_id: service])
+
+  # The person is gone there, so the account's closing is finished.
+  defp took_effect(%Command{kind: :remove_person, account_id: id}, _org, _body),
+    do: Closing.finish(id)
+
+  defp took_effect(%Command{kind: :remove_device, body: %{"node_id" => node}}, _org, _body) do
+    now = DateTime.utc_now()
+
+    Repo.update_all(from(d in Device, where: d.node_id == ^node and is_nil(d.removed_at)),
+      set: [removed_at: now, updated_at: now]
+    )
+  end
 
   defp took_effect(_command, _org, _body), do: :ok
 end

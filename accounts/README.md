@@ -6,9 +6,10 @@ and tells the control plane (`control/`) who belongs in which network.
 It is designed in
 [`docs/superpowers/specs/2026-12-16-native-identity-design.md`](../docs/superpowers/specs/2026-12-16-native-identity-design.md).
 What is here: signing in by mail, sessions, a personal organisation for each
-account, and the delivery of commands to the control API. Shared organisations
-and invitations, devices and the command line, and GitHub and passkeys come
-after it. It has not been deployed.
+account, shared organisations with their members, owners and invitations,
+deleting an account, the delivery of commands to the control API, and the
+reader of its events. Devices and the command line, and GitHub and passkeys,
+come after it. It has not been deployed.
 
 It is an application of its own. It shares no code and no database with
 `control/`, and reaches it only over `/api/v1`, as one tenant. A test
@@ -37,6 +38,10 @@ a tenant there. They create networks and people in it.
     CONTRACT_CONTROL_URL=http://localhost:4000 \
     CONTRACT_CONTROL_CREDENTIAL=sixnet_... \
     mix test --only contract
+
+One of them, `test/contract/orgs_contract_test.exs`, has two people share an
+organisation while the first answer to every changing call is lost on its way
+back, and checks that the control API matches afterwards.
 
 ## Running a release
 
@@ -94,6 +99,20 @@ Optional settings:
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
 | `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
 
+`removal_late` also covers an account that is being deleted: its person is
+removed from the control API last, once every organisation it was in has
+taken its leaving, and its page names those still to finish.
+
+## Disabling an account
+
+For abuse. It is closed as a deletion is, except that an organisation it owns
+alone is closed rather than stopping it, and its address is kept, so it cannot
+sign up again. It cannot be undone. The running service delivers what it
+writes.
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.disable_account("someone@example.com")'
+
+
 ## When the control API is not what we left
 
 If the database behind `control/` is restored to an earlier time, or the
@@ -129,8 +148,8 @@ pause this service before it and `control/` are running together again**:
 
    It replaces every waiting command with the state as it is now, removals
    first, and resumes. The running service delivers them within about a
-   minute. If it cannot be sure, it says why, changes nothing and stays
-   paused.
+   minute, and reads the control API's events again from the beginning. If it
+   cannot be sure, it says why, changes nothing and stays paused.
 
 A stopped lane is freed the same way. Cure what the alarm names, then pause
 and reconcile.

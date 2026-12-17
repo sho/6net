@@ -18,6 +18,7 @@ defmodule SixnetAccounts.Application do
         start: {SixnetAccounts.Control.State, :check_at_start, []}
       },
       {Oban, Application.fetch_env!(:sixnet_accounts, Oban)},
+      SixnetAccounts.Control.EventsConsumer,
       SixnetAccountsWeb.Endpoint
     ]
 

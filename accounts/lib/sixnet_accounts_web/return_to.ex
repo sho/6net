@@ -9,7 +9,7 @@ defmodule SixnetAccountsWeb.ReturnTo do
 
   use SixnetAccountsWeb, :verified_routes
 
-  @names ~w(home account)
+  @names ~w(home account invites delete)
 
   @doc "The name, if it is one of ours, and otherwise `home`."
   @spec name(term()) :: String.t()
@@ -18,5 +18,8 @@ defmodule SixnetAccountsWeb.ReturnTo do
 
   @spec path(term()) :: String.t()
   def path("account"), do: ~p"/account"
+  # The invitation itself is kept in the browser's session, not here.
+  def path("invites"), do: ~p"/invites/confirm"
+  def path("delete"), do: ~p"/account/delete"
   def path(_home), do: ~p"/"
 end

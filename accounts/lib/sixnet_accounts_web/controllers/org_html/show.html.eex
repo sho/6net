@@ -1,0 +1,101 @@
+<h1><%= @org.name %></h1>
+<dl>
+  <dt>Organisation</dt>
+  <dd><%= if @org.personal, do: "Personal", else: "Shared" %>. You are <%= if @role == :owner, do: "an owner", else: "a member" %>.</dd>
+  <dt>Name on the network</dt>
+  <dd><code><%= @org.slug %></code></dd>
+  <dt>Network</dt>
+  <dd><%= status(@status) %></dd>
+<%= if @org.prefix do %>
+  <dt>Addresses</dt>
+  <dd><code><%= @org.prefix %></code></dd>
+<% end %>
+</dl>
+
+<h2>Members</h2>
+<ul class="rows">
+<%= for member <- @members do %>
+  <li>
+    <span><%= member.label %><%= if member.account_id == @me do %> (you)<% end %> · <%= member.role %></span>
+<%= if @role == :owner and not @org.personal and member.account_id != @me do %>
+    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/members/#{member.account_id}/role" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <input type="hidden" name="role" value="<%= if member.role == :owner, do: "member", else: "owner" %>">
+      <button type="submit" class="quiet"><%= if member.role == :owner, do: "Make a member", else: "Make an owner" %></button>
+    </form>
+    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/members/#{member.account_id}/remove" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">Remove</button>
+    </form>
+<% end %>
+  </li>
+<% end %>
+</ul>
+
+<h2>Devices</h2>
+<%= if @devices == [] do %>
+<p>No device has an address here yet.</p>
+<% else %>
+<ul class="rows">
+<%= for device <- @devices do %>
+  <li><span><%= device.name || "A device" %> · <%= device.owner %></span> <code><%= device.address %></code></li>
+<% end %>
+</ul>
+<% end %>
+
+<%= if @role == :owner and not @org.personal do %>
+<h2>Invite</h2>
+<%= if @link do %>
+<p>Share this link with the person you are inviting. It is shown once, works once, and for <%= invite_days() %> days. Anybody signed in who has it can join.</p>
+<p><code id="invite-link"><%= @link %></code></p>
+<% end %>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/invites" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="email">Email address</label>
+  <input id="email" name="email" type="email" autocomplete="off">
+  <button type="submit">Send an invitation</button>
+</form>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/invites" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit" class="quiet">Make a link instead</button>
+</form>
+<%= if @invites != [] do %>
+<h2>Open invitations</h2>
+<ul class="rows">
+<%= for invite <- @invites do %>
+  <li>
+    <span><%= invite.email || "A link" %> · until <%= day(invite.expires_at) %></span>
+    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/invites/#{invite.id}/revoke" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">Revoke</button>
+    </form>
+  </li>
+<% end %>
+</ul>
+<% end %>
+<% end %>
+
+<%= if @role == :owner do %>
+<h2>Name</h2>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/name" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="name">Name</label>
+  <input id="name" name="name" type="text" maxlength="64" value="<%= @org.name %>" required>
+  <button type="submit">Rename</button>
+</form>
+<% end %>
+
+<%= if not @org.personal do %>
+<h2>Leave or close</h2>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/leave" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit" class="quiet">Leave <%= @org.name %></button>
+</form>
+<%= if @role == :owner do %>
+<p>Closing it takes every member's address in it away, for good.</p>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/close" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <button type="submit" class="quiet">Close <%= @org.name %></button>
+</form>
+<% end %>
+<% end %>
