@@ -8,15 +8,24 @@ defmodule SixnetAccounts.ClosingTest do
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Accounts.GitHub
+  alias SixnetAccounts.Accounts.GitHubIdentity
+  alias SixnetAccounts.Accounts.OAuthState
+  alias SixnetAccounts.Accounts.Passkey
+  alias SixnetAccounts.Accounts.Passkeys
   alias SixnetAccounts.Accounts.Session
+  alias SixnetAccounts.Accounts.WebauthnChallenge
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
+  alias SixnetAccounts.GitHubStub
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Invites
   alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.SecretToken
+  alias SixnetAccounts.WebAuthnAuthenticator
 
   setup do
     ControlStub.answer_with(fn _call -> :ok end)
@@ -269,6 +278,151 @@ defmodule SixnetAccounts.ClosingTest do
                    select: c.actor
                  )
                )
+    end
+  end
+
+  describe "the other ways in" do
+    @redirect_uri "http://localhost/auth/github/callback"
+
+    setup do
+      GitHubStub.enable!()
+      :ok
+    end
+
+    defp browser do
+      {_token, hash} = SecretToken.new()
+      hash
+    end
+
+    defp fresh_session!(email) do
+      {:ok, %{account: account, session_token: token}} =
+        Accounts.sign_in_with_link(link!(email), unique_caller())
+
+      {account, Accounts.session(token)}
+    end
+
+    defp connect_github!(session, github_user_id) do
+      browser = browser()
+      {:ok, url} = GitHub.start_connect(session, browser, @redirect_uri)
+      GitHubStub.stub!(user_id: github_user_id, forbid_emails: true)
+
+      assert {:ok, {:connected, _account}} =
+               GitHub.handle_callback(
+                 %{"state" => GitHubStub.authorize_params(url)["state"], "code" => "c"},
+                 browser,
+                 session,
+                 @redirect_uri,
+                 unique_caller()
+               )
+    end
+
+    defp add_passkey!(session) do
+      browser = browser()
+      {:ok, options} = Passkeys.start_registration(session, browser)
+      {auth, params} = WebAuthnAuthenticator.register(WebAuthnAuthenticator.new(), options)
+      {:ok, _passkey} = Passkeys.finish_registration(session, browser, params, unique_caller())
+      auth
+    end
+
+    # A GitHub connection and a passkey, each finished, and one of each begun.
+    defp every_way_in!(email, github_user_id) do
+      {account, session} = fresh_session!(email)
+      connect_github!(session, github_user_id)
+      auth = add_passkey!(session)
+      {:ok, _url} = GitHub.start_connect(session, browser(), @redirect_uri)
+      {:ok, _options} = Passkeys.start_registration(session, browser())
+
+      assert Repo.aggregate(where(OAuthState, account_id: ^account.id), :count) == 1
+      assert Repo.aggregate(where(WebauthnChallenge, account_id: ^account.id), :count) == 1
+      {Repo.reload!(account), auth}
+    end
+
+    defp github_sign_in(github_user_id, email) do
+      browser = browser()
+      {:ok, url} = GitHub.start_sign_in(browser, "home", @redirect_uri)
+
+      GitHubStub.stub!(
+        user_id: github_user_id,
+        emails: [%{"email" => email, "primary" => true, "verified" => true}]
+      )
+
+      GitHub.handle_callback(
+        %{"state" => GitHubStub.authorize_params(url)["state"], "code" => "c"},
+        browser,
+        nil,
+        @redirect_uri,
+        unique_caller()
+      )
+    end
+
+    defp passkey_sign_in(auth) do
+      browser = browser()
+      {:ok, options} = Passkeys.start_authentication(browser, "home", unique_caller())
+
+      Passkeys.finish_authentication(
+        browser,
+        WebAuthnAuthenticator.authenticate(auth, options),
+        unique_caller()
+      )
+    end
+
+    defp count(schema, account),
+      do: Repo.aggregate(where(schema, account_id: ^account.id), :count)
+
+    test "a deletion drops what was begun at once, erases the rest at the end, and frees GitHub" do
+      {ada, auth} = every_way_in!("ada@example.com", 31_337)
+      assert is_binary(ada.webauthn_handle)
+
+      close!(ada)
+
+      # Begun but not finished: gone with the fence.
+      assert count(OAuthState, ada) == 0
+      assert count(WebauthnChallenge, ada) == 0
+      # Not usable while closing, but not erased until the person is gone.
+      assert {:error, :account_closed} = github_sign_in(31_337, "ada@example.com")
+      assert {:error, :account_closed} = passkey_sign_in(auth)
+
+      deliver_all()
+
+      assert %Account{state: :closed, email: nil, label: nil, webauthn_handle: nil} =
+               Repo.reload!(ada)
+
+      assert count(GitHubIdentity, ada) == 0
+      assert count(Passkey, ada) == 0
+      assert count(OAuthState, ada) == 0
+      assert count(WebauthnChallenge, ada) == 0
+
+      # The passkey names nothing now.
+      assert passkey_sign_in(auth) == {:error, :invalid_passkey}
+
+      # The GitHub account is unknown again, and signs up anew.
+      assert {:ok, {:signed_in, %{account: again}}} = github_sign_in(31_337, "ada@example.com")
+      refute again.id == ada.id
+      assert again.email == "ada@example.com"
+      assert %GitHubIdentity{account_id: id} = Repo.get_by(GitHubIdentity, github_user_id: 31_337)
+      assert id == again.id
+      assert Repo.reload!(ada).state == :closed
+    end
+
+    test "a disabling keeps the GitHub identity and the passkeys, and refuses both" do
+      {ada, auth} = every_way_in!("ada@example.com", 31_338)
+
+      close!(ada, :disabled)
+      assert count(OAuthState, ada) == 0
+      assert count(WebauthnChallenge, ada) == 0
+      deliver_all()
+
+      assert %Account{state: :closed, email: "ada@example.com", webauthn_handle: handle} =
+               Repo.reload!(ada)
+
+      assert handle == ada.webauthn_handle
+      assert count(GitHubIdentity, ada) == 1
+      assert count(Passkey, ada) == 1
+
+      sessions = Repo.aggregate(Session, :count)
+      assert github_sign_in(31_338, "ada@example.com") == {:error, :account_closed}
+      assert passkey_sign_in(auth) == {:error, :account_closed}
+      assert Repo.aggregate(Session, :count) == sessions
     end
   end
 

@@ -14,7 +14,8 @@ defmodule SixnetAccounts.Accounts.Closing do
      command's reference to the account takes `FOR KEY SHARE`. With
      `FOR UPDATE` the two would wait for each other. Then it
      marks the account `closing`, after which nothing can be added for it;
-     ends its sessions; ends its memberships; closes its personal organisation
+     ends its sessions; drops any GitHub connection or passkey registration
+     it had started; ends its memberships; closes its personal organisation
      and any it alone is in; cancels each "add" naming it that is not in
      force; removes it by name from every network it may still be in, closed
      ones included, since one kept place keeps every device alive; closes the
@@ -28,7 +29,9 @@ defmodule SixnetAccounts.Accounts.Closing do
      success: an account that never had a device or an organisation was never
      sent to the control API.
   4. **Finish** (`finish/1`). The account is `closed`, and for a deletion its
-     email and label are erased, so the address may sign up again.
+     email, label, GitHub identity, passkeys and passkey user handle are
+     erased, so the address and the GitHub account may sign up again. A
+     disabled account keeps its address and GitHub identity, so neither can.
 
   Ending the person's last membership is what revokes their devices: the
   control API does it itself, under the lock a registration takes. So closing
@@ -40,7 +43,11 @@ defmodule SixnetAccounts.Accounts.Closing do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.EmailToken
+  alias SixnetAccounts.Accounts.GitHubIdentity
+  alias SixnetAccounts.Accounts.OAuthState
+  alias SixnetAccounts.Accounts.Passkey
   alias SixnetAccounts.Accounts.Session
+  alias SixnetAccounts.Accounts.WebauthnChallenge
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Orgs
@@ -91,6 +98,8 @@ defmodule SixnetAccounts.Accounts.Closing do
         from(s in Session, where: s.account_id == ^account.id and is_nil(s.revoked_at)),
         set: [revoked_at: now]
       )
+
+      forget_ceremonies(account.id)
 
       Repo.update_all(from(m in Orgs.live(), where: m.account_id == ^account.id),
         set: [ended_at: now, updated_at: now]
@@ -272,15 +281,15 @@ defmodule SixnetAccounts.Accounts.Closing do
 
         erased =
           if account.close_reason == :deleted,
-            do: [email: nil, label: nil],
+            do: [email: nil, label: nil, webauthn_handle: nil],
             else: []
 
         account
         |> Ecto.Changeset.change([state: :closed, closed_at: now, updated_at: now] ++ erased)
         |> Repo.update!()
 
-        if account.close_reason == :deleted and account.email do
-          Repo.delete_all(from(t in EmailToken, where: t.email == ^account.email))
+        if account.close_reason == :deleted do
+          erase_sign_ins(account)
         end
 
         :ok
@@ -288,6 +297,26 @@ defmodule SixnetAccounts.Accounts.Closing do
       _other ->
         :ok
     end
+  end
+
+  # A GitHub connection or a passkey registration the account had started.
+  # Its sessions are revoked, so neither could finish, but nothing should be
+  # left that names it.
+  defp forget_ceremonies(account_id) do
+    Repo.delete_all(from(s in OAuthState, where: s.account_id == ^account_id))
+    Repo.delete_all(from(c in WebauthnChallenge, where: c.account_id == ^account_id))
+  end
+
+  # Every way a deleted account could be signed in to. With the GitHub
+  # identity gone, that GitHub account is unknown again and may sign up anew.
+  defp erase_sign_ins(account) do
+    if account.email do
+      Repo.delete_all(from(t in EmailToken, where: t.email == ^account.email))
+    end
+
+    Repo.delete_all(from(g in GitHubIdentity, where: g.account_id == ^account.id))
+    Repo.delete_all(from(p in Passkey, where: p.account_id == ^account.id))
+    forget_ceremonies(account.id)
   end
 
   @doc """
