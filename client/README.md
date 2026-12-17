@@ -20,6 +20,36 @@ Use this profile for distribution. A plain Go build uses upstream feature
 defaults and may open PeerAPI listeners. The restricted test checks each
 real engine's PeerAPI URLs in `TestMultiOrgConnections`.
 
+## Account CLI
+
+Sign in with a 6net account using OAuth device authorization (RFC 8628):
+
+```sh
+6net login [--label NAME] [--accounts-origin URL] [--no-browser]
+6net orgs [--json]
+6net accept
+6net devices [--json]
+6net share 22 --org acme-k7q2x --kind ssh
+6net unshare 22 --org acme-k7q2x
+6net logout
+```
+
+- `6net login` authenticates via the accounts service (`https://account.6net.io`
+  by default; override with `--accounts-origin` or `SIXNET_ACCOUNTS_ORIGIN`),
+  stores the CLI token in a `0600` file inside a `0700` `accounts/` directory
+  under the state directory, enrolls the device in memory without writing
+  `enrollment.json` to disk, and binds the token to the resulting node. If the
+  device is already joined (`node.json` exists), `6net login` rebinds without
+  re-enrolling.
+- `6net accept` never takes an invite link or token as a CLI argument. Paste the
+  link or token when prompted, or pipe it on stdin.
+- `6net share` requires an explicit `--org` slug and `--kind` (`ssh`, `desk`,
+  or `api`). `ssh` and `desk` open the port only to your other devices in that
+  organization; `api` also allows 6net's gateway.
+- `6net logout` confirms device removal (`DELETE /cli/v1/device`) or token
+  revocation (`DELETE /cli/v1/token`) with the accounts service before deleting
+  local credentials and node state.
+
 ## Join and reconnect
 
 Obtain an enrollment from a trusted operator. Use either the eight-field

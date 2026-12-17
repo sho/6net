@@ -1,0 +1,707 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/accountscli"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/sixnet"
+)
+
+func testCA(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+}
+
+func TestCLILoginFreshDeviceInMemoryJoinAndBind(t *testing.T) {
+	caPEM := testCA(t)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	const (
+		devCodeSecret = "devcode_secret_xyz"
+		tokenSecret   = "6nc_cli_token_secret_xyz"
+		preauthSecret = "preauth_secret_xyz"
+		nonceSecret   = "nonce_secret_xyz"
+		nodeID        = "01950000-0000-7000-8000-000000000099"
+	)
+
+	var mu sync.Mutex
+	var boundNodeID string
+	var enrolKeys []string
+	var polls int
+	var openedURL string
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /oauth/device_authorization":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["client_id"] != "6net-cli" || body["device_label"] != "my-laptop" {
+				t.Errorf("unexpected device_authorization body: %v", body)
+			}
+			if _, hasNode := body["node_id"]; hasNode {
+				t.Errorf("fresh login must not send node_id, got %v", body["node_id"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":               devCodeSecret,
+				"user_code":                 "BCDF-GHJK",
+				"verification_uri":          srv.URL + "/device",
+				"verification_uri_complete": srv.URL + "/device?user_code=BCDF-GHJK",
+				"expires_in":                600,
+				"interval":                  5,
+			})
+		case "POST /oauth/token":
+			mu.Lock()
+			polls++
+			n := polls
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "authorization_pending"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"access_token": tokenSecret,
+				"token_type":   "Bearer",
+			})
+		case "POST /cli/v1/devices":
+			if r.Header.Get("Authorization") != "Bearer "+tokenSecret {
+				t.Errorf("missing bearer on POST /cli/v1/devices")
+			}
+			mu.Lock()
+			enrolKeys = append(enrolKeys, r.Header.Get("Idempotency-Key"))
+			attempt := len(enrolKeys)
+			mu.Unlock()
+			if attempt == 1 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "not_ready"})
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": 1,
+				"enrollment": map[string]any{
+					"enrollment_id": "enr-100",
+					"preauth_key":   preauthSecret,
+					"nonce":         nonceSecret,
+					"head_url":      "https://head.example",
+					"expires_at":    now.Add(10 * time.Minute).Format(time.RFC3339),
+					"gateway_addr":  "fd06:6e7:0:1::1",
+					"gateway_port":  443,
+					"gateway_ca":    caPEM,
+				},
+				"networks": []map[string]any{
+					{"id": "o1", "slug": "ada-m3x8p", "name": "Ada", "prefix": "fd06:6e7:0:3::/64", "pending": false},
+					{"id": "o2", "slug": "acme-k7q2x", "name": "Acme", "prefix": "fd06:6e7:0:4::/64", "pending": true},
+				},
+			})
+		case "PUT /cli/v1/device":
+			if r.Header.Get("Authorization") != "Bearer "+tokenSecret {
+				t.Errorf("missing bearer on PUT /cli/v1/device")
+			}
+			var body struct {
+				NodeID string `json:"node_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			boundNodeID = body.NodeID
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"node_id": body.NodeID})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	var joinCalled bool
+	deps := accountDeps{
+		Now: func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			now = now.Add(d)
+			return nil
+		},
+		OpenBrowser: func(u string) error {
+			openedURL = u
+			return nil
+		},
+		JoinAndExchange: func(_ context.Context, env enroll.Env, store *state.Store) (state.Node, error) {
+			joinCalled = true
+			if env.PreauthKey != preauthSecret || env.Nonce != nonceSecret || env.Hostname != "my-laptop" || env.Interface {
+				t.Errorf("unexpected join env: preauth=%q nonce=%q host=%q iface=%v", env.PreauthKey, env.Nonce, env.Hostname, env.Interface)
+			}
+			// Verify enrollment.json is NOT written to disk.
+			if _, err := os.Stat(filepath.Join(store.Dir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("enrollment.json must never be written to disk during login")
+			}
+			node := state.Node{
+				NodeID:         nodeID,
+				NodeCredential: "cred_secret",
+				LastRevision:   state.NoRevision,
+				HeadURL:        env.HeadURL,
+				Hostname:       env.Hostname,
+				GatewayAddr:    env.GatewayAddr.Addr().String(),
+				GatewayPort:    int(env.GatewayAddr.Port()),
+				CAPEM:          env.GatewayCA,
+			}
+			if err := store.SaveNode(node); err != nil {
+				return state.Node{}, err
+			}
+			return node, nil
+		},
+		IsTerminal: func(io.Reader) bool { return false },
+		Hostname:   func() (string, error) { return "ignored", nil },
+	}
+
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), []string{"login", "--state-dir", stateDir, "--accounts-origin", srv.URL, "--label", "my-laptop"}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+	if code != 0 {
+		t.Fatalf("login exited %d\nstdout: %s\nstderr: %s", code, out.String(), stderr.String())
+	}
+	if !joinCalled {
+		t.Fatal("JoinAndExchange was not called")
+	}
+	if boundNodeID != nodeID {
+		t.Fatalf("bound node_id = %q, want %q", boundNodeID, nodeID)
+	}
+	if len(enrolKeys) != 2 || enrolKeys[0] != enrolKeys[1] {
+		t.Fatalf("expected 503 retry to reuse Idempotency-Key, got %v", enrolKeys)
+	}
+	if openedURL != srv.URL+"/device?user_code=BCDF-GHJK" {
+		t.Fatalf("openedURL = %q", openedURL)
+	}
+	// Verify enrollment.json does NOT exist on disk.
+	if _, err := os.Stat(filepath.Join(stateDir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("enrollment.json exists on disk after login")
+	}
+	// Verify token file permissions (0600 inside 0700 dir).
+	authStore := &accountscli.AuthStore{Dir: stateDir}
+	if di, err := os.Stat(authStore.DirPath()); err != nil || di.Mode().Perm() != 0o700 {
+		t.Fatalf("accounts dir stat = %v, %v", di, err)
+	}
+	if fi, err := os.Stat(authStore.Path()); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("auth file stat = %v, %v", fi, err)
+	}
+	// Verify zero secrets in stdout/stderr.
+	combined := out.String() + stderr.String()
+	for _, secret := range []string{devCodeSecret, tokenSecret, preauthSecret, nonceSecret, "cred_secret"} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("secret %q leaked into CLI output:\n%s", secret, combined)
+		}
+	}
+	for _, want := range []string{"BCDF-GHJK", "Ada", "ada-m3x8p", "fd06:6e7:0:3::/64", "Acme", "acme-k7q2x"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in output:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestCLILoginAlreadyJoinedRebindsWithoutReenrolling(t *testing.T) {
+	const existingNode = "01950000-0000-7000-8000-000000000077"
+	var gotNodeID string
+	enrolCalled := false
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /oauth/device_authorization":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotNodeID = body["node_id"]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":               "dc_rebind",
+				"user_code":                 "WXYZ-BCDF",
+				"verification_uri":          srv.URL + "/device",
+				"verification_uri_complete": srv.URL + "/device?user_code=WXYZ-BCDF",
+				"expires_in":                600,
+				"interval":                  1,
+			})
+		case "POST /oauth/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "6nc_rebound_tok", "token_type": "Bearer"})
+		case "POST /cli/v1/devices":
+			enrolCalled = true
+			w.WriteHeader(http.StatusInternalServerError)
+		case "GET /cli/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": map[string]string{"id": "a1", "email": "ada@example.com", "label": "Ada"},
+				"token":   map[string]string{"id": "t1", "device_label": "macbook", "node_id": existingNode},
+				"orgs": []map[string]any{
+					{"id": "o1", "slug": "ada-m3x8p", "name": "Ada", "personal": true, "role": "owner", "prefix": "fd06:6e7:0:3::/64", "status": "in_force", "in_force": true},
+				},
+			})
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	nodeStore := &state.Store{Dir: stateDir}
+	if err := nodeStore.SaveNode(state.Node{NodeID: existingNode, NodeCredential: "existing_cred", HeadURL: "https://head.example", Hostname: "macbook"}); err != nil {
+		t.Fatal(err)
+	}
+
+	browserOpened := false
+	deps := accountDeps{
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+		OpenBrowser: func(string) error { browserOpened = true; return nil },
+		JoinAndExchange: func(context.Context, enroll.Env, *state.Store) (state.Node, error) {
+			t.Fatal("JoinAndExchange must not run for already-joined device")
+			return state.Node{}, nil
+		},
+		Hostname: func() (string, error) { return "macbook", nil },
+	}
+
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", stateDir, "--accounts-origin", srv.URL}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+	if code != 0 {
+		t.Fatalf("rebind login failed %d: %s %s", code, out.String(), stderr.String())
+	}
+	if gotNodeID != existingNode {
+		t.Fatalf("device_authorization node_id = %q, want %q", gotNodeID, existingNode)
+	}
+	if enrolCalled {
+		t.Fatal("rebind must not call POST /cli/v1/devices")
+	}
+	if browserOpened {
+		t.Fatal("--no-browser was ignored")
+	}
+	if !strings.Contains(out.String(), "rebound") || !strings.Contains(out.String(), "ada-m3x8p") {
+		t.Fatalf("unexpected output: %s", out.String())
+	}
+}
+
+func TestCLILoginEnrolmentHeldExitsCleanly(t *testing.T) {
+	until := "2026-12-17T13:00:00Z"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth/device_authorization":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dc",
+				"user_code":        "BCDF-GHJK",
+				"verification_uri": srv.URL + "/device",
+				"expires_in":       600,
+				"interval":         1,
+			})
+		case "/oauth/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "6nc_held_tok", "token_type": "Bearer"})
+		case "/cli/v1/devices":
+			w.Header().Set("Retry-After", "300")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "enrolment_held", "until": until})
+		}
+	}))
+	defer srv.Close()
+
+	deps := accountDeps{
+		Sleep:    func(context.Context, time.Duration) error { return nil },
+		Hostname: func() (string, error) { return "box", nil },
+	}
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", t.TempDir(), "--accounts-origin", srv.URL}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+	if code != exitcodes.Temporary {
+		t.Fatalf("exit code = %d, want %d (Temporary); stderr=%s", code, exitcodes.Temporary, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), until) || !strings.Contains(stderr.String(), "300s") {
+		t.Fatalf("stderr missing hold info: %s", stderr.String())
+	}
+}
+
+func TestCLIOrgsAndDevices(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer 6nc_auth" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cli/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": map[string]string{"id": "a1", "email": "ada@example.com", "label": "Ada"},
+				"token":   map[string]string{"id": "t1", "device_label": "laptop", "node_id": "n1"},
+				"orgs": []map[string]any{
+					{"id": "o1", "slug": "ada-m3x8p", "name": "Ada", "personal": true, "role": "owner", "prefix": "fd06:6e7:0:3::/64", "status": "in_force", "in_force": true},
+					{"id": "o2", "slug": "acme-k7q2x", "name": "Acme", "personal": false, "role": "member", "prefix": "", "status": "taking_effect", "in_force": false},
+				},
+			})
+		case "/cli/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"devices": []map[string]any{
+					{
+						"node_id":       "n1",
+						"name":          "laptop",
+						"this_device":   true,
+						"first_seen_at": "2026-12-17T09:00:00Z",
+						"last_seen_at":  "2026-12-17T12:00:00Z",
+						"removing":      false,
+						"addresses":     []map[string]string{{"org_id": "o1", "slug": "ada-m3x8p", "name": "Ada", "address": "fd06:6e7:0:3::2"}},
+						"shares":        []map[string]any{{"org_id": "o2", "slug": "acme-k7q2x", "port": 22, "kind": "ssh"}},
+					},
+					{
+						"node_id":       "n2",
+						"name":          "server",
+						"this_device":   false,
+						"first_seen_at": "2026-12-16T09:00:00Z",
+						"removing":      true,
+						"addresses":     []map[string]string{{"org_id": "o1", "slug": "ada-m3x8p", "name": "Ada", "address": "fd06:6e7:0:3::3"}},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	authStore := &accountscli.AuthStore{Dir: stateDir}
+	if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, stderr bytes.Buffer
+	if code := runWithDeps(t.Context(), []string{"orgs", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{}); code != 0 {
+		t.Fatalf("orgs failed %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{"Ada (personal)", "ada-m3x8p", "owner", "fd06:6e7:0:3::/64", "active", "Acme", "acme-k7q2x", "member", "taking_effect"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("orgs output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	stderr.Reset()
+	if code := runWithDeps(t.Context(), []string{"devices", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{}); code != 0 {
+		t.Fatalf("devices failed %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{"laptop", "[this device]", "2026-12-17T12:00:00Z", "fd06:6e7:0:3::2", "acme-k7q2x:22 (ssh)", "server", "[removing]"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("devices output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestCLIAcceptRefusesCLIArgsAndReadsStdin(t *testing.T) {
+	const secretInvite = "INVITE_SECRET_NEVER_ECHO_999"
+	var receivedToken string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/cli/v1/invites/accept" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Token string `json:"token"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		receivedToken = body.Token
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result":   "joined",
+			"in_force": true,
+			"org":      map[string]string{"id": "o2", "slug": "acme-k7q2x", "name": "Acme"},
+		})
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	authStore := &accountscli.AuthStore{Dir: stateDir}
+	if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Refuse positional invite link / token argument WITHOUT echoing the secret.
+	for _, badArgs := range [][]string{
+		{"accept", "--state-dir", stateDir, "https://account.6net.io/invites#t=" + secretInvite},
+		{"accept", "--state-dir", stateDir, "--", secretInvite},
+		{"accept", "--state-dir", stateDir, "--token=" + secretInvite},
+	} {
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), badArgs, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code != exitcodes.Usage {
+			t.Fatalf("args %v: exit = %d, want Usage (%d)", badArgs, code, exitcodes.Usage)
+		}
+		combined := out.String() + stderr.String()
+		if strings.Contains(combined, secretInvite) {
+			t.Fatalf("invite secret echoed in error for %v: %s", badArgs, combined)
+		}
+	}
+	if receivedToken != "" {
+		t.Fatal("server was called despite rejected CLI argument")
+	}
+
+	// 2. Accept invite URL via stdin.
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), []string{"accept", "--state-dir", stateDir}, strings.NewReader("https://account.6net.io/invites#t="+secretInvite+"\n"), &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+	if code != 0 {
+		t.Fatalf("accept from stdin failed %d: %s", code, stderr.String())
+	}
+	if receivedToken != secretInvite {
+		t.Fatalf("received token = %q, want %q", receivedToken, secretInvite)
+	}
+	if !strings.Contains(out.String(), "Joined Acme (acme-k7q2x).") {
+		t.Fatalf("unexpected accept output: %q", out.String())
+	}
+	if strings.Contains(out.String()+stderr.String(), secretInvite) {
+		t.Fatal("invite token leaked into output")
+	}
+}
+
+func TestCLIShareAndUnshareExactMessagesAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "PUT /cli/v1/device/shares":
+			var body struct {
+				Org  string `json:"org"`
+				Port int    `json:"port"`
+				Kind string `json:"kind"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"org":            map[string]string{"id": "o2", "slug": body.Org, "name": "Acme"},
+				"node_id":        "n1",
+				"port":           body.Port,
+				"kind":           body.Kind,
+				"gateway_access": body.Kind == "api",
+				"in_force":       true,
+			})
+		case "DELETE /cli/v1/device/shares":
+			var body struct {
+				Org  string `json:"org"`
+				Port int    `json:"port"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"org":      map[string]string{"id": "o2", "slug": body.Org, "name": "Acme"},
+				"node_id":  "n1",
+				"port":     body.Port,
+				"in_force": true,
+			})
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	authStore := &accountscli.AuthStore{Dir: stateDir}
+	if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact Section 4 messages for ssh, desk, and api (both positional-first and flags-first).
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{
+			args: []string{"share", "22", "--org", "acme-k7q2x", "--kind", "ssh", "--state-dir", stateDir},
+			want: "Port 22 is open to your other devices in Acme. Acme's other members and 6net's gateway cannot reach it.\n",
+		},
+		{
+			args: []string{"share", "--state-dir", stateDir, "--org", "acme-k7q2x", "--kind", "desk", "3389"},
+			want: "Port 3389 is open to your other devices in Acme. Acme's other members and 6net's gateway cannot reach it.\n",
+		},
+		{
+			args: []string{"share", "8080", "--org", "acme-k7q2x", "--kind", "api", "--state-dir", stateDir},
+			want: "Port 8080 is open to your other devices in Acme, and to 6net's gateway. Acme's other members cannot reach it.\n",
+		},
+		{
+			args: []string{"unshare", "22", "--org", "acme-k7q2x", "--state-dir", stateDir},
+			want: "Port 22 is no longer shared in Acme.\n",
+		},
+	}
+	for _, tc := range cases {
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), tc.args, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code != 0 {
+			t.Fatalf("args %v failed %d: %s", tc.args, code, stderr.String())
+		}
+		if out.String() != tc.want {
+			t.Fatalf("args %v:\ngot:  %q\nwant: %q", tc.args, out.String(), tc.want)
+		}
+	}
+
+	// Validation refusals: missing --org, --org all, missing/bad --kind, bad port.
+	badCases := [][]string{
+		{"share", "22", "--kind", "ssh", "--state-dir", stateDir},
+		{"share", "22", "--org", "all", "--kind", "ssh", "--state-dir", stateDir},
+		{"share", "22", "--org", "acme-k7q2x", "--state-dir", stateDir},
+		{"share", "22", "--org", "acme-k7q2x", "--kind", "http", "--state-dir", stateDir},
+		{"share", "0", "--org", "acme-k7q2x", "--kind", "ssh", "--state-dir", stateDir},
+		{"share", "70000", "--org", "acme-k7q2x", "--kind", "ssh", "--state-dir", stateDir},
+		{"unshare", "22", "--state-dir", stateDir},
+		{"unshare", "22", "--org", "all", "--state-dir", stateDir},
+	}
+	for _, args := range badCases {
+		var out, stderr bytes.Buffer
+		if code := runWithDeps(t.Context(), args, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{}); code != exitcodes.Usage {
+			t.Fatalf("expected Usage exit for %v, got %d (stderr=%s)", args, code, stderr.String())
+		}
+	}
+}
+
+func TestCLILogoutSafetyContract(t *testing.T) {
+	t.Run("retains credentials and node state if server fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		nodeStore := &state.Store{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_keep", NodeID: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeStore.SaveNode(state.Node{NodeID: "n1", NodeCredential: "node_cred"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(stateDir, state.TSNetDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code == 0 {
+			t.Fatal("expected non-zero exit when server fails")
+		}
+		// Both auth.json and node.json + tailscale/ MUST still exist!
+		if _, err := authStore.Load(); err != nil {
+			t.Fatalf("auth credentials were deleted despite server error: %v", err)
+		}
+		if _, err := nodeStore.LoadNode(); err != nil {
+			t.Fatalf("node identity was deleted despite server error: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, state.TSNetDir)); err != nil {
+			t.Fatalf("tsnet state was deleted despite server error: %v", err)
+		}
+	})
+
+	t.Run("joined device calls DELETE /cli/v1/device and clears everything after confirmation", func(t *testing.T) {
+		var method, path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			method, path = r.Method, r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"removed": "n1", "in_force": true})
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		nodeStore := &state.Store{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_del", NodeID: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeStore.SaveNode(state.Node{NodeID: "n1", NodeCredential: "node_cred"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(stateDir, state.TSNetDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code != 0 {
+			t.Fatalf("logout failed %d: %s", code, stderr.String())
+		}
+		if method != http.MethodDelete || path != "/cli/v1/device" {
+			t.Fatalf("called %s %s, want DELETE /cli/v1/device", method, path)
+		}
+		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
+			t.Fatalf("auth still present: %v", err)
+		}
+		if nodeStore.HoldsMachine() {
+			t.Fatal("node state still present after confirmed logout")
+		}
+	})
+
+	t.Run("unbound token calls DELETE /cli/v1/token and clears auth", func(t *testing.T) {
+		var method, path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			method, path = r.Method, r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_unbound"}); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code != 0 {
+			t.Fatalf("unbound logout failed %d: %s", code, stderr.String())
+		}
+		if method != http.MethodDelete || path != "/cli/v1/token" {
+			t.Fatalf("called %s %s, want DELETE /cli/v1/token", method, path)
+		}
+		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
+			t.Fatalf("auth still present: %v", err)
+		}
+	})
+}
+
+func TestCLIAccountHelpAndTerminalSanitization(t *testing.T) {
+	for _, cmd := range []string{"login", "orgs", "accept", "devices", "share", "unshare", "logout"} {
+		var out, stderr bytes.Buffer
+		if code := run(t.Context(), []string{cmd, "--help"}, nil, &out, &stderr); code != 0 {
+			t.Fatalf("%s --help exited %d: %s", cmd, code, stderr.String())
+		}
+		if !strings.Contains(out.String(), "6net "+cmd) {
+			t.Fatalf("%s --help output missing header: %s", cmd, out.String())
+		}
+	}
+
+	// Verify ANSI/control chars in org name are sanitized in share output.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"org":            map[string]string{"id": "o1", "slug": "acme-k7q2x", "name": "Acme\x1b[31mEvil\nLine"},
+			"node_id":        "n1",
+			"port":           22,
+			"kind":           "ssh",
+			"gateway_access": false,
+			"in_force":       true,
+		})
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	authStore := &accountscli.AuthStore{Dir: stateDir}
+	if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), []string{"share", "22", "--org", "acme-k7q2x", "--kind", "ssh", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+	if code != 0 {
+		t.Fatalf("share failed %d: %s", code, stderr.String())
+	}
+	if strings.Contains(out.String(), "\x1b") || strings.Count(out.String(), "\n") != 1 {
+		t.Fatalf("unsanitized terminal output: %q", out.String())
+	}
+}

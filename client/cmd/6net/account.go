@@ -1,0 +1,752 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/sho/6net/client/internal/accountscli"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/sixnet"
+	"golang.org/x/sys/unix"
+)
+
+type accountDeps struct {
+	HTTPClient      *http.Client
+	Now             func() time.Time
+	Sleep           func(context.Context, time.Duration) error
+	OpenBrowser     func(url string) error
+	JoinAndExchange func(ctx context.Context, env enroll.Env, store *state.Store) (state.Node, error)
+	IsTerminal      func(io.Reader) bool
+	Hostname        func() (string, error)
+}
+
+func defaultAccountDeps(stderr io.Writer) accountDeps {
+	return accountDeps{
+		OpenBrowser: defaultOpenBrowser,
+		JoinAndExchange: func(ctx context.Context, env enroll.Env, store *state.Store) (state.Node, error) {
+			return defaultJoinAndExchange(ctx, env, store, stderr)
+		},
+		IsTerminal: isTerminalReader,
+		Hostname:   os.Hostname,
+	}
+}
+
+func isAccountCommand(cmd string) bool {
+	switch cmd {
+	case "login", "orgs", "accept", "devices", "share", "unshare", "logout":
+		return true
+	default:
+		return false
+	}
+}
+
+func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, deps accountDeps) error {
+	cmd := args[0]
+	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+
+	var dir, accountsOrigin, label, orgSlug, kind string
+	var noBrowser, asJSON bool
+
+	f.StringVar(&dir, "state-dir", "", "device state directory")
+	f.StringVar(&accountsOrigin, "accounts-origin", "", "accounts service origin (default https://account.6net.io)")
+
+	switch cmd {
+	case "login":
+		f.StringVar(&label, "label", "", "device label (defaults to hostname)")
+		f.BoolVar(&noBrowser, "no-browser", false, "do not open a browser automatically")
+	case "orgs", "devices":
+		f.BoolVar(&asJSON, "json", false, "emit JSON")
+	case "accept", "logout":
+	case "share":
+		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+		f.StringVar(&kind, "kind", "", "service kind: ssh, desk, or api (required)")
+	case "unshare":
+		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+	}
+
+	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
+	positional, err := parseInterspersed(f, args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			help(out, "6net "+cmd, f)
+			return nil
+		}
+		return bad
+	}
+
+	// Refuse invite link or token positional arguments before doing anything else.
+	if cmd == "accept" && len(positional) > 0 {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("accept does not take an invite link or token as a command-line argument (arguments appear in shell history and process lists); run `6net accept` and paste it when prompted or pipe it on stdin"))
+	}
+
+	p := sixnet.DefaultProduct()
+	p.StateDir = stateDir(dir)
+	if !filepath.IsAbs(p.StateDir) || filepath.Clean(p.StateDir) == "/" {
+		return errors.New("use an absolute, dedicated state directory")
+	}
+
+	switch cmd {
+	case "login":
+		if len(positional) != 0 {
+			return bad
+		}
+		return cmdLogin(ctx, p, accountsOrigin, label, noBrowser, out, deps)
+	case "orgs":
+		if len(positional) != 0 {
+			return bad
+		}
+		return cmdOrgs(ctx, p, accountsOrigin, asJSON, out, deps)
+	case "accept":
+		return cmdAccept(ctx, p, accountsOrigin, in, out, stderr, deps)
+	case "devices":
+		if len(positional) != 0 {
+			return bad
+		}
+		return cmdDevices(ctx, p, accountsOrigin, asJSON, out, deps)
+	case "share":
+		if len(positional) != 1 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net share <port> --org <slug> --kind <ssh|desk|api>"))
+		}
+		return cmdShare(ctx, p, accountsOrigin, positional[0], orgSlug, kind, out, deps)
+	case "unshare":
+		if len(positional) != 1 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net unshare <port> --org <slug>"))
+		}
+		return cmdUnshare(ctx, p, accountsOrigin, positional[0], orgSlug, out, deps)
+	case "logout":
+		if len(positional) != 0 {
+			return bad
+		}
+		return cmdLogout(ctx, p, accountsOrigin, out, stderr, deps)
+	default:
+		return bad
+	}
+}
+
+func newAccountsClient(baseURL, token string, deps accountDeps) *accountscli.Client {
+	return &accountscli.Client{
+		BaseURL:    baseURL,
+		Token:      token,
+		HTTPClient: deps.HTTPClient,
+		Now:        deps.Now,
+		Sleep:      deps.Sleep,
+	}
+}
+
+func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, labelFlag string, noBrowser bool, out io.Writer, deps accountDeps) error {
+	authStore := &accountscli.AuthStore{Dir: p.StateDir}
+	nodeStore := &state.Store{Dir: p.StateDir}
+
+	var storedOrigin string
+	if existingCreds, err := authStore.Load(); err == nil {
+		storedOrigin = existingCreds.Origin
+	}
+	baseOrigin, err := accountscli.ResolveOrigin(accountsOriginFlag, os.Getenv(accountscli.EnvOrigin), storedOrigin)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	var deviceLabel string
+	if labelFlag != "" {
+		deviceLabel, err = accountscli.ValidateLabel(labelFlag)
+		if err != nil {
+			return exitcodes.Wrap(exitcodes.Usage, err)
+		}
+	} else {
+		host := ""
+		if deps.Hostname != nil {
+			host, _ = deps.Hostname()
+		}
+		deviceLabel = accountscli.SanitizeDefaultLabel(host)
+	}
+
+	// Check whether this device is already joined locally.
+	var existingNodeID string
+	switch node, err := nodeStore.LoadNode(); {
+	case err == nil:
+		existingNodeID = node.NodeID
+	case !state.IsNotEnrolled(err):
+		return err
+	}
+
+	client := newAccountsClient(baseOrigin, "", deps)
+	auth, err := client.StartDeviceAuth(ctx, deviceLabel, existingNodeID)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Open this URL to approve the login:\n  %s\nCode: %s\n",
+		terminal.Text(auth.VerificationURI),
+		terminal.Text(auth.UserCode),
+	)
+	if auth.VerificationURIComplete != "" {
+		fmt.Fprintf(out, "Direct link: %s\n", terminal.Text(auth.VerificationURIComplete))
+	}
+
+	if !noBrowser && deps.OpenBrowser != nil {
+		target := auth.VerificationURIComplete
+		if target == "" {
+			target = auth.VerificationURI
+		}
+		// Only auto-open URLs belonging to the normalized trusted accounts origin.
+		if strings.HasPrefix(target, baseOrigin+"/") {
+			_ = deps.OpenBrowser(target)
+		}
+	}
+
+	tok, err := client.WaitForToken(ctx, auth)
+	if err != nil {
+		return err
+	}
+
+	creds := accountscli.Credentials{
+		Origin:      baseOrigin,
+		Token:       tok.AccessToken,
+		DeviceLabel: deviceLabel,
+		NodeID:      existingNodeID,
+	}
+	if err := authStore.Save(creds); err != nil {
+		return err
+	}
+	client.Token = tok.AccessToken
+
+	// Already-joined device: re-login rebinds on the server without re-enrolling.
+	if existingNodeID != "" {
+		me, err := client.Me(ctx)
+		if err != nil {
+			return err
+		}
+		if me.Token.NodeID != existingNodeID {
+			creds.NodeID = me.Token.NodeID
+			_ = authStore.Save(creds)
+			return fmt.Errorf("logged in, but this machine's local node %s was not bound to this account; run `6net leave` first if you want to enroll it as a new device", terminal.Text(existingNodeID))
+		}
+		fmt.Fprintf(out, "Logged in as %s (device %s rebound).\n", formatAccountName(me.Account), terminal.Text(existingNodeID))
+		renderOrgsSummary(out, me.Orgs)
+		return nil
+	}
+
+	// Fresh device: enroll, perform in-memory Join+Exchange (never writing enrollment.json), and bind token.
+	enrolResp, err := client.Enrol(ctx, deviceLabel)
+	if err != nil {
+		var apiErr *accountscli.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "enrolment_held" {
+			return exitcodes.Wrap(exitcodes.Temporary, apiErr)
+		}
+		return err
+	}
+
+	var joinedNode state.Node
+	err = exclusiveStateDir(p.StateDir, func(store *state.Store) error {
+		env, err := enroll.EnvFromEnrollment(enrolResp.Enrollment, enroll.EnrollmentOptions{
+			Hostname: deviceLabel,
+			StateDir: store.Dir,
+		})
+		if err != nil {
+			return err
+		}
+		env.Product = p
+		env.Interface = false
+		joinedNode, err = deps.JoinAndExchange(ctx, env, store)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := client.BindDevice(ctx, joinedNode.NodeID); err != nil {
+		return fmt.Errorf("device joined as %s, but binding the CLI token failed (%w); run `6net login` again to bind", terminal.Text(joinedNode.NodeID), err)
+	}
+
+	creds.NodeID = joinedNode.NodeID
+	if err := authStore.Save(creds); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Logged in and joined as %s (%s).\n", terminal.Text(deviceLabel), terminal.Text(joinedNode.NodeID))
+	if len(enrolResp.Networks) > 0 {
+		fmt.Fprintln(out, "Organizations:")
+		for _, n := range enrolResp.Networks {
+			prefix := terminal.Text(n.Prefix)
+			if prefix == "" {
+				prefix = "(pending)"
+			}
+			status := "active"
+			if n.Pending {
+				status = "pending"
+			}
+			fmt.Fprintf(out, "  %s (%s)  %s  [%s]\n", terminal.Text(n.Name), terminal.Text(n.Slug), prefix, status)
+		}
+	}
+	fmt.Fprintln(out, "Run `6net serve` (or `sudo 6net install`) to keep the network connection running.")
+	return nil
+}
+
+func loadAuthenticatedClient(stateDir, accountsOriginFlag string, deps accountDeps) (*accountscli.Client, accountscli.Credentials, error) {
+	authStore := &accountscli.AuthStore{Dir: stateDir}
+	creds, err := authStore.Load()
+	if err != nil {
+		return nil, accountscli.Credentials{}, err
+	}
+	baseOrigin, err := accountscli.ResolveStoredOrigin(creds, accountsOriginFlag, os.Getenv(accountscli.EnvOrigin))
+	if err != nil {
+		return nil, accountscli.Credentials{}, exitcodes.Wrap(exitcodes.Usage, err)
+	}
+	return newAccountsClient(baseOrigin, creds.Token, deps), creds, nil
+}
+
+func cmdOrgs(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, asJSON bool, out io.Writer, deps accountDeps) error {
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+	me, err := client.Me(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return json.NewEncoder(out).Encode(me)
+	}
+	if len(me.Orgs) == 0 {
+		fmt.Fprintln(out, "No organizations.")
+		return nil
+	}
+	renderOrgsSummary(out, me.Orgs)
+	return nil
+}
+
+func renderOrgsSummary(out io.Writer, orgs []accountscli.OrgSummary) {
+	if len(orgs) == 0 {
+		return
+	}
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSLUG\tROLE\tPREFIX\tSTATUS")
+	for _, o := range orgs {
+		name := terminal.Text(o.Name)
+		if o.Personal {
+			name += " (personal)"
+		}
+		prefix := terminal.Text(o.Prefix)
+		if prefix == "" {
+			prefix = "-"
+		}
+		status := "pending"
+		if o.InForce {
+			status = "active"
+		} else if o.Status != "" {
+			status = terminal.Text(o.Status)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", name, terminal.Text(o.Slug), terminal.Text(o.Role), prefix, status)
+	}
+	_ = tw.Flush()
+}
+
+func cmdAccept(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, in io.Reader, out, stderr io.Writer, deps accountDeps) error {
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+	if in == nil {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("no invite link or token provided"))
+	}
+	if deps.IsTerminal != nil && deps.IsTerminal(in) {
+		fmt.Fprint(stderr, "Paste invite link or token: ")
+	}
+
+	reader := bufio.NewReader(io.LimitReader(in, 4096))
+	line, readErr := reader.ReadString('\n')
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return errors.New("failed to read invite link or token")
+	}
+
+	token, err := accountscli.ExtractInviteToken(line)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	resp, err := client.AcceptInvite(ctx, token)
+	if err != nil {
+		return err
+	}
+
+	orgName := terminal.Text(resp.Org.Name)
+	orgSlug := terminal.Text(resp.Org.Slug)
+	if resp.Result == "already_member" {
+		fmt.Fprintf(out, "Already a member of %s (%s).\n", orgName, orgSlug)
+		return nil
+	}
+	if resp.InForce {
+		fmt.Fprintf(out, "Joined %s (%s).\n", orgName, orgSlug)
+	} else {
+		fmt.Fprintf(out, "Joined %s (%s) (taking effect).\n", orgName, orgSlug)
+	}
+	return nil
+}
+
+func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, asJSON bool, out io.Writer, deps accountDeps) error {
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+	devices, err := client.Devices(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return json.NewEncoder(out).Encode(map[string]any{"devices": devices})
+	}
+	if len(devices) == 0 {
+		fmt.Fprintln(out, "No devices.")
+		return nil
+	}
+	for i, d := range devices {
+		if i > 0 {
+			fmt.Fprintln(out)
+		}
+		name := terminal.Text(d.Name)
+		if name == "" {
+			name = "(unnamed)"
+		}
+		var tags []string
+		if d.ThisDevice {
+			tags = append(tags, "this device")
+		}
+		if d.Removing {
+			tags = append(tags, "removing")
+		}
+		header := fmt.Sprintf("%s  %s", name, terminal.Text(d.NodeID))
+		if len(tags) > 0 {
+			header += "  [" + strings.Join(tags, ", ") + "]"
+		}
+		fmt.Fprintln(out, header)
+		if d.LastSeenAt != "" {
+			fmt.Fprintf(out, "  last seen: %s\n", terminal.Text(d.LastSeenAt))
+		}
+		for _, a := range d.Addresses {
+			fmt.Fprintf(out, "  %s: %s\n", terminal.Text(a.Slug), terminal.Text(a.Address))
+		}
+		if len(d.Shares) > 0 {
+			var parts []string
+			for _, s := range d.Shares {
+				parts = append(parts, fmt.Sprintf("%s:%d (%s)", terminal.Text(s.Slug), s.Port, terminal.Text(s.Kind)))
+			}
+			fmt.Fprintf(out, "  shares: %s\n", strings.Join(parts, ", "))
+		}
+	}
+	return nil
+}
+
+func cmdShare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, portArg, orgFlag, kindFlag string, out io.Writer, deps accountDeps) error {
+	port, err := accountscli.ValidatePort(portArg)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+	orgSlug, err := accountscli.ValidateShareOrg(orgFlag)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+	if err := accountscli.ValidateShareKind(kindFlag); err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+	resp, err := client.SharePort(ctx, orgSlug, port, kindFlag)
+	if err != nil {
+		return err
+	}
+
+	shownPort := resp.Port
+	if shownPort == 0 {
+		shownPort = port
+	}
+	orgName := terminal.Text(resp.Org.Name)
+	if orgName == "" {
+		orgName = terminal.Text(resp.Org.Slug)
+	}
+	if orgName == "" {
+		orgName = terminal.Text(orgSlug)
+	}
+
+	if resp.GatewayAccess || kindFlag == "api" {
+		fmt.Fprintf(out, "Port %d is open to your other devices in %s, and to 6net's gateway. %s's other members cannot reach it.\n", shownPort, orgName, orgName)
+	} else {
+		fmt.Fprintf(out, "Port %d is open to your other devices in %s. %s's other members and 6net's gateway cannot reach it.\n", shownPort, orgName, orgName)
+	}
+	if !resp.InForce {
+		fmt.Fprintln(out, "Change queued and taking effect.")
+	}
+	return nil
+}
+
+func cmdUnshare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, portArg, orgFlag string, out io.Writer, deps accountDeps) error {
+	port, err := accountscli.ValidatePort(portArg)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+	orgSlug, err := accountscli.ValidateShareOrg(orgFlag)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+	resp, err := client.UnsharePort(ctx, orgSlug, port)
+	if err != nil {
+		return err
+	}
+
+	shownPort := resp.Port
+	if shownPort == 0 {
+		shownPort = port
+	}
+	orgName := terminal.Text(resp.Org.Name)
+	if orgName == "" {
+		orgName = terminal.Text(resp.Org.Slug)
+	}
+	if orgName == "" {
+		orgName = terminal.Text(orgSlug)
+	}
+
+	fmt.Fprintf(out, "Port %d is no longer shared in %s.\n", shownPort, orgName)
+	if !resp.InForce {
+		fmt.Fprintln(out, "Change queued and taking effect.")
+	}
+	return nil
+}
+
+func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, out, stderr io.Writer, deps accountDeps) error {
+	svc := sixnet.Service{Product: p, Output: stderr}
+	if svc.Installed() {
+		if err := svc.Uninstall(ctx); err != nil {
+			return err
+		}
+	}
+
+	authStore := &accountscli.AuthStore{Dir: p.StateDir}
+	nodeStore := &state.Store{Dir: p.StateDir}
+
+	creds, err := authStore.Load()
+	if errors.Is(err, accountscli.ErrNotLoggedIn) {
+		if nodeStore.HoldsMachine() {
+			return errors.New("no saved account login found, but local device identity exists; nothing was removed (use `6net leave` to revoke a standalone device)")
+		}
+		fmt.Fprintln(out, "Already logged out.")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	baseOrigin, err := accountscli.ResolveStoredOrigin(creds, accountsOriginFlag, os.Getenv(accountscli.EnvOrigin))
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+	client := newAccountsClient(baseOrigin, creds.Token, deps)
+	joined := nodeStore.HoldsMachine() || creds.NodeID != ""
+
+	return exclusiveStateDir(p.StateDir, func(store *state.Store) error {
+		if joined {
+			resp, err := client.RemoveDevice(ctx)
+			if err != nil {
+				return fmt.Errorf("could not confirm device removal with accounts service; local credentials and device keys were kept: %w", err)
+			}
+			// Only remove local state after server confirmation.
+			if err := store.ClearIdentity(); err != nil {
+				return err
+			}
+			if err := store.ClearEnrollment(); err != nil {
+				return err
+			}
+			if err := authStore.Clear(); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "Logged out. This device has been removed from all organizations and local credentials were deleted.")
+			if !resp.InForce {
+				fmt.Fprintln(out, "Removal is taking effect.")
+			}
+			return nil
+		}
+
+		if err := client.EndToken(ctx); err != nil {
+			return fmt.Errorf("could not confirm logout with accounts service; local credentials were kept: %w", err)
+		}
+		if err := authStore.Clear(); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Logged out. Local CLI token was deleted.")
+		return nil
+	})
+}
+
+func formatAccountName(a accountscli.AccountInfo) string {
+	if a.Email != "" {
+		return terminal.Text(a.Email)
+	}
+	if a.Label != "" {
+		return terminal.Text(a.Label)
+	}
+	return terminal.Text(a.ID)
+}
+
+func exclusiveStateDir(dir string, fn func(*state.Store) error) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
+		return errors.New("use an absolute, dedicated state directory")
+	}
+	if err := os.MkdirAll(dir, 0o711); err != nil {
+		return err
+	}
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
+		return err
+	}
+	if int(stat.Uid) != os.Geteuid() || stat.Mode&0o022 != 0 {
+		return errors.New("state directory must be owned by the running account and writable only by it")
+	}
+	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return errors.New("device state busy, stop the running daemon first")
+	}
+	return fn(&state.Store{Dir: dir})
+}
+
+func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.Store, stderr io.Writer) (state.Node, error) {
+	debug := os.Getenv(env.Product.Resolve().NetDebugEnv) == "1"
+	logger := log.New(stderr, "6net: ", log.LstdFlags)
+	logf := func(format string, args ...any) {
+		if debug {
+			logger.Printf("overlay: "+strings.TrimSuffix(format, "\n"), args...)
+		}
+	}
+
+	tsNode, addresses, err := enroll.Join(ctx, env, logf)
+	if err != nil {
+		return state.Node{}, err
+	}
+	defer tsNode.Close()
+
+	base, httpClient, err := enroll.Mothership(env, state.Node{}, tsNode, addresses)
+	if err != nil {
+		return state.Node{}, err
+	}
+	defer httpClient.CloseIdleConnections()
+
+	return enroll.Exchange(ctx, httpClient, base, env, store)
+}
+
+func isTerminalReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func defaultOpenBrowser(targetURL string) error {
+	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CLIENT") != "" {
+		return nil
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "linux":
+		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+			return nil
+		}
+		cmd = exec.Command("xdg-open", targetURL)
+	default:
+		return nil
+	}
+	return cmd.Start()
+}
+
+// parseInterspersed parses flags mixed with positional arguments (e.g.
+// `6net share 22 --org acme --kind ssh`), without echoing unknown flag text.
+func parseInterspersed(f *flag.FlagSet, args []string) ([]string, error) {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	var positional []string
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positional = append(positional, arg)
+			i++
+			continue
+		}
+		var name string
+		if strings.HasPrefix(arg, "--") {
+			name = arg[2:]
+		} else {
+			name = arg[1:]
+		}
+		hasEq := false
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name = name[:eq]
+			hasEq = true
+		}
+		if name == "h" || name == "help" {
+			if err := f.Parse(args[i : i+1]); err != nil {
+				return nil, err
+			}
+			i++
+			continue
+		}
+		fl := f.Lookup(name)
+		if fl == nil {
+			return nil, errors.New("unknown flag")
+		}
+		isBool := false
+		if bf, ok := fl.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			isBool = true
+		}
+		end := i + 1
+		if !isBool && !hasEq {
+			if end >= len(args) {
+				return nil, errors.New("missing flag value")
+			}
+			end = i + 2
+		}
+		if err := f.Parse(args[i:end]); err != nil {
+			return nil, err
+		}
+		i = end
+	}
+	return positional, nil
+}
