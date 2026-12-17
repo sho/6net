@@ -47,6 +47,13 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
 
   defp offenders(rule, files \\ files()), do: for({path, text} <- files, rule.(text), do: path)
 
+  # The integration test (section 5 of the design) plays the head and runs
+  # the control plane's release commands, so it names both. It is not
+  # compiled into the service, and runs only with its own control plane.
+  @e2e "test/e2e/"
+  defp service_files,
+    do: Map.reject(files(), fn {path, _text} -> String.starts_with?(path, @e2e) end)
+
   test "the files that are checked are all there" do
     paths = Map.keys(files())
     for path <- [@client, @runtime, "mix.exs", "test/test_helper.exs"], do: assert(path in paths)
@@ -54,7 +61,7 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
   end
 
   test "no file names a module or the config of the control plane" do
-    assert offenders(&names_control?/1) == []
+    assert offenders(&names_control?/1, service_files()) == []
   end
 
   test "a reference to the control plane would be caught" do
@@ -116,7 +123,18 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
   end
 
   test "the node-facing routes are never called" do
-    assert offenders(&(&1 =~ "/overlay/")) == []
+    assert offenders(&(&1 =~ "/overlay/"), service_files()) == []
+
+    # Only the integration test, as the head does, and only the head's routes.
+    for path <- offenders(&(&1 =~ "/overlay/")) do
+      assert String.starts_with?(path, @e2e), path
+      text = files()[path]
+
+      assert Regex.scan(~r{/overlay/\w+}, text) |> List.flatten() |> Enum.uniq() == [
+               "/overlay/head"
+             ],
+             path
+    end
   end
 
   test "there is one repository, and every schema's table is one this service's migrations made" do

@@ -1,0 +1,195 @@
+defmodule SixnetAccountsWeb.CliController do
+  @moduledoc """
+  `/cli/v1`: what a CLI token can do.
+
+  It cannot change sign-in methods, create organisations, invite, remove
+  members or touch another device: those need the web. So a token stolen
+  after its device joined can misuse only that device.
+
+  Every answer is JSON. Errors are `{"error": "<name>"}`. Nothing here logs a
+  body, and join material passes through without being kept.
+  """
+
+  use SixnetAccountsWeb, :controller
+
+  alias SixnetAccounts.Cli.Devices
+  alias SixnetAccounts.Cli.Enrolling
+  alias SixnetAccounts.Cli.Tokens
+  alias SixnetAccounts.Control
+  alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Invites
+  alias SixnetAccountsWeb.ClientAddress
+
+  @doc "The account, this token, and the account's organisations, with whether each is in force."
+  def me(conn, _params) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    json(conn, %{
+      account: %{id: account.id, email: account.email, label: account.label},
+      token: %{id: token.id, device_label: token.device_label, node_id: token.node_id},
+      orgs:
+        for {org, role} <- Orgs.list(account) do
+          status = Orgs.network_status(org)
+
+          %{
+            id: org.id,
+            slug: org.slug,
+            name: org.name,
+            personal: org.personal,
+            role: role,
+            prefix: org.prefix,
+            status: status,
+            in_force: status == :in_force
+          }
+        end
+    })
+  end
+
+  @doc "Enrols this device: `{label}`, with the CLI's `Idempotency-Key`."
+  def enrol(conn, params) do
+    %{account: account, cli_token: token} = conn.assigns
+    key = conn |> get_req_header("idempotency-key") |> List.first()
+
+    case Enrolling.enrol(account, token, params["label"], key) do
+      {:ok, answer} -> conn |> put_status(201) |> json(answer)
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Binds this token to the device it enrolled: `{node_id}`."
+  def bind(conn, params) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    case Devices.bind(account, token, params["node_id"]) do
+      {:ok, _bound} -> json(conn, %{node_id: Ecto.UUID.cast!(params["node_id"])})
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "The account's devices, each with its address in each organisation."
+  def devices(conn, _params) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    json(conn, %{
+      devices:
+        for device <- Devices.list(account) do
+          %{
+            node_id: device.node_id,
+            name: device.name,
+            this_device: device.node_id == token.node_id,
+            first_seen_at: device.first_seen_at,
+            removing: device.removing,
+            addresses:
+              for address <- device.addresses do
+                %{
+                  org_id: address.org_id,
+                  slug: address.slug,
+                  name: address.name,
+                  address: address.address
+                }
+              end
+          }
+          |> then(
+            &if(device.last_seen_at,
+              do: Map.put(&1, :last_seen_at, device.last_seen_at),
+              else: &1
+            )
+          )
+        end
+    })
+  end
+
+  @doc "Removes this device, in every network, and ends this token."
+  def remove(conn, _params) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    case Devices.remove_own(account, token) do
+      {:ok, nil} ->
+        json(conn, %{removed: nil, in_force: true})
+
+      {:ok, lane} ->
+        in_force = Control.deliver([lane]) == :in_force
+        json(conn, %{removed: token.node_id, in_force: in_force})
+
+      {:error, reason} ->
+        refuse(conn, reason)
+    end
+  end
+
+  @doc "Accepts an invitation link: `{token}`."
+  def accept_invite(conn, params) do
+    account = conn.assigns.account
+
+    case Invites.accept(account, params["token"], ClientAddress.caller(conn)) do
+      {:ok, result, org} ->
+        in_force = result == :already_member or Control.deliver([org.id]) == :in_force
+
+        json(conn, %{
+          result: result,
+          in_force: in_force,
+          org: %{id: org.id, slug: org.slug, name: org.name}
+        })
+
+      {:error, {:rate_limited, seconds}} ->
+        conn |> put_resp_header("retry-after", to_string(seconds)) |> error(429, "rate_limited")
+
+      {:error, reason} ->
+        refuse(conn, reason)
+    end
+  end
+
+  @doc "Ends this token. Devices stay connected."
+  def end_token(conn, _params) do
+    %{account: account, cli_token: token} = conn.assigns
+    _ended = Tokens.revoke(account, token.id)
+    send_resp(conn, 204, "")
+  end
+
+  defp refuse(conn, {:held, until}) do
+    seconds = max(DateTime.diff(until, DateTime.utc_now()), 1)
+
+    conn
+    |> put_resp_header("retry-after", to_string(seconds))
+    |> put_status(409)
+    |> json(%{error: "enrolment_held", until: until})
+  end
+
+  defp refuse(conn, reason) when reason in [:token_ended, :account_closed],
+    do: error(conn, 401, "unauthorized")
+
+  defp refuse(conn, :not_ready),
+    do: conn |> put_resp_header("retry-after", "5") |> error(503, "not_ready")
+
+  defp refuse(conn, reason) when reason in [:retry, :unknown],
+    do: conn |> put_resp_header("retry-after", "2") |> error(503, "retry")
+
+  defp refuse(conn, :no_networks_left_today),
+    do: conn |> put_resp_header("retry-after", "3600") |> error(503, "no_networks_left_today")
+
+  defp refuse(conn, :too_many_enrolments),
+    do: conn |> put_resp_header("retry-after", "3600") |> error(429, "too_many_enrolments")
+
+  defp refuse(conn, reason) do
+    {status, name} = status(reason)
+    error(conn, status, name)
+  end
+
+  defp status(:invalid_idempotency_key), do: {400, "invalid_idempotency_key"}
+  defp status(:invalid_label), do: {422, "invalid_label"}
+  defp status(:invalid_node), do: {422, "invalid_node"}
+  defp status(:already_joined), do: {409, "already_joined"}
+  defp status(:too_many_devices), do: {409, "too_many_devices"}
+  defp status(:not_enrolled), do: {409, "not_enrolled"}
+  defp status(:too_early), do: {409, "not_this_enrolment"}
+  defp status(:bound_elsewhere), do: {409, "bound_elsewhere"}
+  defp status(:not_found), do: {404, "not_found"}
+  defp status(:invalid_invite), do: {404, "invalid_invite"}
+  defp status(:invite_used), do: {410, "invite_used"}
+  defp status(:invite_expired), do: {410, "invite_expired"}
+  defp status(:wrong_account), do: {403, "wrong_account"}
+  defp status(:org_closed), do: {410, "org_closed"}
+  defp status(:org_full), do: {409, "org_full"}
+  defp status(other), do: {422, to_string(other)}
+
+  defp error(conn, status, name), do: conn |> put_status(status) |> json(%{error: name})
+end

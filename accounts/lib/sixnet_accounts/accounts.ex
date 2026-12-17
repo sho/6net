@@ -18,6 +18,8 @@ defmodule SixnetAccounts.Accounts do
   alias SixnetAccounts.Accounts.OAuthState
   alias SixnetAccounts.Accounts.Session
   alias SixnetAccounts.Accounts.WebauthnChallenge
+  alias SixnetAccounts.Cli.DeviceAuth
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Email
   alias SixnetAccounts.Mailer
   alias SixnetAccounts.Orgs
@@ -251,6 +253,21 @@ defmodule SixnetAccounts.Accounts do
     end
   end
 
+  @doc """
+  The account's row, held `FOR NO KEY UPDATE` until the transaction ends, if
+  it is active: for a transaction that may go on to write it, which taking it
+  `FOR SHARE` first and then more could deadlock.
+  """
+  @spec lock_active_to_write(Ecto.UUID.t()) :: {:ok, Account.t()} | {:error, :account_closed}
+  def lock_active_to_write(account_id) do
+    true = Repo.in_transaction?()
+
+    case Repo.one(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE")) do
+      %Account{state: :active} = account -> {:ok, account}
+      _closed_or_gone -> {:error, :account_closed}
+    end
+  end
+
   ## Sessions
 
   @doc "Whether the session was authenticated within the last #{10} minutes."
@@ -342,10 +359,23 @@ defmodule SixnetAccounts.Accounts do
   @spec sign_out(Session.t()) :: :ok
   def sign_out(%Session{id: id}), do: revoke(from(s in Session, where: s.id == ^id))
 
-  @doc "Ends every session the account has."
+  @doc """
+  Ends every session the account has, every CLI token, and every CLI login
+  waiting for approval or pickup. Devices stay connected: each has its own
+  credential from the control API. A token whose join material may still work
+  holds the account's enrolling until it expires (`SixnetAccounts.Cli.Tokens`).
+  """
   @spec sign_out_everywhere(Account.t()) :: :ok
-  def sign_out_everywhere(%Account{id: id}),
-    do: revoke(from(s in Session, where: s.account_id == ^id))
+  def sign_out_everywhere(%Account{id: id}) do
+    {:ok, :ok} =
+      Repo.transact(fn ->
+        Tokens.revoke_all(id)
+        DeviceAuth.deny_all(id)
+        {:ok, revoke(from(s in Session, where: s.account_id == ^id))}
+      end)
+
+    :ok
+  end
 
   @doc false
   @spec revoke_sessions_by_method(Account.t(), String.t()) :: :ok

@@ -1,0 +1,361 @@
+defmodule SixnetAccounts.Cli.Tokens do
+  @moduledoc """
+  CLI tokens: `6nc_` and 32 random bytes, given once by a CLI login and kept
+  only as a hash.
+
+  ## How long one lasts
+
+  A token is live until it is ended, and it ends by itself
+
+    * ten minutes after its issue, if it was never used;
+    * an hour after its issue, if it is bound to no device;
+    * after 90 days unused.
+
+  Its account must be `active` as well. Each of these is read at every use
+  (`live/0`), so nothing has to run for a token to end.
+
+  ## Join material outlives its token
+
+  The key a device joins with lasts ten minutes, and the control API has no
+  call for a tenant to cancel one. A closed account's key is refused by the
+  control API itself. But when only a token ends, or the person signs out
+  everywhere, the person is still a member and the key would still work. So
+  ending a token that has such a key out holds the account's enrolling until
+  the key expires (`enrolment_hold_from`, `enrolment_hold_until`), and the
+  events reader removes any device that registered in that window
+  (`SixnetAccounts.Control.Events`).
+  """
+
+  import Ecto.Query
+
+  alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.DeviceAuthorization
+  alias SixnetAccounts.Cli.Enrolment
+  alias SixnetAccounts.Orgs.Device
+  alias SixnetAccounts.Repo
+  alias SixnetAccounts.SecretToken
+
+  @prefix "6nc_"
+  @unused_minutes 10
+  @unbound_minutes 60
+  @idle_days 90
+  # How stale a token's last use may be before a call writes it again.
+  @touch_seconds 60
+
+  @doc "What every token starts with."
+  def prefix, do: @prefix
+
+  @doc "Tokens that work now."
+  def live do
+    now = DateTime.utc_now()
+
+    from(t in CliToken,
+      join: a in Account,
+      on: a.id == t.account_id,
+      as: :account,
+      where: is_nil(t.revoked_at) and a.state == :active,
+      where:
+        not is_nil(t.last_used_at) or
+          t.inserted_at > ^DateTime.add(now, -@unused_minutes, :minute),
+      where:
+        not is_nil(t.node_id) or t.inserted_at > ^DateTime.add(now, -@unbound_minutes, :minute),
+      where: coalesce(t.last_used_at, t.inserted_at) > ^DateTime.add(now, -@idle_days, :day)
+    )
+  end
+
+  @doc """
+  Issues the token for a login being consumed, in its transaction. A login
+  from a device that has joined before binds the token to it, and ends any
+  other token that device still had.
+  """
+  @spec issue(Account.t(), DeviceAuthorization.t()) ::
+          {:ok, %{access_token: String.t(), token_type: String.t()}}
+  def issue(%Account{} = account, %DeviceAuthorization{} = authorization) do
+    true = Repo.in_transaction?()
+    {text, hash} = SecretToken.new()
+    now = DateTime.utc_now()
+    node_id = rebind(account, authorization.node_id, now)
+
+    Repo.insert!(%CliToken{
+      account_id: account.id,
+      token_hash: hash,
+      authorization_id: authorization.id,
+      device_label: authorization.device_label,
+      node_id: node_id,
+      inserted_at: now
+    })
+
+    {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+  end
+
+  defp rebind(_account, nil, _now), do: nil
+
+  # The caller holds the account's row `FOR NO KEY UPDATE`, as ending a token
+  # needs (`end_token/2`), so the hold it may set is no upgrade of a weaker
+  # lock. The device's binding lock and its tokens' rows are taken before
+  # they are ended, so two logins of one device at once, or a login and a
+  # binding, take turns: the second ends the first's token rather than
+  # inserting a second unrevoked one beside it.
+  defp rebind(account, node_id, now) do
+    own =
+      from(d in Device,
+        where: d.node_id == ^node_id and d.account_id == ^account.id and is_nil(d.removed_at)
+      )
+
+    if Repo.exists?(own) do
+      lock_binding(node_id)
+
+      for token <-
+            Repo.all(
+              from(t in CliToken,
+                where: t.node_id == ^node_id and is_nil(t.revoked_at),
+                lock: "FOR UPDATE"
+              )
+            ) do
+        end_token(token, now)
+      end
+
+      node_id
+    end
+  end
+
+  @doc """
+  One binding of a CLI token to a device at a time, until the transaction
+  ends: binding a token (`SixnetAccounts.Cli.Devices`) and a login from a
+  device that has joined before both take it.
+  """
+  @spec lock_binding(Ecto.UUID.t()) :: :ok
+  def lock_binding(node_id) do
+    true = Repo.in_transaction?()
+
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "cli binding:" <> node_id
+    ])
+
+    :ok
+  end
+
+  @doc """
+  The live token in an `Authorization: Bearer 6nc_…` value, with its account.
+  Its last use is written down.
+  """
+  @spec authenticate(term()) :: {:ok, CliToken.t(), Account.t()} | :error
+  def authenticate("Bearer " <> @prefix <> text) do
+    with {:ok, hash} <- SecretToken.hash_of(text),
+         {%CliToken{} = token, %Account{} = account} <-
+           Repo.one(from([t, account: a] in live(), where: t.token_hash == ^hash, select: {t, a})) do
+      {:ok, touch(token), account}
+    else
+      _none -> :error
+    end
+  end
+
+  def authenticate(_other), do: :error
+
+  defp touch(token) do
+    now = DateTime.utc_now()
+
+    if token.last_used_at == nil or DateTime.diff(now, token.last_used_at) >= @touch_seconds do
+      Repo.update_all(from(t in CliToken, where: t.id == ^token.id), set: [last_used_at: now])
+      %{token | last_used_at: now}
+    else
+      token
+    end
+  end
+
+  @doc "Whether the token still works, read now."
+  @spec live?(Ecto.UUID.t()) :: boolean()
+  def live?(token_id), do: Repo.exists?(from(t in live(), where: t.id == ^token_id))
+
+  @doc "The token's row, held until the transaction ends, if it still works."
+  @spec lock_live(Ecto.UUID.t()) :: {:ok, CliToken.t()} | {:error, :token_ended}
+  def lock_live(token_id) do
+    true = Repo.in_transaction?()
+
+    Repo.one(from(t in CliToken, where: t.id == ^token_id, lock: "FOR UPDATE"))
+
+    case Repo.one(from(t in live(), where: t.id == ^token_id)) do
+      %CliToken{} = token -> {:ok, token}
+      nil -> {:error, :token_ended}
+    end
+  end
+
+  @doc "The account's tokens that still work, the latest used first."
+  @spec list(Account.t()) :: [CliToken.t()]
+  def list(%Account{id: id}) do
+    Repo.all(
+      from(t in live(),
+        where: t.account_id == ^id,
+        order_by: [desc: coalesce(t.last_used_at, t.inserted_at)]
+      )
+    )
+  end
+
+  ## Ending
+
+  @doc "Ends one token, by the account that holds it. See `end_token/2` for the hold."
+  @spec revoke(Account.t(), term()) :: :ok | {:error, :not_found}
+  def revoke(%Account{id: account_id}, token_id) do
+    with {:ok, id} <- Ecto.UUID.cast(token_id),
+         {:ok, :ended} <-
+           Repo.transact(fn ->
+             lock_account(account_id)
+
+             case Repo.one(
+                    from(t in CliToken,
+                      where: t.id == ^id and t.account_id == ^account_id and is_nil(t.revoked_at),
+                      lock: "FOR UPDATE"
+                    )
+                  ) do
+               nil ->
+                 {:error, :not_found}
+
+               token ->
+                 end_token(token, DateTime.utc_now())
+                 {:ok, :ended}
+             end
+           end) do
+      :ok
+    else
+      _none -> {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Ends every token the account has, as signing out everywhere does, with the
+  same hold as ending each one. Call it in a transaction.
+  """
+  @spec revoke_all(Ecto.UUID.t()) :: :ok
+  def revoke_all(account_id) do
+    true = Repo.in_transaction?()
+    now = DateTime.utc_now()
+    lock_account(account_id)
+
+    for token <-
+          Repo.all(
+            from(t in CliToken,
+              where: t.account_id == ^account_id and is_nil(t.revoked_at),
+              lock: "FOR UPDATE"
+            )
+          ) do
+      end_token(token, now)
+    end
+
+    :ok
+  end
+
+  @doc """
+  Ends every token without holding anything, for an account that is closing:
+  the control API refuses its keys itself.
+  """
+  @spec revoke_all_closing(Ecto.UUID.t()) :: :ok
+  def revoke_all_closing(account_id) do
+    Repo.update_all(
+      from(t in CliToken, where: t.account_id == ^account_id and is_nil(t.revoked_at)),
+      set: [revoked_at: DateTime.utc_now()]
+    )
+
+    :ok
+  end
+
+  @doc """
+  Takes the account's row before a token's, as everything that ends a token
+  does: an enrolment takes them in that order too.
+  """
+  @spec lock_account(Ecto.UUID.t()) :: :ok
+  def lock_account(account_id) do
+    true = Repo.in_transaction?()
+    Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
+    :ok
+  end
+
+  @doc """
+  Ends a token in the caller's transaction, which holds the account's row
+  (`lock_account/1`), and holds enrolling as `hold_outstanding/2` does.
+  """
+  @spec end_token(CliToken.t(), DateTime.t()) :: :ok
+  def end_token(%CliToken{} = token, now) do
+    true = Repo.in_transaction?()
+
+    Repo.update_all(from(t in CliToken, where: t.id == ^token.id and is_nil(t.revoked_at)),
+      set: [revoked_at: now]
+    )
+
+    hold_outstanding(token, now)
+  end
+
+  @doc """
+  If join material an ended token asked for may still work, holds the
+  account's enrolling until the last of it expires: a device that registers
+  in that window is removed. The caller holds the account's row
+  (`lock_account/1`).
+
+  The window opens now for a token bound to a device: that device is the
+  one its key made. For a token bound to none it opens when the earliest of
+  those keys was asked for, so that a device that registered with one before
+  the token ended, and whose event is still on its way, is removed as well.
+  """
+  @spec hold_outstanding(CliToken.t(), DateTime.t()) :: :ok
+  def hold_outstanding(%CliToken{} = token, now) do
+    true = Repo.in_transaction?()
+
+    case outstanding(token.id, now) do
+      nil -> :ok
+      {_started, until} when token.node_id != nil -> hold(token.account_id, now, until)
+      {started, until} -> hold(token.account_id, earliest(started, now), until)
+    end
+  end
+
+  # When the earliest key this token was given that has not expired was asked
+  # for, and the latest expiry among them.
+  defp outstanding(token_id, now) do
+    case Repo.one(
+           from(e in Enrolment,
+             where:
+               e.cli_token_id == ^token_id and not is_nil(e.minted_at) and e.expires_at > ^now,
+             select: {min(e.started_at), max(e.expires_at)}
+           )
+         ) do
+      {_started, nil} -> nil
+      {started, until} -> {started, until}
+    end
+  end
+
+  # A hold that is still on is widened, never narrowed.
+  defp hold(account_id, from, until) do
+    account =
+      Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
+
+    {from, until} =
+      if account.enrolment_hold_until &&
+           DateTime.compare(account.enrolment_hold_until, from) == :gt,
+         do:
+           {earliest(account.enrolment_hold_from || from, from),
+            latest(account.enrolment_hold_until, until)},
+         else: {from, until}
+
+    Repo.update_all(from(a in Account, where: a.id == ^account_id),
+      set: [
+        enrolment_hold_from: from,
+        enrolment_hold_until: until,
+        updated_at: DateTime.utc_now()
+      ]
+    )
+
+    :ok
+  end
+
+  defp earliest(a, b), do: if(DateTime.compare(a, b) == :gt, do: b, else: a)
+  defp latest(a, b), do: if(DateTime.compare(a, b) == :lt, do: b, else: a)
+
+  @doc """
+  When the account may enrol again, or `nil` if it may now.
+  """
+  @spec held_until(Account.t()) :: DateTime.t() | nil
+  def held_until(%Account{enrolment_hold_until: nil}), do: nil
+
+  def held_until(%Account{enrolment_hold_until: until}) do
+    if DateTime.compare(until, DateTime.utc_now()) == :gt, do: until
+  end
+end

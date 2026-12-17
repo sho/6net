@@ -1,0 +1,23 @@
+<h1>Does your terminal show this code?</h1>
+<p class="code"><code><%= @code %></code></p>
+<dl>
+  <dt>Device</dt>
+  <dd><%= @authorization.device_label %></dd>
+<%= if @known_device do %>
+  <dt>Already joined</dt>
+  <dd>This is your device <strong><%= @known_device %></strong>, already joined. Approving signs it in again.</dd>
+<% end %>
+  <dt>The login came from</dt>
+  <dd><code><%= @authorization.ip %></code></dd>
+</dl>
+<p>Approve only if you started this login and your terminal shows this code. Whoever you approve can add a device to your account.</p>
+<form method="post" action="<%= ~p"/device/approve" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="id" value="<%= @authorization.id %>">
+  <button type="submit">Approve</button>
+</form>
+<form method="post" action="<%= ~p"/device/deny" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="id" value="<%= @authorization.id %>">
+  <button type="submit" class="secondary">Deny</button>
+</form>

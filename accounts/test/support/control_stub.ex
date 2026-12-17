@@ -109,6 +109,12 @@ defmodule SixnetAccounts.ControlStub do
       {"DELETE", ["people", id]} ->
         {200, %{id: id, removed_at: DateTime.utc_now()}}
 
+      {"POST", ["networks", _id, "members", _person, "enrollments"]} ->
+        {201, %{enrollment: material(call.key), replaced: []}}
+
+      {"GET", ["networks", _id, "nodes", _node]} ->
+        {404, %{error: "not_found"}}
+
       {_change, ["networks", id, "members", person]} ->
         {200, %{network_id: id, person_id: person}}
 
@@ -130,6 +136,49 @@ defmodule SixnetAccounts.ControlStub do
       {"DELETE", ["networks", _id, "services", service]} ->
         {200, %{id: service, state: "removed"}}
     end
+  end
+
+  @doc """
+  Join material as the control API mints it, the same for the same key. Each
+  secret in it names the key, so a test can look for it in a log.
+  """
+  def material(key) do
+    tag = Base.url_encode64(:crypto.hash(:sha256, key || ""), padding: false)
+
+    %{
+      enrollment_id: UUIDv7.generate(),
+      preauth_key: "preauth-secret-" <> tag,
+      nonce: "nonce-secret-" <> tag,
+      head_url: "https://head.6net.test",
+      expires_at: DateTime.utc_now() |> DateTime.add(600) |> DateTime.to_iso8601(),
+      gateway_addr: "fd06:6e7::1",
+      gateway_port: 443,
+      gateway_ca: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    }
+  end
+
+  @doc """
+  A node id as the control API mints one, a UUIDv7, whose time is `at`, to
+  the millisecond.
+  """
+  def node_id_at(%DateTime{} = at) do
+    {:ok, <<_ms::48, rest::bits>>} = Ecto.UUID.dump(UUIDv7.generate())
+    Ecto.UUID.load!(<<DateTime.to_unix(at, :millisecond)::48, rest::bits>>)
+  end
+
+  @doc "A node of a person's, as `GET /networks/N/nodes` lists it."
+  def node(node_id, owner, address, fields \\ %{}) do
+    Map.merge(
+      %{
+        "node_id" => node_id,
+        "name" => "laptop.ada",
+        "owner" => %{"kind" => "user", "id" => owner, "name" => "ada"},
+        "address" => address,
+        "status" => "active",
+        "presence" => %{"path" => "direct", "last_seen_at" => nil}
+      },
+      fields
+    )
   end
 
   def service_id, do: "0193a000-0000-7000-8000-00000000005e"

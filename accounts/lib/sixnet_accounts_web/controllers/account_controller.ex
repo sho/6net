@@ -1,7 +1,7 @@
 defmodule SixnetAccountsWeb.AccountController do
   @moduledoc """
-  Where the person is signed in, how to end it everywhere, and deleting the
-  account.
+  Where the person is signed in, from browsers and the CLI, how to end it
+  everywhere, and deleting the account.
 
   Deleting needs a sign-in within the last ten minutes, so a browser left
   signed in cannot be used for it. It cannot be undone.
@@ -13,6 +13,7 @@ defmodule SixnetAccountsWeb.AccountController do
   alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Accounts.GitHub
   alias SixnetAccounts.Accounts.Passkeys
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control
   alias SixnetAccountsWeb.SignedIn
 
@@ -31,11 +32,33 @@ defmodule SixnetAccountsWeb.AccountController do
       github_enabled: GitHub.enabled?(),
       github_identity: github_identity,
       passkeys: passkeys,
+      cli_tokens: Tokens.list(account),
       max_passkeys: Passkeys.max_passkeys(),
       only_email: is_nil(github_identity) and not active_passkeys?,
       info: Phoenix.Flash.get(conn.assigns.flash, :info),
       error: Phoenix.Flash.get(conn.assigns.flash, :error)
     )
+  end
+
+  @doc """
+  Ends one CLI token. The device it is bound to stays connected: it has its
+  own credential from the control API, and is removed from the home page.
+  """
+  def revoke_cli_token(conn, %{"id" => id}) do
+    account = conn.assigns.session.account
+
+    case Tokens.revoke(account, id) do
+      :ok ->
+        conn
+        |> put_flash(
+          :info,
+          "The CLI login was ended. Its device stays connected until you remove it."
+        )
+        |> redirect(to: ~p"/account")
+
+      {:error, :not_found} ->
+        conn |> put_flash(:error, "There is no such CLI login.") |> redirect(to: ~p"/account")
+    end
   end
 
   def confirm_delete(conn, _params) do

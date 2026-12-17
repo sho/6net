@@ -1,0 +1,728 @@
+defmodule SixnetAccounts.E2E.TwoOrgsTest do
+  @moduledoc """
+  The integration test of the design's section 5, as far as PR 4a goes:
+  every step but the sharing in steps 6, 9 and 10. A control run beside it
+  withholds one membership command, and must fail at step 5.
+
+  Real: a control plane built from `control/` as a release, running as its
+  own process with its own database; this service's endpoint on a real port,
+  which the CLI's calls reach over HTTP; all HTTP between the two; both
+  databases. Stood in for: the head, which answers `POST /api/v1/preauthkey`,
+  and the devices, which the head reports to the control plane as it would
+  when they register.
+
+  Between this service and the control plane, every answer to a changing call
+  is lost the first time, so it passes only if each is recovered.
+
+  Run it with `test/e2e/run`, which builds and starts a throwaway control
+  plane, gives the test what it needs to reach it, and removes it afterwards.
+  """
+
+  use SixnetAccountsWeb.ConnCase, async: false
+
+  alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.Devices
+  alias SixnetAccounts.Cli.Enrolment
+  alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Events
+  alias SixnetAccounts.Control.Lanes
+  alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Invites
+
+  @moduletag :e2e
+  @moduletag :unboxed
+  @moduletag timeout: 300_000
+
+  defmodule Lossy do
+    @moduledoc "Forwards each call to the control plane, and loses the first answer to every key."
+
+    def start(url),
+      do: Agent.start_link(fn -> %{url: url, seen: MapSet.new(), lost: []} end, name: __MODULE__)
+
+    def lost, do: Agent.get(__MODULE__, & &1.lost)
+
+    def call(conn) do
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      key = conn |> Plug.Conn.get_req_header("idempotency-key") |> List.first()
+      url = Agent.get(__MODULE__, & &1.url)
+      query = if conn.query_string == "", do: "", else: "?" <> conn.query_string
+
+      headers =
+        for {name, value} <- conn.req_headers,
+            name in ~w(authorization accept content-type idempotency-key) or
+              String.starts_with?(name, "x-sixnet-actor-"),
+            do: {name, value}
+
+      response =
+        Req.request!(
+          method: conn.method,
+          url: url <> conn.request_path <> query,
+          headers: headers,
+          body: body,
+          retry: false,
+          redirect: false,
+          decode_body: false
+        )
+
+      first? =
+        key != nil and
+          Agent.get_and_update(__MODULE__, fn state ->
+            if key in state.seen do
+              {false, state}
+            else
+              lost = [{conn.method, conn.request_path} | state.lost]
+              {true, %{state | seen: MapSet.put(state.seen, key), lost: lost}}
+            end
+          end)
+
+      if first? do
+        Req.Test.transport_error(conn, :timeout)
+      else
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(response.status, response.body)
+      end
+    end
+  end
+
+  defmodule Head do
+    @moduledoc """
+    The head, as the control plane calls it. It mints a key `hskey-auth-N`
+    whose id is `pak-N`, so a device stand-in knows the id to report.
+    """
+
+    @behaviour Plug
+
+    import Plug.Conn
+
+    @impl Plug
+    def init(opts), do: opts
+
+    @impl Plug
+    def call(%{method: "POST", request_path: "/api/v1/preauthkey"} = conn, _opts) do
+      n = System.unique_integer([:positive, :monotonic])
+      expiration = DateTime.utc_now() |> DateTime.add(600) |> DateTime.to_iso8601()
+      key = %{"id" => "pak-#{n}", "key" => "hskey-auth-#{n}", "expiration" => expiration}
+      reply(conn, %{"preAuthKey" => key})
+    end
+
+    def call(conn, _opts), do: reply(conn, %{})
+
+    defp reply(conn, body) do
+      conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(body))
+    end
+  end
+
+  setup do
+    control = System.fetch_env!("E2E_CONTROL_URL")
+    head_port = "E2E_HEAD_PORT" |> System.fetch_env!() |> String.to_integer()
+    start_supervised!({Bandit, plug: Head, ip: :loopback, port: head_port}, id: :head)
+
+    accounts =
+      start_supervised!(
+        {Bandit, plug: SixnetAccountsWeb.Endpoint, ip: :loopback, port: 0},
+        id: :accounts
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(accounts)
+
+    {:ok, _agent} = Lossy.start(control)
+
+    ControlStub.configure(
+      base_url: control,
+      credential: System.fetch_env!("E2E_NATIVE_CREDENTIAL"),
+      plug: &Lossy.call/1
+    )
+
+    # As in use: an enrolment waits ten seconds for the person's lanes.
+    was = Application.get_env(:sixnet_accounts, SixnetAccounts.Cli.Enrolling)
+    Application.put_env(:sixnet_accounts, SixnetAccounts.Cli.Enrolling, settle_ms: 10_000)
+    on_exit(fn -> Application.put_env(:sixnet_accounts, SixnetAccounts.Cli.Enrolling, was) end)
+
+    place_gateway!()
+
+    %{
+      accounts: "http://127.0.0.1:#{port}",
+      one: %{credential: System.fetch_env!("E2E_ONE_CREDENTIAL")},
+      native: %{credential: System.fetch_env!("E2E_NATIVE_CREDENTIAL")}
+    }
+  end
+
+  ## The control plane, as a tenant and as the head
+
+  defp api(tenant, method, path, body \\ nil) do
+    key = if method != :get, do: [{"idempotency-key", "e2e-#{UUIDv7.generate()}"}], else: []
+
+    response =
+      Req.request!(
+        method: method,
+        url: System.fetch_env!("E2E_CONTROL_URL") <> "/api/v1" <> path,
+        headers: [{"authorization", "Bearer " <> tenant.credential} | key],
+        json: body,
+        retry: false
+      )
+
+    {response.status, response.body}
+  end
+
+  defp api!(tenant, method, path, status, body \\ nil) do
+    assert {^status, answer} = api(tenant, method, path, body), "#{method} #{path}"
+    answer
+  end
+
+  defp as_head(method, path, body) do
+    response =
+      Req.request!(
+        method: method,
+        url: System.fetch_env!("E2E_CONTROL_URL") <> "/overlay/head" <> path,
+        headers: [{"authorization", "Bearer " <> System.fetch_env!("E2E_HEAD_SECRET")}],
+        json: body,
+        retry: false
+      )
+
+    {response.status, response.body}
+  end
+
+  # A device registers with this material: the head reports it.
+  defp register(%{"preauth_key" => "hskey-auth-" <> n}) do
+    u = System.unique_integer([:positive])
+
+    as_head(:post, "/register", %{
+      preauth_key_id: "pak-" <> n,
+      node_key: "nodekey:#{u}",
+      machine_key: "mkey:#{u}",
+      head_node_id: "hn-#{u}"
+    })
+  end
+
+  defp register!(material) do
+    assert {200, %{"node_id" => node}} = register(material)
+    node
+  end
+
+  defp release_command(expression) do
+    {output, 0} =
+      System.cmd(System.fetch_env!("E2E_CONTROL_COMMAND"), ["eval", expression],
+        stderr_to_stdout: true
+      )
+
+    output
+  end
+
+  # The installation's gateway (G3): the operator mints its key, the gateway
+  # joins with it, and the same command then places it.
+  defp place_gateway! do
+    file = System.fetch_env!("E2E_GATEWAY_FILE")
+    bootstrap = ~s|Sixnet.Release.bootstrap_gateway("#{file}")|
+
+    unless release_command(bootstrap) =~ "already in place" do
+      %{"OVERLAY_PREAUTH_KEY" => key} =
+        for line <- file |> File.read!() |> String.split("\n", trim: true),
+            not String.starts_with?(line, "#"),
+            into: %{},
+            do: line |> String.split("=", parts: 2) |> List.to_tuple()
+
+      register!(%{"preauth_key" => key})
+      eventually(fn -> release_command(bootstrap) =~ ~r/gateway (placed|already in place)/ end)
+    end
+  end
+
+  defp eventually(fun, tries \\ 100) do
+    case fun.() do
+      falsy when falsy in [nil, false] and tries > 0 ->
+        Process.sleep(200)
+        eventually(fun, tries - 1)
+
+      falsy when falsy in [nil, false] ->
+        flunk("it did not happen")
+
+      result ->
+        result
+    end
+  end
+
+  # The documents a node was last given, once its World names `fun` true:
+  # `fun` is given the World, or the World and the settings.
+  defp documents(tenant, network, node, fun \\ fn _world -> true end) do
+    eventually(fn ->
+      case api(tenant, :get, "/networks/#{network}/nodes/#{node}/world") do
+        {200, %{"world" => %{"rendered" => world}, "config" => config}} = _found
+        when is_map(world) ->
+          config = config && config["rendered"]
+          if given?(fun, world, config), do: %{world: world, config: config}
+
+        _not_yet ->
+          nil
+      end
+    end)
+  end
+
+  defp given?(fun, world, _config) when is_function(fun, 1), do: fun.(world)
+
+  defp given?(fun, world, config) when is_function(fun, 2),
+    do: is_map(config) and fun.(world, config)
+
+  # The device's addresses are in exactly these organisations' /64s, and its
+  # settings name `home`'s gateway.
+  defp addressed_in?(world, config, orgs, home) do
+    addresses = world["addresses"]
+
+    length(addresses) == length(orgs) and
+      Enum.all?(orgs, fn org -> Enum.count(addresses, &in_prefix?(&1, org.prefix)) == 1 end) and
+      in_prefix?(config["gateway"]["address"], home.prefix)
+  end
+
+  ## Addresses
+
+  defp parse(address) do
+    {:ok, ip} =
+      address |> String.split("/") |> hd() |> String.to_charlist() |> :inet.parse_address()
+
+    ip
+  end
+
+  defp net64(address), do: address |> parse() |> Tuple.to_list() |> Enum.take(4)
+  defp in_prefix?(address, prefix), do: net64(address) == net64(prefix)
+
+  ## This service
+
+  # Every lane, until nothing is left, as its jobs would.
+  defp deliver_all(tries \\ 40) do
+    Repo.update_all(from(c in Command, where: c.state in ^Command.unfinished()),
+      set: [next_attempt_at: nil]
+    )
+
+    lanes =
+      Repo.all(
+        from(c in Command,
+          where: c.state in ^Command.unfinished(),
+          distinct: true,
+          select: c.lane
+        )
+      )
+
+    results = for lane <- lanes, do: Lanes.deliver(lane)
+    refute :paused in results, State.get().paused_reason || ""
+
+    cond do
+      lanes == [] -> :ok
+      tries == 0 -> flunk("not delivered: #{inspect(results)}")
+      true -> deliver_all(tries - 1)
+    end
+  end
+
+  defp signed_up(email) do
+    conn = sign_in(build_conn(), email)
+    {conn, Repo.get_by!(Account, email: email)}
+  end
+
+  defp http(url, method, path, opts) do
+    response = Req.request!([method: method, url: url <> path, retry: false] ++ opts)
+    {response.status, response.body}
+  end
+
+  # `6net login`, approved in the person's browser: the CLI's token.
+  defp cli_login!(%{accounts: url}, browser, label) do
+    {200, started} =
+      http(url, :post, "/oauth/device_authorization",
+        form: [client_id: "6net-cli", device_label: label]
+      )
+
+    page =
+      browser |> post("/device", %{"user_code" => started["user_code"]}) |> html_response(200)
+
+    [_all, id] = Regex.run(~r/name="id" value="([^"]+)"/, page)
+    assert browser |> post("/device/approve", %{"id" => id}) |> html_response(200) =~ "Approved"
+
+    {200, %{"access_token" => "6nc_" <> _ = token}} =
+      http(url, :post, "/oauth/token",
+        form: [
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          client_id: "6net-cli",
+          device_code: started["device_code"]
+        ]
+      )
+
+    token
+  end
+
+  defp cli(%{accounts: url}, token, method, path, opts \\ []) do
+    http(
+      url,
+      method,
+      "/cli/v1" <> path,
+      [headers: [{"authorization", "Bearer " <> token}]] ++ opts
+    )
+  end
+
+  # `6net` enrols as the CLI does: the same key until it has an answer.
+  defp enrol!(ctx, token, label, tries \\ 10) do
+    key = "enrol-#{label}"
+
+    Enum.reduce_while(1..tries, nil, fn _try, _last ->
+      case cli(ctx, token, :post, "/devices",
+             json: %{label: label},
+             headers: [{"authorization", "Bearer " <> token}, {"idempotency-key", key}]
+           ) do
+        {201, answer} ->
+          {:halt, answer}
+
+        {503, %{"error" => error}} when error in ["not_ready", "retry"] ->
+          deliver_all()
+          {:cont, error}
+      end
+    end)
+    |> tap(&assert(is_map(&1), "not enrolled: #{inspect(&1)}"))
+  end
+
+  # Once the queue has given the node its address in the network.
+  defp addressed!(tenant, network, node) do
+    eventually(fn ->
+      match?(
+        {200, %{"address" => "fd06:" <> _}},
+        api(tenant, :get, "/networks/#{network}/nodes/#{node}")
+      )
+    end)
+
+    node
+  end
+
+  ## Tenant `one`
+
+  defp tenant_one!(one) do
+    network = UUIDv7.generate()
+    base = "/networks/#{network}"
+    api!(one, :put, base, 201, %{name: "One", slug: "one-#{System.unique_integer([:positive])}"})
+
+    [from, to] =
+      for _n <- 1..2 do
+        machine = UUIDv7.generate()
+        api!(one, :put, "#{base}/subjects/#{machine}", 200, %{kind: "machine", label: "box"})
+
+        %{"enrollment" => material} =
+          api!(one, :post, "#{base}/subjects/#{machine}/enrollments", 201)
+
+        node = register!(material)
+        addressed!(one, network, node)
+      end
+
+    %{"id" => service} = api!(one, :put, "#{base}/nodes/#{to}/services/8080", 200, %{kind: "api"})
+    api!(one, :put, "#{base}/services/#{service}/approval", 200)
+    in_an_hour = DateTime.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()
+
+    %{"id" => reach} =
+      api!(one, :post, "#{base}/reach", 201, %{
+        node_id: from,
+        service_id: service,
+        expires_at: in_an_hour
+      })
+
+    documents =
+      for node <- [from, to], into: %{} do
+        {node,
+         documents(
+           one,
+           network,
+           node,
+           &Enum.any?(&1["filters"], fn filter -> 8080 in filter["ports"] end)
+         )}
+      end
+
+    Map.merge(one, %{
+      network: network,
+      nodes: [from, to],
+      service: service,
+      reach: reach,
+      documents: documents
+    })
+  end
+
+  ## The test
+
+  test "two people, two organisations, two tenants, and a device in both organisations", ctx do
+    # 1. Tenant `one` has a network with two machines, an approved service and
+    #    a path between them.
+    one = tenant_one!(ctx.one)
+    native = ctx.native
+
+    # 2. Ada and Bob sign up. Bob makes Beta, then Acme, so their prefixes
+    #    come in that order, and Ada's personal network, not made yet, last.
+    {ada_browser, ada} = signed_up("ada@example.com")
+    {bob_browser, bob} = signed_up("bob@example.com")
+    {:ok, beta} = Orgs.create(bob, "Beta")
+    deliver_all()
+    {:ok, acme} = Orgs.create(bob, "Acme")
+    deliver_all()
+
+    # 3. Bob invites Ada to Acme. She accepts before she has a device (G1).
+    {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+
+    # 4. `6net login`, approved in her browser, and the device registers.
+    laptop_token = cli_login!(ctx, ada_browser, "laptop")
+    enrolled = enrol!(ctx, laptop_token, "laptop")
+    assert %{"version" => 1, "enrollment" => material, "networks" => networks} = enrolled
+
+    assert Map.keys(material) |> Enum.sort() ==
+             ~w(enrollment_id expires_at gateway_addr gateway_ca gateway_port head_url nonce preauth_key)
+
+    [beta, acme] = for org <- [beta, acme], do: Repo.reload!(org)
+    personal = Repo.reload!(Orgs.personal(ada))
+
+    # Once it has its address, the device binds the token to itself.
+    laptop = addressed!(native, personal.id, register!(material))
+
+    assert {200, %{"node_id" => ^laptop}} =
+             cli(ctx, laptop_token, :put, "/device", json: %{node_id: laptop})
+
+    assert beta.prefix < acme.prefix and acme.prefix < personal.prefix
+
+    assert networks |> Enum.map(& &1["id"]) |> Enum.sort() == Enum.sort([personal.id, acme.id])
+    assert Enum.all?(networks, &(&1["pending"] == false))
+
+    # 5. One node id and one key, and exactly two addresses, in Ada's /64 and
+    #    Acme's. Its settings name Acme's gateway: Acme is her home.
+    laptop_docs = step_5!(native, laptop, personal, acme, beta)
+
+    # The device list, as the events consumer has read it.
+    assert Events.poll(wait: 0) == :ok
+    assert_receive {:email, %{subject: "laptop" <> _}}, 5_000
+
+    assert {200, %{"devices" => [device]}} = cli(ctx, laptop_token, :get, "/devices")
+    assert %{"node_id" => ^laptop, "this_device" => true, "removing" => false} = device
+
+    assert device["addresses"] |> Enum.map(& &1["org_id"]) |> Enum.sort() ==
+             Enum.sort([personal.id, acme.id])
+
+    # A second device of hers, and a third whose key is minted but unused.
+    phone_token = cli_login!(ctx, ada_browser, "phone")
+
+    phone =
+      addressed!(native, personal.id, register!(enrol!(ctx, phone_token, "phone")["enrollment"]))
+
+    assert {200, _} = cli(ctx, phone_token, :put, "/device", json: %{node_id: phone})
+    phone_docs = documents(native, personal.id, phone, &(length(&1["addresses"]) == 2))
+
+    assert Events.poll(wait: 0) == :ok
+    assert {200, %{"devices" => listed}} = cli(ctx, laptop_token, :get, "/devices")
+    assert listed |> Enum.map(& &1["node_id"]) |> Enum.sort() == Enum.sort([laptop, phone])
+
+    spare_token = cli_login!(ctx, ada_browser, "spare")
+    spare = enrol!(ctx, spare_token, "spare")["enrollment"]
+
+    # 7. No path joins two networks, in any document the head is given.
+    for docs <- [laptop_docs, phone_docs | Map.values(one.documents)],
+        %{"src" => src, "dst" => dst} <- docs.world["filters"] do
+      assert net64(src) == net64(dst)
+    end
+
+    # 8. The tenants cannot see each other.
+    [one_from, one_to] = one.nodes
+    ours = [personal.id, acme.id, beta.id]
+
+    for network <- ours do
+      assert {404, _} = api(one, :get, "/networks/#{network}")
+      assert {404, _} = api(one, :get, "/networks/#{network}/nodes")
+      assert {404, _} = api(one, :get, "/networks/#{network}/nodes/#{laptop}")
+      assert {404, _} = api(one, :get, "/networks/#{network}/nodes/#{laptop}/world")
+      assert {404, _} = api(one, :put, "/networks/#{network}/closure")
+      assert {404, _} = api(one, :delete, "/networks/#{network}/members/#{ada.id}")
+      assert {404, _} = api(one, :delete, "/networks/#{network}/nodes/#{laptop}")
+
+      assert {404, _} =
+               api(one, :put, "/networks/#{network}/nodes/#{laptop}/services/22", %{kind: "ssh"})
+    end
+
+    assert {404, _} = api(one, :delete, "/people/#{ada.id}")
+
+    for path <- [
+          "",
+          "/nodes",
+          "/nodes/#{one_from}",
+          "/nodes/#{one_to}/world",
+          "/services/#{one.service}",
+          "/reach/#{one.reach}"
+        ] do
+      assert {404, _} = api(native, :get, "/networks/#{one.network}" <> path)
+    end
+
+    assert {404, _} = api(native, :put, "/networks/#{one.network}/closure")
+    assert {404, _} = api(native, :delete, "/networks/#{one.network}/nodes/#{one_from}")
+    assert {404, _} = api(native, :delete, "/networks/#{one.network}/reach/#{one.reach}")
+
+    for {tenant, others} <- [{one, ours}, {native, [one.network]}] do
+      %{"events" => events} = api!(tenant, :get, "/events?after=0&limit=500", 200)
+      refute Enum.any?(events, &(&1["network_id"] in others))
+    end
+
+    for node <- one.nodes do
+      assert documents(one, one.network, node) == one.documents[node]
+    end
+
+    # 9. The home organisation goes. Bob invites Ada to Beta, whose prefix is
+    #    the lowest, so Beta becomes her home, and removes her while it is.
+    #    Nothing enrols again: the node id and its key (the head's node) stay.
+    enrolments = Repo.aggregate(Enrolment, :count)
+    head_node = laptop_docs.world["head_node_id"]
+    assert is_binary(head_node)
+
+    {:ok, _invite, invite} = Invites.create(bob, beta.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+
+    in_beta =
+      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme, beta], beta))
+
+    assert in_beta.world["head_node_id"] == head_node
+
+    {:ok, _beta} = Orgs.remove_member(bob, beta.id, ada.id)
+    deliver_all()
+
+    out_of_beta =
+      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme], acme))
+
+    assert out_of_beta.world["head_node_id"] == head_node
+
+    refute match?(
+             {200, %{"address" => "fd06:" <> _}},
+             api(native, :get, "/networks/#{beta.id}/nodes/#{laptop}")
+           )
+
+    for org <- [personal, acme] do
+      assert {200, %{"node_id" => ^laptop, "status" => "active"}} =
+               api(native, :get, "/networks/#{org.id}/nodes/#{laptop}")
+    end
+
+    # Bob cannot remove Ada's device, from the web or otherwise.
+    assert {:error, :not_found} = Devices.remove(bob, laptop)
+    assert redirected_to(post(bob_browser, "/devices/#{laptop}/remove")) == "/"
+    refute Repo.exists?(from(c in Command, where: c.kind == :remove_device))
+
+    assert {200, %{"node_id" => ^laptop, "status" => "active"}} =
+             api(native, :get, "/networks/#{personal.id}/nodes/#{laptop}")
+
+    # 10. Bob removes Ada from Acme, and its address goes; he invites her
+    #     back, and it returns, with no new enrolment.
+    {:ok, _acme} = Orgs.remove_member(bob, acme.id, ada.id)
+    deliver_all()
+
+    only_personal =
+      documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal], personal))
+
+    assert only_personal.world["head_node_id"] == head_node
+
+    {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+
+    back = documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal, acme], acme))
+    assert back.world["head_node_id"] == head_node
+    assert Repo.aggregate(Enrolment, :count) == enrolments
+
+    assert Events.poll(wait: 0) == :ok
+    assert {200, %{"devices" => listed}} = cli(ctx, laptop_token, :get, "/devices")
+    listed_laptop = Enum.find(listed, &(&1["node_id"] == laptop))
+
+    assert listed_laptop["addresses"] |> Enum.map(& &1["org_id"]) |> Enum.sort() ==
+             Enum.sort([personal.id, acme.id])
+
+    # 11. Bob closes Beta, and Ada deletes her account. Both her devices are
+    #     revoked, and the third, minted before, is refused when it registers.
+    {:ok, _org} = Orgs.close(bob, beta.id)
+    assert {:ok, _lanes} = Closing.close(ada.id, :deleted)
+    deliver_all()
+
+    assert %{state: :closed} = Repo.reload!(ada)
+    assert {401, _} = cli(ctx, laptop_token, :get, "/me")
+
+    for node <- [laptop, phone], org <- [personal, acme] do
+      case api(native, :get, "/networks/#{org.id}/nodes/#{node}") do
+        {404, _} -> :ok
+        {200, %{"status" => status}} -> assert status == "revoked"
+      end
+    end
+
+    assert {status, _refused} = register(spare)
+    assert status in [403, 404, 409, 410], "the spare key registered: #{status}"
+
+    assert %{"closed_at" => closed} = api!(native, :get, "/networks/#{beta.id}", 200)
+    assert closed
+
+    # Answers to each kind of change were lost, and each was recovered.
+    lost = Lossy.lost()
+
+    for {method, pattern} <- [
+          {"PUT", ~r{^/networks/[^/]+$}},
+          {"PUT", ~r{/members/}},
+          {"PUT", ~r{^/people/}},
+          {"POST", ~r{/enrollments$}},
+          {"PUT", ~r{/closure$}},
+          {"DELETE", ~r{/members/}},
+          {"DELETE", ~r{^/people/}}
+        ] do
+      assert Enum.any?(lost, fn {m, path} ->
+               m == method and String.replace_prefix(path, "/api/v1", "") =~ pattern
+             end),
+             "no answer was lost for #{method} #{inspect(pattern)}"
+    end
+
+    refute State.paused?()
+  end
+
+  # 5. One node id, and exactly two addresses, in Ada's /64 and Acme's, none
+  #    in Beta; its settings name Acme's gateway.
+  defp step_5!(native, laptop, personal, acme, beta) do
+    for org <- [personal, acme] do
+      assert {200, %{"node_id" => ^laptop}} =
+               api(native, :get, "/networks/#{org.id}/nodes/#{laptop}")
+    end
+
+    assert {404, _} = api(native, :get, "/networks/#{beta.id}/nodes/#{laptop}")
+
+    laptop_docs = documents(native, personal.id, laptop, &(length(&1["addresses"]) == 2))
+    addresses = laptop_docs.world["addresses"]
+    assert length(addresses) == 2
+    assert Enum.count(addresses, &in_prefix?(&1, personal.prefix)) == 1
+    assert Enum.count(addresses, &in_prefix?(&1, acme.prefix)) == 1
+    assert in_prefix?(laptop_docs.config["gateway"]["address"], acme.prefix)
+    laptop_docs
+  end
+
+  # The design's check that the test does not pass for the wrong reason.
+  test "with Ada's membership of Acme withheld, step 5 fails", ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {_bob_browser, bob} = signed_up(unique_email())
+    {:ok, beta} = Orgs.create(bob, "Beta")
+    {:ok, acme} = Orgs.create(bob, "Acme")
+    deliver_all()
+
+    {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+
+    # Withheld: the command that makes her a member of Acme there is never
+    # sent.
+    assert {1, _} =
+             Repo.update_all(
+               from(c in Command,
+                 where:
+                   c.kind == :add_member and c.org_id == ^acme.id and c.account_id == ^ada.id,
+                 where: c.state in ^Command.unfinished()
+               ),
+               set: [state: :cancelled]
+             )
+
+    deliver_all()
+
+    token = cli_login!(ctx, ada_browser, "laptop")
+    material = enrol!(ctx, token, "laptop")["enrollment"]
+    [beta, acme] = for org <- [beta, acme], do: Repo.reload!(org)
+    personal = Repo.reload!(Orgs.personal(ada))
+    laptop = addressed!(native, personal.id, register!(material))
+
+    assert_raise ExUnit.AssertionError, fn -> step_5!(native, laptop, personal, acme, beta) end
+  end
+end

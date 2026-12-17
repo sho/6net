@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Runs the integration test (test/e2e) against a control plane of its own,
+# and throws all of it away afterwards.
+#
+# It copies control/ from this checkout, builds it as a release, gives it a
+# database of its own, starts it on a free port, makes the two tenants `one`
+# and `native` with release commands, and runs `mix test --only e2e` here,
+# then each contract test (test/contract) with a tenant of its own.
+# Whatever happens, it then stops the release and drops its database.
+#
+#   accounts/test/e2e/run
+#
+# E2E_CONTROL_RELEASE=<dir> uses a release already built from control/ and
+# leaves it in place. PG* settings name the Postgres server; postgres/postgres
+# on localhost by default, as in config/test.exs.
+
+set -euo pipefail
+
+here="$(cd -P -- "$(dirname -- "$0")" && pwd)"
+accounts="$(cd -- "$here/../.." && pwd)"
+control_src="$(git -C "$accounts" rev-parse --show-toplevel)/control"
+
+export PGHOST="${PGHOST:-localhost}" PGUSER="${PGUSER:-postgres}" PGPASSWORD="${PGPASSWORD:-postgres}"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/sixnet-e2e.XXXXXX")"
+db="sixnet_e2e_control_$$"
+control_pid=""
+
+finish() {
+  status=$?
+  if [ -n "$control_pid" ]; then
+    kill "$control_pid" 2>/dev/null || true
+    wait "$control_pid" 2>/dev/null || true
+  fi
+  psql -q -d postgres -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1 || true
+  if [ "$status" -ne 0 ] && [ -f "$work/control.log" ]; then
+    echo "--- the control plane's log ---" >&2
+    tail -n 80 "$work/control.log" >&2
+  fi
+  rm -rf "$work"
+  exit "$status"
+}
+trap finish EXIT INT TERM
+
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+secret() { openssl rand -base64 "$1" | tr -d '\n'; }
+
+if [ -n "${E2E_CONTROL_RELEASE:-}" ]; then
+  release="$E2E_CONTROL_RELEASE"
+else
+  echo "building control/ as a release in $work" >&2
+  rsync -a --exclude _build --exclude deps --exclude .elixir_ls "$control_src/" "$work/src/"
+  (cd "$work/src" && MIX_ENV=prod mix deps.get --only prod >/dev/null &&
+    MIX_ENV=prod mix release --path "$work/release" --overwrite >/dev/null)
+  release="$work/release"
+fi
+
+control_port="$(free_port)"
+head_port="$(free_port)"
+
+export DATABASE_URL="ecto://$PGUSER:$PGPASSWORD@$PGHOST/$db"
+export SECRET_KEY_BASE="$(secret 64)"
+export OVERLAY_INGRESS_SECRET="$(secret 48)"
+export OVERLAY_HEAD_SHARED_SECRET="$(secret 48)"
+export SIXNET_ENCRYPTION_KEY="$(secret 32)"
+export OVERLAY_HEAD_URL="http://127.0.0.1:$head_port"
+export OVERLAY_HEAD_API_KEY="e2e-head-key"
+export OVERLAY_HEAD_PUBLIC_URL="https://head.e2e.test"
+export PHX_HOST="localhost"
+export LOGIN_ORIGIN="http://localhost"
+export PORT="$control_port"
+export RELEASE_DISTRIBUTION=none
+
+psql -q -d postgres -c "CREATE DATABASE $db" >/dev/null
+"$release/bin/migrate" >/dev/null
+
+PHX_SERVER=true "$release/bin/sixnet" start >"$work/control.log" 2>&1 &
+control_pid=$!
+
+for _try in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$control_port/healthz" >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -fsS "http://127.0.0.1:$control_port/healthz" >/dev/null
+
+# Release commands for the test, which runs without the settings above.
+{
+  echo '#!/bin/sh'
+  for name in DATABASE_URL SECRET_KEY_BASE OVERLAY_INGRESS_SECRET OVERLAY_HEAD_SHARED_SECRET \
+    SIXNET_ENCRYPTION_KEY OVERLAY_HEAD_URL OVERLAY_HEAD_API_KEY OVERLAY_HEAD_PUBLIC_URL \
+    PHX_HOST LOGIN_ORIGIN PORT RELEASE_DISTRIBUTION; do
+    printf "export %s='%s'\n" "$name" "$(printenv "$name")"
+  done
+  printf 'exec "%s/bin/sixnet" "$@"\n' "$release"
+} >"$work/control"
+chmod 700 "$work/control"
+
+# A release command's credential, from what it prints.
+tenant() {
+  "$release/bin/sixnet" eval "$1" | sed -n 's/^credential //p'
+}
+
+export E2E_CONTROL_URL="http://127.0.0.1:$control_port"
+export E2E_HEAD_PORT="$head_port"
+export E2E_HEAD_SECRET="$OVERLAY_HEAD_SHARED_SECRET"
+export E2E_CONTROL_COMMAND="$work/control"
+export E2E_GATEWAY_FILE="$work/gateway.env"
+export E2E_ONE_CREDENTIAL="$(tenant 'Sixnet.Release.create_tenant("one")')"
+export E2E_NATIVE_CREDENTIAL="$(tenant 'Sixnet.Release.create_tenant("native", max_networks: 100)')"
+[ -n "$E2E_ONE_CREDENTIAL" ] && [ -n "$E2E_NATIVE_CREDENTIAL" ]
+
+# This service's own settings come from config/test.exs, not from the above.
+cd "$accounts"
+run_tests() {
+  env -u DATABASE_URL -u SECRET_KEY_BASE -u PORT -u PHX_HOST -u LOGIN_ORIGIN MIX_ENV=test mix test "$@"
+}
+
+run_tests --only e2e test/e2e "$@"
+
+# The contract tests, each with a tenant of its own, against the same plane.
+export CONTRACT_CONTROL_URL="$E2E_CONTROL_URL"
+n=0
+for file in test/contract/*_test.exs; do
+  n=$((n + 1))
+  credential="$(tenant "Sixnet.Release.create_tenant(\"contract-$n\")")"
+  [ -n "$credential" ]
+  CONTRACT_CONTROL_CREDENTIAL="$credential" run_tests --only contract "$file"
+done

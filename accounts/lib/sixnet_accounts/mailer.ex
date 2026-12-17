@@ -80,6 +80,33 @@ defmodule SixnetAccounts.Mailer do
     |> send_later("a device mail")
   end
 
+  @doc """
+  Tells a person that a device of theirs was removed as soon as it joined,
+  because it registered while their enrolling was held after a CLI login was
+  ended. It may have been their own login on another device.
+  """
+  @spec send_device_removed_while_held(String.t(), String.t() | nil) :: :ok
+  def send_device_removed_while_held(address, device) do
+    device = if device in [nil, ""], do: "A device", else: device
+
+    new()
+    |> to(address)
+    |> subject("#{device} was removed from 6net")
+    |> text_body("""
+    #{device} joined 6net as one of your devices, and was removed at once.
+
+    It joined within ten minutes of a 6net login being ended, by signing out \
+    everywhere or ending a CLI token, while the key that login was given could \
+    still be used. We cannot tell which login a device came from, so it was removed.
+
+    If it was yours, run 6net login on it again. If it was not, nothing more \
+    needs doing: it is gone.
+
+    #{SixnetAccountsWeb.Endpoint.url()}/
+    """)
+    |> send_later("a device mail")
+  end
+
   @doc "Tells the account that GitHub was connected."
   @spec send_github_connected(String.t()) :: :ok
   def send_github_connected(address) do

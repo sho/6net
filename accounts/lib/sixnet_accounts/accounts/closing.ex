@@ -14,7 +14,8 @@ defmodule SixnetAccounts.Accounts.Closing do
      command's reference to the account takes `FOR KEY SHARE`. With
      `FOR UPDATE` the two would wait for each other. Then it
      marks the account `closing`, after which nothing can be added for it;
-     ends its sessions and cancels its sign-in links; drops any GitHub
+     ends its sessions, its CLI tokens and its CLI logins that wait for
+     approval or pickup, and cancels its sign-in links; drops any GitHub
      connection or passkey registration it had started; ends its
      memberships; closes its personal organisation and any it alone is in;
      cancels each "add" naming it that is not in force; removes it by name
@@ -49,6 +50,8 @@ defmodule SixnetAccounts.Accounts.Closing do
   alias SixnetAccounts.Accounts.Passkey
   alias SixnetAccounts.Accounts.Session
   alias SixnetAccounts.Accounts.WebauthnChallenge
+  alias SixnetAccounts.Cli.DeviceAuth
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Orgs
@@ -99,6 +102,12 @@ defmodule SixnetAccounts.Accounts.Closing do
         from(s in Session, where: s.account_id == ^account.id and is_nil(s.revoked_at)),
         set: [revoked_at: now]
       )
+
+      # Its CLI tokens, and the CLI logins waiting for approval or pickup.
+      # Join material they were given is worthless now: the control API
+      # refuses it once the person has no membership.
+      Tokens.revoke_all_closing(account.id)
+      DeviceAuth.deny_all(account.id)
 
       cancel_links(account, now)
       forget_ceremonies(account.id)

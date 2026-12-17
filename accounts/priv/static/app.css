@@ -71,3 +71,5 @@ ul.rows { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--l
 ul.rows li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
 ul.rows li > span { flex: 1 1 auto; }
 ul.rows form { display: inline; }
+ul.rows li > div { flex: 1 1 100%; }
+.code code { font-size: 1.6rem; letter-spacing: 0.12em; }
