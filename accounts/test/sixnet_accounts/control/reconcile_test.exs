@@ -336,6 +336,21 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       reconcile!()
       assert Repo.get!(Lane, org.id).lease_token == nil
     end
+
+    test "takes the events from a reader that began before the pause" do
+      _exists = State.get()
+
+      Repo.update_all(from(s in State, where: s.id == 1),
+        set: [
+          consumer_token: Ecto.UUID.generate(),
+          consumer_expires_at: DateTime.add(DateTime.utc_now(), 60)
+        ]
+      )
+
+      pause!()
+      reconcile!()
+      assert %{consumer_token: nil, consumer_expires_at: nil, cursor: 0} = State.get()
+    end
   end
 
   test "pause_control pauses, with the operator's reason" do

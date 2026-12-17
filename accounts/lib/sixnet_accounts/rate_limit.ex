@@ -1,10 +1,10 @@
 defmodule SixnetAccounts.RateLimit do
   @moduledoc """
-  Limits on what one address or one caller may do in an hour.
+  Limits on what one address, caller or account may do in an hour or a day.
 
   They are counted in Postgres, so a restart does not clear them and two
   instances share them. Each thing that counts is a row, and a limit looks at
-  the rows of the hour behind it, so there is no moment at which a full limit
+  the rows of the time behind it, so there is no moment at which a full limit
   becomes an empty one. What was refused is not counted.
   """
 
@@ -15,7 +15,8 @@ defmodule SixnetAccounts.RateLimit do
   @limits %{
     sign_in_mail_to_address: {5, 3_600},
     sign_in_mail_by_caller: {20, 3_600},
-    failed_attempt_by_caller: {30, 3_600}
+    failed_attempt_by_caller: {30, 3_600},
+    invite_mail_by_account: {20, 86_400}
   }
 
   @type refusal :: {:error, {:rate_limited, retry_after_seconds :: pos_integer()}}
@@ -64,18 +65,26 @@ defmodule SixnetAccounts.RateLimit do
     if length(hits) < most do
       :ok
     else
-      # There is room again when the oldest of them is an hour old.
+      # There is room again when the oldest of them is old enough.
       wait = hits |> List.last() |> DateTime.add(seconds) |> DateTime.diff(now)
       {:error, {:rate_limited, max(wait, 1)}}
     end
   end
 
-  @doc "Deletes what no limit looks back to any more."
+  @doc "Deletes what no limit looks back to any more, each by its own length."
   @spec prune() :: non_neg_integer()
   def prune do
-    longest = @limits |> Map.values() |> Enum.map(&elem(&1, 1)) |> Enum.max()
-    before = DateTime.add(DateTime.utc_now(), -longest)
-    {deleted, _rows} = Repo.delete_all(from(h in "rate_hits", where: h.at < ^before))
-    deleted
+    now = DateTime.utc_now()
+
+    Enum.sum_by(@limits, fn {limit, {_most, seconds}} ->
+      before = DateTime.add(now, -seconds)
+
+      {deleted, _rows} =
+        Repo.delete_all(
+          from(h in "rate_hits", where: h.limit == ^to_string(limit) and h.at < ^before)
+        )
+
+      deleted
+    end)
   end
 end

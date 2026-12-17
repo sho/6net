@@ -8,6 +8,8 @@ defmodule SixnetAccounts.Release do
   control API is not what we left" in the README.
   """
 
+  alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
 
@@ -53,6 +55,44 @@ defmodule SixnetAccounts.Release do
 
       {:error, reason} ->
         raise "Nothing was changed: #{reason}."
+    end
+  end
+
+  @doc """
+  Disables an account, for abuse, by its address or its id. It is closed as a
+  deletion is, except that an organisation it owns alone is closed rather
+  than refusing, and its address is kept, so that it cannot sign up again.
+  The running service delivers what this writes.
+  """
+  def disable_account(email_or_id) when is_binary(email_or_id) do
+    result =
+      with_repo(fn ->
+        # Only to write the delivery jobs. The running service works them.
+        config = Application.fetch_env!(@app, Oban)
+        {:ok, _oban} = Oban.start_link(Keyword.merge(config, queues: false, plugins: false))
+
+        with {:ok, id} <- account_id(email_or_id), do: Closing.close(id, :disabled)
+      end)
+
+    case result do
+      {:ok, lanes} -> IO.puts("disabled: #{length(lanes)} lanes to deliver")
+      {:error, reason} -> raise "Nothing was changed: #{inspect(reason)}."
+    end
+  end
+
+  defp account_id(email_or_id) do
+    import Ecto.Query
+
+    query =
+      case {Ecto.UUID.cast(email_or_id), SixnetAccounts.Email.canonical(email_or_id)} do
+        {{:ok, id}, _email} -> from(a in Account, where: a.id == ^id)
+        {:error, {:ok, email}} -> from(a in Account, where: a.email == ^email)
+        _neither -> nil
+      end
+
+    case query && SixnetAccounts.Repo.one(query) do
+      %Account{id: id} -> {:ok, id}
+      nil -> {:error, :no_such_account}
     end
   end
 

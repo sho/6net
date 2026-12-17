@@ -48,9 +48,21 @@ defmodule SixnetAccounts.Control.Commands do
   """
   @type opts :: [reconciling: boolean()]
 
+  @doc "Makes the organisation's network, with its name and slug."
   @spec put_network(Org.t(), actor(), opts()) :: Command.t()
   def put_network(%Org{} = org, actor, opts \\ []) do
     write(:put_network, org, nil, actor, %{"name" => org.name, "slug" => org.slug}, opts)
+  end
+
+  @doc """
+  Renames the organisation's network. It goes after the network's creation in
+  the lane, and sends no slug: the control API keeps the one it was made with,
+  which may not be the one asked for first (`replace_slug/2`), and refuses a
+  different one.
+  """
+  @spec rename_network(Org.t(), actor(), opts()) :: Command.t()
+  def rename_network(%Org{} = org, actor, opts \\ []) do
+    write(:put_network, org, nil, actor, %{"name" => org.name}, opts)
   end
 
   @spec add_member(Org.t(), Account.t(), actor(), opts()) :: Command.t()

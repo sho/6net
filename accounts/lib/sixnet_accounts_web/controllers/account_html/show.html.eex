@@ -72,4 +72,6 @@
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <button type="submit">Sign out everywhere</button>
 </form>
+<h2>Delete your account</h2>
+<p><a href="<%= ~p"/account/delete" %>">Delete your account</a>. This cannot be undone.</p>
 <script src="<%= ~p"/passkeys.js" %>" defer></script>

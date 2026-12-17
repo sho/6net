@@ -1,0 +1,20 @@
+<h1>Delete your account</h1>
+<%= if @blockers != [] do %>
+<p class="problem" role="alert">You are the only owner of organisations that have other members. Make somebody else an owner of each, or close it, first:</p>
+<ul>
+<%= for org <- @blockers do %>
+  <li><a href="<%= ~p"/orgs/#{org.slug}" %>"><%= org.name %></a></li>
+<% end %>
+</ul>
+<% else %>
+<p>This cannot be undone. Your devices are removed from 6net, you leave every organisation you are in, and your personal organisation and any you alone are in are closed. Your address can then make a new account.</p>
+<form method="post" action="<%= ~p"/account/delete" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="confirm">Type <code>delete</code> to confirm</label>
+  <input id="confirm" name="confirm" type="text" autocomplete="off" required>
+<%= if @problem do %>
+  <p class="problem" role="alert"><%= @problem %></p>
+<% end %>
+  <button type="submit">Delete my account</button>
+</form>
+<% end %>

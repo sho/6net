@@ -211,13 +211,17 @@ defmodule SixnetAccounts.Control.Reconcile do
 
   defp resume do
     # The events are read again from the beginning: after a restore the cursor
-    # may be past the last of them. Reading one twice does no harm.
+    # may be past the last of them. Reading one twice does no harm. Whoever was
+    # reading them loses its lease, as each lane's worker does, so that a read
+    # begun before the pause cannot write what it found after this.
     Repo.update_all(from(s in State, where: s.id == 1),
       set: [
         paused_at: nil,
         paused_reason: nil,
         cursor: 0,
         anchor: nil,
+        consumer_token: nil,
+        consumer_expires_at: nil,
         updated_at: DateTime.utc_now()
       ]
     )
@@ -297,17 +301,22 @@ defmodule SixnetAccounts.Control.Reconcile do
     )
   end
 
-  # Those who have left 6net, after each of their memberships.
+  # Those who have left 6net, after each of their memberships. One still
+  # closing is among them even if the control API never heard of it: its
+  # removal is what finishes its closing.
   defp people do
+    networked =
+      from(m in Membership,
+        join: o in Org,
+        on: o.id == m.org_id,
+        where: m.account_id == parent_as(:account).id and not is_nil(o.network_requested_at)
+      )
+
     gone =
       Repo.all(
         from(a in Account,
-          join: m in Membership,
-          on: m.account_id == a.id,
-          join: o in Org,
-          on: o.id == m.org_id,
-          where: a.state != :active and not is_nil(o.network_requested_at),
-          distinct: true,
+          as: :account,
+          where: a.state == :closing or (a.state == :closed and exists(networked)),
           order_by: a.id,
           select: a.id
         )

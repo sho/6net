@@ -20,6 +20,12 @@
 <% end %>
   </header>
   <main>
+<%= if info = Phoenix.Flash.get(@flash, :info) do %>
+    <p class="notice" role="status"><%= info %></p>
+<% end %>
+<%= if error = Phoenix.Flash.get(@flash, :error) do %>
+    <p class="problem" role="alert"><%= error %></p>
+<% end %>
 <%= @inner_content %>
   </main>
 </body>

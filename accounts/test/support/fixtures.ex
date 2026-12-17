@@ -23,7 +23,7 @@ defmodule SixnetAccounts.Fixtures do
 
   @doc "The token in the next sign-in mail this test was sent."
   def token_from_mail! do
-    assert_receive {:email, mail}, 1_000
+    assert_receive {:email, %{subject: "Sign in to 6net"} = mail}, 1_000
     [_all, token] = Regex.run(~r{/login/email#t=([\w-]+)\s}, mail.text_body)
     token
   end

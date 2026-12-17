@@ -2,8 +2,11 @@ defmodule SixnetAccounts.Orgs.Device do
   @moduledoc """
   A device of a person's, under the node id the control API gave it.
 
-  Nothing writes these yet: the events consumer will, when it first sees a
-  device. An operator's reconciliation reads the ones marked removed.
+  The events consumer writes one when it first sees a device
+  (`SixnetAccounts.Control.Events`). It is marked removed when our own
+  removal of it was delivered, or when it is in none of its owner's
+  organisations any more. An operator's reconciliation reads the ones marked
+  removed.
   """
 
   use SixnetAccounts.Schema

@@ -1,7 +1,7 @@
 <h1><%= @org.name %></h1>
 <dl>
   <dt>Organisation</dt>
-  <dd>Personal</dd>
+  <dd>Personal · <a href="<%= ~p"/orgs/#{@org.slug}" %>">its page</a></dd>
   <dt>Name on the network</dt>
   <dd><code><%= @org.slug %></code></dd>
   <dt>Network</dt>
@@ -11,3 +11,21 @@
   <dd><code><%= @org.prefix %></code></dd>
 <% end %>
 </dl>
+
+<h2>Shared organisations</h2>
+<%= if @shared == [] do %>
+<p>You are in none yet.</p>
+<% else %>
+<ul class="rows">
+<%= for %{org: org, role: role, status: status} <- @shared do %>
+  <li><a href="<%= ~p"/orgs/#{org.slug}" %>"><%= org.name %></a> <span><%= role %> · <%= status(status) %></span></li>
+<% end %>
+</ul>
+<% end %>
+
+<form method="post" action="<%= ~p"/orgs" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="name">Make an organisation</label>
+  <input id="name" name="name" type="text" maxlength="64" required>
+  <button type="submit">Make it</button>
+</form>

@@ -30,6 +30,8 @@ defmodule SixnetAccounts.Control.State do
     field :anchor, :map
     field :paused_at, :utc_datetime_usec
     field :paused_reason, :string
+    field :consumer_token, Ecto.UUID
+    field :consumer_expires_at, :utc_datetime_usec
 
     timestamps()
   end

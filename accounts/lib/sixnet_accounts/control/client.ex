@@ -28,17 +28,18 @@ defmodule SixnetAccounts.Control.Client do
 
   `{:error, :no_answer}` means that it may or may not have taken effect: it
   took longer than 15 seconds, or the connection failed. `while_paused: true`
-  is for an operator's report, which only reads.
+  is for an operator's report, which only reads. `timeout_ms` gives a read
+  that waits for news, such as the events feed's, longer.
   """
   @spec call(call(), keyword()) :: {:ok, Answer.t()} | {:error, :no_answer} | State.refusal()
   def call(call, opts \\ [])
 
   def call(%{method: :get} = call, opts) do
-    with :ok <- admit(opts[:while_paused] == true), do: send_call(call)
+    with :ok <- admit(opts[:while_paused] == true), do: send_call(call, opts[:timeout_ms])
   end
 
   def call(%{method: _changing, key: key} = call, _opts) when is_binary(key) do
-    with :ok <- State.admit(), do: send_call(call)
+    with :ok <- State.admit(), do: send_call(call, nil)
   end
 
   defp admit(false), do: State.admit()
@@ -64,8 +65,8 @@ defmodule SixnetAccounts.Control.Client do
   # The limit is on the whole call, and the HTTP client's own limits are each
   # on a part of it. So the call is made in a process that is ended when its
   # time is up.
-  defp send_call(call) do
-    config = config()
+  defp send_call(call, timeout_ms) do
+    config = Keyword.update!(config(), :timeout_ms, &(timeout_ms || &1))
 
     task =
       Task.async(fn ->

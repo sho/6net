@@ -2,10 +2,10 @@ defmodule SixnetAccounts.Mailer do
   @moduledoc """
   The mail this service sends.
 
-  A sign-in link is sent after its request has been answered, so the answer
-  takes as long whoever is asking about whatever address. The link is nowhere
-  but in the mail, so one that could not be sent is gone and has to be asked
-  for again: the failure is logged, without the address.
+  A mail is sent after its request has been answered, so the answer takes as
+  long whoever is asking about whatever address. A link is nowhere but in its
+  mail, so one that could not be sent is gone and has to be asked for again:
+  the failure is logged, without the address or the link.
   """
 
   use Swoosh.Mailer, otp_app: :sixnet_accounts
@@ -23,20 +23,61 @@ defmodule SixnetAccounts.Mailer do
     # In the fragment, which a browser sends to nobody.
     url = SixnetAccountsWeb.Endpoint.url() <> "/login/email#t=" <> token
 
-    mail =
-      new()
-      |> to(address)
-      |> subject("Sign in to 6net")
-      |> text_body("""
-      Open this link to sign in to 6net:
+    new()
+    |> to(address)
+    |> subject("Sign in to 6net")
+    |> text_body("""
+    Open this link to sign in to 6net:
 
-      #{url}
+    #{url}
 
-      It works once, and for #{Accounts.link_minutes()} minutes. If you did not ask for it, \
-      ignore this mail: nobody can sign in without the link.
-      """)
+    It works once, and for #{Accounts.link_minutes()} minutes. If you did not ask for it, \
+    ignore this mail: nobody can sign in without the link.
+    """)
+    |> send_later("a sign-in mail")
+  end
 
-    enqueue(mail, "sign-in mail")
+  @doc """
+  Sends an invitation to an organisation. Its name may be in a mail, and
+  cannot break a line. Who sent it is the inviter's label.
+  """
+  @spec send_invite(String.t(), String.t(), String.t(), String.t() | nil) :: :ok
+  def send_invite(token, address, org_name, inviter) do
+    url = SixnetAccountsWeb.Endpoint.url() <> "/invites#t=" <> token
+    who = if inviter, do: "#{inviter} has", else: "You have been"
+
+    new()
+    |> to(address)
+    |> subject("An invitation to #{org_name} on 6net")
+    |> text_body("""
+    #{who} invited you to #{org_name} on 6net.
+
+    Open this link to accept it:
+
+    #{url}
+
+    Sign in as #{address} to accept: nobody else can. It works once, and for \
+    #{SixnetAccounts.Orgs.Invites.days()} days. If you do not want to join, ignore this mail.
+    """)
+    |> send_later("an invitation mail")
+  end
+
+  @doc "Tells a person that a device of theirs has joined 6net."
+  @spec send_device_joined(String.t(), String.t() | nil) :: :ok
+  def send_device_joined(address, device) do
+    device = if device in [nil, ""], do: "A device", else: device
+
+    new()
+    |> to(address)
+    |> subject("#{device} joined 6net")
+    |> text_body("""
+    #{device} joined 6net as one of your devices.
+
+    If it was not you, remove it from your account page, and sign out everywhere:
+
+    #{SixnetAccountsWeb.Endpoint.url()}/
+    """)
+    |> send_later("a device mail")
   end
 
   @doc "Tells the account that GitHub was connected."
@@ -135,23 +176,32 @@ defmodule SixnetAccounts.Mailer do
     |> to(address)
     |> subject(subject)
     |> text_body(body)
-    |> enqueue("notice mail")
+    |> send_later("a notice mail")
   end
 
-  defp enqueue(mail, label) do
+  # After the request has been answered, in a process of its own. Whatever
+  # happens there is caught: a crash report would print the mail, and with it
+  # the address and the link.
+  defp send_later(mail, what) do
     {:ok, _pid} =
-      Task.Supervisor.start_child(SixnetAccounts.TaskSupervisor, fn -> send_now(mail, label) end)
+      Task.Supervisor.start_child(SixnetAccounts.TaskSupervisor, fn -> send_now(mail, what) end)
 
     :ok
   end
 
-  defp send_now(mail, label) do
+  @doc false
+  # Public for its test, which shows that nothing in a mail reaches the log.
+  def send_now(mail, what) do
     config = Application.fetch_env!(:sixnet_accounts, __MODULE__)
 
     case mail |> from(sender(config[:from])) |> deliver(Smtp.options(config[:smtp_url])) do
       {:ok, _sent} -> :ok
-      {:error, reason} -> Logger.error("a #{label} was not sent: #{kind(reason)}")
+      {:error, reason} -> Logger.error("#{what} was not sent: #{kind(reason)}")
     end
+  rescue
+    error -> Logger.error("#{what} was not sent: #{inspect(error.__struct__)} was raised")
+  catch
+    kind, _reason -> Logger.error("#{what} was not sent: #{kind}")
   end
 
   @doc """

@@ -65,6 +65,11 @@ defmodule SixnetAccountsWeb.Router do
     post "/auth/github", GitHubController, :start_sign_in
     get "/auth/github/callback", GitHubController, :callback
     post "/logout", LoginController, :sign_out
+
+    # The token is in the fragment: opening the link shows a page and uses
+    # nothing up. The form on it keeps the token in this browser's session.
+    get "/invites", InviteController, :link
+    post "/invites", InviteController, :hold
   end
 
   scope "/", SixnetAccountsWeb do
@@ -79,10 +84,26 @@ defmodule SixnetAccountsWeb.Router do
 
     get "/", HomeController, :show
     get "/account", AccountController, :show
+    get "/account/delete", AccountController, :confirm_delete
+    post "/account/delete", AccountController, :delete
     post "/account/github/connect", GitHubController, :start_connect
     post "/account/github/disconnect", GitHubController, :disconnect
     post "/account/passkeys/:id/delete", PasskeyController, :delete
     post "/logout/everywhere", LoginController, :sign_out_everywhere
+
+    get "/invites/confirm", InviteController, :confirm
+    post "/invites/accept", InviteController, :accept
+    post "/invites/decline", InviteController, :decline
+
+    post "/orgs", OrgController, :create
+    get "/orgs/:slug", OrgController, :show
+    post "/orgs/:slug/name", OrgController, :rename
+    post "/orgs/:slug/invites", OrgController, :invite
+    post "/orgs/:slug/invites/:id/revoke", OrgController, :revoke_invite
+    post "/orgs/:slug/members/:account_id/role", OrgController, :set_role
+    post "/orgs/:slug/members/:account_id/remove", OrgController, :remove_member
+    post "/orgs/:slug/leave", OrgController, :leave
+    post "/orgs/:slug/close", OrgController, :close
   end
 
   scope "/", SixnetAccountsWeb do

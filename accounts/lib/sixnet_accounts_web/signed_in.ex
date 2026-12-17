@@ -16,6 +16,7 @@ defmodule SixnetAccountsWeb.SignedIn do
   alias SixnetAccounts.Accounts
 
   @cookie "__Host-6net_session"
+  @invite :invite
   @options [secure: true, http_only: true, same_site: "Lax", path: "/"]
 
   @impl Plug
@@ -47,21 +48,49 @@ defmodule SixnetAccountsWeb.SignedIn do
   end
 
   defp wanted(%{request_path: "/account"}), do: "account"
+  defp wanted(%{request_path: "/account/delete"}), do: "delete"
+  defp wanted(%{request_path: "/invites/" <> _rest}), do: "invites"
   defp wanted(_conn), do: "home"
 
   @doc """
   Begins a session in this browser. One it had already is ended, and its form
   token is replaced, so that nothing from before signing in is worth anything
-  after it.
+  after it, except an invitation the person came with, which is what they
+  signed in for.
   """
   @spec begin(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
   def begin(conn, session_token) do
     if conn.assigns.session, do: Accounts.sign_out(conn.assigns.session)
+    invite = get_session(conn, @invite)
 
     conn
     |> forget_browser()
+    |> then(&if(invite, do: put_session(&1, @invite, invite), else: &1))
     |> put_resp_cookie(@cookie, session_token, [max_age: Accounts.session_seconds()] ++ @options)
   end
+
+  @doc """
+  Keeps an invitation's token in this browser's session, which is encrypted,
+  until it is accepted or declined, or an hour has passed.
+  """
+  @spec hold_invite(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
+  def hold_invite(conn, token),
+    do: put_session(conn, @invite, %{"token" => token, "at" => System.system_time(:second)})
+
+  @doc "The invitation this browser holds, if it is under an hour old."
+  @spec held_invite(Plug.Conn.t()) :: String.t() | nil
+  def held_invite(conn) do
+    case get_session(conn, @invite) do
+      %{"token" => token, "at" => at} when is_binary(token) and is_integer(at) ->
+        if System.system_time(:second) - at < 3_600, do: token
+
+      _none ->
+        nil
+    end
+  end
+
+  @spec drop_invite(Plug.Conn.t()) :: Plug.Conn.t()
+  def drop_invite(conn), do: delete_session(conn, @invite)
 
   @doc "Takes the session out of this browser. Ending it is the caller's part."
   @spec forget(Plug.Conn.t()) :: Plug.Conn.t()
