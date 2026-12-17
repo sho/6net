@@ -6,3 +6,4 @@
   <input type="hidden" name="email" value="<%= @account.email %>">
   <button type="submit">Send me a link</button>
 </form>
+<p><a href="<%= ~p"/login?return_to=delete&reauth=1" %>">Sign in again with a passkey or GitHub</a></p>

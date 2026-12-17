@@ -211,13 +211,17 @@ defmodule SixnetAccounts.Control.Reconcile do
 
   defp resume do
     # The events are read again from the beginning: after a restore the cursor
-    # may be past the last of them. Reading one twice does no harm.
+    # may be past the last of them. Reading one twice does no harm. Whoever was
+    # reading them loses its lease, as each lane's worker does, so that a read
+    # begun before the pause cannot write what it found after this.
     Repo.update_all(from(s in State, where: s.id == 1),
       set: [
         paused_at: nil,
         paused_reason: nil,
         cursor: 0,
         anchor: nil,
+        consumer_token: nil,
+        consumer_expires_at: nil,
         updated_at: DateTime.utc_now()
       ]
     )

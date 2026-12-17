@@ -5,6 +5,8 @@ defmodule SixnetAccounts.OrgsTest do
   import ExUnit.CaptureLog
 
   alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Invites
   alias SixnetAccounts.Orgs.Membership
@@ -121,8 +123,9 @@ defmodule SixnetAccounts.OrgsTest do
 
     test "renames it, which the control API is told", %{bob: bob, org: org} do
       assert {:ok, %Org{name: "Acme Two"}} = Orgs.rename(bob, org.id, "Acme Two")
-      assert [%{body: %{"name" => "Acme Two", "slug" => slug}}] = latest(org, :put_network)
-      assert slug == org.slug
+      # The control API keeps the slug the network was made with.
+      assert [%{body: body}] = latest(org, :put_network)
+      assert body == %{"name" => "Acme Two"}
     end
 
     test "makes and unmakes owners, which the control API is not told", %{
@@ -195,6 +198,12 @@ defmodule SixnetAccounts.OrgsTest do
       assert Orgs.leave(ada, org.id) == {:error, :not_member}
     end
 
+    test "cannot leave one that does not exist" do
+      ada = account!()
+      assert Orgs.leave(ada, Ecto.UUID.generate()) == {:error, :not_found}
+      assert Orgs.leave(ada, "not-an-id") == {:error, :not_found}
+    end
+
     test "cannot leave, share or close a personal organisation" do
       ada = account!()
       org = Orgs.personal(ada)
@@ -257,6 +266,68 @@ defmodule SixnetAccounts.OrgsTest do
         limit: 1
       )
     )
+  end
+
+  test "a rename sent after its network got another slug is taken, and the slug kept" do
+    # As the control API does: a taken slug is refused at creation, and a
+    # network's slug cannot be changed afterwards.
+    ada = account!()
+    {:ok, org} = Orgs.create(ada, "Acme")
+    # Renamed before its creation was sent.
+    assert {:ok, _org} = Orgs.rename(ada, org.id, "Acme Two")
+
+    # Somebody else's network has the slug already.
+    {:ok, made} = Agent.start_link(fn -> %{Ecto.UUID.generate() => org.slug} end)
+
+    ControlStub.answer_with(fn call ->
+      case {call.method, String.split(call.path, "/", trim: true)} do
+        {"PUT", ["networks", id]} -> put_network(made, id, call.body["slug"])
+        _other -> :ok
+      end
+    end)
+
+    assert Lanes.deliver(org.id) == :done
+    assert Commands.lane_status(org.id) == :empty
+
+    slug = Repo.reload!(org).slug
+    refute slug == org.slug
+    assert Agent.get(made, &Map.get(&1, org.id)) == slug
+
+    assert Repo.all(
+             from(c in Command,
+               where: c.lane == ^org.id,
+               order_by: [c.seq, c.inserted_at],
+               select: {c.kind, c.state}
+             )
+           ) == [
+             put_network: :cancelled,
+             put_network: :delivered,
+             add_member: :delivered,
+             put_network: :delivered
+           ]
+  end
+
+  defp put_network(made, id, sent) do
+    networks = Agent.get(made, & &1)
+
+    case {networks[id], sent} do
+      {nil, slug} when is_binary(slug) ->
+        if slug in Map.values(networks) do
+          {409, %{error: "invalid", fields: %{slug: ["has already been taken"]}}}
+        else
+          Agent.update(made, &Map.put(&1, id, slug))
+          :ok
+        end
+
+      {nil, nil} ->
+        {422, %{error: "invalid", fields: %{slug: ["can't be blank"]}}}
+
+      {slug, sent} when sent not in [nil, slug] ->
+        {409, %{error: "slug_fixed"}}
+
+      {_slug, _same_or_none} ->
+        :ok
+    end
   end
 
   test "a share is withdrawn here when its owner leaves" do

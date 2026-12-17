@@ -14,13 +14,14 @@ defmodule SixnetAccounts.Accounts.Closing do
      command's reference to the account takes `FOR KEY SHARE`. With
      `FOR UPDATE` the two would wait for each other. Then it
      marks the account `closing`, after which nothing can be added for it;
-     ends its sessions; drops any GitHub connection or passkey registration
-     it had started; ends its memberships; closes its personal organisation
-     and any it alone is in; cancels each "add" naming it that is not in
-     force; removes it by name from every network it may still be in, closed
-     ones included, since one kept place keeps every device alive; closes the
-     networks of the organisations it closed, if they may exist; and queues
-     the removal of the person, which is in a lane of its own.
+     ends its sessions and cancels its sign-in links; drops any GitHub
+     connection or passkey registration it had started; ends its
+     memberships; closes its personal organisation and any it alone is in;
+     cancels each "add" naming it that is not in force; removes it by name
+     from every network it may still be in, closed ones included, since one
+     kept place keeps every device alive; closes the networks of the
+     organisations it closed, if they may exist; and queues the removal of
+     the person, which is in a lane of its own.
   2. **Drain.** Each lane delivers what is ahead of its removal, and then the
      removal. An "add" with no answer is sent again until it has one, so it
      cannot take effect later.
@@ -99,6 +100,7 @@ defmodule SixnetAccounts.Accounts.Closing do
         set: [revoked_at: now]
       )
 
+      cancel_links(account, now)
       forget_ceremonies(account.id)
 
       Repo.update_all(from(m in Orgs.live(), where: m.account_id == ^account.id),
@@ -215,15 +217,17 @@ defmodule SixnetAccounts.Accounts.Closing do
 
   # A network that was never made needs nothing after it either: what follows
   # its creation in its lane has not been sent, since a lane goes in order.
-  # One that may have taken effect without our hearing of it is kept.
+  # A rename is a `put_network` too, so the question is whether any of them
+  # was ever sent: once one was, the network may exist, and every command in
+  # the lane is kept, in order, ahead of the removals and the closure.
   defp forget_unsent_network(org) do
-    unsent_creation =
+    sent =
       from(c in Command,
         where: c.lane == ^org.id and c.kind == :put_network,
-        where: c.state in [:queued, :waiting] and not c.lost_answer
+        where: c.state in [:delivered, :unanswered] or c.lost_answer
       )
 
-    if Repo.exists?(unsent_creation) do
+    if not Repo.exists?(sent) do
       Repo.update_all(
         from(c in Command, where: c.lane == ^org.id and c.state in ^Command.unfinished()),
         set: [state: :cancelled, updated_at: DateTime.utc_now()]
@@ -297,6 +301,21 @@ defmodule SixnetAccounts.Accounts.Closing do
       _other ->
         :ok
     end
+  end
+
+  # Sign-in links sent to the account's address that still work. Using one
+  # would be refused anyway; this way none is left that could.
+  defp cancel_links(%Account{email: nil}, _now), do: :ok
+
+  defp cancel_links(account, now) do
+    Repo.update_all(
+      from(t in EmailToken,
+        where: t.email == ^account.email and is_nil(t.used_at) and is_nil(t.cancelled_at)
+      ),
+      set: [cancelled_at: now]
+    )
+
+    :ok
   end
 
   # A GitHub connection or a passkey registration the account had started.

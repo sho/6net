@@ -219,6 +219,8 @@ defmodule SixnetAccountsWeb.OrgsPagesTest do
       page = conn |> get("/account/delete") |> html_response(200)
       assert page =~ "sign in again first"
       assert page =~ ~s(name="return_to" value="delete")
+      # Without mail, by a passkey or GitHub.
+      assert page =~ ~s(href="/login?return_to=delete&amp;reauth=1")
 
       assert conn |> post("/account/delete", %{"confirm" => "delete"}) |> redirected_to() ==
                "/account/delete"

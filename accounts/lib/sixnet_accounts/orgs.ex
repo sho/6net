@@ -335,7 +335,7 @@ defmodule SixnetAccounts.Orgs do
     with {:ok, name} <- check_name(name) do
       as_owner(actor, org_id, fn actor, org ->
         org = org |> Ecto.Changeset.change(name: name) |> Repo.update!()
-        if org.network_requested_at, do: Commands.put_network(org, Commands.actor(actor))
+        if org.network_requested_at, do: Commands.rename_network(org, Commands.actor(actor))
         {:ok, org}
       end)
     end
@@ -388,7 +388,7 @@ defmodule SixnetAccounts.Orgs do
   def leave(%Account{id: account_id}, org_id) do
     Repo.transact(fn ->
       with {:ok, account} <- Accounts.lock_active(account_id),
-           org = lock(org_id),
+           {:ok, org} <- lock_existing(org_id),
            :ok <- open(org),
            :ok <- shared(org),
            {:ok, membership} <- member(org, account.id),

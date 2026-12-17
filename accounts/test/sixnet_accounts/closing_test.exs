@@ -8,6 +8,7 @@ defmodule SixnetAccounts.ClosingTest do
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Accounts.EmailToken
   alias SixnetAccounts.Accounts.GitHub
   alias SixnetAccounts.Accounts.GitHubIdentity
   alias SixnetAccounts.Accounts.OAuthState
@@ -404,6 +405,24 @@ defmodule SixnetAccounts.ClosingTest do
       assert Repo.reload!(ada).state == :closed
     end
 
+    test "a sign-in link stops working when the closing begins, and is erased at the end" do
+      ada = account!("ada@example.com")
+      sent = link!("ada@example.com")
+      open = from(t in EmailToken, where: t.email == "ada@example.com" and is_nil(t.used_at))
+      assert [%EmailToken{cancelled_at: nil}] = Repo.all(open)
+
+      close!(ada)
+
+      assert [%EmailToken{cancelled_at: cancelled}] = Repo.all(open)
+      assert cancelled
+      assert Accounts.sign_in_with_link(sent, unique_caller()) == {:error, :invalid_link}
+
+      ControlStub.answer_in_turn([{404, %{error: "not_found"}}])
+      assert Lanes.deliver(ada.id) == :done
+      assert Repo.reload!(ada).state == :closed
+      assert Repo.all(from(t in EmailToken, where: t.email == "ada@example.com")) == []
+    end
+
     test "a disabling keeps the GitHub identity and the passkeys, and refuses both" do
       {ada, auth} = every_way_in!("ada@example.com", 31_338)
 
@@ -480,6 +499,88 @@ defmodule SixnetAccounts.ClosingTest do
                  {"DELETE", member},
                  {"DELETE", "/people/#{ada.id}"}
                ]
+    end
+
+    test "a rename waiting behind an add with no answer keeps the add, and the removal follows" do
+      ada = account!()
+      acme = shared!(ada)
+      # The network is made; the add's answer is lost.
+      ControlStub.answer_in_turn([:ok, :no_answer])
+      assert {:later, _seconds} = Lanes.deliver(acme.id)
+      {:ok, _org} = Orgs.rename(ada, acme.id, "Acme Two")
+
+      close!(ada)
+
+      assert lane(acme.id) == [
+               put_network: :delivered,
+               add_member: :unanswered,
+               put_network: :queued,
+               remove_member: :queued,
+               close_network: :queued
+             ]
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      deliver_all()
+      member = "/networks/#{acme.id}/members/#{ada.id}"
+
+      assert ControlStub.calls() |> Enum.filter(&(elem(&1, 1) == member)) |> Enum.dedup() == [
+               {"PUT", member},
+               {"DELETE", member}
+             ]
+
+      assert Repo.reload!(ada).state == :closed
+    end
+
+    test "a rename does not cancel another member's removal queued before it" do
+      ada = account!()
+      bob = account!()
+      acme = shared!(ada)
+      join!(acme, bob)
+      deliver_all()
+      {:ok, _org} = Orgs.remove_member(ada, acme.id, bob.id)
+      {:ok, _org} = Orgs.rename(ada, acme.id, "Acme Two")
+
+      close!(ada)
+
+      assert unfinished(acme.id) == [:remove_member, :put_network, :remove_member, :close_network]
+
+      assert [bob.id, ada.id] ==
+               Repo.all(
+                 from(c in Command,
+                   where: c.lane == ^acme.id and c.kind == :remove_member,
+                   where: c.state in ^Command.unfinished(),
+                   order_by: c.seq,
+                   select: c.account_id
+                 )
+               )
+
+      ControlStub.full_calls()
+      deliver_all()
+      assert {"DELETE", "/networks/#{acme.id}/members/#{bob.id}"} in ControlStub.calls()
+      assert Repo.reload!(ada).state == :closed
+    end
+
+    test "a rename waiting behind a creation with no answer keeps it, and the network is closed" do
+      ada = account!()
+      acme = shared!(ada)
+      ControlStub.answer_in_turn([:no_answer])
+      assert {:later, _seconds} = Lanes.deliver(acme.id)
+      {:ok, _org} = Orgs.rename(ada, acme.id, "Acme Two")
+
+      close!(ada)
+
+      # The add was never sent, so it goes, and nothing removes it.
+      assert lane(acme.id) == [
+               put_network: :unanswered,
+               add_member: :cancelled,
+               put_network: :queued,
+               close_network: :queued
+             ]
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      deliver_all()
+      assert {"PUT", "/networks/#{acme.id}/closure"} in ControlStub.calls()
+      assert Repo.reload!(ada).state == :closed
     end
 
     test "a removal already on its way is not asked for twice" do

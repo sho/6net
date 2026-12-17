@@ -5,10 +5,10 @@ and tells the control plane (`control/`) who belongs in which network.
 
 It is designed in
 [`docs/superpowers/specs/2026-12-16-native-identity-design.md`](../docs/superpowers/specs/2026-12-16-native-identity-design.md).
-What is here: signing in by mail, sessions, a personal organisation for each
-account, shared organisations with their members, owners and invitations,
-deleting an account, the delivery of commands to the control API, and the
-reader of its events. Devices and the command line, and GitHub and passkeys,
+What is here: signing in by mail, with GitHub or with a passkey, sessions, a
+personal organisation for each account, shared organisations with their
+members, owners and invitations, deleting an account, the delivery of commands
+to the control API, and the reader of its events. Devices and the command line
 come after it. It has not been deployed.
 
 It is an application of its own. It shares no code and no database with
