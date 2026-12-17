@@ -74,6 +74,7 @@ defmodule SixnetAccounts.Cli.Shares do
          {:ok, slug, port} <- place(params),
          {:ok, kind} <- kind(params["kind"]),
          {:ok, org, _role} <- Orgs.for_member(account, slug),
+         :ok <- membership_in_force(org, account.id),
          :ok <- addressed(org, node_id) do
       Repo.transact(fn ->
         with {:ok, account} <- Accounts.lock_active(account.id),
@@ -215,6 +216,24 @@ defmodule SixnetAccounts.Cli.Shares do
     :ok
   end
 
+  @doc """
+  Withdraws, here, every live share in an organisation that is closing, and
+  cancels those not sent yet. Call it holding the organisation.
+  """
+  @spec withdraw_org(Ecto.UUID.t(), DateTime.t()) :: :ok
+  def withdraw_org(org_id, now) do
+    Repo.update_all(from(s in Share, where: s.org_id == ^org_id and is_nil(s.removed_at)),
+      set: [removed_at: now, updated_at: now]
+    )
+
+    Repo.update_all(
+      from(c in unsent(), where: c.lane == ^org_id and c.kind == :share_port),
+      set: [state: :cancelled, updated_at: now]
+    )
+
+    :ok
+  end
+
   ## Checks
 
   defp joined(%CliToken{node_id: nil}), do: {:error, :not_joined}
@@ -342,14 +361,15 @@ defmodule SixnetAccounts.Cli.Shares do
     case Repo.get!(Command, id) do
       %Command{state: :delivered} -> :in_force
       %Command{state: :refused, last_answer: answer} -> {:refused, refusal(answer)}
-      %Command{state: :cancelled} -> :in_force
+      %Command{state: :cancelled} -> :taking_effect
       %Command{} -> :taking_effect
     end
   end
 
   defp refusal(%{"error" => "port_taken"}), do: :port_taken
   defp refusal(%{"error" => "kind_not_allowed"}), do: :kind_not_allowed
-  # `node_not_active`, or not found: the device has no address there.
+
+  # `node_not_active`, `service_removed`, or not found: the device has no active address/service there.
   defp refusal(_answer), do: :device_not_in_org
 
   ## Reading what is in force

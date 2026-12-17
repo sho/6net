@@ -430,6 +430,7 @@ defmodule SixnetAccounts.Orgs do
       set: [revoked_at: now]
     )
 
+    Shares.withdraw_org(org.id, now)
     if network?, do: Commands.close_network(org, actor, opts)
     org
   end

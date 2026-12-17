@@ -53,7 +53,7 @@ defmodule SixnetAccounts.Control.Verdict do
           | {:stop, reason :: String.t()}
           | {:pause, reason :: String.t()}
 
-  @share_refusals ~w(node_not_active port_taken kind_not_allowed)
+  @share_refusals ~w(node_not_active port_taken kind_not_allowed service_removed)
 
   @doc """
   The verdict. `confirm` says whether a success is about the record that was
