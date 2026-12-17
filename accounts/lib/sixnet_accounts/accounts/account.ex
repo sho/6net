@@ -9,6 +9,11 @@ defmodule SixnetAccounts.Accounts.Account do
   `active`, then `closing` and `closed`, and never back
   (`SixnetAccounts.Accounts.Closing`). `close_reason` says whether it was
   deleted, and is erased once closed, or disabled, and keeps its address.
+
+  `enrolment_hold_from` and `enrolment_hold_until` are the window in which a
+  CLI token that was ended may still have join material out. The account
+  cannot enrol until it is over, and a device that registered in it is
+  removed (`SixnetAccounts.Cli.Tokens`).
   """
 
   use SixnetAccounts.Schema
@@ -19,6 +24,8 @@ defmodule SixnetAccounts.Accounts.Account do
     field :state, Ecto.Enum, values: [:active, :closing, :closed], default: :active
     field :close_reason, Ecto.Enum, values: [:deleted, :disabled]
     field :webauthn_handle, :binary
+    field :enrolment_hold_from, :utc_datetime_usec
+    field :enrolment_hold_until, :utc_datetime_usec
     field :closed_at, :utc_datetime_usec
 
     timestamps()

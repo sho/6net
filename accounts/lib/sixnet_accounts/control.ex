@@ -20,12 +20,13 @@ defmodule SixnetAccounts.Control do
   transaction has committed.
 
   `:in_force` when everything in them was delivered in time. Otherwise
-  `:taking_effect`: what was begun goes on without the request.
+  `:taking_effect`: what was begun goes on without the request. `wait_ms` is
+  how long to wait, three seconds unless the caller says.
   """
-  @spec deliver([Ecto.UUID.t()]) :: :in_force | :taking_effect
-  def deliver(lanes) do
+  @spec deliver([Ecto.UUID.t()], non_neg_integer() | nil) :: :in_force | :taking_effect
+  def deliver(lanes, wait_ms \\ nil) do
     false = Repo.in_transaction?()
-    wait = Application.fetch_env!(:sixnet_accounts, __MODULE__)[:request_wait_ms]
+    wait = wait_ms || Application.fetch_env!(:sixnet_accounts, __MODULE__)[:request_wait_ms]
 
     tasks =
       for lane <- Enum.uniq(lanes) do

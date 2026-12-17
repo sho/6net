@@ -16,7 +16,10 @@ defmodule SixnetAccounts.RateLimit do
     sign_in_mail_to_address: {5, 3_600},
     sign_in_mail_by_caller: {20, 3_600},
     failed_attempt_by_caller: {30, 3_600},
-    invite_mail_by_account: {20, 86_400}
+    invite_mail_by_account: {20, 86_400},
+    cli_login_by_caller: {20, 3_600},
+    wrong_device_code_by_account: {10, 600},
+    wrong_device_code_everyone: {1_000, 3_600}
   }
 
   @type refusal :: {:error, {:rate_limited, retry_after_seconds :: pos_integer()}}

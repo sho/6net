@@ -9,7 +9,7 @@ defmodule SixnetAccountsWeb.ReturnTo do
 
   use SixnetAccountsWeb, :verified_routes
 
-  @names ~w(home account invites delete)
+  @names ~w(home account invites delete device)
 
   @doc "The name, if it is one of ours, and otherwise `home`."
   @spec name(term()) :: String.t()
@@ -21,5 +21,7 @@ defmodule SixnetAccountsWeb.ReturnTo do
   # The invitation itself is kept in the browser's session, not here.
   def path("invites"), do: ~p"/invites/confirm"
   def path("delete"), do: ~p"/account/delete"
+  # So is the code of a CLI login.
+  def path("device"), do: ~p"/device"
   def path(_home), do: ~p"/"
 end

@@ -5,6 +5,8 @@ defmodule SixnetAccounts.Fixtures do
 
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.DeviceAuth
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
@@ -64,6 +66,53 @@ defmodule SixnetAccounts.Fixtures do
     Repo.insert!(
       struct!(%Membership{org_id: org.id, account_id: account.id, role: :member}, fields)
     )
+  end
+
+  @doc "A web session of the account's, as signing in starts one."
+  def session!(%Account{} = account) do
+    {:ok, session} =
+      Repo.transact(fn ->
+        {session, _text} = Accounts.start_session(account, "email")
+        {:ok, session}
+      end)
+
+    session
+  end
+
+  @device_grant "urn:ietf:params:oauth:grant-type:device_code"
+  def device_grant, do: @device_grant
+
+  @doc "Starts a CLI login, as `6net login` does."
+  def start_login!(params \\ %{}) do
+    {:ok, started} =
+      DeviceAuth.start(
+        Map.merge(%{"client_id" => "6net-cli", "device_label" => "laptop"}, params),
+        unique_caller()
+      )
+
+    started
+  end
+
+  @doc "The CLI's poll for the login's token."
+  def poll(%{device_code: code}),
+    do:
+      DeviceAuth.poll(%{
+        "grant_type" => @device_grant,
+        "client_id" => "6net-cli",
+        "device_code" => code
+      })
+
+  @doc """
+  A CLI login the account approved and the CLI picked up: the token's text,
+  and its row.
+  """
+  def cli_login!(%Account{} = account, params \\ %{}) do
+    started = start_login!(params)
+    {:ok, authorization} = DeviceAuth.claim(account, started.user_code)
+    {:ok, _approved} = DeviceAuth.decide(session!(account), authorization.id, :approve)
+    {:ok, %{access_token: text}} = poll(started)
+    {:ok, token, _account} = Tokens.authenticate("Bearer " <> text)
+    {text, token}
   end
 
   def device!(account, fields \\ []) do

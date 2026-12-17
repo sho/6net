@@ -12,6 +12,30 @@
 <% end %>
 </dl>
 
+<h2>Your devices</h2>
+<%= if @devices == [] do %>
+<p>None yet. Run <code>6net login</code> on a device to add it.</p>
+<% else %>
+<ul class="rows">
+<%= for device <- @devices do %>
+  <li>
+    <strong><%= device.name || "A device" %></strong>
+    <span><%= if device.removing do %>being removed<% else %><%= seen(device.last_seen_at) %><% end %></span>
+<%= for address <- device.addresses do %>
+    <div class="dim"><%= address.name %>: <code><%= address.address %></code></div>
+<% end %>
+<%= if not device.removing do %>
+    <form class="inline" method="post" action="<%= ~p"/devices/#{device.node_id}/remove" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">Remove device</button>
+    </form>
+<% end %>
+  </li>
+<% end %>
+</ul>
+<p class="dim">Removing a device takes it out of every organisation at once. Only you can remove your devices.</p>
+<% end %>
+
 <h2>Shared organisations</h2>
 <%= if @shared == [] do %>
 <p>You are in none yet.</p>

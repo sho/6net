@@ -1,0 +1,124 @@
+defmodule SixnetAccounts.Cli.RacesTest do
+  @moduledoc "CLI logins and devices when two things really happen at once, on separate connections."
+
+  use SixnetAccounts.DataCase, async: false
+
+  alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.DeviceAuth
+  alias SixnetAccounts.Cli.DeviceAuthorization
+  alias SixnetAccounts.Cli.Devices
+  alias SixnetAccounts.Cli.Enrolling
+  alias SixnetAccounts.Cli.Enrolment
+  alias SixnetAccounts.Cli.Tokens
+
+  @moduletag :unboxed
+
+  setup do
+    ControlStub.answer_with(fn _call -> :ok end)
+    %{ada: account!("ada@example.com")}
+  end
+
+  defp approved!(ada) do
+    started = start_login!()
+    {:ok, claimed} = DeviceAuth.claim(ada, started.user_code)
+    {:ok, _approved} = DeviceAuth.decide(session!(ada), claimed.id, :approve)
+    started
+  end
+
+  test "an approved login polled for several times at once gives one token", %{ada: ada} do
+    started = approved!(ada)
+    results = at_once(8, fn _n -> poll(started) end)
+
+    assert Enum.count(results, &match?({:ok, %{access_token: "6nc_" <> _}}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :invalid_grant})) == 7
+    assert Repo.aggregate(CliToken, :count) == 1
+    assert [%{state: :consumed}] = Repo.all(DeviceAuthorization)
+  end
+
+  test "a waiting login polled for at once is slowed down, each time by five seconds" do
+    started = start_login!()
+    results = at_once(6, fn _n -> poll(started) end)
+
+    assert Enum.count(results, &(&1 == {:error, :authorization_pending})) == 1
+    assert Enum.count(results, &(&1 == {:error, :slow_down})) == 5
+    assert [%{interval: 30}] = Repo.all(DeviceAuthorization)
+  end
+
+  test "approving and denying at once: one of them happens", %{ada: ada} do
+    started = start_login!()
+    {:ok, claimed} = DeviceAuth.claim(ada, started.user_code)
+    session = session!(ada)
+
+    results =
+      at_once(6, fn n ->
+        {n, DeviceAuth.decide(session, claimed.id, if(rem(n, 2) == 0, do: :approve, else: :deny))}
+      end)
+
+    assert [{n, {:ok, decided}}] = Enum.filter(results, &match?({_n, {:ok, _}}, &1))
+    assert decided.state == if(rem(n, 2) == 0, do: :approved, else: :denied)
+    assert Repo.get!(DeviceAuthorization, claimed.id).state == decided.state
+  end
+
+  test "one code claimed by several accounts at once is one account's" do
+    started = start_login!()
+    accounts = for _n <- 1..5, do: account!()
+
+    results =
+      at_once(5, fn n -> DeviceAuth.claim(Enum.at(accounts, n - 1), started.user_code) end)
+
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :invalid_code})) == 4
+  end
+
+  test "a login picked up while its account closes leaves no token that works", %{ada: ada} do
+    started = approved!(ada)
+
+    [polled, _closed] =
+      at_once(2, fn
+        1 -> poll(started)
+        2 -> Closing.close(ada.id, :deleted)
+      end)
+
+    case polled do
+      {:ok, %{access_token: text}} -> assert Tokens.authenticate("Bearer " <> text) == :error
+      {:error, :access_denied} -> :ok
+    end
+
+    assert Repo.all(from(t in Tokens.live(), select: t.id)) == []
+  end
+
+  test "one device bound by two tokens at once is bound to one", %{ada: ada} do
+    tokens =
+      for n <- 1..2 do
+        {_text, token} = cli_login!(ada)
+        {:ok, _answer} = Enrolling.enrol(ada, token, "laptop", "key-#{n}")
+        Repo.reload!(token)
+      end
+
+    node = UUIDv7.generate()
+
+    ControlStub.answer_with(fn
+      %{method: "GET", path: "/networks/" <> _rest} ->
+        {200, ControlStub.node(node, ada.id, "fd06::1")}
+
+      _call ->
+        :ok
+    end)
+
+    results = at_once(2, fn n -> Devices.bind(ada, Enum.at(tokens, n - 1), node) end)
+
+    assert Enum.sort(results) == Enum.sort([{:ok, :bound}, {:error, :bound_elsewhere}])
+    assert Repo.aggregate(from(t in CliToken, where: t.node_id == ^node), :count) == 1
+  end
+
+  test "one key sent several times at once is one enrolment, asked for with one key", %{ada: ada} do
+    {_text, token} = cli_login!(ada)
+    results = at_once(4, fn _n -> Enrolling.enrol(ada, token, "laptop", "the-key") end)
+
+    # The control API answers one idempotency key with one enrolment.
+    keys = for {:ok, %{"enrollment" => %{"preauth_key" => key}}} <- results, uniq: true, do: key
+    assert length(keys) == 1
+    assert [%Enrolment{attempt: 1}] = Repo.all(Enrolment)
+  end
+end

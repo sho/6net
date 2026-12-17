@@ -48,11 +48,42 @@ defmodule SixnetAccountsWeb.Router do
     plug :accepts, ["json"]
   end
 
+  # The CLI: no cookie, no session, no form token. What it is given is never
+  # to be kept by anything between.
+  pipeline :cli do
+    plug :accepts, ["json"]
+    plug :put_secure_browser_headers, %{"cache-control" => "no-store"}
+  end
+
+  pipeline :cli_token do
+    plug SixnetAccountsWeb.CliAuth
+  end
+
   scope "/", SixnetAccountsWeb do
     pipe_through :api
 
     get "/healthz", HealthController, :healthz, log: false
     get "/readyz", HealthController, :readyz, log: false
+  end
+
+  # OAuth device authorisation (RFC 8628), for `6net login`.
+  scope "/oauth", SixnetAccountsWeb do
+    pipe_through :cli
+
+    post "/device_authorization", OAuthController, :device_authorization
+    post "/token", OAuthController, :token
+  end
+
+  scope "/cli/v1", SixnetAccountsWeb do
+    pipe_through [:cli, :cli_token]
+
+    get "/me", CliController, :me
+    post "/devices", CliController, :enrol
+    get "/devices", CliController, :devices
+    put "/device", CliController, :bind
+    delete "/device", CliController, :remove
+    post "/invites/accept", CliController, :accept_invite
+    delete "/token", CliController, :end_token
   end
 
   scope "/", SixnetAccountsWeb do
@@ -70,6 +101,10 @@ defmodule SixnetAccountsWeb.Router do
     # nothing up. The form on it keeps the token in this browser's session.
     get "/invites", InviteController, :link
     post "/invites", InviteController, :hold
+
+    # A code in the link only fills the form in, and is kept in this
+    # browser's session while the person signs in.
+    get "/device", DeviceController, :new
   end
 
   scope "/", SixnetAccountsWeb do
@@ -90,6 +125,12 @@ defmodule SixnetAccountsWeb.Router do
     post "/account/github/disconnect", GitHubController, :disconnect
     post "/account/passkeys/:id/delete", PasskeyController, :delete
     post "/logout/everywhere", LoginController, :sign_out_everywhere
+    post "/account/cli_tokens/:id/revoke", AccountController, :revoke_cli_token
+
+    post "/device", DeviceController, :claim
+    post "/device/approve", DeviceController, :approve
+    post "/device/deny", DeviceController, :deny
+    post "/devices/:node_id/remove", DevicesController, :remove
 
     get "/invites/confirm", InviteController, :confirm
     post "/invites/accept", InviteController, :accept

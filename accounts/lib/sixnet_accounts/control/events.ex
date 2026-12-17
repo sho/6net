@@ -13,7 +13,10 @@ defmodule SixnetAccounts.Control.Events do
   resources are skipped.
 
   A device seen for the first time sends its owner one mail, however many
-  organisations it appeared in. One missing from an organisation has only
+  organisations it appeared in. One that registered while its owner's
+  enrolling was held, because a CLI token that may have had join material out
+  was ended (`SixnetAccounts.Cli.Tokens`), is removed in the same
+  transaction, and the mail says so. One missing from an organisation has only
   lost that address. It is marked removed when it is in none of its owner's
   organisations, read afresh, or when our own removal of it was delivered
   (`SixnetAccounts.Control.Lanes`).
@@ -37,11 +40,14 @@ defmodule SixnetAccounts.Control.Events do
   import SixnetAccounts.Control.Clock
 
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Control.Anchor
   alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.Client
+  alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Mailer
+  alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Membership
@@ -168,10 +174,13 @@ defmodule SixnetAccounts.Control.Events do
     orgs = named_orgs(events)
 
     with {:ok, lists} <- read_lists(orgs),
-         {:ok, gone} <- gone_everywhere(lists) do
-      case Repo.transact(fn -> write(events, from, token, lists, gone) end) do
+         {:ok, gone} <- gone_everywhere(lists),
+         {:ok, held} <- registered_while_held(lists) do
+      case Repo.transact(fn -> write(events, from, token, lists, gone, held) end) do
         {:ok, new_devices} ->
-          tell_owners(new_devices)
+          {removed, joined} = Enum.split_with(new_devices, &(&1.node_id in held))
+          tell_owners(joined, &Mailer.send_device_joined/2)
+          tell_owners(removed, &Mailer.send_device_removed_while_held/2)
           :ok
 
         # Another reader dealt with this page, or the cursor was set back.
@@ -296,7 +305,57 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
-  defp write(events, from, token, lists, gone) do
+  # Devices not seen before whose owner's enrolling was held when they
+  # registered: a CLI token had ended, and join material it asked for may have
+  # been what they joined with. When a device registered is read from the
+  # control API's node itself (`SixnetAccounts.Cli.Devices.registered_at/1`),
+  # never from when an event about it happened, which can be after the hold.
+  defp registered_while_held(lists) do
+    nodes =
+      for {org_id, nodes} <- lists, node <- Map.values(nodes), uniq: true, do: {org_id, node}
+
+    ids = Enum.map(nodes, fn {_org, node} -> node.node_id end)
+    seen = Repo.all(from(d in Device, where: d.node_id in ^ids, select: d.node_id))
+
+    holds =
+      Repo.all(
+        from(a in Account,
+          where: a.id in ^Enum.map(nodes, fn {_org, node} -> node.owner end),
+          where: not is_nil(a.enrolment_hold_from) and not is_nil(a.enrolment_hold_until),
+          select: {a.id, {a.enrolment_hold_from, a.enrolment_hold_until}}
+        )
+      )
+      |> Map.new()
+
+    nodes
+    |> Enum.uniq_by(fn {_org, node} -> node.node_id end)
+    |> Enum.filter(fn {_org, node} ->
+      node.node_id not in seen and Map.has_key?(holds, node.owner)
+    end)
+    |> Enum.reduce_while({:ok, []}, fn {org_id, node}, {:ok, held} ->
+      case Devices.read_node(org_id, node.node_id) do
+        {:ok, read} ->
+          if within?(Devices.registered_at(read), holds[node.owner]),
+            do: {:cont, {:ok, [node.node_id | held]}},
+            else: {:cont, {:ok, held}}
+
+        # Gone already: there is nothing to remove.
+        {:error, :not_found} ->
+          {:cont, {:ok, held}}
+
+        {:error, :unknown} ->
+          {:halt, :unknown}
+      end
+    end)
+  end
+
+  defp within?({:ok, at}, {from, until}),
+    do: DateTime.compare(at, from) != :lt and DateTime.compare(at, until) != :gt
+
+  # A node whose time cannot be read is treated as registered in the window.
+  defp within?(:error, _hold), do: true
+
+  defp write(events, from, token, lists, gone, held) do
     ours =
       from(s in State,
         where: s.id == 1 and s.cursor == ^from and s.consumer_token == ^token,
@@ -313,8 +372,11 @@ defmodule SixnetAccounts.Control.Events do
         set: [removed_at: now, updated_at: now]
       )
 
+      new = Enum.uniq_by(new, & &1.node_id)
+      for device <- new, device.node_id in held, do: remove_held(device)
+
       if events != [], do: Anchor.keep(List.last(events))
-      {:ok, Enum.uniq_by(new, & &1.node_id)}
+      {:ok, new}
     else
       {:error, :moved}
     end
@@ -381,7 +443,16 @@ defmodule SixnetAccounts.Control.Events do
     Enum.filter(nodes, &(&1.owner in known))
   end
 
-  defp tell_owners(devices) do
+  # Revoked in every network, from the owner's personal organisation's lane.
+  defp remove_held(%{node_id: node_id, account_id: owner}) do
+    personal = Orgs.personal(%Account{id: owner})
+    device = %Device{node_id: node_id, account_id: owner}
+    Commands.remove_device(personal, device, nil)
+  end
+
+  defp tell_owners([], _mail), do: :ok
+
+  defp tell_owners(devices, mail) do
     owners =
       Repo.all(
         from(a in Account,
@@ -392,7 +463,7 @@ defmodule SixnetAccounts.Control.Events do
       |> Map.new()
 
     for device <- devices, email = owners[device.account_id] do
-      Mailer.send_device_joined(email, device.name)
+      mail.(email, device.name)
     end
 
     :ok

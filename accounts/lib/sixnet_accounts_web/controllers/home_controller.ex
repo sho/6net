@@ -1,8 +1,9 @@
 defmodule SixnetAccountsWeb.HomeController do
-  @moduledoc "The first page after signing in: the person's organisations."
+  @moduledoc "The first page after signing in: the person's organisations and devices."
 
   use SixnetAccountsWeb, :controller
 
+  alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Orgs
 
   def show(conn, _params) do
@@ -18,7 +19,8 @@ defmodule SixnetAccountsWeb.HomeController do
       title: "Your network",
       org: org,
       status: Orgs.network_status(org),
-      shared: shared
+      shared: shared,
+      devices: Devices.list(account)
     )
   end
 end

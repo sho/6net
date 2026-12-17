@@ -8,5 +8,6 @@ defmodule SixnetAccounts.CleanupWorker do
     SixnetAccounts.RateLimit.prune()
     SixnetAccounts.Orgs.Invites.prune()
     SixnetAccounts.Accounts.prune()
+    SixnetAccounts.Cli.DeviceAuth.prune()
   end
 end

@@ -68,10 +68,30 @@
   <li>Signed in <%= time(session.authenticated_at) %> via <%= method_label(session.method) %><%= if session.id == @current do %> (this browser)<% end %></li>
 <% end %>
 </ul>
+
+<h2>CLI logins</h2>
+<%= if @cli_tokens == [] do %>
+<p class="dim">No CLI is signed in.</p>
+<% else %>
+<ul>
+<%= for token <- @cli_tokens do %>
+  <li>
+    <strong><%= token.device_label %></strong>
+    (signed in <%= time(token.inserted_at) %><%= if token.last_used_at do %>, last used <%= time(token.last_used_at) %><% end %><%= if is_nil(token.node_id) do %> · no device yet<% end %>)
+    <form class="inline" method="post" action="<%= ~p"/account/cli_tokens/#{token.id}/revoke" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">End</button>
+    </form>
+  </li>
+<% end %>
+</ul>
+<% end %>
+
 <form method="post" action="<%= ~p"/logout/everywhere" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <button type="submit">Sign out everywhere</button>
 </form>
+<p class="dim">Signing out everywhere ends every browser session and CLI login. Ending a CLI login, or signing out everywhere, leaves your devices connected: each has its own key. Remove a device from <a href="<%= ~p"/" %>">your devices</a>.</p>
 <h2>Delete your account</h2>
 <p><a href="<%= ~p"/account/delete" %>">Delete your account</a>. This cannot be undone.</p>
 <script src="<%= ~p"/passkeys.js" %>" defer></script>

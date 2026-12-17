@@ -8,8 +8,10 @@ It is designed in
 What is here: signing in by mail, with GitHub or with a passkey, sessions, a
 personal organisation for each account, shared organisations with their
 members, owners and invitations, deleting an account, the delivery of commands
-to the control API, and the reader of its events. Devices and the command line
-come after it. It has not been deployed.
+to the control API, and the reader of its events. And the command line's side:
+`6net login` (OAuth device authorisation, approved at `/device`), CLI tokens,
+enrolling a device, and the device list with "Remove device" on the home page.
+Sharing a port comes after it. It has not been deployed.
 
 It is an application of its own. It shares no code and no database with
 `control/`, and reaches it only over `/api/v1`, as one tenant. A test
@@ -42,6 +44,17 @@ a tenant there. They create networks and people in it.
 One of them, `test/contract/orgs_contract_test.exs`, has two people share an
 organisation while the first answer to every changing call is lost on its way
 back, and checks that the control API matches afterwards.
+
+The integration test (`test/e2e`, the design's section 5) needs no control API
+of yours. This builds `control/` from this checkout as a release, runs it with
+a database of its own beside a stand-in for the head, runs the test and then
+the contract tests against it, and throws it all away:
+
+    test/e2e/run
+
+It needs `psql`, `openssl`, `curl` and `python3`, and a Postgres server that
+`postgres`/`postgres` can use on `localhost` (or `PGHOST`, `PGUSER`,
+`PGPASSWORD`).
 
 ## Running a release
 

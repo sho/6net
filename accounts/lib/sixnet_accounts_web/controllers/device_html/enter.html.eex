@@ -1,0 +1,11 @@
+<h1>Approve a 6net login</h1>
+<p>Enter the code your terminal shows.</p>
+<%= if @problem do %>
+<p class="problem" role="alert"><%= @problem %></p>
+<% end %>
+<form method="post" action="<%= ~p"/device" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="user_code">Code</label>
+  <input id="user_code" name="user_code" type="text" value="<%= @code %>" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="BCDF-GHJK" required>
+  <button type="submit">Continue</button>
+</form>

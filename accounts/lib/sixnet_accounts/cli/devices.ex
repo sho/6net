@@ -1,0 +1,381 @@
+defmodule SixnetAccounts.Cli.Devices do
+  @moduledoc """
+  A person's devices: listing them, binding a CLI token to the one it
+  enrolled, and removing one.
+
+  A device belongs to its person. Only they can remove it, from the web or
+  from the device itself, and removing it revokes it in every network at once
+  (`DELETE /networks/N/nodes/D`, in the personal organisation's lane). The
+  CLI token bound to it ends with it.
+
+  When a device was last seen is not kept here: the control API does not say
+  in its events, so a copy would go stale. It is read from the personal
+  network's node list when somebody asks, and left out if the control API
+  does not answer.
+
+  ## When a device registered
+
+  The control API gives a node its id, a UUIDv7, in the transaction that
+  registers it, so the id's time is when it registered, by the control API's
+  own clock. `registered_at/1` reads it from the node the control API lists,
+  and prefers a `registered_at` the control API may add to it later.
+  """
+
+  import Ecto.Query
+
+  alias SixnetAccounts.Accounts
+  alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.Enrolment
+  alias SixnetAccounts.Cli.Tokens
+  alias SixnetAccounts.Control.Answer
+  alias SixnetAccounts.Control.Client
+  alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Device
+  alias SixnetAccounts.Orgs.DeviceAddress
+  alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.Repo
+
+  @read_ms 5_000
+
+  ## Listing
+
+  @type listed :: %{
+          node_id: Ecto.UUID.t(),
+          name: String.t() | nil,
+          first_seen_at: DateTime.t(),
+          removing: boolean(),
+          last_seen_at: String.t() | nil,
+          addresses: [
+            %{org_id: Ecto.UUID.t(), slug: String.t(), name: String.t(), address: String.t()}
+          ]
+        }
+
+  @doc """
+  The account's devices, the first seen first, each with its address in each
+  organisation and when the control API last saw it. `last_seen: false`
+  leaves out the call that asks.
+  """
+  @spec list(Account.t(), keyword()) :: [listed()]
+  def list(%Account{id: id} = account, opts \\ []) do
+    devices =
+      Repo.all(
+        from(d in Device,
+          where: d.account_id == ^id and is_nil(d.removed_at),
+          order_by: [d.first_seen_at, d.node_id]
+        )
+      )
+
+    ids = Enum.map(devices, & &1.node_id)
+
+    addresses =
+      Repo.all(
+        from(a in DeviceAddress,
+          join: o in Org,
+          on: o.id == a.org_id,
+          where: a.node_id in ^ids and is_nil(o.closed_at),
+          order_by: [desc: o.personal, asc: o.name, asc: o.id],
+          select: {a.node_id, %{org_id: o.id, slug: o.slug, name: o.name, address: a.address}}
+        )
+      )
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    removing = MapSet.new(removing(id))
+
+    seen =
+      if devices != [] and Keyword.get(opts, :last_seen, true), do: last_seen(account), else: %{}
+
+    for device <- devices do
+      %{
+        node_id: device.node_id,
+        name: device.name,
+        first_seen_at: device.first_seen_at,
+        removing: device.node_id in removing,
+        last_seen_at: seen[device.node_id],
+        addresses: Map.get(addresses, device.node_id, [])
+      }
+    end
+  end
+
+  defp removing(account_id) do
+    Repo.all(
+      from(c in Command,
+        where: c.account_id == ^account_id and c.kind == :remove_device,
+        where: c.state in ^Command.unfinished(),
+        select: fragment("?->>'node_id'", c.body)
+      )
+    )
+  end
+
+  # Every device of a person's is in their personal network.
+  defp last_seen(account) do
+    personal = Orgs.personal(account)
+
+    with %Org{prefix: prefix} when is_binary(prefix) <- personal,
+         {:ok, %Answer{status: 200, body: %{"nodes" => nodes}}} when is_list(nodes) <-
+           Client.call(%{method: :get, path: "/networks/#{personal.id}/nodes"},
+             timeout_ms: @read_ms
+           ) do
+      for %{"node_id" => node, "presence" => %{"last_seen_at" => at}} <- nodes,
+          is_binary(node) and is_binary(at),
+          into: %{},
+          do: {node, at}
+    else
+      _no_answer -> %{}
+    end
+  end
+
+  ## Reading one node
+
+  @doc """
+  One node of a network, as the control API has it now:
+  `{:error, :not_found}` when it is not there, and `{:error, :unknown}` when
+  the control API did not answer.
+  """
+  @spec read_node(Ecto.UUID.t(), Ecto.UUID.t()) ::
+          {:ok, map()} | {:error, :not_found | :unknown}
+  def read_node(org_id, node_id) do
+    case Client.call(%{method: :get, path: "/networks/#{org_id}/nodes/#{node_id}"},
+           timeout_ms: @read_ms
+         ) do
+      {:ok, %Answer{status: 200, body: %{"node_id" => ^node_id} = node}} -> {:ok, node}
+      {:ok, %Answer{status: 404, error: "not_found"}} -> {:error, :not_found}
+      _other -> {:error, :unknown}
+    end
+  end
+
+  @doc """
+  When a node registered, by the control API's clock: its `registered_at`,
+  or else the time in its id, which the control API makes as it registers it.
+  """
+  @spec registered_at(map()) :: {:ok, DateTime.t()} | :error
+  def registered_at(%{"registered_at" => at}) when is_binary(at) do
+    case DateTime.from_iso8601(at) do
+      {:ok, at, _offset} -> {:ok, at}
+      _other -> :error
+    end
+  end
+
+  def registered_at(%{"node_id" => id}), do: uuid_time(id)
+  def registered_at(_other), do: :error
+
+  @doc "The time in a UUIDv7, to the millisecond."
+  @spec uuid_time(term()) :: {:ok, DateTime.t()} | :error
+  def uuid_time(id) do
+    case Ecto.UUID.dump(id) do
+      {:ok, <<ms::48, 7::4, _rest::bits>>} -> {:ok, DateTime.from_unix!(ms, :millisecond)}
+      _other -> :error
+    end
+  end
+
+  defp owner(%{"owner" => %{"kind" => "user", "id" => id}}), do: id
+  defp owner(_node), do: nil
+
+  ## Binding a token
+
+  @doc """
+  Binds the token to the device it enrolled, once. The personal network's
+  node must be owned by the account, bound to no other live token, and have
+  registered after this token's first enrolment began.
+  """
+  @spec bind(Account.t(), CliToken.t(), term()) ::
+          {:ok, :bound | :already_bound}
+          | {:error,
+             :invalid_node
+             | :already_joined
+             | :not_enrolled
+             | :not_found
+             | :unknown
+             | :too_early
+             | :bound_elsewhere
+             | :token_ended
+             | :account_closed}
+  def bind(%Account{} = account, %CliToken{} = token, node_id) do
+    with {:ok, node_id} <- cast(node_id),
+         :ok <- unbound(token, node_id),
+         {:ok, enrolled_at} <- enrolled_at(token),
+         {:ok, node} <- read_node(Orgs.personal(account).id, node_id),
+         true <- owner(node) == account.id || {:error, :not_found},
+         {:ok, registered} <- registered_at(node) |> or_error(:unknown),
+         true <- DateTime.compare(registered, enrolled_at) != :lt || {:error, :too_early} do
+      write_binding(account, token, node_id)
+    else
+      {:already_bound, _node} -> {:ok, :already_bound}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp cast(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> {:ok, id}
+      :error -> {:error, :invalid_node}
+    end
+  end
+
+  defp or_error(:error, reason), do: {:error, reason}
+  defp or_error(ok, _reason), do: ok
+
+  defp unbound(%CliToken{node_id: nil}, _node_id), do: :ok
+  defp unbound(%CliToken{node_id: node_id}, node_id), do: {:already_bound, node_id}
+  defp unbound(%CliToken{}, _other), do: {:error, :already_joined}
+
+  # When this token's first enrolment that was given a key began.
+  defp enrolled_at(token) do
+    case Repo.one(
+           from(e in Enrolment,
+             where: e.cli_token_id == ^token.id and not is_nil(e.minted_at),
+             select: min(e.started_at)
+           )
+         ) do
+      nil -> {:error, :not_enrolled}
+      at -> {:ok, at}
+    end
+  end
+
+  defp write_binding(account, token, node_id) do
+    Repo.transact(fn ->
+      with {:ok, _account} <- Accounts.lock_active(account.id),
+           {:ok, token} <- Tokens.lock_live(token.id),
+           :ok <- unbound(token, node_id) |> already(),
+           :ok <- lock_device(node_id),
+           :ok <- free(node_id) do
+        Repo.update_all(from(t in CliToken, where: t.id == ^token.id), set: [node_id: node_id])
+        {:ok, :bound}
+      end
+    end)
+  rescue
+    # Another token was bound to it at the same moment.
+    error in Postgrex.Error ->
+      if error.postgres[:code] == :unique_violation,
+        do: {:error, :bound_elsewhere},
+        else: reraise(error, __STACKTRACE__)
+  end
+
+  defp already({:already_bound, _node}), do: {:error, :already_joined}
+  defp already(other), do: other
+
+  # One binding to a device at a time, until this transaction ends. Without
+  # it, two tokens binding the same device at once could each find it free,
+  # and the second's revoking of tokens that ended by themselves would, on
+  # reading the first's committed row again, revoke the first.
+  defp lock_device(node_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "cli binding:" <> node_id
+    ])
+
+    :ok
+  end
+
+  # A token that ended by itself still names the device until it is revoked.
+  # Only those are revoked here: a live one keeps it.
+  defp free(node_id) do
+    if Repo.exists?(from(t in Tokens.live(), where: t.node_id == ^node_id)) do
+      {:error, :bound_elsewhere}
+    else
+      live = from(t in Tokens.live(), where: t.node_id == ^node_id, select: t.id)
+
+      Repo.update_all(
+        from(t in CliToken,
+          where: t.node_id == ^node_id and is_nil(t.revoked_at) and t.id not in subquery(live)
+        ),
+        set: [revoked_at: DateTime.utc_now()]
+      )
+
+      :ok
+    end
+  end
+
+  ## Removing
+
+  @doc """
+  Removes one of the account's devices, from the web: it is revoked in every
+  network, and the token bound to it ends. Returns the lane to deliver.
+  """
+  @spec remove(Account.t(), term()) ::
+          {:ok, Ecto.UUID.t()} | {:error, :not_found | :account_closed}
+  def remove(%Account{id: account_id}, node_id) do
+    with {:ok, node_id} <- cast(node_id) |> or_not_found() do
+      Repo.transact(fn ->
+        with {:ok, account} <- lock_for_removal(account_id),
+             %Device{} = device <-
+               Repo.one(
+                 from(d in Device,
+                   where:
+                     d.node_id == ^node_id and d.account_id == ^account_id and
+                       is_nil(d.removed_at)
+                 )
+               ) || {:error, :not_found} do
+          revoke(account, device)
+        end
+      end)
+    end
+  end
+
+  defp or_not_found({:error, :invalid_node}), do: {:error, :not_found}
+  defp or_not_found(ok), do: ok
+
+  @doc """
+  Removes the token's own device, and ends the token: `6net logout`. A token
+  bound to no device is only ended.
+  """
+  @spec remove_own(Account.t(), CliToken.t()) ::
+          {:ok, Ecto.UUID.t() | nil} | {:error, :token_ended | :account_closed}
+  def remove_own(%Account{id: account_id}, %CliToken{} = token) do
+    Repo.transact(fn ->
+      with {:ok, account} <- lock_for_removal(account_id),
+           {:ok, token} <- Tokens.lock_live(token.id) do
+        case token.node_id do
+          nil ->
+            Tokens.end_token(token, DateTime.utc_now())
+            {:ok, nil}
+
+          node_id ->
+            device =
+              Repo.get(Device, node_id) || %Device{node_id: node_id, account_id: account_id}
+
+            revoke(account, device)
+        end
+      end
+    end)
+  end
+
+  # The account's row as an ending of a token takes it, and active.
+  defp lock_for_removal(account_id) do
+    Tokens.lock_account(account_id)
+
+    case Repo.get!(Account, account_id) do
+      %Account{state: :active} = account -> {:ok, account}
+      _closing -> {:error, :account_closed}
+    end
+  end
+
+  defp revoke(account, device) do
+    personal = Orgs.personal(account)
+    now = DateTime.utc_now()
+
+    unfinished? =
+      Repo.exists?(
+        from(c in Command,
+          where: c.lane == ^personal.id and c.kind == :remove_device,
+          where: c.state in ^Command.unfinished(),
+          where: fragment("?->>'node_id'", c.body) == ^device.node_id
+        )
+      )
+
+    if not unfinished?, do: Commands.remove_device(personal, device, Commands.actor(account))
+
+    for token <-
+          Repo.all(
+            from(t in CliToken,
+              where: t.node_id == ^device.node_id and is_nil(t.revoked_at),
+              lock: "FOR UPDATE"
+            )
+          ) do
+      Tokens.end_token(token, now)
+    end
+
+    {:ok, personal.id}
+  end
+end

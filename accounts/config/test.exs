@@ -21,6 +21,9 @@ config :phoenix, sort_verified_routes_query_params: true
 
 config :sixnet_accounts, Oban, testing: :manual
 
+# How long an enrolment waits for the person's lanes: ten seconds in use.
+config :sixnet_accounts, SixnetAccounts.Cli.Enrolling, settle_ms: 1_000
+
 config :sixnet_accounts, SixnetAccounts.Control,
   request_wait_ms: 3_000,
   check_at_start: false,

@@ -18,6 +18,8 @@ defmodule SixnetAccounts.Accounts do
   alias SixnetAccounts.Accounts.OAuthState
   alias SixnetAccounts.Accounts.Session
   alias SixnetAccounts.Accounts.WebauthnChallenge
+  alias SixnetAccounts.Cli.DeviceAuth
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Email
   alias SixnetAccounts.Mailer
   alias SixnetAccounts.Orgs
@@ -342,10 +344,23 @@ defmodule SixnetAccounts.Accounts do
   @spec sign_out(Session.t()) :: :ok
   def sign_out(%Session{id: id}), do: revoke(from(s in Session, where: s.id == ^id))
 
-  @doc "Ends every session the account has."
+  @doc """
+  Ends every session the account has, every CLI token, and every CLI login
+  waiting for approval or pickup. Devices stay connected: each has its own
+  credential from the control API. A token whose join material may still work
+  holds the account's enrolling until it expires (`SixnetAccounts.Cli.Tokens`).
+  """
   @spec sign_out_everywhere(Account.t()) :: :ok
-  def sign_out_everywhere(%Account{id: id}),
-    do: revoke(from(s in Session, where: s.account_id == ^id))
+  def sign_out_everywhere(%Account{id: id}) do
+    {:ok, :ok} =
+      Repo.transact(fn ->
+        Tokens.revoke_all(id)
+        DeviceAuth.deny_all(id)
+        {:ok, revoke(from(s in Session, where: s.account_id == ^id))}
+      end)
+
+    :ok
+  end
 
   @doc false
   @spec revoke_sessions_by_method(Account.t(), String.t()) :: :ok
