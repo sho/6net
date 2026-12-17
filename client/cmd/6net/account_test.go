@@ -21,6 +21,7 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
+	"golang.org/x/sys/unix"
 )
 
 func testCA(t *testing.T) string {
@@ -662,6 +663,531 @@ func TestCLILogoutSafetyContract(t *testing.T) {
 		}
 		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
 			t.Fatalf("auth still present: %v", err)
+		}
+	})
+
+	t.Run("B1 path A: foreign node.json with unbound token keeps node and tailscale on removed null", func(t *testing.T) {
+		var method, path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			method, path = r.Method, r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"removed": nil, "in_force": true})
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		nodeStore := &state.Store{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_foreign_unbound"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeStore.SaveNode(state.Node{NodeID: "foreign-node-1", NodeCredential: "foreign_cred"}); err != nil {
+			t.Fatal(err)
+		}
+		tsSentinel := filepath.Join(stateDir, state.TSNetDir, "tailscaled.state")
+		if err := os.MkdirAll(filepath.Dir(tsSentinel), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tsSentinel, []byte("keep-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		uninstallCalled := false
+		deps := accountDeps{
+			ServiceInstalled: func(sixnet.Service) bool { return true },
+			UninstallService: func(context.Context, sixnet.Service) error {
+				uninstallCalled = true
+				return nil
+			},
+		}
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+		if code != 0 {
+			t.Fatalf("logout failed %d: %s", code, stderr.String())
+		}
+		if method != http.MethodDelete || path != "/cli/v1/device" {
+			t.Fatalf("called %s %s, want DELETE /cli/v1/device", method, path)
+		}
+		if uninstallCalled {
+			t.Fatal("svc.Uninstall must NOT be called when server returned removed: null")
+		}
+		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
+			t.Fatalf("CLI token should be cleared, got: %v", err)
+		}
+		gotNode, err := nodeStore.LoadNode()
+		if err != nil || gotNode.NodeID != "foreign-node-1" {
+			t.Fatalf("foreign node.json must survive, got (%+v, %v)", gotNode, err)
+		}
+		if _, err := os.Stat(tsSentinel); err != nil {
+			t.Fatalf("tailscale/ state must survive: %v", err)
+		}
+		if strings.Contains(out.String(), "This device has been removed") {
+			t.Fatalf("misleading removal message: %q", out.String())
+		}
+		if !strings.Contains(out.String(), "was not removed") {
+			t.Fatalf("expected message stating device was not removed, got: %q", out.String())
+		}
+	})
+
+	t.Run("B1 path B: failed bind after Join+Exchange then logout keeps node.json and tailscale intact", func(t *testing.T) {
+		caPEM := testCA(t)
+		now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+		const joinedNodeID = "01950000-0000-7000-8000-0000000000bb"
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method + " " + r.URL.Path {
+			case "POST /oauth/device_authorization":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"device_code":      "dc_bindfail",
+					"user_code":        "BCDF-GHJK",
+					"verification_uri": srv.URL + "/device",
+					"expires_in":       600,
+					"interval":         1,
+				})
+			case "POST /oauth/token":
+				_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "6nc_bindfail_tok", "token_type": "Bearer"})
+			case "POST /cli/v1/devices":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version": 1,
+					"enrollment": map[string]any{
+						"enrollment_id": "enr-bf",
+						"preauth_key":   "pk-bf",
+						"nonce":         "nn-bf",
+						"head_url":      "https://head.example",
+						"expires_at":    now.Add(10 * time.Minute).Format(time.RFC3339),
+						"gateway_addr":  "fd06:6e7:0:1::1",
+						"gateway_port":  443,
+						"gateway_ca":    caPEM,
+					},
+					"networks": []any{},
+				})
+			case "PUT /cli/v1/device":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "DELETE /cli/v1/device":
+				// Token was never bound on the server, so DELETE ends token only and returns removed: null.
+				_ = json.NewEncoder(w).Encode(map[string]any{"removed": nil, "in_force": true})
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		tsSentinel := filepath.Join(stateDir, state.TSNetDir, "tsnet.state")
+		loginDeps := accountDeps{
+			Now:   func() time.Time { return now },
+			Sleep: func(context.Context, time.Duration) error { return nil },
+			JoinAndExchange: func(_ context.Context, env enroll.Env, store *state.Store) (state.Node, error) {
+				if err := os.MkdirAll(filepath.Dir(tsSentinel), 0o700); err != nil {
+					return state.Node{}, err
+				}
+				if err := os.WriteFile(tsSentinel, []byte("tsnet-key"), 0o600); err != nil {
+					return state.Node{}, err
+				}
+				node := state.Node{
+					NodeID:         joinedNodeID,
+					NodeCredential: "cred-bf",
+					LastRevision:   state.NoRevision,
+					HeadURL:        env.HeadURL,
+					Hostname:       env.Hostname,
+				}
+				if err := store.SaveNode(node); err != nil {
+					return state.Node{}, err
+				}
+				return node, nil
+			},
+			Hostname: func() (string, error) { return "box", nil },
+		}
+
+		var out, stderr bytes.Buffer
+		if code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", stateDir, "--accounts-origin", srv.URL}, nil, &out, &stderr, sixnet.Service.CheckOwner, loginDeps); code == 0 {
+			t.Fatal("expected login to fail when PUT /cli/v1/device fails")
+		}
+
+		uninstallCalled := false
+		logoutDeps := accountDeps{
+			ServiceInstalled: func(sixnet.Service) bool { return true },
+			UninstallService: func(context.Context, sixnet.Service) error {
+				uninstallCalled = true
+				return nil
+			},
+		}
+		out.Reset()
+		stderr.Reset()
+		if code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, logoutDeps); code != 0 {
+			t.Fatalf("logout failed %d: %s", code, stderr.String())
+		}
+		if uninstallCalled {
+			t.Fatal("svc.Uninstall must not run when bind failed and server returned removed: null")
+		}
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		nodeStore := &state.Store{Dir: stateDir}
+		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
+			t.Fatalf("CLI token should be cleared, got: %v", err)
+		}
+		gotNode, err := nodeStore.LoadNode()
+		if err != nil || gotNode.NodeID != joinedNodeID {
+			t.Fatalf("node.json must remain intact after unbound logout, got (%+v, %v)", gotNode, err)
+		}
+		if _, err := os.Stat(tsSentinel); err != nil {
+			t.Fatalf("tailscale/ state must remain intact: %v", err)
+		}
+	})
+
+	t.Run("B1 mismatched removed node ID keeps local node.json and does not uninstall service", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"removed": "different-node-id", "in_force": true})
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		nodeStore := &state.Store{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_mis", NodeID: "different-node-id"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeStore.SaveNode(state.Node{NodeID: "local-node-id", NodeCredential: "local_cred"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(stateDir, state.TSNetDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		uninstallCalled := false
+		deps := accountDeps{
+			ServiceInstalled: func(sixnet.Service) bool { return true },
+			UninstallService: func(context.Context, sixnet.Service) error {
+				uninstallCalled = true
+				return nil
+			},
+		}
+		var out, stderr bytes.Buffer
+		if code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps); code != 0 {
+			t.Fatalf("logout failed %d: %s", code, stderr.String())
+		}
+		if uninstallCalled {
+			t.Fatal("svc.Uninstall must not run when removed node ID does not match local node.json")
+		}
+		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
+			t.Fatalf("CLI token should be cleared, got: %v", err)
+		}
+		if got, err := nodeStore.LoadNode(); err != nil || got.NodeID != "local-node-id" {
+			t.Fatalf("local node.json must remain intact, got (%+v, %v)", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, state.TSNetDir)); err != nil {
+			t.Fatalf("tailscale/ must remain intact: %v", err)
+		}
+	})
+}
+
+func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
+	t.Run("does not uninstall when no saved login exists", func(t *testing.T) {
+		for _, withStandaloneNode := range []bool{false, true} {
+			stateDir := t.TempDir()
+			if withStandaloneNode {
+				nodeStore := &state.Store{Dir: stateDir}
+				if err := nodeStore.SaveNode(state.Node{NodeID: "standalone-1", NodeCredential: "cred"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			uninstallCalled := false
+			deps := accountDeps{
+				ServiceInstalled: func(sixnet.Service) bool { return true },
+				UninstallService: func(context.Context, sixnet.Service) error {
+					uninstallCalled = true
+					return nil
+				},
+			}
+			var out, stderr bytes.Buffer
+			code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+			if withStandaloneNode && code == 0 {
+				t.Fatal("expected non-zero exit when standalone node exists without account login")
+			}
+			if !withStandaloneNode && code != 0 {
+				t.Fatalf("expected 0 when already logged out, got %d: %s", code, stderr.String())
+			}
+			if uninstallCalled {
+				t.Fatalf("svc.Uninstall was called with no saved login (standalone=%v)", withStandaloneNode)
+			}
+		}
+	})
+
+	t.Run("does not uninstall when --accounts-origin is invalid or mismatches saved origin", func(t *testing.T) {
+		serverHit := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serverHit = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_tok", NodeID: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		nodeStore := &state.Store{Dir: stateDir}
+		if err := nodeStore.SaveNode(state.Node{NodeID: "n1", NodeCredential: "cred"}); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, badOrigin := range []string{"http://not-loopback.example", "https://wrong-origin.example"} {
+			uninstallCalled := false
+			deps := accountDeps{
+				ServiceInstalled: func(sixnet.Service) bool { return true },
+				UninstallService: func(context.Context, sixnet.Service) error {
+					uninstallCalled = true
+					return nil
+				},
+			}
+			var out, stderr bytes.Buffer
+			code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir, "--accounts-origin", badOrigin}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+			if code != exitcodes.Usage {
+				t.Fatalf("origin %q: exit = %d, want Usage (%d); stderr=%s", badOrigin, code, exitcodes.Usage, stderr.String())
+			}
+			if uninstallCalled {
+				t.Fatalf("origin %q: svc.Uninstall was called despite invalid/mismatched origin", badOrigin)
+			}
+			if serverHit {
+				t.Fatalf("origin %q: server was contacted despite invalid/mismatched origin", badOrigin)
+			}
+		}
+	})
+
+	t.Run("does not uninstall when server DELETE fails (500 or 401)", func(t *testing.T) {
+		for _, status := range []int{http.StatusInternalServerError, http.StatusUnauthorized} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				if status == http.StatusUnauthorized {
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+				}
+			}))
+			stateDir := t.TempDir()
+			authStore := &accountscli.AuthStore{Dir: stateDir}
+			nodeStore := &state.Store{Dir: stateDir}
+			if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_fail", NodeID: "n1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := nodeStore.SaveNode(state.Node{NodeID: "n1", NodeCredential: "cred"}); err != nil {
+				t.Fatal(err)
+			}
+
+			uninstallCalled := false
+			deps := accountDeps{
+				ServiceInstalled: func(sixnet.Service) bool { return true },
+				UninstallService: func(context.Context, sixnet.Service) error {
+					uninstallCalled = true
+					return nil
+				},
+			}
+			var out, stderr bytes.Buffer
+			code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+			srv.Close()
+			if code == 0 {
+				t.Fatalf("status %d: expected non-zero exit", status)
+			}
+			if uninstallCalled {
+				t.Fatalf("status %d: svc.Uninstall must not be called when server DELETE fails", status)
+			}
+		}
+	})
+
+	t.Run("does not uninstall when ending an unbound token with no local node", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodDelete || r.URL.Path != "/cli/v1/token" {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_only_tok"}); err != nil {
+			t.Fatal(err)
+		}
+
+		uninstallCalled := false
+		deps := accountDeps{
+			ServiceInstalled: func(sixnet.Service) bool { return true },
+			UninstallService: func(context.Context, sixnet.Service) error {
+				uninstallCalled = true
+				return nil
+			},
+		}
+		var out, stderr bytes.Buffer
+		if code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps); code != 0 {
+			t.Fatalf("logout failed %d: %s", code, stderr.String())
+		}
+		if uninstallCalled {
+			t.Fatal("svc.Uninstall must not be called for unbound token logout")
+		}
+	})
+
+	t.Run("uninstalls strictly AFTER DELETE /cli/v1/device confirms matching local node ID", func(t *testing.T) {
+		stateDir := t.TempDir()
+		authStore := &accountscli.AuthStore{Dir: stateDir}
+		nodeStore := &state.Store{Dir: stateDir}
+		if err := authStore.Save(accountscli.Credentials{Origin: "https://placeholder.example", Token: "6nc_del", NodeID: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeStore.SaveNode(state.Node{NodeID: "n1", NodeCredential: "node_cred"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(stateDir, state.TSNetDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold an exclusive flock simulating a running daemon; UninstallService
+		// releases it, proving logout contacts the server and uninstalls BEFORE
+		// acquiring exclusiveStateDir.
+		daemonLock, err := os.OpenFile(stateDir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer daemonLock.Close()
+		if err := unix.Flock(int(daemonLock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		var events []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			events = append(events, "server:"+r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"removed": "n1", "in_force": true})
+		}))
+		defer srv.Close()
+
+		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_del", NodeID: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+
+		deps := accountDeps{
+			ServiceInstalled: func(sixnet.Service) bool { return true },
+			UninstallService: func(context.Context, sixnet.Service) error {
+				mu.Lock()
+				events = append(events, "svc:uninstall")
+				mu.Unlock()
+				// Node state must still exist when UninstallService runs (cleanup happens after).
+				if _, err := nodeStore.LoadNode(); err != nil {
+					t.Errorf("node.json was cleared before svc.Uninstall: %v", err)
+				}
+				return daemonLock.Close()
+			},
+		}
+
+		var out, stderr bytes.Buffer
+		if code := runWithDeps(t.Context(), []string{"logout", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps); code != 0 {
+			t.Fatalf("logout failed %d: %s", code, stderr.String())
+		}
+
+		want := []string{"server:DELETE /cli/v1/device", "svc:uninstall"}
+		if len(events) != len(want) || events[0] != want[0] || events[1] != want[1] {
+			t.Fatalf("event order = %v, want %v", events, want)
+		}
+		if _, err := authStore.Load(); !errors.Is(err, accountscli.ErrNotLoggedIn) {
+			t.Fatalf("auth still present: %v", err)
+		}
+		if nodeStore.HoldsMachine() {
+			t.Fatal("node state still present after confirmed removal")
+		}
+	})
+}
+
+func TestCLILoginRefusesLeftoverStateAndCategoryCLabel(t *testing.T) {
+	t.Run("refuses leftover tailscale/ directory before starting OAuth", func(t *testing.T) {
+		serverHit := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serverHit = true
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(stateDir, state.TSNetDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		joinCalled := false
+		deps := accountDeps{
+			JoinAndExchange: func(context.Context, enroll.Env, *state.Store) (state.Node, error) {
+				joinCalled = true
+				return state.Node{}, nil
+			},
+			Hostname: func() (string, error) { return "box", nil },
+		}
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", stateDir, "--accounts-origin", srv.URL}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+		if code == 0 {
+			t.Fatal("expected login to refuse leftover tailscale/ directory")
+		}
+		if serverHit || joinCalled {
+			t.Fatalf("login must refuse before OAuth/Join (serverHit=%v, joinCalled=%v)", serverHit, joinCalled)
+		}
+		if !strings.Contains(stderr.String(), "leftover") {
+			t.Fatalf("expected clear recovery message in stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("refuses staged enrollment.json before starting OAuth", func(t *testing.T) {
+		serverHit := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serverHit = true
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		store := &state.Store{Dir: stateDir}
+		if err := store.SaveEnrollment(state.Enrollment{
+			EnrollmentID: "enr-staged",
+			PreauthKey:   "pk-staged",
+			Nonce:        "nn-staged",
+			HeadURL:      "https://head.example",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", stateDir, "--accounts-origin", srv.URL}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{
+			Hostname: func() (string, error) { return "box", nil },
+		})
+		if code == 0 {
+			t.Fatal("expected login to refuse staged enrollment.json")
+		}
+		if serverHit {
+			t.Fatal("login must refuse staged enrollment before contacting server")
+		}
+		if !strings.Contains(stderr.String(), "staged enrollment") {
+			t.Fatalf("expected staged enrollment recovery message, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("refuses device label containing Unicode format character U+200E", func(t *testing.T) {
+		serverHit := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serverHit = true
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", t.TempDir(), "--accounts-origin", srv.URL, "--label", "laptop\u200e1"}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code != exitcodes.Usage {
+			t.Fatalf("exit = %d, want Usage (%d); stderr=%s", code, exitcodes.Usage, stderr.String())
+		}
+		if serverHit {
+			t.Fatal("server should not be contacted for invalid device label")
 		}
 	})
 }

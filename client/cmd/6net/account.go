@@ -28,13 +28,29 @@ import (
 )
 
 type accountDeps struct {
-	HTTPClient      *http.Client
-	Now             func() time.Time
-	Sleep           func(context.Context, time.Duration) error
-	OpenBrowser     func(url string) error
-	JoinAndExchange func(ctx context.Context, env enroll.Env, store *state.Store) (state.Node, error)
-	IsTerminal      func(io.Reader) bool
-	Hostname        func() (string, error)
+	HTTPClient       *http.Client
+	Now              func() time.Time
+	Sleep            func(context.Context, time.Duration) error
+	OpenBrowser      func(url string) error
+	JoinAndExchange  func(ctx context.Context, env enroll.Env, store *state.Store) (state.Node, error)
+	IsTerminal       func(io.Reader) bool
+	Hostname         func() (string, error)
+	ServiceInstalled func(sixnet.Service) bool
+	UninstallService func(context.Context, sixnet.Service) error
+}
+
+func (d accountDeps) serviceInstalled(svc sixnet.Service) bool {
+	if d.ServiceInstalled != nil {
+		return d.ServiceInstalled(svc)
+	}
+	return svc.Installed()
+}
+
+func (d accountDeps) uninstallService(ctx context.Context, svc sixnet.Service) error {
+	if d.UninstallService != nil {
+		return d.UninstallService(ctx, svc)
+	}
+	return svc.Uninstall(ctx)
 }
 
 func defaultAccountDeps(stderr io.Writer) accountDeps {
@@ -43,8 +59,12 @@ func defaultAccountDeps(stderr io.Writer) accountDeps {
 		JoinAndExchange: func(ctx context.Context, env enroll.Env, store *state.Store) (state.Node, error) {
 			return defaultJoinAndExchange(ctx, env, store, stderr)
 		},
-		IsTerminal: isTerminalReader,
-		Hostname:   os.Hostname,
+		IsTerminal:       isTerminalReader,
+		Hostname:         os.Hostname,
+		ServiceInstalled: sixnet.Service.Installed,
+		UninstallService: func(ctx context.Context, svc sixnet.Service) error {
+			return svc.Uninstall(ctx)
+		},
 	}
 }
 
@@ -187,6 +207,15 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 		return err
 	}
 
+	// On a fresh login, refuse leftover tailscale/ or staged enrollment state
+	// under the exclusive state-dir lock before starting OAuth or enrolling,
+	// so an interrupted join cannot silently reuse a stale tsnet node key.
+	if existingNodeID == "" {
+		if err := exclusiveStateDir(p.StateDir, checkCleanFreshState); err != nil {
+			return err
+		}
+	}
+
 	client := newAccountsClient(baseOrigin, "", deps)
 	auth, err := client.StartDeviceAuth(ctx, deviceLabel, existingNodeID)
 	if err != nil {
@@ -256,6 +285,9 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 
 	var joinedNode state.Node
 	err = exclusiveStateDir(p.StateDir, func(store *state.Store) error {
+		if err := checkCleanFreshState(store); err != nil {
+			return err
+		}
 		env, err := enroll.EnvFromEnrollment(enrolResp.Enrollment, enroll.EnrollmentOptions{
 			Hostname: deviceLabel,
 			StateDir: store.Dir,
@@ -537,11 +569,33 @@ func cmdUnshare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag,
 	return nil
 }
 
+func checkCleanFreshState(store *state.Store) error {
+	if _, err := os.Lstat(filepath.Join(store.Dir, "enrollment.json")); err == nil {
+		return errors.New("state directory already holds a staged enrollment; run `6net serve` to finish joining or `6net leave` to discard it before running `6net login`")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(store.Dir, state.TSNetDir)); err == nil {
+		return errors.New("state directory contains leftover tailscale state from an incomplete join; clear the leftover state (or use a fresh --state-dir) before running `6net login`")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if store.HoldsMachine() {
+		return errors.New("state directory already contains leftover device state; run `6net leave` (or clear the leftover state) before running `6net login`")
+	}
+	return nil
+}
+
 func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, out, stderr io.Writer, deps accountDeps) error {
-	svc := sixnet.Service{Product: p, Output: stderr}
-	if svc.Installed() {
-		if err := svc.Uninstall(ctx); err != nil {
-			return err
+	// Validate any explicit origin override before loading state or touching
+	// any system service.
+	if explicit := strings.TrimSpace(accountsOriginFlag); explicit != "" {
+		if _, err := accountscli.ResolveOrigin(explicit, "", ""); err != nil {
+			return exitcodes.Wrap(exitcodes.Usage, err)
+		}
+	} else if envOrigin := strings.TrimSpace(os.Getenv(accountscli.EnvOrigin)); envOrigin != "" {
+		if _, err := accountscli.ResolveOrigin("", envOrigin, ""); err != nil {
+			return exitcodes.Wrap(exitcodes.Usage, err)
 		}
 	}
 
@@ -564,32 +618,22 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	if err != nil {
 		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
+
+	var localNodeID string
+	var hasLocalNode bool
+	switch node, err := nodeStore.LoadNode(); {
+	case err == nil:
+		localNodeID = node.NodeID
+		hasLocalNode = true
+	case state.IsNotEnrolled(err):
+	default:
+		return err
+	}
+
 	client := newAccountsClient(baseOrigin, creds.Token, deps)
-	joined := nodeStore.HoldsMachine() || creds.NodeID != ""
 
-	return exclusiveStateDir(p.StateDir, func(store *state.Store) error {
-		if joined {
-			resp, err := client.RemoveDevice(ctx)
-			if err != nil {
-				return fmt.Errorf("could not confirm device removal with accounts service; local credentials and device keys were kept: %w", err)
-			}
-			// Only remove local state after server confirmation.
-			if err := store.ClearIdentity(); err != nil {
-				return err
-			}
-			if err := store.ClearEnrollment(); err != nil {
-				return err
-			}
-			if err := authStore.Clear(); err != nil {
-				return err
-			}
-			fmt.Fprintln(out, "Logged out. This device has been removed from all organizations and local credentials were deleted.")
-			if !resp.InForce {
-				fmt.Fprintln(out, "Removal is taking effect.")
-			}
-			return nil
-		}
-
+	// Unbound CLI token with no local device identity: only end the token.
+	if !hasLocalNode && creds.NodeID == "" {
 		if err := client.EndToken(ctx); err != nil {
 			return fmt.Errorf("could not confirm logout with accounts service; local credentials were kept: %w", err)
 		}
@@ -598,7 +642,64 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		fmt.Fprintln(out, "Logged out. Local CLI token was deleted.")
 		return nil
-	})
+	}
+
+	// Confirm removal with the accounts service BEFORE uninstalling any system
+	// service or deleting local node keys.
+	resp, err := client.RemoveDevice(ctx)
+	if err != nil {
+		return fmt.Errorf("could not confirm device removal with accounts service; local credentials and device keys were kept: %w", err)
+	}
+
+	// Only uninstall the system service and clear local node state when the
+	// server explicitly confirms removal of THIS machine's local node ID.
+	if resp.Removed == "" || !hasLocalNode || resp.Removed != localNodeID {
+		if err := authStore.Clear(); err != nil {
+			return err
+		}
+		switch {
+		case resp.Removed == "" && hasLocalNode:
+			fmt.Fprintf(out, "Logged out. Local CLI token was deleted, but this device (%s) was not bound to the token and was not removed.\n", terminal.Text(localNodeID))
+		case resp.Removed == "":
+			fmt.Fprintln(out, "Logged out. Local CLI token was deleted; no device was removed.")
+		case hasLocalNode:
+			fmt.Fprintf(out, "Logged out. Local CLI token was deleted and account device %s was removed, but this machine's local device (%s) did not match and was kept.\n", terminal.Text(resp.Removed), terminal.Text(localNodeID))
+		default:
+			fmt.Fprintf(out, "Logged out. Account device %s was removed and local CLI token was deleted.\n", terminal.Text(resp.Removed))
+			if !resp.InForce {
+				fmt.Fprintln(out, "Removal is taking effect.")
+			}
+		}
+		return nil
+	}
+
+	svc := sixnet.Service{Product: p, Output: stderr}
+	if deps.serviceInstalled(svc) {
+		if err := deps.uninstallService(ctx, svc); err != nil {
+			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w", terminal.Text(resp.Removed), err)
+		}
+	}
+
+	if err := exclusiveStateDir(p.StateDir, func(store *state.Store) error {
+		if cur, loadErr := store.LoadNode(); loadErr == nil && cur.NodeID != resp.Removed {
+			return authStore.Clear()
+		}
+		if err := store.ClearIdentity(); err != nil {
+			return err
+		}
+		if err := store.ClearEnrollment(); err != nil {
+			return err
+		}
+		return authStore.Clear()
+	}); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(out, "Logged out. This device has been removed from all organizations and local credentials were deleted.")
+	if !resp.InForce {
+		fmt.Fprintln(out, "Removal is taking effect.")
+	}
+	return nil
 }
 
 func formatAccountName(a accountscli.AccountInfo) string {

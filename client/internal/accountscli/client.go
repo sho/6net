@@ -88,6 +88,8 @@ var knownErrorCodes = map[string]struct{}{
 	// Sharing endpoints
 	"invalid_port":       {},
 	"invalid_kind":       {},
+	"kind_not_allowed":   {},
+	"port_taken":         {},
 	"invalid_org":        {},
 	"not_bound":          {},
 	"not_joined":         {},
@@ -765,7 +767,7 @@ func (c *Client) EndToken(ctx context.Context) error {
 // --- Input Validation Helpers ---
 
 // ValidateLabel checks a device label against accounts/ rules (1..64 runes,
-// trimmed, valid UTF-8, no Unicode control characters).
+// trimmed, valid UTF-8, no Unicode category C characters).
 func ValidateLabel(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", errors.New("device label must be valid UTF-8")
@@ -776,8 +778,8 @@ func ValidateLabel(raw string) (string, error) {
 		return "", errors.New("device label must be between 1 and 64 characters")
 	}
 	for _, r := range label {
-		if unicode.IsControl(r) {
-			return "", errors.New("device label must not contain control characters")
+		if unicode.In(r, unicode.C) {
+			return "", errors.New("device label must not contain control or format characters")
 		}
 	}
 	return label, nil
@@ -786,7 +788,7 @@ func ValidateLabel(raw string) (string, error) {
 // SanitizeDefaultLabel cleans a hostname into a valid accounts/ device label.
 func SanitizeDefaultLabel(raw string) string {
 	clean := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.In(r, unicode.C) {
 			return -1
 		}
 		return r

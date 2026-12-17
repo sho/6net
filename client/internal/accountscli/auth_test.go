@@ -114,6 +114,44 @@ func TestAuthStoreRefusesLoosePermissionsAndSymlink(t *testing.T) {
 	}
 }
 
+func TestAuthStoreRefusesSymlinkedAccountsDir(t *testing.T) {
+	realTargetDir := t.TempDir()
+	if err := os.Chmod(realTargetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetAuth := filepath.Join(realTargetDir, authFileName)
+	if err := os.WriteFile(targetAuth, []byte(`{"origin":"https://account.6net.io","token":"6nc_symdir"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := t.TempDir()
+	store := &AuthStore{Dir: stateDir}
+	if err := os.Symlink(realTargetDir, store.DirPath()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Load(); err == nil {
+		t.Fatal("Load() accepted symlinked accounts/ directory")
+	}
+	if err := store.Save(Credentials{Origin: "https://account.6net.io", Token: "6nc_new_tok"}); err == nil {
+		t.Fatal("Save() accepted symlinked accounts/ directory")
+	}
+	// Verify Save() did not overwrite the target file through the symlink.
+	raw, err := os.ReadFile(targetAuth)
+	if err != nil {
+		t.Fatalf("target auth file missing: %v", err)
+	}
+	if strings.Contains(string(raw), "6nc_new_tok") {
+		t.Fatal("Save() wrote through symlinked accounts/ directory")
+	}
+	if err := store.Clear(); err == nil {
+		t.Fatal("Clear() accepted symlinked accounts/ directory")
+	}
+	if _, err := os.Stat(targetAuth); err != nil {
+		t.Fatalf("Clear() deleted target file through symlinked accounts/ directory: %v", err)
+	}
+}
+
 func TestCredentialsStringRedactsToken(t *testing.T) {
 	const secret = "6nc_must_never_leak_123456"
 	c := Credentials{Origin: "https://account.6net.io", Token: secret, DeviceLabel: "box"}

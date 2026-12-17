@@ -507,3 +507,59 @@ func TestShareUnshareDevicesAndLogoutWireContract(t *testing.T) {
 		t.Fatalf("expected 5 calls, got %v", seen)
 	}
 }
+
+func TestValidateAndSanitizeLabelUnicodeCategoryC(t *testing.T) {
+	invalid := []string{
+		"laptop\u200e1", // LRM (Cf)
+		"laptop\u200f1", // RLM (Cf)
+		"laptop\u202e1", // RLO (Cf)
+		"laptop\u200b1", // ZWSP (Cf)
+		"laptop\x001",   // NUL (Cc)
+		"laptop\x1b1",   // ESC (Cc)
+		"laptop\ue0001", // Private Use (Co)
+	}
+	for _, raw := range invalid {
+		if got, err := ValidateLabel(raw); err == nil {
+			t.Errorf("ValidateLabel(%q) = %q, want error for category C rune", raw, got)
+		}
+	}
+
+	got, err := ValidateLabel("  café-laptop 1  ")
+	if err != nil || got != "café-laptop 1" {
+		t.Fatalf("ValidateLabel valid = (%q, %v)", got, err)
+	}
+
+	if clean := SanitizeDefaultLabel("host\u200e\u202e\x07name"); clean != "hostname" {
+		t.Fatalf("SanitizeDefaultLabel = %q, want %q", clean, "hostname")
+	}
+	if clean := SanitizeDefaultLabel("\u200e\u200b"); clean != "device" {
+		t.Fatalf("SanitizeDefaultLabel all-Cf = %q, want %q", clean, "device")
+	}
+}
+
+func TestSharePortAllowlistedErrorCodes(t *testing.T) {
+	cases := []struct {
+		status int
+		code   string
+	}{
+		{status: http.StatusConflict, code: "port_taken"},
+		{status: http.StatusUnprocessableEntity, code: "kind_not_allowed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": tc.code})
+			}))
+			defer srv.Close()
+
+			c := &Client{BaseURL: srv.URL, Token: "6nc_tok"}
+			_, err := c.SharePort(t.Context(), "acme-k7q2x", 22, "ssh")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status || apiErr.Code != tc.code {
+				t.Fatalf("SharePort err = %v, want APIError{%d, %s}", err, tc.status, tc.code)
+			}
+		})
+	}
+}

@@ -86,10 +86,33 @@ func (s *AuthStore) Save(creds Credentials) error {
 		return fmt.Errorf("creating %s: %w", s.Dir, err)
 	}
 	accDir := s.DirPath()
-	if err := os.MkdirAll(accDir, accountsDirPerm); err != nil {
-		return fmt.Errorf("creating %s: %w", accDir, err)
+	if info, err := os.Lstat(accDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("CLI credentials directory must be a private directory, not a symlink")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(accDir, accountsDirPerm); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("creating %s: %w", accDir, err)
+		}
+		if info, err := os.Lstat(accDir); err != nil {
+			return fmt.Errorf("inspecting %s: %w", accDir, err)
+		} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("CLI credentials directory must be a private directory, not a symlink")
+		}
+	} else {
+		return fmt.Errorf("inspecting %s: %w", accDir, err)
 	}
-	if err := os.Chmod(accDir, accountsDirPerm); err != nil {
+
+	dirFile, err := os.OpenFile(accDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return errors.New("CLI credentials directory must be a private directory, not a symlink")
+		}
+		return fmt.Errorf("opening %s: %w", accDir, err)
+	}
+	defer dirFile.Close()
+
+	if err := dirFile.Chmod(accountsDirPerm); err != nil {
 		return fmt.Errorf("securing %s: %w", accDir, err)
 	}
 
@@ -123,11 +146,26 @@ func (s *AuthStore) Save(creds Credentials) error {
 	if err := os.Rename(tmp.Name(), s.Path()); err != nil {
 		return fmt.Errorf("installing %s: %w", authFileName, err)
 	}
+	if err := dirFile.Sync(); err != nil {
+		return fmt.Errorf("syncing %s: %w", accDir, err)
+	}
 	return nil
 }
 
 // Load reads stored CLI credentials, refusing symlinks or non-private permissions.
 func (s *AuthStore) Load() (Credentials, error) {
+	accDir := s.DirPath()
+	dirInfo, err := os.Lstat(accDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Credentials{}, ErrNotLoggedIn
+		}
+		return Credentials{}, fmt.Errorf("inspecting CLI credentials directory: %w", err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return Credentials{}, errors.New("CLI credentials directory must be a private directory, not a symlink")
+	}
+
 	path := s.Path()
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -174,10 +212,21 @@ func (s *AuthStore) Load() (Credentials, error) {
 
 // Clear removes stored CLI credentials. Removing an absent file is not an error.
 func (s *AuthStore) Clear() error {
+	accDir := s.DirPath()
+	dirInfo, err := os.Lstat(accDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspecting %s: %w", accountsSubdir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return errors.New("CLI credentials directory must be a private directory, not a symlink")
+	}
 	if err := os.Remove(s.Path()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", authFileName, err)
 	}
-	_ = os.Remove(s.DirPath())
+	_ = os.Remove(accDir)
 	return nil
 }
 
