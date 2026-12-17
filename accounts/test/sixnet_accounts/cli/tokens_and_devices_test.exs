@@ -323,7 +323,7 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       assert [%Command{kind: :remove_device}] =
                Repo.all(from(c in Command, where: c.kind == :remove_device))
 
-      assert [%{node_id: node, removing: true}] = Devices.list(ada, last_seen: false)
+      assert [%{node_id: node, removing: true}] = Devices.list(ada, live: false)
       assert node == laptop.node_id
     end
 

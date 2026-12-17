@@ -4,6 +4,7 @@ defmodule SixnetAccounts.Cli.EnrollingTest do
   import ExUnit.CaptureLog
 
   alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolling
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Cli.Tokens
@@ -245,8 +246,40 @@ defmodule SixnetAccounts.Cli.EnrollingTest do
     |> Ecto.Changeset.change(enrolment_hold_from: DateTime.utc_now(), enrolment_hold_until: until)
     |> Repo.update!()
 
-    assert {:error, {:held, ^until}} = enrol(ada, token)
+    padded = DateTime.add(until, 2 * Devices.skew_seconds() + 1)
+    assert {:error, {:held, ^padded}} = enrol(ada, token)
     assert Repo.all(Enrolment) == []
+  end
+
+  # The events consumer removes a device that registered up to the clock
+  # skew after the hold, by a control API clock that may be as far behind
+  # this one. A client that waits as told must clear both.
+  test "the hold is said to end only once a device joining then cannot be taken for one in it",
+       %{ada: ada, token: token} do
+    skew = Devices.skew_seconds()
+    from = DateTime.add(DateTime.utc_now(), -600)
+
+    hold = fn until ->
+      ada
+      |> Ecto.Changeset.change(enrolment_hold_from: from, enrolment_hold_until: until)
+      |> Repo.update!()
+    end
+
+    # Over by our clock, but a device registering now could still be removed.
+    until = DateTime.add(DateTime.utc_now(), -(skew + 1))
+    held = hold.(until)
+    assert {:error, {:held, told}} = enrol(held, token)
+
+    # What the client is told to wait for: a device that registers then, by a
+    # control API clock up to the skew behind ours, is outside the window.
+    registered = DateTime.add(told, -skew)
+    refute Devices.registered_within?(registered, from, until)
+    # A second sooner could be inside it.
+    assert Devices.registered_within?(DateTime.add(registered, -2), from, until)
+
+    # Past the padding, it may enrol.
+    over = hold.(DateTime.add(DateTime.utc_now(), -(2 * skew + 2)))
+    assert Tokens.held_until(over) == nil
   end
 
   test "a token or account that ended while minting drops the material", %{ada: ada, token: token} do

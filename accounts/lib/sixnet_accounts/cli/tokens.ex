@@ -31,6 +31,7 @@ defmodule SixnetAccounts.Cli.Tokens do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceAuthorization
+  alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Repo
@@ -351,11 +352,19 @@ defmodule SixnetAccounts.Cli.Tokens do
 
   @doc """
   When the account may enrol again, or `nil` if it may now.
+
+  That is a little after the hold ends. The events consumer removes a device
+  that registered in the hold, allowing for the control API's clock to be a
+  few seconds from this one's either way (`Devices.registered_within?/3`). So
+  the end is padded by twice that, and a second more, so that a device which
+  joins as soon as it is allowed to is never taken for one that joined in the
+  hold.
   """
   @spec held_until(Account.t()) :: DateTime.t() | nil
   def held_until(%Account{enrolment_hold_until: nil}), do: nil
 
   def held_until(%Account{enrolment_hold_until: until}) do
+    until = DateTime.add(until, 2 * Devices.skew_seconds() + 1)
     if DateTime.compare(until, DateTime.utc_now()) == :gt, do: until
   end
 end

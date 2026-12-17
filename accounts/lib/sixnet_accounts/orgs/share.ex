@@ -3,9 +3,12 @@ defmodule SixnetAccounts.Orgs.Share do
   A port of a device that its owner opened to their other devices in one
   organisation.
 
-  Nothing in the web or a CLI makes these yet. The commands that open and
-  close one are here, and an operator's reconciliation reads the ones marked
-  removed, so that one which was withdrawn is never left open.
+  `6net share` makes one and `6net unshare` marks it removed
+  (`SixnetAccounts.Cli.Shares`). So do leaving the organisation, being removed
+  from it, removing the device and closing the account, and the control API
+  refusing it. What is in force is read from the control API, not from here:
+  these rows say what was asked for, so that an operator's reconciliation
+  opens the live ones again and closes the withdrawn ones.
   """
 
   use SixnetAccounts.Schema

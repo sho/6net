@@ -14,6 +14,7 @@ defmodule SixnetAccountsWeb.CliController do
 
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolling
+  alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control
   alias SixnetAccounts.Orgs
@@ -79,6 +80,7 @@ defmodule SixnetAccountsWeb.CliController do
             this_device: device.node_id == token.node_id,
             first_seen_at: device.first_seen_at,
             removing: device.removing,
+            shares: device.shares,
             addresses:
               for address <- device.addresses do
                 %{
@@ -115,6 +117,65 @@ defmodule SixnetAccountsWeb.CliController do
         refuse(conn, reason)
     end
   end
+
+  @doc """
+  Shares a port of this device in one organisation, with this person's other
+  devices there: `{org, port, kind}`. `api` also lets 6net's gateway in;
+  `ssh` and `desk` do not.
+  """
+  def share(conn, params) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    with {:ok, org, share, command} <- Shares.share(account, token, params),
+         {:ok, in_force} <- delivered(org, command) do
+      json(conn, %{
+        org: org_view(org),
+        node_id: share.node_id,
+        port: share.port,
+        kind: share.kind,
+        gateway_access: Shares.gateway_access?(share.kind),
+        in_force: in_force
+      })
+    else
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc """
+  Stops sharing a port of this device in one organisation: `{org, port}`, in
+  the body or the query. Stopping what is not shared is not an error.
+  """
+  def unshare(conn, params) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    with {:ok, org, command} <- Shares.unshare(account, token, params),
+         {:ok, in_force} <- delivered(org, command) do
+      json(conn, %{
+        org: org_view(org),
+        node_id: token.node_id,
+        port: params["port"] |> to_string() |> String.to_integer(),
+        in_force: in_force
+      })
+    else
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  # Gives the organisation's lane its few seconds, then says how the command
+  # stands. One the control API refused is the person's to hear about.
+  defp delivered(_org, nil), do: {:ok, true}
+
+  defp delivered(org, command) do
+    _delivered = Control.deliver([org.id])
+
+    case Shares.outcome(command) do
+      :in_force -> {:ok, true}
+      :taking_effect -> {:ok, false}
+      {:refused, reason} -> {:error, reason}
+    end
+  end
+
+  defp org_view(org), do: %{id: org.id, slug: org.slug, name: org.name}
 
   @doc "Accepts an invitation link: `{token}`."
   def accept_invite(conn, params) do
@@ -175,6 +236,12 @@ defmodule SixnetAccountsWeb.CliController do
   end
 
   defp status(:invalid_idempotency_key), do: {400, "invalid_idempotency_key"}
+  defp status(:invalid_request), do: {400, "invalid_request"}
+  defp status(:not_joined), do: {409, "not_joined"}
+  defp status(:org_not_ready), do: {409, "org_not_ready"}
+  defp status(:device_not_in_org), do: {409, "device_not_in_org"}
+  defp status(:port_taken), do: {409, "port_taken"}
+  defp status(:kind_not_allowed), do: {422, "kind_not_allowed"}
   defp status(:invalid_label), do: {422, "invalid_label"}
   defp status(:invalid_node), do: {422, "invalid_node"}
   defp status(:already_joined), do: {409, "already_joined"}
