@@ -21,7 +21,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const usage = `6net join --origin https://control.example [--stage] [--file] PATH|-
+const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser]
+6net orgs [--json]
+6net accept
+6net devices [--json]
+6net share PORT --org SLUG --kind ssh|desk|api
+6net unshare PORT --org SLUG
+6net logout
+6net join --origin https://control.example [--stage] [--file] PATH|-
 6net serve [--userspace]
 6net status [--json]
 6net net check [--json] [--endpoints]
@@ -30,10 +37,14 @@ const usage = `6net join --origin https://control.example [--stage] [--file] PAT
 6net leave
 6net version
 
+Login signs in to a 6net account and joins this device. Accept reads an invite
+link or token from stdin (never as an argument). Logout removes this device in
+all organizations and deletes local credentials after confirmation.
 Join runs in the foreground. Use --stage then install for a system daemon.
 Use a private enrollment file or pipe it on stdin with -. Supply the trusted
 control origin separately. Leave revokes this device across ALL organizations.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
+Accounts origin defaults to https://account.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
 
 func main() {
@@ -62,6 +73,10 @@ func help(out io.Writer, name string, f *flag.FlagSet) int {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) int {
+	return runWithDeps(ctx, args, in, out, stderr, sixnet.Service.CheckOwner, defaultAccountDeps(stderr))
+}
+
+func runWithDeps(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, checkOwner func(sixnet.Service) error, acctDeps accountDeps) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
 		fmt.Fprint(out, usage)
 		return 0
@@ -69,7 +84,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if len(args) >= 2 && args[0] == "net" && args[1] == "check" {
 		return netCheck(args[2:], out, stderr)
 	}
-	err := command(ctx, args, in, out, stderr, sixnet.Service.CheckOwner)
+	var err error
+	if isAccountCommand(args[0]) {
+		err = runAccountCommand(ctx, args, in, out, stderr, acctDeps)
+	} else {
+		err = command(ctx, args, in, out, stderr, checkOwner)
+	}
 	if err == nil {
 		return 0
 	}

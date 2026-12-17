@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: client/go.sum
       - run: go vet ./...
       - run: go test ./...
-      - run: go test -race ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress
+      - run: go test -race ./cmd/6net ./internal/accountscli ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress
         env:
           CGO_ENABLED: '1'
       - run: go build ./cmd/6net
