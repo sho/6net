@@ -6,12 +6,19 @@ defmodule SixnetAccounts.RacesTest do
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.EmailToken
+  alias SixnetAccounts.Accounts.GitHub
+  alias SixnetAccounts.Accounts.GitHubIdentity
+  alias SixnetAccounts.Accounts.Passkey
+  alias SixnetAccounts.Accounts.Passkeys
   alias SixnetAccounts.Accounts.Session
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Lanes
+  alias SixnetAccounts.GitHubStub
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.RateLimit
+  alias SixnetAccounts.SecretToken
+  alias SixnetAccounts.WebAuthnAuthenticator
 
   @moduletag :unboxed
 
@@ -103,5 +110,192 @@ defmodule SixnetAccounts.RacesTest do
     in_order = Repo.all(from(c in Command, order_by: c.seq, select: c.id))
     assert Enum.dedup(ids) == in_order
     assert Repo.all(from(c in Command, distinct: true, select: c.state)) == [:delivered]
+  end
+
+  test "a GitHub OAuth state used several times at once succeeds once" do
+    GitHubStub.enable!()
+    {_t, browser} = SecretToken.new()
+    redirect_uri = "http://localhost/auth/github/callback"
+    {:ok, url} = GitHub.start_sign_in(browser, "home", redirect_uri)
+    state = GitHubStub.authorize_params(url)["state"]
+
+    GitHubStub.stub!(
+      user_id: 700_001,
+      emails: [%{"email" => "race.gh@example.com", "primary" => true, "verified" => true}]
+    )
+
+    results =
+      at_once(8, fn _n ->
+        GitHub.handle_callback(
+          %{"state" => state, "code" => "race-code"},
+          browser,
+          nil,
+          redirect_uri,
+          unique_caller()
+        )
+      end)
+
+    assert Enum.count(results, &match?({:ok, {:signed_in, _}}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :invalid_state})) == 7
+    assert Repo.aggregate(Session, :count) == 1
+    assert Repo.aggregate(GitHubIdentity, :count) == 1
+  end
+
+  test "one GitHub account connected from two 6net accounts at once succeeds for one" do
+    GitHubStub.enable!()
+    redirect_uri = "http://localhost/auth/github/callback"
+
+    {:ok, %{session_token: t1}} =
+      Accounts.sign_in_with_link(link!("a1@example.com"), unique_caller())
+
+    {:ok, %{session_token: t2}} =
+      Accounts.sign_in_with_link(link!("a2@example.com"), unique_caller())
+
+    s1 = Accounts.session(t1)
+    s2 = Accounts.session(t2)
+
+    {_t, b1} = SecretToken.new()
+    {_t, b2} = SecretToken.new()
+    {:ok, url1} = GitHub.start_connect(s1, b1, redirect_uri)
+    {:ok, url2} = GitHub.start_connect(s2, b2, redirect_uri)
+    st1 = GitHubStub.authorize_params(url1)["state"]
+    st2 = GitHubStub.authorize_params(url2)["state"]
+
+    GitHubStub.stub!(user_id: 700_002, forbid_emails: true)
+
+    calls = [{st1, b1, s1}, {st2, b2, s2}]
+
+    results =
+      at_once(2, fn n ->
+        {state, browser, session} = Enum.at(calls, n - 1)
+
+        GitHub.handle_callback(
+          %{"state" => state, "code" => "c"},
+          browser,
+          session,
+          redirect_uri,
+          unique_caller()
+        )
+      end)
+
+    assert Enum.count(results, &match?({:ok, {:connected, _}}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :github_already_linked})) == 1
+    assert Repo.aggregate(GitHubIdentity, :count) == 1
+  end
+
+  test "a WebAuthn authentication challenge replayed concurrently succeeds strictly once" do
+    {:ok, %{session_token: t}} =
+      Accounts.sign_in_with_link(link!("pk.race@example.com"), unique_caller())
+
+    session = Accounts.session(t)
+    {_tok, browser} = SecretToken.new()
+
+    {:ok, reg_opts} = Passkeys.start_registration(session, browser)
+    {auth, reg_params} = WebAuthnAuthenticator.register(WebAuthnAuthenticator.new(), reg_opts)
+    {:ok, _passkey} = Passkeys.finish_registration(session, browser, reg_params, unique_caller())
+
+    {:ok, auth_opts} = Passkeys.start_authentication(browser, "home", unique_caller())
+    params = WebAuthnAuthenticator.authenticate(auth, auth_opts, sign_count: 1)
+
+    results =
+      at_once(8, fn _n ->
+        Passkeys.finish_authentication(browser, params, unique_caller())
+      end)
+
+    assert Enum.count(results, &match?({:ok, _signed_in}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :invalid_passkey})) == 7
+    assert Repo.aggregate(Session, :count) == 2
+  end
+
+  test "a WebAuthn registration challenge replayed concurrently succeeds strictly once" do
+    {:ok, %{session_token: t}} =
+      Accounts.sign_in_with_link(link!("pk.regrace@example.com"), unique_caller())
+
+    session = Accounts.session(t)
+    {_tok, browser} = SecretToken.new()
+
+    {:ok, reg_opts} = Passkeys.start_registration(session, browser)
+    {_auth, reg_params} = WebAuthnAuthenticator.register(WebAuthnAuthenticator.new(), reg_opts)
+
+    results =
+      at_once(8, fn _n ->
+        Passkeys.finish_registration(session, browser, reg_params, unique_caller())
+      end)
+
+    assert Enum.count(results, &match?({:ok, _passkey}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :invalid_challenge})) == 7
+    assert Repo.aggregate(Passkey, :count) == 1
+  end
+
+  test "concurrent passkey registrations at the 10-key limit admit strictly one winner" do
+    {:ok, %{session_token: t}} =
+      Accounts.sign_in_with_link(link!("pk.limit@example.com"), unique_caller())
+
+    session = Accounts.session(t)
+    {_tok, browser} = SecretToken.new()
+
+    for n <- 1..9 do
+      {:ok, opts} = Passkeys.start_registration(session, browser)
+
+      {_auth, params} =
+        WebAuthnAuthenticator.register(WebAuthnAuthenticator.new(), opts, name: "Key #{n}")
+
+      {:ok, _} = Passkeys.finish_registration(session, browser, params, unique_caller())
+    end
+
+    prepared =
+      for n <- 1..4 do
+        {:ok, opts} = Passkeys.start_registration(session, browser)
+
+        {_auth, params} =
+          WebAuthnAuthenticator.register(WebAuthnAuthenticator.new(), opts, name: "Extra #{n}")
+
+        params
+      end
+
+    results =
+      at_once(4, fn n ->
+        Passkeys.finish_registration(session, browser, Enum.at(prepared, n - 1), unique_caller())
+      end)
+
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :passkey_limit})) == 3
+    assert Repo.aggregate(Passkey, :count) == 10
+  end
+
+  test "concurrent passkey assertions with the same rising sign count admit strictly one winner" do
+    {:ok, %{session_token: t}} =
+      Accounts.sign_in_with_link(link!("pk.count@example.com"), unique_caller())
+
+    session = Accounts.session(t)
+    {_tok, browser} = SecretToken.new()
+
+    {:ok, reg_opts} = Passkeys.start_registration(session, browser)
+
+    {auth, reg_params} =
+      WebAuthnAuthenticator.register(WebAuthnAuthenticator.new(), reg_opts, sign_count: 1)
+
+    {:ok, passkey} = Passkeys.finish_registration(session, browser, reg_params, unique_caller())
+
+    prepared =
+      for _n <- 1..6 do
+        {:ok, opts} = Passkeys.start_authentication(browser, "home", unique_caller())
+        WebAuthnAuthenticator.authenticate(auth, opts, sign_count: 2)
+      end
+
+    results =
+      at_once(6, fn n ->
+        Passkeys.finish_authentication(browser, Enum.at(prepared, n - 1), unique_caller())
+      end)
+
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+
+    assert Enum.count(
+             results,
+             &(&1 in [{:error, :sign_count_mismatch}, {:error, :passkey_suspended}])
+           ) ==
+             5
+
+    assert Repo.reload!(passkey).sign_count == 2
   end
 end

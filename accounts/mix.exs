@@ -45,7 +45,8 @@ defmodule SixnetAccounts.MixProject do
       {:req, "~> 0.7"},
       {:swoosh, "~> 1.31"},
       {:gen_smtp, "~> 1.3"},
-      {:idna, "~> 8.0"}
+      {:idna, "~> 8.0"},
+      {:wax_, "~> 0.7.2"}
     ]
   end
 
