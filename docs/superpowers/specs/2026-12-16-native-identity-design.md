@@ -335,10 +335,10 @@ A passkey is added to an existing account and never creates one.
 - **RP ID and origin.** Production is `login.6net.io` and
   `https://login.6net.io`; staging is `login-staging.6net.io` and
   `https://login-staging.6net.io`. Each accepts only its own. The RP ID must
-  not be `6net.io`. Devices get names under the installation's base domain,
-  which is moving to `6node.net` (while `6net.io` was the first client's
-  original base domain), so a wider RP ID would let a user's device ask for
-  6net passkeys. It cannot change later without losing every passkey.
+  not be `6net.io`. Device names may still sit under `6net.io` (for example
+  `staging.6net.io`, or production until overlay DNS moves to `6node.net`), so
+  a wider RP ID would let a user's device ask for 6net passkeys. It cannot
+  change later without losing every passkey.
 - **Challenges** are 32 random bytes kept on the server, tied to one purpose
   and one browser session, valid for 5 minutes. One
   `DELETE … WHERE … AND expires_at > now() RETURNING` checks and consumes one,

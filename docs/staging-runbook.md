@@ -7,8 +7,9 @@ without Gentility").
 Decisions locked on 2026-12-18:
 - **Hosting (staging):** co-locate `accounts/` on the existing staging host
   alongside `control/`, as its own container with its own Postgres 18 database
-  (`sixnet_accounts`) and role, calling `control/` privately over localhost or
-  internal container networking. Revisit dedicated machines before production.
+  (`sixnet_accounts`) and role, calling `control/` privately over internal
+  container networking (or localhost if using host networking). Revisit
+  dedicated machines before production.
 - **Domains (Tailscale split):**
   - Web, email, and login on **`6net.io`**: `login-staging.6net.io` (staging),
     `login.6net.io` (production).
@@ -50,10 +51,12 @@ future ACME DNS-01 certs.
 2. Add DNS record(s) (`A` and/or `AAAA`) for **`login-staging.6net.io`**
    pointing to the staging host's HTTPS reverse proxy.
    - Note: DNS-only (grey cloud) terminating TLS on the staging reverse proxy
-     is simplest — then `TRUSTED_PROXY` only needs that proxy's IP/CIDR. If
-     orange-clouded through Cloudflare, `TRUSTED_PROXY` must list both your
-     reverse proxy IP/CIDR and Cloudflare's proxy CIDRs so `X-Forwarded-For`
-     rate limiting resolves the real client IP.
+     is simplest — then `TRUSTED_PROXY` only needs the proxy address `accounts/`
+     actually sees (which behind Docker's userland proxy may be the Docker
+     bridge gateway IP rather than the reverse proxy's host IP). If
+     orange-clouded through Cloudflare, `TRUSTED_PROXY` must include both that
+     local proxy/bridge address and Cloudflare's proxy CIDRs so
+     `X-Forwarded-For` rate limiting resolves the real client IP.
 3. Add **SPF**, **DKIM**, and **DMARC** TXT records for `6net.io` from your
    transactional SMTP provider and wait for domain verification.
 
@@ -75,8 +78,11 @@ future ACME DNS-01 certs.
 1. Build/push the `control/` `linux/amd64` release image from `sho/6net` `main`
    (`control/Dockerfile`) and deploy it to the staging host.
    - Keep `DEPLOY_DESTINATION=staging`.
-   - Ensure `LOGIN_ORIGIN=https://login-staging.6net.io` (if set for node
-     config) and `OVERLAY_BASE_DOMAIN` matches the staging head (`staging.6net.io`
+   - **Leave `LOGIN_ORIGIN` unchanged.** `LOGIN_ORIGIN` is installation-wide
+     until PR 6 and is written into every node's config; changing it on a
+     shared staging control plane would send Gentility staging nodes to
+     `accounts/` to sign in. The standalone `6net` CLI does not read it.
+   - Keep `OVERLAY_BASE_DOMAIN` matched to the staging head (`staging.6net.io`
      or `staging.6node.net`).
    - Run database migrations before starting the new version:
      ```sh
@@ -89,12 +95,16 @@ future ACME DNS-01 certs.
    bin/sixnet eval 'Sixnet.Release.create_tenant("native", max_networks: 20_000)'
    ```
 3. If the staging platform gateway is not placed yet, bootstrap it (idempotent;
-   does nothing if already placed):
+   does nothing if already placed; see `control/README.md` under "The gateway"
+   for full details). Because the container runs as `nobody`, write to a
+   writable path such as `/tmp/gateway.env`, copy the file to the gateway host
+   and start the gateway within its 10-minute key window, then run the command
+   a second time and delete the file:
    ```sh
-   bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/run/6net/gateway.env")'
-   # Start the staging gateway with /run/6net/gateway.env before expiry, then run again:
-   bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/run/6net/gateway.env")'
-   # Once placed, delete /run/6net/gateway.env.
+   bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/tmp/gateway.env")'
+   # Copy /tmp/gateway.env to the gateway host and start the gateway within 10 minutes, then run again:
+   bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/tmp/gateway.env")'
+   # Once placed, delete /tmp/gateway.env from both the control container and the gateway host.
    ```
 
 ---
@@ -126,11 +136,11 @@ Required environment variables (from `accounts/config/runtime.exs`):
 | `PHX_HOST` | `login-staging.6net.io` (also sets WebAuthn origin `https://login-staging.6net.io` and RP ID `login-staging.6net.io`) |
 | `DATABASE_URL` | `ecto://sixnet_accounts:<PASS>@<HOST>/sixnet_accounts` |
 | `SECRET_KEY_BASE` | 64+ byte random secret (`mix phx.gen.secret`) |
-| `CONTROL_URL` | Private URL to staging `control/` main listener (e.g. `http://127.0.0.1:4000` or internal container URL) |
+| `CONTROL_URL` | Private URL to staging `control/` main listener — e.g. the container service address on the shared Docker network (`http://sixnet-control:4000`), or `http://127.0.0.1:4000` only if using host networking |
 | `CONTROL_CREDENTIAL` | Bearer token printed by `Sixnet.Release.create_tenant("native", max_networks: 20_000)` |
 | `SMTP_URL` | `smtp://USER:PASS@HOST:587` (mandatory STARTTLS) or `smtps://USER:PASS@HOST:465` (implicit TLS); strict CA verification enforced |
 | `MAIL_FROM` | `6net Staging <login@6net.io>` |
-| `TRUSTED_PROXY` | Comma-separated IP/CIDR of the staging reverse proxy so `X-Forwarded-For` rate limits work per client |
+| `TRUSTED_PROXY` | Comma-separated IP/CIDR that `accounts/` sees as `conn.remote_ip` (e.g. reverse proxy IP/CIDR, or the Docker bridge gateway behind Docker's userland proxy; plus Cloudflare CIDRs if orange-clouded) |
 | `GITHUB_CLIENT_ID` | From step 1c (optional; if omitted along with secret, GitHub button is hidden) |
 | `GITHUB_CLIENT_SECRET` | From step 1c |
 | `NEW_NETWORKS_PER_DAY` | `500` (default) |
@@ -138,13 +148,18 @@ Required environment variables (from `accounts/config/runtime.exs`):
 
 ### 3c. Post-deploy smoke checks
 
-```sh
-curl -fsS https://login-staging.6net.io/healthz
-curl -fsS https://login-staging.6net.io/readyz
-```
-
-Both must return `200 OK` (`/readyz` verifies `control/` connectivity and that
-the outbox is not paused).
+1. HTTP liveness and readiness (note: `/readyz` checks Postgres connectivity
+   and that outbox delivery is not paused — it does **not** call `control/`):
+   ```sh
+   curl -fsS https://login-staging.6net.io/healthz
+   curl -fsS https://login-staging.6net.io/readyz
+   ```
+2. Verify `CONTROL_URL` and `CONTROL_CREDENTIAL` against staging `control/` from
+   inside the `accounts/` container:
+   ```sh
+   bin/sixnet_accounts eval 'SixnetAccounts.Release.control_report()'
+   ```
+   Confirm it connects cleanly and reports the `native` tenant ID without error.
 
 ---
 
@@ -155,50 +170,66 @@ Per `docs/superpowers/specs/2026-12-16-native-identity-design.md` Section 5
 real devices of Ada's (laptop + second device) and one device of Bob's, with
 **no Gentility account or software** on Ada's devices.
 
-Build the standalone `6net` binary from `client/` on `main`:
+Build the standalone `6net` binary from `client/` on `main` (set `GOOS` and
+`GOARCH` when building for a test device with a different OS or architecture,
+e.g. `GOOS=linux GOARCH=amd64`):
 
 ```sh
 cd client
 CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop -o 6net ./cmd/6net
 ```
 
-Point the CLI at staging on each test device:
+Setup prefix order: Bob signs up first at `https://login-staging.6net.io` and
+creates **Beta** (lowest prefix) and then **Acme** (middle prefix). Ada signs
+up by email link (and optionally tests passkey registration + GitHub connect),
+and accepts Bob's invite to **Acme** before enrolling her first device, so
+Ada's personal org gets the highest prefix.
 
-```sh
-export SIXNET_ACCOUNTS_ORIGIN=https://login-staging.6net.io
-```
-
-Setup prefix order: Bob signs up first and creates **Beta** (lowest prefix) and
-then **Acme** (middle prefix). Ada signs up by email link (and optionally tests
-passkey registration + GitHub connect), accepts Bob's invite to **Acme** before
-enrolling her first device, so Ada's personal org gets the highest prefix.
-
-1. **Join two orgs on two devices:** Ada runs `6net login` on Device 1 and
-   Device 2 (approving each in the browser). Verify `6net orgs` and
-   `6net devices` show both devices with **one node ID, one key, and two IPv6
-   `/64` addresses** (personal + Acme).
+1. **Join two orgs and start the daemon on both devices:**
+   `6net login` writes to `/var/lib/6net` by default (requiring root unless
+   `SIXNET_STATE_DIR` is set), and exits after joining and exchanging keys — it
+   does **not** leave the tunnel running. Because `sudo` normally strips
+   `SIXNET_ACCOUNTS_ORIGIN` (which would silently fall back to production
+   `https://login.6net.io`), pass `--accounts-origin` explicitly on `login`:
+   ```sh
+   sudo ./6net login --accounts-origin https://login-staging.6net.io
+   # Confirm the saved origin is https://login-staging.6net.io before continuing:
+   sudo grep -o 'https://[^"]*' /var/lib/6net/accounts/auth.json
+   # Start the daemon (foreground in a second terminal, or install as a system service with `sudo ./6net install`):
+   sudo ./6net serve
+   ```
+   Run this on both Device 1 and Device 2 (approving each login in the browser)
+   and on Bob's device. On Ada's devices, verify `sudo ./6net orgs` and
+   `sudo ./6net devices` show both devices with **one node ID, one key, and two
+   IPv6 `/64` addresses** (personal + Acme).
 2. **Baseline connection stays open:** On Device 1, run
-   `6net share 22 --org <personal-slug> --kind ssh` (or another test TCP port).
-   Open a persistent connection from Device 2 to Device 1's **personal** IPv6
-   address and **leave it open through steps 3–6**.
+   `sudo ./6net share 22 --org <personal-slug> --kind ssh` (or another test TCP
+   port). Open a persistent connection from Device 2 to Device 1's **personal**
+   IPv6 address and **leave it open through steps 3–6**.
 3. **Reach opens in Acme without switching:** Confirm the same port on Device
    1's **Acme** IPv6 address is refused from Device 2. Run
-   `6net share 22 --org <acme-slug> --kind ssh` on Device 1. Confirm Device 2
-   now connects to Device 1's Acme address with no login, restart, or drop of
-   the step-2 personal connection.
-4. **Reach closes:** Run `6net unshare 22 --org <acme-slug>` on Device 1.
+   `sudo ./6net share 22 --org <acme-slug> --kind ssh` on Device 1. Confirm
+   Device 2 now connects to Device 1's Acme address with no login, restart, or
+   drop of the step-2 personal connection.
+4. **Reach closes:** Run `sudo ./6net unshare 22 --org <acme-slug>` on Device 1.
    Confirm a new connection from Device 2 to Device 1's Acme address is refused
    within 10 seconds (and record behavior of any already-open Acme connection).
    Step-2 personal connection remains open.
-5. **Isolation:** Confirm Bob's device in Acme cannot reach Device 1's shared
-   port, and nothing reaches an Acme address from Ada's personal network.
+5. **Isolation (with Acme share live):** Re-share the port in Acme on Device 1
+   (`sudo ./6net share 22 --org <acme-slug> --kind ssh`) and confirm Device 2
+   can reach it again. While that share is live, confirm Bob's device in Acme
+   is refused on Device 1's shared port, and nothing reaches an Acme address
+   from Ada's personal network.
 6. **Home organisation removal + live gateway rotation:** Bob invites Ada to
-   **Beta** (lowest prefix → Beta becomes home); Ada runs `6net accept` and
-   verifies Device 1 now has 3 addresses. Bob then removes Ada from Beta while
-   Beta is home. Confirm:
+   **Beta** (lowest prefix → Beta becomes home); Ada runs
+   `sudo ./6net accept` (pasting the invite link on stdin) and verifies Device
+   1 now has 3 addresses. Bob then removes Ada from Beta while Beta is home.
+   Confirm:
    - Beta address disappears; Acme and personal addresses, node ID, key, and
      the step-2 personal connection stay alive.
-   - `6net share` / `6net unshare` in Acme still take effect live (proving the
-     daemon rotated its live gateway from Beta back to Acme without restart).
-7. **Clean up:** Run `6net logout` on test devices and verify local state is
-   removed only after server confirmation.
+   - `sudo ./6net unshare` / `sudo ./6net share` in Acme still take effect live
+     (proving the daemon rotated its live gateway from Beta back to Acme
+     without restart).
+7. **Clean up:** Stop `6net serve` (or let `logout` uninstall the service if
+   installed) and run `sudo ./6net logout` on each test device; verify local
+   state is removed only after server confirmation.
