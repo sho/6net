@@ -102,6 +102,50 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
 
+## Platform gateway
+
+`6net-gateway` (`cmd/6net-gateway`) is 6net's own gateway node. It is a
+separate binary from the `6net` CLI and is meant to run only in a container
+beside the control plane. It joins the overlay as a platform-owned machine
+node, terminates TLS 1.3 (`http/1.1` only) on 443 at every overlay address
+it holds, and forwards those requests to the control plane's overlay listener.
+It also serves the lease API, which gives the control plane one-connection
+leases onto the overlay.
+
+Build and check the image without pushing it:
+
+```sh
+make gateway                 # the binary, restricted tags, CGO off
+make gateway-image           # docker build --platform linux/amd64 -f Dockerfile.gateway .
+```
+
+It takes no flags beyond `--verbose`, `--version` and `--help`. Everything
+else comes from the environment:
+
+| Variable | |
+|---|---|
+| `OVERLAY_HEAD_URL` | The head's control URL. Required. |
+| `OVERLAY_HOSTNAME` | Tailnet hostname. Required. |
+| `OVERLAY_STATE_DIR` | Where the identity lives. The image sets `/var/lib/6net-gateway`. |
+| `OVERLAY_UPSTREAM` | The control plane's overlay listener, e.g. `http://control:24081`. Required. |
+| `OVERLAY_INGRESS_SECRET` | Shared with the control plane. Required. |
+| `OVERLAY_LEASE_ADDR` | Lease API bind, e.g. `0.0.0.0:8079`. Never an overlay address. Required. |
+| `OVERLAY_PREAUTH_KEY`, `OVERLAY_ENROLLMENT_ID`, `OVERLAY_NONCE` | First boot only. |
+
+The image runs as `nobody` (uid/gid 65534). Mount a **named** volume at
+`/var/lib/6net-gateway`, for example
+`-v 6net-gateway-data:/var/lib/6net-gateway`. Docker seeds a new named volume
+with the ownership of the image's directory, so uid 65534 can write to it.
+This volume holds the only copy of the gateway's identity. After the first
+boot the gateway restarts from it, and the three one-shot variables can be
+unset. A bind mount, or a volume created before this image existed, must be
+`chown 65534:65534` first.
+
+Exit code 2 is fatal. It means a variable is missing or malformed, or the
+control plane refused the boot-time certificate fetch with a 401 because the two
+do not hold the same `OVERLAY_INGRESS_SECRET`. Exit code 75 is retryable. Use a
+bounded `on-failure` restart policy.
+
 ## Embed the client
 
 Import `github.com/sho/6net/client/sixnet`. Use the same restricted tags

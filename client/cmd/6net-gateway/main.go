@@ -1,0 +1,379 @@
+// Command 6net-gateway runs 6net's platform gateway: a platform-owned machine
+// node that terminates TLS on the overlay and forwards what arrives to the
+// control plane's overlay listener over the deploy's docker network.
+//
+// It is a separate binary from the user CLI (cmd/6net) on purpose. The gateway
+// is configured entirely by OVERLAY_* environment variables a deploy sets, runs
+// only inside a container, and has nothing to say to a person at a terminal;
+// the CLI a customer installs should not carry a door that is only ever the
+// platform's to open.
+//
+// The runtime is the one Gentility's connector runs as `connector gateway`
+// (node/cmd/connector/gateway.go), ported onto this module's own packages so
+// 6net can run its gateway with no dependency on gentility-core.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/internal/traffic"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
+)
+
+// name is what this binary calls itself in every line it prints.
+const name = "6net-gateway"
+
+const synopsis = name + " [--verbose] [--version]"
+
+const about = `
+Runs 6net's platform gateway. Configuration is entirely environment:
+
+  OVERLAY_HEAD_URL         the head's control URL (required)
+  OVERLAY_HOSTNAME         the tailnet hostname to join as (required)
+  OVERLAY_STATE_DIR        where the gateway's identity lives (required)
+  OVERLAY_UPSTREAM         the control plane's overlay listener, http://host:port (required)
+  OVERLAY_INGRESS_SECRET   the secret the control plane also holds (required)
+  OVERLAY_LEASE_ADDR       where the lease API listens, never an overlay address (required)
+  OVERLAY_PREAUTH_KEY      first boot only, with OVERLAY_ENROLLMENT_ID and OVERLAY_NONCE
+
+After the first boot the state directory is the identity, and the three
+one-shot variables may be unset.
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// run parses the command line and, unless it was asked only for help or the
+// version, runs the gateway until ctx ends or something stops it.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	verbose := flags.Bool("verbose", false, "print the overlay library's own logging")
+	showVersion := flags.Bool("version", false, "print the version and exit")
+
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return help(stdout, flags)
+		}
+		diagnosticf(stderr, "%s: %v", name, err)
+		return exitcodes.Usage
+	}
+	if flags.NArg() > 0 {
+		diagnosticf(stderr, "%s: unexpected argument %q", name, flags.Arg(0))
+		return exitcodes.Usage
+	}
+	if *showVersion {
+		fmt.Fprintln(stdout, version.String())
+		return exitcodes.OK
+	}
+
+	return runGateway(ctx, *verbose, stdout, stderr)
+}
+
+// runGateway is the platform's own node: a machine node, terminating TLS on
+// the overlay and forwarding what arrives to the control plane over the
+// deploy's docker network.
+//
+// It is `join` plus a door. The join half is identical — come up, exchange,
+// hold the config channel open, beat presence — and the three differences are
+// all consequences of being the thing every other node is named by:
+//
+//   - it reaches the control plane directly by container alias rather than
+//     over the overlay through a gateway, because it is the gateway;
+//   - it names ITSELF in the signed peer header, with the same secret and the
+//     same MAC it names everybody else with;
+//   - it serves as soon as it holds addresses and a certificate, without
+//     waiting for its own config document. This door is how every other
+//     node's document reaches it, and a gateway that waited for its own would
+//     be half of a deadlock.
+//
+// It runs two doors. Inbound is TLS on 443 on every overlay address it holds;
+// outbound is the lease API on OVERLAY_LEASE_ADDR, on the docker network and
+// never on the overlay. The inbound door serves without a config document; the
+// outbound one answers 503 until it has one, because a lease resolves a
+// service out of the document and a gateway with none has no authority to say
+// whether a service exists.
+func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int {
+	say, complain := narrate(stdout, stderr)
+
+	cfg, err := gateway.Read()
+	if err != nil {
+		return complain(err)
+	}
+
+	node, addresses, err := enroll.Join(ctx, cfg.Join, libraryLogger(verbose, stderr))
+	if err != nil {
+		return complain(err)
+	}
+	defer node.Close()
+	say("%s joined as %s with %d address(es)", version.String(), cfg.Join.Hostname, len(addresses))
+
+	// The address this gateway names itself by, and — since it is its own
+	// gateway — the one it writes down as the gateway it reaches the control
+	// plane through. Every address it holds resolves to this same node, and
+	// the lowest is stable across restarts.
+	self, err := enroll.SelfPeer(addresses)
+	if err != nil {
+		return complain(err)
+	}
+	cfg.Join.GatewayAddr = netip.AddrPortFrom(self, gateway.Port)
+
+	store := &state.Store{Dir: cfg.Join.StateDir}
+	client := gateway.SelfClient(cfg.Secret, self)
+
+	stored, err := gatewayIdentity(ctx, cfg, store, client)
+	if err != nil {
+		return complain(err)
+	}
+	say("exchanged: node %s", stored.NodeID)
+
+	certs := gateway.NewCerts(cfg.Upstream, cfg.Secret, nil, say)
+
+	leaf, err := certs.Fetch(ctx, addresses)
+	if err != nil {
+		return complain(firstCertFailure(err))
+	}
+	say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
+
+	go func() {
+		if err := certs.Run(ctx, node.Addresses); err != nil && ctx.Err() == nil {
+			say("the renewal loop stopped: %v", err)
+		}
+	}()
+
+	inbound := gateway.NewInbound(cfg.Upstream, gateway.Attributor(node.WhoIs), cfg.Secret, say)
+
+	// TLS 1.3 and nothing older. Both ends of this handshake are ours — the
+	// connector on one side, a leaf our own CA issued on the other — so there
+	// is no old client to keep working.
+	//
+	// http/1.1 and only http/1.1, because that is what the door behind this
+	// speaks: Inbound is an httputil.ReverseProxy over http.Transport, so a
+	// client that negotiated h2 would be talking a protocol nothing here
+	// serves.
+	go gateway.Listen(ctx, node, gatewayTLS(certs.GetCertificate), inbound, say)
+
+	// The outbound door. It is bound before the config loop starts so that an
+	// address already in use is a refusal at boot rather than a gateway that
+	// looked healthy and had no way onto the overlay.
+	//
+	// One secret in the list today: this container holds a single
+	// OVERLAY_INGRESS_SECRET, and the list is what a rotation would grow.
+	services := &gateway.Services{}
+	leases := gateway.NewLease([][]byte{cfg.Secret}, services, node.DialBound, say)
+
+	leaseListener, err := net.Listen("tcp", cfg.LeaseAddr.String())
+	if err != nil {
+		return complain(fmt.Errorf("binding the lease API on %s: %w", cfg.LeaseAddr, err))
+	}
+	say("lease API on %s", leaseListener.Addr())
+
+	go func() {
+		if err := gateway.Serve(ctx, leaseListener, leases); err != nil && ctx.Err() == nil {
+			say("the lease API stopped: %v", err)
+		}
+	}()
+
+	configs := config.New(cfg.Upstream.String(), stored, store, client)
+	configs.Log = say
+
+	presence := &report.Reporter{
+		BaseURL:    cfg.Upstream.String(),
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Status:     heartbeat(node, say),
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	go presence.Run(ctx)
+
+	// What the gateway carries for every organization it serves, per peer
+	// (internal/traffic).
+	counted := &traffic.Reporter{
+		BaseURL:    cfg.Upstream.String(),
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Read:       node.PeerCounters,
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	go counted.Run(ctx)
+
+	err = configs.Run(ctx, func(document *config.Document) error {
+		grants, err := document.AdoptGrants(node)
+		if err != nil {
+			return err
+		}
+
+		// The same grants the dialler will pin a source from, so the directory
+		// and the dial cannot disagree about which organizations this gateway
+		// is in.
+		services.Apply(document, grants)
+
+		say("config rev %d applied", document.Revision)
+		return nil
+	})
+
+	if errors.Is(err, context.Canceled) {
+		return exitcodes.OK
+	}
+	return complain(err)
+}
+
+// gatewayTLS is the inbound door's TLS configuration: TLS 1.3 only, and
+// http/1.1 only. See runGateway for why each.
+func gatewayTLS(getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
+	return &tls.Config{
+		GetCertificate: getCertificate,
+		MinVersion:     tls.VersionTLS13,
+		NextProtos:     []string{"http/1.1"},
+	}
+}
+
+// gatewayIdentity answers who this gateway is, exchanging the nonce only if it
+// has to. The material lives an hour, and a restarted process that exchanged
+// again past it would be a 410 that kills a gateway that was working
+// perfectly.
+//
+// The environment is read on the same rule (enroll.ReadJoinOrRejoin): a
+// container re-created without the spent one-shot variables comes back on the
+// node in its state volume.
+func gatewayIdentity(ctx context.Context, cfg gateway.Config, store *state.Store, client *http.Client) (state.Node, error) {
+	stored, err := store.LoadNode()
+	switch {
+	case err == nil:
+		return stored, nil
+	case !state.IsNotEnrolled(err):
+		return state.Node{}, err
+	}
+
+	return enroll.Exchange(ctx, client, cfg.Upstream.String(), cfg.Join, store)
+}
+
+// firstCertFailure names the one refusal at boot that is nobody's to retry.
+//
+// A 401 from the cert endpoint means the control plane and this container do
+// not hold the same OVERLAY_INGRESS_SECRET, and that is not a state that
+// improves by starting again: the same mismatch would refuse every peer header
+// too. Everything else — the control plane not up yet, a 422 about the
+// addresses — is retryable, and a supervisor restarting into it is the retry.
+func firstCertFailure(err error) error {
+	var refused *gateway.RefusedError
+	if errors.As(err, &refused) && refused.StatusCode == http.StatusUnauthorized {
+		return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+			"%w — the control plane did not accept this container's internal bearer, which means "+
+				"the two do not hold the same %s",
+			err, gateway.VarIngressSecret,
+		))
+	}
+
+	return err
+}
+
+// heartbeat is what a beat says about this node's own path to the overlay.
+func heartbeat(node *tsnode.Node, say func(string, ...any)) func(context.Context) (report.Status, error) {
+	return func(ctx context.Context) (report.Status, error) {
+		seen, err := node.Status(ctx)
+		if err != nil {
+			return report.Status{}, err
+		}
+		return statusOf(seen, say), nil
+	}
+}
+
+// statusOf turns what the overlay library observed into a presence beat. An
+// incomplete observation is a line in the log and never a skipped beat:
+// presence is what makes this node visible.
+func statusOf(seen tsnode.Report, say func(string, ...any)) report.Status {
+	if seen.ObservationsErr != nil {
+		say("network observations incomplete: %v", seen.ObservationsErr)
+	}
+
+	addresses := make([]string, 0, len(seen.Addresses))
+	for _, address := range seen.Addresses {
+		addresses = append(addresses, address.String())
+	}
+
+	return report.Status{
+		NetworkReportVersion: 1,
+		PeerPaths:            seen.PeerPaths,
+		LocalAddresses:       seen.LocalAddresses,
+		HomeDERP:             seen.HomeDERP,
+		Endpoint:             seen.Endpoint,
+		Relayed:              seen.Relayed,
+		Addresses:            addresses,
+	}
+}
+
+// narrate is how the gateway talks to whoever started it: say for the
+// ordinary line on stdout, complain for the one that ends the process.
+//
+// complain is the whole of the exit-code conversation. A refusal that named
+// its own code keeps it — Usage means fix the recipe, EnrollRefused means
+// enrol again — and everything else is Temporary, which is a supervisor's
+// instruction to start the command again.
+func narrate(stdout, stderr io.Writer) (func(string, ...any), func(error) int) {
+	say := func(format string, args ...any) {
+		fmt.Fprintln(stdout, terminal.Text(fmt.Sprintf(format, args...)))
+	}
+
+	complain := func(err error) int {
+		diagnosticf(stderr, "%s: %v", name, err)
+		if code, fatal := exitcodes.Of(err); fatal {
+			return code
+		}
+		return exitcodes.Temporary
+	}
+
+	return say, complain
+}
+
+// libraryLogger is the --verbose overlay logger, or nil when quiet: nil is
+// what tsnet reads as "say nothing".
+func libraryLogger(verbose bool, stderr io.Writer) func(string, ...any) {
+	if !verbose {
+		return nil
+	}
+	return func(format string, args ...any) { diagnosticf(stderr, format, args...) }
+}
+
+// diagnosticf writes one terminal line. The completed message is sanitized so
+// an error returned by a library cannot insert terminal controls or new lines.
+func diagnosticf(w io.Writer, format string, args ...any) {
+	message := strings.TrimSuffix(fmt.Sprintf(format, args...), "\n")
+	fmt.Fprintln(w, terminal.Text(message))
+}
+
+// help answers --help from the very flag set the parse used, so a flag cannot
+// go undocumented. It returns the exit code, which is 0.
+func help(w io.Writer, flags *flag.FlagSet) int {
+	fmt.Fprintf(w, "usage: %s\n\n", synopsis)
+	flags.SetOutput(w)
+	flags.PrintDefaults()
+	fmt.Fprint(w, about)
+	return exitcodes.OK
+}
