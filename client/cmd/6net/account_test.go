@@ -436,7 +436,7 @@ func TestCLIAcceptRefusesCLIArgsAndReadsStdin(t *testing.T) {
 
 	// 1. Refuse positional invite link / token argument WITHOUT echoing the secret.
 	for _, badArgs := range [][]string{
-		{"accept", "--state-dir", stateDir, "https://account.6net.io/invites#t=" + secretInvite},
+		{"accept", "--state-dir", stateDir, "https://login.6net.io/invites#t=" + secretInvite},
 		{"accept", "--state-dir", stateDir, "--", secretInvite},
 		{"accept", "--state-dir", stateDir, "--token=" + secretInvite},
 	} {
@@ -456,7 +456,7 @@ func TestCLIAcceptRefusesCLIArgsAndReadsStdin(t *testing.T) {
 
 	// 2. Accept invite URL via stdin.
 	var out, stderr bytes.Buffer
-	code := runWithDeps(t.Context(), []string{"accept", "--state-dir", stateDir}, strings.NewReader("https://account.6net.io/invites#t="+secretInvite+"\n"), &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+	code := runWithDeps(t.Context(), []string{"accept", "--state-dir", stateDir}, strings.NewReader("https://login.6net.io/invites#t="+secretInvite+"\n"), &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
 	if code != 0 {
 		t.Fatalf("accept from stdin failed %d: %s", code, stderr.String())
 	}

@@ -173,7 +173,8 @@ WebAuthn.
 
 - One linux/amd64 image. PostgreSQL 18, own database `sixnet_accounts`, own
   role. `bin/migrate` runs before each version starts.
-- Public name `account.6net.io`; on staging `account.staging.6net.io`. Both are
+- Public name `login.6net.io`; on staging `login-staging.6net.io` (flat
+  hostnames on `6net.io`, with overlay MagicDNS moving to `6node.net`). Both are
   checked against the first client's list of public names before creation.
 - One instance is enough. Two are safe, because all shared state is in
   Postgres.
@@ -331,13 +332,13 @@ rule 3 applies to it.
 
 A passkey is added to an existing account and never creates one.
 
-- **RP ID and origin.** Production is `account.6net.io` and
-  `https://account.6net.io`; staging is `account.staging.6net.io` and
-  `https://account.staging.6net.io`. Each accepts only its own. The RP ID must
+- **RP ID and origin.** Production is `login.6net.io` and
+  `https://login.6net.io`; staging is `login-staging.6net.io` and
+  `https://login-staging.6net.io`. Each accepts only its own. The RP ID must
   not be `6net.io`. Devices get names under the installation's base domain,
-  which is also `6net.io` for the first client, so a wider RP ID would let a
-  user's device ask for 6net passkeys. It cannot change later without losing
-  every passkey.
+  which is moving to `6node.net` (while `6net.io` was the first client's
+  original base domain), so a wider RP ID would let a user's device ask for
+  6net passkeys. It cannot change later without losing every passkey.
 - **Challenges** are 32 random bytes kept on the server, tied to one purpose
   and one browser session, valid for 5 minutes. One
   `DELETE … WHERE … AND expires_at > now() RETURNING` checks and consumes one,
@@ -1201,4 +1202,11 @@ None of this blocks PRs 1 to 5. The O-8 verification needs the staging half.
   and is to be revisited before a second. This is the second.
 - An SMTP account, with SPF, DKIM and DMARC for the sending domain.
 - A GitHub OAuth app for production, and one for staging.
-- DNS for `account.6net.io` and `account.staging.6net.io`.
+- DNS for `login.6net.io` and `login-staging.6net.io` (plus `6node.net` for
+  overlay MagicDNS).
+- *Cleared for staging on 2026-12-18:* co-locate `accounts/` on the existing
+  staging host alongside `control/` (revisit dedicated machines before
+  production); verify `6net.io` on the existing transactional SMTP provider
+  with SPF/DKIM/DMARC; create the staging GitHub OAuth app under a dedicated
+  `6net` GitHub org; use `login.6net.io` / `login-staging.6net.io` for accounts
+  and `6node.net` for overlay MagicDNS.

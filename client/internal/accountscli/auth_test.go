@@ -18,7 +18,7 @@ func TestAuthStoreSaveLoadClearAndPermissions(t *testing.T) {
 	}
 
 	creds := Credentials{
-		Origin:      "https://account.6net.io/",
+		Origin:      "https://login.6net.io/",
 		Token:       "6nc_supersecret_token_value",
 		DeviceLabel: "laptop",
 		NodeID:      "01950000-0000-7000-8000-000000000001",
@@ -47,7 +47,7 @@ func TestAuthStoreSaveLoadClearAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got.Origin != "https://account.6net.io" || got.Token != creds.Token || got.DeviceLabel != "laptop" || got.NodeID != creds.NodeID {
+	if got.Origin != "https://login.6net.io" || got.Token != creds.Token || got.DeviceLabel != "laptop" || got.NodeID != creds.NodeID {
 		t.Fatalf("loaded mismatch: %+v", got)
 	}
 
@@ -73,7 +73,7 @@ func TestAuthStoreTightensPreExistingLooseDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := store.Save(Credentials{Origin: "https://account.6net.io", Token: "6nc_secret"}); err != nil {
+	if err := store.Save(Credentials{Origin: "https://login.6net.io", Token: "6nc_secret"}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	di, err := os.Stat(store.DirPath())
@@ -88,7 +88,7 @@ func TestAuthStoreTightensPreExistingLooseDir(t *testing.T) {
 func TestAuthStoreRefusesLoosePermissionsAndSymlink(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	store := &AuthStore{Dir: dir}
-	if err := store.Save(Credentials{Origin: "https://account.6net.io", Token: "6nc_secret_perm_check"}); err != nil {
+	if err := store.Save(Credentials{Origin: "https://login.6net.io", Token: "6nc_secret_perm_check"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(store.Path(), 0o644); err != nil {
@@ -100,7 +100,7 @@ func TestAuthStoreRefusesLoosePermissionsAndSymlink(t *testing.T) {
 
 	// Symlink check.
 	target := filepath.Join(t.TempDir(), "real.json")
-	if err := os.WriteFile(target, []byte(`{"origin":"https://account.6net.io","token":"6nc_sym"}`), 0o600); err != nil {
+	if err := os.WriteFile(target, []byte(`{"origin":"https://login.6net.io","token":"6nc_sym"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(store.Path()); err != nil {
@@ -120,7 +120,7 @@ func TestAuthStoreRefusesSymlinkedAccountsDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	targetAuth := filepath.Join(realTargetDir, authFileName)
-	if err := os.WriteFile(targetAuth, []byte(`{"origin":"https://account.6net.io","token":"6nc_symdir"}`), 0o600); err != nil {
+	if err := os.WriteFile(targetAuth, []byte(`{"origin":"https://login.6net.io","token":"6nc_symdir"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,7 +133,7 @@ func TestAuthStoreRefusesSymlinkedAccountsDir(t *testing.T) {
 	if _, err := store.Load(); err == nil {
 		t.Fatal("Load() accepted symlinked accounts/ directory")
 	}
-	if err := store.Save(Credentials{Origin: "https://account.6net.io", Token: "6nc_new_tok"}); err == nil {
+	if err := store.Save(Credentials{Origin: "https://login.6net.io", Token: "6nc_new_tok"}); err == nil {
 		t.Fatal("Save() accepted symlinked accounts/ directory")
 	}
 	// Verify Save() did not overwrite the target file through the symlink.
@@ -154,7 +154,7 @@ func TestAuthStoreRefusesSymlinkedAccountsDir(t *testing.T) {
 
 func TestCredentialsStringRedactsToken(t *testing.T) {
 	const secret = "6nc_must_never_leak_123456"
-	c := Credentials{Origin: "https://account.6net.io", Token: secret, DeviceLabel: "box"}
+	c := Credentials{Origin: "https://login.6net.io", Token: secret, DeviceLabel: "box"}
 	for _, rendered := range []string{fmt.Sprint(c), fmt.Sprint(&c)} {
 		if strings.Contains(rendered, secret) {
 			t.Fatalf("token leaked in String(): %q", rendered)
@@ -174,15 +174,15 @@ func TestOriginResolutionAndMismatchRefusal(t *testing.T) {
 	if err != nil || got != "http://127.0.0.1:4000" {
 		t.Fatalf("env loopback ResolveOrigin = %q, %v", got, err)
 	}
-	if _, err := ResolveOrigin("http://account.6net.io", "", ""); err == nil {
+	if _, err := ResolveOrigin("http://login.6net.io", "", ""); err == nil {
 		t.Fatal("accepted non-loopback HTTP origin")
 	}
 
-	creds := Credentials{Origin: "https://account.6net.io", Token: "6nc_tok"}
-	if got, err := ResolveStoredOrigin(creds, "", ""); err != nil || got != "https://account.6net.io" {
+	creds := Credentials{Origin: "https://login.6net.io", Token: "6nc_tok"}
+	if got, err := ResolveStoredOrigin(creds, "", ""); err != nil || got != "https://login.6net.io" {
 		t.Fatalf("ResolveStoredOrigin default = %q, %v", got, err)
 	}
-	if got, err := ResolveStoredOrigin(creds, "https://account.6net.io:443/", ""); err != nil || got != "https://account.6net.io" {
+	if got, err := ResolveStoredOrigin(creds, "https://login.6net.io:443/", ""); err != nil || got != "https://login.6net.io" {
 		t.Fatalf("ResolveStoredOrigin equivalent = %q, %v", got, err)
 	}
 	if _, err := ResolveStoredOrigin(creds, "https://evil.example", ""); err == nil {

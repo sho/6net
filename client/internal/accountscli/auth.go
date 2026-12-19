@@ -17,7 +17,7 @@ import (
 
 const (
 	// DefaultOrigin is the default 6net accounts service origin.
-	DefaultOrigin = "https://account.6net.io"
+	DefaultOrigin = "https://login.6net.io"
 
 	// EnvOrigin overrides the accounts service origin.
 	EnvOrigin = "SIXNET_ACCOUNTS_ORIGIN"

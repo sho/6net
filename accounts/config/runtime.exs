@@ -55,7 +55,7 @@ if config_env() == :prod do
     socket_options: if(text.("ECTO_IPV6", "false") in ~w(true 1), do: [:inet6], else: [])
 
   config :sixnet_accounts, SixnetAccountsWeb.Endpoint,
-    url: [host: required.("PHX_HOST", "For example: account.6net.io"), port: 443, scheme: "https"],
+    url: [host: required.("PHX_HOST", "For example: login.6net.io"), port: 443, scheme: "https"],
     http: [ip: {0, 0, 0, 0, 0, 0, 0, 0}],
     secret_key_base: required.("SECRET_KEY_BASE", "Make one with: mix phx.gen.secret")
 

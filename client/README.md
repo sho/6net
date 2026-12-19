@@ -34,7 +34,7 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
 6net logout
 ```
 
-- `6net login` authenticates via the accounts service (`https://account.6net.io`
+- `6net login` authenticates via the accounts service (`https://login.6net.io`
   by default; override with `--accounts-origin` or `SIXNET_ACCOUNTS_ORIGIN`),
   stores the CLI token in a `0600` file inside a `0700` `accounts/` directory
   under the state directory, enrolls the device in memory without writing

@@ -1,0 +1,204 @@
+# 6net Staging Deploy & O-8 Verification Runbook
+
+This runbook covers standing up `control/` + `accounts/` on staging and running
+the live two-device **O-8** proof ("join two composable orgs on one device
+without Gentility").
+
+Decisions locked on 2026-12-18:
+- **Hosting (staging):** co-locate `accounts/` on the existing staging host
+  alongside `control/`, as its own container with its own Postgres 18 database
+  (`sixnet_accounts`) and role, calling `control/` privately over localhost or
+  internal container networking. Revisit dedicated machines before production.
+- **Domains (Tailscale split):**
+  - Web, email, and login on **`6net.io`**: `login-staging.6net.io` (staging),
+    `login.6net.io` (production).
+  - Overlay MagicDNS (`OVERLAY_BASE_DOMAIN`) on **`6node.net`** (and
+    `staging.6node.net` on staging once `6node.net` is wired in Cloudflare — or
+    keep existing `staging.6net.io` during staging; `login-staging.6net.io` is
+    a sibling of `staging.6net.io`, so joined staging devices never intercept
+    it).
+- **SMTP:** verified `6net.io` sender on the existing transactional SMTP
+  provider (SPF, DKIM, DMARC).
+- **GitHub OAuth:** staging OAuth app under a dedicated **`6net` GitHub org**.
+
+---
+
+## 1. Owner provisioning checklist
+
+### 1a. Move `6node.net` from Porkbun to Cloudflare
+
+`6node.net` is the overlay MagicDNS domain (resolved inside joined devices by
+6net's resolver, like `*.ts.net`). It does not need per-device public DNS
+records, but moving it to Cloudflare puts both zones (`6net.io` and `6node.net`)
+under one roof, clears Porkbun parking records, and prepares for DNSSEC/CAA or
+future ACME DNS-01 certs.
+
+1. In **Cloudflare**: add site `6node.net` (Free plan).
+2. Delete any imported Porkbun parking `A` / `ALIAS` / `CNAME` records (keep
+   the zone clean — no default parking page).
+3. Copy Cloudflare's two assigned nameservers.
+4. In **Porkbun** → Domain Management → `6node.net` → **Authoritative
+   Nameservers**: replace Porkbun's nameservers with Cloudflare's two
+   nameservers and save.
+5. Wait for Cloudflare to mark `6node.net` active (usually 5–15 minutes), then
+   optionally enable DNSSEC (paste Cloudflare's DS record back in Porkbun).
+
+### 1b. Staging DNS & email authentication on `6net.io` (Cloudflare)
+
+1. Confirm `login-staging.6net.io` does not collide with any existing staging
+   public name.
+2. Add DNS record(s) (`A` and/or `AAAA`) for **`login-staging.6net.io`**
+   pointing to the staging host's HTTPS reverse proxy.
+   - Note: DNS-only (grey cloud) terminating TLS on the staging reverse proxy
+     is simplest — then `TRUSTED_PROXY` only needs that proxy's IP/CIDR. If
+     orange-clouded through Cloudflare, `TRUSTED_PROXY` must list both your
+     reverse proxy IP/CIDR and Cloudflare's proxy CIDRs so `X-Forwarded-For`
+     rate limiting resolves the real client IP.
+3. Add **SPF**, **DKIM**, and **DMARC** TXT records for `6net.io` from your
+   transactional SMTP provider and wait for domain verification.
+
+### 1c. Staging GitHub OAuth app (under the `6net` GitHub org)
+
+1. In GitHub under the **`6net`** org → **Settings → Developer settings → OAuth
+   Apps → New OAuth App**:
+   - **Application name:** `6net Staging`
+   - **Homepage URL:** `https://login-staging.6net.io`
+   - **Authorization callback URL:**
+     `https://login-staging.6net.io/auth/github/callback`
+2. Generate a client secret and save `GITHUB_CLIENT_ID` and
+   `GITHUB_CLIENT_SECRET` in the staging secret store.
+
+---
+
+## 2. Update staging `control/` to `main`
+
+1. Build/push the `control/` `linux/amd64` release image from `sho/6net` `main`
+   (`control/Dockerfile`) and deploy it to the staging host.
+   - Keep `DEPLOY_DESTINATION=staging`.
+   - Ensure `LOGIN_ORIGIN=https://login-staging.6net.io` (if set for node
+     config) and `OVERLAY_BASE_DOMAIN` matches the staging head (`staging.6net.io`
+     or `staging.6node.net`).
+   - Run database migrations before starting the new version:
+     ```sh
+     bin/migrate
+     ```
+2. Create the native identity tenant once (save the printed bearer credential
+   into the staging secret store as `CONTROL_CREDENTIAL` for `accounts/` — it
+   is printed only once):
+   ```sh
+   bin/sixnet eval 'Sixnet.Release.create_tenant("native", max_networks: 20_000)'
+   ```
+3. If the staging platform gateway is not placed yet, bootstrap it (idempotent;
+   does nothing if already placed):
+   ```sh
+   bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/run/6net/gateway.env")'
+   # Start the staging gateway with /run/6net/gateway.env before expiry, then run again:
+   bin/sixnet eval 'Sixnet.Release.bootstrap_gateway("/run/6net/gateway.env")'
+   # Once placed, delete /run/6net/gateway.env.
+   ```
+
+---
+
+## 3. Provision and deploy `accounts/` on staging
+
+### 3a. Postgres 18 database and role
+
+On the staging Postgres 18 instance (separate DB and role from `control/`):
+
+```sql
+CREATE ROLE sixnet_accounts WITH LOGIN PASSWORD '<generated-password>';
+CREATE DATABASE sixnet_accounts OWNER sixnet_accounts;
+```
+
+### 3b. Release image and environment
+
+Build/push the `accounts/` `linux/amd64` image from `sho/6net` `main`
+(`accounts/Dockerfile`), run `bin/migrate` before starting `bin/server`, and
+route `https://login-staging.6net.io` through the staging reverse proxy to port
+`4010` (plain HTTP behind TLS termination).
+
+Required environment variables (from `accounts/config/runtime.exs`):
+
+| Variable | Staging value / notes |
+|---|---|
+| `PHX_SERVER` | `true` |
+| `PORT` | `4010` |
+| `PHX_HOST` | `login-staging.6net.io` (also sets WebAuthn origin `https://login-staging.6net.io` and RP ID `login-staging.6net.io`) |
+| `DATABASE_URL` | `ecto://sixnet_accounts:<PASS>@<HOST>/sixnet_accounts` |
+| `SECRET_KEY_BASE` | 64+ byte random secret (`mix phx.gen.secret`) |
+| `CONTROL_URL` | Private URL to staging `control/` main listener (e.g. `http://127.0.0.1:4000` or internal container URL) |
+| `CONTROL_CREDENTIAL` | Bearer token printed by `Sixnet.Release.create_tenant("native", max_networks: 20_000)` |
+| `SMTP_URL` | `smtp://USER:PASS@HOST:587` (mandatory STARTTLS) or `smtps://USER:PASS@HOST:465` (implicit TLS); strict CA verification enforced |
+| `MAIL_FROM` | `6net Staging <login@6net.io>` |
+| `TRUSTED_PROXY` | Comma-separated IP/CIDR of the staging reverse proxy so `X-Forwarded-For` rate limits work per client |
+| `GITHUB_CLIENT_ID` | From step 1c (optional; if omitted along with secret, GitHub button is hidden) |
+| `GITHUB_CLIENT_SECRET` | From step 1c |
+| `NEW_NETWORKS_PER_DAY` | `500` (default) |
+| `MAX_NETWORKS` | `20000` (matches `max_networks:` on the `native` tenant in `control/`) |
+
+### 3c. Post-deploy smoke checks
+
+```sh
+curl -fsS https://login-staging.6net.io/healthz
+curl -fsS https://login-staging.6net.io/readyz
+```
+
+Both must return `200 OK` (`/readyz` verifies `control/` connectivity and that
+the outbox is not paused).
+
+---
+
+## 4. Live O-8 two-device verification script
+
+Per `docs/superpowers/specs/2026-12-16-native-identity-design.md` Section 5
+("The O-8 verification"), run by someone other than the code author using two
+real devices of Ada's (laptop + second device) and one device of Bob's, with
+**no Gentility account or software** on Ada's devices.
+
+Build the standalone `6net` binary from `client/` on `main`:
+
+```sh
+cd client
+CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop -o 6net ./cmd/6net
+```
+
+Point the CLI at staging on each test device:
+
+```sh
+export SIXNET_ACCOUNTS_ORIGIN=https://login-staging.6net.io
+```
+
+Setup prefix order: Bob signs up first and creates **Beta** (lowest prefix) and
+then **Acme** (middle prefix). Ada signs up by email link (and optionally tests
+passkey registration + GitHub connect), accepts Bob's invite to **Acme** before
+enrolling her first device, so Ada's personal org gets the highest prefix.
+
+1. **Join two orgs on two devices:** Ada runs `6net login` on Device 1 and
+   Device 2 (approving each in the browser). Verify `6net orgs` and
+   `6net devices` show both devices with **one node ID, one key, and two IPv6
+   `/64` addresses** (personal + Acme).
+2. **Baseline connection stays open:** On Device 1, run
+   `6net share 22 --org <personal-slug> --kind ssh` (or another test TCP port).
+   Open a persistent connection from Device 2 to Device 1's **personal** IPv6
+   address and **leave it open through steps 3–6**.
+3. **Reach opens in Acme without switching:** Confirm the same port on Device
+   1's **Acme** IPv6 address is refused from Device 2. Run
+   `6net share 22 --org <acme-slug> --kind ssh` on Device 1. Confirm Device 2
+   now connects to Device 1's Acme address with no login, restart, or drop of
+   the step-2 personal connection.
+4. **Reach closes:** Run `6net unshare 22 --org <acme-slug>` on Device 1.
+   Confirm a new connection from Device 2 to Device 1's Acme address is refused
+   within 10 seconds (and record behavior of any already-open Acme connection).
+   Step-2 personal connection remains open.
+5. **Isolation:** Confirm Bob's device in Acme cannot reach Device 1's shared
+   port, and nothing reaches an Acme address from Ada's personal network.
+6. **Home organisation removal + live gateway rotation:** Bob invites Ada to
+   **Beta** (lowest prefix → Beta becomes home); Ada runs `6net accept` and
+   verifies Device 1 now has 3 addresses. Bob then removes Ada from Beta while
+   Beta is home. Confirm:
+   - Beta address disappears; Acme and personal addresses, node ID, key, and
+     the step-2 personal connection stay alive.
+   - `6net share` / `6net unshare` in Acme still take effect live (proving the
+     daemon rotated its live gateway from Beta back to Acme without restart).
+7. **Clean up:** Run `6net logout` on test devices and verify local state is
+   removed only after server confirmation.

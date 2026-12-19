@@ -56,15 +56,15 @@ defmodule SixnetAccounts.PasskeysTest do
 
     test "accepts production and staging exact host RP IDs" do
       Application.put_env(:sixnet_accounts, Passkeys,
-        origin: "https://account.6net.io",
-        rp_id: "account.6net.io"
+        origin: "https://login.6net.io",
+        rp_id: "login.6net.io"
       )
 
       assert Passkeys.check!() == :ok
 
       Application.put_env(:sixnet_accounts, Passkeys,
-        origin: "https://account.staging.6net.io",
-        rp_id: "account.staging.6net.io"
+        origin: "https://login-staging.6net.io",
+        rp_id: "login-staging.6net.io"
       )
 
       assert Passkeys.check!() == :ok
@@ -72,7 +72,7 @@ defmodule SixnetAccounts.PasskeysTest do
 
     test "forbids 6net.io as RP ID and forbids wider parent domains" do
       Application.put_env(:sixnet_accounts, Passkeys,
-        origin: "https://account.6net.io",
+        origin: "https://login.6net.io",
         rp_id: "6net.io"
       )
 
@@ -93,8 +93,8 @@ defmodule SixnetAccounts.PasskeysTest do
       assert_raise ArgumentError, ~r/must match the origin host/, fn -> Passkeys.check!() end
 
       Application.put_env(:sixnet_accounts, Passkeys,
-        origin: "https://account.6net.io/extra",
-        rp_id: "account.6net.io"
+        origin: "https://login.6net.io/extra",
+        rp_id: "login.6net.io"
       )
 
       assert_raise ArgumentError, ~r/malformed/, fn -> Passkeys.check!() end

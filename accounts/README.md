@@ -77,7 +77,7 @@ Required settings:
 |---|---|
 | `DATABASE_URL` | `ecto://USER:PASS@HOST/DATABASE`. Not the control plane's database |
 | `SECRET_KEY_BASE` | 64 bytes or more; `mix phx.gen.secret` |
-| `PHX_HOST` | The public name, such as `account.6net.io`. Sign-in links point to it |
+| `PHX_HOST` | The public name, such as `login.6net.io`. Sign-in links point to it |
 | `CONTROL_URL` | The control API's address, such as `https://control.6net.io` |
 | `CONTROL_CREDENTIAL` | This service's tenant credential |
 | `SMTP_URL` | `smtp://USER:PASS@HOST:587`, which must move to TLS, or `smtps://USER:PASS@HOST:465`. The server's certificate is checked against the image's CA certificates. Percent-encode a `@`, `:`, `/` or `%` in the name or password |

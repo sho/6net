@@ -41,8 +41,8 @@ func TestDeviceAuthAndWaitForToken(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"device_code":               "dev_code_secret_1",
 				"user_code":                 "BCDF-GHJK",
-				"verification_uri":          "https://account.6net.io/device",
-				"verification_uri_complete": "https://account.6net.io/device?user_code=BCDF-GHJK",
+				"verification_uri":          "https://login.6net.io/device",
+				"verification_uri_complete": "https://login.6net.io/device?user_code=BCDF-GHJK",
 				"expires_in":                600,
 				"interval":                  5,
 			})
@@ -363,12 +363,12 @@ func TestSecretRedactionInErrorsAndStrings(t *testing.T) {
 		fmt.Sprint(&DeviceAuthResponse{DeviceCode: deviceCodeSecret, UserCode: "BCDF-GHJK"}),
 		fmt.Sprint(TokenResponse{AccessToken: bearerSecret, TokenType: "Bearer"}),
 		fmt.Sprint(&TokenResponse{AccessToken: bearerSecret, TokenType: "Bearer"}),
-		fmt.Sprint(Credentials{Origin: "https://account.6net.io", Token: bearerSecret}),
-		fmt.Sprint(&Credentials{Origin: "https://account.6net.io", Token: bearerSecret}),
+		fmt.Sprint(Credentials{Origin: "https://login.6net.io", Token: bearerSecret}),
+		fmt.Sprint(&Credentials{Origin: "https://login.6net.io", Token: bearerSecret}),
 	)
 
 	// Also verify ExtractInviteToken error never echoes input.
-	_, err = ExtractInviteToken("https://account.6net.io/invites?bad=" + inviteSecret)
+	_, err = ExtractInviteToken("https://login.6net.io/invites?bad=" + inviteSecret)
 	outputs = append(outputs, err.Error())
 
 	for _, out := range outputs {
@@ -386,15 +386,15 @@ func TestExtractInviteToken(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{in: "https://account.6net.io/invites#t=rawToken123", want: "rawToken123"},
-		{in: "  https://account.6net.io/invites#foo=1&t=tok_ABC-99  \n", want: "tok_ABC-99"},
+		{in: "https://login.6net.io/invites#t=rawToken123", want: "rawToken123"},
+		{in: "  https://login.6net.io/invites#foo=1&t=tok_ABC-99  \n", want: "tok_ABC-99"},
 		{in: "#t=fragOnlyToken", want: "fragOnlyToken"},
 		{in: "t=kvToken", want: "kvToken"},
 		{in: "plainRawTokenXYZ", want: "plainRawTokenXYZ"},
 		{in: "", wantErr: true},
 		{in: "   \n", wantErr: true},
-		{in: "https://account.6net.io/invites", wantErr: true},
-		{in: "https://account.6net.io/invites#other=1", wantErr: true},
+		{in: "https://login.6net.io/invites", wantErr: true},
+		{in: "https://login.6net.io/invites#other=1", wantErr: true},
 		{in: "two tokens", wantErr: true},
 	}
 	for _, tc := range cases {

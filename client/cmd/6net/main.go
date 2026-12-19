@@ -44,7 +44,7 @@ Join runs in the foreground. Use --stage then install for a system daemon.
 Use a private enrollment file or pipe it on stdin with -. Supply the trusted
 control origin separately. Leave revokes this device across ALL organizations.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
-Accounts origin defaults to https://account.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
+Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
 
 func main() {
