@@ -4,7 +4,7 @@ defmodule SixnetAccounts.Accounts.Passkeys do
 
   Enforces the section 2 rules:
 
-    * RP ID is the exact host of this service's origin (e.g. `account.6net.io`),
+    * RP ID is the exact host of this service's origin (e.g. `login.6net.io`),
       never the wider `6net.io` domain.
     * Challenges are 32 random bytes, tied to one purpose and one browser,
       valid for 5 minutes and consumed atomically by `DELETE ... RETURNING`.
@@ -77,7 +77,7 @@ defmodule SixnetAccounts.Accounts.Passkeys do
     :ok
   end
 
-  @doc "The configured WebAuthn origin (e.g. `https://account.6net.io`)."
+  @doc "The configured WebAuthn origin (e.g. `https://login.6net.io`)."
   @spec origin() :: String.t()
   def origin do
     case config()[:origin] do
@@ -89,7 +89,7 @@ defmodule SixnetAccounts.Accounts.Passkeys do
     end
   end
 
-  @doc "The configured WebAuthn RP ID (e.g. `account.6net.io`)."
+  @doc "The configured WebAuthn RP ID (e.g. `login.6net.io`)."
   @spec rp_id() :: String.t()
   def rp_id do
     case config()[:rp_id] do

@@ -86,7 +86,7 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	var noBrowser, asJSON bool
 
 	f.StringVar(&dir, "state-dir", "", "device state directory")
-	f.StringVar(&accountsOrigin, "accounts-origin", "", "accounts service origin (default https://account.6net.io)")
+	f.StringVar(&accountsOrigin, "accounts-origin", "", "accounts service origin (default https://login.6net.io)")
 
 	switch cmd {
 	case "login":
