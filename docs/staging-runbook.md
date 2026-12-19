@@ -154,12 +154,17 @@ Required environment variables (from `accounts/config/runtime.exs`):
    curl -fsS https://login-staging.6net.io/healthz
    curl -fsS https://login-staging.6net.io/readyz
    ```
-2. Verify `CONTROL_URL` and `CONTROL_CREDENTIAL` against staging `control/` from
-   inside the `accounts/` container:
+2. Verify `CONTROL_CREDENTIAL`'s format and recorded tenant ID from inside the
+   `accounts/` container:
    ```sh
    bin/sixnet_accounts eval 'SixnetAccounts.Release.control_report()'
    ```
-   Confirm it connects cleanly and reports the `native` tenant ID without error.
+   On a fresh empty database, this validates the credential shape and records
+   the `native` `tenant_id` (`tenant: :ok`, `paused: nil`), but makes **no HTTP
+   call** to `control/` yet (it only queries `control/` for organisations that
+   already have a prefix). Re-run `control_report()` right after Bob creates
+   Beta and Acme in Section 4 to verify live `CONTROL_URL` and credential
+   authentication.
 
 ---
 
@@ -180,10 +185,15 @@ CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_
 ```
 
 Setup prefix order: Bob signs up first at `https://login-staging.6net.io` and
-creates **Beta** (lowest prefix) and then **Acme** (middle prefix). Ada signs
-up by email link (and optionally tests passkey registration + GitHub connect),
-and accepts Bob's invite to **Acme** before enrolling her first device, so
-Ada's personal org gets the highest prefix.
+creates **Beta** (lowest prefix) and then **Acme** (middle prefix). Re-run
+`bin/sixnet_accounts eval 'SixnetAccounts.Release.control_report()'` in the
+`accounts/` container and confirm `tenant: :ok`, `paused: nil`,
+`networks_made: 2`, `networks_found: 2`, `unfinished_commands: 0`, and
+`unanswered: []` — this is the live proof that `CONTROL_URL` and
+`CONTROL_CREDENTIAL` authenticate cleanly against staging `control/`. Then Ada
+signs up by email link (and optionally tests passkey registration + GitHub
+connect), and accepts Bob's invite to **Acme** before enrolling her first
+device, so Ada's personal org gets the highest prefix.
 
 1. **Join two orgs and start the daemon on both devices:**
    `6net login` writes to `/var/lib/6net` by default (requiring root unless
