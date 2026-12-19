@@ -26,9 +26,29 @@ jobs:
           cache-dependency-path: client/go.sum
       - run: go vet ./...
       - run: go test ./...
-      - run: go test -race ./cmd/6net ./internal/accountscli ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress
+      - run: go test -race ./cmd/6net ./cmd/6net-gateway ./internal/accountscli ./internal/gateway ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress
         env:
           CGO_ENABLED: '1'
       - run: go build ./cmd/6net
+      - run: go build ./cmd/6net-gateway
       - run: go test -tags "$TAGS" ./...
       - run: go build -tags "$TAGS" ./cmd/6net
+      - run: go build -tags "$TAGS" ./cmd/6net-gateway
+      - run: GOOS=linux GOARCH=amd64 go build -tags "$TAGS" -o /dev/null ./cmd/6net-gateway
+
+  # The platform gateway's image, built without publishing it.
+  gateway-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: client
+          file: client/Dockerfile.gateway
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=gateway-image
+          cache-to: type=gha,scope=gateway-image,mode=max

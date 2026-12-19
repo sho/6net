@@ -1,0 +1,81 @@
+# 6net's platform gateway: cmd/6net-gateway in a container.
+#
+# Build from the repository root:
+#
+#   docker build --platform linux/amd64 -f client/Dockerfile.gateway client/
+#
+# Runtime contract
+#
+#   User         nobody (uid 65534, gid 65534). The gateway needs no privilege:
+#                its overlay listeners are tsnet's userspace netstack, and the
+#                lease API binds an unprivileged port (OVERLAY_LEASE_ADDR).
+#   State        /var/lib/6net-gateway, the default OVERLAY_STATE_DIR. It holds
+#                the gateway's tailnet identity and node credential, which are
+#                the only copies there are. Mount a NAMED volume here, e.g.
+#                `-v 6net-gateway-data:/var/lib/6net-gateway`: Docker seeds a new
+#                named volume with the image directory's ownership, so the
+#                volume arrives writable by uid 65534. A bind mount, or a
+#                volume created before this image did, must be chowned to
+#                65534 by hand. No VOLUME is declared, because an anonymous
+#                volume would quietly lose the identity when the container is
+#                re-created.
+#   Entrypoint   /usr/local/bin/6net-gateway, configured entirely by OVERLAY_*
+#                variables (see client/README.md). The one-shot
+#                OVERLAY_PREAUTH_KEY, OVERLAY_ENROLLMENT_ID and OVERLAY_NONCE
+#                are needed on the first boot only.
+#   Exit codes   2 is fatal and must not be restarted into (a missing variable,
+#                or the control plane refusing OVERLAY_INGRESS_SECRET at boot);
+#                75 is retryable. Use a bounded `on-failure` restart policy.
+
+# The Go version is client/go.mod's.
+ARG GO_VERSION=1.26.4
+ARG DEBIAN_VERSION=trixie-slim
+
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-trixie AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+# Release string stamped into the binary; "dev" is reserved for local
+# development endpoints and must not be used for an image.
+ARG VERSION=unreleased
+ARG COMMIT=
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# The distribution profile: CGO off and the restricted tags, so the gateway
+# opens no PeerAPI listener and carries no exit-node or Taildrop code.
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
+      -trimpath \
+      -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop \
+      -ldflags "-s -w -X github.com/sho/6net/client/internal/version.Connector=${VERSION} -X github.com/sho/6net/client/internal/version.Commit=${COMMIT}" \
+      -o /out/6net-gateway \
+      ./cmd/6net-gateway
+
+FROM debian:${DEBIAN_VERSION}
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+# Created here, owned by nobody, so a named volume mounted on it is seeded
+# writable for the user the gateway runs as.
+RUN mkdir -p /var/lib/6net-gateway \
+  && chown 65534:65534 /var/lib/6net-gateway \
+  && chmod 0700 /var/lib/6net-gateway
+
+COPY --from=builder /out/6net-gateway /usr/local/bin/6net-gateway
+
+# Fails the build, not the deploy, if the binary cannot run here.
+RUN /usr/local/bin/6net-gateway --version
+
+ENV OVERLAY_STATE_DIR=/var/lib/6net-gateway
+
+USER 65534:65534
+WORKDIR /var/lib/6net-gateway
+
+ENTRYPOINT ["/usr/local/bin/6net-gateway"]
