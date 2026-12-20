@@ -202,8 +202,13 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 	var exchange time.Duration
 	if !enrolled {
 		t1 := time.Now()
-		stored, err = enroll.Exchange(ctx, client, base, env, store)
+		exchangeCtx, stop := tsNode.UntilRevoked(ctx)
+		defer stop()
+		stored, err = enroll.Exchange(exchangeCtx, client, base, env, store)
 		if err != nil {
+			if revoked := enroll.Revoked(exchangeCtx, err); revoked != nil {
+				err = revoked
+			}
 			client.CloseIdleConnections()
 			tsNode.Close()
 			return nil, JoinMetrics{}, fmt.Errorf("exchange: %w", err)

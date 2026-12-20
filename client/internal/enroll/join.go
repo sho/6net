@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"time"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
 )
 
 // Join brings this node up on the overlay with its single-use pre-auth key,
@@ -102,6 +104,14 @@ func Revoked(ctx context.Context, err error) error {
 		return exitcodes.Wrap(exitcodes.EnrollRefused, tsnode.ErrNodeRevoked)
 	default:
 		return nil
+	}
+}
+
+// MarkRevoked writes down that this device was revoked, for `6net status`.
+// Failing to is a line in the log: the exit says the same.
+func MarkRevoked(store *state.Store, logf func(string, ...any)) {
+	if err := store.MarkRevoked(time.Now(), version.Connector); err != nil {
+		logf("could not write down that this device was revoked: %v", err)
 	}
 }
 

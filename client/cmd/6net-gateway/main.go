@@ -117,6 +117,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // outbound one answers 503 until it has one, because a lease resolves a
 // service out of the document and a gateway with none has no authority to say
 // whether a service exists.
+//
+// A gateway that was revoked exits EnrollRefused, whether the head or the
+// config channel said so. Its identity stays on disk.
 func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int {
 	say, complain := narrate(stdout, stderr)
 
@@ -125,12 +128,30 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		return complain(err)
 	}
 
+	store := &state.Store{Dir: cfg.Join.StateDir}
 	node, addresses, err := enroll.Join(ctx, cfg.Join, libraryLogger(verbose, stderr))
 	if err != nil {
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			enroll.MarkRevoked(store, say)
+		}
 		return complain(err)
 	}
 	defer node.Close()
 	say("%s joined as %s with %d address(es)", version.String(), cfg.Join.Hostname, len(addresses))
+
+	// This gateway reaches the control plane without the overlay, so its config
+	// channel can still say the node was revoked. The head may say it first, and
+	// is the only one to say it while the control plane is away. Everything below
+	// runs on this context, and every refusal below goes through refuse.
+	ctx, stop := node.UntilRevoked(ctx)
+	defer stop()
+	refuse := func(err error) int {
+		if revoked := enroll.Revoked(ctx, err); revoked != nil {
+			enroll.MarkRevoked(store, say)
+			err = revoked
+		}
+		return complain(err)
+	}
 
 	// The address this gateway names itself by, and — since it is its own
 	// gateway — the one it writes down as the gateway it reaches the control
@@ -138,16 +159,15 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 	// the lowest is stable across restarts.
 	self, err := enroll.SelfPeer(addresses)
 	if err != nil {
-		return complain(err)
+		return refuse(err)
 	}
 	cfg.Join.GatewayAddr = netip.AddrPortFrom(self, gateway.Port)
 
-	store := &state.Store{Dir: cfg.Join.StateDir}
 	client := gateway.SelfClient(cfg.Secret, self)
 
 	stored, err := gatewayIdentity(ctx, cfg, store, client)
 	if err != nil {
-		return complain(err)
+		return refuse(err)
 	}
 	say("exchanged: node %s", stored.NodeID)
 
@@ -155,7 +175,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 	leaf, err := certs.Fetch(ctx, addresses)
 	if err != nil {
-		return complain(firstCertFailure(err))
+		return refuse(firstCertFailure(err))
 	}
 	say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
 
@@ -188,7 +208,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 	leaseListener, err := net.Listen("tcp", cfg.LeaseAddr.String())
 	if err != nil {
-		return complain(fmt.Errorf("binding the lease API on %s: %w", cfg.LeaseAddr, err))
+		return refuse(fmt.Errorf("binding the lease API on %s: %w", cfg.LeaseAddr, err))
 	}
 	say("lease API on %s", leaseListener.Addr())
 
@@ -234,14 +254,19 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		// is in.
 		services.Apply(document, grants)
 
+		// A served node is not a revoked one, and nothing else here writes
+		// status.json to replace the mark.
+		if err := store.ClearRevoked(); err != nil {
+			say("%v", err)
+		}
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
 
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && enroll.Revoked(ctx, err) == nil {
 		return exitcodes.OK
 	}
-	return complain(err)
+	return refuse(err)
 }
 
 // gatewayTLS is the inbound door's TLS configuration: TLS 1.3 only, and

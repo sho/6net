@@ -93,6 +93,10 @@ type RelayOptions struct {
 // RunRelay brings the node up on the overlay and serves every approved egress
 // CONNECT relay named by its config document until ctx is cancelled or a fatal
 // refusal occurs. In-flight close reports are drained before returning.
+//
+// A revoked node ends with sixnet.ErrNodeRevoked as exitcodes.EnrollRefused,
+// whether the head or the config channel said so, and status.json says it too.
+// The identity is kept.
 func RunRelay(ctx context.Context, opts RelayOptions) error {
 	env := opts.Env
 	if env == (Env{}) {
@@ -115,22 +119,32 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		say = func(string, ...any) {}
 	}
 
+	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
 	if err != nil {
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			enroll.MarkRevoked(store, say)
+		}
 		return err
 	}
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
-	store := &state.Store{Dir: env.StateDir}
-	stored, base, client, err := resolveIdentity(ctx, env, store, node, addresses)
+	// The head takes the overlay away before the config channel can say the
+	// node was revoked, so the head's own answer has to end the session too.
+	runCtx, cancel := node.UntilRevoked(ctx)
+	defer cancel()
+
+	stored, base, client, err := resolveIdentity(runCtx, env, store, node, addresses)
 	if err != nil {
+		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
+			return revoked
+		}
 		return err
 	}
 	defer client.CloseIdleConnections()
 	say("exchanged: node %s", stored.NodeID)
 
-	runCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	var relays []*internal.Relay
 	defer func() {
@@ -183,9 +197,18 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 				say("egress: serving %d relay(s)", len(relays))
 			}
 		}
+		// A served node is not a revoked one, and nothing else here writes
+		// status.json to replace the mark.
+		if err := store.ClearRevoked(); err != nil {
+			say("%v", err)
+		}
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
+	if revoked := enroll.Revoked(runCtx, err); revoked != nil {
+		enroll.MarkRevoked(store, say)
+		return revoked
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -224,6 +247,7 @@ type ProxyOptions struct {
 // RunProxy brings the node up on the overlay and serves the loopback CONNECT
 // preflight proxy once the organization selects an egress relay. When
 // opts.SiteRuntime is true it also reconciles the trusted site_runtime forward.
+// It ends on a revocation as RunRelay does.
 func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	var siteSpec forward.Spec
 	if opts.SiteRuntime {
@@ -271,22 +295,32 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		say = func(string, ...any) {}
 	}
 
+	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
 	if err != nil {
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			enroll.MarkRevoked(store, say)
+		}
 		return err
 	}
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
-	store := &state.Store{Dir: env.StateDir}
-	stored, base, client, err := resolveIdentity(ctx, env, store, node, addresses)
+	// The head takes the overlay away before the config channel can say the
+	// node was revoked, so the head's own answer has to end the session too.
+	runCtx, cancel := node.UntilRevoked(ctx)
+	defer cancel()
+
+	stored, base, client, err := resolveIdentity(runCtx, env, store, node, addresses)
 	if err != nil {
+		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
+			return revoked
+		}
 		return err
 	}
 	defer client.CloseIdleConnections()
 	say("exchanged: node %s", stored.NodeID)
 
-	runCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	var proxyLn net.Listener
 	defer func() {
@@ -345,6 +379,11 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			configs.OnUnchanged = func() { sites.Apply(runCtx, document) }
 			sites.Apply(runCtx, document)
 		}
+		// A served node is not a revoked one, and nothing else here writes
+		// status.json to replace the mark.
+		if err := store.ClearRevoked(); err != nil {
+			say("%v", err)
+		}
 		say("config rev %d applied", document.Revision)
 
 		if started || document.Egress == nil {
@@ -387,6 +426,10 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		started = true
 		return nil
 	})
+	if revoked := enroll.Revoked(runCtx, err); revoked != nil {
+		enroll.MarkRevoked(store, say)
+		return revoked
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
