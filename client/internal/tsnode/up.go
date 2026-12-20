@@ -104,6 +104,39 @@ func hasState(dir string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
+// forgetNetmap removes the netmap the library cached under dir on an earlier
+// run, and nothing else: the node key is in stateFile, beside it.
+//
+// ipnlocal.LocalBackend.Start reads that cache before it has spoken to the head,
+// and goes to Running on it. Up would then answer with the addresses this node
+// used to hold, even if the head has since removed it. Up's promise is a netmap
+// from the head, so there must be none to find.
+//
+// The cache is meant for a head that asks for it (tailcfg's
+// NodeAttrCacheNetworkMaps), and ours does not. The library writes one anyway,
+// without peers, when it picks a home DERP (LocalBackend.onHomeDERPUpdateLocked),
+// and only the next full netmap removes it. TS_USE_CACHED_NETMAP would turn the
+// cache off, but for the whole process, which may not be ours.
+func forgetNetmap(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	profiles := filepath.Join(dir, "profile-data")
+	entries, err := os.ReadDir(profiles)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("tsnode: the cached netmap: %w", err)
+	}
+	for _, profile := range entries {
+		if !profile.IsDir() {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(profiles, profile.Name(), "netmap-cache")); err != nil {
+			return fmt.Errorf("tsnode: the cached netmap: %w", err)
+		}
+	}
+	return nil
+}
+
 // Up brings a node up on the overlay and waits for its netmap.
 //
 // The tsnet.Server it builds belongs to the returned Node, so Close shuts down
@@ -131,6 +164,9 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 		return upInterface(ctx, opts)
 	}
 	if err := checkJoin(opts); err != nil {
+		return nil, err
+	}
+	if err := forgetNetmap(opts.Dir); err != nil {
 		return nil, err
 	}
 

@@ -133,10 +133,13 @@ func TestServeExitsThreeOnceRevokedAndStatusSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	head.Answer(tsnodetest.NodeNotFound)
+	head.Answer(tsnodetest.LateNodeNotFound)
 	var out bytes.Buffer
 	if code := run(ctx, []string{"serve", "--userspace"}, nil, &out, &out); code != 3 || !strings.Contains(out.String(), "this device was revoked") {
 		t.Fatalf("serve exited %d: %s", code, &out)
+	}
+	if strings.Contains(out.String(), "joined as") {
+		t.Fatalf("serve joined on what the head no longer says: %s", &out)
 	}
 
 	for args, want := range map[string]string{"status": "sudo 6net leave", "status --json": `"state":"revoked"`} {

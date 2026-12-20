@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,11 +36,12 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		by   string // who says it
-		at   string // the request the control plane is holding by then
+		at   string // the request the control plane is holding by then, if it got that far
 		code int
 	}{
 		{"by the head", "head", config.Path, exitcodes.EnrollRefused},
 		{"by the head, while it waits for its certificate", "head", gateway.CertPath, exitcodes.EnrollRefused},
+		{"by the head, before it starts", "head", "", exitcodes.EnrollRefused},
 		{"by the config channel", "config channel", config.Path, exitcodes.EnrollRefused},
 		{"not revoked", "nobody", config.Path, exitcodes.OK},
 	} {
@@ -91,24 +93,40 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 			restartEnvironment(t, store.Dir)
 			t.Setenv(enroll.VarHeadURL, head.URL)
 			t.Setenv(gateway.VarUpstream, upstream.URL)
+			// Left by an earlier revocation that was undone: a served gateway
+			// clears it.
+			if err := store.MarkRevoked(time.Now(), "test"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.at == "" {
+				head.Answer(tsnodetest.LateNodeNotFound)
+			}
 
 			stop, cancelRun := context.WithCancel(ctx)
 			defer cancelRun()
-			var stdout, stderr bytes.Buffer // read only once run has returned
+			var stdout, stderr lockedBuffer
 			done := make(chan int, 1)
 			go func() { done <- run(stop, nil, &stdout, &stderr) }()
-			select {
-			case <-held:
-			case code := <-done:
-				t.Fatalf("exit %d before it was running:\n%s", code, stderr.String())
+			if tc.at != "" {
+				select {
+				case <-held:
+				case code := <-done:
+					t.Fatalf("exit %d before it was running:\n%s", code, stderr.String())
+				}
+			}
+			if tc.at == config.Path {
+				if last, err := store.LoadStatus(); !state.IsNoStatus(err) {
+					t.Fatalf("a served gateway kept the mark of a revocation: %+v, %v", last, err)
+				}
 			}
 			before, err := store.LoadNode()
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			switch tc.by {
-			case "head":
+			switch {
+			case tc.at == "":
+			case tc.by == "head":
 				head.Fails(t, 1, tsnodetest.Outages()["503 with the same words"])
 				select {
 				case code := <-done:
@@ -116,9 +134,9 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 				default:
 				}
 				head.Answer(tsnodetest.NodeNotFound)
-			case "config channel":
+			case tc.by == "config channel":
 				close(revoke)
-			case "nobody":
+			case tc.by == "nobody":
 				cancelRun()
 			}
 
@@ -127,13 +145,16 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 			}
 			last, err := store.LoadStatus()
 			if tc.code == exitcodes.OK {
-				if stderr.Len() != 0 || !state.IsNoStatus(err) {
+				if stderr.String() != "" || !state.IsNoStatus(err) {
 					t.Fatalf("a cancelled gateway said %q and wrote %+v (%v)", stderr.String(), last, err)
 				}
 				return
 			}
 			if !strings.Contains(stderr.String(), tsnode.ErrNodeRevoked.Error()) {
 				t.Fatalf("the exit does not say why:\n%s", stderr.String())
+			}
+			if joined := strings.Contains(stdout.String(), " joined as "); joined != (tc.at != "") {
+				t.Fatalf("joined = %v:\n%s", joined, stdout.String())
 			}
 			if err != nil || last.State != state.StateRevoked {
 				t.Fatalf("status = %+v, %v", last, err)
@@ -143,6 +164,25 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// lockedBuffer is a buffer for a gateway's output, which its loops write to at
+// once, and go on writing to for a moment after it has exited.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // selfSigned is the certificate endpoint's answer, with a leaf that is its own

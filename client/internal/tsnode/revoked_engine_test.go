@@ -3,6 +3,8 @@ package tsnode_test
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -75,5 +77,46 @@ func TestUpEndsWhenTheFirstPollIsRefused(t *testing.T) {
 	_, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, AuthKey: "test", Dir: t.TempDir()})
 	if !errors.Is(err, tsnode.ErrNodeRevoked) {
 		t.Fatalf("Up = %v, want ErrNodeRevoked", err)
+	}
+}
+
+// A rejoin hears from the head before it is up, even with a netmap cached by an
+// earlier run. Forgetting that netmap leaves the identity alone: once the head
+// holds the node again, the same directory comes back with the same address.
+func TestUpDoesNotRejoinOnACachedNetmap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, dir)
+	rejoin := tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir}
+
+	addresses := func() []netip.Addr {
+		t.Helper()
+		node, err := tsnode.Up(ctx, rejoin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer node.Close()
+		held, err := node.Addresses(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return held
+	}
+	before := addresses()
+
+	head.Enroll(t, ctx, dir) // cached again
+	head.Answer(tsnodetest.LateNodeNotFound)
+	if node, err := tsnode.Up(ctx, rejoin); !errors.Is(err, tsnode.ErrNodeRevoked) {
+		if err == nil {
+			node.Close()
+		}
+		t.Fatalf("Up = %v, want ErrNodeRevoked", err)
+	}
+
+	head.Answer(nil)
+	if after := addresses(); !slices.Equal(after, before) {
+		t.Fatalf("came back as %v, was %v", after, before)
 	}
 }

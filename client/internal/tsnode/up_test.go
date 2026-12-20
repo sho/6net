@@ -261,3 +261,38 @@ func TestUpNamesAMissingIdentity(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNoIdentity", err)
 	}
 }
+
+// Only the cached netmaps go, from every profile, and nothing beside them.
+func TestForgetNetmapTakesNothingElse(t *testing.T) {
+	if err := forgetNetmap(filepath.Join(t.TempDir(), "absent")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	kept := []string{write(stateFile), write("profile-data/one/files/kept"), write("profile-data/stray")}
+	cached := []string{write("profile-data/one/netmap-cache/73656c66"), write("profile-data/two/netmap-cache/73656c66")}
+
+	if err := forgetNetmap(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range kept {
+		if raw, err := os.ReadFile(path); err != nil || len(raw) == 0 {
+			t.Errorf("%s is gone (%v)", path, err)
+		}
+	}
+	for _, path := range cached {
+		if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there (%v)", path, err)
+		}
+	}
+}

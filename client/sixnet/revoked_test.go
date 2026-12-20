@@ -206,9 +206,14 @@ func TestHeadlessSessionsRefuseToRejoinWhenRevoked(t *testing.T) {
 			if err := store.SaveNode(state.Node{NodeID: "device", NodeCredential: "secret", LastRevision: state.NoRevision}); err != nil {
 				t.Fatal(err)
 			}
-			head.Answer(tsnodetest.NodeNotFound)
+			head.Answer(tsnodetest.LateNodeNotFound)
 
-			assertRevoked(t, run(ctx, join.Env{HeadURL: head.URL, StateDir: store.Dir, Hostname: "device"}, t.Logf))
+			assertRevoked(t, run(ctx, join.Env{HeadURL: head.URL, StateDir: store.Dir, Hostname: "device"},
+				func(format string, args ...any) {
+					if strings.HasPrefix(format, "joined as") {
+						t.Errorf("joined on what the head no longer says: "+format, args...)
+					}
+				}))
 			if got, err := sixnet.LoadStatus(store.Dir, time.Now()); err != nil || got.State != sixnet.StateRevoked {
 				t.Fatalf("status = %+v, %v", got, err)
 			}
