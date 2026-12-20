@@ -138,7 +138,7 @@ defmodule Sixnet.Import.Gentility do
     with {:ok, tenant} <- Target.tenant(options.tenant),
          :ok <- Target.fresh(),
          {:ok, opened} <- Rows.open(source, options) do
-      {hosts, misplaced} = Runners.hosts(opened, options.infra_network_id)
+      {moving, misplaced} = Runners.plan(opened, options.infra_network_id)
 
       read =
         Enum.reduce(Tables.all(), opened, fn table, rows ->
@@ -147,8 +147,12 @@ defmodule Sixnet.Import.Gentility do
         end)
 
       case Enum.sort(MapSet.to_list(read.problems)) ++ misplaced do
-        [] -> {:ok, %{opened: opened, read: read, hosts: hosts, notes: notes(tenant, opened)}}
-        problems -> {:error, problems}
+        [] ->
+          notes = notes(tenant, opened) ++ placed(moving)
+          {:ok, %{opened: opened, read: read, hosts: moving.hosts, notes: notes}}
+
+        problems ->
+          {:error, problems}
       end
     end
   end
@@ -224,6 +228,11 @@ defmodule Sixnet.Import.Gentility do
 
   defp said(%Ecto.Changeset{errors: errors}), do: inspect(Keyword.keys(errors))
   defp said(reason), do: inspect(reason)
+
+  defp placed(%{places_gateway?: false}), do: []
+
+  defp placed(%{places_gateway?: true}),
+    do: ["the infra network has no gateway, so the platform's is placed there for the hosts"]
 
   defp ended(0), do: []
 

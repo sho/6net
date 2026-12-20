@@ -17,6 +17,7 @@ defmodule Sixnet.Import.GentilityTest do
   alias Sixnet.GentilitySource
   alias Sixnet.Import.Gentility
   alias Sixnet.Import.Gentility.Error
+  alias Sixnet.Import.Gentility.Scrub
   alias Sixnet.Import.Gentility.Source
   alias Sixnet.Import.Gentility.Tables
   alias Sixnet.Import.Gentility.Verify
@@ -488,6 +489,13 @@ defmodule Sixnet.Import.GentilityTest do
       assert Repo.aggregate(Overlay.Change, :max, :seq) > cursor
     end
 
+    test "blanks an address in an actor's kind, from the column or the principal" do
+      blank = %{"kind" => "[address removed]", "display" => "[address removed]"}
+      principal = %{"principal" => %{"kind" => "ada@example.com"}}
+      assert Scrub.actor(principal, nil, nil, %{}) == blank
+      assert Scrub.actor(%{}, "ada@example.com", nil, %{}) == blank
+    end
+
     test "needs only the role the runbook makes, which cannot read an address", ctx do
       role = GentilitySource.name() <> "_reader"
       on_exit(fn -> GentilitySource.drop_role!(role) end)
@@ -572,6 +580,32 @@ defmodule Sixnet.Import.GentilityTest do
       assert {:error, [problem | _rest]} = Gentility.run(tenant.id)
       assert problem =~ "1 networks"
       assert counts() == before
+    end
+
+    test "an installation that has told its client of a change, or answered one", ctx do
+      id = Ecto.UUID.dump!(ctx.tenant.id)
+
+      Repo.query!(
+        "INSERT INTO events (tenant_id, network_id, resource, occurred_at) VALUES ($1, $2, 'network', now())",
+        [id, Ecto.UUID.dump!(@platform)]
+      )
+
+      assert {:error, [problem]} = Gentility.run(ctx.tenant.id)
+      assert problem =~ "there are rows in events"
+
+      Repo.query!("DELETE FROM events")
+
+      Repo.query!(
+        """
+        INSERT INTO idempotency_keys
+          (id, tenant_id, key, fingerprint, claimed_at, inserted_at, updated_at)
+        VALUES (uuidv7(), $1, 'once', '', now(), now(), now())
+        """,
+        [id]
+      )
+
+      assert {:error, [problem]} = Gentility.run(ctx.tenant.id, dry_run: true)
+      assert problem =~ "there are rows in idempotency_keys"
     end
 
     test "a tenant that is not there, or a word that is no id" do
@@ -676,6 +710,24 @@ defmodule Sixnet.Import.GentilityTest do
         end)
 
       assert printed =~ "node #{there.server} world.filters"
+    end
+
+    test "finds a claim that names another enrollment", %{tenant: tenant, there: there} do
+      import!(tenant)
+      %{id: enrollment} = Repo.get_by!(Enrollment, node_id: there.server)
+      claim = Repo.get_by!(NodeClaim, node_id: there.server, enrollment_id: enrollment)
+      other = Enrollment |> Repo.all() |> Enum.find(&(&1.id != enrollment))
+
+      for enrollment <- [nil, Ecto.UUID.dump!(other.id)] do
+        Repo.query!("UPDATE node_claims SET enrollment_id = $1 WHERE id = $2", [
+          enrollment,
+          Ecto.UUID.dump!(claim.id)
+        ])
+
+        report = verify!(tenant)
+        assert report.claims == ["1 claims name another enrollment than their node's"]
+        refute report.ok?
+      end
     end
 
     test "finds a setting that would move every node", %{tenant: tenant} do
@@ -811,6 +863,124 @@ defmodule Sixnet.Import.GentilityTest do
       refute verify!(tenant).ok?
     end
 
+    test "places the gateway in a new network that has neither prefix nor gateway", ctx do
+      %{tenant: tenant, there: there} = ctx
+      infra = new_organization!()
+      opts = [infra_network_id: infra]
+      before = counts()
+
+      dry = import!(tenant, [dry_run: true] ++ opts)
+      assert dry.moved_hosts == [there.runner]
+      assert Enum.any?(dry.notes, &(&1 =~ "the platform's is placed there"))
+      assert counts() == before
+
+      assert import!(tenant, opts).moved_hosts == [there.runner]
+
+      # A prefix nobody had, and its slot.
+      assert %{overlay_prefix: %Postgrex.INET{} = prefix} = network(infra)
+      refute prefix in Enum.map(there.prefixes, &elem(&1, 1))
+      {:ok, index} = Prefix.index_of(prefix)
+
+      assert %{rows: [[^index]]} =
+               Repo.query!("SELECT index FROM overlay_prefixes WHERE organization_id = $1", [
+                 Ecto.UUID.dump!(infra)
+               ])
+
+      assert %{node_id: gateway, port: 443} = Grants.gateway_service(infra)
+      assert gateway == there.gateway
+
+      door = Repo.get_by!(NodeService, kind: :vmrunner, organization_id: infra)
+      assert %{node_id: runner, status: :approved} = door
+      assert runner == there.runner
+      assert [path] = Repo.all_by(ReachGrant, service_id: door.id, status: :active)
+      assert %{grantee_node_id: ^gateway, basis: :platform_default} = path
+
+      assert {:ok, %{world: world, config: config}} = preview(there.runner)
+      from = address!(infra, gateway)
+      to = address!(infra, there.runner)
+      assert world["addresses"] == [to]
+      assert [%{"addr" => ^from} | _public] = world["dns"]
+
+      assert %{"src" => from <> "/128", "dst" => to <> "/128", "ports" => [7470]} in world[
+               "filters"
+             ]
+
+      assert %{"src" => to <> "/128", "dst" => from <> "/128", "ports" => [443]} in world[
+               "filters"
+             ]
+
+      assert config["gateway"]["address"] == from
+
+      checked = verify!(tenant, opts)
+      assert unequal(checked) == []
+      assert checked.claims == []
+      assert checked.nodes.different == %{}
+      assert checked.nodes.moved == [there.runner]
+      assert checked.nodes.served == []
+      assert checked.ok?
+      assert capture_io(fn -> Release.verify_gentility_import(tenant.id, opts) end) =~ "1 moved"
+
+      # What was placed is accounted for, and nothing else about the network is.
+      Repo.query!("UPDATE networks SET name = 'another' WHERE id = $1", [Ecto.UUID.dump!(infra)])
+      checked = verify!(tenant, opts)
+      assert [%{table: "networks", changed: 1}] = unequal(checked)
+      refute checked.ok?
+    end
+
+    test "finds a moved host that was left without a gateway", ctx do
+      %{tenant: tenant, there: there} = ctx
+      infra = new_organization!()
+      opts = [infra_network_id: infra]
+      import!(tenant, opts)
+
+      Repo.query!(
+        "UPDATE node_services SET status = 'declared' WHERE kind = 'gateway' AND organization_id = $1",
+        [Ecto.UUID.dump!(infra)]
+      )
+
+      checked = verify!(tenant, opts)
+      refute checked.ok?
+      assert [%{target: "awaiting_gateway"}] = checked.nodes.different[there.runner]
+    end
+
+    test "serves the nodes that were waiting in that network, and says so", ctx do
+      %{tenant: tenant, there: there} = ctx
+      infra = without_gateway!(there)
+      opts = [infra_network_id: infra]
+      import!(tenant, opts)
+
+      assert {:ok, _documents} = preview(there.laptop)
+      checked = verify!(tenant, opts)
+      assert unequal(checked) == []
+      assert checked.nodes.different == %{}
+      assert checked.nodes.served == [there.laptop]
+      assert checked.ok?
+
+      printed = capture_io(fn -> Release.verify_gentility_import(tenant.id, opts) end)
+      assert printed =~ "node #{there.laptop} was waiting for the infra network's gateway"
+    end
+
+    test "refuses where there is no gateway it could place", %{tenant: tenant, there: there} do
+      infra = new_organization!()
+      before = counts()
+
+      GentilitySource.query!(
+        "UPDATE node_services SET status = 'declared' WHERE kind = 'gateway' AND organization_id = $1",
+        [Ecto.UUID.dump!(@platform)]
+      )
+
+      for opts <- [[], [dry_run: true]] do
+        opts = [infra_network_id: infra] ++ opts
+        assert {:error, [problem]} = Gentility.run(tenant.id, opts)
+        assert problem =~ "the platform has none to place"
+      end
+
+      assert counts() == before
+
+      # A network that has its gateway needs none placed.
+      assert import!(tenant, infra_network_id: there.two, dry_run: true)
+    end
+
     test "refuses a network that cannot have it", %{tenant: tenant, there: there} do
       for {network, said} <- [
             {there.closed, "is closed"},
@@ -821,9 +991,88 @@ defmodule Sixnet.Import.GentilityTest do
         assert problem =~ said
       end
 
-      opts = [infra_network_id: there.two, include_platform_gateway: false]
-      assert {:error, [problem]} = Gentility.run(tenant.id, opts)
-      assert problem =~ "needs the platform's gateway"
+      for network <- [there.two, new_organization!()], dry <- [true, false] do
+        opts = [infra_network_id: network, include_platform_gateway: false, dry_run: dry]
+        assert {:error, [problem]} = Gentility.run(tenant.id, opts)
+        assert problem =~ "needs the platform's gateway"
+      end
+    end
+
+    defp preview(node_id) do
+      {:ok, found} = Repo.transact(fn -> {:ok, RenderWorker.preview(node_id)} end)
+      found
+    end
+
+    # An organization as Gentility makes one: no prefix until its first node.
+    defp new_organization! do
+      id = UUIDv7.generate()
+
+      GentilitySource.query!(
+        """
+        INSERT INTO organizations (id, name, slug, inserted_at, updated_at)
+        VALUES ($1, 'Runners', 'runners', now(), now())
+        """,
+        [Ecto.UUID.dump!(id)]
+      )
+
+      id
+    end
+
+    # The second network, as it was before the gateway was placed there: the
+    # laptop has an address in it, and so no document of its own.
+    defp without_gateway!(there) do
+      [gateway, two, laptop] =
+        Enum.map([there.gateway, there.two, there.laptop], &Ecto.UUID.dump!/1)
+
+      %{rows: [[index]]} =
+        GentilitySource.query!(
+          "SELECT host_index FROM node_grants WHERE node_id = $1 AND organization_id = $2",
+          [gateway, two]
+        )
+
+      %{address: address} = Prefix.address(Map.new(there.prefixes)[there.two], index)
+
+      services = "SELECT id FROM node_services WHERE node_id = $1 AND organization_id = $2"
+      places = "SELECT id FROM node_grants WHERE node_id = $1 AND organization_id = $2"
+
+      paths =
+        "SELECT id FROM reach_grants WHERE organization_id = $2 AND (grantee_node_id = $1 OR service_id IN (#{services}))"
+
+      # The ledgers refuse a delete, and this copy of the source is the test's.
+      for table <- ["reach_grant_events", "node_service_events", "node_grant_events"],
+          do: GentilitySource.query!("ALTER TABLE #{table} DISABLE TRIGGER USER")
+
+      for sql <- [
+            "DELETE FROM reach_grant_events WHERE reach_grant_id IN (#{paths})",
+            "DELETE FROM reach_grants WHERE id IN (#{paths})",
+            "DELETE FROM node_service_events WHERE node_service_id IN (#{services})",
+            "DELETE FROM node_services WHERE id IN (#{services})",
+            "DELETE FROM node_grant_events WHERE node_grant_id IN (#{places})",
+            "DELETE FROM node_grants WHERE id IN (#{places})"
+          ],
+          do: GentilitySource.query!(sql, [gateway, two])
+
+      # Nor was the gateway told of an address there.
+      GentilitySource.query!(
+        """
+        UPDATE world_revisions SET rendered = rendered || jsonb_build_object(
+          'addresses', (rendered->'addresses') - $2::text,
+          'dns', jsonb_path_query_array(rendered->'dns', '$[*] ? (@.addr != $gone)',
+                                        jsonb_build_object('gone', $2::text)))
+        WHERE node_id = $1
+        """,
+        [gateway, address |> :inet.ntoa() |> to_string()]
+      )
+
+      for table <- ["world_revisions", "node_config_revisions"],
+          do: GentilitySource.query!("DELETE FROM #{table} WHERE node_id = $1", [laptop])
+
+      GentilitySource.query!(
+        "UPDATE overlay_render_marks SET outcome = 'awaiting_gateway' WHERE node_id = $1",
+        [laptop]
+      )
+
+      there.two
     end
   end
 

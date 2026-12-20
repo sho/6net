@@ -6,11 +6,11 @@ defmodule Sixnet.Import.Gentility.Target do
   ## What it may be run on
 
   An installation nothing has been made in: the thirty tables, the subjects,
-  the memberships and the claims are empty, and the only network is the
-  platform's, as the migration left it. One tenant being empty is not enough.
-  The prefixes, the change stream, the head's place in it and the certificate
-  authority belong to the whole installation, and two histories of them cannot
-  be one.
+  the memberships, the claims, the event feed and the idempotency keys are
+  empty, and the only network is the platform's, as the migration left it. One
+  tenant being empty is not enough. The prefixes, the change stream, the head's
+  place in it and the certificate authority belong to the whole installation,
+  and two histories of them cannot be one.
   """
 
   import Ecto.Query
@@ -24,6 +24,8 @@ defmodule Sixnet.Import.Gentility.Target do
 
   @forever [timeout: :infinity, log: false]
   @records ~w(networks subjects memberships node_claims)
+  # Not written to, but a row in either means a client has used this service.
+  @used ~w(events idempotency_keys)
 
   @doc """
   Runs `fun` in one transaction nobody else can write the network beside. An
@@ -86,7 +88,7 @@ defmodule Sixnet.Import.Gentility.Target do
       )
 
     held =
-      for table <- (@records -- ["networks"]) ++ Tables.names(),
+      for table <- (@records -- ["networks"]) ++ @used ++ Tables.names(),
           %{rows: [[true]]} <- [query!("SELECT EXISTS (SELECT FROM public.#{table})")],
           do: table
 

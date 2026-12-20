@@ -14,6 +14,12 @@ defmodule Sixnet.Import.Gentility.Runners do
   same approval, and ends its address in the platform's network. The ordinary
   writers do that, so it is in the ledgers.
 
+  The hosts need the platform's gateway in their new network, as they had it in
+  the old one. Where the network has none yet, `replace/2` places it first: that
+  gives the gateway an address there, and the network a prefix if it has none.
+  `plan/2` says from the source whether it will, so that the import and the
+  check agree, and refuses where there is no gateway to place.
+
   A host's address changes, so its names and the paths to it do too. Paths the
   writers derive are made again. One a person gave by hand is not: it named a
   service in the platform's network, and `replace/2` counts them.
@@ -29,6 +35,7 @@ defmodule Sixnet.Import.Gentility.Runners do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.Services
   alias Sixnet.Repo
@@ -36,15 +43,20 @@ defmodule Sixnet.Import.Gentility.Runners do
 
   @reason "the runner's host moved to the tenant's own network"
 
-  @doc """
-  The ids of the live nodes that host a runner in the platform's network, read
-  from the source, or the reasons they cannot go to `network_id`. With no
-  `network_id` there are none to move.
+  @typedoc """
+  What is to move, read from the source: the live nodes that host a runner in
+  the platform's network, and whether the gateway must be placed for them.
   """
-  @spec hosts(Rows.t(), Ecto.UUID.t() | nil) :: {[Ecto.UUID.t()], [String.t()]}
-  def hosts(%Rows{}, nil), do: {[], []}
+  @type plan :: %{hosts: [Ecto.UUID.t()], places_gateway?: boolean()}
 
-  def hosts(%Rows{} = rows, network_id) do
+  @doc """
+  What is to move to `network_id`, and the reasons it cannot. With no
+  `network_id` nothing is.
+  """
+  @spec plan(Rows.t(), Ecto.UUID.t() | nil) :: {plan(), [String.t()]}
+  def plan(%Rows{}, nil), do: {%{hosts: [], places_gateway?: false}, []}
+
+  def plan(%Rows{} = rows, network_id) do
     platform = Ecto.UUID.dump!(Network.platform_id())
     network = Ecto.UUID.dump!(network_id)
 
@@ -68,8 +80,57 @@ defmodule Sixnet.Import.Gentility.Runners do
         [platform, network]
       )
 
-    {Enum.map(found, fn [id | _rest] -> Ecto.UUID.load!(id) end),
-     problems(Enum.find(rows.accounts.networks, &(&1.id == network)), found)}
+    {places?, unplaceable} =
+      if found == [], do: {false, []}, else: gateway(rows.source, platform, network)
+
+    {%{
+       hosts: Enum.map(found, fn [id | _rest] -> Ecto.UUID.load!(id) end),
+       places_gateway?: places?
+     },
+     case problems(Enum.find(rows.accounts.networks, &(&1.id == network)), found) do
+       [] -> unplaceable
+       problems -> problems
+     end}
+  end
+
+  # Whether the network lacks an approved gateway, and what would stop
+  # `Sixnet.Overlay.Platform.place_gateway/3` from placing the platform's.
+  defp gateway(source, platform, network) do
+    [[placed, theirs, left, other]] =
+      Source.rows(
+        source,
+        """
+        SELECT EXISTS (SELECT FROM public.node_services held
+                 WHERE held.organization_id = $2 AND held.kind = 'gateway'
+                   AND held.status = 'approved'),
+               own.node_id IS NOT NULL,
+               EXISTS (SELECT FROM public.node_grants place
+                 WHERE place.organization_id = $2 AND place.node_id = own.node_id
+                   AND place.status <> 'active'),
+               EXISTS (SELECT FROM public.node_services held
+                 WHERE held.organization_id = $2 AND held.kind = 'gateway'
+                   AND held.status <> 'removed' AND held.node_id <> own.node_id)
+        FROM (SELECT) AS one
+        LEFT JOIN LATERAL (
+          SELECT gateway.node_id FROM public.node_services gateway
+          JOIN public.nodes node ON node.id = gateway.node_id AND node.status = 'active'
+          WHERE gateway.organization_id = $1 AND gateway.kind = 'gateway'
+            AND gateway.status = 'approved'
+          LIMIT 1
+        ) AS own ON true
+        """,
+        [platform, network]
+      )
+
+    stopped =
+      for {true, said} <- [
+            {not theirs, "the infra network has no gateway, and the platform has none to place"},
+            {left, "the platform's gateway was taken out of the infra network"},
+            {other, "another node is declared the infra network's gateway"}
+          ],
+          do: said
+
+    if placed, do: {false, []}, else: {true, stopped}
   end
 
   defp problems(%{tenant_id: tenant_id} = network, found) when not is_nil(tenant_id) do
@@ -100,7 +161,8 @@ defmodule Sixnet.Import.Gentility.Runners do
   end
 
   @doc """
-  Moves the hosts' addresses and services. After the nodes are claimed.
+  Moves the hosts' addresses and services, placing the platform's gateway in
+  the network first if it has none. After the nodes are claimed.
 
   Answers how many paths somebody gave by hand ended with the old services.
   """
@@ -109,6 +171,26 @@ defmodule Sixnet.Import.Gentility.Runners do
     actor = Actor.system(:gentility_import, network_id: network.id)
     platform = Actor.system(:gentility_import, network_id: Network.platform_id())
 
+    with :ok <- place_gateway(actor, network), do: move(hosts, network, actor, platform)
+  end
+
+  # Before the hosts: a service's approval opens the gateway's path to it only
+  # where there is a gateway.
+  defp place_gateway(actor, network) do
+    if Grants.gateway_service(network.id) do
+      :ok
+    else
+      with %Node{} = gateway <- Platform.gateway_node(),
+           {:ok, _placement} <- Platform.place_gateway(actor, gateway, network) do
+        :ok
+      else
+        nil -> {:error, :no_gateway_to_place}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  defp move(hosts, network, actor, platform) do
     Enum.reduce_while(hosts, {:ok, 0}, fn id, {:ok, ended} ->
       node = Repo.get!(Node, id)
       old = Repo.get_by!(NodeGrant, node_id: node.id, organization_id: Network.platform_id())

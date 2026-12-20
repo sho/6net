@@ -31,7 +31,11 @@ defmodule Sixnet.Import.Gentility.Verify do
       every node after an import without the platform's gateway: there is none
       to render until the new gateway is placed.
     * The runners' hosts, when `infra_network_id` moved them, and their
-      addresses in other nodes' documents.
+      addresses in other nodes' documents. Each must still have a document.
+    * The gateway's place in that network, where the import put it there: the
+      network's prefix and its slot if it had none, and the place in the
+      gateway's own documents. The nodes already in that network were waiting
+      for a gateway and have a document now; they are in `served`.
   """
 
   alias Sixnet.Import.Gentility
@@ -41,6 +45,7 @@ defmodule Sixnet.Import.Gentility.Verify do
   alias Sixnet.Import.Gentility.Source
   alias Sixnet.Import.Gentility.Tables
   alias Sixnet.Import.Gentility.Target
+  alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.RenderWorker
 
   @defaults [include_platform_gateway: true, infra_network_id: nil]
@@ -66,7 +71,8 @@ defmodule Sixnet.Import.Gentility.Verify do
             same: non_neg_integer(),
             different: %{Ecto.UUID.t() => [difference()]},
             without_documents: %{Ecto.UUID.t() => String.t()},
-            moved: [Ecto.UUID.t()]
+            moved: [Ecto.UUID.t()],
+            served: [Ecto.UUID.t()]
           },
           notes: [String.t()]
         }
@@ -88,11 +94,13 @@ defmodule Sixnet.Import.Gentility.Verify do
     with {:ok, _tenant} <- Target.tenant(options.tenant),
          {:ok, rows} <- Rows.open(source, options),
          :ok <- root() do
-      {hosts, _problems} = Runners.hosts(rows, options.infra_network_id)
-      moved = moved(hosts)
+      {plan, _problems} = Runners.plan(rows, options.infra_network_id)
+      infra = if plan.places_gateway?, do: Ecto.UUID.dump!(options.infra_network_id)
+      {rows, slots} = addressed(rows, infra)
+      moved = plan.hosts |> moved() |> Map.put("overlay_prefixes", slots)
       {tables, rows} = tables(rows, moved)
       claims = claims(rows, options)
-      {nodes, notes} = nodes(source, hosts, options.include_platform_gateway)
+      {nodes, notes} = nodes(source, plan.hosts, infra, options.include_platform_gateway)
 
       exact? = Enum.all?(tables, &(&1.missing == 0 and &1.extra == 0 and &1.changed == 0))
 
@@ -232,8 +240,37 @@ defmodule Sixnet.Import.Gentility.Verify do
     }
   end
 
+  # A network with no prefix is given one with its first place, which is the
+  # gateway's. The source's row is then expected with the prefix it has here,
+  # and only if that has its slot; the rest of the row is compared as ever.
+  defp addressed(rows, nil), do: {rows, MapSet.new()}
+
+  defp addressed(rows, infra) do
+    with %{overlay_prefix: nil} <- Enum.find(rows.accounts.networks, &(&1.id == infra)),
+         %{rows: [[%Postgrex.INET{} = prefix, updated_at, index]]} <-
+           Target.query!(
+             """
+             SELECT networks.overlay_prefix, networks.updated_at, overlay_prefixes.index
+             FROM public.networks
+             JOIN public.overlay_prefixes ON overlay_prefixes.organization_id = networks.id
+             WHERE networks.id = $1
+             """,
+             [infra]
+           ),
+         {:ok, ^index} <- Prefix.index_of(prefix) do
+      given = %{overlay_prefix: prefix, updated_at: updated_at}
+
+      networks =
+        Enum.map(rows.accounts.networks, &if(&1.id == infra, do: Map.merge(&1, given), else: &1))
+
+      {put_in(rows.accounts.networks, networks), MapSet.new([[index]])}
+    else
+      _not_given -> {rows, MapSet.new()}
+    end
+  end
+
   # What the move of the runners' hosts wrote or ended: every record one of its
-  # events is about, and the hosts' places and machines.
+  # events is about, the slots of the places it made, and the hosts' machines.
   defp moved([]), do: %{}
 
   defp moved(hosts) do
@@ -261,14 +298,11 @@ defmodule Sixnet.Import.Gentility.Verify do
           WHERE actor_principal->'detail'->>'source' = '#{@mark}')
         """),
       "node_grant_slots" =>
-        keys(
-          """
-          SELECT organization_id, host_index FROM public.node_grants WHERE node_id = ANY($1)
-            AND id IN (SELECT node_grant_id FROM public.node_grant_events
-                       WHERE kind = 'granted' AND actor_principal->'detail'->>'source' = '#{@mark}')
-          """,
-          [hosts]
-        ),
+        keys("""
+        SELECT organization_id, host_index FROM public.node_grants
+        WHERE id IN (SELECT node_grant_id FROM public.node_grant_events
+                     WHERE kind = 'granted' AND actor_principal->'detail'->>'source' = '#{@mark}')
+        """),
       "subjects" => keys("SELECT machine_id FROM public.nodes WHERE id = ANY($1)", [hosts])
     })
   end
@@ -280,7 +314,7 @@ defmodule Sixnet.Import.Gentility.Verify do
   # Each said of the nodes as they are here: one claim each, by the tenant its
   # owner is in, with the node's own name, open while the node is.
   defp claims(rows, options) do
-    %{rows: [[nodes, unclaimed, misnamed, misowned, misended]]} =
+    %{rows: [[nodes, unclaimed, misnamed, misowned, misenrolled, misended]]} =
       Target.query!("""
       SELECT count(*),
              count(*) FILTER (WHERE claims.held IS DISTINCT FROM 1),
@@ -289,6 +323,7 @@ defmodule Sixnet.Import.Gentility.Verify do
                OR claim.user_id IS DISTINCT FROM nodes.user_id
                OR claim.case_runtime_id IS DISTINCT FROM nodes.case_runtime_id),
              count(*) FILTER (WHERE claim.tenant_id IS DISTINCT FROM subjects.tenant_id),
+             count(*) FILTER (WHERE claim.enrollment_id IS DISTINCT FROM enrollment.id),
              count(*) FILTER (WHERE (claim.ended_at IS NULL) IS DISTINCT FROM
                                     (nodes.status = 'active'))
       FROM public.nodes
@@ -300,6 +335,9 @@ defmodule Sixnet.Import.Gentility.Verify do
       LEFT JOIN LATERAL (
         SELECT * FROM public.node_claims WHERE node_id = nodes.id LIMIT 1
       ) AS claim ON true
+      LEFT JOIN LATERAL (
+        SELECT id FROM public.enrollments WHERE node_id = nodes.id LIMIT 1
+      ) AS enrollment ON true
       """)
 
     %{rows: [[strangers]]} =
@@ -318,6 +356,7 @@ defmodule Sixnet.Import.Gentility.Verify do
           {unclaimed, "nodes do not have exactly one claim"},
           {misnamed, "claims differ from their node in name or owner"},
           {misowned, "claims are another tenant's than their node's owner"},
+          {misenrolled, "claims name another enrollment than their node's"},
           {misended, "claims are open on a revoked node, or ended on an active one"},
           {strangers, "networks or claims belong to another tenant"}
         ],
@@ -327,20 +366,33 @@ defmodule Sixnet.Import.Gentility.Verify do
 
   # ── Documents ─────────────────────────────────────────────────────────────
 
-  defp nodes(source, hosts, gateway?) do
-    addresses = addresses(hosts)
+  defp nodes(source, hosts, infra, gateway?) do
+    moved = %{addresses: addresses(hosts, infra), org: infra && slug(infra)}
+    served = served(hosts, infra)
     platforms = platforms()
 
     %{rows: active} =
       Target.query!("SELECT id FROM public.nodes WHERE status = 'active' ORDER BY id")
 
-    empty = %{same: 0, different: %{}, without_documents: %{}, moved: hosts}
+    empty = %{same: 0, different: %{}, without_documents: %{}, moved: hosts, served: []}
 
     active
     |> Enum.map(fn [id] -> Ecto.UUID.load!(id) end)
-    |> Enum.reject(&(&1 in hosts))
     |> Enum.reduce({empty, []}, fn id, {nodes, notes} ->
-      case document(source, id, addresses, %{platform?: id in platforms, gateway?: gateway?}) do
+      about = %{
+        platform?: id in platforms,
+        gateway?: gateway?,
+        host?: id in hosts,
+        served?: id in served
+      }
+
+      case document(source, id, moved, about) do
+        :moved ->
+          {nodes, notes}
+
+        :served ->
+          {%{nodes | served: nodes.served ++ [id]}, notes}
+
         {:same, said} ->
           {%{nodes | same: nodes.same + 1}, said ++ notes}
 
@@ -354,10 +406,23 @@ defmodule Sixnet.Import.Gentility.Verify do
     |> then(fn {nodes, notes} -> {nodes, notes |> Enum.uniq() |> Enum.sort()} end)
   end
 
-  defp document(source, id, moved, %{platform?: platform?, gateway?: gateway?}) do
+  # A moved host has nothing to be compared with, but it must have a document.
+  defp document(_source, id, _moved, %{host?: true}) do
+    case RenderWorker.preview(id) do
+      {:ok, _documents} -> :moved
+      {none, _why} = found when none in [:skip, :closed] -> {:different, [unserved(found)], []}
+    end
+  end
+
+  defp document(source, id, moved, about) do
+    %{platform?: platform?, gateway?: gateway?, served?: served?} = about
     stored = stored(source, id)
 
     case {RenderWorker.preview(id), stored} do
+      {{:ok, _documents}, %{outcome: outcome}}
+      when served? and outcome in [nil, "awaiting_gateway"] ->
+        :served
+
       {{:ok, _documents}, %{world: nil}} ->
         {:different, [difference("world", nil, "a document")], []}
 
@@ -391,6 +456,9 @@ defmodule Sixnet.Import.Gentility.Verify do
            else: {:different, [difference("world", stored.outcome, Atom.to_string(reason))], []}
     end
   end
+
+  defp unserved({:skip, reason}), do: difference("world", "a document", Atom.to_string(reason))
+  defp unserved({:closed, _world}), do: difference("world", "a document", "closed")
 
   defp judge(differences, stored, config, platform?) do
     {builds, rest} = Enum.split_with(differences, &String.starts_with?(&1.path, "config.update"))
@@ -458,23 +526,50 @@ defmodule Sixnet.Import.Gentility.Verify do
     MapSet.new(rows, fn [id] -> Ecto.UUID.load!(id) end)
   end
 
-  # Every address a moved host has or had.
-  defp addresses([]), do: MapSet.new()
+  # The nodes that had a place in the infra network before the gateway did.
+  defp served(_hosts, nil), do: MapSet.new()
 
-  defp addresses(hosts) do
+  defp served(hosts, infra) do
+    %{rows: rows} =
+      Target.query!(
+        """
+        SELECT node_id FROM public.node_grants
+        WHERE organization_id = $1 AND status = 'active' AND node_id <> ALL($2)
+          AND id NOT IN (SELECT node_grant_id FROM public.node_grant_events
+                         WHERE kind = 'granted'
+                           AND actor_principal->'detail'->>'source' = '#{@mark}')
+        """,
+        [infra, Enum.map(hosts, &Ecto.UUID.dump!/1)]
+      )
+
+    MapSet.new(rows, fn [id] -> Ecto.UUID.load!(id) end)
+  end
+
+  defp slug(network) do
+    %{rows: [[slug]]} =
+      Target.query!("SELECT slug FROM public.networks WHERE id = $1", [network])
+
+    slug
+  end
+
+  # Every address a moved host has or had, and where the gateway was placed for
+  # them, every address in that network.
+  defp addresses([], nil), do: MapSet.new()
+
+  defp addresses(hosts, infra) do
     %{rows: rows} =
       Target.query!(
         """
         SELECT networks.overlay_prefix, node_grants.host_index
         FROM public.node_grants JOIN public.networks ON networks.id = organization_id
-        WHERE node_id = ANY($1)
+        WHERE node_id = ANY($1) OR organization_id = $2
         """,
-        [Enum.map(hosts, &Ecto.UUID.dump!/1)]
+        [Enum.map(hosts, &Ecto.UUID.dump!/1), infra]
       )
 
     MapSet.new(rows, fn [prefix, index] ->
       prefix
-      |> Sixnet.Overlay.Prefix.address(index)
+      |> Prefix.address(index)
       |> Map.fetch!(:address)
       |> :inet.ntoa()
       |> to_string()
@@ -490,7 +585,7 @@ defmodule Sixnet.Import.Gentility.Verify do
   defp without(document, moved) do
     document = Map.delete(document, "revision")
 
-    if MapSet.size(moved) == 0,
+    if MapSet.size(moved.addresses) == 0,
       do: document,
       else: Map.new(document, fn {part, held} -> {part, unmoved(held, moved)} end)
   end
@@ -498,9 +593,15 @@ defmodule Sixnet.Import.Gentility.Verify do
   defp unmoved(held, moved) when is_list(held), do: Enum.reject(held, &names?(&1, moved))
   defp unmoved(held, _moved), do: held
 
+  # A place is listed by name too, without its address. No node but the gateway
+  # and those in `served` is told of the network the gateway was placed in.
+  defp names?(%{"org" => org}, %{org: org}) when is_binary(org), do: true
   defp names?(%{} = entry, moved), do: entry |> Map.values() |> Enum.any?(&names?(&1, moved))
   defp names?(entry, moved) when is_list(entry), do: Enum.any?(entry, &names?(&1, moved))
-  defp names?(entry, moved) when is_binary(entry), do: hd(String.split(entry, "/")) in moved
+
+  defp names?(entry, moved) when is_binary(entry),
+    do: hd(String.split(entry, "/")) in moved.addresses
+
   defp names?(_entry, _moved), do: false
 
   defp diff(_path, same, same), do: []

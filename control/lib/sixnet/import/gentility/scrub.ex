@@ -73,7 +73,7 @@ defmodule Sixnet.Import.Gentility.Scrub do
 
   def actor(stored, kind, id, people) when is_map(stored) do
     principal = if is_map(stored["principal"]), do: stored["principal"], else: %{}
-    kind = kind || principal["kind"]
+    kind = redact(kind || principal["kind"])
 
     %{"kind" => kind, "id" => redact(id), "display" => display(principal, people) || kind}
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)

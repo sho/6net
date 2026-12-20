@@ -222,10 +222,15 @@ defmodule Sixnet.Release do
         different ++
         Enum.map(nodes.without_documents, fn {id, why} -> "node #{id} has no document: #{why}" end) ++
         Enum.map(nodes.moved, &"node #{&1} is a moved runner's host and was not compared") ++
+        Enum.map(
+          nodes.served,
+          &"node #{&1} was waiting for the infra network's gateway and was not compared"
+        ) ++
         Enum.map(report.notes, &"note: #{&1}") ++
         [
           "#{nodes.same} nodes the same, #{map_size(nodes.different)} different, " <>
-            "#{map_size(nodes.without_documents)} with no document, #{length(nodes.moved)} moved"
+            "#{map_size(nodes.without_documents)} with no document, #{length(nodes.moved)} moved, " <>
+            "#{length(nodes.served)} newly served"
         ],
       "\n"
     )

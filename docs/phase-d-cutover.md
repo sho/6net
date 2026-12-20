@@ -19,9 +19,10 @@ way, is in the documentation of `Sixnet.Import.Gentility`.
 
 **1. An empty control plane.** A new database, migrated (`bin/migrate`), with the
 service stopped. The import refuses one that has a network, a subject or a node
-of any tenant, because prefixes, the change stream and the certificate authority
-belong to the whole installation. Do not run `bootstrap_gateway` first: the
-gateway comes with the import.
+of any tenant, or that has an event or an idempotency key from a client's call,
+because prefixes, the change stream and the certificate authority belong to the
+whole installation. Do not run `bootstrap_gateway` first: the gateway comes with
+the import.
 
 **2. A tenant**, and a limit that leaves it room to grow:
 
@@ -79,11 +80,23 @@ Give the check the same ones as the import.
   unless the installation is to have a gateway of its own.
 - `infra_network_id: "<organization id>"` moves the computer runners' hosts out
   of the platform's network into that organization, with their services. It must
-  be open, and the hosts get new addresses. Paths to them that somebody opened
-  by hand end, and are counted. Keep the hosts in `COMPUTER_RUNNERS`: a computer
-  is known by its runner being there, and the relay admits the hosts by it. The
-  service then logs, once each time it starts, that it could not open a moved
-  host's door in the platform's network. That is expected.
+  be open. A new organization with no prefix and no gateway is supported: the
+  import gives it a prefix, places the platform's gateway there, and says so in
+  a note. Nodes already waiting in it for a gateway get a document, and the check
+  lists them as newly served.
+
+  The hosts get new addresses. Paths to them that somebody opened by hand end,
+  and are counted. Keep the hosts in `COMPUTER_RUNNERS`: a computer is known by
+  its runner being there, and the relay admits the hosts by it. The service then
+  logs, once each time it starts, that it could not open a moved host's door in
+  the platform's network. That is expected.
+
+The two do not go together. The runners' hosts are the platform organization's,
+so `include_platform_gateway: false` leaves them behind with its gateway, and
+there is nothing to move and no gateway to place. Both the import and the check
+refuse the pair, a dry run included, before they read anything. `infra_network_id`
+is also refused if Gentility's platform organization has no approved gateway and
+the new organization has none either.
 
 ## Rehearse on staging
 
