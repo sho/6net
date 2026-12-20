@@ -38,6 +38,9 @@ config :sixnet, SixnetWeb.Endpoint, http: [port: int.("PORT", 4000)]
 # records mirrored inside it as `name=address,name=address`.
 config :sixnet, Sixnet.Overlay,
   overlay_base_domain: text.("OVERLAY_BASE_DOMAIN", "overlay.internal"),
+  # The one name every node reaches this service by through its gateway. It is
+  # in every World and in the gateway's certificate.
+  platform_hostname: text.("OVERLAY_PLATFORM_HOSTNAME", "sixnet.internal"),
   public_records:
     "OVERLAY_PUBLIC_RECORDS"
     |> text.("")
