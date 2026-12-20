@@ -499,6 +499,15 @@ defmodule Sixnet.Overlay do
   defdelegate release_node(actor, node, tenant_id, reason), to: Nodes, as: :release
 
   @doc """
+  Takes back an enrollment one tenant issued, used or not:
+  `Sixnet.Overlay.EnrollmentFlow.cancel/4`. For a caller that found the
+  enrollment through the tenant, as with `release_node/4`.
+  """
+  defdelegate cancel_enrollment(actor, enrollment, tenant_id, reason),
+    to: EnrollmentFlow,
+    as: :cancel
+
+  @doc """
   Confirms a node's own credential and withdraws only that node, even off the
   overlay, and even while an organization it is granted in is closed.
   """

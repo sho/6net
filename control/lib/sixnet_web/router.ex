@@ -137,6 +137,7 @@ defmodule SixnetWeb.Router do
     # It is sent a node's credential.
     post "/nodes/:node_id/verify-credential", NodeController, :verify_credential, log: false
     get "/enrollments/:enrollment_id", NodeController, :show_enrollment
+    delete "/enrollments/:enrollment_id", NodeController, :cancel_enrollment
     get "/resolve", NodeController, :resolve
 
     get "/events", EventsController, :index

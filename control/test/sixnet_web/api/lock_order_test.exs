@@ -88,6 +88,21 @@ defmodule SixnetWeb.Api.LockOrderTest do
         do: assert(lock in taken)
   end
 
+  test "taking back an enrolment, open and used", ctx do
+    actor = Sixnet.Actor.system(:test, network_id: ctx.network)
+    person = member!(ctx.credential, ctx.network)
+    machine = machine!(ctx.credential, ctx.network)
+
+    for {owner, first} <- [{%{user_id: person}, "user_grants"}, {%{machine_id: machine}, nil}],
+        state <- [:issued, :exchanged] do
+      enrollment = Sixnet.OverlayFixtures.enrollment_fixture(actor, Map.put(owner, :state, state))
+      taken = locks(ctx, :delete, "/enrollments/#{enrollment.id}", %{})
+      assert "enrollment_events" in taken
+      if first, do: assert(first in taken)
+      assert "node_events:" in taken == (state == :exchanged)
+    end
+  end
+
   # Makes the call under a key and answers every lock of `@order` it took,
   # having checked each transaction's own.
   defp locks(ctx, verb, path, body) do

@@ -7,7 +7,7 @@ defmodule SixnetWeb.Api.NodeController do
 
   # A credential is checked afresh every time it is presented, and leaves no
   # trace of itself beside a key.
-  use SixnetWeb.Api.Reply, claimed: [:release], unkeyed: [:verify_credential]
+  use SixnetWeb.Api.Reply, claimed: [:release, :cancel_enrollment], unkeyed: [:verify_credential]
 
   alias Sixnet.Api.Nodes
 
@@ -29,4 +29,9 @@ defmodule SixnetWeb.Api.NodeController do
 
   def show_enrollment(conn, %{"enrollment_id" => id}),
     do: answer(Nodes.enrollment(conn.assigns.tenant, id), & &1)
+
+  def cancel_enrollment(conn, %{"enrollment_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Nodes.cancel_enrollment(tenant, actor, id, params), & &1)
+  end
 end

@@ -69,6 +69,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
         "service_id" => service,
         "reach_id" => reach,
         "refusal_id" => refusal.id,
+        "enrollment_id" => site.enrollment.id,
         "port" => "7000"
       }
     }
@@ -102,6 +103,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:delete, "/networks/:network_id/computers/:computer_id/nodes"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/nodes/:node_id"} => {%{}, 200, 200},
       {:delete, "/nodes/:node_id"} => {%{reason: "stolen"}, 200, 200},
+      {:delete, "/enrollments/:enrollment_id"} => {%{reason: "stolen"}, 200, 200},
       {:put, "/networks/:network_id/nodes/:node_id/services/:port"} => {%{kind: "api"}, 200, 200},
       {:put, "/networks/:network_id/services/:service_id/approval"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/services/:service_id"} => {%{}, 200, 200},
@@ -161,7 +163,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       route = unquote(Macro.escape(route))
       {body, _status, _again} = ctx |> calls() |> Map.fetch!(route)
 
-      # Somebody else's network, person or node. Every route names one of them.
+      # Somebody else's network, person, node or enrolment. Every route names one of them.
       stranger = credential!()
       headers = Map.put(acting(ctx.ids["person_id"]), "idempotency-key", "one")
       {verb, path} = route

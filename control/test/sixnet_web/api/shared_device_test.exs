@@ -1215,6 +1215,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
             {:post, "/nodes/:node_id/verify-credential", [{401, "invalid_credential"}]},
             # Letting go again is as before, and nothing else is done.
             {:delete, node, [{200, nil}]},
+            {:delete, "/enrollments/:enrollment_id", [{200, nil}]},
             {:delete, "#{base}/services/:service_id", [{200, nil}]},
             {:put, "#{node}/services/:port", [{409, "node_not_active"}]},
             {:put, "#{base}/services/:service_id/approval", [{409, "service_removed"}]},
@@ -1258,6 +1259,65 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       ask_all.()
       ask(two, :delete, "/nodes/#{gone.laptop.id}", 200)
       ask_all.()
+    end
+  end
+
+  describe "taking back the enrolment a shared device joined by" do
+    defp take_back(tenant, material) do
+      id = material["enrollment_id"]
+      answer = call!(tenant.credential, :delete, "/enrollments/#{id}", 200)
+      assert Map.keys(answer) == ["id", "node_id", "status"]
+      assert answer["id"] == id
+      answer
+    end
+
+    test "is one tenant's alone, by the first of them or the second", ctx do
+      for {leaving, staying} <- both_ways(ctx) do
+        laptop = join_laptop!(ctx.one)
+        theirs = attach!(%{ctx | laptop: laptop})
+        joined = [laptop.material, theirs]
+        [material, kept] = if leaving == ctx.one, do: joined, else: Enum.reverse(joined)
+        before = addresses(staying, laptop)
+        assert before != []
+
+        told = take_back(leaving, material)
+        assert {told["status"], told["node_id"]} == {"revoked", laptop.id}
+        refute_leaks(told, marks(staying))
+        run_jobs()
+
+        assert live_claims(laptop) == [staying.id]
+        assert status(laptop) == :active
+        assert addresses(leaving, laptop) == []
+        assert addresses(staying, laptop) == before
+
+        call!(leaving.credential, :delete, "/enrollments/#{kept["enrollment_id"]}", 404)
+
+        # Again, and once nobody has it, it is told the same.
+        written = events(laptop)
+        assert take_back(leaving, material) == told
+        assert events(laptop) == written
+        revoke!(staying, laptop)
+        assert status(laptop) == :revoked
+        assert take_back(leaving, material) == told
+      end
+    end
+
+    test "leaves alone a newer enrolment the tenant has it by", ctx do
+      old = attach!(ctx)
+      revoke!(ctx.two, ctx.laptop)
+      run_jobs()
+      told = take_back(ctx.two, old)
+      new = attach!(ctx)
+      before = addresses(ctx.two, ctx.laptop)
+      written = events(ctx.laptop)
+
+      assert take_back(ctx.two, old) == told
+      assert events(ctx.laptop) == written
+      assert live_claims(ctx.laptop) == [ctx.one.id, ctx.two.id]
+      assert addresses(ctx.two, ctx.laptop) == before
+
+      assert take_back(ctx.two, new)["status"] == "revoked"
+      assert live_claims(ctx.laptop) == [ctx.one.id]
     end
   end
 
