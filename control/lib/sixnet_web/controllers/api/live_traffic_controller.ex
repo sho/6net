@@ -33,9 +33,9 @@ defmodule SixnetWeb.Api.LiveTrafficController do
 
   # Subscribed first, so no second falls between the snapshot and the rates.
   defp follow(conn, network_id) do
-    keepalive = make_ref()
     :ok = Live.subscribe(network_id)
     {monitor, ring} = watch(network_id)
+    stream = %{network_id: network_id, monitor: monitor, keepalive: make_ref(), timer: nil}
 
     conn
     |> put_resp_content_type("text/event-stream")
@@ -44,8 +44,7 @@ defmodule SixnetWeb.Api.LiveTrafficController do
     |> put_resp_header("x-accel-buffering", "no")
     |> send_chunked(200)
     |> event("snapshot", ring)
-    |> schedule(keepalive)
-    |> loop(%{network_id: network_id, monitor: monitor, keepalive: keepalive})
+    |> loop(schedule(conn, stream))
   end
 
   defp watch(network_id) do
@@ -59,6 +58,7 @@ defmodule SixnetWeb.Api.LiveTrafficController do
     Process.demonitor(stream.monitor, [:flush])
     :ok = Live.unsubscribe(stream.network_id)
     :ok = Live.unwatch(stream.network_id, self())
+    :ok = Process.cancel_timer(stream.timer, async: false, info: false)
     drain()
     conn
   end
@@ -74,7 +74,7 @@ defmodule SixnetWeb.Api.LiveTrafficController do
 
       {:keepalive, ^keepalive} ->
         if admitted?(conn, stream.network_id),
-          do: conn |> send_chunk(": keepalive\n\n") |> schedule(keepalive) |> loop(stream),
+          do: conn |> send_chunk(": keepalive\n\n") |> loop(schedule(conn, stream)),
           else: loop({:error, :refused, conn}, stream)
     end
   end
@@ -100,13 +100,10 @@ defmodule SixnetWeb.Api.LiveTrafficController do
   end
 
   # Tests put a shorter interval in `conn.private`.
-  defp schedule({:ok, conn}, keepalive) do
+  defp schedule(conn, stream) do
     every = Map.get(conn.private, :traffic_keepalive_ms, @keepalive_ms)
-    Process.send_after(self(), {:keepalive, keepalive}, every)
-    {:ok, conn}
+    %{stream | timer: Process.send_after(self(), {:keepalive, stream.keepalive}, every)}
   end
-
-  defp schedule(closed, _keepalive), do: closed
 
   defp drain do
     receive do

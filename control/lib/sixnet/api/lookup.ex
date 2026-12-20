@@ -61,7 +61,9 @@ defmodule Sixnet.Api.Lookup do
 
   @doc """
   `node/2`, and also a device the tenant has let go of that somebody else still
-  has. Only for revoking it again, which must answer as it did the first time.
+  has. For what must answer the same whether or not anybody does: `node/2` finds
+  such a device once the last tenant has let it go, which would tell this one
+  when that was.
   """
   @spec revocable_node(Tenant.t(), term()) :: {:ok, Node.t()} | missing()
   def revocable_node(%Tenant{id: tenant_id}, id) do
@@ -73,14 +75,20 @@ defmodule Sixnet.Api.Lookup do
 
   @doc "A node the tenant owns that has, or had, an address in the network."
   @spec node(Tenant.t(), Network.t(), term()) :: {:ok, Node.t()} | missing()
-  def node(%Tenant{} = tenant, %Network{id: network_id}, id) do
-    with {:ok, node} <- node(tenant, id) do
-      if Repo.exists?(
-           from(g in NodeGrant, where: g.node_id == ^node.id and g.organization_id == ^network_id)
-         ),
-         do: {:ok, node},
-         else: {:error, :not_found}
-    end
+  def node(%Tenant{} = tenant, %Network{} = network, id),
+    do: with({:ok, node} <- node(tenant, id), do: placed(node, network))
+
+  @doc "`node/3`, of a node found as `revocable_node/2` does."
+  @spec past_node(Tenant.t(), Network.t(), term()) :: {:ok, Node.t()} | missing()
+  def past_node(%Tenant{} = tenant, %Network{} = network, id),
+    do: with({:ok, node} <- revocable_node(tenant, id), do: placed(node, network))
+
+  defp placed(%Node{id: node_id} = node, %Network{id: network_id}) do
+    if Repo.exists?(
+         from(g in NodeGrant, where: g.node_id == ^node_id and g.organization_id == ^network_id)
+       ),
+       do: {:ok, node},
+       else: {:error, :not_found}
   end
 
   @doc "The ids of the tenant's own nodes that have, or had, an address in the network."

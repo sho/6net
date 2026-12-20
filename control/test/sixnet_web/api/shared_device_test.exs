@@ -974,6 +974,71 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert status(ctx.laptop) == :revoked
       assert told.() == while_another_has_it
     end
+
+    test "the timeline of one let go is the same whoever else has it, or had it", ctx do
+      for {gone, kept} <- both_ways(ctx) do
+        laptop = join_laptop!(gone)
+        attach!(%{ctx | two: kept, laptop: laptop})
+
+        told = fn ->
+          for network <- gone.networks, query <- ["", "&node_id=#{laptop.id}"] do
+            path = "/networks/#{network}/timeline?limit=200" <> query
+            ask(gone, :get, path, 200)["events"]
+          end
+        end
+
+        ask(gone, :delete, "/nodes/#{laptop.id}", 200)
+        run_jobs()
+        while_another_has_it = told.()
+        assert Enum.all?(while_another_has_it, &(&1 != []))
+
+        # What the other does with it, and its letting go, are not told.
+        service = service!(kept.credential, hd(kept.networks), laptop.id, 8080)
+        ask(kept, :delete, "/nodes/#{laptop.id}", 200)
+        run_jobs()
+        assert status(laptop) == :revoked
+        assert told.() == while_another_has_it
+        refute_leaks(while_another_has_it, [service | marks(kept)])
+      end
+    end
+
+    test "letting it go is told in the same words by the first to and the last", ctx do
+      # Nobody else has had this one.
+      alone = join_laptop!(ctx.one)
+
+      last_words = fn tenant, laptop ->
+        ask(tenant, :delete, "/nodes/#{laptop.id}", 200)
+        run_jobs()
+
+        tenant
+        |> read("/timeline?limit=200&node_id=#{laptop.id}")
+        |> Map.fetch!("events")
+        |> Enum.find(&(&1["ledger"] == "node_events"))
+        |> Map.take(~w(type actor subject))
+        |> put_in(["subject", "id"], nil)
+        |> put_in(["subject", "name"], nil)
+      end
+
+      first = last_words.(ctx.one, ctx.laptop)
+      assert first["type"] == "revoked"
+      assert last_words.(ctx.one, alone) == first
+      assert last_words.(ctx.two, ctx.laptop)["type"] == "revoked"
+    end
+
+    test "nor has either a timeline of it where it never was", ctx do
+      for {tenant, other} <- both_ways(ctx) do
+        never = network!(tenant.credential)
+        query = "/timeline?node_id=#{ctx.laptop.id}"
+        ask(tenant, :get, "/networks/#{never}#{query}", 404)
+        ask(tenant, :get, "/networks/#{hd(other.networks)}#{query}", 404)
+        read(tenant, "/timeline?node_id=#{other.server}", 404)
+        read(tenant, "/timeline?node_id=#{ctx.gateway}", 404)
+
+        # Let go of, it still never was.
+        ask(tenant, :delete, "/nodes/#{ctx.laptop.id}", 200)
+        ask(tenant, :get, "/networks/#{never}#{query}", 404)
+      end
+    end
   end
 
   describe "a tenant that let the device go" do

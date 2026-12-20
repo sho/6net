@@ -13,6 +13,7 @@ defmodule SixnetWeb.Api.LiveTrafficTest do
   alias Sixnet.Overlay.Traffic.Live
   alias Sixnet.Repo
   alias Sixnet.Tenants
+  alias SixnetWeb.Api.LiveTrafficController
 
   defmodule Quick do
     @moduledoc "The endpoint, with a keepalive a test can wait for."
@@ -23,6 +24,13 @@ defmodule SixnetWeb.Api.LiveTrafficTest do
       |> Plug.Conn.put_private(:traffic_keepalive_ms, 100)
       |> SixnetWeb.Endpoint.call(SixnetWeb.Endpoint.init([]))
     end
+  end
+
+  defmodule Gone do
+    @moduledoc "A connection that takes one chunk, and is closed by the next."
+    def send_chunked(:open, _status, _headers), do: {:ok, nil, :open}
+    def chunk(:open, _first), do: {:ok, nil, :closed}
+    def chunk(:closed, _next), do: {:error, :closed}
   end
 
   setup do
@@ -200,6 +208,19 @@ defmodule SixnetWeb.Api.LiveTrafficTest do
     refute read =~ ctx.one
     :gen_tcp.close(socket)
     assert eventually(fn -> not Live.watched?(own) end)
+  end
+
+  test "leaves nothing behind in a process whose caller went away", ctx do
+    conn =
+      build_conn()
+      |> Map.put(:adapter, {Gone, :open})
+      |> assign(:tenant, ctx.tenant)
+      |> put_private(:traffic_keepalive_ms, 50)
+
+    send(self(), {:traffic_rates, %{}})
+    LiveTrafficController.stream(conn, %{"network_id" => ctx.network})
+    assert eventually(fn -> not Live.watched?(ctx.network) end)
+    refute_receive {:keepalive, _ref}, 150
   end
 
   test "the same connection serves the next request", ctx do

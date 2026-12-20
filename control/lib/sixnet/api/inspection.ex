@@ -85,9 +85,12 @@ defmodule Sixnet.Api.Inspection do
 
   @doc """
   What happened in the network, newest first: at most `limit` events, and those
-  before the time `before`. `node_id` narrows it to one of the tenant's nodes.
-  A node's own events are told for as long as the tenant had it, and the
-  gateway's, which say what the platform's operators did, not at all.
+  before the time `before`. `node_id` narrows it to a node the tenant has, or
+  had, in the network. A node's own events are told for as long as the tenant
+  had it, and the gateway's, which say what the platform's operators did, not at
+  all.
+
+  The answer is the same whether or not another tenant has the node too.
   """
   @spec timeline(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
   def timeline(tenant, network_id, params) do
@@ -95,10 +98,19 @@ defmodule Sixnet.Api.Inspection do
          {:ok, limit} <- limit(params["limit"]),
          {:ok, before} <- before(params["before"]),
          {:ok, node} <- timeline_node(tenant, network, params["node_id"]) do
-      {:ok,
-       Overlay.timeline(network, limit: limit, before: before, node: node, platform_nodes: false)}
+      events =
+        Overlay.timeline(network, limit: limit, before: before, node: node, platform_nodes: false)
+
+      {:ok, Enum.map(events, &as_told/1)}
     end
   end
+
+  # A node is `revoked` by the last tenant to let it go, and by any other only
+  # its claim is ended. Which of the two it was says whether another has it.
+  defp as_told(%{ledger: :node_events, type: "claim_ended"} = event),
+    do: %{event | type: "revoked"}
+
+  defp as_told(event), do: event
 
   defp limit(nil), do: {:ok, @timeline_default}
   defp limit(limit), do: positive(limit, @timeline_max)
@@ -109,7 +121,7 @@ defmodule Sixnet.Api.Inspection do
   defp timeline_node(_tenant, _network, nil), do: {:ok, nil}
 
   defp timeline_node(tenant, network, id),
-    do: with({:ok, node} <- Lookup.node(tenant, network, id), do: {:ok, node.id})
+    do: with({:ok, node} <- Lookup.past_node(tenant, network, id), do: {:ok, node.id})
 
   @doc "Whether `from` may reach `to` on `port`, and by which path or why not."
   @spec check(Tenant.t(), term(), map()) :: {:ok, map()} | error()
