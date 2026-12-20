@@ -1,0 +1,430 @@
+// Package egress runs the 6net egress CONNECT relay and the loopback preflight
+// proxy (optionally carrying the Sites guest runtime forward).
+package egress
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"strconv"
+	"sync"
+
+	"github.com/sho/6net/client/internal/config"
+	internal "github.com/sho/6net/client/internal/egress"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/forward"
+	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/traffic"
+	"github.com/sho/6net/client/internal/tsnode"
+)
+
+type (
+	Env       = enroll.Env
+	Preflight = internal.Preflight
+	Decision  = internal.Decision
+)
+
+// CheckTarget checks whether host is eligible for egress relay forwarding.
+func CheckTarget(host string, literalAllow []string) error {
+	return internal.CheckTarget(host, literalAllow)
+}
+
+// CheckResolved verifies that every resolved IP is a public internet address.
+func CheckResolved(addrs []netip.Addr) error { return internal.CheckResolved(addrs) }
+
+// ProxyListenAddr resolves the loopback address the preflight proxy binds from
+// OVERLAY_PROXY_PORT (defaulting to 127.0.0.1:0 when unset).
+func ProxyListenAddr(lookup func(string) (string, bool)) (string, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	raw, ok := lookup(enroll.VarProxyPort)
+	if !ok || raw == "" {
+		return "127.0.0.1:0", nil
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 1 || port > 65535 {
+		return "", exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+			"%s is %q, which is not a TCP port in 1..65535", enroll.VarProxyPort, raw,
+		))
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
+}
+
+func validateLoopbackListenAddr(addr string) (string, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("invalid proxy listen address %q: %w", addr, err))
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.IsLoopback() {
+		return "", exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("proxy listen address %q must use a loopback IP", addr))
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("proxy listen address %q has invalid port", addr))
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+}
+
+// RelayOptions configures a standalone egress relay session.
+type RelayOptions struct {
+	// Env is the join environment. When zero, RunRelay reads OVERLAY_*
+	// variables with rejoin support through LookupEnv (or os.LookupEnv).
+	Env Env
+	// LookupEnv overrides os.LookupEnv when Env is zero.
+	LookupEnv func(string) (string, bool)
+	// Product supplies optional product configuration when Env.Product is zero.
+	Product product.ProductConfig
+	// Log receives lifecycle lines. Nil is silence.
+	Log func(format string, args ...any)
+	// LibraryLog receives verbose overlay library logs. Nil is quiet.
+	LibraryLog func(format string, args ...any)
+}
+
+// RunRelay brings the node up on the overlay and serves every approved egress
+// CONNECT relay named by its config document until ctx is cancelled or a fatal
+// refusal occurs. In-flight close reports are drained before returning.
+func RunRelay(ctx context.Context, opts RelayOptions) error {
+	env := opts.Env
+	if env == (Env{}) {
+		lookup := opts.LookupEnv
+		if lookup == nil {
+			lookup = os.LookupEnv
+		}
+		var err error
+		env, err = enroll.ReadEnvOrRejoin(lookup)
+		if err != nil {
+			return err
+		}
+	}
+	if env.Product == (product.ProductConfig{}) && opts.Product != (product.ProductConfig{}) {
+		env.Product = opts.Product
+	}
+
+	say := opts.Log
+	if say == nil {
+		say = func(string, ...any) {}
+	}
+
+	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
+
+	store := &state.Store{Dir: env.StateDir}
+	stored, base, client, err := resolveIdentity(ctx, env, store, node, addresses)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	say("exchanged: node %s", stored.NodeID)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var relays []*internal.Relay
+	defer func() {
+		cancel()
+		for _, r := range relays {
+			r.WaitIdle()
+		}
+		wg.Wait()
+	}()
+
+	admit := internal.NewAdmitClient(client, base, stored.NodeCredential)
+	configs := config.New(base, stored, store, client)
+	configs.Log = say
+
+	presence := &report.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Status:     heartbeat(node, say),
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	wg.Go(func() { presence.Run(runCtx) })
+
+	counted := &traffic.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Read:       node.PeerCounters,
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	wg.Go(func() { counted.Run(runCtx) })
+
+	factory := internal.OverlayListeners{Node: node}
+	started := false
+
+	err = configs.Run(runCtx, func(document *config.Document) error {
+		if err := document.Adopt(node, store); err != nil {
+			return err
+		}
+		if !started {
+			startedRelays, err := internal.StartServices(runCtx, internal.NewConfig(document, node, admit), factory)
+			if err != nil {
+				return err
+			}
+			if len(startedRelays) > 0 {
+				relays = startedRelays
+				started = true
+				say("egress: serving %d relay(s)", len(relays))
+			}
+		}
+		say("config rev %d applied", document.Revision)
+		return nil
+	})
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// ProxyOptions configures a loopback preflight proxy session.
+type ProxyOptions struct {
+	// Env is the join environment. When zero, RunProxy reads OVERLAY_*
+	// variables with rejoin support through LookupEnv (or os.LookupEnv).
+	Env Env
+	// LookupEnv overrides os.LookupEnv when Env is zero or ListenAddr is empty.
+	LookupEnv func(string) (string, bool)
+	// Product supplies optional product configuration when Env.Product is zero.
+	Product product.ProductConfig
+	// ListenAddr optionally sets a loopback host:port (for example "127.0.0.1:0").
+	// When empty, ProxyListenAddr(LookupEnv) is used. Non-loopback addresses are
+	// refused with exitcodes.Usage.
+	ListenAddr string
+	// SiteRuntime forwards the approved site_runtime service to the guest
+	// watchdog socket. Requires a binary compiled with ts_omit_peerapiserver.
+	SiteRuntime bool
+	// OnListen is called once the loopback preflight listener is bound.
+	OnListen func(addr string)
+	// Log receives lifecycle lines (including "HTTPS_PROXY=http://..."). Nil is silence.
+	Log func(format string, args ...any)
+	// LibraryLog receives verbose overlay library logs. Nil is quiet.
+	LibraryLog func(format string, args ...any)
+}
+
+// RunProxy brings the node up on the overlay and serves the loopback CONNECT
+// preflight proxy once the organization selects an egress relay. When
+// opts.SiteRuntime is true it also reconciles the fixed site_runtime forward.
+func RunProxy(ctx context.Context, opts ProxyOptions) error {
+	if opts.SiteRuntime && tsnode.HasPeerAPIServer {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("--site-runtime requires a connector built with ts_omit_peerapiserver"))
+	}
+
+	lookup := opts.LookupEnv
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+
+	// Validate the loopback listen address BEFORE joining so a malformed recipe
+	// fails with exitcodes.Usage without spending a join.
+	var listenAddr string
+	var err error
+	if opts.ListenAddr != "" {
+		listenAddr, err = validateLoopbackListenAddr(opts.ListenAddr)
+	} else {
+		listenAddr, err = ProxyListenAddr(lookup)
+	}
+	if err != nil {
+		return err
+	}
+
+	env := opts.Env
+	if env == (Env{}) {
+		env, err = enroll.ReadEnvOrRejoin(lookup)
+		if err != nil {
+			return err
+		}
+	}
+	if env.Product == (product.ProductConfig{}) && opts.Product != (product.ProductConfig{}) {
+		env.Product = opts.Product
+	}
+
+	say := opts.Log
+	if say == nil {
+		say = func(string, ...any) {}
+	}
+
+	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
+
+	store := &state.Store{Dir: env.StateDir}
+	stored, base, client, err := resolveIdentity(ctx, env, store, node, addresses)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	say("exchanged: node %s", stored.NodeID)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var proxyLn net.Listener
+	defer func() {
+		cancel()
+		if proxyLn != nil {
+			_ = proxyLn.Close()
+		}
+		wg.Wait()
+	}()
+
+	configs := config.New(base, stored, store, client)
+	configs.Log = say
+
+	presence := &report.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Status:     heartbeat(node, say),
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	wg.Go(func() { presence.Run(runCtx) })
+
+	counted := &traffic.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Read:       node.PeerCounters,
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	wg.Go(func() { counted.Run(runCtx) })
+
+	var sites *forward.Forwarder
+	if opts.SiteRuntime {
+		sites = &forward.Forwarder{
+			Spec:      forward.SiteRuntime(),
+			Listen:    node.Listen,
+			Attribute: gateway.Attributor(node.WhoIs),
+			Log:       say,
+		}
+		defer sites.Stop()
+	}
+
+	started := false
+	err = configs.Run(runCtx, func(document *config.Document) error {
+		if _, err := document.AdoptGrants(node); err != nil {
+			if sites != nil {
+				configs.OnUnchanged = nil
+				sites.Stop()
+			}
+			return err
+		}
+		if sites != nil {
+			configs.OnUnchanged = func() { sites.Apply(runCtx, document) }
+			sites.Apply(runCtx, document)
+		}
+		say("config rev %d applied", document.Revision)
+
+		if started || document.Egress == nil {
+			return nil
+		}
+
+		via, err := netip.ParseAddrPort(net.JoinHostPort(document.Egress.Via, strconv.Itoa(document.Egress.Port)))
+		if err != nil {
+			return fmt.Errorf("egress.via %q:%d is not an overlay address and port: %w",
+				document.Egress.Via, document.Egress.Port, err)
+		}
+
+		proxy := &internal.Preflight{
+			Allow: document.Egress.PreflightAllow,
+			DialRelay: func(ctx context.Context) (net.Conn, error) {
+				return node.DialInOrg(ctx, via)
+			},
+		}
+
+		ln, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			return fmt.Errorf("binding the preflight proxy on loopback: %w", err)
+		}
+		proxyLn = ln
+		if opts.OnListen != nil {
+			opts.OnListen(ln.Addr().String())
+		}
+		say("HTTPS_PROXY=http://%s", ln.Addr())
+
+		wg.Go(func() {
+			<-runCtx.Done()
+			_ = ln.Close()
+		})
+		wg.Go(func() {
+			if err := proxy.Serve(ln); err != nil && runCtx.Err() == nil {
+				say("proxy: stopped: %v", err)
+			}
+		})
+
+		started = true
+		return nil
+	})
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, node *tsnode.Node, addresses []netip.Addr) (state.Node, string, *http.Client, error) {
+	stored, err := store.LoadNode()
+	enrolled := err == nil
+	if err != nil && !state.IsNotEnrolled(err) {
+		return state.Node{}, "", nil, err
+	}
+
+	base, client, err := enroll.Mothership(env, stored, node, addresses)
+	if err != nil {
+		return state.Node{}, "", nil, err
+	}
+	if enrolled {
+		return stored, base, client, nil
+	}
+
+	stored, err = enroll.Exchange(ctx, client, base, env, store)
+	if err != nil {
+		client.CloseIdleConnections()
+		return state.Node{}, "", nil, err
+	}
+	return stored, base, client, nil
+}
+
+func heartbeat(node *tsnode.Node, say func(string, ...any)) func(context.Context) (report.Status, error) {
+	return func(ctx context.Context) (report.Status, error) {
+		seen, err := node.Status(ctx)
+		if err != nil {
+			return report.Status{}, err
+		}
+		if seen.ObservationsErr != nil {
+			say("network observations incomplete: %v", seen.ObservationsErr)
+		}
+
+		addresses := make([]string, 0, len(seen.Addresses))
+		for _, address := range seen.Addresses {
+			addresses = append(addresses, address.String())
+		}
+
+		return report.Status{
+			NetworkReportVersion: 1,
+			PeerPaths:            seen.PeerPaths,
+			LocalAddresses:       seen.LocalAddresses,
+			HomeDERP:             seen.HomeDERP,
+			Endpoint:             seen.Endpoint,
+			Relayed:              seen.Relayed,
+			Addresses:            addresses,
+		}, nil
+	}
+}

@@ -32,6 +32,9 @@ type Binding struct {
 	HTTP                                   *http.Client
 	Gateway                                config.Gateway
 	Organization, OrganizationID           string
+	NodeID                                 string
+	Revision                               int64
+	StateDir                               string
 }
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -101,6 +104,7 @@ func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, 
 		BaseURL: ep.base.String(), HTTP: ep.client, Gateway: ep.gateway,
 		Credential: n.NodeCredential, Origin: n.Origin, Interface: a.Session.Node.Interface(),
 		Organization: grant.Org, OrganizationID: grant.OrgID,
+		NodeID: n.NodeID, Revision: doc.Revision, StateDir: a.Store.Dir,
 	})
 }
 

@@ -1,0 +1,62 @@
+// Package state persists 6net node identity, staged enrollments, status
+// snapshots, and private network check observations with atomic writes and
+// restrictive file permissions.
+package state
+
+import internal "github.com/sho/6net/client/internal/state"
+
+const (
+	// NoRevision marks that no config document has been applied yet (-1, since
+	// revision 0 is a valid document).
+	NoRevision = internal.NoRevision
+
+	// TSNetDir is the subdirectory inside a state directory where tsnet keeps
+	// its own node key state.
+	TSNetDir = internal.TSNetDir
+)
+
+var (
+	ErrNotEnrolled  = internal.ErrNotEnrolled
+	ErrNoEnrollment = internal.ErrNoEnrollment
+	ErrNoStatus     = internal.ErrNoStatus
+)
+
+type (
+	Store               = internal.Store
+	Node                = internal.Node
+	Enrollment          = internal.Enrollment
+	Status              = internal.Status
+	OrgStatus           = internal.OrgStatus
+	ServiceStatus       = internal.ServiceStatus
+	EgressStatus        = internal.EgressStatus
+	UDPProbe            = internal.UDPProbe
+	PeerPath            = internal.PeerPath
+	NetCheck            = internal.NetCheck
+	OriginMismatchError = internal.OriginMismatchError
+)
+
+// New returns a Store rooted at dir (or DefaultDir when dir is empty).
+func New(dir string) *Store {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	return &Store{Dir: dir}
+}
+
+// DefaultDir returns the default per-user state directory for 6net.
+func DefaultDir() string { return internal.DefaultDir() }
+
+// IsNotEnrolled reports whether err means no node credential is stored.
+func IsNotEnrolled(err error) bool { return internal.IsNotEnrolled(err) }
+
+// IsNoEnrollment reports whether err means no staged enrollment is stored.
+func IsNoEnrollment(err error) bool { return internal.IsNoEnrollment(err) }
+
+// IsNoStatus reports whether err means no daemon status snapshot has been written.
+func IsNoStatus(err error) bool { return internal.IsNoStatus(err) }
+
+// ValidateGateway verifies that address is inside the 6net overlay range and
+// port is a valid TCP port (1..65535).
+func ValidateGateway(address string, port int) error {
+	return internal.ValidateGateway(address, port)
+}

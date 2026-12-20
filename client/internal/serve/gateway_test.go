@@ -57,9 +57,11 @@ type rotationHook struct {
 	rotated chan struct{}
 	resume  chan struct{}
 	closed  bool
+	last    atomic.Value
 }
 
 func (h *rotationHook) Update(ctx context.Context, b Binding) error {
+	h.last.Store(b)
 	if b.Organization == "acme" && !h.closed {
 		h.closed = true
 		close(h.rotated)
@@ -219,6 +221,10 @@ func TestLiveGatewayRotation(t *testing.T) {
 	after, err := store.LoadNode()
 	if err != nil || after.LastRevision != 3 || after.GatewayAddr != b.Address || after.CAPEM != b.CAPEM || after.GatewayPort != b.Port || after.NodeID != id.NodeID || after.NodeCredential != id.NodeCredential || before != key() || before.IsZero() {
 		t.Fatalf("wrong persisted gateway or changed identity: %v", err)
+	}
+	gotBinding, ok := hook.last.Load().(Binding)
+	if !ok || gotBinding.NodeID != id.NodeID || gotBinding.StateDir != store.Dir || gotBinding.Revision != 3 || gotBinding.Organization != "acme" || gotBinding.HTTP == nil {
+		t.Fatalf("unexpected lifecycle binding: %+v", gotBinding)
 	}
 }
 

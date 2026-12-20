@@ -14,6 +14,7 @@ import (
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/serve"
@@ -27,9 +28,36 @@ type Lifecycle = serve.Lifecycle
 type Binding = serve.Binding
 type Gateway = config.Gateway
 type Status = status.Snapshot
+type StatusState = status.State
 type Enrollment = state.Enrollment
+type ForwardSpec = forward.Spec
+
+const (
+	// DefaultEgressPort is the default TCP port a server advertises its egress
+	// relay on unless overridden.
+	DefaultEgressPort = serve.DefaultEgressPort
+
+	// StaleAfter is how old a status or diagnostic snapshot must be before it
+	// is considered stale.
+	StaleAfter = status.StaleAfter
+
+	StateNotEnrolled StatusState = status.NotEnrolled
+	StateEnrolled    StatusState = status.Enrolled
+	StateJoined      StatusState = status.Joined
+	StateLive        StatusState = status.Live
+	StateUnreadable  StatusState = status.Unreadable
+)
 
 func DefaultProduct() ProductConfig { return product.Default() }
+
+// ParseForward parses a `<kind>=<absolute-unix-socket>` forward specification.
+func ParseForward(value string) (ForwardSpec, error) { return forward.Parse(value) }
+
+// SiteRuntimeForward returns the fixed forward specification used by Sites guests.
+func SiteRuntimeForward() ForwardSpec { return forward.SiteRuntime() }
+
+// ForwardKinds returns a copy of the service kinds accepted by ParseForward.
+func ForwardKinds() []string { return append([]string(nil), forward.Kinds...) }
 
 // DecodeEnrollment accepts the inner object or a control API response. The
 // caller supplies the trusted self-revocation origin separately. Neither the
@@ -94,7 +122,11 @@ type Client struct {
 	Lifecycle     Lifecycle
 	// EgressPort explicitly opts a userspace server into offering a relay.
 	EgressPort int
-	Log        func(string, ...any)
+	// Forward carries a single server-declared forwardable service to a local
+	// Unix socket. Mutually exclusive with Interface; a forwarding node stays
+	// in userspace and advertises no egress relay.
+	Forward ForwardSpec
+	Log     func(string, ...any)
 }
 
 func (c Client) store() *state.Store {
@@ -153,6 +185,9 @@ func (c Client) Stage(e Enrollment) error {
 // Run joins or reconnects and blocks until cancellation or fatal refusal.
 // Cancel the context to stop without revoking the identity.
 func (c Client) Run(ctx context.Context) error {
+	if c.Forward != (ForwardSpec{}) && c.Interface {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("--forward cannot be used with --interface: a forwarding node stays in userspace"))
+	}
 	if c.Interface {
 		if err := (Service{Product: c.Product}).CheckOwner(); err != nil {
 			return err
@@ -178,13 +213,28 @@ func (c Client) Run(ctx context.Context) error {
 				}
 			}
 		}
-		opts := serve.Options{StateDir: store.Dir, Hostname: c.Hostname, Interface: c.Interface, Product: c.Product, Lifecycle: c.Lifecycle, EgressPort: c.EgressPort}
+		opts := serve.Options{
+			StateDir:   store.Dir,
+			Hostname:   c.Hostname,
+			Interface:  c.Interface,
+			Product:    c.Product,
+			Lifecycle:  c.Lifecycle,
+			EgressPort: c.EgressPort,
+			Forward:    c.Forward,
+		}
 		return serve.Run(ctx, opts, serve.Default(c.Log))
 	})
 }
 
 func (c Client) Status() (Status, error) { return status.Load(c.store(), time.Now()) }
-func RenderStatus(s Status) string       { return status.Render(s) }
+
+// LoadStatus reads a status snapshot from dir using now to compute age and
+// staleness.
+func LoadStatus(dir string, now time.Time) (Status, error) {
+	return status.Load(&state.Store{Dir: dir}, now)
+}
+
+func RenderStatus(s Status) string { return status.Render(s) }
 
 // Revoke confirms whole-device withdrawal without removing local files.
 func (c Client) Revoke(ctx context.Context) error {
