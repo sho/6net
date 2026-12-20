@@ -28,6 +28,7 @@ defmodule Sixnet.Api.Lookup do
 
   import Ecto.Query
 
+  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
@@ -125,6 +126,23 @@ defmodule Sixnet.Api.Lookup do
          {:ok, service} <- found(Repo.get_by(NodeService, id: id, organization_id: network_id)),
          {:ok, _node} <- past_node(tenant, network, service.node_id) do
       {:ok, service}
+    end
+  end
+
+  @doc "An enrolment in one of the tenant's networks, whatever became of it."
+  @spec enrollment(Tenant.t(), term()) :: {:ok, Enrollment.t()} | missing()
+  def enrollment(%Tenant{id: tenant_id}, id) do
+    with {:ok, id} <- uuid(id) do
+      found(
+        Repo.one(
+          from(enrollment in Enrollment,
+            join: network in Network,
+            on: network.id == enrollment.organization_id,
+            where: enrollment.id == ^id and network.tenant_id == ^tenant_id,
+            where: network.id != ^Network.platform_id()
+          )
+        )
+      )
     end
   end
 

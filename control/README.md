@@ -176,6 +176,7 @@ node: its networks, its owner, its name for it.
 | `POST /api/v1/nodes/:node_id/verify-credential` | Whether `credential`, in the body, is the node's: 200 `{"ok": true, "node_id", "name", "network_ids", "owner", "control_closed"}`, or 401 `invalid_credential` if it is wrong or missing or the node is revoked. It is not logged or stored, so an `Idempotency-Key` is ignored |
 | `GET /api/v1/resolve?address=` | Which node has an overlay address: `node_id`, `network_id`, `grant_id` and `status`. 422 `invalid` if it is not an IPv6 address, 404 if no node of the tenant's has it now |
 | `GET /api/v1/enrollments/:enrollment_id` | How far an enrolment got: `status`, `network_id`, the `node_id` that joined, and the `machine_id` or `person_id` it was for. Never the join material |
+| `DELETE /api/v1/enrollments/:enrollment_id` | Takes an enrolment back, whether or not a device has used it yet, with an optional `reason`: see [taking back an enrolment](#taking-back-an-enrolment) |
 
 `control_closed` is true when the tenant has closed every network the node could
 be served from. Its credential is still good, and whether to serve it is the
@@ -240,6 +241,25 @@ Nodes report more often while somebody reads it, so close it when nobody is
 looking. It ends when the tenant's credential is replaced or disabled. Connect
 again whenever it ends: a new `snapshot` fills the gap. Errors come before the
 stream, as JSON.
+
+### Taking back an enrolment
+
+`DELETE /api/v1/enrollments/:enrollment_id` is for a client that has the
+`enrollment_id` and may not know whether a device has joined with it. Once it
+answers 200, no device is in the tenant's networks by that enrolment and none
+can join by it. The answer is `id`, `status` and `node_id`:
+
+| `status` | `node_id` | What it was |
+|---|---|---|
+| `refused` | null | No device had joined. It is ended, and its `preauth_key` and `nonce` are refused from now on |
+| `revoked` | the node | A device had joined. It is let go of as `DELETE /nodes/:node_id` does: out of every network of the tenant's, and revoked unless another tenant has it, which is not said |
+| `expired` | null | It had ended unused |
+
+It is safe to send again, and answers the same. If the tenant has since let the
+device go and taken it back with a newer enrolment, taking back the old one
+leaves the new one alone. An id that is unknown, malformed or another tenant's
+is 404. 503 `retry` means the device was joining another network meanwhile: send
+it again.
 
 ### A computer's node
 

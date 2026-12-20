@@ -18,7 +18,6 @@ defmodule Sixnet.Api.Nodes do
   alias Sixnet.Api.Lookup
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
-  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
@@ -106,13 +105,8 @@ defmodule Sixnet.Api.Nodes do
   def release(%Tenant{} = tenant, %Actor{} = actor, id, attrs) do
     reason = Params.reason(attrs, "revoked through the control API")
 
-    with {:ok, node} <- Lookup.past_node(tenant, id) do
-      case Overlay.release_node(actor, node, tenant.id, reason) do
-        {:error, :node_not_claimed} -> {:error, :not_found}
-        {:error, {:revocation_orgs_changed, _id}} -> {:error, :machine_access_changed}
-        other -> other
-      end
-    end
+    with {:ok, node} <- Lookup.past_node(tenant, id),
+         do: actor |> Overlay.release_node(node, tenant.id, reason) |> released()
   end
 
   @doc """
@@ -165,26 +159,40 @@ defmodule Sixnet.Api.Nodes do
   was issued: the join material is answered once, when it is minted.
   """
   @spec enrollment(Tenant.t(), term()) :: {:ok, map()} | error()
-  def enrollment(%Tenant{id: tenant_id}, id) do
-    with {:ok, id} <- Lookup.uuid(id) do
-      from(enrollment in Enrollment,
-        join: network in Network,
-        on: network.id == enrollment.organization_id,
-        where: enrollment.id == ^id and network.tenant_id == ^tenant_id,
-        select: %{
-          id: enrollment.id,
-          status: enrollment.state,
-          network_id: enrollment.organization_id,
-          node_id: enrollment.node_id,
-          machine_id: enrollment.machine_id,
-          person_id: enrollment.user_id
-        }
-      )
-      |> Repo.one()
-      |> case do
-        nil -> {:error, :not_found}
-        enrollment -> {:ok, enrollment}
-      end
+  def enrollment(%Tenant{} = tenant, id) do
+    with {:ok, enrollment} <- Lookup.enrollment(tenant, id) do
+      {:ok,
+       %{
+         id: enrollment.id,
+         status: enrollment.state,
+         network_id: enrollment.organization_id,
+         node_id: enrollment.node_id,
+         machine_id: enrollment.machine_id,
+         person_id: enrollment.user_id
+       }}
     end
   end
+
+  @doc """
+  Takes an enrolment back, whether or not a device has used it: an open one is
+  refused, and the node of one that was used is let go of as `release/4` does.
+  Asking again answers the same. See `Sixnet.Overlay.cancel_enrollment/4`.
+
+  `status` is `:revoked` wherever there is a node, and then says nothing of
+  whether another tenant has it.
+  """
+  @spec cancel_enrollment(Tenant.t(), Actor.t(), term(), map()) :: {:ok, map()} | error()
+  def cancel_enrollment(%Tenant{} = tenant, %Actor{} = actor, id, attrs) do
+    reason = Params.reason(attrs, "revoked through the control API")
+
+    with {:ok, enrollment} <- Lookup.enrollment(tenant, id),
+         do: actor |> Overlay.cancel_enrollment(enrollment, tenant.id, reason) |> released()
+  end
+
+  defp released({:error, :node_not_claimed}), do: {:error, :not_found}
+
+  defp released({:error, {:revocation_orgs_changed, _id}}),
+    do: {:error, :machine_access_changed}
+
+  defp released(result), do: result
 end

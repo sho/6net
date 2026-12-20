@@ -277,6 +277,75 @@ defmodule Sixnet.Overlay.NodeClaimsConcurrencyTest do
     end
   end
 
+  describe "an enrolment taken back as a device joins by it" do
+    defp callback(material) do
+      n = material.ordinal
+
+      %{
+        preauth_key_id: "pak-#{n}",
+        node_key: "nodekey:#{n}",
+        machine_key: "mkey:#{n}",
+        head_node_id: "hn-#{n}"
+      }
+    end
+
+    defp take_back(tenant, %{enrollment_id: id}) do
+      enrollment = Repo.get!(Enrollment, id)
+      Overlay.cancel_enrollment(tenant.actor, enrollment, tenant.id, "test")
+    end
+
+    test "either never joins, or is gone", ctx do
+      for _each <- 1..10 do
+        material = unboxed(fn -> mint!(ctx.one) end)
+
+        [joined, {:ok, cancelled}] =
+          race([
+            fn -> EnrollmentFlow.register(callback(material)) end,
+            fn -> take_back(ctx.one, material) end
+          ])
+
+        case joined do
+          {:ok, %{node_id: id}} ->
+            assert %{status: :revoked, node_id: ^id} = cancelled
+            assert assert_consistent(%Node{id: id}) == []
+
+          {:error, :refused} ->
+            assert %{status: :refused, node_id: nil} = cancelled
+            assert unboxed(fn -> Repo.get!(Enrollment, material.enrollment_id).node_id end) == nil
+        end
+      end
+    end
+
+    test "and waits for a registration already under way", ctx do
+      material = unboxed(fn -> mint!(ctx.one) end)
+
+      assert {{:ok, %{node_id: id}}, {:ok, %{status: :revoked, node_id: id}}} =
+               in_turn(
+                 fn -> EnrollmentFlow.register(callback(material)) end,
+                 fn -> take_back(ctx.one, material) end
+               )
+
+      assert assert_consistent(%Node{id: id}) == []
+
+      # The address the registration queued is not made once it is gone.
+      unboxed(fn -> place!(ctx.one, id) end)
+      assert placed(%Node{id: id}) == []
+    end
+
+    test "or for a device another tenant has", ctx do
+      material = unboxed(fn -> mint!(ctx.two) end)
+      id = ctx.laptop.id
+
+      assert {{:ok, _}, {:ok, %{status: :revoked, node_id: ^id}}} =
+               in_turn(
+                 fn -> attach(ctx.laptop, material) end,
+                 fn -> take_back(ctx.two, material) end
+               )
+
+      assert assert_consistent(ctx.laptop) == [ctx.one.id]
+    end
+  end
+
   describe "both tenants let go at once" do
     setup ctx do
       unboxed(fn ->

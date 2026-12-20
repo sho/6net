@@ -359,6 +359,32 @@ defmodule Sixnet.Overlay.Nodes do
   end
 
   @doc """
+  `release/4` of the claim this enrollment made, and of no other.
+
+  A tenant that let a shared device go may have it again by a newer enrollment.
+  Taking back the old one then finds its claim over already and leaves the new
+  one alone. A claim that names no enrollment is taken to be this one's.
+  """
+  @spec release_enrolled(term(), Ecto.UUID.t(), Ecto.UUID.t(), NodeClaims.tenant_id(), String.t()) ::
+          {:ok, Node.t()} | {:error, term()}
+  def release_enrolled(actor, node_id, enrollment_id, tenant_id, reason) do
+    false = Repo.in_transaction?()
+
+    # Read under the node's lock, which `attempt/2` takes.
+    release = fn node, seeded ->
+      case NodeClaims.live_for(node_id, tenant_id) do
+        %NodeClaim{enrollment_id: newer} when newer not in [nil, enrollment_id] ->
+          {:ok, NodeClaims.seen_by(node, tenant_id)}
+
+        _its_own_or_ended ->
+          release(actor, node, tenant_id, reason, seeded)
+      end
+    end
+
+    with {:ok, [node]} <- attempt([node_id], release), do: {:ok, node}
+  end
+
+  @doc """
   Ends one tenant's claims on several nodes in one transaction: all of them, or
   none. Each is `release/4`, under every lock any of them needs.
   """

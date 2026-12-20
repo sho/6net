@@ -434,6 +434,67 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     end
   end
 
+  @doc """
+  Takes back an enrollment, for the tenant that issued it: no device is on the
+  network by it once this has answered, and none can join by it afterwards.
+
+  Decided under the locks `register/1`, `exchange/2` and `attach/2` decide
+  under, in their order. One still `minting` or `issued` is refused, and its
+  pre-auth key is withdrawn after the commit. A registration that comes later
+  finds it refused, whether or not the head could be told.
+
+  One that has bound a node is that node's instead, and the tenant's claim on
+  it ends (`Sixnet.Overlay.Nodes.release_enrolled/5`) in a transaction of its
+  own: a binding is never undone, so nothing can come between the two. That is
+  so in every state, `compromised` included, whose node is still on the network.
+
+  Answers `status` as `:revoked` where there is a node, and otherwise the state
+  the enrollment ended in. Asking again answers the same.
+  """
+  @spec cancel(Actor.t(), Enrollment.t(), Ecto.UUID.t(), String.t()) ::
+          {:ok, %{id: Ecto.UUID.t(), status: atom(), node_id: Ecto.UUID.t() | nil}}
+          | {:error, :not_found | term()}
+  def cancel(
+        %Actor{} = actor,
+        %Enrollment{id: id, organization_id: org_id} = enrollment,
+        tenant_id,
+        reason
+      ) do
+    false = Repo.in_transaction?()
+
+    AfterCommit.transact(fn ->
+      with :ok <- NodeSubject.lock(%{actor | network_id: org_id}, subject(enrollment)),
+           :ok <-
+             Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo, organization_id: org_id) do
+        refuse_open(actor, Repo.get(Enrollment, id), reason)
+      end
+    end)
+    |> case do
+      {:ok, {%Enrollment{node_id: nil, state: state}, unused_key_id}} ->
+        :ok = withdraw(unused_key_id)
+        {:ok, %{id: id, status: state, node_id: nil}}
+
+      {:ok, {%Enrollment{node_id: node_id}, nil}} ->
+        with {:ok, _node} <- Nodes.release_enrolled(actor, node_id, id, tenant_id, reason),
+             do: {:ok, %{id: id, status: :revoked, node_id: node_id}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # The enrollment as it now is, and the key to withdraw if this ended it.
+  defp refuse_open(_actor, nil, _reason), do: {:error, :not_found}
+
+  defp refuse_open(actor, %Enrollment{state: state} = open, reason)
+       when state in [:minting, :issued] do
+    with {:ok, refused} <- Enrollments.refuse(actor, open, reason),
+         do: {:ok, {refused, refused.preauth_key_id}}
+  end
+
+  defp refuse_open(_actor, %Enrollment{} = bound_or_ended, _reason),
+    do: {:ok, {bound_or_ended, nil}}
+
   # The three steps both doors share, and the one place either of them produces
   # a secret. The nonce is generated here, returned once, and written down only
   # as a sha256; the pre-auth key is the head's and is never written down at
