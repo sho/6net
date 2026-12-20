@@ -58,6 +58,7 @@ defmodule Sixnet.Overlay.Presence do
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.AfterCommit
   alias Sixnet.Events
+  alias Sixnet.Subjects
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
 
@@ -148,6 +149,44 @@ defmodule Sixnet.Overlay.Presence do
         where: claim.claimed_at > ^at or presence.last_seen_at > ^at
       )
     )
+  end
+
+  @doc """
+  When a subject's live nodes last joined and were last heard from, over all of
+  them: `nil` for neither. A computer's nodes are those of the machines made for
+  it in its own network.
+
+  `machine_seen_since?/2` is either of the two being after its `at`.
+  """
+  @spec of_subject(Subject.t()) :: %{
+          joined_at: DateTime.t() | nil,
+          last_seen_at: DateTime.t() | nil
+        }
+  def of_subject(%Subject{} = subject) do
+    from(node in Node,
+      join: claim in NodeClaim,
+      as: :claim,
+      on: claim.node_id == node.id and is_nil(claim.ended_at),
+      left_join: presence in NodePresence,
+      on: presence.node_id == node.id,
+      where: node.status == :active,
+      select: %{joined_at: max(claim.claimed_at), last_seen_at: max(presence.last_seen_at)}
+    )
+    |> claimed_by(subject)
+    |> Repo.one!()
+  end
+
+  defp claimed_by(query, %Subject{kind: "machine", id: id}),
+    do: where(query, [claim: claim], claim.machine_id == ^id)
+
+  defp claimed_by(query, %Subject{kind: "runtime", id: id}),
+    do: where(query, [claim: claim], claim.case_runtime_id == ^id)
+
+  # Its own network's alone: a `computer_id` is no reference, and another
+  # tenant's machine may name this one.
+  defp claimed_by(query, %Subject{kind: "computer"} = computer) do
+    machines = from(machine in Subjects.machines_of(computer), select: machine.id)
+    where(query, [claim: claim], claim.machine_id in subquery(machines))
   end
 
   defp announce_change({:ok, presence} = recorded, previous, now) do

@@ -80,6 +80,17 @@ defmodule SixnetWeb.Router do
          :enroll_machine
 
     post "/networks/:network_id/members/:person_id/enrollments", RosterController, :enroll_person
+
+    post "/networks/:network_id/computers/:computer_id/enrollments",
+         RosterController,
+         :enroll_computer
+
+    delete "/networks/:network_id/computers/:computer_id/nodes",
+           RosterController,
+           :revoke_computer_nodes
+
+    get "/networks/:network_id/subjects/:subject_id/presence", RosterController, :presence
+
     get "/networks/:network_id/nodes", RosterController, :list_nodes
     delete "/networks/:network_id/nodes/:node_id", RosterController, :revoke_node
 

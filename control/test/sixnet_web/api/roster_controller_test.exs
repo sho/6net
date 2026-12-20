@@ -439,6 +439,38 @@ defmodule SixnetWeb.Api.RosterControllerTest do
              |> json_response(200)
     end
 
+    # A reopen knows the members the close ended by their end being the close's
+    # own instant, so a removal has to move it, however close the two come.
+    test "a member removed while closed is stamped after the close, and stays ended", ctx do
+      id = network!(ctx.conn, ctx.credential)
+      stays = member!(ctx.conn, ctx.credential, id)
+      removed = member!(ctx.conn, ctx.credential, id)
+      membership = &Repo.get_by!(Sixnet.Subjects.Membership, organization_id: id, user_id: &1)
+      closure = "/networks/#{id}/closure"
+
+      assert ctx.conn |> call(ctx.credential, :put, closure) |> json_response(200)
+
+      # As a close by a host whose clock runs ahead of this one's leaves it.
+      ahead = DateTime.add(DateTime.utc_now(), 60)
+      Network |> Repo.get!(id) |> Ecto.Changeset.change(closed_at: ahead) |> Repo.update!()
+      Repo.update_all(Sixnet.Subjects.Membership, set: [ended_at: ahead])
+
+      path = "/networks/#{id}/members/#{removed}"
+      assert ctx.conn |> call(ctx.credential, :delete, path) |> json_response(200)
+      ended = membership.(removed).ended_at
+      assert DateTime.compare(ended, ahead) == :gt
+      assert membership.(stays).ended_at == ahead
+
+      # It has gone, so removing it again finds nothing and moves nothing.
+      assert ctx.conn |> call(ctx.credential, :delete, path) |> json_response(404)
+      assert ctx.conn |> call(ctx.credential, :delete, closure) |> json_response(200)
+
+      assert membership.(removed).ended_at == ended
+      assert membership.(stays).ended_at == nil
+      assert Subjects.live_membership(id, removed) == nil
+      assert %{} = Subjects.live_membership(id, stays)
+    end
+
     test "a member's node keeps its address through a close and a reopen", ctx do
       id = network!(ctx.conn, ctx.credential)
       person = member!(ctx.conn, ctx.credential, id)

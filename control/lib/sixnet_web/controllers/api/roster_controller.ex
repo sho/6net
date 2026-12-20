@@ -7,7 +7,14 @@ defmodule SixnetWeb.Api.RosterController do
   is safe. An id the tenant does not own answers 404, as an unknown one does.
   """
 
-  use SixnetWeb.Api.Reply, claimed: [:enroll_machine, :enroll_person, :revoke_node]
+  use SixnetWeb.Api.Reply,
+    claimed: [
+      :enroll_machine,
+      :enroll_person,
+      :enroll_computer,
+      :revoke_node,
+      :revoke_computer_nodes
+    ]
 
   alias Sixnet.Api
 
@@ -64,6 +71,34 @@ defmodule SixnetWeb.Api.RosterController do
   def enroll_person(conn, %{"network_id" => network_id, "person_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     created(Api.enroll_person(tenant, actor, network_id, id, params), &enrolment/1)
+  end
+
+  def enroll_computer(conn, %{"network_id" => network_id, "computer_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+
+    case Api.enroll_computer(tenant, actor, network_id, id, params) do
+      {:ok, {:kept, node_id}} ->
+        {200, %{status: "kept", node_id: node_id}}
+
+      {:ok, {:minted, material}} ->
+        {201, %{status: "minted", enrollment_id: material.enrollment_id, enrollment: material}}
+
+      {:error, reason} ->
+        refuse(reason)
+    end
+  end
+
+  def revoke_computer_nodes(conn, %{"network_id" => network_id, "computer_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+
+    answer(
+      Api.revoke_computer_nodes(tenant, actor, network_id, id, params),
+      &%{computer_id: id, revoked: &1}
+    )
+  end
+
+  def presence(conn, %{"network_id" => network_id, "subject_id" => id} = params) do
+    answer(Api.presence(conn.assigns.tenant, network_id, id, params), & &1)
   end
 
   def list_nodes(conn, %{"network_id" => network_id}) do

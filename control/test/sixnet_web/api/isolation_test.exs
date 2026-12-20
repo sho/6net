@@ -42,7 +42,7 @@ defmodule SixnetWeb.Api.IsolationTest do
     node = node!(network, %{machine_id: machine})
     from = machine_node!(owner, network)
     service = service!(owner, network, node, 8443, "egress")
-    site_computer!(owner, network)
+    site = site_computer!(owner, network)
 
     %{"id" => reach} =
       call!(owner, :post, "/networks/#{network}/reach", 201, %{
@@ -73,6 +73,7 @@ defmodule SixnetWeb.Api.IsolationTest do
         "network_id" => network,
         "person_id" => person,
         "subject_id" => machine,
+        "computer_id" => site.computer,
         "node_id" => node,
         "service_id" => service,
         "reach_id" => reach,
@@ -108,7 +109,7 @@ defmodule SixnetWeb.Api.IsolationTest do
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 41
+    assert length(@routes) == 44
     assert Enum.all?(@routes, fn {_verb, path} -> path =~ ~r/\A\/(networks|people)\/:/ end)
   end
 

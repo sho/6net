@@ -1,0 +1,143 @@
+defmodule SixnetWeb.Api.LockOrderTest do
+  @moduledoc """
+  The control API's calls take their advisory locks in the one order
+  `Sixnet.Overlay` gives, with the `Idempotency-Key`'s before them all.
+
+  The keys are read from the queries one caller makes, a transaction at a time,
+  as `Sixnet.Overlay.DerpLockOrderTest` reads them.
+  """
+
+  # Not async, for the same reason as that one.
+  use SixnetWeb.ConnCase, async: false
+
+  import SixnetWeb.ApiHelpers
+
+  @order ~w(idempotency: user_grants enrollment_events node_grant_events:org:
+            node_service_events:org: reach_grant_events:org: org_egress_events:org:
+            node_events: overlay:render overlay:derp_revocations)
+
+  setup do
+    platform!()
+    credential = credential!()
+    network = network!(credential)
+    person = member!(credential, network)
+
+    %{
+      credential: credential,
+      network: network,
+      base: "/networks/#{network}",
+      node: node!(network, %{user_id: person}),
+      # Another of the person's, for the paths an approval opens.
+      sibling: node!(network, %{user_id: person}),
+      machine: machine_node!(credential, network)
+    }
+  end
+
+  test "declaring a service and approving it at once", ctx do
+    for {kind, port} <- [{"desk", 7443}, {"ssh", 22}, {"api", 8080}, {"egress", 8443}] do
+      # An exit is a machine's and no person's.
+      node = if kind == "egress", do: ctx.machine, else: ctx.node
+      path = "#{ctx.base}/nodes/#{node}/services/#{port}"
+      taken = locks(ctx, :put, path, %{kind: kind, approve: true, rekind: true})
+      assert "node_service_events:org:" in taken
+      # Approving an exit opens no path; the rest open the owner's.
+      assert "reach_grant_events:org:" in taken == (kind != "egress")
+
+      # And over a removed service of another kind.
+      %{"services" => services} = call!(ctx.credential, :get, "#{ctx.base}/services", 200)
+      %{"id" => id} = Enum.find(services, &(&1["port"] == port))
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      other = if kind in ["desk", "egress"], do: "api", else: "desk"
+      locks(ctx, :put, path, %{kind: other, approve: true, rekind: true})
+    end
+  end
+
+  test "opening an operator's path and ending it", ctx do
+    service = service!(ctx.credential, ctx.network, ctx.machine, 22, "ssh")
+
+    body = %{
+      node_id: ctx.node,
+      service_id: service,
+      basis: "machine_operator",
+      basis_ref: UUIDv7.generate()
+    }
+
+    taken = locks(ctx, :post, "#{ctx.base}/reach", body)
+    assert "reach_grant_events:org:" in taken
+
+    %{"reach" => [%{"id" => id}]} =
+      call!(ctx.credential, :get, "#{ctx.base}/reach?basis=machine_operator", 200)
+
+    assert "reach_grant_events:org:" in locks(ctx, :delete, "#{ctx.base}/reach/#{id}", %{})
+  end
+
+  test "replacing a computer's node, and revoking what it has", ctx do
+    site = site_computer!(ctx.credential, ctx.network)
+    computer = "#{ctx.base}/computers/#{site.computer}"
+
+    taken = locks(ctx, :post, "#{computer}/enrollments", %{machine_id: site.machine})
+
+    for lock <- ~w(enrollment_events node_grant_events:org: node_events:),
+        do: assert(lock in taken)
+
+    computer_node!(ctx.network, site.machine, site.computer)
+    computer_node!(ctx.network, site.machine, site.computer)
+    taken = locks(ctx, :delete, "#{computer}/nodes", %{})
+
+    for lock <- ~w(enrollment_events node_grant_events:org: node_events:),
+        do: assert(lock in taken)
+  end
+
+  # Makes the call under a key and answers every lock of `@order` it took,
+  # having checked each transaction's own.
+  defp locks(ctx, verb, path, body) do
+    headers = %{"idempotency-key" => UUIDv7.generate()}
+    {conn, transactions} = capture(fn -> call(ctx.credential, verb, path, body, headers) end)
+    assert conn.status in [200, 201], conn.resp_body
+    assert [_ | _] = transactions
+
+    for keys <- transactions do
+      ranks = keys |> Enum.map(&rank/1) |> Enum.reject(&is_nil/1) |> Enum.uniq()
+      assert ranks == Enum.sort(ranks), "#{verb} #{path} took #{inspect(keys, limit: :infinity)}"
+    end
+
+    taken = for key <- List.flatten(transactions), rank = rank(key), do: Enum.at(@order, rank)
+    assert "idempotency:" in taken
+    taken
+  end
+
+  defp rank(key), do: Enum.find_index(@order, &String.starts_with?(key, &1))
+
+  defp capture(fun) do
+    test = self()
+    handler = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      handler,
+      [:sixnet, :repo, :query],
+      fn _event, _measurements, %{query: query} = metadata, _config ->
+        cond do
+          self() != test -> :ok
+          query in ["begin", "commit", "rollback"] -> send(test, {:lock, :edge})
+          query =~ "advisory_xact_lock" -> send(test, {:lock, metadata.params})
+          true -> :ok
+        end
+      end,
+      nil
+    )
+
+    result = fun.()
+    :telemetry.detach(handler)
+    {result, drain([]) |> Enum.chunk_by(&(&1 == :edge)) |> Enum.reject(&(hd(&1) == :edge))}
+  end
+
+  defp drain(taken) do
+    receive do
+      {:lock, :edge} -> drain([:edge | taken])
+      {:lock, [key]} when is_binary(key) -> drain([key | taken])
+      {:lock, _other} -> drain(taken)
+    after
+      0 -> Enum.reverse(taken)
+    end
+  end
+end

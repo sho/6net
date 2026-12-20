@@ -312,6 +312,7 @@ defmodule Sixnet.Overlay.Inspection do
       kind: service.kind,
       port: service.port,
       destination: destination(service),
+      desk_machine_id: service.desk_machine_id,
       state: service.status,
       approved_at: Map.get(approved_at, service.id),
       selected_for_egress: org_egress.selected_service_id == service.id
