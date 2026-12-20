@@ -67,7 +67,12 @@ defmodule SixnetAccounts.Control.Commands do
 
   @spec add_member(Org.t(), Account.t(), actor(), opts()) :: Command.t()
   def add_member(%Org{} = org, %Account{} = account, actor, opts \\ []) do
-    write(:add_member, org, account.id, actor, %{"label" => account.label}, opts)
+    body =
+      if account.email,
+        do: %{"label" => account.label, "handle" => account.email},
+        else: %{"label" => account.label}
+
+    write(:add_member, org, account.id, actor, body, opts)
   end
 
   @spec remove_member(Org.t(), Ecto.UUID.t(), actor(), opts()) :: Command.t()

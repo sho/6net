@@ -131,7 +131,7 @@ defmodule SixnetWeb.Api.RosterController do
   end
 
   defp subject(subject) do
-    %{
+    base = %{
       id: subject.id,
       kind: subject.kind,
       label: subject.label,
@@ -141,6 +141,8 @@ defmodule SixnetWeb.Api.RosterController do
       purpose: subject.purpose,
       removed_at: subject.removed_at
     }
+
+    if subject.handle, do: Map.put(base, :handle, subject.handle), else: base
   end
 
   defp membership(membership) do

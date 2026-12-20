@@ -127,13 +127,18 @@ defmodule Sixnet.Api.Inspection do
 
   @doc "Whether `from` may reach `to` on `port`, and by which path or why not."
   @spec check(Tenant.t(), term(), map()) :: {:ok, map()} | error()
-  def check(tenant, network_id, %{"from" => from, "to" => to, "port" => port})
+  def check(tenant, network_id, %{"from" => from, "to" => to, "port" => port} = params)
       when is_binary(from) and is_binary(to) do
+    proto = Map.get(params, "proto", "tcp")
+
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, port} <- positive(port, 65_535) do
-      case Overlay.check(network, from, to, port) do
+      case Overlay.check(network, from, to, port, proto) do
         {:allowed, path} ->
           {:ok, path |> Map.take([:reach_grant_id, :basis, :service]) |> Map.put(:allowed, true)}
+
+        {:denied, %{reason: :invalid_proto}} ->
+          {:error, :invalid}
 
         {:denied, %{reason: :cross_org}} ->
           {:ok, %{allowed: false, reason: :not_in_network}}

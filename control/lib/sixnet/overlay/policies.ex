@@ -1,0 +1,294 @@
+defmodule Sixnet.Overlay.Policies do
+  @moduledoc """
+  The only writer of `network_policies`.
+
+  Manages an organization's Tailscale-style HuJSON access control policy via the
+  append-only `Sixnet.Overlay.NetworkPolicyEvent` ledger. Every write parses
+  HuJSON, validates against the network's `/64` prefix, executes inline `tests`,
+  checks optimistic concurrency (`If-Match` / `:expected_etag`) under the
+  organization's ledger lock, appends the event, enqueues renders for every node
+  in the organization, and announces the change on the tenant events feed.
+  """
+
+  import Ecto.Query
+
+  alias Sixnet.AfterCommit
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NetworkPolicy
+  alias Sixnet.Overlay.NetworkPolicyEvent
+  alias Sixnet.Overlay.NetworkPolicyReducer
+  alias Sixnet.Overlay.NodeClaims
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.Policy.HuJSON
+  alias Sixnet.Overlay.Policy.Tester
+  alias Sixnet.Overlay.Policy.Validator
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ResourceChanges
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Membership
+  alias Sixnet.Subjects.Subject
+
+  @type diagnostic :: %{path: String.t(), message: String.t()}
+
+  @doc """
+  One organization's current network policy.
+
+  An organization that has never set a policy returns an empty `%NetworkPolicy{}`
+  struct (`raw_policy: nil`, `parsed_policy: nil`, `etag: "empty"`, `revision: 0`).
+  """
+  @spec get(Ecto.UUID.t()) :: NetworkPolicy.t()
+  def get(org_id) when is_binary(org_id) do
+    Repo.get_by(NetworkPolicy, organization_id: org_id) ||
+      %NetworkPolicy{organization_id: org_id}
+  end
+
+  @doc """
+  Batch-loads parsed policies for the given organization ids, returning
+  `%{org_id => parsed_policy}` only for organizations that hold a non-nil policy.
+  """
+  @spec parsed_by_org([Ecto.UUID.t()]) :: %{Ecto.UUID.t() => map()}
+  def parsed_by_org([]), do: %{}
+
+  def parsed_by_org(org_ids) when is_list(org_ids) do
+    from(p in NetworkPolicy,
+      where: p.organization_id in ^Enum.uniq(org_ids) and not is_nil(p.parsed_policy),
+      select: {p.organization_id, p.parsed_policy}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  @doc "Whether the organization currently holds an active JSON access policy."
+  @spec has_policy?(Ecto.UUID.t()) :: boolean()
+  def has_policy?(org_id) when is_binary(org_id) do
+    Repo.exists?(
+      from(p in NetworkPolicy,
+        where: p.organization_id == ^org_id and not is_nil(p.parsed_policy)
+      )
+    )
+  end
+
+  @doc """
+  Validates a raw HuJSON policy string against the network's `/64` prefix and
+  runs its inline `tests` without persisting anything.
+  """
+  @spec validate(Network.t(), String.t()) ::
+          {:ok,
+           %{parsed: map(), tests_passed: non_neg_integer(), compiled_rules: non_neg_integer()}}
+          | {:error, :no_prefix | {:invalid_policy, [diagnostic()]}}
+  def validate(%Network{overlay_prefix: nil}, _raw_policy), do: {:error, :no_prefix}
+
+  def validate(%Network{} = network, raw_policy) do
+    with {:ok, decoded} <- wrap_diagnostics(HuJSON.parse(raw_policy)),
+         {:ok, parsed} <- wrap_diagnostics(Validator.validate(decoded, network.overlay_prefix)),
+         eval_opts = load_eval_opts(network),
+         {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, eval_opts)) do
+      edges = Compiler.compile(parsed, eval_opts)
+
+      {:ok,
+       %{
+         parsed: parsed,
+         tests_passed: tests_passed,
+         compiled_rules: length(edges)
+       }}
+    end
+  end
+
+  @doc """
+  Replaces the organization's JSON access policy.
+
+  Options:
+    * `:expected_etag` — optional ETag string (from `If-Match`). If provided and
+      it does not match the current policy's `etag` under the org lock, returns
+      `{:error, :etag_mismatch}`.
+  """
+  @spec set(term(), Network.t(), String.t(), keyword()) ::
+          {:ok, NetworkPolicy.t(), %{tests_passed: non_neg_integer()}}
+          | {:error,
+             :organization_closed
+             | :no_prefix
+             | :etag_mismatch
+             | {:invalid_policy, [diagnostic()]}
+             | term()}
+  def set(actor, network, raw_policy, opts \\ [])
+
+  def set(_actor, %Network{closed_at: closed_at}, _raw_policy, _opts) when not is_nil(closed_at),
+    do: {:error, :organization_closed}
+
+  def set(_actor, %Network{overlay_prefix: nil}, _raw_policy, _opts),
+    do: {:error, :no_prefix}
+
+  def set(actor, %Network{id: org_id} = network, raw_policy, opts) do
+    expected_etag = Keyword.get(opts, :expected_etag)
+
+    AfterCommit.transact(fn ->
+      with :ok <- lock_org(org_id),
+           current = get(org_id),
+           :ok <- check_etag(current, expected_etag),
+           {:ok, %{parsed: parsed, tests_passed: tests_passed}} <- validate(network, raw_policy),
+           etag = compute_etag(raw_policy),
+           next_rev = current.revision + 1,
+           event = %{
+             kind: "policy_set",
+             payload: %{
+               "raw_policy" => raw_policy,
+               "parsed_policy" => parsed,
+               "etag" => etag,
+               "revision" => next_rev
+             }
+           },
+           {:ok, _appended, policy} <-
+             Ledger.append_now_projected(
+               Repo,
+               NetworkPolicyEvent.ledger_spec(),
+               org_id,
+               actor,
+               [event],
+               organization_id: org_id
+             ),
+           {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
+        ResourceChanges.announce(org_id, "network_policies", nil)
+        {:ok, {policy, tests_passed}}
+      end
+    end)
+    |> case do
+      {:ok, {policy, tests_passed}} -> {:ok, policy, %{tests_passed: tests_passed}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Clears the organization's JSON access policy (reverts to default-deny plus
+  live `reach_grants`).
+  """
+  @spec clear(term(), Network.t(), keyword()) ::
+          {:ok, NetworkPolicy.t()} | {:error, :organization_closed | :etag_mismatch | term()}
+  def clear(actor, network, opts \\ [])
+
+  def clear(_actor, %Network{closed_at: closed_at}, _opts) when not is_nil(closed_at),
+    do: {:error, :organization_closed}
+
+  def clear(actor, %Network{id: org_id}, opts) do
+    expected_etag = Keyword.get(opts, :expected_etag)
+
+    AfterCommit.transact(fn ->
+      with :ok <- lock_org(org_id),
+           current = get(org_id),
+           :ok <- check_etag(current, expected_etag) do
+        if is_nil(current.raw_policy) do
+          {:ok, current}
+        else
+          event = %{
+            kind: "policy_cleared",
+            payload: %{"revision" => current.revision + 1}
+          }
+
+          with {:ok, _appended, policy} <-
+                 Ledger.append_now_projected(
+                   Repo,
+                   NetworkPolicyEvent.ledger_spec(),
+                   org_id,
+                   actor,
+                   [event],
+                   organization_id: org_id
+                 ),
+               {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
+            ResourceChanges.announce(org_id, "network_policies", nil)
+            {:ok, policy}
+          end
+        end
+      end
+    end)
+  end
+
+  @doc """
+  Loads `%{node_id => %{user_id: uuid | nil, handle: String.t() | nil}}` for
+  all live claims in the given organization.
+  """
+  @spec claims_with_handles(Ecto.UUID.t()) :: %{Ecto.UUID.t() => map()}
+  def claims_with_handles(org_id) when is_binary(org_id) do
+    from(claim in subquery(NodeClaims.live_in(org_id)),
+      left_join: user in Subject,
+      on: user.id == claim.user_id,
+      select: {claim.node_id, %{user_id: claim.user_id, handle: user.handle}}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  @doc false
+  @spec project(Ecto.Repo.t(), Ecto.UUID.t()) :: {:ok, NetworkPolicy.t()} | {:error, term()}
+  def project(repo, org_id) do
+    state =
+      NetworkPolicyEvent.ledger_spec()
+      |> Ledger.stream(org_id, repo, organization_id: org_id)
+      |> NetworkPolicyReducer.reduce()
+
+    attrs = %{
+      organization_id: org_id,
+      raw_policy: state.raw_policy,
+      parsed_policy: state.parsed_policy,
+      etag: state.etag,
+      revision: state.revision
+    }
+
+    policy = repo.get_by(NetworkPolicy, organization_id: org_id) || %NetworkPolicy{}
+
+    policy
+    |> NetworkPolicy.changeset(attrs)
+    |> repo.insert_or_update()
+  end
+
+  @doc "Computes the canonical SHA-256 hex ETag for a raw policy document."
+  @spec compute_etag(String.t()) :: String.t()
+  def compute_etag(raw_policy) when is_binary(raw_policy) do
+    :crypto.hash(:sha256, raw_policy) |> Base.encode16(case: :lower)
+  end
+
+  defp lock_org(org_id) do
+    Ledger.lock_now(NetworkPolicyEvent.ledger_spec(), org_id, Repo, organization_id: org_id)
+  end
+
+  defp check_etag(_current, nil), do: :ok
+  defp check_etag(%NetworkPolicy{etag: etag}, etag), do: :ok
+  defp check_etag(_current, _other), do: {:error, :etag_mismatch}
+
+  defp wrap_diagnostics({:ok, _} = ok), do: ok
+  defp wrap_diagnostics({:error, diagnostics}), do: {:error, {:invalid_policy, diagnostics}}
+
+  defp load_eval_opts(%Network{id: org_id}) do
+    grants =
+      NodeGrant
+      |> where([g], g.organization_id == ^org_id and g.status == :active)
+      |> preload(:organization)
+      |> Repo.all()
+
+    services =
+      NodeService
+      |> where([s], s.organization_id == ^org_id and s.status == :approved)
+      |> Repo.all()
+
+    claims = claims_with_handles(org_id)
+
+    subjects_by_handle =
+      from(m in Membership,
+        join: u in Subject,
+        on: u.id == m.user_id,
+        where: m.organization_id == ^org_id and is_nil(m.ended_at) and is_nil(u.removed_at),
+        where: not is_nil(u.handle),
+        select: {u.handle, u}
+      )
+      |> Repo.all()
+      |> Map.new(fn {handle, u} -> {String.downcase(handle), u} end)
+
+    %{
+      grants: grants,
+      services: services,
+      claims: claims,
+      subjects_by_handle: subjects_by_handle
+    }
+  end
+end

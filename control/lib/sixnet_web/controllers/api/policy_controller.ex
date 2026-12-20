@@ -4,7 +4,7 @@ defmodule SixnetWeb.Api.PolicyController do
   services, reach, refusals and the exit.
   """
 
-  use SixnetWeb.Api.Reply
+  use SixnetWeb.Api.Reply, unkeyed: [:validate_policy]
 
   alias Sixnet.Api.Policy
 
@@ -131,6 +131,48 @@ defmodule SixnetWeb.Api.PolicyController do
   def allow_hosts(conn, %{"network_id" => network_id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Policy.allow_hosts(tenant, actor, network_id, params["hosts"]), & &1)
+  end
+
+  ## Access Policy (HuJSON ACLs)
+
+  def show_policy(conn, %{"network_id" => network_id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.get_policy(tenant, actor, network_id), & &1)
+  end
+
+  def put_policy(conn, %{"network_id" => network_id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+
+    answer(
+      Policy.put_policy(tenant, actor, network_id, params["policy"], expected_etag(conn)),
+      & &1
+    )
+  end
+
+  def delete_policy(conn, %{"network_id" => network_id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.delete_policy(tenant, actor, network_id, expected_etag(conn)), & &1)
+  end
+
+  def validate_policy(conn, %{"network_id" => network_id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.validate_policy(tenant, actor, network_id, params["policy"]), & &1)
+  end
+
+  defp expected_etag(conn) do
+    case Plug.Conn.get_req_header(conn, "if-match") do
+      [raw] ->
+        cleaned =
+          raw
+          |> String.trim()
+          |> String.trim_leading("W/")
+          |> String.trim("\"")
+
+        if cleaned == "" or cleaned == "*", do: [], else: [expected_etag: cleaned]
+
+      _other ->
+        []
+    end
   end
 
   # The same fields as in the list, and what the person decides with.

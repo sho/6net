@@ -77,10 +77,12 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeGrantReducer
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgEgressEvent
   alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrantEvent
@@ -95,7 +97,13 @@ defmodule Sixnet.Overlay.Grants do
   # locks in — `Sixnet.Overlay`'s moduledoc says why it is this order and
   # what breaks without it. `deactivate/3` takes all four up front; every other
   # writer here reaches them in this order anyway.
-  @lock_order [NodeGrantEvent, NodeServiceEvent, ReachGrantEvent, OrgEgressEvent]
+  @lock_order [
+    NodeGrantEvent,
+    NodeServiceEvent,
+    ReachGrantEvent,
+    OrgEgressEvent,
+    NetworkPolicyEvent
+  ]
 
   @doc "The organizations in which a node currently holds an active grant."
   @spec active_organization_ids(Ecto.UUID.t()) :: [Ecto.UUID.t()]
@@ -945,7 +953,7 @@ defmodule Sixnet.Overlay.Grants do
                events,
                [organization_id: org_id] ++ Keyword.take(opts, [:causation_id])
              ),
-           {:ok, _renders} <- RenderWorker.enqueue([grant.node_id]) do
+           {:ok, _renders} <- enqueue_after_grant_change(grant) do
         ResourceChanges.announce(org_id, "node_grants", grant.node_id)
         ResourceChanges.refusals_changed(org_id)
         {:ok, {appended, grant}}
@@ -954,6 +962,14 @@ defmodule Sixnet.Overlay.Grants do
     |> case do
       {:ok, {appended, grant}} -> {:ok, appended, grant}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp enqueue_after_grant_change(grant) do
+    if Policies.has_policy?(grant.organization_id) do
+      RenderWorker.enqueue_organization(grant.organization_id)
+    else
+      RenderWorker.enqueue([grant.node_id])
     end
   end
 

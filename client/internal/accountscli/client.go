@@ -32,9 +32,10 @@ const (
 	// DeviceCodeGrantType is the RFC 8628 grant type for polling /oauth/token.
 	DeviceCodeGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 
-	defaultHTTPTimeout = 30 * time.Second
-	maxResponseBytes   = 1 << 20
-	maxErrorBytes      = 4096
+	defaultHTTPTimeout  = 30 * time.Second
+	maxResponseBytes    = 1 << 20
+	maxErrorBytes       = 4096
+	maxPolicyErrorBytes = 64 * 1024
 
 	defaultPollInterval = 5 * time.Second
 	slowDownIncrement   = 5 * time.Second
@@ -103,16 +104,27 @@ var knownErrorCodes = map[string]struct{}{
 	"conflict":           {},
 	"forbidden":          {},
 	"unavailable":        {},
+	// Policy endpoints
+	"invalid_policy": {},
+	"etag_mismatch":  {},
+	"no_prefix":      {},
 	// Client-side refusal
 	"redirect_refused": {},
 }
 
+// PolicyDiagnostic is one validation or inline-test failure from the policy API.
+type PolicyDiagnostic struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
 // APIError is a structured, secret-free error returned by the accounts service.
 type APIError struct {
-	StatusCode int
-	Code       string
-	RetryAfter time.Duration
-	Until      time.Time
+	StatusCode  int
+	Code        string
+	RetryAfter  time.Duration
+	Until       time.Time
+	Diagnostics []PolicyDiagnostic
 }
 
 func (e *APIError) Error() string {
@@ -145,6 +157,20 @@ func (e *APIError) Error() string {
 		return "organization is closed"
 	case "org_full":
 		return "organization has reached its member limit"
+	case "forbidden":
+		return "only an organization owner can modify the access policy"
+	case "etag_mismatch":
+		return "policy was modified concurrently (etag mismatch); fetch the latest policy and retry"
+	case "invalid_policy":
+		if len(e.Diagnostics) > 0 {
+			lines := make([]string, 0, len(e.Diagnostics)+1)
+			lines = append(lines, "policy validation failed:")
+			for _, d := range e.Diagnostics {
+				lines = append(lines, fmt.Sprintf("  %s: %s", d.Path, d.Message))
+			}
+			return strings.Join(lines, "\n")
+		}
+		return "policy validation failed"
 	case "rate_limited":
 		if e.RetryAfter > 0 {
 			return fmt.Sprintf("rate limited; retry after %ds", int(e.RetryAfter/time.Second))
@@ -304,14 +330,18 @@ func parseAPIError(resp *http.Response) *APIError {
 		}
 	}
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxPolicyErrorBytes))
 	var body struct {
-		Error string `json:"error"`
-		Until string `json:"until"`
+		Error       string             `json:"error"`
+		Until       string             `json:"until"`
+		Diagnostics []PolicyDiagnostic `json:"diagnostics"`
 	}
 	if json.Unmarshal(raw, &body) == nil {
 		if _, ok := knownErrorCodes[body.Error]; ok {
 			apiErr.Code = body.Error
+		}
+		if apiErr.Code == "invalid_policy" && len(body.Diagnostics) > 0 {
+			apiErr.Diagnostics = body.Diagnostics
 		}
 		if body.Until != "" {
 			if parsed, err := time.Parse(time.RFC3339Nano, body.Until); err == nil {
@@ -762,6 +792,92 @@ func (c *Client) RemoveDevice(ctx context.Context) (RemoveDeviceResponse, error)
 // EndToken calls DELETE /cli/v1/token to revoke an unbound CLI token.
 func (c *Client) EndToken(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodDelete, "/cli/v1/token", true, nil, nil, nil, http.StatusNoContent)
+}
+
+// --- Access Policy ---
+
+// PolicyOrgRef identifies the organization on a policy response.
+type PolicyOrgRef struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
+// PolicyResponse is returned by GET/PUT/DELETE /cli/v1/orgs/:slug/policy.
+type PolicyResponse struct {
+	Policy      *string      `json:"policy"`
+	Revision    int          `json:"revision"`
+	ETag        string       `json:"etag"`
+	UpdatedAt   *string      `json:"updated_at"`
+	TestsPassed *int         `json:"tests_passed,omitempty"`
+	Org         PolicyOrgRef `json:"org"`
+}
+
+// PolicyValidateResponse is returned by POST /cli/v1/orgs/:slug/policy/validate.
+type PolicyValidateResponse struct {
+	Valid         bool `json:"valid"`
+	TestsPassed   int  `json:"tests_passed"`
+	CompiledRules int  `json:"compiled_rules"`
+}
+
+// GetPolicy calls GET /cli/v1/orgs/:slug/policy.
+func (c *Client) GetPolicy(ctx context.Context, orgSlug string) (PolicyResponse, error) {
+	var resp PolicyResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy"
+	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, nil, &resp, http.StatusOK); err != nil {
+		return PolicyResponse{}, err
+	}
+	return resp, nil
+}
+
+// ValidatePolicy calls POST /cli/v1/orgs/:slug/policy/validate.
+func (c *Client) ValidatePolicy(ctx context.Context, orgSlug, rawPolicy string) (PolicyValidateResponse, error) {
+	var resp PolicyValidateResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy/validate"
+	body := map[string]string{"policy": rawPolicy}
+	if err := c.doJSON(ctx, http.MethodPost, path, true, nil, body, &resp, http.StatusOK); err != nil {
+		return PolicyValidateResponse{}, err
+	}
+	return resp, nil
+}
+
+// SetPolicy calls PUT /cli/v1/orgs/:slug/policy with an optional If-Match ETag.
+func (c *Client) SetPolicy(ctx context.Context, orgSlug, rawPolicy, ifMatch string) (PolicyResponse, error) {
+	var resp PolicyResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("pol"),
+	}
+	if strings.TrimSpace(ifMatch) != "" {
+		headers["If-Match"] = strings.TrimSpace(ifMatch)
+	}
+	body := map[string]string{"policy": rawPolicy}
+	if err := c.doJSON(ctx, http.MethodPut, path, true, headers, body, &resp, http.StatusOK); err != nil {
+		return PolicyResponse{}, err
+	}
+	return resp, nil
+}
+
+// ClearPolicy calls DELETE /cli/v1/orgs/:slug/policy with an optional If-Match ETag.
+func (c *Client) ClearPolicy(ctx context.Context, orgSlug, ifMatch string) (PolicyResponse, error) {
+	var resp PolicyResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("pol"),
+	}
+	if strings.TrimSpace(ifMatch) != "" {
+		headers["If-Match"] = strings.TrimSpace(ifMatch)
+	}
+	if err := c.doJSON(ctx, http.MethodDelete, path, true, headers, nil, &resp, http.StatusOK); err != nil {
+		return PolicyResponse{}, err
+	}
+	return resp, nil
+}
+
+func newRandomKey(prefix string) string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return prefix + ":" + hex.EncodeToString(b[:])
 }
 
 // --- Input Validation Helpers ---

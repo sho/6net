@@ -27,6 +27,7 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser]
 6net devices [--json]
 6net share PORT --org SLUG --kind ssh|desk|api
 6net unshare PORT --org SLUG
+6net policy get|validate|set|clear --org SLUG [FILE|-]
 6net logout
 6net join --origin https://control.example [--stage] [--file] PATH|-
 6net serve [--userspace]

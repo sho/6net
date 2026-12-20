@@ -70,7 +70,7 @@ func defaultAccountDeps(stderr io.Writer) accountDeps {
 
 func isAccountCommand(cmd string) bool {
 	switch cmd {
-	case "login", "orgs", "accept", "devices", "share", "unshare", "logout":
+	case "login", "orgs", "accept", "devices", "share", "unshare", "policy", "logout":
 		return true
 	default:
 		return false
@@ -82,7 +82,7 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 
-	var dir, accountsOrigin, label, orgSlug, kind string
+	var dir, accountsOrigin, label, orgSlug, kind, ifMatch string
 	var noBrowser, asJSON bool
 
 	f.StringVar(&dir, "state-dir", "", "device state directory")
@@ -100,6 +100,10 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 		f.StringVar(&kind, "kind", "", "service kind: ssh, desk, or api (required)")
 	case "unshare":
 		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+	case "policy":
+		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+		f.StringVar(&ifMatch, "if-match", "", "expected ETag for optimistic concurrency")
+		f.BoolVar(&asJSON, "json", false, "emit JSON")
 	}
 
 	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
@@ -151,6 +155,8 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net unshare <port> --org <slug>"))
 		}
 		return cmdUnshare(ctx, p, accountsOrigin, positional[0], orgSlug, out, deps)
+	case "policy":
+		return cmdPolicy(ctx, p, accountsOrigin, positional, orgSlug, ifMatch, asJSON, in, out, stderr, deps)
 	case "logout":
 		if len(positional) != 0 {
 			return bad
@@ -567,6 +573,136 @@ func cmdUnshare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag,
 		fmt.Fprintln(out, "Change queued and taking effect.")
 	}
 	return nil
+}
+
+const maxPolicyFileBytes = 256 * 1024
+
+func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, positional []string, orgFlag, ifMatch string, asJSON bool, in io.Reader, out, stderr io.Writer, deps accountDeps) error {
+	policyUsage := exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy <get|validate|set|clear> --org <slug> [file|-]"))
+	if len(positional) == 0 {
+		return policyUsage
+	}
+	sub := positional[0]
+	orgSlug, err := accountscli.ValidateShareOrg(orgFlag)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "get":
+		if len(positional) != 1 {
+			return policyUsage
+		}
+		resp, err := client.GetPolicy(ctx, orgSlug)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		if resp.Policy == nil || *resp.Policy == "" {
+			fmt.Fprintln(out, "// No access policy configured (default-deny).")
+		} else {
+			fmt.Fprint(out, *resp.Policy)
+			if !strings.HasSuffix(*resp.Policy, "\n") {
+				fmt.Fprintln(out)
+			}
+		}
+		fmt.Fprintf(stderr, "etag: %s (revision %d)\n", terminal.Text(resp.ETag), resp.Revision)
+		return nil
+
+	case "validate":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy validate --org <slug> <file|->"))
+		}
+		raw, err := readPolicySource(positional[1], in)
+		if err != nil {
+			return err
+		}
+		resp, err := client.ValidatePolicy(ctx, orgSlug, raw)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		fmt.Fprintf(out, "Valid policy (%d tests passed, %d compiled rules).\n", resp.TestsPassed, resp.CompiledRules)
+		return nil
+
+	case "set":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy set --org <slug> [--if-match ETAG] <file|->"))
+		}
+		raw, err := readPolicySource(positional[1], in)
+		if err != nil {
+			return err
+		}
+		resp, err := client.SetPolicy(ctx, orgSlug, raw, ifMatch)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		tests := 0
+		if resp.TestsPassed != nil {
+			tests = *resp.TestsPassed
+		}
+		fmt.Fprintf(out, "Policy saved (revision %d, etag %s, %d tests passed).\n", resp.Revision, terminal.Text(resp.ETag), tests)
+		return nil
+
+	case "clear":
+		if len(positional) != 1 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy clear --org <slug> [--if-match ETAG]"))
+		}
+		resp, err := client.ClearPolicy(ctx, orgSlug, ifMatch)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		fmt.Fprintf(out, "Policy cleared (revision %d, reverted to default-deny).\n", resp.Revision)
+		return nil
+
+	default:
+		return policyUsage
+	}
+}
+
+func readPolicySource(path string, in io.Reader) (string, error) {
+	var r io.Reader
+	if path == "-" {
+		r = in
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxPolicyFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxPolicyFileBytes {
+		return "", fmt.Errorf("policy exceeds maximum size of %d bytes", maxPolicyFileBytes)
+	}
+	return string(raw), nil
 }
 
 func checkCleanFreshState(store *state.Store) error {

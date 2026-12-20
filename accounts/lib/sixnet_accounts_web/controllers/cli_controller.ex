@@ -19,6 +19,7 @@ defmodule SixnetAccountsWeb.CliController do
   alias SixnetAccounts.Control
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Invites
+  alias SixnetAccounts.Orgs.Policies
   alias SixnetAccountsWeb.ClientAddress
 
   @doc "The account, this token, and the account's organisations, with whether each is in force."
@@ -206,6 +207,57 @@ defmodule SixnetAccountsWeb.CliController do
     send_resp(conn, 204, "")
   end
 
+  @doc "Reads an organisation's JSON access policy. Any member may read."
+  def show_policy(conn, %{"slug" => slug}) do
+    case Policies.get(conn.assigns.account, slug) do
+      {:ok, org, _role, policy} ->
+        json(conn, Map.put(policy, "org", org_view(org)))
+
+      {:error, reason} ->
+        refuse(conn, reason)
+    end
+  end
+
+  @doc "Dry-run validates a HuJSON access policy without saving."
+  def validate_policy(conn, %{"slug" => slug} = params) do
+    case Policies.validate(conn.assigns.account, slug, params["policy"]) do
+      {:ok, _org, result} -> json(conn, result)
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Replaces an organisation's JSON access policy. Owner-only."
+  def put_policy(conn, %{"slug" => slug} = params) do
+    opts = [
+      if_match: conn |> get_req_header("if-match") |> List.first(),
+      idempotency_key: conn |> get_req_header("idempotency-key") |> List.first()
+    ]
+
+    case Policies.set(conn.assigns.account, slug, params["policy"], opts) do
+      {:ok, org, saved} -> json(conn, Map.put(saved, "org", org_view(org)))
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Clears an organisation's JSON access policy. Owner-only."
+  def delete_policy(conn, %{"slug" => slug}) do
+    opts = [
+      if_match: conn |> get_req_header("if-match") |> List.first(),
+      idempotency_key: conn |> get_req_header("idempotency-key") |> List.first()
+    ]
+
+    case Policies.clear(conn.assigns.account, slug, opts) do
+      {:ok, org, cleared} -> json(conn, Map.put(cleared, "org", org_view(org)))
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  defp refuse(conn, {:invalid_policy, diagnostics}) do
+    conn
+    |> put_status(422)
+    |> json(%{error: "invalid_policy", diagnostics: diagnostics})
+  end
+
   defp refuse(conn, {:held, until}) do
     seconds = max(DateTime.diff(until, DateTime.utc_now()), 1)
 
@@ -254,6 +306,8 @@ defmodule SixnetAccountsWeb.CliController do
   defp status(:invite_used), do: {410, "invite_used"}
   defp status(:invite_expired), do: {410, "invite_expired"}
   defp status(:wrong_account), do: {403, "wrong_account"}
+  defp status(:forbidden), do: {403, "forbidden"}
+  defp status(:etag_mismatch), do: {409, "etag_mismatch"}
   defp status(:org_closed), do: {410, "org_closed"}
   defp status(:org_full), do: {409, "org_full"}
   defp status(other), do: {422, to_string(other)}

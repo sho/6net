@@ -76,6 +76,7 @@ defmodule SixnetAccounts.ControlStub do
       query: conn.query_string,
       body: if(body == "", do: nil, else: Jason.decode!(body)),
       key: header(conn, "idempotency-key"),
+      if_match: header(conn, "if-match"),
       authorization: header(conn, "authorization"),
       actor: %{
         kind: header(conn, "x-sixnet-actor-kind"),
@@ -117,6 +118,22 @@ defmodule SixnetAccounts.ControlStub do
 
       {_change, ["networks", id, "members", person]} ->
         {200, %{network_id: id, person_id: person}}
+
+      {"GET", ["networks", _id, "policy"]} ->
+        {200, %{policy: nil, revision: 0, etag: "empty", updated_at: nil}}
+
+      {"PUT", ["networks", _id, "policy"]} ->
+        raw = call.body["policy"]
+        etag = :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower)
+
+        {200,
+         %{policy: raw, revision: 1, etag: etag, tests_passed: 0, updated_at: DateTime.utc_now()}}
+
+      {"DELETE", ["networks", _id, "policy"]} ->
+        {200, %{policy: nil, revision: 2, etag: "empty", updated_at: DateTime.utc_now()}}
+
+      {"POST", ["networks", _id, "policy", "validate"]} ->
+        {200, %{valid: true, tests_passed: 0, compiled_rules: 0}}
 
       {"GET", ["networks", _id, "nodes"]} ->
         {200, %{nodes: []}}

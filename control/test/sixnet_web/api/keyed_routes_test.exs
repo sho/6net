@@ -19,12 +19,12 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
-  # Checking a credential changes nothing and takes no key, so that nothing
-  # about the credential is kept: `SixnetWeb.Api.NodeLookupTest`'s.
-  @unkeyed "/nodes/:node_id/verify-credential"
+  # Checking a credential or dry-run validating a policy changes nothing and
+  # takes no key.
+  @unkeyed ["/nodes/:node_id/verify-credential", "/networks/:network_id/policy/validate"]
 
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
-              verb != :get and path != @unkeyed,
+              verb != :get and path not in @unkeyed,
               do: {verb, path}
 
   setup do
@@ -116,7 +116,9 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:delete, "/networks/:network_id/refusals/:refusal_id/mute"} => {%{}, 200, 200},
       {:put, "/networks/:network_id/exit"} => {%{service_id: ctx.exit}, 200, 200},
       {:delete, "/networks/:network_id/exit"} => {%{}, 200, 200},
-      {:put, "/networks/:network_id/exit/allowed-hosts"} => {%{hosts: ["example.com"]}, 200, 200}
+      {:put, "/networks/:network_id/exit/allowed-hosts"} => {%{hosts: ["example.com"]}, 200, 200},
+      {:put, "/networks/:network_id/policy"} => {%{policy: "{}"}, 200, 200},
+      {:delete, "/networks/:network_id/policy"} => {%{}, 200, 200}
     }
   end
 

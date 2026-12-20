@@ -158,7 +158,13 @@ defmodule Sixnet.Api do
   @spec put_person(Tenant.t(), term(), map()) :: {:ok, Subject.t()} | error()
   def put_person(%Tenant{} = tenant, id, attrs) do
     with {:ok, id} <- Lookup.uuid(id) do
-      Subjects.put(%{id: id, kind: "user", label: attrs["label"], tenant_id: tenant.id})
+      Subjects.put(%{
+        id: id,
+        kind: "user",
+        label: attrs["label"],
+        handle: attrs["handle"],
+        tenant_id: tenant.id
+      })
     end
   end
 

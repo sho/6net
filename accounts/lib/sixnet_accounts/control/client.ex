@@ -20,6 +20,7 @@ defmodule SixnetAccounts.Control.Client do
           required(:path) => String.t(),
           optional(:body) => map() | nil,
           optional(:key) => String.t(),
+          optional(:headers) => [{String.t(), String.t()}],
           optional(:actor) => map() | nil
         }
 
@@ -38,8 +39,21 @@ defmodule SixnetAccounts.Control.Client do
     with :ok <- admit(opts[:while_paused] == true), do: send_call(call, opts[:timeout_ms])
   end
 
-  def call(%{method: _changing, key: key} = call, _opts) when is_binary(key) do
-    with :ok <- State.admit(), do: send_call(call, nil)
+  def call(%{method: :post} = call, opts) do
+    cond do
+      is_binary(call[:key]) ->
+        with :ok <- State.admit(), do: send_call(call, opts[:timeout_ms])
+
+      opts[:unkeyed] == true ->
+        with :ok <- State.admit(), do: send_call(call, opts[:timeout_ms])
+
+      true ->
+        raise ArgumentError, "POST call requires :key or unkeyed: true"
+    end
+  end
+
+  def call(%{method: _changing, key: key} = call, opts) when is_binary(key) do
+    with :ok <- State.admit(), do: send_call(call, opts[:timeout_ms])
   end
 
   defp admit(false), do: State.admit()
@@ -109,6 +123,7 @@ defmodule SixnetAccounts.Control.Client do
   defp headers(call, config) do
     [{"authorization", "Bearer " <> config[:credential]}, {"accept", "application/json"}] ++
       if(key = call[:key], do: [{"idempotency-key", key}], else: []) ++
+      (call[:headers] || []) ++
       actor_headers(call[:actor])
   end
 

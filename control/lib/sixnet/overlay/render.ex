@@ -193,11 +193,13 @@ defmodule Sixnet.Overlay.Render do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OrgEgress
+  alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrants
 
   @renderer_version 1
+  @world_v2_version 2
 
   @doc """
   The version of the document shapes this module renders.
@@ -209,6 +211,10 @@ defmodule Sixnet.Overlay.Render do
   """
   @spec renderer_version() :: pos_integer()
   def renderer_version, do: @renderer_version
+
+  @doc "The renderer version used for World documents carrying v2 port-range/proto filters."
+  @spec world_v2_version() :: pos_integer()
+  def world_v2_version, do: @world_v2_version
 
   @doc """
   The World document the head serves for this node — master §2.4, v1.
@@ -278,9 +284,34 @@ defmodule Sixnet.Overlay.Render do
   def world_for(%Node{} = node, grants, services, reach_grants, _org_egress, opts) do
     own = own_grants(grants, node.id)
     services_by_id = by_id(services)
+    policies = Map.get(opts, :policies, %{})
+    claims = Map.get(opts, :claims, %{})
+    touching_reach = Enum.filter(reach_grants, &touches?(&1, node.id, services_by_id))
+
+    {version, filters} =
+      if map_size(policies) == 0 do
+        {@renderer_version,
+         filters_for(%{
+           reach_grants: touching_reach,
+           grants: grants,
+           services: services,
+           now: opts.now
+         })}
+      else
+        {@world_v2_version,
+         filters_v2_for(%{
+           reach_grants: touching_reach,
+           grants: grants,
+           services: services,
+           policies: policies,
+           claims: claims,
+           node_id: node.id,
+           now: opts.now
+         })}
+      end
 
     %{
-      "renderer_version" => @renderer_version,
+      "renderer_version" => version,
       "revision" => opts.revision,
       "head_node_id" => node.head_node_id,
       "base_domain" => opts.base_domain,
@@ -294,13 +325,7 @@ defmodule Sixnet.Overlay.Render do
             "addr" => fetch_gateway!(opts.gateway_addresses, &1.organization_id)
           }
         ) ++ Enum.map(opts.public_records, &public_record!(&1, opts.base_domain)),
-      "filters" =>
-        filters_for(%{
-          reach_grants: Enum.filter(reach_grants, &touches?(&1, node.id, services_by_id)),
-          grants: grants,
-          services: services,
-          now: opts.now
-        }),
+      "filters" => filters,
       "derp_map" => opts.derp_map
     }
     |> computer(opts.computer)
@@ -458,6 +483,93 @@ defmodule Sixnet.Overlay.Render do
     |> Enum.filter(&live?(&1, now))
     |> Enum.flat_map(&edge(&1, grants_by_place, services_by_id, gateways))
     |> collapse()
+  end
+
+  @doc """
+  World v2 filter builder: unions live `reach_grants` with compiled per-org
+  JSON ACL policies into `{src, dst, port_ranges, protos?}` maps.
+
+  When `:node_id` is provided in the input map, ACL edges are narrowed to those
+  whose source or destination is one of that node's active addresses.
+  """
+  @spec filters_v2_for(map()) :: [map()]
+  def filters_v2_for(
+        %{reach_grants: reach_grants, grants: grants, services: services, now: now} = input
+      ) do
+    grants_by_place = by_place(grants)
+    services_by_id = by_id(services)
+    gateways = gateways(services)
+    policies = Map.get(input, :policies, %{})
+    claims = Map.get(input, :claims, %{})
+    node_id = Map.get(input, :node_id)
+
+    reach_edges =
+      reach_grants
+      |> Enum.filter(&live?(&1, now))
+      |> Enum.flat_map(&edge(&1, grants_by_place, services_by_id, gateways))
+      |> Enum.map(fn {src, dst, port} -> {src, dst, nil, {port, port}} end)
+
+    policy_edges = compile_policy_edges(policies, grants, services, claims, node_id)
+
+    (reach_edges ++ policy_edges)
+    |> collapse_v2()
+  end
+
+  defp compile_policy_edges(policies, _grants, _services, _claims, _node_id)
+       when map_size(policies) == 0,
+       do: []
+
+  defp compile_policy_edges(policies, grants, services, claims, node_id) do
+    grants_by_org = Enum.group_by(grants, & &1.organization_id)
+    services_by_org = Enum.group_by(services, & &1.organization_id)
+
+    own_cidrs =
+      if node_id do
+        grants
+        |> own_grants(node_id)
+        |> MapSet.new(&"#{address(&1)}/128")
+      else
+        nil
+      end
+
+    Enum.flat_map(policies, fn {org_id, parsed_policy} ->
+      org_grants = Map.get(grants_by_org, org_id, [])
+      org_services = Map.get(services_by_org, org_id, [])
+      org_claims = Map.get(claims, org_id, %{})
+
+      Compiler.compile(parsed_policy, %{
+        grants: org_grants,
+        services: org_services,
+        claims: org_claims
+      })
+    end)
+    |> filter_for_node(own_cidrs)
+  end
+
+  defp filter_for_node(edges, nil), do: edges
+
+  defp filter_for_node(edges, own_cidrs) do
+    Enum.filter(edges, fn {src, dst, _proto, _range} ->
+      MapSet.member?(own_cidrs, src) or MapSet.member?(own_cidrs, dst)
+    end)
+  end
+
+  defp collapse_v2(edges) do
+    edges
+    |> Enum.group_by(fn {src, dst, proto, _range} -> {src, dst, proto} end, fn {_src, _dst,
+                                                                                _proto, range} ->
+      range
+    end)
+    |> Enum.map(fn {{src, dst, proto}, ranges} ->
+      merged =
+        ranges
+        |> Compiler.merge_port_ranges()
+        |> Enum.map(fn {first, last} -> [first, last] end)
+
+      base = %{"src" => src, "dst" => dst, "port_ranges" => merged}
+      if proto, do: Map.put(base, "protos", [proto]), else: base
+    end)
+    |> Enum.sort_by(&{&1["src"], &1["dst"], &1["protos"] || [], &1["port_ranges"]})
   end
 
   # Both halves of Reading 1's union, asked of one path.

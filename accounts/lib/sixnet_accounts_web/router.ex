@@ -84,6 +84,10 @@ defmodule SixnetAccountsWeb.Router do
     delete "/device", CliController, :remove
     put "/device/shares", CliController, :share
     delete "/device/shares", CliController, :unshare
+    get "/orgs/:slug/policy", CliController, :show_policy
+    put "/orgs/:slug/policy", CliController, :put_policy
+    delete "/orgs/:slug/policy", CliController, :delete_policy
+    post "/orgs/:slug/policy/validate", CliController, :validate_policy
     post "/invites/accept", CliController, :accept_invite
     delete "/token", CliController, :end_token
   end
@@ -140,6 +144,10 @@ defmodule SixnetAccountsWeb.Router do
 
     post "/orgs", OrgController, :create
     get "/orgs/:slug", OrgController, :show
+    get "/orgs/:slug/policy", PolicyController, :show
+    post "/orgs/:slug/policy", PolicyController, :save
+    post "/orgs/:slug/policy/validate", PolicyController, :validate
+    post "/orgs/:slug/policy/clear", PolicyController, :clear
     post "/orgs/:slug/name", OrgController, :rename
     post "/orgs/:slug/invites", OrgController, :invite
     post "/orgs/:slug/invites/:id/revoke", OrgController, :revoke_invite

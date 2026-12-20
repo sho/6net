@@ -30,6 +30,7 @@ defmodule Sixnet.Subjects.Subject do
   schema "subjects" do
     field :kind, :string
     field :label, :string
+    field :handle, :string
     field :removed_at, :utc_datetime_usec
     # On a machine: the computer it was made for. Not a foreign key, so a
     # machine may arrive before its computer.
@@ -56,6 +57,7 @@ defmodule Sixnet.Subjects.Subject do
       :id,
       :kind,
       :label,
+      :handle,
       :organization_id,
       :removed_at,
       :computer_id,
@@ -63,12 +65,26 @@ defmodule Sixnet.Subjects.Subject do
       :purpose,
       :tenant_id
     ])
+    |> normalize_handle()
     |> validate_required([:id, :kind])
     |> validate_inclusion(:kind, @kinds)
     |> validate_inclusion(:purpose, @purposes)
+    |> validate_length(:handle, max: 255)
     |> validate_purpose()
     |> validate_network()
+    |> unique_constraint(:handle, name: :subjects_tenant_handle_live_index)
     |> foreign_key_constraint(:organization_id)
+  end
+
+  defp normalize_handle(changeset) do
+    case get_change(changeset, :handle) do
+      nil ->
+        changeset
+
+      handle when is_binary(handle) ->
+        trimmed = handle |> String.trim() |> String.downcase()
+        put_change(changeset, :handle, if(trimmed == "", do: nil, else: trimmed))
+    end
   end
 
   defp validate_purpose(changeset) do

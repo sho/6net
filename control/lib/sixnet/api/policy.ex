@@ -450,6 +450,69 @@ defmodule Sixnet.Api.Policy do
 
   defp in_network(%Actor{} = actor, network), do: %{actor | network_id: network.id}
 
+  ## Access Policy (HuJSON ACLs)
+
+  @doc "Reads the network's JSON access control policy."
+  @spec get_policy(Tenant.t(), Actor.t(), term()) :: {:ok, map()} | error()
+  def get_policy(tenant, actor, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, policy} <- Overlay.policy_for(in_network(actor, network), network) do
+      {:ok, policy_view(policy)}
+    end
+  end
+
+  @doc "Validates a HuJSON access control policy and runs inline tests without saving."
+  @spec validate_policy(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def validate_policy(tenant, actor, network_id, raw_policy) when is_binary(raw_policy) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, result} <- Overlay.validate_policy(in_network(actor, network), network, raw_policy) do
+      {:ok,
+       %{
+         valid: true,
+         tests_passed: result.tests_passed,
+         compiled_rules: result.compiled_rules
+       }}
+    end
+  end
+
+  def validate_policy(tenant, _actor, network_id, _other) do
+    with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
+  end
+
+  @doc "Replaces the network's JSON access control policy."
+  @spec put_policy(Tenant.t(), Actor.t(), term(), term(), keyword()) :: {:ok, map()} | error()
+  def put_policy(tenant, actor, network_id, raw_policy, opts \\ [])
+
+  def put_policy(tenant, actor, network_id, raw_policy, opts) when is_binary(raw_policy) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, policy, meta} <-
+           Overlay.set_policy(in_network(actor, network), network, raw_policy, opts) do
+      {:ok, Map.put(policy_view(policy), :tests_passed, meta.tests_passed)}
+    end
+  end
+
+  def put_policy(tenant, _actor, network_id, _other, _opts) do
+    with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
+  end
+
+  @doc "Clears the network's JSON access control policy."
+  @spec delete_policy(Tenant.t(), Actor.t(), term(), keyword()) :: {:ok, map()} | error()
+  def delete_policy(tenant, actor, network_id, opts \\ []) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, policy} <- Overlay.clear_policy(in_network(actor, network), network, opts) do
+      {:ok, policy_view(policy)}
+    end
+  end
+
+  defp policy_view(policy) do
+    %{
+      policy: policy.raw_policy,
+      revision: policy.revision,
+      etag: policy.etag,
+      updated_at: policy.updated_at
+    }
+  end
+
   defp reason(attrs, done), do: Params.reason(attrs, "#{done} through the control API")
 
   defp kind(kind), do: fetch(@kinds, kind)

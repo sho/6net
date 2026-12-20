@@ -1,0 +1,63 @@
+<p><a href="<%= ~p"/orgs/#{@org.slug}" %>">&larr; Back to <%= @org.name %></a></p>
+<h1>Access policy · <%= @org.name %></h1>
+
+<dl>
+  <dt>Addresses</dt>
+  <dd><code><%= @org.prefix %></code></dd>
+<%= if @revision do %>
+  <dt>Revision</dt>
+  <dd><%= @revision %></dd>
+<% end %>
+</dl>
+
+<p>Write a Tailscale-style HuJSON policy (<code>groups</code>, <code>hosts</code>, <code>acls</code>, and inline <code>tests</code>). Rules apply strictly inside <code><%= @org.prefix %></code> and add to existing service shares and platform defaults.</p>
+
+<%= if @diagnostics != [] do %>
+<h2>Policy errors</h2>
+<ul>
+<%= for diag <- @diagnostics do %>
+  <li><code><%= diag["path"] %></code>: <%= diag["message"] %></li>
+<% end %>
+</ul>
+<% end %>
+
+<%= if @role == :owner do %>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/policy" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="etag" value="<%= @etag %>">
+  <label for="policy">Policy (HuJSON)</label>
+  <textarea id="policy" name="policy" rows="20" cols="80" spellcheck="false"><%= @draft %></textarea>
+  <div>
+    <button type="submit" formaction="<%= ~p"/orgs/#{@org.slug}/policy/validate" %>" class="quiet">Validate</button>
+    <button type="submit">Save policy</button>
+  </div>
+</form>
+
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/policy/clear" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="etag" value="<%= @etag %>">
+  <button type="submit" class="quiet">Clear policy (revert to default-deny)</button>
+</form>
+<% else %>
+<p>Only an owner can edit this policy.</p>
+<pre><code><%= if @draft == "", do: "// No access policy configured (default-deny).", else: @draft %></code></pre>
+<% end %>
+
+<h2>Reference</h2>
+<h3>Members</h3>
+<ul class="rows">
+<%= for member <- @members do %>
+  <li><span><%= member.label %></span> <code><%= member.email %></code></li>
+<% end %>
+</ul>
+
+<h3>Devices</h3>
+<%= if @devices == [] do %>
+<p>No device has an address here yet.</p>
+<% else %>
+<ul class="rows">
+<%= for device <- @devices do %>
+  <li><span><%= device.name || "A device" %> · <%= device.owner %></span> <code><%= device.address %></code></li>
+<% end %>
+</ul>
+<% end %>

@@ -124,6 +124,11 @@ defmodule SixnetWeb.Router do
     delete "/networks/:network_id/exit", PolicyController, :clear_exit
     put "/networks/:network_id/exit/allowed-hosts", PolicyController, :allow_hosts
 
+    get "/networks/:network_id/policy", PolicyController, :show_policy
+    put "/networks/:network_id/policy", PolicyController, :put_policy
+    delete "/networks/:network_id/policy", PolicyController, :delete_policy
+    post "/networks/:network_id/policy/validate", PolicyController, :validate_policy
+
     get "/networks/:network_id/nodes/:node_id", InspectionController, :show_node
     get "/networks/:network_id/nodes/:node_id/world", InspectionController, :world
     get "/networks/:network_id/map", InspectionController, :map

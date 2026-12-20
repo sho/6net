@@ -178,6 +178,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeUpdate
+  alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render
@@ -359,10 +360,14 @@ defmodule Sixnet.Overlay.RenderWorker do
     with {:ok, places} <- live_places(node.id),
          {:ok, gateways} <- gateways(places) do
       home = hd(places)
+      org_ids = Enum.map(places, & &1.organization_id)
+      policies = Policies.parsed_by_org(org_ids)
+      policy_org_ids = Map.keys(policies)
       reach_grants = ReachGrants.active_for_node(node.id, now)
       org_egress = EgressSelection.get(home.organization_id)
-      services = services(node.id, reach_grants, org_egress, gateways)
-      grants = grants(node.id, reach_grants, services)
+      services = services(node.id, reach_grants, org_egress, gateways, policy_org_ids)
+      grants = grants(node.id, reach_grants, services, policy_org_ids)
+      claims = Map.new(policy_org_ids, &{&1, Policies.claims_with_handles(&1)})
 
       gateway_addresses =
         Map.new(gateways, fn {org_id, service} ->
@@ -377,6 +382,8 @@ defmodule Sixnet.Overlay.RenderWorker do
          nodes: hosts(services),
          reach_grants: reach_grants,
          org_egress: org_egress,
+         policies: policies,
+         claims: claims,
          gateway_addresses: gateway_addresses,
          gateway: %{
            address: Map.fetch!(gateway_addresses, home.organization_id),
@@ -441,14 +448,18 @@ defmodule Sixnet.Overlay.RenderWorker do
   # Everything both documents read a port, a kind or a status off: this node's
   # own listeners, the far end of every path it is an end of, every gateway,
   # and the relay its home organization selected.
-  defp services(node_id, reach_grants, org_egress, gateways) do
+  defp services(node_id, reach_grants, org_egress, gateways, policy_org_ids) do
     named =
       Enum.map(reach_grants, & &1.service_id) ++
         Enum.map(gateways, fn {_org_id, service} -> service.id end) ++
         List.wrap(org_egress.selected_service_id)
 
     NodeService
-    |> where([service], service.node_id == ^node_id or service.id in ^Enum.uniq(named))
+    |> where(
+      [service],
+      service.node_id == ^node_id or service.id in ^Enum.uniq(named) or
+        (service.organization_id in ^policy_org_ids and service.status == :approved)
+    )
     |> join(:inner, [service], org in assoc(service, :organization), on: is_nil(org.closed_at))
     |> preload(:organization)
     |> Repo.all()
@@ -466,15 +477,18 @@ defmodule Sixnet.Overlay.RenderWorker do
   end
 
   # Every grant held by every node either document names — this one, the
-  # grantee of every path, and the host of every service above. All of them,
-  # not only the live ones: an inactive grant renders no edge, and the renderer
-  # can only decide that about a row it was handed.
-  defp grants(node_id, reach_grants, services) do
+  # grantee of every path, the host of every service above, and every active
+  # grant in any organization that holds a JSON access policy.
+  defp grants(node_id, reach_grants, services, policy_org_ids) do
     node_ids =
       [node_id | Enum.map(reach_grants, & &1.grantee_node_id) ++ Enum.map(services, & &1.node_id)]
 
     NodeGrant
-    |> where([grant], grant.node_id in ^Enum.uniq(node_ids))
+    |> where(
+      [grant],
+      grant.node_id in ^Enum.uniq(node_ids) or
+        (grant.organization_id in ^policy_org_ids and grant.status == :active)
+    )
     |> join(:inner, [grant], org in assoc(grant, :organization), on: is_nil(org.closed_at))
     |> preload(:organization)
     |> Repo.all()
@@ -547,7 +561,7 @@ defmodule Sixnet.Overlay.RenderWorker do
 
     if moved?(world, latest) do
       with {:ok, {_revision, _change}} <-
-             Store.put_world(Repo, node.id, Render.renderer_version(), world),
+             Store.put_world(Repo, node.id, world["renderer_version"], world),
            do: {:ok, true}
     else
       {:ok, false}
@@ -568,6 +582,8 @@ defmodule Sixnet.Overlay.RenderWorker do
         public_records: setting(:public_records),
         gateway_addresses: inputs.gateway_addresses,
         derp_map: DerpMap.build(setting(:derp)),
+        policies: inputs.policies,
+        claims: inputs.claims,
         computer: computer?(node),
         now: inputs.now
       }
