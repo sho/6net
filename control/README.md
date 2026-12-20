@@ -64,6 +64,9 @@ Settings for the pieces it talks to:
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | Where a node is sent to sign in, unless its tenant has an address of its own |
+| `BASE_URL` | Where this service is served: https, or http on this machine (`http://localhost:4000` if unset). Nodes are told the connector manifest is at `/downloads/connector/manifest` under it. The service does not start with one that is not valid |
+| `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. It is not published, and an error is logged, if it is not semver or is above the version in `NODE_RELEASE_DIR` |
+| `NODE_RELEASE_DIR` | The directory with the built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. With no `VERSION` there, nodes are told no version, floor or manifest |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
 ## The gateway

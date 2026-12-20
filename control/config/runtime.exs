@@ -153,6 +153,42 @@ if login_origin = text.("LOGIN_ORIGIN", nil) do
   config :sixnet, :login_origin, login_origin
 end
 
+# These three are trimmed, and one that is blank counts as unset.
+trimmed = fn name ->
+  case name |> text.("") |> String.trim() do
+    "" -> nil
+    value -> value
+  end
+end
+
+# Where this service is served. It goes into every node's config, so one that
+# no node could use stops the start.
+if base_url = trimmed.("BASE_URL") do
+  loopback? = fn host ->
+    host in ["localhost", "127.0.0.1", "::1"] or String.ends_with?(host, ".localhost")
+  end
+
+  with {:ok, %URI{host: host, userinfo: nil, query: nil, fragment: nil} = uri}
+       when is_binary(host) and host != "" <- URI.new(base_url),
+       true <- uri.scheme == "https" or (uri.scheme == "http" and loopback?.(host)) do
+    config :sixnet, :base_url, String.trim_trailing(base_url, "/")
+  else
+    _invalid ->
+      raise "BASE_URL must be an https address, or http on a loopback host, " <>
+              "with no credentials, query or fragment"
+  end
+end
+
+# The lowest connector version nodes may run.
+if connector_min_version = trimmed.("CONNECTOR_MIN_VERSION") do
+  config :sixnet, :connector_min_version, connector_min_version
+end
+
+# Where the built connectors and their VERSION file are.
+if node_release_dir = trimmed.("NODE_RELEASE_DIR") do
+  config :sixnet, :node_release_dir, node_release_dir
+end
+
 if config_env() == :prod do
   database_url =
     get.("DATABASE_URL") ||
