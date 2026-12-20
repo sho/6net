@@ -3,6 +3,7 @@ defmodule Sixnet.Release do
   Used for executing DB release tasks when run in production without Mix
   installed.
   """
+  alias Sixnet.Import.Gentility
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Repo
   alias Sixnet.Tenants
@@ -135,6 +136,106 @@ defmodule Sixnet.Release do
       {:error, reason} ->
         raise "The gateway was not bootstrapped: #{inspect(reason)}"
     end
+  end
+
+  @doc """
+  Moves Gentility's network into a tenant, once, on an installation nothing has
+  been made in. `docs/phase-d-cutover.md` is the whole procedure.
+
+  The database it reads and the key that opens what is encrypted there come
+  from the environment, `SOURCE_DATABASE_URL` and `SOURCE_CLOAK_KEY`, and never
+  from an argument, which anyone listing processes could read:
+
+      bin/sixnet eval 'Sixnet.Release.import_gentility("<tenant id>", dry_run: true)'
+      bin/sixnet eval 'Sixnet.Release.import_gentility("<tenant id>")'
+
+    * `dry_run: true` reads and checks every row and writes none.
+    * `include_platform_gateway: false` leaves the platform's network behind.
+    * `infra_network_id: "<organization id>"` moves the computer runners' hosts
+      into that organization.
+
+  `Sixnet.Import.Gentility` says what each does. It raises, with every reason
+  it found, when the import cannot happen, and nothing is then written.
+  """
+  def import_gentility(tenant_id, opts \\ []) do
+    case with_services(fn -> Gentility.run(tenant_id, opts) end) do
+      {:ok, report} ->
+        {verb, done} =
+          if report.dry_run,
+            do: {"to write", "Nothing was written."},
+            else: {"written", "Imported."}
+
+        IO.puts(
+          Enum.join(
+            [line("", ["source", verb])] ++
+              Enum.map(report.tables, fn {name, read, kept} -> line(name, [read, kept]) end) ++
+              [line("node_claims", ["-", report.claims])] ++
+              Enum.map(report.sequences, fn {name, at} -> "sequence #{name} at #{at}" end) ++
+              Enum.map(report.moved_hosts, &"runner's host #{&1} moves to the infra network") ++
+              Enum.map(report.notes, &"note: #{&1}") ++ [done],
+            "\n"
+          )
+        )
+
+      {:error, problems} ->
+        raise "Nothing was imported:\n" <> Enum.map_join(problems, "\n", &"  * #{&1}")
+    end
+  end
+
+  @doc """
+  Checks an import against its source, before the service starts: every row of
+  every table, and the World and config of every active node against the newest
+  Gentility stored.
+
+      bin/sixnet eval 'Sixnet.Release.verify_gentility_import("<tenant id>")'
+
+  Give it the `include_platform_gateway` and `infra_network_id` the import had.
+  It writes nothing. It prints each difference and raises if there is one, so
+  the command fails. `Sixnet.Import.Gentility.Verify` says what is compared.
+  """
+  def verify_gentility_import(tenant_id, opts \\ []) do
+    case with_services(fn -> Gentility.Verify.run(tenant_id, opts) end) do
+      {:ok, report} ->
+        IO.puts(verified(report))
+
+        unless report.ok?,
+          do: raise("The import does not match its source. The differences are above.")
+
+      {:error, problems} ->
+        raise "Nothing was checked:\n" <> Enum.map_join(problems, "\n", &"  * #{&1}")
+    end
+  end
+
+  defp verified(%{nodes: nodes} = report) do
+    columns = [:source, :target, :missing, :extra, :changed, :moved]
+
+    different =
+      for {id, differences} <- nodes.different, difference <- differences do
+        "node #{id} #{difference.path}: source #{shown(difference.source)}, " <>
+          "here #{shown(difference.target)}"
+      end
+
+    Enum.join(
+      [line("", columns)] ++
+        Enum.map(report.tables, fn table -> line(table.table, Enum.map(columns, &table[&1])) end) ++
+        Enum.map(report.claims, &"claims: #{&1}") ++
+        different ++
+        Enum.map(nodes.without_documents, fn {id, why} -> "node #{id} has no document: #{why}" end) ++
+        Enum.map(nodes.moved, &"node #{&1} is a moved runner's host and was not compared") ++
+        Enum.map(report.notes, &"note: #{&1}") ++
+        [
+          "#{nodes.same} nodes the same, #{map_size(nodes.different)} different, " <>
+            "#{map_size(nodes.without_documents)} with no document, #{length(nodes.moved)} moved"
+        ],
+      "\n"
+    )
+  end
+
+  defp shown(value), do: inspect(value, limit: 20, printable_limit: 200)
+
+  defp line(name, values) do
+    String.pad_trailing(name, 28) <>
+      Enum.map_join(values, &(&1 |> to_string() |> String.pad_leading(10)))
   end
 
   # What the network's writers need and no more: nothing listens, and jobs are

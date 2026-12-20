@@ -289,6 +289,36 @@ defmodule Sixnet.Overlay.RenderWorker do
     |> enqueue()
   end
 
+  @doc """
+  The documents this node would be given now, and nothing written.
+
+  For comparing with documents rendered somewhere else
+  (`Sixnet.Import.Gentility.Verify`). `{:closed, world}` is the empty World of
+  a node whose every place is in a closed organization, and `{:skip, reason}`
+  a node that has no document, for the reason the moduledoc gives. The
+  `revision` in each is 1 and means nothing.
+
+  Call it in a transaction. It mints the CA's root where there is none, as any
+  render does, so a caller that must not write makes the transaction read-only.
+  """
+  @spec preview(Ecto.UUID.t()) ::
+          {:ok, %{world: map(), config: map()}} | {:closed, map()} | {:skip, atom()}
+  def preview(node_id) do
+    now = Store.clock(Repo)
+    node = Repo.get!(Node, node_id)
+
+    case inputs(node, now) do
+      {:ok, inputs} ->
+        {:ok, %{world: world(node, inputs, nil), config: config(node, inputs, nil)}}
+
+      :closed ->
+        {:closed, empty_world(node, now, nil)}
+
+      {:skip, reason} ->
+        {:skip, reason}
+    end
+  end
+
   # The lock first, then the clock, then the first row. See the moduledoc for
   # why the lock precedes the load; the clock is between the two because that
   # is the only instant a watermark can honestly claim — everything that had
@@ -474,17 +504,7 @@ defmodule Sixnet.Overlay.RenderWorker do
         {:ok, :closed}
 
       latest ->
-        world =
-          Render.world_for(node, [], [], [], nil, %{
-            revision: next_revision(latest),
-            platform_hostname: setting(:platform_hostname),
-            base_domain: setting(:overlay_base_domain),
-            public_records: setting(:public_records),
-            gateway_addresses: %{},
-            derp_map: DerpMap.build(setting(:derp)),
-            computer: computer?(node),
-            now: now
-          })
+        world = empty_world(node, now, latest)
 
         if moved?(world, latest) do
           with {:ok, {_revision, _change}} <-
@@ -494,6 +514,19 @@ defmodule Sixnet.Overlay.RenderWorker do
           {:ok, :closed}
         end
     end
+  end
+
+  defp empty_world(%Node{} = node, now, latest) do
+    Render.world_for(node, [], [], [], nil, %{
+      revision: next_revision(latest),
+      platform_hostname: setting(:platform_hostname),
+      base_domain: setting(:overlay_base_domain),
+      public_records: setting(:public_records),
+      gateway_addresses: %{},
+      derp_map: DerpMap.build(setting(:derp)),
+      computer: computer?(node),
+      now: now
+    })
   end
 
   # ── The write ─────────────────────────────────────────────────────────────
@@ -510,25 +543,7 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   defp write_world(%Node{} = node, inputs) do
     latest = Store.latest_world(node.id)
-
-    world =
-      Render.world_for(
-        node,
-        inputs.grants,
-        inputs.services,
-        inputs.reach_grants,
-        inputs.org_egress,
-        %{
-          revision: next_revision(latest),
-          platform_hostname: setting(:platform_hostname),
-          base_domain: setting(:overlay_base_domain),
-          public_records: setting(:public_records),
-          gateway_addresses: inputs.gateway_addresses,
-          derp_map: DerpMap.build(setting(:derp)),
-          computer: computer?(node),
-          now: inputs.now
-        }
-      )
+    world = world(node, inputs, latest)
 
     if moved?(world, latest) do
       with {:ok, {_revision, _change}} <-
@@ -539,31 +554,31 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
+  defp world(%Node{} = node, inputs, latest) do
+    Render.world_for(
+      node,
+      inputs.grants,
+      inputs.services,
+      inputs.reach_grants,
+      inputs.org_egress,
+      %{
+        revision: next_revision(latest),
+        platform_hostname: setting(:platform_hostname),
+        base_domain: setting(:overlay_base_domain),
+        public_records: setting(:public_records),
+        gateway_addresses: inputs.gateway_addresses,
+        derp_map: DerpMap.build(setting(:derp)),
+        computer: computer?(node),
+        now: inputs.now
+      }
+    )
+  end
+
   defp computer?(%Node{} = node), do: ComputerNodes.of(node) != :none
 
   defp write_config(%Node{} = node, inputs) do
     latest = Store.latest_config(node.id)
-
-    {origin, origins} = origins(node, inputs.grants)
-
-    config =
-      Render.config_for(
-        node,
-        inputs.grants,
-        inputs.services,
-        inputs.reach_grants,
-        inputs.org_egress,
-        %{
-          revision: next_revision(latest),
-          capver_floor: Capver.floor(),
-          origin: origin,
-          origins: origins,
-          now: inputs.now,
-          nodes: inputs.nodes,
-          gateway: inputs.gateway,
-          update: NodeUpdate.release()
-        }
-      )
+    config = config(node, inputs, latest)
 
     if moved?(config, latest) do
       with {:ok, _revision} <-
@@ -572,6 +587,28 @@ defmodule Sixnet.Overlay.RenderWorker do
     else
       {:ok, false}
     end
+  end
+
+  defp config(%Node{} = node, inputs, latest) do
+    {origin, origins} = origins(node, inputs.grants)
+
+    Render.config_for(
+      node,
+      inputs.grants,
+      inputs.services,
+      inputs.reach_grants,
+      inputs.org_egress,
+      %{
+        revision: next_revision(latest),
+        capver_floor: Capver.floor(),
+        origin: origin,
+        origins: origins,
+        now: inputs.now,
+        nodes: inputs.nodes,
+        gateway: inputs.gateway,
+        update: NodeUpdate.release()
+      }
+    )
   end
 
   # Where the node's owners sign in: the enrolling tenant's address for the

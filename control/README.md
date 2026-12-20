@@ -60,6 +60,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the relay's metrics |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
 | `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address` |
+| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | Where a node is sent to sign in, unless its tenant has an address of its own |
@@ -104,6 +105,14 @@ The command does whichever step is due, so it is safe to run again:
 
 There is no more to do for other networks: each is given the gateway with its
 first enrolment.
+
+## Bringing Gentility's network here
+
+6net's network was first built inside Gentility. `Sixnet.Release.import_gentility/2`
+copies it into a tenant, once, on an empty installation, and
+`Sixnet.Release.verify_gentility_import/2` checks every row and every node's
+documents against the source. The procedure is in
+[`docs/phase-d-cutover.md`](../docs/phase-d-cutover.md).
 
 ## The control API
 
