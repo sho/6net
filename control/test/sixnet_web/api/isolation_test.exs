@@ -30,7 +30,11 @@ defmodule SixnetWeb.Api.IsolationTest do
     kind: "api",
     label: "taken",
     reach: "this_machine",
-    hosts: ["taken.example.com"]
+    hosts: ["taken.example.com"],
+    policy: "{}",
+    tags: [],
+    consumer_slug: "taken",
+    token: "6nl_taken"
   }
 
   setup do
@@ -60,6 +64,12 @@ defmodule SixnetWeb.Api.IsolationTest do
 
     refusal = reach_refusal_fixture(Repo.get!(Node, node), place.(from), place.(node))
 
+    peer_network = network!(owner)
+    peer_slug = Repo.get!(Sixnet.Overlay.Network, peer_network).slug
+
+    %{"link" => %{"id" => link_id}} =
+      call!(owner, :post, "/networks/#{network}/links", 201, %{consumer_slug: peer_slug})
+
     stranger = credential!()
     own_network = network!(stranger)
     place_gateway!(stranger, own_network)
@@ -80,6 +90,7 @@ defmodule SixnetWeb.Api.IsolationTest do
         "reach_id" => reach,
         "refusal_id" => refusal.id,
         "enrollment_id" => site.enrollment.id,
+        "link_id" => link_id,
         "port" => "9000"
       }
     }
@@ -111,7 +122,7 @@ defmodule SixnetWeb.Api.IsolationTest do
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 52
+    assert length(@routes) == 61
 
     assert Enum.all?(@routes, fn {_verb, path} ->
              path =~ ~r/\A\/(networks|people|nodes|enrollments)\/:/

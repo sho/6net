@@ -521,17 +521,14 @@ defmodule Sixnet.Api.Policy do
 
   @doc "Sets org-scoped tags (`tag:*`) on one node in the network."
   @spec set_node_tags(Tenant.t(), Actor.t(), term(), term(), term()) :: {:ok, map()} | error()
-  def set_node_tags(tenant, actor, network_id, node_id, tags) when is_list(tags) do
+  def set_node_tags(tenant, actor, network_id, node_id, tags) do
     with {:ok, network} <- Lookup.network(tenant, network_id),
-         {:ok, node_uuid} <- Lookup.uuid(node_id),
+         {:ok, node} <- Lookup.past_node(tenant, network, node_id),
+         true <- is_list(tags) || {:error, :invalid},
          {:ok, grant} <-
-           Overlay.set_node_tags(in_network(actor, network), network, node_uuid, tags) do
+           Overlay.set_node_tags(in_network(actor, network), network, node.id, tags) do
       {:ok, %{node_id: grant.node_id, network_id: grant.organization_id, tags: grant.tags}}
     end
-  end
-
-  def set_node_tags(tenant, _actor, network_id, _node_id, _tags) do
-    with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
   end
 
   ## Bilateral Cross-Organization Links

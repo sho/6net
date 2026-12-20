@@ -45,14 +45,19 @@ defmodule Sixnet.Overlay.OrgLinks do
   def offer(_actor, %Network{closed_at: closed}, _slug) when not is_nil(closed),
     do: {:error, :organization_closed}
 
+  def offer(_actor, %Network{tenant_id: nil}, _slug), do: {:error, :not_found}
+
   def offer(_actor, %Network{} = provider_org, consumer_slug) when is_binary(consumer_slug) do
     slug = String.trim(consumer_slug)
 
-    case Repo.get_by(Network, slug: slug) do
-      nil ->
-        {:error, :not_found}
+    consumer_org =
+      from(n in Network,
+        where: n.slug == ^slug and n.tenant_id == ^provider_org.tenant_id and is_nil(n.closed_at)
+      )
+      |> Repo.one()
 
-      %Network{closed_at: closed} when not is_nil(closed) ->
+    case consumer_org do
+      nil ->
         {:error, :not_found}
 
       %Network{id: id} when id == provider_org.id ->

@@ -179,6 +179,7 @@ defmodule Sixnet.Import.Gentility.Accounts do
         id: id,
         kind: kind,
         label: nil,
+        handle: nil,
         organization_id: org,
         removed_at: nil,
         computer_id: nil,
