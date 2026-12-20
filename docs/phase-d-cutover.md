@@ -124,9 +124,12 @@ migrate it and make the tenant.
    that changed since the import are reported: stop it and import again.
 
    Read the notes. `config.update` is the connector build nodes are told to run,
-   which comes from the image and not from the data. Settle any difference
-   before production: `control/` has no setting yet for its public base URL or
-   for the lowest connector version.
+   which comes from this installation's settings and not from the data. Settle
+   any difference before production with `NODE_RELEASE_DIR` (the connectors and
+   their `VERSION`), `CONNECTOR_MIN_VERSION` (the lowest version) and `BASE_URL`
+   (where the manifest is): see the settings in
+   [`control/README.md`](../control/README.md). Give the check the same settings
+   as the service.
 
 4. **Start the service** and do the cut-over below on staging, with a real
    device that was connected before.
