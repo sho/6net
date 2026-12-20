@@ -84,6 +84,7 @@ defmodule Sixnet.Overlay.Egress do
   alias Sixnet.Overlay.EgressFact
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OrgEgress
@@ -248,7 +249,7 @@ defmodule Sixnet.Overlay.Egress do
 
     with %NodeGrant{} = grant <- grant_at(organization_id, host_index),
          partial = Map.put(partial, :source_node_id, grant.node_id),
-         {:ok, node} <- source_node(grant.node_id),
+         {:ok, node} <- source_node(grant.node_id, organization_id),
          {:ok, partial} <- standing(node, organization_id, partial),
          :ok <- reachable?(grant.node_id, service.id, partial) do
       {:ok, Map.put(partial, :allowed_hosts, org_egress.allowed_hosts)}
@@ -272,8 +273,10 @@ defmodule Sixnet.Overlay.Egress do
   end
 
   # A grant's `node_id` is a foreign key, so the node always exists: a missing
-  # row is a broken database, not a case to handle.
-  defp source_node(node_id), do: {:ok, Repo.get!(Node, node_id)}
+  # row is a broken database, not a case to handle. Its runtime is the one the
+  # organization's tenant has there.
+  defp source_node(node_id, organization_id),
+    do: {:ok, Node |> Repo.get!(node_id) |> NodeClaims.seen_in(organization_id)}
 
   # What makes the source a source: a case node is one while its runtime is
   # live; the organization's platform gateway is one by what it is (moduledoc,

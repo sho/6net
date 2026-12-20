@@ -1,11 +1,19 @@
 defmodule Sixnet.Overlay.Nodes do
   @moduledoc """
-  The only writer of `nodes`, `node_keys`, `runtime_tokens` and
-  `derp_revocations`.
+  The only writer of `nodes`, `node_keys`, `runtime_tokens`, `node_claims`
+  and `derp_revocations`.
 
   Every entry point appends to `node_events` and lets the ledger's projection
   write the rows. Nothing here updates a projection column directly: a repair
   is `mix ledger.rebuild --ledger overlay_nodes`, never an `UPDATE`.
+
+  ## Claims
+
+  Enrolling a node claims it for the owner's tenant, and `claim/3` gives it to
+  a second tenant (`Sixnet.Overlay.NodeClaims`). A tenant can end its own claim
+  and nobody else's: `release/4` takes the node out of that tenant's networks,
+  and only when no other tenant has it does it become `revoke/3`, which ends
+  the node itself.
 
   ## A rebuild that cannot be written refuses, loudly
 
@@ -32,6 +40,8 @@ defmodule Sixnet.Overlay.Nodes do
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeKey
@@ -55,6 +65,9 @@ defmodule Sixnet.Overlay.Nodes do
   — but the scope enrolling it has one, and the owner must belong to it:
   `{:error, :subject_not_in_organization}` otherwise, refused before anything
   is appended (`Sixnet.Overlay.NodeSubject`).
+
+  The node is claimed for the owner's tenant in the same append. Pass the
+  `:enrollment_id` that brought it, if one did, for the claim to name.
   """
   @spec enroll(Actor.t(), map()) :: {:ok, Node.t()} | {:error, term()}
   def enroll(%Actor{} = actor, attrs) do
@@ -68,9 +81,84 @@ defmodule Sixnet.Overlay.Nodes do
           |> Map.take([:name, :head_node_id, :machine_id, :user_id, :case_runtime_id, :node_key])
           |> Map.new(fn {key, value} -> {to_string(key), value} end)
 
-        append(actor, node_id, [%{kind: "enrolled", payload: payload}])
+        at = DateTime.utc_now()
+
+        append(actor, node_id, [
+          %{kind: "enrolled", payload: payload, occurred_at: at},
+          %{kind: "claimed", payload: claimed_payload(attrs), occurred_at: at}
+        ])
       end
     end)
+  end
+
+  @doc """
+  Claims a node that is already on the network for a subject of another tenant.
+
+  `attrs` names the subject as `enroll/2`'s do, the `:name` the node has there
+  and the `:enrollment_id` that tenant issued. Whether the tenant agreed is the
+  caller's to have checked (`Sixnet.Overlay.EnrollmentFlow.attach/3`), and the
+  caller holds the subject's lock.
+
+  `{:error, :node_not_active}` for a revoked node, `{:error,
+  :node_not_shareable}` for one that is the platform's, a runtime's or a
+  computer's, and `{:error, :already_claimed}` where the tenant has a live claim
+  on it, all read under the node's lock.
+  """
+  @spec claim(Actor.t(), Node.t(), map()) :: {:ok, Node.t()} | {:error, term()}
+  def claim(%Actor{} = actor, %Node{id: node_id}, attrs) do
+    payload = claimed_payload(attrs)
+    tenant_id = payload["tenant_id"]
+
+    AfterCommit.transact(fn ->
+      with :ok <- NodeSubject.in_organization(actor, attrs),
+           {:ok, _locked} <- lock_node(node_id),
+           :ok <- active(node_id),
+           :ok <- shareable(node_id),
+           nil <- NodeClaims.live_for(node_id, tenant_id) do
+        append(actor, node_id, [%{kind: "claimed", payload: payload}], tenant_id)
+      else
+        %NodeClaim{} -> {:error, :already_claimed}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  # A device somebody carries or keeps: a tenant's person's or its machine's.
+  defp shareable(node_id) do
+    claims = NodeClaims.live(node_id)
+
+    if claims != [] and Enum.all?(claims, &shareable?/1),
+      do: :ok,
+      else: {:error, :node_not_shareable}
+  end
+
+  defp shareable?(%NodeClaim{case_runtime_id: run_id}) when is_binary(run_id), do: false
+
+  defp shareable?(%NodeClaim{machine_id: machine_id}) when is_binary(machine_id) do
+    platform = Network.platform_id()
+
+    case Repo.get(Subject, machine_id) do
+      %Subject{organization_id: ^platform} -> false
+      %Subject{computer_id: computer_id} -> is_nil(computer_id)
+    end
+  end
+
+  defp shareable?(%NodeClaim{}), do: true
+
+  defp claimed_payload(attrs) do
+    attrs
+    |> Map.take([:name, :machine_id, :user_id, :case_runtime_id, :enrollment_id])
+    |> Map.merge(%{claim_id: UUIDv7.generate(), tenant_id: owner_tenant(attrs)})
+    |> Map.new(fn {key, value} -> {to_string(key), value} end)
+  end
+
+  defp owner_tenant(attrs) do
+    owner_id = attrs[:machine_id] || attrs[:user_id] || attrs[:case_runtime_id]
+
+    owner_id &&
+      Repo.one(
+        from(subject in Subject, where: subject.id == ^owner_id, select: subject.tenant_id)
+      )
   end
 
   @doc "Issues the node's bearer credential, recording only its hash."
@@ -242,18 +330,101 @@ defmodule Sixnet.Overlay.Nodes do
 
       {:error, :revocation_locks_required}
     else
-      with {:ok, [node]} <- revoke_attempt(actor, [node_id], reason, 3), do: {:ok, node}
+      with {:ok, [node]} <- attempt([node_id], &revoke(actor, &1, reason, &2)),
+           do: {:ok, node}
     end
   end
 
   @doc """
-  Revokes several nodes in one transaction: all of them, or none. Each is
-  `revoke/3`, under every lock any of them needs.
+  Ends one tenant's claim on a node: its addresses, services and paths in that
+  tenant's networks, and nothing anywhere else.
+
+  The last claim to end takes the node with it, and is `revoke/3`: a device no
+  tenant has is nobody's to carry. While another tenant still has it the node
+  stays on the network, its key and its control channel untouched.
+
+  Answers the node as the tenant now has it, so `:revoked` either way. A claim
+  that has already ended answers the same and changes nothing. `{:error,
+  :node_not_claimed}` for a node the tenant never had, which is also what the
+  platform's own gateway is to it.
+
+  Locks and retries as `revoke/3` does, over every organization the node is in
+  and not only this tenant's: whether this is the last claim is known only
+  under the node's lock, and no organization's lock may be taken there.
   """
-  @spec revoke_together(term(), [Node.t()], String.t()) :: {:ok, [Node.t()]} | {:error, term()}
-  def revoke_together(actor, nodes, reason) do
+  @spec release(term(), Node.t(), NodeClaims.tenant_id(), String.t()) ::
+          {:ok, Node.t()} | {:error, term()}
+  def release(actor, %Node{} = node, tenant_id, reason) do
+    with {:ok, [node]} <- release_together(actor, [node], tenant_id, reason), do: {:ok, node}
+  end
+
+  @doc """
+  Ends one tenant's claims on several nodes in one transaction: all of them, or
+  none. Each is `release/4`, under every lock any of them needs.
+  """
+  @spec release_together(term(), [Node.t()], NodeClaims.tenant_id(), String.t()) ::
+          {:ok, [Node.t()]} | {:error, term()}
+  def release_together(actor, nodes, tenant_id, reason) do
     false = Repo.in_transaction?()
-    revoke_attempt(actor, Enum.map(nodes, & &1.id), reason, 3)
+    attempt(Enum.map(nodes, & &1.id), &release(actor, &1, tenant_id, reason, &2))
+  end
+
+  @doc """
+  `release/4` inside an owner transaction, using only its already-locked
+  organization set.
+  """
+  @spec release(term(), Node.t(), NodeClaims.tenant_id(), String.t(), MapSet.t()) ::
+          {:ok, Node.t()} | {:error, term()}
+  def release(actor, %Node{id: node_id} = node, tenant_id, reason, %MapSet{} = seeded) do
+    true = Repo.in_transaction?()
+
+    with {:ok, _locked} <- lock_node(node_id),
+         {:ok, _node} <- release_locked(actor, node, tenant_id, reason, seeded) do
+      {:ok, NodeClaims.seen_by(Repo.get!(Node, node_id), tenant_id)}
+    end
+  end
+
+  defp release_locked(actor, %Node{id: node_id} = node, tenant_id, reason, seeded) do
+    live = NodeClaims.live(node_id)
+
+    case Enum.split_with(live, &(&1.tenant_id == tenant_id)) do
+      {[], _others} ->
+        if NodeClaims.ever?(node_id, tenant_id),
+          do: {:ok, node},
+          else: {:error, :node_not_claimed}
+
+      {[_last], []} ->
+        revoke(actor, node, reason, seeded)
+
+      {[claim], _others} ->
+        with :ok <- check_orgs(node_id, tenant_org_ids(node_id, tenant_id), seeded),
+             do: end_claim(actor, claim, reason)
+    end
+  end
+
+  defp end_claim(actor, %NodeClaim{node_id: node_id, tenant_id: tenant_id} = claim, reason) do
+    # Before the projection writes the node's rows, as in `revoke_locked/4`.
+    Store.lock!(Repo)
+
+    event = %{kind: "claim_ended", payload: %{"claim_id" => claim.id, "reason" => reason}}
+    org_ids = tenant_org_ids(node_id, tenant_id)
+    grants = node_id |> grants_of() |> Enum.filter(&(&1.organization_id in org_ids))
+
+    with {:ok, node} <- append(actor, node_id, [event], tenant_id),
+         :ok <- deactivate_grants(actor, grants, "the node was revoked: #{reason}") do
+      {:ok, node}
+    end
+  end
+
+  defp tenant_org_ids(node_id, tenant_id) do
+    Repo.all(
+      from(network in Network,
+        where: network.id in ^revocation_org_ids(node_id),
+        where:
+          fragment("? IS NOT DISTINCT FROM ?", network.tenant_id, type(^tenant_id, :binary_id)),
+        select: network.id
+      )
+    )
   end
 
   @doc "Revokes inside an owner transaction using only its already-locked organization set."
@@ -272,25 +443,41 @@ defmodule Sixnet.Overlay.Nodes do
     end
   end
 
-  defp revoke_attempt(actor, node_ids, reason, attempts) do
-    case revoke_transaction(actor, node_ids, reason) do
+  @doc """
+  Runs `fun`, a transaction that locks a set of organizations and then works
+  inside it, again when a node turned out to be in one it had not locked: a
+  new transaction, with a set read anew, at most three times in all.
+
+  Inside a caller's transaction it runs once. The locks are the caller's and
+  cannot be let go here, so the caller gets `{:error,
+  {:revocation_orgs_changed, node_id}}` and must roll back.
+  """
+  @spec with_fresh_orgs((-> result)) :: result when result: {:ok, term()} | {:error, term()}
+  def with_fresh_orgs(fun) when is_function(fun, 0),
+    do: with_fresh_orgs(fun, if(Repo.in_transaction?(), do: 1, else: 3))
+
+  defp with_fresh_orgs(fun, attempts) do
+    case fun.() do
       {:error, {:revocation_orgs_changed, _node_id}} when attempts > 1 ->
-        revoke_attempt(actor, node_ids, reason, attempts - 1)
+        with_fresh_orgs(fun, attempts - 1)
 
       result ->
         result
     end
   end
 
+  # `fun` ends one node's place under a locked org set; here it is given one.
+  defp attempt(node_ids, fun), do: with_fresh_orgs(fn -> end_each(node_ids, fun) end)
+
   # Every node's lock before the first is revoked: a revocation takes the
   # render lock, which comes after them.
-  defp revoke_transaction(actor, node_ids, reason) do
+  defp end_each(node_ids, fun) do
     AfterCommit.transact(fn ->
       seeded = node_ids |> Enum.flat_map(&revocation_org_ids/1) |> MapSet.new()
 
       with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
            {:ok, _locked} <- each_node(Enum.sort(node_ids), &lock_node/1) do
-        each_node(node_ids, &revoke(actor, Repo.get!(Node, &1), reason, seeded))
+        each_node(node_ids, &fun.(Repo.get!(Node, &1), seeded))
       end
     end)
   end
@@ -309,8 +496,17 @@ defmodule Sixnet.Overlay.Nodes do
   end
 
   @doc "Checks a caller's locked org set under the node lock, without acquiring more locks."
-  def check_revocation_orgs(node_id, seeded) do
-    current = MapSet.new(revocation_org_ids(node_id))
+  def check_revocation_orgs(node_id, seeded),
+    do: check_orgs(node_id, revocation_org_ids(node_id), seeded)
+
+  @doc """
+  `:ok` when every one of `org_ids`, which are the node's, is in the set the
+  caller locked. What is done to the node there then takes no further lock.
+  """
+  @spec check_orgs(Ecto.UUID.t(), [Ecto.UUID.t()], MapSet.t()) ::
+          :ok | {:error, {:revocation_orgs_changed, Ecto.UUID.t()}}
+  def check_orgs(node_id, org_ids, seeded) do
+    current = MapSet.new(org_ids)
 
     if MapSet.subset?(current, seeded) do
       :ok
@@ -343,26 +539,35 @@ defmodule Sixnet.Overlay.Nodes do
   Whether this node's control channel is refused because its organization is
   closed. See `Sixnet.Overlay.node_for_control/2` for which closure
   counts: a live machine's organization for a machine's node, and every
-  organization it holds a live grant in for any other.
+  organization it holds a live grant in for any other. A node several tenants
+  have is refused only when it is closed to all of them.
   """
   @spec control_closed?(Node.t()) :: boolean()
   def control_closed?(%Node{} = node) do
-    case machine_closed(node) do
-      nil -> every_place_closed?(node.id)
-      closed? -> closed?
+    {machines, others} =
+      node.id
+      |> machines_closed()
+      |> Enum.split_with(&is_boolean/1)
+
+    case {machines, others} do
+      {[], _others} -> every_place_closed?(node.id)
+      {machines, []} -> Enum.all?(machines)
+      {machines, _others} -> Enum.all?(machines) and every_place_closed?(node.id)
     end
   end
 
-  # nil for a node no live machine owns.
-  defp machine_closed(%Node{machine_id: nil}), do: nil
-
-  defp machine_closed(%Node{machine_id: machine_id}) do
-    Repo.one(
-      from(machine in Subject,
-        join: org in Network,
+  # For each live claim, whether its live machine's organization is closed: nil
+  # for a claim no live machine made.
+  defp machines_closed(node_id) do
+    Repo.all(
+      from(claim in NodeClaim,
+        left_join: machine in Subject,
+        on: machine.id == claim.machine_id and is_nil(machine.removed_at),
+        left_join: org in Network,
         on: org.id == machine.organization_id,
-        where: machine.id == ^machine_id and is_nil(machine.removed_at),
-        select: not is_nil(org.closed_at)
+        where: claim.node_id == ^node_id and is_nil(claim.ended_at),
+        select:
+          fragment("CASE WHEN ? IS NULL THEN NULL ELSE ? IS NOT NULL END", org.id, org.closed_at)
       )
     )
   end
@@ -456,18 +661,20 @@ defmodule Sixnet.Overlay.Nodes do
 
   This is what `Sixnet.Overlay.revoke_node/4` asks before it authorizes a
   revocation.
+
+  The organization's tenant must also have claimed the node, now or once. The
+  platform's gateway holds an address in every organization and is nobody's
+  there to revoke.
   """
   @spec revocable_in(Node.t(), Network.ref()) :: :ok | {:error, :node_not_in_organization}
   def revocable_in(%Node{id: node_id} = node, %{id: org_id} = organization) do
-    case granted_in(node, organization) do
-      :ok ->
-        :ok
+    placed? =
+      granted_in(node, organization) == :ok or
+        org_id in Enrollments.organization_ids_for_node(node_id)
 
-      {:error, :node_not_in_organization} ->
-        if org_id in Enrollments.organization_ids_for_node(node_id),
-          do: :ok,
-          else: {:error, :node_not_in_organization}
-    end
+    if placed? and NodeClaims.ever?(node_id, NodeClaims.tenant_of(org_id)),
+      do: :ok,
+      else: {:error, :node_not_in_organization}
   end
 
   @doc """
@@ -483,14 +690,7 @@ defmodule Sixnet.Overlay.Nodes do
   nothing in its way.
   """
   @spec active_for_machine(Ecto.UUID.t()) :: [Node.t()]
-  def active_for_machine(machine_id) do
-    Repo.all(
-      from(node in Node,
-        where: node.machine_id == ^machine_id and node.status == :active,
-        order_by: [asc: node.inserted_at, asc: node.id]
-      )
-    )
-  end
+  def active_for_machine(machine_id), do: NodeClaims.active_nodes(:machine_id, machine_id)
 
   @doc """
   The person's nodes that are still on the network — `status: :active`.
@@ -501,14 +701,7 @@ defmodule Sixnet.Overlay.Nodes do
   is.
   """
   @spec active_for_user(Ecto.UUID.t()) :: [Node.t()]
-  def active_for_user(user_id) do
-    Repo.all(
-      from(node in Node,
-        where: node.user_id == ^user_id and node.status == :active,
-        order_by: [asc: node.inserted_at, asc: node.id]
-      )
-    )
-  end
+  def active_for_user(user_id), do: NodeClaims.active_nodes(:user_id, user_id)
 
   @doc """
   The sprite name of a case node's runtime, or `nil`.
@@ -551,19 +744,22 @@ defmodule Sixnet.Overlay.Nodes do
   # its own stream is what carries the `head_node_id` its World is keyed by
   # and the revocation that ends it, and every cascade a revocation sets off
   # queues its own from the stream it lands on.
-  defp append(actor, node_id, events) do
+  #
+  # `told` is the tenant to announce it to. What one tenant does about its own
+  # claim is not news to another; everything else is, to all of them.
+  defp append(actor, node_id, events, told \\ :every_tenant) do
     AfterCommit.transact(fn ->
       with {:ok, _appended, node} <-
              Ledger.append_now_projected(Repo, NodeEvent.ledger_spec(), node_id, actor, events),
            {:ok, _renders} <- RenderWorker.enqueue([node_id]) do
-        ResourceChanges.node_changed(node_id)
+        ResourceChanges.node_changed(node_id, told)
         {:ok, node}
       end
     end)
   end
 
   @doc false
-  # The projection AND the rebuild. Folds the whole stream and writes the four
+  # The projection AND the rebuild. Folds the whole stream and writes the five
   # tables it describes, so a projection row is always a cache of its stream
   # and never an independent opinion.
   @spec project(Ecto.Repo.t(), Ecto.UUID.t()) :: {:ok, Node.t()} | {:error, term()}
@@ -576,6 +772,7 @@ defmodule Sixnet.Overlay.Nodes do
     with {:ok, node} <- upsert_node(repo, node_id, state),
          :ok <- replace_keys(repo, node_id, state.keys),
          :ok <- replace_tokens(repo, node_id, state.runtime_tokens),
+         :ok <- replace_claims(repo, node_id, state.claims),
          :ok <- DerpRevocations.project(repo, node_id, state.keys) do
       {:ok, node}
     end
@@ -617,6 +814,32 @@ defmodule Sixnet.Overlay.Nodes do
       |> repo.insert()
       |> case do
         {:ok, _key} -> {:cont, :ok}
+        {:error, changeset} -> {:halt, {:error, changeset}}
+      end
+    end)
+  end
+
+  # Reconciled by id, as tokens are below and for the same reason. Ended ones
+  # first: the index allows one live claim per tenant, and a claim that ended
+  # frees the place the next one takes.
+  defp replace_claims(repo, node_id, claims) do
+    named = Enum.map(claims, & &1.id)
+
+    repo.delete_all(
+      from(claim in NodeClaim, where: claim.node_id == ^node_id and claim.id not in ^named)
+    )
+
+    claims
+    |> Enum.sort_by(&is_nil(&1.ended_at))
+    |> Enum.reduce_while(:ok, fn claim, :ok ->
+      %NodeClaim{}
+      |> NodeClaim.changeset(Map.put(claim, :node_id, node_id))
+      |> repo.insert(
+        on_conflict: {:replace_all_except, [:id, :inserted_at]},
+        conflict_target: :id
+      )
+      |> case do
+        {:ok, _claim} -> {:cont, :ok}
         {:error, changeset} -> {:halt, {:error, changeset}}
       end
     end)

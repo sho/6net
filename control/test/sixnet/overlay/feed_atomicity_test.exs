@@ -15,6 +15,7 @@ defmodule Sixnet.Overlay.FeedAtomicityTest do
   alias Sixnet.Overlay.ReachRefusalSweeper
   alias Sixnet.Overlay.Traffic.Bucket
   alias Sixnet.Overlay.Traffic.Store
+  alias Sixnet.Subjects.Subject
   alias Sixnet.Tenants
 
   setup do
@@ -25,6 +26,8 @@ defmodule Sixnet.Overlay.FeedAtomicityTest do
     Repo.update_all(from(n in Network, where: n.id == ^scope.network_id),
       set: [tenant_id: tenant.id]
     )
+
+    Repo.update_all(from(s in Subject, where: s.id == ^scope.id), set: [tenant_id: tenant.id])
 
     {mac, mac_grant} = user_node_fixture(scope, name: "mac")
     {ryzen, ryzen_grant} = user_node_fixture(scope, name: "ryzen")

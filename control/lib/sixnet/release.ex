@@ -32,6 +32,11 @@ defmodule Sixnet.Release do
   included. Without it there is no limit:
 
       bin/sixnet eval 'Sixnet.Release.create_tenant("name", max_networks: 20_000)'
+
+  `login_origin:` is where its people sign in. Without it that is the
+  installation's `LOGIN_ORIGIN`:
+
+      bin/sixnet eval 'Sixnet.Release.create_tenant("name", login_origin: "https://login.example")'
   """
   def create_tenant(name, opts \\ []) do
     case with_repo(fn -> Tenants.create(name, opts) end) do
@@ -50,15 +55,7 @@ defmodule Sixnet.Release do
       bin/sixnet eval 'Sixnet.Release.set_max_networks("<tenant id>", 20_000)'
   """
   def set_max_networks(tenant_id, max) do
-    with_repo(fn ->
-      with {:ok, id} <- Ecto.UUID.cast(tenant_id),
-           %Tenant{} = tenant <- Repo.get(Tenant, id) do
-        Tenants.set_max_networks(tenant, max)
-      else
-        _none -> raise "There is no tenant #{inspect(tenant_id)}."
-      end
-    end)
-    |> case do
+    case with_tenant(tenant_id, &Tenants.set_max_networks(&1, max)) do
       {:ok, tenant} ->
         IO.puts(
           "tenant #{tenant.id} (#{tenant.name}) max_networks #{tenant.max_networks || "none"}"
@@ -67,6 +64,39 @@ defmodule Sixnet.Release do
       {:error, changeset} ->
         raise "The limit was not changed: #{inspect(changeset.errors)}"
     end
+  end
+
+  @doc """
+  Changes where a tenant's people sign in. `nil` is the installation's
+  `LOGIN_ORIGIN`:
+
+      bin/sixnet eval 'Sixnet.Release.set_login_origin("<tenant id>", "https://login.example")'
+
+  Set it before the tenant's first device enrols: a device that has been given
+  one address refuses a config that names another.
+  """
+  def set_login_origin(tenant_id, origin) do
+    case with_tenant(tenant_id, &Tenants.set_login_origin(&1, origin)) do
+      {:ok, tenant} ->
+        IO.puts(
+          "tenant #{tenant.id} (#{tenant.name}) login_origin " <>
+            (tenant.login_origin || "the installation's")
+        )
+
+      {:error, changeset} ->
+        raise "The login origin was not changed: #{inspect(changeset.errors)}"
+    end
+  end
+
+  defp with_tenant(tenant_id, fun) do
+    with_repo(fn ->
+      with {:ok, id} <- Ecto.UUID.cast(tenant_id),
+           %Tenant{} = tenant <- Repo.get(Tenant, id) do
+        fun.(tenant)
+      else
+        _none -> raise "There is no tenant #{inspect(tenant_id)}."
+      end
+    end)
   end
 
   @doc """

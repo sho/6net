@@ -33,6 +33,7 @@ defmodule Sixnet.Overlay.Refusals do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OwnerReach
@@ -517,15 +518,15 @@ defmodule Sixnet.Overlay.Refusals do
     end
   end
 
-  defp owners(%ReachRefusal{source_node_id: source, destination_node_id: destination}) do
-    owner =
-      Map.new(
-        Repo.all(
-          from(n in Node, where: n.id in ^[source, destination], select: {n.id, n.user_id})
-        )
-      )
+  defp owners(%ReachRefusal{
+         organization_id: org_id,
+         source_node_id: source,
+         destination_node_id: destination
+       }) do
+    nodes = NodeClaims.nodes_in([source, destination], org_id)
+    owner = fn id -> nodes[id] && nodes[id].user_id end
 
-    %{source_owner_id: owner[source], destination_owner_id: owner[destination]}
+    %{source_owner_id: owner.(source), destination_owner_id: owner.(destination)}
   end
 
   # Rows grouped into edges, in SQL: totals per edge, and the latest row of
@@ -613,6 +614,7 @@ defmodule Sixnet.Overlay.Refusals do
       preload: [:organization, node: node]
     )
     |> Repo.all()
+    |> NodeClaims.with_nodes_seen(org_id)
     |> Map.new(&{&1.node_id, &1})
   end
 

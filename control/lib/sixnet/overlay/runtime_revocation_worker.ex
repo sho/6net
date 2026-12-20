@@ -15,8 +15,7 @@ defmodule Sixnet.Overlay.RuntimeRevocationWorker do
     ]
 
   require Logger
-  import Ecto.Query
-  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Revocation
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
@@ -41,7 +40,7 @@ defmodule Sixnet.Overlay.RuntimeRevocationWorker do
 
           {:error, reason} ->
             if job.attempt >= job.max_attempts do
-              ids = Repo.all(from(n in Node, where: n.case_runtime_id == ^id, select: n.id))
+              ids = Enum.map(NodeClaims.active_nodes(:case_runtime_id, id), & &1.id)
 
               Logger.error(
                 "Runtime revocation exhausted - runtime_id: #{id}, node_ids: #{Enum.join(ids, ",")}"

@@ -94,7 +94,6 @@ defmodule Sixnet.Overlay.Enrollment do
     |> validate_required([:organization_id, :nonce_hash, :state])
     |> unique_constraint(:preauth_key_id)
     |> unique_constraint(:nonce_hash)
-    |> unique_constraint(:node_id, name: :enrollments_one_per_node)
     # At most one LIVE enrollment per case runtime — `minting` or `issued`.
     # `Sixnet.Overlay.EnrollmentFlow.create_for_runtime/2` ends the previous
     # one before it mints; this is what makes that true under concurrency

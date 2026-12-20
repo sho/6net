@@ -88,6 +88,13 @@ defmodule Sixnet.Overlay do
   projection, so the removal row commits with the revoke and a render's
   foreign-key lock on the node cannot invert the order.
 
+  A transaction that needs the locks of several organizations takes them all
+  in one sorted pass and none after it, because one taken later may sort before
+  one it holds. A node may gain a place in another tenant's organization after
+  that pass, under that tenant's locks. What turns out to need a lock it does
+  not hold rolls back and starts again
+  (`Sixnet.Overlay.Nodes.with_fresh_orgs/1`).
+
   Desk service changes then take `desk_machine_node:<node_id>` before
   `desk_machine:<install_id>`, to serialize sibling install links across
   organizations. A Desk declaration takes the reach and egress org locks up
@@ -132,7 +139,7 @@ defmodule Sixnet.Overlay do
   So no node's lock is taken after it. A transaction that revokes several
   nodes locks every one of them before the first revoke: a machine's removal
   (`Sixnet.Accounts`) and a person's last membership ending
-  (`Sixnet.Overlay.UserGrants.reconcile_locked/1`). Otherwise the second
+  (`Sixnet.Overlay.UserGrants.reconcile_locked/2`). Otherwise the second
   node's lock would wait beneath this one, while a rotation of that node from
   head holds the node's lock and waits for this one.
   `Sixnet.Overlay.DerpLockOrderTest` pins it.
@@ -270,6 +277,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OwnerReach
@@ -352,13 +360,17 @@ defmodule Sixnet.Overlay do
   or the actor is deciding about a machine no tenant of theirs is carrying:
   `{:error, :node_not_in_organization}`.
 
-  **The effect is every organization at once, and that is deliberate.** One
-  admin, in one tenant, saying "this laptop was stolen" ends the node's place
-  in every organization it had one in — see `Sixnet.Overlay.Nodes.revoke/3`.
-  Revocation is a fact about the machine, not about a relationship, and a
-  half-revoked node is a node somebody can still reach.
+  **The effect is every organization of the tenant at once, and no other
+  tenant's.** Saying "this laptop was stolen" in one of a tenant's networks ends
+  the node's place in all of them: a half-revoked node is a node somebody can
+  still reach. But a device two tenants have is not one tenant's to take from
+  the other. So this ends the tenant's claim (`Sixnet.Overlay.Nodes.release/4`),
+  and the node itself is revoked only when no tenant has it any longer.
 
-  **The head is told by a durable job.** `Nodes.revoke/3` commits the
+  Answers the node as the tenant now has it, which is revoked either way.
+
+  **The head is told by a durable job**, when the node itself ends.
+  `Nodes.revoke/3` commits the
   revocation, removal event and `HeadRemovalWorker` job together. The worker
   deletes the node on the head without network I/O in the owner request.
 
@@ -377,7 +389,7 @@ defmodule Sixnet.Overlay do
   def revoke_node(actor, %Node{} = node, %Network{} = organization, reason) do
     with :ok <- manages(actor, organization),
          :ok <- Nodes.revocable_in(node, organization),
-         {:ok, revoked} <- Nodes.revoke(actor, node, reason) do
+         {:ok, revoked} <- Nodes.release(actor, node, organization.tenant_id, reason) do
       {:ok, revoked}
     end
   end
@@ -430,8 +442,10 @@ defmodule Sixnet.Overlay do
   @doc "The organizations `lock_user_organizations/2` would lock for these people, as one set: `Sixnet.Overlay.UserGrants.organization_ids_for_users/1`."
   defdelegate organization_ids_for_users(user_ids), to: UserGrants
 
-  @doc "Reconciles a person's grants for a caller that already holds their person lock: `Sixnet.Overlay.UserGrants.reconcile_locked/1`."
-  defdelegate reconcile_locked_user_grants(user), to: UserGrants, as: :reconcile_locked
+  @doc "Reconciles a person's grants for a caller that already holds their person lock and the organization locks `lock_user_organizations/2` answered: `Sixnet.Overlay.UserGrants.reconcile_locked/2`."
+  defdelegate reconcile_locked_user_grants(user, locked_org_ids),
+    to: UserGrants,
+    as: :reconcile_locked
 
   @doc "Removes a machine and everything it holds on the network: `Sixnet.Overlay.Roster.remove_machine/2`."
   defdelegate remove_machine(actor, machine), to: Sixnet.Overlay.Roster
@@ -441,6 +455,9 @@ defmodule Sixnet.Overlay do
 
   @doc "Ends a person's membership and the addresses it gave: `Sixnet.Overlay.Roster.end_membership/2`."
   defdelegate end_membership(user, network), to: Sixnet.Overlay.Roster
+
+  @doc "Ends every membership a person holds and marks them removed: `Sixnet.Overlay.Roster.remove_person/1`."
+  defdelegate remove_person(user), to: Sixnet.Overlay.Roster
 
   @doc "Closes a network: `Sixnet.Overlay.Roster.close_network/1`."
   defdelegate close_network(network), to: Sixnet.Overlay.Roster
@@ -459,12 +476,12 @@ defmodule Sixnet.Overlay do
 
   @doc """
   Revokes a node inside the caller's transaction, under the organization set
-  the caller has already locked: `Sixnet.Overlay.Nodes.revoke/4`. A scope's
+  the caller has already locked: `Sixnet.Overlay.Nodes.release/5`. A scope's
   own revoke, which authorizes and locks for itself, is `revoke_node/4`.
   """
-  defdelegate revoke_node_under_locks(actor, node, reason, locked_org_ids),
+  defdelegate release_node_under_locks(actor, node, tenant_id, reason, locked_org_ids),
     to: Nodes,
-    as: :revoke
+    as: :release
 
   @doc "Whether a node's control channel is refused because its organization is closed: `Sixnet.Overlay.Nodes.control_closed?/1`."
   defdelegate node_control_closed?(node), to: Nodes, as: :control_closed?
@@ -874,9 +891,10 @@ defmodule Sixnet.Overlay do
 
   @doc """
   A person revokes a node they own — a phone they lost, a laptop they sold —
-  in every organization it is granted in, with no admin in the loop. The
-  door's check is ownership read off the node row, as `declare_own_service/3`
-  reads it; a teammate of any role is told `not_your_machine`.
+  in every organization of their tenant it is granted in, with no admin in the
+  loop. The door's check is ownership read off their tenant's claim, as
+  `declare_own_service/3` reads it; a teammate of any role is told
+  `not_your_machine`.
   """
   @spec revoke_own_node(Actor.t(), Ecto.UUID.t(), String.t()) ::
           {:ok, Node.t()} | {:error, :unknown | :not_your_machine | term()}
@@ -884,8 +902,8 @@ defmodule Sixnet.Overlay do
       when is_binary(node_id) and is_binary(reason) do
     with {:ok, user} <- person(actor),
          %Node{} = node <- Repo.get(Node, node_id) || {:error, :unknown},
-         :ok <- owned_by(node, user),
-         {:ok, revoked} <- Nodes.revoke(actor, node, reason) do
+         :ok <- owned_by(NodeClaims.seen_by(node, user.tenant_id), user),
+         {:ok, revoked} <- Nodes.release(actor, node, user.tenant_id, reason) do
       {:ok, revoked}
     end
   end
@@ -915,12 +933,16 @@ defmodule Sixnet.Overlay do
 
   defp named_node(%Network{} = organization, node_ref) do
     case Inspection.resolve_endpoint(organization, node_ref) do
-      {:ok, grant} -> {:ok, Repo.preload(grant, :node)}
+      {:ok, grant} -> {:ok, seen(grant)}
       :not_found -> {:error, :node_not_found}
     end
   end
 
-  # The owner is the node row's own column. A machine's or a case runtime's
+  # The grant with its node as the grant's own organization has it.
+  defp seen(%NodeGrant{organization_id: org_id} = grant),
+    do: [Repo.preload(grant, :node)] |> NodeClaims.with_nodes_seen(org_id) |> hd()
+
+  # The owner is the tenant's claim on the node. A machine's or a case runtime's
   # node has no `user_id`, so it is nobody's "own" machine.
   defp owned_by(%Node{user_id: user_id}, %Subject{kind: "user", id: user_id}), do: :ok
   defp owned_by(%Node{}, _not_the_owner), do: {:error, :not_your_machine}
@@ -1674,6 +1696,15 @@ defmodule Sixnet.Overlay do
   defdelegate node_exchange(node, request), to: EnrollmentFlow, as: :exchange
 
   @doc """
+  Gives a device already on the network to the tenant whose enrolment it
+  brings. See `Sixnet.Overlay.EnrollmentFlow.attach/2`.
+
+  Authorized as `node_exchange/2` is, and by the node's credential besides: the
+  nonce is the tenant's agreement and the credential is the device's.
+  """
+  defdelegate attach_node(node, request), to: EnrollmentFlow, as: :attach
+
+  @doc """
   Resolves the overlay address a request came from to the live node it names.
 
   The first thing the overlay listener does, and the thing every later question
@@ -2053,7 +2084,7 @@ defmodule Sixnet.Overlay do
   defp replace_nodes(actor, nodes, organization, reason) do
     Enum.reduce_while(nodes, {:ok, []}, fn node, {:ok, revoked} ->
       with :ok <- Nodes.revocable_in(node, organization),
-           {:ok, node} <- Nodes.revoke(actor, node, reason) do
+           {:ok, node} <- Nodes.release(actor, node, organization.tenant_id, reason) do
         {:cont, {:ok, revoked ++ [node.id]}}
       else
         {:error, reason} -> {:halt, {:error, reason}}
@@ -2066,7 +2097,12 @@ defmodule Sixnet.Overlay do
     |> Enum.reduce_while({:ok, []}, fn node, {:ok, revoked} ->
       with :ok <- Nodes.revocable_in(node, organization),
            {:ok, node} <-
-             Nodes.revoke(actor, node, "replaced by another install of a shared machine") do
+             Nodes.release(
+               actor,
+               node,
+               organization.tenant_id,
+               "replaced by another install of a shared machine"
+             ) do
         {:cont, {:ok, revoked ++ [node.id]}}
       else
         {:error, reason} -> {:halt, {:error, reason}}
@@ -2170,7 +2206,8 @@ defmodule Sixnet.Overlay do
     nodes = Nodes.active_for_machine(machine_id)
 
     with :ok <- revocable(nodes, organization),
-         {:ok, revoked} <- Nodes.revoke_together(actor, nodes, reason) do
+         {:ok, revoked} <-
+           Nodes.release_together(actor, nodes, organization.tenant_id, reason) do
       {:ok, Enum.map(revoked, & &1.id)}
     end
   end

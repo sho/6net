@@ -57,6 +57,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
@@ -155,6 +156,7 @@ defmodule Sixnet.Overlay.Services do
     |> order_by([service], desc: service.inserted_at)
     |> preload(:node)
     |> Repo.all()
+    |> NodeClaims.with_nodes_seen(org_id)
   end
 
   @doc """
@@ -188,6 +190,7 @@ defmodule Sixnet.Overlay.Services do
     |> where([service], service.kind == :vmrunner and service.status == :declared)
     |> preload(:node)
     |> Repo.all()
+    |> NodeClaims.with_nodes_seen(org_id)
     |> Map.new(fn service ->
       {service.id,
        %{
@@ -252,8 +255,8 @@ defmodule Sixnet.Overlay.Services do
 
   # What `declare/3` and a re-entry both ask of the node, read fresh: that it is
   # still there, and that its owner may declare this kind at all, here.
-  defp declarable(%Node{id: node_id}, %{kind: kind} = attrs) do
-    with {:ok, node} <- active_node(node_id),
+  defp declarable(%Node{id: node_id}, %{kind: kind, organization_id: org_id} = attrs) do
+    with {:ok, node} <- active_node(node_id, org_id),
          :ok <- allowed_kind(node, kind),
          :ok <- platform_owned_gateway(node, kind),
          :ok <- registered_runner(node, attrs) do
@@ -542,15 +545,8 @@ defmodule Sixnet.Overlay.Services do
   def on_network?(%Subject{kind: "machine", id: machine_id}),
     do: not is_nil(machine_node(machine_id))
 
-  defp machine_node(machine_id) do
-    Repo.one(
-      from(node in Node,
-        where: node.machine_id == ^machine_id and node.status == :active,
-        order_by: [asc: node.inserted_at, asc: node.id],
-        limit: 1
-      )
-    )
-  end
+  defp machine_node(machine_id),
+    do: :machine_id |> NodeClaims.active_nodes(machine_id) |> List.first()
 
   defp declared_kind(%NodeService{kind: kind}, kind), do: :ok
   defp declared_kind(%NodeService{kind: held}, _kind), do: {:error, {:port_taken, %{kind: held}}}
@@ -629,10 +625,13 @@ defmodule Sixnet.Overlay.Services do
   def declare_advertised(%Node{}, []), do: {:ok, []}
 
   def declare_advertised(%Node{} = node, advertised) when is_list(advertised) do
-    with {:ok, node} <- active_node(node.id),
-         {:ok, declarations} <- parse_advertised(node, advertised),
-         {:ok, organization_ids} <- declaring_organizations(node) do
-      declare_into_each(node, organization_ids, declarations)
+    with %Node{status: :active} = node <- Repo.get!(Node, node.id),
+         {:ok, places} <- declaring_places(node),
+         {:ok, declarations} <- parse_advertised(places, advertised) do
+      declare_into_each(node, declarations)
+    else
+      %Node{} -> {:error, :node_not_active}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -657,12 +656,8 @@ defmodule Sixnet.Overlay.Services do
   # its own stream and a fresh port is read and inserted under the org lock,
   # so two beats never race to the unique index. Only a genuinely
   # different projection error surfaces, so a partial batch is never a raise.
-  defp declare_into_each(%Node{} = node, organization_ids, declarations) do
-    for(
-      organization_id <- organization_ids,
-      declaration <- declarations,
-      do: {organization_id, declaration}
-    )
+  defp declare_into_each(%Node{} = node, declarations) do
+    declarations
     |> Enum.reduce_while({:ok, []}, fn {organization_id, declaration}, {:ok, acc} ->
       case ensure_declared(node, organization_id, declaration) do
         {:ok, service} -> {:cont, {:ok, acc ++ [service]}}
@@ -678,22 +673,29 @@ defmodule Sixnet.Overlay.Services do
   # with the platform's authority, and a node that could declare itself the
   # gateway from a heartbeat is the "compromised node promotes itself into the
   # org's exit" this two-phase split exists to prevent.
-  defp parse_advertised(%Node{} = node, advertised) do
+  #
+  # The owner is each organization's own (`Sixnet.Overlay.NodeClaims`). A
+  # device that is one tenant's server and another's laptop advertises one set,
+  # so a kind goes where its owner may declare it, and is refused only where no
+  # owner of the device may.
+  defp parse_advertised(places, advertised) do
     Enum.reduce_while(advertised, {:ok, []}, fn entry, {:ok, acc} ->
       raw_kind = Map.fetch!(entry, :kind)
 
-      case declarable_kind(node, raw_kind) do
-        {:ok, kind} ->
-          declaration = %{
-            kind: kind,
-            port: Map.fetch!(entry, :port),
-            destination: Map.get(entry, :destination)
-          }
+      admitted =
+        for {organization_id, node} <- places,
+            {:ok, kind} <- [declarable_kind(node, raw_kind)] do
+          {organization_id,
+           %{
+             kind: kind,
+             port: Map.fetch!(entry, :port),
+             destination: Map.get(entry, :destination)
+           }}
+        end
 
-          {:cont, {:ok, acc ++ [declaration]}}
-
-        :refused ->
-          {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
+      case admitted do
+        [] -> {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
+        admitted -> {:cont, {:ok, acc ++ admitted}}
       end
     end)
   end
@@ -725,8 +727,10 @@ defmodule Sixnet.Overlay.Services do
     do: @machine_kinds -- [:gateway, :ssh, :desk, :vmrunner]
 
   defp self_declarable(%Node{user_id: id}) when not is_nil(id), do: @user_self_declarable
+  defp self_declarable(%Node{}), do: []
 
-  defp declaring_organizations(%Node{} = node) do
+  # Each organization the node has a live grant in, with the node as it is there.
+  defp declaring_places(%Node{} = node) do
     NodeGrant
     |> where([grant], grant.node_id == ^node.id)
     |> where([grant], grant.status == :active)
@@ -734,7 +738,7 @@ defmodule Sixnet.Overlay.Services do
     |> Repo.all()
     |> case do
       [] -> {:error, :node_not_granted}
-      organization_ids -> {:ok, organization_ids}
+      organization_ids -> {:ok, Enum.map(organization_ids, &{&1, NodeClaims.seen_in(node, &1)})}
     end
   end
 
@@ -849,7 +853,7 @@ defmodule Sixnet.Overlay.Services do
 
     AfterCommit.transact(fn ->
       with {:ok, standing} <- approvable(service_id),
-           {:ok, node} <- active_node(node_id),
+           {:ok, node} <- active_node(node_id, org_id),
            :ok <- registered_runner(node, standing),
            {:ok, appended, approved} <-
              append_projected(actor, service_id, org_id, [
@@ -892,10 +896,11 @@ defmodule Sixnet.Overlay.Services do
     end
   end
 
-  # Likewise read fresh. Revocation is terminal in every organization at once,
-  # so "is this node still there" has exactly one answer and it is the row's.
-  defp active_node(node_id) do
-    case Repo.get!(Node, node_id) do
+  # Likewise read fresh, and as the organization has it: the owner whose kinds
+  # count is the one its tenant has, and a node the tenant let go of is as gone
+  # from here as a revoked one.
+  defp active_node(node_id, org_id) do
+    case Node |> Repo.get!(node_id) |> NodeClaims.seen_in(org_id) do
       %Node{status: :active} = node -> {:ok, node}
       %Node{} -> {:error, :node_not_active}
     end
@@ -1006,9 +1011,9 @@ defmodule Sixnet.Overlay.Services do
     end)
   end
 
-  # Which kinds this node's owner may declare. A node is owned by exactly one
-  # machine, user or case runtime — `nodes_exactly_one_owner` is the CHECK that
-  # says so — and each owner publishes a different kind of thing.
+  # Which kinds this node's owner may declare. In one organization a node is
+  # owned by exactly one machine, user or case runtime, and each owner publishes
+  # a different kind of thing.
   defp allowed_kind(%Node{case_runtime_id: run_id} = node, kind) when not is_nil(run_id),
     do: allowed_kind(node, kind, @case_runtime_kinds)
 
@@ -1017,6 +1022,8 @@ defmodule Sixnet.Overlay.Services do
 
   defp allowed_kind(%Node{user_id: user_id} = node, kind) when not is_nil(user_id),
     do: allowed_kind(node, kind, @user_kinds)
+
+  defp allowed_kind(%Node{}, _kind), do: {:error, :kind_not_allowed_for_owner}
 
   defp allowed_kind(_node, kind, allowed) do
     if kind in allowed, do: :ok, else: {:error, :kind_not_allowed_for_owner}

@@ -12,6 +12,7 @@ defmodule Sixnet.Overlay.ResourceChanges do
   """
 
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.AfterCommit
   alias Sixnet.Events
   alias Sixnet.Events.Feed
@@ -53,10 +54,16 @@ defmodule Sixnet.Overlay.ResourceChanges do
     )
   end
 
-  @doc "Announces a node change to every organization holding an active grant."
-  @spec node_changed(Ecto.UUID.t()) :: :ok
-  def node_changed(node_id) do
-    node_id |> Grants.active_organization_ids() |> Enum.each(&announce(&1, "nodes", node_id))
+  @doc """
+  Announces a node change to every organization holding an active grant, or to
+  those of one tenant for a change that is only that tenant's.
+  """
+  @spec node_changed(Ecto.UUID.t(), :every_tenant | NodeClaims.tenant_id()) :: :ok
+  def node_changed(node_id, told \\ :every_tenant) do
+    node_id
+    |> Grants.active_organization_ids()
+    |> Enum.filter(&(told == :every_tenant or NodeClaims.tenant_of(&1) == told))
+    |> Enum.each(&announce(&1, "nodes", node_id))
   end
 
   @doc """

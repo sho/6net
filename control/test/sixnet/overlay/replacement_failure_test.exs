@@ -19,6 +19,7 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
   alias Sixnet.Overlay.Connections
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
@@ -39,7 +40,8 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
       machine: machine,
       first: first,
       second: second,
-      actor: Actor.system(:test, network_id: network)
+      actor: Actor.system(:test, network_id: network),
+      tenant_id: NodeClaims.tenant_of(network)
     }
   end
 
@@ -173,7 +175,10 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
   describe "a node's connection is told of its revocation" do
     test "only when every node's commits", ctx do
       refuse_revoking(ctx.second, :handled)
-      assert {:error, %Ecto.Changeset{}} = Nodes.revoke_together(ctx.actor, nodes(ctx), "test")
+
+      assert {:error, %Ecto.Changeset{}} =
+               Nodes.release_together(ctx.actor, nodes(ctx), ctx.tenant_id, "test")
+
       assert {status(ctx.first), status(ctx.second)} == {:active, :active}
       refute_received {:node_connection, :credential_revoked}
 
@@ -181,14 +186,17 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
       refuse_revoking(ctx.second, :raised)
 
       assert_raise Postgrex.Error, ~r/database is broken/, fn ->
-        Nodes.revoke_together(ctx.actor, nodes(ctx), "test")
+        Nodes.release_together(ctx.actor, nodes(ctx), ctx.tenant_id, "test")
       end
 
       assert {status(ctx.first), status(ctx.second)} == {:active, :active}
       refute_received {:node_connection, :credential_revoked}
 
       allow_revoking()
-      assert {:ok, [_first, _second]} = Nodes.revoke_together(ctx.actor, nodes(ctx), "test")
+
+      assert {:ok, [_first, _second]} =
+               Nodes.release_together(ctx.actor, nodes(ctx), ctx.tenant_id, "test")
+
       assert_received {:node_connection, :credential_revoked}
       assert_received {:node_connection, :credential_revoked}
       refute_received {:node_connection, :credential_revoked}

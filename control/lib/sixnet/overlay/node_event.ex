@@ -2,8 +2,8 @@ defmodule Sixnet.Overlay.NodeEvent do
   @moduledoc """
   Everything that has happened to one node, append-only.
 
-  Writes every column of `nodes`, `node_keys` and `runtime_tokens` — three
-  tables, one aggregate, one stream (design §3).
+  Writes every column of `nodes`, `node_keys`, `runtime_tokens` and
+  `node_claims` — four tables, one aggregate, one stream (design §3).
 
   **Presence is not a fact.** `last_seen_at`, the current endpoint and the
   direct/relayed state live in the ephemeral `node_presence` row, never here: a
@@ -50,9 +50,13 @@ defmodule Sixnet.Overlay.NodeEvent do
   alias Sixnet.Overlay.Nodes
 
   @kinds ~w(enrolled credential_issued token_issued renamed key_rotated
-            key_expired updated update_failed revoked)
+            key_expired updated update_failed revoked claimed claim_ended)
 
-  @doc "Every valid event kind — master plan §2.6, exact."
+  @doc """
+  Every valid event kind: master plan §2.6, and the two that say whose the
+  node is. `claimed` gives a tenant's person, machine or runtime the node, and
+  `claim_ended` takes it back. `revoked` ends every claim with the node.
+  """
   def kinds, do: @kinds
 
   @doc """

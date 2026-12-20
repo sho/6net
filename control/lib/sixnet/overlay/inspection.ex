@@ -24,6 +24,8 @@ defmodule Sixnet.Overlay.Inspection do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Change
@@ -56,6 +58,7 @@ defmodule Sixnet.Overlay.Inspection do
       |> where([grant], grant.organization_id == ^org.id and grant.status == :active)
       |> preload([:node, :organization])
       |> Repo.all()
+      |> NodeClaims.with_nodes_seen(org.id)
 
     machine_entries(org, grants)
   end
@@ -97,6 +100,7 @@ defmodule Sixnet.Overlay.Inspection do
       |> where([grant], grant.organization_id == ^org.id)
       |> preload([:node, :organization])
       |> Repo.all()
+      |> NodeClaims.with_nodes_seen(org.id)
 
     services = Repo.all(from(service in NodeService, where: service.organization_id == ^org.id))
     reaches = Repo.all(from(reach in ReachGrant, where: reach.organization_id == ^org.id))
@@ -282,6 +286,7 @@ defmodule Sixnet.Overlay.Inspection do
       |> where([service], service.organization_id == ^org.id)
       |> preload(:node)
       |> Repo.all()
+      |> NodeClaims.with_nodes_seen(org.id)
 
     org_egress = EgressSelection.get(org.id)
     approved_at = approved_at_by_service(org.id)
@@ -371,7 +376,7 @@ defmodule Sixnet.Overlay.Inspection do
 
   defp row_builder(org, reach_grants) do
     grants_by_node = grants_by_node(org.id)
-    nodes_by_id = load_by_id(Node, referenced_node_ids(reach_grants))
+    nodes_by_id = reach_grants |> referenced_node_ids() |> NodeClaims.nodes_in(org.id)
     causations = causations_by_grant(org.id, Enum.map(reach_grants, & &1.id))
     &reach_row(&1, grants_by_node, nodes_by_id, causations)
   end
@@ -729,10 +734,11 @@ defmodule Sixnet.Overlay.Inspection do
 
     events =
       base
+      |> told_to(org.id)
       |> scope_recent(q_opts)
       |> Repo.all()
 
-    names = node_names(Enum.map(events, & &1.node_id))
+    names = events |> Enum.map(& &1.node_id) |> NodeClaims.names_in(org.id)
 
     Enum.map(events, fn event ->
       entry(:node_events, event, %{
@@ -866,14 +872,33 @@ defmodule Sixnet.Overlay.Inspection do
 
   defp maybe_before(query, _before), do: query
 
-  defp node_names([]), do: %{}
+  # A node's stream is every tenant's that has had it. One tenant is told what
+  # happened while it had the node, and nothing of another's claim. The
+  # platform's own nodes are everyone's to see.
+  defp told_to(events, org_id) do
+    tenant_id = NodeClaims.tenant_of(org_id)
+    platform = Network.platform_id()
 
-  defp node_names(node_ids) do
-    Node
-    |> where([node], node.id in ^Enum.uniq(node_ids))
-    |> select([node], {node.id, node.name})
-    |> Repo.all()
-    |> Map.new()
+    theirs =
+      from(claim in NodeClaim,
+        left_join: machine in Subject,
+        on: machine.id == claim.machine_id,
+        where: claim.node_id == parent_as(:event).node_id,
+        where:
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id)) or
+            machine.organization_id == ^platform,
+        where: parent_as(:event).occurred_at >= claim.claimed_at,
+        where: is_nil(claim.ended_at) or parent_as(:event).occurred_at <= claim.ended_at
+      )
+
+    others =
+      from(claim in NodeClaim,
+        where: claim.node_id == parent_as(:event).node_id,
+        where: fragment("?->>'claim_id' = ?::text", parent_as(:event).payload, claim.id),
+        where: fragment("? IS DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id))
+      )
+
+    from(event in events, as: :event, where: exists(theirs) and not exists(others))
   end
 
   @default_changes_limit 100
@@ -1027,6 +1052,8 @@ defmodule Sixnet.Overlay.Inspection do
        when not is_nil(id) do
     %{kind: :case_runtime, id: id, name: owner_name(Map.get(runtimes, id), :label)}
   end
+
+  defp owner_of(_unclaimed, _machines, _users, _runtimes), do: %{kind: nil, id: nil, name: nil}
 
   defp owner_name(nil, _field), do: nil
   defp owner_name(record, field), do: Map.get(record, field)

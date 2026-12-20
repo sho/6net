@@ -55,4 +55,36 @@ defmodule Sixnet.ReleaseTest do
       assert Repo.reload!(tenant).max_networks == 5
     end
   end
+
+  describe "set_login_origin/2" do
+    test "sets and removes it, and says which it is" do
+      assert %{login_origin: "https://a.example"} =
+               tenant =
+               created(fn ->
+                 Release.create_tenant("acme", login_origin: "https://a.example")
+               end)
+
+      for {origin, printed} <- [
+            {"https://b.example", "login_origin https://b.example"},
+            {nil, "login_origin the installation's"}
+          ] do
+        assert capture_io(fn -> Release.set_login_origin(tenant.id, origin) end) =~ printed
+        assert Repo.reload!(tenant).login_origin == origin
+      end
+    end
+
+    test "raises, so the command fails, for no such tenant or no such address" do
+      {:ok, tenant, _credential} = Tenants.create("acme")
+
+      assert_raise RuntimeError, ~r/no tenant/, fn ->
+        Release.set_login_origin(Ecto.UUID.generate(), "https://a.example")
+      end
+
+      assert_raise RuntimeError, ~r/not changed/, fn ->
+        Release.set_login_origin(tenant.id, "http://a.example")
+      end
+
+      assert Repo.reload!(tenant).login_origin == nil
+    end
+  end
 end

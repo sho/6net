@@ -17,6 +17,7 @@ defmodule Sixnet.Overlay.Traffic do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Traffic.Attribution
   alias Sixnet.Overlay.Traffic.Coverage
@@ -173,7 +174,7 @@ defmodule Sixnet.Overlay.Traffic do
          window: window.name,
          machine: machine_of(subject),
          peer: peer_of(subject),
-         top_peers: named(summary.top_peers)
+         top_peers: named(summary.top_peers, org.id)
        })}
     end
   end
@@ -324,12 +325,10 @@ defmodule Sixnet.Overlay.Traffic do
 
   defp finish(frame), do: frame.start + frame.bins * frame.bin_seconds
 
-  defp named(peers) do
+  defp named(peers, org_id) do
     ids = for %{key: key} <- peers, not String.starts_with?(key, "address:"), do: key
 
-    names =
-      Repo.all(from(node in Node, where: node.id in ^ids, select: {node.id, node.name}))
-      |> Map.new()
+    names = NodeClaims.names_in(ids, org_id)
 
     Enum.map(peers, fn peer ->
       case peer.key do

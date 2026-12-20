@@ -57,6 +57,7 @@ fi
 
 control_port="$(free_port)"
 head_port="$(free_port)"
+node_port="$(free_port)"
 
 export DATABASE_URL="ecto://$PGUSER:$PGPASSWORD@$PGHOST/$db"
 export SECRET_KEY_BASE="$(secret 64)"
@@ -70,6 +71,10 @@ export PHX_HOST="localhost"
 export LOGIN_ORIGIN="http://localhost"
 export PORT="$control_port"
 export RELEASE_DISTRIBUTION=none
+# The listener devices reach through the gateway, for a device stand-in here.
+export OVERLAY_ENABLED=true
+export OVERLAY_BIND_IP=127.0.0.1
+export OVERLAY_PORT="$node_port"
 
 psql -q -d postgres -c "CREATE DATABASE $db" >/dev/null
 "$release/bin/migrate" >/dev/null
@@ -101,11 +106,13 @@ tenant() {
 }
 
 export E2E_CONTROL_URL="http://127.0.0.1:$control_port"
+export E2E_NODE_URL="http://127.0.0.1:$node_port"
+export E2E_INGRESS_SECRET="$OVERLAY_INGRESS_SECRET"
 export E2E_HEAD_PORT="$head_port"
 export E2E_HEAD_SECRET="$OVERLAY_HEAD_SHARED_SECRET"
 export E2E_CONTROL_COMMAND="$work/control"
 export E2E_GATEWAY_FILE="$work/gateway.env"
-export E2E_ONE_CREDENTIAL="$(tenant 'Sixnet.Release.create_tenant("one")')"
+export E2E_ONE_CREDENTIAL="$(tenant 'Sixnet.Release.create_tenant("one", login_origin: "https://one.example")')"
 export E2E_NATIVE_CREDENTIAL="$(tenant 'Sixnet.Release.create_tenant("native", max_networks: 100)')"
 [ -n "$E2E_ONE_CREDENTIAL" ] && [ -n "$E2E_NATIVE_CREDENTIAL" ]
 

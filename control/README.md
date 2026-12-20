@@ -62,7 +62,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address` |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
-| `LOGIN_ORIGIN` | Where a node is sent to sign in |
+| `LOGIN_ORIGIN` | Where a node is sent to sign in, unless its tenant has an address of its own |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
 ## The gateway
@@ -124,6 +124,18 @@ make, closed ones included. A tenant made without it has no limit.
 The last one removes the limit. A change counts from the next call. A limit
 below what the tenant has made stops it making more and takes none away.
 
+A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
+`login_origin`: https, or http on this machine.
+
+    bin/sixnet eval 'Sixnet.Release.create_tenant("name", login_origin: "https://login.example")'
+    bin/sixnet eval 'Sixnet.Release.set_login_origin("<tenant id>", "https://login.example")'
+    bin/sixnet eval 'Sixnet.Release.set_login_origin("<tenant id>", nil)'
+
+The last one goes back to `LOGIN_ORIGIN`. Set it before the tenant's first
+device enrols. A device keeps the first address it is given and refuses a
+config that names another, so changing it later stops the tenant's devices
+taking updates.
+
 Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
 `x-sixnet-actor-display`.
@@ -144,7 +156,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
 | `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
-| `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network it is in. The platform's gateway is listed too and cannot be revoked |
+| `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
 
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
@@ -182,6 +194,45 @@ How a network is doing, under the same path:
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 
+### One device, two tenants
+
+A person may use one device with two tenants. It has one key and one node id,
+and an address in each network of each tenant it is in. Either tenant may have
+enrolled it first.
+
+1. The second tenant mints join material for its own person or machine, as for
+   a new device.
+2. The device sends the `enrollment_id` and `nonce` from it to
+   `POST /overlay/enroll/attach` on the node listener, through the gateway,
+   with its own node credential. It does not register with the head again, and
+   the unused `preauth_key` is withdrawn.
+
+The answer is 200 with the `node_id` and the `network_id` it joined. If it is
+lost, send the same call again. Otherwise the answer is an `error`:
+
+| Status | `error` | Why |
+|---|---|---|
+| 401 | | The credential is not this device's, or the device is revoked |
+| 403 | `refused` | The nonce is wrong, or the enrolment is spent, expired or ended. Or it is for a runtime or a computer, or the device is one |
+| 403 | `compromised` | Another device has used this enrolment |
+| 409 | `already_claimed` | The tenant has this device already. Revoke it there first |
+| 409 | `organization_closed` | The network is closed |
+| 422 | `invalid_request` | The body is not an `enrollment_id` and a `nonce` |
+
+Each tenant sees the device as its own, with its own owner and name for it, and
+nothing that says another has it. That covers every call above, `world`
+included.
+
+Revoking the device, removing its person or machine, or ending their last
+membership takes it out of that tenant's networks only. When no tenant has it
+any longer, the node is revoked. A device that revokes itself leaves them all.
+
+The device sends its traffic through the gateway and the exit of the tenant
+that has had it longest. The `origin` in its config is where the tenant that
+enrolled it signs people in. Once a second tenant has had it, each entry in
+`grants` has an `origin` too, its own network's, and the first is left out when
+the enrolling tenant no longer has the device.
+
 ### Sending a call again
 
 Every call that changes something takes an `Idempotency-Key` of up to 255
@@ -195,6 +246,10 @@ days.
   lasts up to five minutes, and the call then runs again.
 - A call that was refused does not spend its key. Nothing it began is left
   open, so it can be sent again with the same key.
+- 503 `retry` means what the call was about changed while it ran: ending a
+  membership, removing a person or a machine, or closing or reopening a network
+  may meet a device being attached to another tenant. Nothing was changed. Send
+  it again.
 
 ### Events
 

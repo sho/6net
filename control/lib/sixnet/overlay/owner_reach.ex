@@ -46,6 +46,7 @@ defmodule Sixnet.Overlay.OwnerReach do
 
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
@@ -137,15 +138,21 @@ defmodule Sixnet.Overlay.OwnerReach do
   defp siblings_of_host(%NodeService{}), do: []
 
   defp siblings_query(%NodeService{} = service) do
+    owned = NodeClaims.live_in(service.organization_id)
+
     from(host in Node,
+      join: host_claim in subquery(owned),
+      on: host_claim.node_id == host.id,
       join: host_grant in NodeGrant,
       on: host_grant.node_id == host.id,
+      join: grantee_claim in subquery(owned),
+      on: grantee_claim.user_id == host_claim.user_id and grantee_claim.node_id != host.id,
       join: grantee in Node,
-      on: grantee.user_id == host.user_id and grantee.id != host.id,
+      on: grantee.id == grantee_claim.node_id,
       join: grantee_grant in NodeGrant,
       on: grantee_grant.node_id == grantee.id,
       where: host.id == ^service.node_id,
-      where: not is_nil(host.user_id),
+      where: not is_nil(host_claim.user_id),
       where: host.status == :active and grantee.status == :active,
       where: host_grant.organization_id == ^service.organization_id,
       where: grantee_grant.organization_id == ^service.organization_id,
@@ -153,24 +160,21 @@ defmodule Sixnet.Overlay.OwnerReach do
       # Insertion order, the id breaking a tie, so a failure partway through
       # is reproducible rather than a property of the scan.
       order_by: [asc: grantee.inserted_at, asc: grantee.id],
-      select: {grantee.id, host.user_id}
+      select: {grantee.id, host_claim.user_id}
     )
   end
 
   # The grant's node, when it is a person's active node and the grant (read
   # fresh, not from the caller's struct) is still active. `nil` otherwise.
   defp person_node_with_active_grant(grant_id) do
-    Repo.one(
-      from(grant in NodeGrant,
-        join: node in Node,
-        on: node.id == grant.node_id,
-        where: grant.id == ^grant_id,
-        where: grant.status == :active,
-        where: node.status == :active,
-        where: not is_nil(node.user_id),
-        select: {node, grant.organization_id}
-      )
-    )
+    with %NodeGrant{status: :active, organization_id: org_id} = grant <-
+           Repo.get(NodeGrant, grant_id),
+         %Node{status: :active, user_id: owner_id} = node when is_binary(owner_id) <-
+           Node |> Repo.get!(grant.node_id) |> NodeClaims.seen_in(org_id) do
+      {node, org_id}
+    else
+      _not_a_persons -> nil
+    end
   end
 
   # Every approved service of `kinds/0` on the person's other active nodes whose
@@ -183,12 +187,14 @@ defmodule Sixnet.Overlay.OwnerReach do
       from(service in NodeService,
         join: host in Node,
         on: host.id == service.node_id,
+        join: host_claim in subquery(NodeClaims.live_in(org_id)),
+        on: host_claim.node_id == host.id,
         join: host_grant in NodeGrant,
         on:
           host_grant.node_id == host.id and host_grant.organization_id == service.organization_id,
         where: service.organization_id == ^org_id,
         where: service.status == :approved and service.kind in ^kinds(),
-        where: host.user_id == ^owner_id and host.id != ^node_id,
+        where: host_claim.user_id == ^owner_id and host.id != ^node_id,
         where: host.status == :active and host_grant.status == :active,
         order_by: [asc: host.inserted_at, asc: host.id, asc: service.port, asc: service.id]
       )

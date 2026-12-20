@@ -1,0 +1,178 @@
+defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
+  @moduledoc """
+  The migration that made `node_claims`, run down and up over nodes that exist.
+  """
+
+  # Not async: it locks and drops tables until its transaction ends.
+  use Sixnet.DataCase, async: false
+
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeEvent
+
+  @file_name "20261220000100_create_node_claims.exs"
+  @version 20_261_220_000_100
+
+  setup_all do
+    path = Application.app_dir(:sixnet, "priv/repo/migrations/#{@file_name}")
+    [{migration, _beam}] = Code.require_file(path) || Code.compile_file(path)
+    %{migration: migration}
+  end
+
+  setup do
+    %{node: gateway} = platform!()
+    [one, two] = [tenant!(), tenant!()]
+    laptop = join!(one)
+    %{one: one, two: two, laptop: laptop, gateway: gateway.id}
+  end
+
+  defp tenant! do
+    credential = credential!()
+    network = network!(credential)
+    %{credential: credential, network: network, person: member!(credential, network)}
+  end
+
+  defp mint!(tenant) do
+    path = "/networks/#{tenant.network}/members/#{tenant.person}/enrollments"
+    %{"enrollment" => material} = call!(tenant.credential, :post, path, 201, %{label: "laptop"})
+    material
+  end
+
+  defp join!(tenant) do
+    %{id: id} = tenant |> mint!() |> register!()
+    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    id
+  end
+
+  defp attach!(tenant, node) do
+    material = mint!(tenant)
+    request = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
+    {:ok, _attached} = Overlay.attach_node(Repo.get!(Node, node), request)
+    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    material["enrollment_id"]
+  end
+
+  defp revoke!(tenant, node),
+    do: call!(tenant.credential, :delete, "/networks/#{tenant.network}/nodes/#{node}", 200)
+
+  # As `mix ecto.migrate` does it, in a transaction of its own. The test's
+  # writes are checked first, as a commit would have.
+  defp migrate(migration, direction) do
+    Repo.query!("SET CONSTRAINTS ALL IMMEDIATE")
+    Repo.query!("SET CONSTRAINTS ALL DEFERRED")
+
+    Repo.transaction(fn ->
+      Ecto.Migration.Runner.run(
+        Repo,
+        Repo.config(),
+        @version,
+        migration,
+        :forward,
+        direction,
+        direction,
+        log: false
+      )
+    end)
+  end
+
+  # Every claim, without what the backfill makes afresh.
+  defp claims do
+    NodeClaim
+    |> Repo.all()
+    |> Enum.map(
+      &Map.take(&1, ~w(node_id tenant_id name machine_id user_id case_runtime_id enrollment_id
+                       claimed_at ended_at)a)
+    )
+    |> Enum.sort_by(&{&1.node_id, &1.claimed_at})
+  end
+
+  defp index? do
+    %{rows: rows} =
+      Repo.query!("SELECT 1 FROM pg_indexes WHERE indexname = 'enrollments_one_per_node'")
+
+    rows != []
+  end
+
+  defp kinds(node) do
+    Repo.all(from(e in NodeEvent, where: e.node_id == ^node, order_by: e.seq, select: e.kind))
+  end
+
+  test "down and up again gives every node the claim it had", ctx do
+    revoked = join!(ctx.one)
+    revoke!(ctx.one, revoked)
+    server = machine_node!(ctx.two.credential, ctx.two.network)
+    before = claims()
+
+    assert Enum.map(before, & &1.node_id) |> Enum.sort() ==
+             Enum.sort([ctx.laptop, revoked, server, ctx.gateway])
+
+    refute index?()
+    assert {:ok, _} = migrate(ctx.migration, :down)
+    assert index?()
+    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('node_claims')")
+    refute "claimed" in kinds(ctx.laptop)
+
+    assert {:ok, _} = migrate(ctx.migration, :up)
+    refute index?()
+    assert claims() == before
+
+    # The rows are what their streams say, so a rebuild keeps them.
+    rows = NodeClaim |> Repo.all() |> Map.new(&{&1.id, {&1.node_id, &1.ended_at}})
+
+    for node <- [ctx.laptop, revoked, server, ctx.gateway],
+        do: assert({:ok, _} = Ledger.rebuild(NodeEvent.ledger_spec(), node))
+
+    assert NodeClaim |> Repo.all() |> Map.new(&{&1.id, {&1.node_id, &1.ended_at}}) == rows
+
+    # And the old tenant and a new one can do what they could.
+    attach!(ctx.two, ctx.laptop)
+    assert %{"status" => "revoked"} = revoke!(ctx.one, ctx.laptop)
+    assert Repo.get!(Node, ctx.laptop).status == :active
+  end
+
+  describe "a device two tenants have had" do
+    defp refused_down(ctx) do
+      assert_raise Postgrex.Error, ~r/cannot roll back node_claims: 1 active node/, fn ->
+        migrate(ctx.migration, :down)
+      end
+    end
+
+    test "is not handed to one of them by going down", ctx do
+      attach!(ctx.two, ctx.laptop)
+      before = claims()
+      refused_down(ctx)
+      assert claims() == before
+
+      # Nor to the first when only the second has it now.
+      revoke!(ctx.one, ctx.laptop)
+      refused_down(ctx)
+    end
+
+    test "goes back to the first once the second has let go", ctx do
+      spent = attach!(ctx.two, ctx.laptop)
+      revoke!(ctx.two, ctx.laptop)
+
+      assert {:ok, _} = migrate(ctx.migration, :down)
+      assert Repo.get!(Enrollment, spent).node_id == nil
+      assert kinds(ctx.laptop) -- ~w(claimed claim_ended) == kinds(ctx.laptop)
+
+      assert {:ok, _} = migrate(ctx.migration, :up)
+      assert [claim] = Repo.all(from(c in NodeClaim, where: c.node_id == ^ctx.laptop))
+      assert {claim.user_id, claim.ended_at} == {ctx.one.person, nil}
+    end
+
+    test "can be rolled back over when neither has it", ctx do
+      attach!(ctx.two, ctx.laptop)
+      for tenant <- [ctx.one, ctx.two], do: revoke!(tenant, ctx.laptop)
+      assert {:ok, _} = migrate(ctx.migration, :down)
+      assert {:ok, _} = migrate(ctx.migration, :up)
+      assert [claim] = Repo.all(from(c in NodeClaim, where: c.node_id == ^ctx.laptop))
+      assert claim.ended_at
+    end
+  end
+end

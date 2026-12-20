@@ -6,6 +6,9 @@ defmodule Sixnet.Tenants.Tenant do
 
   `max_networks` is how many networks it may ever make, closed ones included;
   `nil` is no limit. See `Sixnet.Tenants.network_room/1`.
+
+  `login_origin` is where its people sign in; `nil` is the installation's own.
+  See `Sixnet.Tenants.login_origin/1`.
   """
 
   use Sixnet.Schema
@@ -15,6 +18,7 @@ defmodule Sixnet.Tenants.Tenant do
     field :secret_hash, :binary, redact: true
     field :disabled_at, :utc_datetime_usec
     field :max_networks, :integer
+    field :login_origin, :string
 
     timestamps()
   end

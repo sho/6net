@@ -46,7 +46,9 @@ defmodule Sixnet.Overlay.DerpAdmission do
   Nothing is confined before DA-4.
 
   The organization is the owning machine's or run's, and `user:<id>` for a
-  person's node, which may span organizations.
+  person's node, which may span organizations. A node several tenants have is
+  leased as the one that has had it longest (`Sixnet.Overlay.NodeClaims`): a
+  key has one lease.
   """
 
   import Ecto.Query
@@ -57,6 +59,7 @@ defmodule Sixnet.Overlay.DerpAdmission do
   alias Sixnet.Overlay.DerpRevocation
   alias Sixnet.Overlay.DerpRevocations
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.Platform
   alias Sixnet.Repo
@@ -130,7 +133,18 @@ defmodule Sixnet.Overlay.DerpAdmission do
   end
 
   defp live(key, node, now) do
+    node = claimed(node)
     if ComputerNodes.ended?(node), do: {:error, :unknown_node}, else: lease(key, node, now)
+  end
+
+  # A relay gives a key one lease, with one owner to count it against. A node
+  # several tenants have is counted against the one that has had it longest.
+  # One no claim names is still its enroller's.
+  defp claimed(%Node{} = node) do
+    case NodeClaims.oldest(node.id) do
+      nil -> node
+      claim -> NodeClaims.view(node, claim)
+    end
   end
 
   defp current(text) do
@@ -168,6 +182,7 @@ defmodule Sixnet.Overlay.DerpAdmission do
   """
   @spec owner(Node.t()) :: {String.t(), String.t()}
   def owner(%Node{} = node) do
+    node = claimed(node)
     kind = if platform?(node), do: "platform", else: owner_kind(node)
     {kind, organization(node)}
   end

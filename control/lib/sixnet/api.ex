@@ -154,17 +154,11 @@ defmodule Sixnet.Api do
 
   @doc """
   Removes a person: ends every membership they hold, which withdraws the
-  addresses their nodes held, then marks them removed.
+  addresses their nodes held, and marks them removed, all or nothing.
   """
   @spec remove_person(Tenant.t(), term()) :: {:ok, Subject.t()} | error()
   def remove_person(%Tenant{} = tenant, id) do
-    with {:ok, person} <- Lookup.person(tenant, id) do
-      for network <- Subjects.networks_of(person) do
-        {:ok, _ended} = Overlay.end_membership(person, network)
-      end
-
-      Subjects.remove(person)
-    end
+    with {:ok, person} <- Lookup.person(tenant, id), do: Overlay.remove_person(person)
   end
 
   ## Members
@@ -309,9 +303,10 @@ defmodule Sixnet.Api do
 
   @doc """
   Revokes one of the tenant's nodes that the network carries. The node loses
-  its place in every network at once: a revocation is about the machine.
-  Revoking a revoked node answers it as it is. The platform's gateway is in
-  the network too and is not the tenant's to revoke.
+  its place in every network of the tenant's at once: a revocation is about the
+  machine. A device another tenant has too stays in that one's networks, and the
+  tenant is not told so. Revoking a revoked node answers it as it is. The
+  platform's gateway is in the network too and is not the tenant's to revoke.
   """
   @spec revoke_node(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, Overlay.Node.t()} | error()
@@ -322,7 +317,7 @@ defmodule Sixnet.Api do
         else: "revoked through the control API"
 
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, node} <- Lookup.node(tenant, node_id) do
+         {:ok, node} <- Lookup.revocable_node(tenant, node_id) do
       case Overlay.revoke_node(%{actor | network_id: network.id}, node, network, reason) do
         {:error, :node_not_in_organization} -> {:error, :not_found}
         other -> other
