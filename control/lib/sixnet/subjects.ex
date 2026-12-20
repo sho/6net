@@ -25,14 +25,31 @@ defmodule Sixnet.Subjects do
 
   Only the label of an existing subject changes. One of another tenant, kind
   or network is not the subject the caller means: it is left as it is, and the
-  answer is `{:error, :not_found}`.
+  answer is `{:error, :not_found}`. A computer's purpose is fixed when it is
+  made: naming another one later is `{:error, :purpose_fixed}` and changes
+  nothing, and naming none leaves it.
 
   Whose the id is gets decided by the statement that writes the row. Reading
   it first would leave a moment in which another tenant could take the id and
   have its record overwritten.
   """
-  @spec put(map()) :: {:ok, Subject.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  @spec put(map()) ::
+          {:ok, Subject.t()} | {:error, :not_found | :purpose_fixed | Ecto.Changeset.t()}
   def put(%{} = attrs) do
+    Repo.transact(fn ->
+      with {:ok, subject} <- upsert(attrs),
+           :ok <- same_purpose(subject, attrs[:purpose]) do
+        {:ok, subject}
+      end
+    end)
+  end
+
+  # The statement leaves an existing row's purpose alone and returns the row.
+  defp same_purpose(%Subject{}, nil), do: :ok
+  defp same_purpose(%Subject{purpose: purpose}, purpose), do: :ok
+  defp same_purpose(%Subject{}, _another), do: {:error, :purpose_fixed}
+
+  defp upsert(attrs) do
     same_subject =
       from(s in Subject,
         where: fragment("? IS NOT DISTINCT FROM EXCLUDED.tenant_id", s.tenant_id),

@@ -5,7 +5,7 @@ defmodule Sixnet.Overlay.NodeService do
 
   Undeclared ports do not exist to the network (design §1), and there is no
   generic "grant access to this machine": the target of a reach grant is always
-  a row of this table (design §8). Eight kinds and no ninth:
+  a row of this table (design §8). Nine kinds and no tenth:
 
     * `db` — a customer database the node can reach on its own LAN.
     * `preview` — a port a build sandbox is sharing for one case.
@@ -21,13 +21,18 @@ defmodule Sixnet.Overlay.NodeService do
     * `vmrunner` — a computer runner's door, on its host's node (T-642 D3,
       X5). Only the server declares it, on a configured runner's node in the
       platform organization (`Sixnet.Overlay.RunnerDoorWorker`);
-      only the platform's gateway reaches it; and it is the one kind a node's
-      config document marks `forwardable`, the kind the host's connector may
-      hand to the runner's unix socket (`Sixnet.Overlay.Render`).
+      only the platform's gateway reaches it.
+    * `site_runtime` — the organization's dedicated Sites computer. Only the
+      server places it (`Sixnet.Overlay.Services.place_site_runtime/2`), on
+      port 7471, and only the organization's gateway reaches it.
+
+  An approved `vmrunner` or `site_runtime`, and no other kind, is marked
+  `forwardable` in its node's config document: the connector there may hand it
+  to a fixed local socket (`Sixnet.Overlay.Render`).
 
   `destination` is `host:port` on the node's own LAN, and belongs to `db` and
   `preview` alone: an egress relay has no fixed destination, and an `api`,
-  `ssh`, `desk` or `vmrunner` service is the node itself.
+  `ssh`, `desk`, `vmrunner` or `site_runtime` service is the node itself.
 
   ## The gateway is a kind, and it is singular
 
@@ -70,7 +75,7 @@ defmodule Sixnet.Overlay.NodeService do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
 
-  @kinds [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner]
+  @kinds [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner, :site_runtime]
   @statuses [:declared, :approved, :removed]
 
   @doc "Every kind of service a node may declare — design §1, exact."

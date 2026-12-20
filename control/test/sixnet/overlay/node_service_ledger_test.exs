@@ -121,7 +121,8 @@ defmodule Sixnet.Overlay.NodeServiceLedgerTest do
   end
 
   test "the kind vocabulary is closed", %{scope: scope} do
-    assert NodeService.kinds() == [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner]
+    assert NodeService.kinds() ==
+             [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner, :site_runtime]
 
     node = machine_node(scope)
 

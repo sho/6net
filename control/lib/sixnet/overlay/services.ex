@@ -53,6 +53,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.Network
   alias Sixnet.Actor
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.ComputerNodes
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Grants
@@ -89,6 +90,10 @@ defmodule Sixnet.Overlay.Services do
   # alone (`Sixnet.Overlay.OperatorReach`), never the platform's gateway.
   # `vmrunner` is a computer runner's door on its host's node, narrowed below
   # to a registered runner's node in the platform organization (T-642 D3, X5).
+  # `site_runtime` is in none of these lists on purpose, so nobody declares
+  # one. Its only writer is `place_site_runtime/2`, which takes neither a node
+  # nor a port.
+  @site_runtime_port 7471
   @machine_kinds [:db, :egress, :api, :gateway, :ssh, :desk, :vmrunner]
 
   # A laptop publishes its own listeners and nothing else: it is the thing
@@ -224,6 +229,87 @@ defmodule Sixnet.Overlay.Services do
     do: %{at: removed.occurred_at, by: nil, agent: false}
 
   @doc """
+  Places the `site_runtime` service on the organization's dedicated Sites
+  computer, and answers it as it stands.
+
+  The one door that writes the kind, and the caller names only the
+  organization: the node is `Sixnet.Overlay.ComputerNodes.site_runtime/1`'s,
+  `{:error, :starting}` until it has joined, and the port is fixed. Declared,
+  approved and given the gateway's path in one transaction.
+
+  It places once. A service already standing is returned and nothing is
+  written. One that was removed stays removed, `{:error, :service_removed}`: a
+  new computer gets a new node, and that one its own service. A port another
+  service holds, or ever held, is `{:error, {:port_taken, %{kind: kind}}}`.
+
+  The node and its grant are read under the `node_service_events` lock, which
+  ending either also takes.
+  """
+  @spec place_site_runtime(Ecto.UUID.t(), Actor.t()) ::
+          {:ok, NodeService.t()} | {:error, term()}
+  def place_site_runtime(org_id, actor \\ Actor.system(:site_runtime)) do
+    AfterCommit.transact(fn ->
+      with :ok <- Grants.lock_org(NodeServiceEvent, org_id),
+           {:ok, node} <- ComputerNodes.site_runtime(org_id) do
+        case existing_on_port(node, org_id, @site_runtime_port) do
+          nil ->
+            attrs = %{kind: :site_runtime, port: @site_runtime_port, destination: nil}
+
+            with {:ok, service} <- declare_listener(actor, node, org_id, attrs),
+                 do: append_approval(actor, service, "the network's dedicated Sites computer")
+
+          %NodeService{kind: :site_runtime, status: :approved} = service ->
+            {:ok, service}
+
+          %NodeService{kind: :site_runtime} ->
+            {:error, :service_removed}
+
+          %NodeService{kind: held} ->
+            {:error, {:port_taken, %{kind: held}}}
+        end
+      end
+    end)
+  end
+
+  @doc """
+  The organization's Sites service while a connection may be made to it:
+  approved, on the dedicated computer's node, with a live path from the
+  organization's own gateway. Otherwise `{:error, :starting}`.
+
+  Ask before every connection. The gateway may hold an older config than what
+  this reads.
+  """
+  @spec site_runtime_service(Ecto.UUID.t()) :: {:ok, NodeService.t()} | {:error, :starting}
+  def site_runtime_service(org_id) do
+    with {:ok, node} <- ComputerNodes.site_runtime(org_id),
+         %NodeService{kind: :site_runtime, status: :approved} = service <-
+           existing_on_port(node, org_id, @site_runtime_port),
+         %NodeService{node_id: gateway_id} <- Grants.gateway_service(org_id),
+         true <- gateway_path?(org_id, gateway_id, service.id) do
+      {:ok, service}
+    else
+      _unavailable -> {:error, :starting}
+    end
+  end
+
+  defp gateway_path?(org_id, gateway_id, service_id) do
+    Repo.exists?(
+      from(path in ReachGrant,
+        join: grant in NodeGrant,
+        on:
+          grant.node_id == path.grantee_node_id and grant.organization_id == path.organization_id,
+        join: node in Node,
+        on: node.id == grant.node_id,
+        where: path.organization_id == ^org_id and path.service_id == ^service_id,
+        where: path.grantee_node_id == ^gateway_id,
+        where: path.status == :active and path.basis == :platform_default,
+        where: is_nil(path.expires_at),
+        where: node.status == :active and grant.status == :active
+      )
+    )
+  end
+
+  @doc """
   Declares a listener on a node, and returns the row the projection wrote.
 
   `attrs` names the `:organization_id` the service is declared in, its `:kind`,
@@ -247,10 +333,14 @@ defmodule Sixnet.Overlay.Services do
   @spec declare(term(), Node.t(), map()) :: {:ok, NodeService.t()} | {:error, term()}
   def declare(actor, %Node{} = node, attrs) do
     with {:ok, node} <- declarable(node, attrs) do
-      append(actor, UUIDv7.generate(), attrs.organization_id, [
-        %{kind: "declared", payload: declared_payload(node, attrs.organization_id, attrs)}
-      ])
+      declare_listener(actor, node, attrs.organization_id, attrs)
     end
+  end
+
+  defp declare_listener(actor, node, org_id, attrs) do
+    append(actor, UUIDv7.generate(), org_id, [
+      %{kind: "declared", payload: declared_payload(node, org_id, attrs)}
+    ])
   end
 
   # What `declare/3` and a re-entry both ask of the node, read fresh: that it is
@@ -301,6 +391,9 @@ defmodule Sixnet.Overlay.Services do
       a withdrawn listener's owner may come back to its port — a Desk core
       that stopped, its door withdrawn, starts again — and finds it as it
       left it, not re-entered as whatever somebody allowed meanwhile (T-241).
+    * a `site_runtime`, live or removed: `{:error, {:port_taken, %{kind:
+      :site_runtime}}}`, whatever `attrs` and `opts` say. Only
+      `place_site_runtime/2` decides about that one.
     * **nothing**: `declare/3`.
 
   The port is read under the `node_service_events` org lock, which every
@@ -321,6 +414,9 @@ defmodule Sixnet.Overlay.Services do
       with :ok <- Grants.lock_org(NodeServiceEvent, org_id),
            :ok <- lock_install_links(kind, node.id, org_id) do
         case existing_on_port(node, org_id, port) do
+          %NodeService{kind: :site_runtime} ->
+            {:error, {:port_taken, %{kind: :site_runtime}}}
+
           %NodeService{status: :removed, kind: ^kind, id: service_id} ->
             reenter(actor, node, service_id, attrs)
 
@@ -722,7 +818,8 @@ defmodule Sixnet.Overlay.Services do
   # door the server's, from its configuration
   # (`Sixnet.Overlay.RunnerDoorWorker`), all made through the mothership,
   # not the connector's heartbeat deciding on the organisation's behalf.
-  # `declarable_kind/2` has no "vmrunner" clause either.
+  # `declarable_kind/2` has no "vmrunner" clause either, nor one for
+  # "site_runtime", which no owner may declare at all.
   defp self_declarable(%Node{machine_id: id}) when not is_nil(id),
     do: @machine_kinds -- [:gateway, :ssh, :desk, :vmrunner]
 
@@ -844,28 +941,32 @@ defmodule Sixnet.Overlay.Services do
   — re-entry is `declare_or_reenter/3` then `approve/3` — and a service whose node has
   been revoked is `{:error, :node_not_active}`. The third is `declare/3`'s own
   rule asked again: a `vmrunner` service whose node is no configured runner's
-  any longer is `{:error, :runner_not_registered}`.
+  any longer is `{:error, :runner_not_registered}`. A `site_runtime` is never
+  approved here: `{:error, :server_only}`.
   """
   @spec approve(term(), NodeService.t(), String.t()) ::
           {:ok, NodeService.t()} | {:error, term()}
   def approve(actor, %NodeService{} = service, reason) do
-    %NodeService{id: service_id, organization_id: org_id, node_id: node_id} = service
-
     AfterCommit.transact(fn ->
-      with {:ok, standing} <- approvable(service_id),
-           {:ok, node} <- active_node(node_id, org_id),
-           :ok <- registered_runner(node, standing),
-           {:ok, appended, approved} <-
-             append_projected(actor, service_id, org_id, [
-               %{kind: "approved", payload: %{"reason" => reason}}
-             ]),
-           {:ok, _defaults} <-
-             derive_platform_defaults(actor, approved, List.last(appended).id),
-           {:ok, _owned} <-
-             OwnerReach.for_service(actor, approved, causation_id: List.last(appended).id) do
-        {:ok, approved}
+      with {:ok, standing} <- approvable(service.id),
+           {:ok, node} <- active_node(service.node_id, service.organization_id),
+           :ok <- registered_runner(node, standing) do
+        append_approval(actor, service, reason)
       end
     end)
+  end
+
+  defp append_approval(actor, %NodeService{id: service_id, organization_id: org_id}, reason) do
+    with {:ok, appended, approved} <-
+           append_projected(actor, service_id, org_id, [
+             %{kind: "approved", payload: %{"reason" => reason}}
+           ]),
+         {:ok, _defaults} <-
+           derive_platform_defaults(actor, approved, List.last(appended).id),
+         {:ok, _owned} <-
+           OwnerReach.for_service(actor, approved, causation_id: List.last(appended).id) do
+      {:ok, approved}
+    end
   end
 
   @doc """
@@ -892,6 +993,7 @@ defmodule Sixnet.Overlay.Services do
   defp approvable(service_id) do
     case Repo.get!(NodeService, service_id) do
       %NodeService{status: :removed} -> {:error, :service_removed}
+      %NodeService{kind: :site_runtime} -> {:error, :server_only}
       %NodeService{} = standing -> {:ok, standing}
     end
   end
@@ -1036,7 +1138,7 @@ defmodule Sixnet.Overlay.Services do
   end
 
   # `append/4` for the one caller that needs the events back as well as the
-  # row: `approve/3` passes the `approved` it just wrote as the causation of
+  # row: `append_approval/3` passes the `approved` it just wrote as the causation of
   # the platform edges it derives, and nothing derives a causation for it.
   #
   # The render is queued in the SAME transaction as the fact that owes it —

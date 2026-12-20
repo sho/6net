@@ -150,7 +150,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there |
-| `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label` |
+| `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
 | `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. The network's gateway is placed with the first enrolment |
 | `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
@@ -170,6 +170,8 @@ Who reaches what, under `/api/v1/networks/:id`:
 | `PUT /services/:service_id/approval` | Approves one |
 | `DELETE /services/:service_id` | Removes one, with every path to it |
 | `GET /services/:service_id/lease-request` | What to ask the gateway with for one connection to an approved service: send `{"node_service_id": ...}` to `url` with `bearer` within a minute, from the host that will dial |
+| `PUT /site-runtime` | Places the service of the network's [Sites computer](#a-networks-sites-computer), approved, for the gateway alone |
+| `GET /site-runtime` | Reads it, while a connection may be made to it |
 | `POST /reach` | Opens a path from `node_id` to `service_id` until `expires_at`, which is required. 201 when that opened or extended it, 200 when a live path already lasts as long |
 | `GET /reach`, `GET /reach/:reach_id` | Reads paths, ended ones included. Filters: `status`, `basis`, `service_id`, `node_id` (either end) |
 | `DELETE /reach/:reach_id` | Revokes one. The gateway's own paths (`platform_default`) cannot be ended |
@@ -193,6 +195,29 @@ How a network is doing, under the same path:
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
+
+### A network's Sites computer
+
+A network may have one computer that runs its Sites. Only the gateway reaches
+it, on a service of kind `site_runtime`, which no other call can declare.
+
+1. Make the `computer` with `purpose` `site_runtime` and the `runner` it is on,
+   and the `machine` whose `computer_id` is that computer.
+2. When the computer has joined, send `PUT /site-runtime`. It has no body: the
+   node is that computer's and the port is always 7471. It is safe to send
+   again.
+3. Before each connection, ask `GET /services/:service_id/lease-request` for
+   the `id` it answered.
+
+| Status | `error` | Why |
+|---|---|---|
+| 409 | `starting` | There is no such computer that has joined, or there are two, or, on `GET`, its service is not placed or the gateway has no path to it yet. Send it again later |
+| 409 | `service_removed` | The service was removed. It stays removed on that node: use a new computer |
+| 409 | `port_taken` | The node has, or had, something else on port 7471 |
+| 409 | `network_closed` | The network is closed |
+
+`POST /reach` to this service is 409 `gateway_only`. Remove the old computer
+when a new one takes its place. Its lease requests are then 409 `not_leasable`.
 
 ### One device, two tenants
 

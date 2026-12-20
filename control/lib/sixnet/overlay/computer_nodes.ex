@@ -48,6 +48,8 @@ defmodule Sixnet.Overlay.ComputerNodes do
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Repo
 
@@ -90,6 +92,56 @@ defmodule Sixnet.Overlay.ComputerNodes do
   end
 
   def of(%Node{}), do: :none
+
+  @doc """
+  The node of the organization's dedicated Sites computer, or
+  `{:error, :starting}` while there is not exactly one.
+
+  The computer is the live one the client made there with
+  `purpose: "site_runtime"`, on a configured runner. Its node is an active one,
+  with an active grant in this open organization, that joined with an
+  enrollment carrying the computer's mark, `exchanged`, for the machine made
+  for it. An ordinary machine, an enrollment a manager minted for the same
+  machine and an unfinished join are never it, and two that qualify are nobody's
+  to choose between.
+
+  The node's owner is the claim of this organization's tenant
+  (`Sixnet.Overlay.NodeClaims`), not who enrolled it first.
+  """
+  @spec site_runtime(Ecto.UUID.t()) :: {:ok, Node.t()} | {:error, :starting}
+  def site_runtime(org_id) do
+    with [{node, computer_id, runner}] <- site_runtime_nodes(org_id),
+         {:computer, _runner} <- placed(computer_id, runner) do
+      {:ok, node}
+    else
+      _none_or_many -> {:error, :starting}
+    end
+  end
+
+  defp site_runtime_nodes(org_id) do
+    Repo.all(
+      from(computer in Subject,
+        join: machine in Subject,
+        on: machine.computer_id == computer.id and machine.organization_id == ^org_id,
+        join: enrollment in Enrollment,
+        on: enrollment.machine_id == machine.id and enrollment.computer_id == computer.id,
+        join: node in Node,
+        on: node.id == enrollment.node_id,
+        join: claim in subquery(NodeClaims.live_in(org_id)),
+        on: claim.node_id == node.id and claim.machine_id == machine.id,
+        join: grant in NodeGrant,
+        on: grant.node_id == node.id and grant.organization_id == ^org_id,
+        join: org in assoc(grant, :organization),
+        where: computer.organization_id == ^org_id and is_nil(computer.removed_at),
+        where: computer.kind == "computer" and computer.purpose == "site_runtime",
+        where: machine.kind == "machine" and is_nil(machine.removed_at),
+        where: enrollment.organization_id == ^org_id and enrollment.state == :exchanged,
+        where: node.status == :active and grant.status == :active and is_nil(org.closed_at),
+        limit: 2,
+        select: {node, computer.id, computer.runner}
+      )
+    )
+  end
 
   @doc "Whether the node's machine was made for a computer that is not live."
   @spec ended?(Node.t()) :: boolean()

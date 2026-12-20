@@ -7,7 +7,11 @@ defmodule SixnetWeb.ApiHelpers do
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay
   alias Sixnet.Overlay.Head.Client
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Repo
   alias Sixnet.Tenants
 
   @endpoint SixnetWeb.Endpoint
@@ -74,6 +78,46 @@ defmodule SixnetWeb.ApiHelpers do
     %{"id" => id} = call!(credential, :put, path, 200, %{kind: kind})
     call!(credential, :put, "/networks/#{network}/services/#{id}/approval", 200)
     id
+  end
+
+  @doc """
+  A network's dedicated Sites computer, the machine made for it and that
+  machine's node, joined. `opts` spoil it: `:purpose` and `:runner` are the
+  computer's, `:mark` the computer its enrolment names and `:state` how far that
+  got.
+  """
+  def site_computer!(credential, network, opts \\ []) do
+    [computer, machine] = [UUIDv7.generate(), UUIDv7.generate()]
+    subjects = "/networks/#{network}/subjects"
+
+    call!(credential, :put, "#{subjects}/#{computer}", 200, %{
+      kind: "computer",
+      label: "sites",
+      runner: Keyword.get(opts, :runner, "test-runner"),
+      purpose: Keyword.get(opts, :purpose, "site_runtime")
+    })
+
+    call!(credential, :put, "#{subjects}/#{machine}", 200, %{
+      kind: "machine",
+      label: "sites",
+      computer_id: computer
+    })
+
+    mark = Keyword.get(opts, :mark, computer)
+    joined = computer_node!(network, machine, mark, Keyword.get(opts, :state, :exchanged))
+    Map.merge(joined, %{computer: computer, machine: machine})
+  end
+
+  @doc "A node of a machine, joined with an enrolment that names `computer`."
+  def computer_node!(network, machine, computer, state \\ :exchanged) do
+    actor = Actor.system(:test, network_id: network)
+
+    enrollment =
+      enrollment_fixture(actor, machine_id: machine, computer_id: computer, state: state)
+
+    node = Repo.get!(Node, enrollment.node_id)
+    {:ok, grant} = Overlay.grant_address(actor, node, Repo.get!(Network, network))
+    %{node: node, grant: grant, enrollment: enrollment}
   end
 
   def in_an_hour, do: DateTime.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()

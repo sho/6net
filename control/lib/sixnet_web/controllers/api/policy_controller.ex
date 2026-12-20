@@ -37,6 +37,17 @@ defmodule SixnetWeb.Api.PolicyController do
     answer(Policy.lease_request(conn.assigns.tenant, network_id, id), & &1)
   end
 
+  ## The Sites computer
+
+  def place_site_runtime(conn, %{"network_id" => network_id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.place_site_runtime(tenant, actor, network_id), & &1)
+  end
+
+  def show_site_runtime(conn, %{"network_id" => network_id}) do
+    answer(Policy.site_runtime(conn.assigns.tenant, network_id), & &1)
+  end
+
   ## Reach
 
   def list_reach(conn, %{"network_id" => network_id} = params) do

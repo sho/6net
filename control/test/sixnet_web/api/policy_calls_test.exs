@@ -123,7 +123,7 @@ defmodule SixnetWeb.Api.PolicyCallsTest do
       end
 
       # The platform's own kinds, on a tenant's machine.
-      for kind <- ["gateway", "vmrunner"] do
+      for kind <- ["gateway", "vmrunner", "site_runtime"] do
         assert %{"error" => "kind_not_allowed"} = declare(ctx, ctx.node, 80, %{kind: kind}, 422)
       end
 

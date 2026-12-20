@@ -614,6 +614,18 @@ defmodule Sixnet.Overlay do
   defdelegate gateway_endpoint(organization_id), to: Grants
 
   @doc """
+  Places the service of the organization's dedicated Sites computer. See
+  `Sixnet.Overlay.Services.place_site_runtime/2`.
+  """
+  defdelegate place_site_runtime(organization_id), to: Services
+
+  @doc "`place_site_runtime/1`, recording who asked for it."
+  defdelegate place_site_runtime(organization_id, actor), to: Services
+
+  @doc "The organization's Sites service as it is now, to be asked before every connection."
+  defdelegate site_runtime_service(organization_id), to: Services
+
+  @doc """
   Leases one connection through the platform gateway to an approved service:
   `Sixnet.Overlay.Gateway.Lease.acquire/1`. It authorizes nothing; the
   caller has already decided this service may be reached.

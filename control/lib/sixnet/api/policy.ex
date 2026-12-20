@@ -93,7 +93,9 @@ defmodule Sixnet.Api.Policy do
   @doc """
   What the tenant asks the gateway with for one connection to a service on one
   of its nodes. Only a service the gateway has a live path to: anything else is
-  `{:error, :not_leasable}`, which the gateway would also refuse.
+  `{:error, :not_leasable}`, which the gateway would also refuse. A
+  `site_runtime` service is leasable only while `site_runtime/2` answers it, so
+  a removed computer gets no more connections.
   """
   @spec lease_request(Tenant.t(), term(), term()) :: {:ok, map()} | error()
   def lease_request(tenant, network_id, id) do
@@ -109,11 +111,44 @@ defmodule Sixnet.Api.Policy do
   defp open(_closed), do: {:error, :organization_closed}
 
   defp leasable(network, service) do
-    with %{id: gateway_id} <- Overlay.platform_gateway_node(),
+    with :ok <- still_dedicated(network, service),
+         %{id: gateway_id} <- Overlay.platform_gateway_node(),
          {:allowed, _path} <- Overlay.check(network, gateway_id, service.node_id, service.port) do
       :ok
     else
       _no_gateway_or_path -> {:error, :not_leasable}
+    end
+  end
+
+  defp still_dedicated(network, %NodeService{kind: :site_runtime, id: id}) do
+    with {:ok, %NodeService{id: ^id}} <- Overlay.site_runtime_service(network.id), do: :ok
+  end
+
+  defp still_dedicated(_network, %NodeService{}), do: :ok
+
+  @doc """
+  Places the `site_runtime` service on the network's dedicated Sites computer,
+  approved, with the gateway's path to it. The caller names only the network:
+  which node, and that it may, are read from the computer the tenant made with
+  `purpose: "site_runtime"`. Until that computer's node has joined it is
+  `{:error, :starting}`. See `Sixnet.Overlay.place_site_runtime/2`.
+  """
+  @spec place_site_runtime(Tenant.t(), Actor.t(), term()) :: {:ok, map()} | error()
+  def place_site_runtime(tenant, actor, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         :ok <- open(network),
+         {:ok, service} <- Overlay.place_site_runtime(network.id, in_network(actor, network)) do
+      service_view(network, service.id)
+    end
+  end
+
+  @doc "The network's Sites service, while the gateway can reach it."
+  @spec site_runtime(Tenant.t(), term()) :: {:ok, map()} | error()
+  def site_runtime(tenant, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         :ok <- open(network),
+         {:ok, service} <- Overlay.site_runtime_service(network.id) do
+      service_view(network, service.id)
     end
   end
 

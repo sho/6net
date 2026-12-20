@@ -119,16 +119,25 @@ defmodule Sixnet.Overlay.Render do
 
   `leasable` is `[]` for every node that is not the gateway. Every other node
   dials by the addresses its World's filters and its DNS answers already carry.
-  `gateway?/2` is the test — an approved listener of kind `gateway` on this
+  `gateways/1` is the test — an approved listener of kind `gateway` on this
   node — because the kind is the identity (design §8).
 
   Four conditions gate an entry, and `leasable?/4` takes them in that order: the
   path is live, the service is approved, the node hosting it is `:active`, and
   both ends hold an active grant in its organization. The first, second and
-  fourth are `edge/3`'s, so the directory cannot name what the filters would
+  fourth are `edge/4`'s, so the directory cannot name what the filters would
   drop. The third is redundant against a database nothing has broken — a revoked
   node's grants and services go with it in one transaction — and it is here
   because this list is the one that authorises a connection.
+
+  ## A path to a Sites computer is its own gateway's
+
+  A `site_runtime` service is drawn, in the filters and in `leasable`, only for
+  a `platform_default` path held by the gateway of its own organization as it
+  stands now. A node that was the gateway there and is no longer, or is one in
+  another organization only, draws nothing whatever row it still holds. This is
+  `Sixnet.Overlay.ReachGrants`' rule asked again of the rows in hand, because
+  the gateway can move after a path was written.
 
   Entries in both lists have the same shape, including `address`: the HOST's
   address in the service's organization, a node's own in `services` and the far
@@ -317,8 +326,9 @@ defmodule Sixnet.Overlay.Render do
 
   See the moduledoc. `services` is what this node hosts, in every document, and
   every entry carries the `address` its host listens on; an approved `vmrunner`
-  entry, and no other, also carries `"forwardable": true`, the one listener the
-  node's connector may hand to a local socket (T-642 D3, N-4). `leasable` is the far
+  or `site_runtime` entry, and no other, also carries `"forwardable": true`, the
+  listeners the node's connector may hand to a local socket (T-642 D3, N-4).
+  `leasable` is the far
   end of every live path the GATEWAY holds as grantee — what its lease API may
   resolve — and `[]` in every other node's document. `opts.nodes` is the rows
   the third of `leasable?/4`'s four conditions is read from, and a service whose
@@ -440,10 +450,11 @@ defmodule Sixnet.Overlay.Render do
   def filters_for(%{reach_grants: reach_grants, grants: grants, services: services, now: now}) do
     grants_by_place = by_place(grants)
     services_by_id = by_id(services)
+    gateways = gateways(services)
 
     reach_grants
     |> Enum.filter(&live?(&1, now))
-    |> Enum.flat_map(&edge(&1, grants_by_place, services_by_id))
+    |> Enum.flat_map(&edge(&1, grants_by_place, services_by_id, gateways))
     |> collapse()
   end
 
@@ -469,7 +480,7 @@ defmodule Sixnet.Overlay.Render do
   # One path, as zero or one `{src, dst, port}`. Both ends are looked up in the
   # SERVICE's organization — see the moduledoc: the path's own copy of it is a
   # replication of that one, and a copy that disagrees is corruption.
-  defp edge(%ReachGrant{} = reach, grants_by_place, services_by_id) do
+  defp edge(%ReachGrant{} = reach, grants_by_place, services_by_id, gateways) do
     service = fetch_service!(services_by_id, reach.service_id)
 
     if reach.organization_id != service.organization_id do
@@ -480,7 +491,8 @@ defmodule Sixnet.Overlay.Render do
     src = fetch_grant!(grants_by_place, reach.grantee_node_id, service.organization_id)
     dst = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
 
-    if service.status == :approved and src.status == :active and dst.status == :active do
+    if service.status == :approved and src.status == :active and dst.status == :active and
+         permitted_source?(service, reach, gateways) do
       [{"#{address(src)}/128", "#{address(dst)}/128", service.port}]
     else
       []
@@ -506,7 +518,7 @@ defmodule Sixnet.Overlay.Render do
 
   # Declared and approved, never removed: the node has to know what it
   # advertised, and it may not serve what was withdrawn. And only where its
-  # grant in that organization is still live, for the reason `edge/3` drops an
+  # grant in that organization is still live, for the reason `edge/4` drops an
   # inactive endpoint: a deactivated grant leaves no address to serve on.
   defp own_services(services, grants_by_place, node_id) do
     services
@@ -518,14 +530,15 @@ defmodule Sixnet.Overlay.Render do
     |> Enum.map(&own_service(&1, grants_by_place))
   end
 
-  # A runner's door is the one listener a node's connector may hand to a local
-  # socket (`connector serve --forward`, T-642 D3 N-4), and the document says
-  # so on that entry alone, once it is approved: `"forwardable": true`, written
-  # only where it is true, so every other node's document stays as it was and a connector reads
+  # A runner's door and a Sites computer's are the listeners a node's connector
+  # may hand to a local socket (T-642 D3 N-4), and the document says so on those
+  # entries alone, once approved: `"forwardable": true`, written only where it is
+  # true, so every other node's document stays as it was and a connector reads
   # an absent key as false. Never on `leasable`, which is the gateway's
   # directory and not a node's own listeners.
-  defp own_service(%NodeService{kind: :vmrunner, status: :approved} = service, grants_by_place),
-    do: Map.put(service(service, grants_by_place), "forwardable", true)
+  defp own_service(%NodeService{kind: kind, status: :approved} = service, grants_by_place)
+       when kind in [:vmrunner, :site_runtime],
+       do: Map.put(service(service, grants_by_place), "forwardable", true)
 
   defp own_service(%NodeService{} = service, grants_by_place),
     do: service(service, grants_by_place)
@@ -535,13 +548,17 @@ defmodule Sixnet.Overlay.Render do
   # a lease resolves a service id, and only a document that carries the service
   # can resolve it.
   defp leasable(%Node{} = node, services, grants_by_place, reach_grants, opts) do
-    if gateway?(services, node.id) do
+    gateways = gateways(services)
+
+    if node.id in Map.values(gateways) do
       services_by_id = by_id(services)
       nodes_by_id = by_id(opts.nodes)
 
       reach_grants
       |> Enum.filter(&(&1.grantee_node_id == node.id and live?(&1, opts.now)))
-      |> Enum.map(&fetch_service!(services_by_id, &1.service_id))
+      |> Enum.map(&{&1, fetch_service!(services_by_id, &1.service_id)})
+      |> Enum.filter(fn {reach, service} -> permitted_source?(service, reach, gateways) end)
+      |> Enum.map(fn {_reach, service} -> service end)
       |> Enum.filter(&leasable?(&1, node.id, grants_by_place, nodes_by_id))
       |> Enum.sort_by(&{org_index(&1.organization), &1.port, &1.id})
       |> Enum.map(&service(&1, grants_by_place))
@@ -550,18 +567,26 @@ defmodule Sixnet.Overlay.Render do
     end
   end
 
-  # What makes a node the platform's door is that it hosts an approved listener
-  # of kind `gateway` — the kind IS the identity
-  # (`Sixnet.Overlay.Grants.gateway_service/1` asks the same question of the
-  # database, and asks the machine's tenancy on top of it).
-  defp gateway?(services, node_id) do
-    Enum.any?(
-      services,
-      &(&1.node_id == node_id and &1.kind == :gateway and &1.status == :approved)
-    )
+  # See the moduledoc, "A path to a Sites computer is its own gateway's".
+  defp permitted_source?(%NodeService{kind: :site_runtime} = service, reach, gateways) do
+    reach.basis == :platform_default and
+      Map.get(gateways, service.organization_id) == reach.grantee_node_id
   end
 
-  # `edge/3`'s three conditions, asked of a path this node holds — the listener
+  defp permitted_source?(%NodeService{}, _reach, _gateways), do: true
+
+  # What makes a node the platform's door in an organization is that it hosts
+  # the approved listener of kind `gateway` there — the kind IS the identity
+  # (`Sixnet.Overlay.Grants.gateway_service/1` asks the same question of the
+  # database, and asks the machine's tenancy on top of it). By organization;
+  # `node_services_one_gateway_per_org` says there is at most one in each.
+  defp gateways(services) do
+    for %NodeService{kind: :gateway, status: :approved} = service <- services,
+        into: %{},
+        do: {service.organization_id, service.node_id}
+  end
+
+  # `edge/4`'s three conditions, asked of a path this node holds — the listener
   # is approved and both ends still have an address to be reached at — and the
   # host's own liveness on top of them. A revoked node's grants are deactivated
   # and its services removed in the same transaction

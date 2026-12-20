@@ -29,6 +29,14 @@ defmodule Sixnet.Overlay.ReachGrants do
   a repair is `mix ledger.rebuild --ledger overlay_reach_grants`, never an
   `UPDATE`.
 
+  ## A Sites computer is the gateway's alone
+
+  A path to a `site_runtime` service is the platform's own, `platform_default`,
+  from the gateway of the service's organization. Every entry point here refuses
+  any other with `{:error, :gateway_only}`.
+
+  ## Whose organization
+
   The organization is the **service's**, read here rather than taken from the
   caller: a path's tenant is the tenant the listener was declared in, and a
   caller that could name a different one would put a row in a stream the
@@ -39,6 +47,7 @@ defmodule Sixnet.Overlay.ReachGrants do
 
   alias Sixnet.Actor
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
@@ -302,14 +311,15 @@ defmodule Sixnet.Overlay.ReachGrants do
   defp grant_idempotent(
          actor,
          grantee_node_id,
-         %NodeService{id: service_id, organization_id: org_id},
+         %NodeService{id: service_id, organization_id: org_id} = service,
          basis_fields,
          opts
        ) do
     AfterCommit.transact(fn ->
       candidate_id = UUIDv7.generate()
 
-      with :ok <- active_grantee(grantee_node_id),
+      with :ok <- permitted_source(service, grantee_node_id, basis_fields),
+           :ok <- active_grantee(grantee_node_id),
            :ok <-
              Ledger.lock_now(ReachGrantEvent.ledger_spec(), candidate_id, Repo,
                organization_id: org_id
@@ -564,10 +574,27 @@ defmodule Sixnet.Overlay.ReachGrants do
     )
   end
 
+  defp permitted_source(
+         %NodeService{kind: :site_runtime, organization_id: org_id},
+         grantee_node_id,
+         %{"basis" => "platform_default"}
+       ) do
+    case Grants.gateway_service(org_id) do
+      %NodeService{node_id: ^grantee_node_id} -> :ok
+      _another_or_none -> {:error, :gateway_only}
+    end
+  end
+
+  defp permitted_source(%NodeService{kind: :site_runtime}, _grantee_node_id, _basis_fields),
+    do: {:error, :gateway_only}
+
+  defp permitted_source(%NodeService{}, _grantee_node_id, _basis_fields), do: :ok
+
   defp fetch_service(service_id) do
     case Repo.get(NodeService, service_id) do
       nil -> {:error, :unknown_service}
       %NodeService{status: :removed} -> {:error, :service_removed}
+      %NodeService{kind: :site_runtime} -> {:error, :gateway_only}
       %NodeService{} = service -> {:ok, service}
     end
   end
