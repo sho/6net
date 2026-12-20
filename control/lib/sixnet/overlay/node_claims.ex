@@ -1,0 +1,235 @@
+defmodule Sixnet.Overlay.NodeClaims do
+  @moduledoc """
+  Reads whose a node is. `Sixnet.Overlay.Nodes` is the only writer.
+
+  **A node's owner in a network is the live claim of that network's tenant.**
+  `nodes.machine_id`, `user_id` and `case_runtime_id` only say who enrolled
+  the node first. Reading one of them as the owner tells one tenant about
+  another's person, or gives that person's authority to nobody's node, so
+  every reader asks here instead, and says which network it is asking about.
+
+  ## The platform's own nodes
+
+  The platform's gateway holds an address in every tenant's networks, and no
+  tenant has claimed it. It answers as the platform's machine everywhere, which
+  is how a reader tells it from a customer's. No other unclaimed node answers
+  with an owner at all.
+  """
+
+  import Ecto.Query
+
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
+
+  @typedoc "A tenant's id, or nil for the platform and for rows older than tenants."
+  @type tenant_id :: Ecto.UUID.t() | nil
+
+  # What a node is called where nobody's claim names it.
+  @unclaimed "unclaimed"
+
+  @doc """
+  The node as a network's tenant has it: the owner, the name and the status
+  are that tenant's. `:revoked` covers both a node that is gone and one this
+  tenant has let go of, which to the tenant are the same thing.
+
+  Every other field is the node's own. The struct is for reading; the columns
+  it replaces are not the row's.
+  """
+  @spec seen_in(Node.t(), Ecto.UUID.t()) :: Node.t()
+  @spec seen_in([Node.t()], Ecto.UUID.t()) :: [Node.t()]
+  def seen_in([], _network_id), do: []
+  def seen_in(%Node{} = node, network_id), do: [node] |> seen_in(network_id) |> hd()
+
+  def seen_in(nodes, network_id) when is_list(nodes),
+    do: seen_by(nodes, tenant_of(network_id))
+
+  @doc "`seen_in/2` for a tenant rather than one of its networks."
+  @spec seen_by(Node.t(), tenant_id()) :: Node.t()
+  @spec seen_by([Node.t()], tenant_id()) :: [Node.t()]
+  def seen_by(%Node{} = node, tenant_id), do: [node] |> seen_by(tenant_id) |> hd()
+
+  def seen_by(nodes, tenant_id) when is_list(nodes) do
+    claims =
+      nodes
+      |> Enum.map(& &1.id)
+      |> answering(tenant_id)
+      |> Enum.group_by(& &1.node_id)
+
+    Enum.map(nodes, &view(&1, List.first(Map.get(claims, &1.id, []))))
+  end
+
+  @doc "What these nodes are called in a network, by id."
+  @spec names_in([Ecto.UUID.t()], Ecto.UUID.t()) :: %{Ecto.UUID.t() => String.t()}
+  def names_in(node_ids, network_id),
+    do: node_ids |> nodes_in(network_id) |> Map.new(fn {id, node} -> {id, node.name} end)
+
+  @doc "These nodes as a network's tenant has them, by id."
+  @spec nodes_in([Ecto.UUID.t()], Ecto.UUID.t()) :: %{Ecto.UUID.t() => Node.t()}
+  def nodes_in(node_ids, network_id) do
+    from(node in Node, where: node.id in ^Enum.uniq(node_ids))
+    |> Repo.all()
+    |> seen_in(network_id)
+    |> Map.new(&{&1.id, &1})
+  end
+
+  @doc """
+  `seen_in/2` over records that carry a preloaded `node`: grants or services of
+  one network.
+  """
+  @spec with_nodes_seen([record], Ecto.UUID.t()) :: [record] when record: %{node: Node.t()}
+  def with_nodes_seen(records, network_id) do
+    nodes = records |> Enum.map(& &1.node) |> seen_in(network_id)
+    Enum.zip_with(records, nodes, &%{&1 | node: &2})
+  end
+
+  @doc "The node as one claim has it. See `seen_in/2`."
+  @spec view(Node.t(), NodeClaim.t() | nil) :: Node.t()
+  def view(%Node{} = node, nil) do
+    %{
+      node
+      | name: @unclaimed,
+        status: :revoked,
+        machine_id: nil,
+        user_id: nil,
+        case_runtime_id: nil
+    }
+  end
+
+  def view(%Node{} = node, %NodeClaim{} = claim) do
+    %{
+      node
+      | name: claim.name,
+        status: if(is_nil(claim.ended_at), do: node.status, else: :revoked),
+        machine_id: claim.machine_id,
+        user_id: claim.user_id,
+        case_runtime_id: claim.case_runtime_id
+    }
+  end
+
+  # The claims that may answer for these nodes to this tenant, best first: its
+  # own live one, the platform's, then the last of its own to end.
+  defp answering(node_ids, tenant_id) do
+    platform = Network.platform_id()
+
+    Repo.all(
+      from(claim in NodeClaim,
+        left_join: machine in Subject,
+        on: machine.id == claim.machine_id,
+        where: claim.node_id in ^node_ids,
+        where:
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id)) or
+            (is_nil(claim.ended_at) and is_nil(claim.tenant_id) and
+               machine.organization_id == ^platform),
+        order_by: [
+          desc: is_nil(claim.ended_at),
+          asc: is_nil(claim.tenant_id),
+          desc: claim.claimed_at,
+          desc: claim.id
+        ]
+      )
+    )
+  end
+
+  @doc """
+  Whether this node may hold a place in this network: it is live, and the
+  network's tenant has a live claim on it or it is the platform's own.
+  """
+  @spec claimed_in?(Node.t(), Ecto.UUID.t()) :: boolean()
+  def claimed_in?(%Node{} = node, network_id), do: seen_in(node, network_id).status == :active
+
+  @doc "A node's live claims, the one it has had longest first."
+  @spec live(Ecto.UUID.t()) :: [NodeClaim.t()]
+  def live(node_id), do: node_id |> live_query() |> Repo.all()
+
+  @doc """
+  The claim a node has had longest, or nil. The one to ask where a node has to
+  be one tenant's: its home network, or the single lease a relay gives it.
+  """
+  @spec oldest(Ecto.UUID.t()) :: NodeClaim.t() | nil
+  def oldest(node_id), do: node_id |> live_query() |> limit(1) |> Repo.one()
+
+  defp live_query(node_id) do
+    from(claim in NodeClaim,
+      where: claim.node_id == ^node_id and is_nil(claim.ended_at),
+      order_by: [asc: claim.claimed_at, asc: claim.id]
+    )
+  end
+
+  @doc "The tenant's live claim on a node, or nil."
+  @spec live_for(Ecto.UUID.t(), tenant_id()) :: NodeClaim.t() | nil
+  def live_for(node_id, tenant_id),
+    do: node_id |> live() |> Enum.find(&(&1.tenant_id == tenant_id))
+
+  @doc """
+  The tenant that enrolled the node, as `{:ok, tenant_id}`, or `:none` for a
+  node nobody claimed. Its claim may have ended.
+  """
+  @spec enroller(Ecto.UUID.t()) :: {:ok, tenant_id()} | :none
+  def enroller(node_id) do
+    Repo.one(
+      from(claim in NodeClaim,
+        where: claim.node_id == ^node_id,
+        order_by: [asc: claim.claimed_at, asc: claim.id],
+        limit: 1,
+        select: {:ok, claim.tenant_id}
+      )
+    ) || :none
+  end
+
+  @doc "Whether the tenant is the one that enrolled the node."
+  @spec enrolled_for?(Ecto.UUID.t(), tenant_id()) :: boolean()
+  def enrolled_for?(node_id, tenant_id), do: enroller(node_id) == {:ok, tenant_id}
+
+  @doc "Whether the tenant has ever claimed the node."
+  @spec ever?(Ecto.UUID.t(), tenant_id()) :: boolean()
+  def ever?(node_id, tenant_id) do
+    Repo.exists?(
+      from(claim in NodeClaim,
+        where: claim.node_id == ^node_id,
+        where: fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id))
+      )
+    )
+  end
+
+  @doc "The tenant a network belongs to."
+  @spec tenant_of(Ecto.UUID.t()) :: tenant_id()
+  def tenant_of(network_id),
+    do:
+      Repo.one(
+        from(network in Network, where: network.id == ^network_id, select: network.tenant_id)
+      )
+
+  @doc """
+  The live claims of a network's tenant, for a query to join on `node_id`.
+  There is at most one for each node.
+  """
+  @spec live_in(Ecto.UUID.t()) :: Ecto.Query.t()
+  def live_in(network_id) do
+    from(claim in NodeClaim,
+      join: network in Network,
+      on:
+        network.id == ^network_id and
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
+      where: is_nil(claim.ended_at)
+    )
+  end
+
+  @doc "A subject's live nodes, in the order they were claimed, as its tenant has them."
+  @spec active_nodes(:machine_id | :user_id | :case_runtime_id, Ecto.UUID.t()) :: [Node.t()]
+  def active_nodes(owner, subject_id)
+      when owner in [:machine_id, :user_id, :case_runtime_id] do
+    from(claim in NodeClaim,
+      join: node in Node,
+      on: node.id == claim.node_id,
+      where: field(claim, ^owner) == ^subject_id,
+      where: is_nil(claim.ended_at) and node.status == :active,
+      order_by: [asc: claim.claimed_at, asc: claim.id],
+      select: {node, claim}
+    )
+    |> Repo.all()
+    |> Enum.map(fn {node, claim} -> view(node, claim) end)
+  end
+end

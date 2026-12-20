@@ -52,7 +52,7 @@ defmodule Sixnet.Overlay.Roster do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Network
-  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Repo
   alias Sixnet.Subjects
@@ -302,11 +302,8 @@ defmodule Sixnet.Overlay.Roster do
     end
   end
 
-  defp nodes(machine_id) do
-    Repo.all(
-      from(n in Node, where: n.machine_id == ^machine_id and n.status != :revoked, order_by: n.id)
-    )
-  end
+  defp nodes(machine_id),
+    do: :machine_id |> NodeClaims.active_nodes(machine_id) |> Enum.sort_by(& &1.id)
 
   defp removal_networks(machine) do
     [
@@ -356,7 +353,13 @@ defmodule Sixnet.Overlay.Roster do
 
   defp revoke_nodes(actor, removed, seeded) do
     Enum.reduce_while(nodes(removed.id), {:ok, removed}, fn node, acc ->
-      case Overlay.revoke_node_under_locks(actor, node, "machine removed", seeded) do
+      case Overlay.release_node_under_locks(
+             actor,
+             node,
+             removed.tenant_id,
+             "machine removed",
+             seeded
+           ) do
         {:ok, _revoked} -> {:cont, acc}
         {:error, reason} -> {:halt, {:error, reason}}
       end

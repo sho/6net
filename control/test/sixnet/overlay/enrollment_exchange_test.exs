@@ -73,7 +73,7 @@ defmodule Sixnet.Overlay.EnrollmentExchangeTest do
       assert reloaded.node_credential_hash == Credentials.hash(answer.node_credential)
       refute reloaded.node_credential_hash == answer.node_credential
 
-      assert ["enrolled", "credential_issued"] = Enum.map(node_events(node), & &1.kind)
+      assert ["enrolled", "claimed", "credential_issued"] = Enum.map(node_events(node), & &1.kind)
       assert List.last(events(enrollment)).kind == "exchanged"
     end
 
@@ -95,7 +95,7 @@ defmodule Sixnet.Overlay.EnrollmentExchangeTest do
       assert token.case_runtime_id == runtime.id
       assert token.revoked_at == nil
 
-      assert ["enrolled", "credential_issued", "token_issued"] =
+      assert ["enrolled", "claimed", "credential_issued", "token_issued"] =
                Enum.map(node_events(registered.node), & &1.kind)
     end
 

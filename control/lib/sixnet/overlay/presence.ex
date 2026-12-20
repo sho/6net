@@ -53,6 +53,8 @@ defmodule Sixnet.Overlay.Presence do
 
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.AfterCommit
   alias Sixnet.Events
@@ -138,10 +140,12 @@ defmodule Sixnet.Overlay.Presence do
   def machine_seen_since?(machine_id, %DateTime{} = at) do
     Repo.exists?(
       from(node in Node,
+        join: claim in NodeClaim,
+        on: claim.node_id == node.id and is_nil(claim.ended_at),
         left_join: presence in NodePresence,
         on: presence.node_id == node.id,
-        where: node.machine_id == ^machine_id and node.status == :active,
-        where: node.inserted_at > ^at or presence.last_seen_at > ^at
+        where: claim.machine_id == ^machine_id and node.status == :active,
+        where: claim.claimed_at > ^at or presence.last_seen_at > ^at
       )
     )
   end
@@ -223,17 +227,20 @@ defmodule Sixnet.Overlay.Presence do
   def node_with_presence(%Subject{kind: "runtime", id: run_id}) do
     query =
       from(node in Node,
+        join: claim in NodeClaim,
+        on: claim.node_id == node.id and is_nil(claim.ended_at),
         join: presence in NodePresence,
         on: presence.node_id == node.id,
-        where: node.case_runtime_id == ^run_id,
+        where: claim.case_runtime_id == ^run_id,
         where: node.status == :active,
-        order_by: [desc: node.inserted_at],
-        limit: 1
+        order_by: [desc: claim.claimed_at],
+        limit: 1,
+        select: {node, claim}
       )
 
     case Repo.one(query) do
       nil -> {:error, :not_yet}
-      %Node{} = node -> {:ok, node}
+      {%Node{} = node, claim} -> {:ok, NodeClaims.view(node, claim)}
     end
   end
 end

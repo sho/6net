@@ -18,8 +18,10 @@ defmodule Sixnet.Overlay.ComputerNodes do
      `Sixnet.Overlay.ComputerRunners`).
 
   It reads no enrollment state: head's register callback asks it of an
-  `issued` enrollment. `of/1` asks it of the one enrollment a node has
-  (`enrollments_one_per_node`), and only while that is `registered` or
+  `issued` enrollment. `of/1` asks it of the one enrollment of a node's that
+  carries the mark: a computer's node is never attached to a second tenant,
+  nor a computer's enrollment to another node
+  (`Sixnet.Overlay.EnrollmentFlow.attach/2`). It asks only while that is `registered` or
   `exchanged` and the node is active. Revoking the node is what ends it: a
   bound enrollment has no later state.
 
@@ -74,7 +76,14 @@ defmodule Sixnet.Overlay.ComputerNodes do
   @spec of(Node.t()) :: answer()
   def of(%Node{id: node_id, machine_id: machine_id, status: :active})
       when is_binary(machine_id) do
-    case Repo.get_by(Enrollment, node_id: node_id) do
+    marked =
+      from(enrollment in Enrollment,
+        where: enrollment.node_id == ^node_id and not is_nil(enrollment.computer_id),
+        order_by: [asc: enrollment.inserted_at, asc: enrollment.id],
+        limit: 1
+      )
+
+    case Repo.one(marked) do
       %Enrollment{} = enrollment -> bound(enrollment)
       nil -> :none
     end

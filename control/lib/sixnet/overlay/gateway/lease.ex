@@ -82,6 +82,7 @@ defmodule Sixnet.Overlay.Gateway.Lease do
   alias Sixnet.Overlay.Gateway
   alias Sixnet.Overlay.Gateway.LeaseToken
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Repo
 
@@ -208,8 +209,11 @@ defmodule Sixnet.Overlay.Gateway.Lease do
   # gateway resolves the id in its own config document either way.
   defp wake_node_behind(node_service_id) do
     case Repo.get(NodeService, node_service_id) do
-      nil -> :ok
-      %NodeService{} = service -> wake_if_case_node(Repo.preload(service, :node).node)
+      nil ->
+        :ok
+
+      %NodeService{organization_id: org_id} = service ->
+        Repo.preload(service, :node).node |> NodeClaims.seen_in(org_id) |> wake_if_case_node()
     end
   end
 

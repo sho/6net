@@ -11,7 +11,9 @@ defmodule Sixnet.Overlay.Revocation do
       runtime's own `org_egress_selection` exit paths and stamps them with the
       "case runtime ended" reason, so an operator reading the row can tell a
       finished case from a seized node;
-    * `Sixnet.Overlay.Nodes.revoke/3` appends `node_events.revoked`, whose
+    * `Sixnet.Overlay.Nodes.release/5` ends the runtime's claim on the node.
+      No other tenant has a runtime's node, so that is its revocation:
+      `node_events.revoked`, whose
       projection revokes every runtime token the node holds, deactivates every
       grant it holds (which withdraws the node's `platform_default` edges to the
       gateway), and enqueues the render that reconverges the head.
@@ -40,11 +42,10 @@ defmodule Sixnet.Overlay.Revocation do
   queued retry and the immediate attempt can both reach the same runtime.
   """
 
-  import Ecto.Query
-
   alias Sixnet.Actor
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Nodes
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
@@ -107,7 +108,7 @@ defmodule Sixnet.Overlay.Revocation do
 
         with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
              {:ok, _withdrawn} <- Grants.withdraw_for_runtime_end(actor, run),
-             {:ok, revoked} <- Nodes.revoke(actor, node, @reason, seeded) do
+             {:ok, revoked} <- Nodes.release(actor, node, run.tenant_id, @reason, seeded) do
           {:ok, %{node: revoked, runtime: run}}
         end
     end
@@ -116,13 +117,6 @@ defmodule Sixnet.Overlay.Revocation do
   # The runtime's live node, if it still has one. A node revoked earlier folds
   # to `:revoked` and is excluded, which is what makes a second revocation a
   # `{:ok, :already_revoked}` rather than a doomed append onto a revoked stream.
-  defp active_node(%Subject{kind: "runtime", id: run_id}) do
-    Repo.one(
-      from(node in Node,
-        where: node.case_runtime_id == ^run_id,
-        where: node.status == :active,
-        limit: 1
-      )
-    )
-  end
+  defp active_node(%Subject{kind: "runtime", id: run_id}),
+    do: :case_runtime_id |> NodeClaims.active_nodes(run_id) |> List.first()
 end

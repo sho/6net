@@ -2,10 +2,10 @@ defmodule Sixnet.Overlay.NodeReducer do
   @moduledoc """
   Pure fold over one node's `node_events` stream.
 
-  Derives everything the `nodes` row says, plus the whole of `node_keys` and
-  `runtime_tokens` — three tables, one stream, because all three describe the
-  same aggregate and none of them can be true while the others are stale
-  (design §3).
+  Derives everything the `nodes` row says, plus the whole of `node_keys`,
+  `runtime_tokens` and `node_claims` — four tables, one stream, because all of
+  them describe the same aggregate and none of them can be true while the
+  others are stale (design §3).
 
   Reads only the events it is handed: no database, no clock. Every timestamp
   comes off an event's `occurred_at`, so a replay two months later rebuilds the
@@ -20,6 +20,10 @@ defmodule Sixnet.Overlay.NodeReducer do
   never be handed a live key or a live token by a race. `revoked` itself is
   idempotent for the same reason: the first one's clock is the one that closed
   the intervals.
+
+  A `claimed` after it is the one event that still says something, because the
+  migration that introduced claims wrote one for nodes already revoked: it is
+  recorded as a claim that ended with the node, and never as a live one.
 
   **A success supersedes the last failure.** `updated` clears
   `last_update_failure`; the column answers "what went wrong with the update
@@ -39,7 +43,9 @@ defmodule Sixnet.Overlay.NodeReducer do
     version: nil,
     last_update_failure: nil,
     keys: [],
-    runtime_tokens: []
+    runtime_tokens: [],
+    claims: [],
+    revoked_at: nil
   }
 
   @type key_interval :: %{
@@ -55,6 +61,18 @@ defmodule Sixnet.Overlay.NodeReducer do
           case_runtime_id: Ecto.UUID.t() | nil,
           issued_at: DateTime.t(),
           revoked_at: DateTime.t() | nil
+        }
+
+  @type claim :: %{
+          id: Ecto.UUID.t(),
+          tenant_id: Ecto.UUID.t() | nil,
+          name: String.t(),
+          machine_id: Ecto.UUID.t() | nil,
+          user_id: Ecto.UUID.t() | nil,
+          case_runtime_id: Ecto.UUID.t() | nil,
+          enrollment_id: Ecto.UUID.t() | nil,
+          claimed_at: DateTime.t(),
+          ended_at: DateTime.t() | nil
         }
 
   @doc "The state a node with no events is in."
@@ -74,7 +92,12 @@ defmodule Sixnet.Overlay.NodeReducer do
     apply_kind(kind, payload, at, state)
   end
 
-  # Deliberately first: revocation is absorbing, so nothing below runs after it
+  # The one thing a revoked node may still be told: who had it. See the
+  # moduledoc.
+  defp apply_kind("claimed", payload, at, %{status: :revoked} = state),
+    do: %{state | claims: state.claims ++ [%{claim(payload, at) | ended_at: state.revoked_at}]}
+
+  # Deliberately before the rest: revocation is absorbing, so nothing below runs after it
   # (including a second `revoked`, which is how that stays idempotent).
   defp apply_kind(_kind, _payload, _at, %{status: :revoked} = state), do: state
 
@@ -106,7 +129,41 @@ defmodule Sixnet.Overlay.NodeReducer do
     %{state | runtime_tokens: state.runtime_tokens ++ [token]}
   end
 
-  defp apply_kind("renamed", payload, _at, state), do: %{state | name: payload["name"]}
+  # A rename is by whoever enrolled the node, so it renames their claim. What
+  # another tenant calls the node is that tenant's.
+  defp apply_kind("renamed", payload, _at, state) do
+    claims =
+      case state.claims do
+        [%{ended_at: nil} = first | others] -> [%{first | name: payload["name"]} | others]
+        claims -> claims
+      end
+
+    %{state | name: payload["name"], claims: claims}
+  end
+
+  defp apply_kind("claimed", payload, at, state),
+    do: %{state | claims: state.claims ++ [claim(payload, at)]}
+
+  # The tokens of the tenant that let go are its own: they end with its claim,
+  # and no other tenant's do.
+  defp apply_kind("claim_ended", payload, at, state) do
+    case Enum.find(state.claims, &(&1.id == payload["claim_id"])) do
+      nil ->
+        state
+
+      ended ->
+        %{
+          state
+          | claims:
+              Enum.map(state.claims, &if(&1.id == ended.id, do: end_claim(&1, at), else: &1)),
+            runtime_tokens:
+              Enum.map(
+                state.runtime_tokens,
+                &if(issued_under?(&1, ended), do: revoke_token(&1, at), else: &1)
+              )
+        }
+    end
+  end
 
   defp apply_kind("key_rotated", payload, at, state) do
     keys =
@@ -130,6 +187,8 @@ defmodule Sixnet.Overlay.NodeReducer do
     %{
       state
       | status: :revoked,
+        revoked_at: at,
+        claims: Enum.map(state.claims, &end_claim(&1, at)),
         keys: Enum.map(state.keys, &close_interval(&1, at, "node_revoked")),
         runtime_tokens: Enum.map(state.runtime_tokens, &revoke_token(&1, at))
     }
@@ -137,6 +196,28 @@ defmodule Sixnet.Overlay.NodeReducer do
 
   # Deliberately last and deliberately total: see the moduledoc.
   defp apply_kind(_kind, _payload, _at, state), do: state
+
+  defp claim(payload, at) do
+    %{
+      id: payload["claim_id"],
+      tenant_id: payload["tenant_id"],
+      name: payload["name"],
+      machine_id: payload["machine_id"],
+      user_id: payload["user_id"],
+      case_runtime_id: payload["case_runtime_id"],
+      enrollment_id: payload["enrollment_id"],
+      claimed_at: at,
+      ended_at: nil
+    }
+  end
+
+  defp end_claim(%{ended_at: nil} = claim, at), do: %{claim | ended_at: at}
+  defp end_claim(claim, _at), do: claim
+
+  defp issued_under?(token, claim) do
+    (not is_nil(claim.case_runtime_id) and token.case_runtime_id == claim.case_runtime_id) or
+      (not is_nil(claim.enrollment_id) and token.enrollment_id == claim.enrollment_id)
+  end
 
   defp open_key(keys, nil, _at), do: keys
 

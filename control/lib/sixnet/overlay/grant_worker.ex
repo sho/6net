@@ -35,6 +35,13 @@ defmodule Sixnet.Overlay.GrantWorker do
   `Sixnet.Overlay.UserGrants.ensure_member_grant/4`, which reads the membership
   under the lock its removal takes. No live membership is `:obsolete` too.
 
+  ## Whose node it is, there
+
+  A node may be several tenants', and the job is one tenant's. The owner is read
+  for the job's organization (`Sixnet.Overlay.NodeClaims`), and a tenant that
+  let go of the node before the job ran is `:obsolete`, however live the node is
+  elsewhere.
+
   ## No enrollment lock
 
   `ensure/4` takes `node_grant_events → reach_grant_events → node_events`, after
@@ -69,6 +76,7 @@ defmodule Sixnet.Overlay.GrantWorker do
   alias Sixnet.Actor
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
 
@@ -141,16 +149,24 @@ defmodule Sixnet.Overlay.GrantWorker do
     with %Node{} = node <- Repo.get(Node, node_id),
          %{id: _} = organization <- Repo.get(Network, org_id) do
       actor = Actor.system(:overlay_head, network_id: organization.id)
-      place(actor, node, organization, causation_id: registered_event_id)
+
+      node
+      |> NodeClaims.seen_in(organization.id)
+      |> place(actor, organization, causation_id: registered_event_id)
     else
       nil -> {:error, :obsolete}
     end
   end
 
-  defp place(actor, %Node{user_id: nil} = node, organization, opts),
-    do: Grants.ensure(actor, node, organization, opts)
+  # The tenant let go of the node since: the node may well be another's still.
+  defp place(%Node{status: :revoked}, _actor, _organization, _opts), do: {:error, :obsolete}
 
-  defp place(actor, %Node{} = node, organization, opts),
+  defp place(%Node{user_id: nil} = node, actor, organization, opts) do
+    owner_id = node.machine_id || node.case_runtime_id
+    Grants.ensure(actor, node, organization, Keyword.put(opts, :owner_id, owner_id))
+  end
+
+  defp place(%Node{} = node, actor, organization, opts),
     do: UserGrants.ensure_member_grant(actor, node, organization, opts)
 
   defp outcome({:ok, _grant}), do: :granted

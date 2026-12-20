@@ -70,6 +70,8 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Ledger
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
@@ -122,7 +124,9 @@ defmodule Sixnet.Overlay.Grants do
   `{:error, :node_not_active}`. Revocation is terminal and terminal everywhere
   (`Sixnet.Overlay.Nodes.revoke/3`), so an organization that has never seen
   this node must refuse it too — otherwise a seized laptop re-enters the
-  network through the one tenant that had no reason to know. Read from the row
+  network through the one tenant that had no reason to know. A live node the
+  organization's tenant has no claim on is `{:error, :node_not_claimed}`: it is
+  somebody else's device (`Sixnet.Overlay.NodeClaims`). Read from the row
   rather than from the struct the caller is holding, which may have been
   enrolled long enough ago to be wrong.
   """
@@ -146,8 +150,13 @@ defmodule Sixnet.Overlay.Grants do
              :ok <- lock_org(NodeServiceEvent, org_id),
              :ok <- lock_org(ReachGrantEvent, org_id),
              :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node.id, Repo),
-             :ok <- node_active(node.id) do
+             :ok <- node_active(node.id),
+             %Node{status: :active} = node <-
+               Node |> Repo.get!(node.id) |> NodeClaims.seen_in(org_id) do
           place_grant(actor, grant_id, node, org_id, [])
+        else
+          %Node{} -> {:error, :node_not_claimed}
+          {:error, reason} -> {:error, reason}
         end
       end)
     end
@@ -192,6 +201,10 @@ defmodule Sixnet.Overlay.Grants do
   `:causation_id` in `opts` is stamped on the `granted` event — the enrollment
   `registered` event the worker carries — or on the `reactivated`. The platform
   edges keep their own causation, the event this appends.
+
+  `:owner_id` in `opts` is the person, machine or runtime the caller decided
+  this for. A node that is somebody else's in this organization by the time the
+  locks are held is `:obsolete`, as is one its tenant has no claim on at all.
   """
   @spec ensure(term(), Node.t(), Network.ref(), keyword()) ::
           {:ok, NodeGrant.t()} | {:error, term()}
@@ -229,7 +242,7 @@ defmodule Sixnet.Overlay.Grants do
   # `place_grant/5` mints the `dns_label` from, so the label reflects the name as
   # it stands at grant time (the moduledoc rule) and not a pre-lock snapshot.
   defp ensure_under_locks(actor, grant_id, node_id, org_id, opts) do
-    case Repo.get(Node, node_id) do
+    case owned_node(node_id, org_id, opts[:owner_id]) do
       %Node{status: :active} = node ->
         case existing_grant(node_id, org_id) do
           %NodeGrant{status: :active} = grant -> {:ok, grant}
@@ -239,6 +252,16 @@ defmodule Sixnet.Overlay.Grants do
 
       _revoked_or_gone ->
         {:error, :obsolete}
+    end
+  end
+
+  # The node as this organization's tenant has it: its name is the one the label
+  # is minted from. `nil` when it is gone, or is not `owner_id`'s.
+  defp owned_node(node_id, org_id, owner_id) do
+    with %Node{} = node <- Repo.get(Node, node_id) do
+      seen = NodeClaims.seen_in(node, org_id)
+      owners = [seen.machine_id, seen.user_id, seen.case_runtime_id]
+      if is_nil(owner_id) or owner_id in owners, do: seen
     end
   end
 
@@ -426,10 +449,10 @@ defmodule Sixnet.Overlay.Grants do
   def gateway_service(org_id) do
     Repo.one(
       from(service in NodeService,
-        join: node in Node,
-        on: node.id == service.node_id,
+        join: claim in NodeClaim,
+        on: claim.node_id == service.node_id and is_nil(claim.ended_at),
         join: machine in Subject,
-        on: machine.id == node.machine_id,
+        on: machine.id == claim.machine_id,
         where: service.organization_id == ^org_id,
         where: service.kind == :gateway,
         where: service.status == :approved,
@@ -641,13 +664,7 @@ defmodule Sixnet.Overlay.Grants do
   # direction the linkage runs (there is no `node_id` on `agent_runs`). Active
   # only: a revoked node holds no address to render a path's `src` from.
   defp case_node_ids(run_id) do
-    Repo.all(
-      from(node in Node,
-        where: node.case_runtime_id == ^run_id,
-        where: node.status == :active,
-        select: node.id
-      )
-    )
+    for node <- NodeClaims.active_nodes(:case_runtime_id, run_id), do: node.id
   end
 
   # The live egress paths the runtime's case nodes hold — the derivation's

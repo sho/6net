@@ -34,7 +34,10 @@ defmodule Sixnet.Overlay.UserGrants do
       `Sixnet.Overlay.Grants.ensure/4`; a grant an admin ended, through
       `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
     * it **ends** the active grants in organizations where the person has no
-      live membership at all, as "membership ended". A membership the close
+      live membership at all, as "membership ended". Only in organizations of
+      the person's own tenant: their device may be another tenant's as well
+      (`Sixnet.Overlay.NodeClaims`), and is not theirs to take out of that one.
+      With no membership left the tenant's claim on the device ends. A membership the close
       of its organization ended counts as held here: a close ends no grant
       and revokes no node, so a reopen finds them whole (see
       `Sixnet.Accounts.Subjects.closed_with_organization_ids/1`). A live membership whose
@@ -74,6 +77,8 @@ defmodule Sixnet.Overlay.UserGrants do
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrantEvent
@@ -211,7 +216,8 @@ defmodule Sixnet.Overlay.UserGrants do
              :ok <- member(org_id, user_id),
              :ok <- Grants.lock_organizations([org_id]),
              :ok <- not_ended_by_admin(node_id, org_id) do
-          Grants.ensure(actor, node, %{organization | overlay_prefix: prefix}, opts)
+          organization = %{organization | overlay_prefix: prefix}
+          Grants.ensure(actor, node, organization, Keyword.put(opts, :owner_id, user_id))
         end
       end)
     end
@@ -312,8 +318,10 @@ defmodule Sixnet.Overlay.UserGrants do
 
   def organization_ids_for_users(user_ids) when is_list(user_ids) do
     nodes =
-      from(node in Node,
-        where: node.user_id in ^user_ids and node.status == :active,
+      from(claim in NodeClaim,
+        join: node in Node,
+        on: node.id == claim.node_id and node.status == :active,
+        where: claim.user_id in ^user_ids and is_nil(claim.ended_at),
         select: node.id
       )
 
@@ -363,7 +371,7 @@ defmodule Sixnet.Overlay.UserGrants do
 
     nodes
     |> Enum.reduce_while({:ok, %{ensured: [], ended: []}}, fn node, {:ok, acc} ->
-      case reconcile_node(node, by_id, member_of, MapSet.new(org_ids)) do
+      case reconcile_node(user, node, by_id, member_of, MapSet.new(org_ids)) do
         {:ok, outcome} ->
           {:cont,
            {:ok, %{ensured: acc.ensured ++ outcome.ensured, ended: acc.ended ++ outcome.ended}}}
@@ -394,13 +402,28 @@ defmodule Sixnet.Overlay.UserGrants do
     end
   end
 
-  defp reconcile_node(%Node{id: node_id} = node, by_id, member_of, seeded) do
-    grants = Repo.all(from(g in NodeGrant, where: g.node_id == ^node_id))
+  defp reconcile_node(user, %Node{id: node_id} = node, by_id, member_of, seeded) do
+    # Only in their tenant's organizations: the device may be another tenant's
+    # too, and its grants there follow that tenant's memberships.
+    grants =
+      Repo.all(
+        from(g in NodeGrant,
+          join: organization in assoc(g, :organization),
+          where: g.node_id == ^node_id,
+          where:
+            fragment(
+              "? IS NOT DISTINCT FROM ?",
+              organization.tenant_id,
+              type(^user.tenant_id, :binary_id)
+            )
+        )
+      )
 
     if MapSet.size(member_of) == 0 do
       actor = Actor.system(:overlay_membership)
 
-      with {:ok, _} <- Nodes.revoke(actor, node, "last membership ended", seeded) do
+      with {:ok, _} <-
+             Nodes.release(actor, node, user.tenant_id, "last membership ended", seeded) do
         ended = grants |> Enum.filter(&(&1.status == :active)) |> Enum.map(&Repo.reload!/1)
         {:ok, %{ensured: [], ended: ended}}
       end
@@ -424,20 +447,27 @@ defmodule Sixnet.Overlay.UserGrants do
   end
 
   # No grant yet is placed; an ended one is brought back only if
-  # reconciliation ended it.
+  # reconciliation ended it, or if it ended before the device was last claimed.
+  # Letting a device go ends every grant it had, and a person who joins with it
+  # again is starting over: no admin has ended the place it is asking for.
   defp ours_to_ensure?(nil), do: true
   defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
 
-  defp ours_to_ensure?(%NodeGrant{id: grant_id}),
-    do: last_end_reason(grant_id) == @membership_ended
+  defp ours_to_ensure?(%NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id}) do
+    {reason, ended_at} = last_end(grant_id)
+    claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
 
-  defp last_end_reason(grant_id) do
+    reason == @membership_ended or
+      (not is_nil(claim) and DateTime.before?(ended_at, claim.claimed_at))
+  end
+
+  defp last_end(grant_id) do
     Repo.one(
       from(e in NodeGrantEvent,
         where: e.node_grant_id == ^grant_id and e.kind == "deactivated",
         order_by: [desc: e.seq],
         limit: 1,
-        select: e.payload["reason"]
+        select: {e.payload["reason"], e.occurred_at}
       )
     )
   end
@@ -463,7 +493,7 @@ defmodule Sixnet.Overlay.UserGrants do
       # keeping only organizations with a gateway (a gateway implies a
       # prefix). `UserGrantsTest` pins it: `reconcile_locked/1` spends no
       # prefix slot.
-      case Grants.ensure(actor(organization), node, organization) do
+      case Grants.ensure(actor(organization), node, organization, owner_id: node.user_id) do
         {:ok, grant} -> {:cont, {:ok, done ++ [grant]}}
         {:error, :obsolete} -> {:cont, {:ok, done}}
         {:error, reason} -> {:halt, {:error, reason}}

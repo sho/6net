@@ -178,6 +178,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Head
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeKey
@@ -937,6 +939,200 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     end
   end
 
+  @doc """
+  Gives a device that is already on the network to a second tenant.
+
+  An enrolment is a tenant saying "a device may join here as this person". A
+  new device joins by registering with the enrolment's key. One that is on the
+  network already has a key and must not register again, so it brings the
+  enrolment here instead. `node` is the device, proved by the address the
+  gateway attributed to it and by its own credential. The nonce is the
+  tenant's word. The device keeps its one key and its one credential, and gets
+  the addresses this tenant gives the person, beside the ones it has.
+
+  The node is claimed for the enrolment's tenant (`Sixnet.Overlay.Nodes.claim/3`),
+  the enrolment is spent, and the grants a registration would queue are queued,
+  in one transaction. After it commits the enrolment's unused pre-auth key is
+  withdrawn from the head, which is not otherwise told: the device is the one
+  it knows, and its World is rendered again as its grants arrive.
+
+  Answers `{:ok, %{node_id:, network_id:}}`. Asking again with the enrolment
+  this device was attached by answers the same and changes nothing, so a lost
+  response can be retried.
+
+  The refusals, none of which says more than its name:
+
+    * `:refused` — there is no such enrolment, the nonce is not its nonce, or it
+      is spent, expired or ended; the device is revoked; the person, machine or
+      membership it names is gone. Nor is everything attachable. A runtime's or
+      a computer's enrolment is for the guest it was made for, and a device that
+      is the platform's, a runtime's or a computer's is nobody else's to have.
+    * `:compromised` — another device has it. Whoever has a nonce that is
+      right but not theirs took it from somewhere, so this is recorded as
+      `exchange/2` records it.
+    * `:already_claimed` — the device is this tenant's already, by another
+      enrolment. Changing whose it is there starts with revoking it there.
+    * `:organization_closed` — the enrolment's network is closed.
+  """
+  @spec attach(Node.t(), exchange_request()) ::
+          {:ok, %{node_id: Ecto.UUID.t(), network_id: Ecto.UUID.t()}}
+          | {:error, :refused | :compromised | :already_claimed | :organization_closed | term()}
+  def attach(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
+      when is_binary(nonce) do
+    case Repo.get(Enrollment, enrollment_id) do
+      nil ->
+        Logger.warning(
+          "overlay attach named an enrollment that does not exist - " <>
+            "enrollment_id: #{enrollment_id}, node_id: #{node.id}"
+        )
+
+        {:error, :refused}
+
+      %Enrollment{id: id, organization_id: org_id} = enrollment ->
+        attached =
+          committed(
+            AfterCommit.transact(fn ->
+              scope = actor(Repo.get!(Network, org_id))
+
+              # The same locks in the same order as `exchange/2`, and the node's
+              # own last (`Nodes.claim/3`).
+              with :ok <- NodeSubject.lock(scope, subject(enrollment)),
+                   :ok <-
+                     Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo,
+                       organization_id: org_id
+                     ) do
+                keep(present(Repo.get!(Enrollment, id), node, nonce))
+              end
+            end)
+          )
+
+        with {:ok, {answer, spent_key_id}} <- attached do
+          :ok = withdraw(spent_key_id)
+          {:ok, answer}
+        end
+    end
+  end
+
+  # The nonce first and one answer for a wrong one, as in `trade/3`.
+  defp present(%Enrollment{} = enrollment, %Node{} = node, nonce) do
+    if Plug.Crypto.secure_compare(hash(nonce), enrollment.nonce_hash) do
+      attach_bound(enrollment, node)
+    else
+      Logger.warning(
+        "overlay attach presented the wrong nonce - " <>
+          "enrollment_id: #{enrollment.id}, node_id: #{node.id}"
+      )
+
+      {:error, :refused}
+    end
+  end
+
+  defp attach_bound(%Enrollment{state: :compromised}, _node), do: {:error, :compromised}
+
+  defp attach_bound(%Enrollment{node_id: bound} = enrollment, %Node{id: presenting} = node)
+       when is_binary(bound) and bound != presenting,
+       do: compromise_exchange(enrollment, node)
+
+  # This device's own. The answer again while the claim it made still stands,
+  # and not once the tenant has taken the device back.
+  defp attach_bound(%Enrollment{node_id: bound} = enrollment, %Node{}) when is_binary(bound) do
+    if Enum.any?(NodeClaims.live(bound), &(&1.enrollment_id == enrollment.id)),
+      do: {:ok, {attached(enrollment, bound), nil}},
+      else: {:error, :refused}
+  end
+
+  defp attach_bound(
+         %Enrollment{state: :issued, case_runtime_id: nil, computer_id: nil} = enrollment,
+         %Node{} = node
+       ) do
+    with true <- live?(enrollment) || {:error, :refused},
+         :ok <- Network.check_open(enrollment.organization_id),
+         :ok <- attachable(node) do
+      claim(enrollment, node)
+    else
+      {:cancel, :organization_closed} -> {:error, :organization_closed}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp attach_bound(%Enrollment{}, _node), do: {:error, :refused}
+
+  # A device somebody carries or keeps: a tenant's person's or its machine's.
+  defp attachable(%Node{} = node) do
+    claims = NodeClaims.live(node.id)
+
+    if claims != [] and Enum.all?(claims, &shareable?/1),
+      do: :ok,
+      else: {:error, :refused}
+  end
+
+  defp shareable?(%NodeClaim{case_runtime_id: run_id}) when is_binary(run_id), do: false
+
+  defp shareable?(%NodeClaim{machine_id: machine_id}) when is_binary(machine_id) do
+    platform = Network.platform_id()
+
+    case Repo.get(Subject, machine_id) do
+      %Subject{organization_id: ^platform} -> false
+      %Subject{computer_id: computer_id} -> is_nil(computer_id)
+    end
+  end
+
+  defp shareable?(%NodeClaim{}), do: true
+
+  # The claim, then the enrolment it spends, then what a registration owes
+  # (`bind/2`). `exchanged` as well as `registered`, because the nonce is spent
+  # and there is nothing to trade it for: the device has its credential.
+  defp claim(%Enrollment{} = enrollment, %Node{} = node) do
+    actor = actor(Repo.get!(Network, enrollment.organization_id))
+
+    attrs =
+      Map.merge(subject(enrollment), %{name: node_name(enrollment), enrollment_id: enrollment.id})
+
+    with :ok <- admitted(enrollment),
+         {:ok, node} <- Nodes.claim(actor, node, attrs),
+         {:ok, bound, registered_event_id} <-
+           Enrollments.register_returning(actor, enrollment, %{
+             node_id: node.id,
+             node_key: open_key(node.id),
+             machine_key: machine_key(node.id),
+             head_node_id: node.head_node_id
+           }),
+         {:ok, _spent} <- Enrollments.exchange(actor, bound),
+         :ok <- enqueue_grants(node.id, grant_organizations(enrollment), registered_event_id),
+         :ok <- reconcile_person(enrollment) do
+      {:ok, {attached(enrollment, node.id), enrollment.preauth_key_id}}
+    else
+      {:error, reason} when reason in [:node_not_active, :subject_not_in_organization] ->
+        {:error, :refused}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # The machine key the device registered with, so that the head presenting this
+  # enrolment's key later is held to the same device (`mismatched_key/2`).
+  defp machine_key(node_id) do
+    Repo.one(
+      from(enrollment in Enrollment,
+        where: enrollment.node_id == ^node_id and not is_nil(enrollment.machine_key),
+        order_by: [asc: enrollment.inserted_at, asc: enrollment.id],
+        limit: 1,
+        select: enrollment.machine_key
+      )
+    )
+  end
+
+  # A machine made for a computer is its computer's, whoever minted this.
+  defp admitted(%Enrollment{machine_id: machine_id}) when is_binary(machine_id) do
+    if is_nil(Repo.get!(Subject, machine_id).computer_id), do: :ok, else: {:error, :refused}
+  end
+
+  defp admitted(%Enrollment{}), do: :ok
+
+  defp attached(%Enrollment{organization_id: org_id}, node_id),
+    do: %{node_id: node_id, network_id: org_id}
+
   # ── The exchange state machine ────────────────────────────────────────────
 
   # The nonce FIRST, ahead of every other clause. A caller holding an
@@ -1314,7 +1510,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       Map.merge(subject(enrollment), %{
         name: node_name(enrollment),
         head_node_id: callback.head_node_id,
-        node_key: callback.node_key
+        node_key: callback.node_key,
+        enrollment_id: enrollment.id
       })
     )
   end

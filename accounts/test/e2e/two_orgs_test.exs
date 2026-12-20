@@ -1,7 +1,7 @@
 defmodule SixnetAccounts.E2E.TwoOrgsTest do
   @moduledoc """
-  The integration test of the design's section 5, every step of it, sharing
-  included. A control run beside it withholds one membership command, and
+  The integration test of the design's section 5, every step of it, sharing and
+  a device in both tenants included. A control run beside it withholds one membership command, and
   must fail at step 5.
 
   Real: a control plane built from `control/` as a release, running as its
@@ -9,7 +9,8 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   which the CLI's calls reach over HTTP; all HTTP between the two; both
   databases. Stood in for: the head, which answers `POST /api/v1/preauthkey`,
   and the devices, which the head reports to the control plane as it would
-  when they register.
+  when they register. Ada's laptop also calls the control plane itself, on the
+  listener devices use, with the address the gateway would sign for it.
 
   Between this service and the control plane, every answer to a changing call
   is lost the first time, so it passes only if each is recovered.
@@ -34,6 +35,8 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   @moduletag :e2e
   @moduletag :unboxed
   @moduletag timeout: 300_000
+
+  @attach "/overlay/enroll/attach"
 
   defmodule Lossy do
     @moduledoc "Forwards each call to the control plane, and loses the first answer to every key."
@@ -90,8 +93,12 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   defmodule Head do
     @moduledoc """
     The head, as the control plane calls it. It mints a key `hskey-auth-N`
-    whose id is `pak-N`, so a device stand-in knows the id to report.
+    whose id is `pak-N`, so a device stand-in knows the id to report. It keeps
+    the ids of the keys it was asked to delete.
     """
+
+    def start, do: Agent.start_link(fn -> [] end, name: __MODULE__)
+    def withdrawn, do: Agent.get(__MODULE__, & &1)
 
     @behaviour Plug
 
@@ -108,6 +115,12 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       reply(conn, %{"preAuthKey" => key})
     end
 
+    def call(%{method: "DELETE", request_path: "/api/v1/preauthkey"} = conn, _opts) do
+      %{query_params: %{"id" => id}} = conn = fetch_query_params(conn)
+      Agent.update(__MODULE__, &[id | &1])
+      reply(conn, %{})
+    end
+
     def call(conn, _opts), do: reply(conn, %{})
 
     defp reply(conn, body) do
@@ -118,6 +131,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   setup do
     control = System.fetch_env!("E2E_CONTROL_URL")
     head_port = "E2E_HEAD_PORT" |> System.fetch_env!() |> String.to_integer()
+    {:ok, _agent} = Head.start()
     start_supervised!({Bandit, plug: Head, ip: :loopback, port: head_port}, id: :head)
 
     accounts =
@@ -178,6 +192,35 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
         method: method,
         url: System.fetch_env!("E2E_CONTROL_URL") <> "/overlay/head" <> path,
         headers: [{"authorization", "Bearer " <> System.fetch_env!("E2E_HEAD_SECRET")}],
+        json: body,
+        retry: false
+      )
+
+    {response.status, response.body}
+  end
+
+  # A device's own call, as the gateway forwards it: the address it came from,
+  # signed, and the device's credential once it has one.
+  defp as_device(address, credential, method, path, body \\ nil) do
+    peer = address |> String.split("/") |> hd()
+    at = System.system_time(:second)
+
+    signature =
+      :hmac
+      |> :crypto.mac(:sha256, System.fetch_env!("E2E_INGRESS_SECRET"), "#{peer}:#{at}")
+      |> Base.url_encode64(padding: false)
+
+    response =
+      Req.request!(
+        method: method,
+        url: System.fetch_env!("E2E_NODE_URL") <> path,
+        headers:
+          [
+            {"x-overlay-peer", peer},
+            {"x-overlay-peer-ts", "#{at}"},
+            {"x-overlay-peer-sig", signature},
+            {"x-node-capver", "1"}
+          ] ++ if(credential, do: [{"authorization", "Bearer " <> credential}], else: []),
         json: body,
         retry: false
       )
@@ -487,6 +530,65 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     })
   end
 
+  ## A device in both tenants
+
+  # Ada as tenant `one` knows her: a person of its own, with an enrolment for
+  # whatever device she brings.
+  defp enrolment_of_one!(one) do
+    ada = UUIDv7.generate()
+    member = "/networks/#{one.network}/members/#{ada}"
+    api!(one, :put, "/people/#{ada}", 200, %{label: "Ada"})
+    api!(one, :put, member, 200)
+
+    %{"enrollment" => material} =
+      api!(one, :post, member <> "/enrollments", 201, %{label: "laptop"})
+
+    Map.take(material, ~w(enrollment_id nonce preauth_key))
+  end
+
+  # She brings it to `one` with the laptop she has. The first answer is taken
+  # as lost, so it is asked for twice.
+  defp attach!(one, laptop) do
+    %{"preauth_key" => "hskey-auth-" <> n} = material = enrolment_of_one!(one)
+    request = Map.take(material, ~w(enrollment_id nonce))
+    attach = fn -> as_device(laptop.address, laptop.credential, :post, @attach, request) end
+    expected = {200, %{"node_id" => laptop.node, "network_id" => one.network}}
+    assert attach.() == expected
+    assert attach.() == expected
+
+    # The key that came with it will never be used, so the head forgets it.
+    eventually(fn -> ("pak-" <> n) in Head.withdrawn() end)
+    addressed!(one, one.network, laptop.node)
+  end
+
+  # All of it, as the head is given it. A tenant is shown only its part.
+  defp whole_world(laptop) do
+    assert {200, world} = as_head(:get, "/world/#{laptop.head_node}", nil)
+    world
+  end
+
+  defp eventually_in!(laptop, places) do
+    eventually(fn ->
+      addresses = whole_world(laptop)["addresses"]
+
+      length(addresses) == length(places) and
+        Enum.all?(places, fn place ->
+          Enum.count(addresses, &in_prefix?(&1, place.prefix)) == 1
+        end)
+    end)
+  end
+
+  # Nothing in an answer names any of `others`: their ids, slugs or addresses.
+  defp refute_names(answer, others) do
+    text = Jason.encode!(answer)
+
+    for %{id: id, slug: slug, prefix: prefix} <- others do
+      refute text =~ id
+      refute text =~ ~s("#{slug}")
+      refute text =~ ~r/#{String.trim_trailing(prefix, "::/64")}:/
+    end
+  end
+
   ## The test
 
   test "two people, two organisations, two tenants, and a device in both organisations", ctx do
@@ -522,6 +624,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
     # Once it has its address, the device binds the token to itself.
     laptop = addressed!(native, personal.id, register!(material))
+    nonce = Map.take(material, ~w(enrollment_id nonce))
 
     assert {200, %{"node_id" => ^laptop}} =
              cli(ctx, laptop_token, :put, "/device", json: %{node_id: laptop})
@@ -532,7 +635,9 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert Enum.all?(networks, &(&1["pending"] == false))
 
     # 5. One node id and one key, and exactly two addresses, in Ada's /64 and
-    #    Acme's. Its settings name Acme's gateway: Acme is her home.
+    #    Acme's. Its settings name Acme's gateway: Acme is her home. Each
+    #    address is a job of its own, so Acme's may come after her own.
+    addressed!(native, acme.id, laptop)
     laptop_docs = step_5!(native, laptop, personal, acme, beta)
 
     # The device list, as the events consumer has read it.
@@ -614,9 +719,78 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     unshare!(ctx, laptop_token, acme, 8080)
     documents(native, personal.id, laptop, &(into(&1, laptop_acme, 8080) == []))
 
+    # 6b. Ada is in tenant `one` too, and brings it the same laptop. It proves
+    #     itself with the credential it got when it joined, and nothing else is
+    #     registered: one node id, one key, and three addresses in three /64s.
+    %{"prefix" => prefix, "slug" => slug} = api!(one, :get, "/networks/#{one.network}", 200)
+    place_of_one = %{id: one.network, slug: slug, prefix: prefix}
+    head_node = laptop_docs.world["head_node_id"]
+
+    assert {200, %{"node_id" => ^laptop, "node_credential" => credential}} =
+             as_device(laptop_acme, nil, :post, "/overlay/enroll/exchange", nonce)
+
+    device = %{node: laptop, head_node: head_node, address: laptop_acme, credential: credential}
+    %{"nodes" => before} = api!(one, :get, "/networks/#{one.network}/nodes", 200)
+
+    # A nonce that is not the enrolment's, and a credential that is not the
+    # device's, are each refused.
+    request = Map.take(enrolment_of_one!(one), ~w(enrollment_id nonce))
+    wrong = %{request | "nonce" => "wrong"}
+
+    assert {403, %{"error" => "refused"}} =
+             as_device(laptop_acme, credential, :post, @attach, wrong)
+
+    assert {401, _} = as_device(laptop_acme, "wrong", :post, @attach, request)
+
+    attach!(one, device)
+    eventually_in!(device, [personal, acme, place_of_one])
+    assert whole_world(device)["head_node_id"] == head_node
+    %{"nodes" => nodes} = api!(one, :get, "/networks/#{one.network}/nodes", 200)
+    assert Enum.map(nodes, & &1["node_id"]) -- Enum.map(before, & &1["node_id"]) == [laptop]
+
+    # It is told of all three, and where each signs in. Acme is still her home.
+    config =
+      eventually(fn ->
+        {200, config} = as_device(laptop_acme, credential, :get, "/overlay/self/config")
+        length(config["grants"]) == 3 && config
+      end)
+
+    assert in_prefix?(config["gateway"]["address"], acme.prefix)
+    assert config["origin"] == "http://localhost"
+
+    assert Map.new(config["grants"], &{&1["org_id"], &1["origin"]}) == %{
+             personal.id => "http://localhost",
+             acme.id => "http://localhost",
+             one.network => "https://one.example"
+           }
+
+    # Each tenant has it as its own, and is shown nothing of the other's.
+    both_tenants = fn ->
+      in_native = documents(native, personal.id, laptop, &(length(&1["addresses"]) == 2))
+      in_one = documents(one, one.network, laptop, &(length(&1["addresses"]) == 1))
+      assert Enum.all?(in_one.world["addresses"], &in_prefix?(&1, place_of_one.prefix))
+      refute in_one.config["gateway"]
+      refute_names(in_native, [place_of_one])
+      refute_names(in_one, [personal, acme, beta])
+      refute Jason.encode!(in_native) =~ "one.example"
+
+      for {tenant, networks, others} <- [
+            {native, [personal.id, acme.id], [place_of_one]},
+            {one, [one.network], [personal, acme, beta]}
+          ],
+          network <- networks,
+          path <- ["/nodes", "/nodes/#{laptop}", "/services", "/reach", "/map", "/health"] do
+        refute_names(api!(tenant, :get, "/networks/#{network}#{path}", 200), others)
+      end
+    end
+
+    both_tenants.()
+
     # 7. No path joins two networks, in any document the head is given.
-    for docs <- [laptop_docs, phone_docs | Map.values(one.documents)],
-        %{"src" => src, "dst" => dst} <- docs.world["filters"] do
+    for world <-
+          [whole_world(device), laptop_docs.world, phone_docs.world] ++
+            Enum.map(Map.values(one.documents), & &1.world),
+        %{"src" => src, "dst" => dst} <- world["filters"] do
       assert net64(src) == net64(dst)
     end
 
@@ -663,11 +837,27 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       assert documents(one, one.network, node) == one.documents[node]
     end
 
+    # 8b. `one` revokes the laptop. Ada's other two addresses, the share and the
+    #     credential are as they were, and `one` has it no longer. She brings it
+    #     back with a new enrolment, for the rest of this to happen beside.
+    assert %{"status" => "revoked"} =
+             api!(one, :delete, "/networks/#{one.network}/nodes/#{laptop}", 200)
+
+    eventually_in!(device, [personal, acme])
+    assert {404, _} = api(one, :get, "/networks/#{one.network}/nodes/#{laptop}")
+    assert {404, _} = api(one, :get, "/networks/#{one.network}/nodes/#{laptop}/world")
+    kept = documents(native, personal.id, laptop, ssh_open)
+    assert Enum.sort(kept.world["addresses"]) == Enum.sort(laptop_docs.world["addresses"])
+    assert {204, _} = as_device(laptop_acme, credential, :post, "/overlay/self/presence", %{})
+
+    attach!(one, device)
+    eventually_in!(device, [personal, acme, place_of_one])
+    both_tenants.()
+
     # 9. The home organisation goes. Bob invites Ada to Beta, whose prefix is
     #    the lowest, so Beta becomes her home, and removes her while it is.
     #    Nothing enrols again: the node id and its key (the head's node) stay.
     enrolments = Repo.aggregate(Enrolment, :count)
-    head_node = laptop_docs.world["head_node_id"]
     assert is_binary(head_node)
 
     {:ok, _invite, invite} = Invites.create(bob, beta.id, nil)
@@ -769,6 +959,31 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
         {404, _} -> :ok
         {200, %{"status" => status}} -> assert status == "revoked"
       end
+    end
+
+    # To the tenant that had it first the laptop is gone. `one` has it still,
+    # with its address there and its one key, until `one` revokes it as well.
+    eventually_in!(device, [place_of_one])
+    assert whole_world(device)["head_node_id"] == head_node
+
+    assert {200, %{"status" => "active", "address" => address_in_one}} =
+             api(one, :get, "/networks/#{one.network}/nodes/#{laptop}")
+
+    alive = fn ->
+      as_device(address_in_one, credential, :post, "/overlay/self/presence", %{})
+    end
+
+    assert {204, _} = alive.()
+
+    assert %{"status" => "revoked"} =
+             api!(one, :delete, "/networks/#{one.network}/nodes/#{laptop}", 200)
+
+    assert {status, _refused} = alive.()
+    assert status in [401, 403], "a revoked device was answered #{status}"
+
+    case as_head(:get, "/world/#{head_node}", nil) do
+      {200, world} -> assert world["addresses"] == []
+      {status, _gone} -> assert status in [404, 410]
     end
 
     assert {status, _refused} = register(spare)

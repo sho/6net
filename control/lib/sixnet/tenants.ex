@@ -13,6 +13,12 @@ defmodule Sixnet.Tenants do
   whose own users make networks is given a limit, so that it cannot spend the
   rest of them. The limit is on networks ever made: closing one returns
   nothing, because its prefix stays spent.
+
+  ## Where a tenant's people sign in
+
+  A node's config names the address its owner signs in at. That is the
+  installation's `LOGIN_ORIGIN`, unless the tenant has one of its own
+  (`login_origin/1`).
   """
 
   import Ecto.Query
@@ -20,6 +26,7 @@ defmodule Sixnet.Tenants do
   alias Sixnet.Overlay.Network
   alias Sixnet.Repo
   alias Sixnet.Tenants.Tenant
+  alias Sixnet.Urls
 
   @prefix "sixnet_"
 
@@ -27,18 +34,22 @@ defmodule Sixnet.Tenants do
   Makes a tenant. Returns it with its credential, which is not stored.
 
   `:max_networks` limits how many networks it may ever make. Without it there
-  is no limit.
+  is no limit. `:login_origin` is where its people sign in. Without it that is
+  the installation's own.
   """
-  @spec create(String.t(), max_networks: non_neg_integer() | nil) ::
-          {:ok, Tenant.t(), String.t()} | {:error, Ecto.Changeset.t()}
+  @spec create(String.t(),
+          max_networks: non_neg_integer() | nil,
+          login_origin: String.t() | nil
+        ) :: {:ok, Tenant.t(), String.t()} | {:error, Ecto.Changeset.t()}
   def create(name, opts \\ []) when is_binary(name) do
-    opts = Keyword.validate!(opts, max_networks: nil)
+    opts = Keyword.validate!(opts, max_networks: nil, login_origin: nil)
     secret = new_secret()
 
     %Tenant{}
     |> Ecto.Changeset.change(name: String.trim(name), secret_hash: hash(secret))
     |> Ecto.Changeset.validate_length(:name, min: 1, max: 100)
     |> put_max_networks(opts[:max_networks])
+    |> put_login_origin(opts[:login_origin])
     |> Ecto.Changeset.unique_constraint(:name)
     |> Repo.insert()
     |> case do
@@ -69,6 +80,53 @@ defmodule Sixnet.Tenants do
       # What the column holds. More than there are prefixes is no limit.
       less_than_or_equal_to: 2_147_483_647
     )
+  end
+
+  @doc """
+  Changes where a tenant's people sign in; `nil` is the installation's own.
+  Must be https, or http on a loopback host, and is kept as scheme, host and
+  port alone.
+
+  **Set it before the tenant's first device enrols.** A device keeps the first
+  address it is given and refuses a config that names another, so it stops
+  taking updates when this changes under it. Devices are told when their config
+  is next rendered, and not by this.
+  """
+  @spec set_login_origin(Tenant.t(), String.t() | nil) ::
+          {:ok, Tenant.t()} | {:error, Ecto.Changeset.t()}
+  def set_login_origin(%Tenant{} = tenant, origin),
+    do:
+      tenant
+      |> Repo.reload!()
+      |> Ecto.Changeset.change()
+      |> put_login_origin(origin)
+      |> Repo.update()
+
+  defp put_login_origin(changeset, nil),
+    do: Ecto.Changeset.put_change(changeset, :login_origin, nil)
+
+  defp put_login_origin(changeset, origin) do
+    with true <- is_binary(origin) and byte_size(origin) <= 255,
+         {:ok, origin} <- Urls.normalize_login_origin(origin) do
+      Ecto.Changeset.put_change(changeset, :login_origin, origin)
+    else
+      _refused -> Ecto.Changeset.add_error(changeset, :login_origin, "is not a login origin")
+    end
+  end
+
+  @doc """
+  Where a tenant's people sign in: its own address, or the installation's when
+  it has none. `nil` is the platform, whose address is the installation's.
+  """
+  @spec login_origin(Ecto.UUID.t() | nil) ::
+          {:ok, String.t()} | {:error, :missing_login_origin | :invalid_login_origin}
+  def login_origin(nil), do: Urls.login_origin()
+
+  def login_origin(tenant_id) do
+    case Repo.one(from(t in Tenant, where: t.id == ^tenant_id, select: t.login_origin)) do
+      nil -> Urls.login_origin()
+      origin -> {:ok, origin}
+    end
   end
 
   @doc """

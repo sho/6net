@@ -235,12 +235,12 @@ defmodule Sixnet.Overlay.MembershipAdmissionConcurrencyTest do
       end)
 
     refute Task.yield(reconciling, 200)
-    refute_received {:read, "nodes"}
+    refute_received {:read, "node_claims"}
 
     send(admitting.pid, :commit)
     assert {:ok, :admitted} = Task.await(admitting, 5_000)
     assert {:ok, _outcome} = Task.await(reconciling, 5_000)
-    assert_received {:read, "nodes"}
+    assert_received {:read, "node_claims"}
     :telemetry.detach(queries)
   end
 

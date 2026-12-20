@@ -174,6 +174,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeUpdate
@@ -182,7 +183,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.AfterCommit
-  alias Sixnet.Urls
+  alias Sixnet.Tenants
   alias Sixnet.Repo
 
   @telemetry [:sixnet, :overlay, :render]
@@ -361,10 +362,12 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
-  # This node's live grants, in organization prefix order — the order both
-  # documents list a node's organizations in, and therefore the order that
-  # decides which of them is home. A closed organization is no place: see
-  # "A closed organization" in the moduledoc.
+  # This node's live grants, home first. Home is whose gateway and egress the
+  # config names. It is in the tenant that has had the node longest, and there
+  # the organization with the lowest prefix: a second tenant that attaches the
+  # device must not take over where it sends its traffic by having the older
+  # network. A closed organization is no place: see "A closed organization" in
+  # the moduledoc.
   #
   # A node whose every live grant is in a closed organization is not
   # `:ungranted`: it HAD a place, and its World still says so. It answers
@@ -378,8 +381,19 @@ defmodule Sixnet.Overlay.RenderWorker do
     |> case do
       {[], []} -> {:skip, :ungranted}
       {[], [_ | _]} -> :closed
-      {places, _closed} -> {:ok, Enum.sort_by(places, &org_index/1)}
+      {places, _closed} -> {:ok, home_first(places, node_id)}
     end
+  end
+
+  defp home_first(places, node_id) do
+    tenants = node_id |> NodeClaims.live() |> Enum.map(& &1.tenant_id)
+
+    # The platform's gateway has places in tenants that have no claim on it.
+    # They come after its own, in prefix order as ever.
+    Enum.sort_by(places, fn place ->
+      rank = Enum.find_index(tenants, &(&1 == place.organization.tenant_id)) || length(tenants)
+      {rank, org_index(place)}
+    end)
   end
 
   # One gateway per organization the node is live in, or nothing to render.
@@ -530,16 +544,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp write_config(%Node{} = node, inputs) do
     latest = Store.latest_config(node.id)
 
-    origin =
-      case Urls.login_origin() do
-        {:ok, origin} ->
-          origin
-
-        {:error, reason} ->
-          Logger.error("Login origin unavailable: #{reason}; rendering without it")
-
-          nil
-      end
+    {origin, origins} = origins(node, inputs.grants)
 
     config =
       Render.config_for(
@@ -552,6 +557,7 @@ defmodule Sixnet.Overlay.RenderWorker do
           revision: next_revision(latest),
           capver_floor: Capver.floor(),
           origin: origin,
+          origins: origins,
           now: inputs.now,
           nodes: inputs.nodes,
           gateway: inputs.gateway,
@@ -565,6 +571,44 @@ defmodule Sixnet.Overlay.RenderWorker do
            do: {:ok, true}
     else
       {:ok, false}
+    end
+  end
+
+  # Where the node's owners sign in: the enrolling tenant's address for the
+  # document, while that tenant still has the node, and each organization's own
+  # for a node that more than that tenant has had. `Render.config_for/6` says
+  # what each is for.
+  defp origins(%Node{id: node_id}, grants) do
+    live = node_id |> NodeClaims.live() |> Enum.map(& &1.tenant_id)
+
+    case NodeClaims.enroller(node_id) do
+      {:ok, tenant_id} when live == [tenant_id] ->
+        {login_origin(tenant_id), %{}}
+
+      {:ok, tenant_id} ->
+        {tenant_id in live && login_origin(tenant_id), by_place(grants, node_id)}
+
+      :none ->
+        {login_origin(nil), %{}}
+    end
+  end
+
+  defp by_place(grants, node_id) do
+    for %NodeGrant{node_id: ^node_id} = grant <- grants,
+        origin = login_origin(grant.organization.tenant_id),
+        into: %{},
+        do: {grant.organization_id, origin}
+  end
+
+  defp login_origin(tenant_id) do
+    case Tenants.login_origin(tenant_id) do
+      {:ok, origin} ->
+        origin
+
+      {:error, reason} ->
+        Logger.error("Login origin unavailable: #{reason}; rendering without it")
+
+        nil
     end
   end
 

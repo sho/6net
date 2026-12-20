@@ -179,7 +179,8 @@ defmodule Sixnet.Overlay.NodeLedgerTest do
     assert "must not precede active_from" in errors_on(changeset).active_until
 
     # Refused whole: the event rolled back with the interval it described.
-    assert [%{kind: "enrolled"}] = Ledger.stream(NodeEvent.ledger_spec(), node.id)
+    assert [%{kind: "enrolled"}, %{kind: "claimed"}] =
+             Ledger.stream(NodeEvent.ledger_spec(), node.id)
   end
 
   test "node_events' FK to nodes is deferred, and the database still enforces it", %{scope: scope} do

@@ -352,7 +352,16 @@ defmodule Sixnet.Overlay.Render do
   node holding no path to it, and the node that **hosts** the selected relay: a
   relay does not exit through itself.
 
-  Every key is present even where its value is `nil`. The node decodes against
+  ## Where its owner signs in
+
+  `origin` is the sign-in address of the tenant that enrolled the node
+  (`opts.origin`), and is left out where there is none to name. The node keeps
+  the first one it is given and refuses a document that names another, so it
+  never becomes a second tenant's. `opts.origins`, sign-in addresses by
+  organization id, is given for a node more than one tenant has had: each of its
+  `grants` then names its own tenant's. A node one tenant has gets no such key.
+
+  Every other key is present even where its value is `nil`. The node decodes against
   `renderer_version`, and a missing key is indistinguishable from a renderer
   that broke.
   """
@@ -372,16 +381,7 @@ defmodule Sixnet.Overlay.Render do
       "revision" => opts.revision,
       "capver_floor" => opts.capver_floor,
       "node_id" => node.id,
-      "grants" =>
-        Enum.map(
-          own_grants(grants, node.id),
-          &%{
-            "org" => &1.organization.slug,
-            "org_id" => &1.organization_id,
-            "address" => address(&1),
-            "label" => &1.dns_label
-          }
-        ),
+      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, opts[:origins] || %{})),
       "services" => own_services(services, grants_by_place, node.id),
       "leasable" => leasable(node, services, grants_by_place, reach_grants, opts),
       "egress" =>
@@ -401,6 +401,20 @@ defmodule Sixnet.Overlay.Render do
     |> then(fn config ->
       if opts[:origin], do: Map.put(config, "origin", opts.origin), else: config
     end)
+  end
+
+  defp place(%NodeGrant{} = grant, origins) do
+    place = %{
+      "org" => grant.organization.slug,
+      "org_id" => grant.organization_id,
+      "address" => address(grant),
+      "label" => grant.dns_label
+    }
+
+    case Map.get(origins, grant.organization_id) do
+      nil -> place
+      origin -> Map.put(place, "origin", origin)
+    end
   end
 
   @doc """

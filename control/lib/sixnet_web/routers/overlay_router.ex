@@ -11,6 +11,7 @@ defmodule SixnetWeb.OverlayRouter do
   | Route | Who it is | What it answers |
   |---|---|---|
   | `POST /overlay/enroll/exchange` | the nonce | the node's two secrets, once |
+  | `POST /overlay/enroll/attach` | the node credential and the nonce | the network joined: a device already on 6net, given to a second tenant |
   | `GET /overlay/self/config` | the node credential | the config document, long-polled |
   | `POST /overlay/self/presence` | the node credential | 204 |
   | `POST /overlay/self/refusals` | the node credential | 204, refused attempts (≤256 edges, ≤1/min) |
@@ -39,17 +40,16 @@ defmodule SixnetWeb.OverlayRouter do
 
   `OverlayIngress` before `Plug.Parsers`, and that is the whole pipeline: an
   unresolvable peer is refused before a body is read off it. Everything after
-  it is the route's own, because the three routes do not authenticate the same
-  way.
+  it is the route's own, because the routes do not authenticate the same way.
 
   Master §2.1 puts `X-Node-Capver` on **every** node request, but the pipeline
-  is the wrong place to spend it. Two of the three routes carry a credential,
+  is the wrong place to spend it. All but one of the routes carry a credential,
   and a caller who cannot prove who it is must not learn which versions this
   deploy will talk to — so `OverlayNodeAuth` folds `OverlayCapver.admit/1`
   into its own `with`, credential first, and a bad bearer is a 401 whatever
   version it claims. The exchange is the one route with no credential to
   present (the nonce is its authentication), so it runs `OverlayCapver` on its
-  own. Three routes, one spelling of each refusal, and nothing tells a
+  own. Every route, one spelling of each refusal, and nothing tells a
   stranger about versions.
 
   ## Every answer is JSON with one key
@@ -118,6 +118,22 @@ defmodule SixnetWeb.OverlayRouter do
       case exchange_request(conn.body_params) do
         {:ok, request} ->
           exchanged(conn, Overlay.node_exchange(conn.assigns.overlay_node, request))
+
+        :error ->
+          json(conn, 422, %{error: :invalid_request})
+      end
+    end)
+  end
+
+  # The exchange's other half, for a device that has its credential already: the
+  # nonce says the second tenant agreed and the credential says which device
+  # this is. Both are needed. A nonce alone would let whoever read it give the
+  # tenant's person somebody else's machine.
+  post "/overlay/enroll/attach" do
+    authenticated(conn, fn conn ->
+      case exchange_request(conn.body_params) do
+        {:ok, request} ->
+          attached(conn, Overlay.attach_node(conn.assigns.overlay_node, request))
 
         :error ->
           json(conn, 422, %{error: :invalid_request})
@@ -364,7 +380,7 @@ defmodule SixnetWeb.OverlayRouter do
   defp error_of(%ErlangError{original: :data_error}), do: :invalid_request
   defp error_of(_reason), do: :internal_error
 
-  # The two credentialled routes. The plug is called here rather than in the
+  # The credentialled routes. The plug is called here rather than in the
   # pipeline because the exchange must NOT run it — it has no credential, by
   # design — and a pipeline that ran it would be a pipeline the exchange had to
   # be carved out of. It admits the capver on its way through, after the
@@ -377,7 +393,7 @@ defmodule SixnetWeb.OverlayRouter do
 
   # The one route with no credential, which is why it is also the one route
   # that runs the capver plug. In the pipeline it would run ahead of
-  # `OverlayNodeAuth` on the other two and answer an unauthenticated caller a
+  # `OverlayNodeAuth` on the others and answer an unauthenticated caller a
   # 426 naming this deploy's floor; here the credential is always first.
   defp versioned(conn, answer) do
     conn = OverlayCapver.call(conn, @capver)
@@ -487,6 +503,14 @@ defmodule SixnetWeb.OverlayRouter do
   # answer is to enrol again rather than to retry this.
   defp exchanged(conn, {:error, :material_purged}),
     do: json(conn, 410, %{error: :material_purged})
+
+  defp attached(conn, {:ok, attached}), do: json(conn, 200, attached)
+
+  defp attached(conn, {:error, reason}) when reason in [:refused, :compromised],
+    do: json(conn, 403, %{error: reason})
+
+  defp attached(conn, {:error, reason}) when reason in [:already_claimed, :organization_closed],
+    do: json(conn, 409, %{error: reason})
 
   # The capver the request was ADMITTED under, not the one the body claims.
   # Both are the node speaking, but only one of them was checked against the

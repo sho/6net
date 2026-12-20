@@ -5,8 +5,13 @@ defmodule Sixnet.Api.Lookup do
   Everything is found through the tenant, and anything that is not the
   tenant's is `{:error, :not_found}`, the same as an id that does not exist.
 
-  A node has no tenant of its own: it is its owner's. That matters for one
-  node, the platform's gateway, which holds an address in every network. A
+  A node is a tenant's because one of the tenant's subjects has it
+  (`Sixnet.Overlay.NodeClaims`), and a device may be several tenants' at once.
+  Each finds it as its own: with its own owner, name and status for it, and
+  nothing that says another has it too. A tenant that has let a device go finds
+  it no longer while it is still on the network for somebody else.
+
+  One node is in every network and no tenant's: the platform's gateway. A
   tenant sees it there, but `node/3` does not find it, so no call that changes
   a node, or reads what only its owner should, can reach it.
   """
@@ -15,6 +20,8 @@ defmodule Sixnet.Api.Lookup do
 
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
@@ -46,9 +53,22 @@ defmodule Sixnet.Api.Lookup do
 
   @doc "A node one of the tenant's subjects owns, whatever network it is in."
   @spec node(Tenant.t(), term()) :: {:ok, Node.t()} | missing()
-  def node(%Tenant{} = tenant, id) do
+  def node(%Tenant{id: tenant_id} = tenant, id) do
     with {:ok, id} <- uuid(id),
-         do: found(Repo.one(from(n in owned_nodes(tenant), where: n.id == ^id)))
+         {:ok, node} <- found(Repo.one(from(n in owned_nodes(tenant), where: n.id == ^id))),
+         do: {:ok, NodeClaims.seen_by(node, tenant_id)}
+  end
+
+  @doc """
+  `node/2`, and also a device the tenant has let go of that somebody else still
+  has. Only for revoking it again, which must answer as it did the first time.
+  """
+  @spec revocable_node(Tenant.t(), term()) :: {:ok, Node.t()} | missing()
+  def revocable_node(%Tenant{id: tenant_id}, id) do
+    with {:ok, id} <- uuid(id),
+         true <- NodeClaims.ever?(id, tenant_id) || {:error, :not_found},
+         {:ok, node} <- found(Repo.get(Node, id)),
+         do: {:ok, NodeClaims.seen_by(node, tenant_id)}
   end
 
   @doc "A node the tenant owns that has, or had, an address in the network."
@@ -76,11 +96,13 @@ defmodule Sixnet.Api.Lookup do
   end
 
   defp owned_nodes(%Tenant{id: tenant_id}) do
-    from(n in Node,
-      join: owner in Subject,
-      on: owner.id in [n.machine_id, n.user_id, n.case_runtime_id],
-      where: owner.tenant_id == ^tenant_id
-    )
+    claims =
+      from(claim in NodeClaim,
+        where: claim.node_id == parent_as(:node).id and claim.tenant_id == ^tenant_id,
+        where: is_nil(claim.ended_at) or parent_as(:node).status == :revoked
+      )
+
+    from(n in Node, as: :node, where: exists(claims))
   end
 
   @doc "A service on one of the tenant's own nodes."

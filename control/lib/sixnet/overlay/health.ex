@@ -33,6 +33,7 @@ defmodule Sixnet.Overlay.Health do
   alias Sixnet.Overlay.Head.Client
   alias Sixnet.Overlay.Head.Cursor
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
@@ -104,6 +105,7 @@ defmodule Sixnet.Overlay.Health do
       capver: presence.capver
     })
     |> Repo.all()
+    |> named_in(org)
     |> Enum.map(&Map.put(&1, :floor, floor))
   end
 
@@ -137,6 +139,14 @@ defmodule Sixnet.Overlay.Health do
       last_seen_at: presence.last_seen_at
     })
     |> Repo.all()
+    |> named_in(org)
+  end
+
+  # What the organization calls each node, which is not what another tenant
+  # with the same device does.
+  defp named_in(rows, org) do
+    names = rows |> Enum.map(& &1.node_id) |> NodeClaims.names_in(org.id)
+    Enum.map(rows, &%{&1 | name: Map.fetch!(names, &1.node_id)})
   end
 
   defp enrollment_refusals(org) do

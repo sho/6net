@@ -9,6 +9,7 @@ defmodule Sixnet.Api.Inspection do
 
   alias Sixnet.Api.Lookup
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.TenantView
   alias Sixnet.Tenants.Tenant
 
   @type error :: {:error, atom() | {atom(), map()}}
@@ -28,7 +29,8 @@ defmodule Sixnet.Api.Inspection do
   @doc """
   The documents the head and the node were last given, or those numbered
   `revision`. Only for the tenant's own node: the gateway's name every network
-  it is in.
+  it is in. Where the device is another tenant's too, only what is in this
+  tenant's networks (`Sixnet.Overlay.TenantView`).
   """
   @spec world(Tenant.t(), term(), term(), String.t() | nil) :: {:ok, map()} | error()
   def world(tenant, network_id, node_id, revision) do
@@ -37,7 +39,7 @@ defmodule Sixnet.Api.Inspection do
          {:ok, revision} <- revision(revision) do
       case Overlay.world(network, node.id, revision) do
         {:error, {:no_such_revision, _asked}} -> {:error, :not_found}
-        found -> found
+        {:ok, documents} -> {:ok, TenantView.documents(documents, node.id, tenant.id)}
       end
     end
   end
