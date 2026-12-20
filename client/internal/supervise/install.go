@@ -165,7 +165,10 @@ var ErrUntrustedBinary = errors.New("supervise: an interface daemon runs as root
 
 // joinAgain is what earns fresh material, for a person's machine and for a
 // server, as every refusal over missing or dead material says it.
-const joinAgain = "run `6net join` (a server: `6net join --file`)"
+func joinAgain(p product.ProductConfig) string {
+	name := p.Resolve().Name
+	return fmt.Sprintf("run `%s join` (a server: `%s join --file`)", name, name)
+}
 
 func (o Options) withDefaults() Options {
 	o.Product = o.Product.Resolve()
@@ -400,7 +403,7 @@ func CheckPlacement(path string) error {
 //
 // Only a refusal is an ErrUntrustedBinary. A binary that cannot be read at
 // all is not a question of trust, and is returned as it is.
-func ownedByRoot(binary string) error {
+func ownedByRoot(p product.ProductConfig, binary string) error {
 	info, err := os.Lstat(binary)
 	if err != nil {
 		return fmt.Errorf("supervise: reading %s: %w", binary, err)
@@ -408,9 +411,9 @@ func ownedByRoot(binary string) error {
 	sys, ok := info.Sys().(*syscall.Stat_t)
 	switch {
 	case info.Mode()&fs.ModeSymlink != 0:
-		return untrusted(fmt.Errorf("%s: it is a symlink, which could be repointed, so pass the path it resolves to", binary))
+		return untrusted(p, fmt.Errorf("%s: it is a symlink, which could be repointed, so pass the path it resolves to", binary))
 	case !info.Mode().IsRegular():
-		return untrusted(fmt.Errorf("%s: it is not a regular file, so what it runs could be repointed", binary))
+		return untrusted(p, fmt.Errorf("%s: it is not a regular file, so what it runs could be repointed", binary))
 	case !ok:
 		return fmt.Errorf("supervise: %s has no owner this machine reports", binary)
 	}
@@ -419,14 +422,15 @@ func ownedByRoot(binary string) error {
 		return err
 	}
 	if err := trustedForRoot(append([]dirOwner{{path: binary, uid: sys.Uid, mode: info.Mode()}}, chain...)); err != nil {
-		return untrusted(err)
+		return untrusted(p, err)
 	}
 	return nil
 }
 
 // untrusted is ownedByRoot's refusal, with the two ways round it.
-func untrusted(err error) error {
-	return fmt.Errorf("%w: %w — use `6net join` instead, or pass --place-binary /usr/local/bin/6net", ErrUntrustedBinary, err)
+func untrusted(p product.ProductConfig, err error) error {
+	name := p.Resolve().Name
+	return fmt.Errorf("%w: %w — use `%s join` instead, or pass --place-binary /usr/local/bin/%s", ErrUntrustedBinary, err, name, name)
 }
 
 // copyHashing copies the file at path into w and returns the SHA-256 of what
@@ -533,9 +537,10 @@ func platformFor(o Options) (platform, error) {
 		}, nil
 
 	default:
+		name := o.Product.Resolve().Name
 		return platform{}, fmt.Errorf(
-			"supervise: %s has no supervisor this 6net installs into — run `6net serve --state-dir %s` under your own, restarting it on any exit; exit code %d is the node saying it updated itself and wants the new binary started",
-			o.GOOS, o.StateDir, exitcodes.Restart)
+			"supervise: %s has no supervisor this %s installs into — run `%s serve --state-dir %s` under your own, restarting it on any exit; exit code %d is the node saying it updated itself and wants the new binary started",
+			o.GOOS, name, name, o.StateDir, exitcodes.Restart)
 	}
 }
 
@@ -618,7 +623,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// answers that by running a copy root owns instead; a server's daemon runs
 	// as the service user and is not asked.
 	if opts.Interface && opts.PlaceBinary == "" && opts.Euid() == 0 {
-		if err := ownedByRoot(unit.BinaryPath); err != nil {
+		if err := ownedByRoot(opts.Product, unit.BinaryPath); err != nil {
 			return err
 		}
 	}
@@ -831,16 +836,17 @@ func sourceStateDir(o Options) (string, error) {
 	// A name this machine has no account for is a question, not a fallback:
 	// reading root's directory instead would report "not enrolled" about a
 	// directory nobody was ever going to look in.
+	name := o.Product.Resolve().Name
 	person, err := o.LookupUser(invoker)
 	if err != nil {
 		return "", fmt.Errorf(
-			"supervise: $SUDO_USER names %q, which this machine has no account for — pass --source-state-dir with the directory `6net join --file` wrote to: %w",
-			invoker, err)
+			"supervise: $SUDO_USER names %q, which this machine has no account for — pass --source-state-dir with the directory `%s join --file` wrote to: %w",
+			invoker, name, err)
 	}
 	if person.HomeDir == "" {
 		return "", fmt.Errorf(
-			"supervise: $SUDO_USER names %q, which has no home directory — pass --source-state-dir with the directory `6net join --file` wrote to",
-			invoker)
+			"supervise: $SUDO_USER names %q, which has no home directory — pass --source-state-dir with the directory `%s join --file` wrote to",
+			invoker, name)
 	}
 	return filepath.Join(configDir(o.GOOS, person.HomeDir), o.Product.Resolve().Name), nil
 }
@@ -924,7 +930,7 @@ func handoffEnrollment(opts Options) ([]string, error) {
 			return nil, fmt.Errorf(
 				"supervise: %w in %s, and no identity in %s — %s, "+
 					"or export the OVERLAY_* variables a machine enrollment carries",
-				state.ErrNoEnrollment, source, opts.StateDir, joinAgain)
+				state.ErrNoEnrollment, source, opts.StateDir, joinAgain(opts.Product))
 		}
 		return nil, err
 	}
@@ -933,7 +939,7 @@ func handoffEnrollment(opts Options) ([]string, error) {
 	// it is their directory, and `net join` removes its own staging anyway.
 	if !unexpired(enrolling, opts.Now()) {
 		return nil, fmt.Errorf("supervise: the enrollment in %s expired at %s — %s",
-			source, enrolling.ExpiresAt, joinAgain)
+			source, enrolling.ExpiresAt, joinAgain(opts.Product))
 	}
 
 	offered := offer{enrollment: enrolling, from: source, origin: source}
@@ -1323,7 +1329,7 @@ func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]stri
 		}
 		return nil, fmt.Errorf(
 			"supervise: the staged enrollment in %s expired at %s and %s holds no fresh one — %s",
-			opts.StateDir, staged.ExpiresAt, source, joinAgain)
+			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
 	}
 
 	if err := stage(opts, daemon, *offered); err != nil {

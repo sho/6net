@@ -250,12 +250,16 @@ func forwarding(opts Options, a Attendance, logf func(string, ...any)) *forward.
 	if opts.Forward == (forward.Spec{}) {
 		return nil
 	}
-	return &forward.Forwarder{
+	f := &forward.Forwarder{
 		Spec:      opts.Forward,
 		Listen:    a.Session.Node.Listen,
 		Attribute: gateway.Attributor(a.Session.Node.WhoIs),
 		Log:       logf,
 	}
+	if opts.Forward.Kind == forward.KindSiteRuntime {
+		f.SiteRuntimeSocket = opts.Forward.Socket
+	}
+	return f
 }
 
 // offers is what this node advertises on every heartbeat: the egress relay, on

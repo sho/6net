@@ -77,6 +77,32 @@ type Env struct {
 	Interface bool
 }
 
+// String renders Env without its pre-auth key or nonce so %v/%+v/%s on both
+// value and pointer receivers cannot leak secrets into logs.
+func (e Env) String() string {
+	return fmt.Sprintf(
+		"env %q on %s (enrollment %s, preauth key %s, nonce %s, gateway %s, state %s, ephemeral %t, interface %t)",
+		e.Hostname, e.HeadURL, e.EnrollmentID,
+		redacted(e.PreauthKey), redacted(e.Nonce), e.GatewayAddr, e.StateDir, e.Ephemeral, e.Interface,
+	)
+}
+
+// GoString redacts PreauthKey and Nonce for %#v formatting.
+func (e Env) GoString() string {
+	return fmt.Sprintf(
+		"enroll.Env{Origin:%q, HeadURL:%q, PreauthKey:%q, EnrollmentID:%q, Nonce:%q, GatewayAddr:%q, Ephemeral:%t, StateDir:%q, Hostname:%q, GatewayInsecure:%t, Interface:%t}",
+		e.Origin, e.HeadURL, redacted(e.PreauthKey), e.EnrollmentID, redacted(e.Nonce),
+		e.GatewayAddr.String(), e.Ephemeral, e.StateDir, e.Hostname, e.GatewayInsecure, e.Interface,
+	)
+}
+
+func redacted(secret string) string {
+	if secret == "" {
+		return "none"
+	}
+	return "REDACTED"
+}
+
 // Variable names, in one place: they are a contract with the Builder and with
 // the server's development tooling, and a name spelled twice is a name that
 // can be spelled differently.

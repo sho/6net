@@ -1,6 +1,8 @@
 package join_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/sixnet"
@@ -102,9 +104,51 @@ func TestRunRejectsMissingEnvAndForwardWithInterface(t *testing.T) {
 
 	err = join.Run(t.Context(), join.Options{
 		Env:     join.Env{HeadURL: "https://head.example", StateDir: t.TempDir(), Hostname: "box", Interface: true},
-		Forward: sixnet.SiteRuntimeForward(),
+		Forward: sixnet.ForwardSpec{Kind: "vmrunner", Socket: "/run/vmrunner/door.sock"},
 	})
 	if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
 		t.Fatalf("expected Usage for Forward+Interface, got code=%d fatal=%v err=%v", code, fatal, err)
+	}
+
+	if sixnet.HasPeerAPIServer {
+		sr, err := sixnet.SiteRuntimeForwardFor("/run/gentility-sites/http.sock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = join.Run(t.Context(), join.Options{
+			LookupEnv: func(string) (string, bool) { return "", false },
+			Forward:   sr,
+		})
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage || !strings.Contains(err.Error(), "ts_omit_peerapiserver") {
+			t.Fatalf("expected Usage naming ts_omit_peerapiserver, got code=%d fatal=%v err=%v", code, fatal, err)
+		}
+	}
+}
+
+func TestEnvRedactsSecrets(t *testing.T) {
+	env := join.Env{
+		Origin:       "https://control.example",
+		HeadURL:      "https://head.example",
+		PreauthKey:   "secret-preauth-key",
+		EnrollmentID: "enr-1",
+		Nonce:        "secret-nonce-value",
+		StateDir:     "/var/lib/6net",
+		Hostname:     "box",
+	}
+	for _, formatted := range []string{
+		fmt.Sprintf("%s", env),
+		fmt.Sprintf("%v", env),
+		fmt.Sprintf("%+v", env),
+		fmt.Sprintf("%#v", env),
+		fmt.Sprintf("%v", &env),
+		fmt.Sprintf("%+v", &env),
+		fmt.Sprintf("%#v", &env),
+	} {
+		if strings.Contains(formatted, "secret-preauth-key") || strings.Contains(formatted, "secret-nonce-value") {
+			t.Fatalf("join.Env leaked secret: %s", formatted)
+		}
+		if !strings.Contains(formatted, "REDACTED") {
+			t.Fatalf("join.Env missing REDACTED marker: %s", formatted)
+		}
 	}
 }

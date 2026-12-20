@@ -1,6 +1,7 @@
 package sixnet
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -11,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 )
@@ -169,5 +173,53 @@ func TestLeaveInterruptedFirstJoin(t *testing.T) {
 		if err := c.Stage(next); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestClientRunAllowsUnattendedEmptyOriginAndRejectsMalformedOrigin(t *testing.T) {
+	// An enrollment staged by unattended supervise.Install (OVERLAY_*) has no Origin.
+	dir := t.TempDir()
+	e := fixture(t)
+	e.Origin = ""
+	if err := (&state.Store{Dir: dir}).SaveEnrollment(e); err != nil {
+		t.Fatal(err)
+	}
+
+	var joined bool
+	deps := serve.Deps{
+		Join: func(_ context.Context, env enroll.Env) (serve.Session, error) {
+			joined = true
+			if env.Origin != "" || env.EnrollmentID != e.EnrollmentID {
+				t.Errorf("unexpected join env: %v", env)
+			}
+			return serve.Session{}, nil
+		},
+		Exchange: func(_ context.Context, env enroll.Env, store *state.Store, _ serve.Session) (state.Node, error) {
+			node := state.Node{NodeID: "srv-1", NodeCredential: "cred", HeadURL: env.HeadURL, Hostname: env.Hostname, LastRevision: state.NoRevision}
+			return node, store.SaveNode(node)
+		},
+		Attend: func(context.Context, serve.Options, serve.Attendance) error { return nil },
+	}
+	if err := (Client{Dir: dir, Hostname: "srv-1"}).run(t.Context(), deps); err != nil {
+		t.Fatalf("Client.Run rejected unattended empty-origin enrollment: %v", err)
+	}
+	if !joined {
+		t.Fatal("expected Client.Run to reach Join")
+	}
+
+	// A non-empty malformed Origin on disk must still be rejected as Usage before Join.
+	badDir := t.TempDir()
+	bad := fixture(t)
+	bad.Origin = "http://attacker.example/path"
+	if err := (&state.Store{Dir: badDir}).SaveEnrollment(bad); err != nil {
+		t.Fatal(err)
+	}
+	joined = false
+	err := (Client{Dir: badDir, Hostname: "srv-1"}).run(t.Context(), deps)
+	if err == nil || joined {
+		t.Fatalf("expected malformed non-empty origin to fail before Join: err=%v joined=%v", err, joined)
+	}
+	if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+		t.Fatalf("expected Usage exit code for malformed origin, got code=%d fatal=%v err=%v", code, fatal, err)
 	}
 }

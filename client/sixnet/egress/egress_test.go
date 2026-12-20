@@ -1,7 +1,9 @@
 package egress_test
 
 import (
+	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/sixnet"
@@ -64,14 +66,49 @@ func TestRunProxyAndRunRelayPreflightValidation(t *testing.T) {
 		t.Fatalf("RunRelay missing env: expected Usage, got code=%d fatal=%v err=%v", code, fatal, err)
 	}
 
-	// SiteRuntime must be refused with Usage when compiled without ts_omit_peerapiserver.
+	// Relative or malformed SiteRuntimeSocket must be rejected with Usage.
+	err = egress.RunProxy(t.Context(), egress.ProxyOptions{
+		SiteRuntime:       true,
+		SiteRuntimeSocket: "relative/http.sock",
+		LookupEnv:         func(string) (string, bool) { return "", false },
+	})
+	if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+		t.Fatalf("invalid SiteRuntimeSocket: expected Usage, got code=%d fatal=%v err=%v", code, fatal, err)
+	}
+
+	// SiteRuntime with custom trusted socket must still enforce ts_omit_peerapiserver when PeerAPI is compiled in.
+	err = egress.RunProxy(t.Context(), egress.ProxyOptions{
+		SiteRuntime:       true,
+		SiteRuntimeSocket: "/run/gentility-sites/http.sock",
+		LookupEnv:         func(string) (string, bool) { return "", false },
+	})
 	if sixnet.HasPeerAPIServer {
-		err = egress.RunProxy(t.Context(), egress.ProxyOptions{
-			SiteRuntime: true,
-			LookupEnv:   func(string) (string, bool) { return "", false },
-		})
-		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
-			t.Fatalf("SiteRuntime with PeerAPI enabled: expected Usage, got code=%d fatal=%v err=%v", code, fatal, err)
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage || !strings.Contains(err.Error(), "ts_omit_peerapiserver") {
+			t.Fatalf("SiteRuntime with PeerAPI enabled: expected Usage naming ts_omit_peerapiserver, got code=%d fatal=%v err=%v", code, fatal, err)
+		}
+	} else {
+		// In restricted builds, SiteRuntimeSocket validation passes and fails later on missing OVERLAY_* env.
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage || strings.Contains(err.Error(), "ts_omit_peerapiserver") {
+			t.Fatalf("SiteRuntime in restricted build: expected env Usage error, got code=%d fatal=%v err=%v", code, fatal, err)
+		}
+	}
+}
+
+func TestEgressEnvRedactsSecrets(t *testing.T) {
+	env := egress.Env{
+		HeadURL:    "https://head.example",
+		PreauthKey: "secret-egress-preauth",
+		Nonce:      "secret-egress-nonce",
+		Hostname:   "relay",
+	}
+	for _, formatted := range []string{
+		fmt.Sprintf("%v", env),
+		fmt.Sprintf("%+v", env),
+		fmt.Sprintf("%#v", env),
+		fmt.Sprintf("%v", &env),
+	} {
+		if strings.Contains(formatted, "secret-egress") || !strings.Contains(formatted, "REDACTED") {
+			t.Fatalf("egress.Env leaked secret: %s", formatted)
 		}
 	}
 }

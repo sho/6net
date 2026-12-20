@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -38,6 +39,22 @@ func TestForwardSeamsAndMutualExclusion(t *testing.T) {
 	sr := sixnet.SiteRuntimeForward()
 	if sr.Kind != "site_runtime" || sr.Socket != "/run/6net-sites/http.sock" {
 		t.Fatalf("unexpected site runtime forward: %+v", sr)
+	}
+	customSR, err := sixnet.SiteRuntimeForwardFor("/run/gentility-sites/http.sock")
+	if err != nil || customSR.Kind != "site_runtime" || customSR.Socket != "/run/gentility-sites/http.sock" {
+		t.Fatalf("SiteRuntimeForwardFor valid = (%+v, %v)", customSR, err)
+	}
+	if _, err := sixnet.SiteRuntimeForwardFor("relative/http.sock"); err == nil {
+		t.Fatal("expected SiteRuntimeForwardFor to reject relative path")
+	} else if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+		t.Fatalf("expected Usage for relative SiteRuntimeForwardFor, got (%d, %v)", code, fatal)
+	}
+
+	if sixnet.HasPeerAPIServer {
+		err := (sixnet.Client{Dir: t.TempDir(), Forward: customSR}).Run(t.Context())
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+			t.Fatalf("Client.Run(site_runtime) with PeerAPI enabled = (%d, %v, %v), want Usage", code, fatal, err)
+		}
 	}
 
 	kinds := sixnet.ForwardKinds()
@@ -227,6 +244,39 @@ func TestLoadStatusAndBindingSurface(t *testing.T) {
 	}
 	if b.NodeID != "node-1" || b.Revision != 4 || b.StateDir != dir {
 		t.Fatalf("unexpected binding: %+v", b)
+	}
+
+	// Verify Binding redacts Credential under %s, %v, %+v, %#v (value and pointer).
+	b.Credential = "super-secret-node-credential"
+	for _, formatted := range []string{
+		fmt.Sprintf("%s", b),
+		fmt.Sprintf("%v", b),
+		fmt.Sprintf("%+v", b),
+		fmt.Sprintf("%#v", b),
+		fmt.Sprintf("%v", &b),
+		fmt.Sprintf("%+v", &b),
+		fmt.Sprintf("%#v", &b),
+	} {
+		if strings.Contains(formatted, "super-secret-node-credential") || !strings.Contains(formatted, "REDACTED") {
+			t.Fatalf("Binding leaked credential or omitted REDACTED: %s", formatted)
+		}
+	}
+
+	// Verify RenderStatusFor parameterizes CLI names for custom products.
+	prod := sixnet.ProductConfig{Name: "gentility", Label: "ai.gentility.connector"}
+	for _, tc := range []struct {
+		st   sixnet.StatusState
+		want string
+	}{
+		{sixnet.StateNotEnrolled, "gentility join --origin"},
+		{sixnet.StateEnrolled, "gentility serve"},
+		{sixnet.StateJoined, "gentility serve"},
+		{sixnet.StateUnreadable, "sudo gentility status"},
+	} {
+		rendered := sixnet.RenderStatusFor(sixnet.Status{State: tc.st, Connector: "1.0.0", NodeCapver: 1, Revision: state.NoRevision}, prod)
+		if !strings.HasPrefix(rendered, "gentility 1.0.0") || !strings.Contains(rendered, tc.want) || strings.Contains(rendered, "6net") {
+			t.Fatalf("RenderStatusFor(%s) did not parameterize product:\n%s", tc.st, rendered)
+		}
 	}
 }
 

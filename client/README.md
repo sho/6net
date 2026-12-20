@@ -204,23 +204,28 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 - `sixnet` — persistent `Client` (`Stage`, `Run` with `Forward` and `Lifecycle`
   receiving `Binding` snapshots with `BaseURL`, `HTTP`, `Gateway`, `Credential`,
   `Origin`, `Interface`, `Organization`, `OrganizationID`, `NodeID`, `Revision`,
-  `StateDir`), `Service`, `Diagnostics`, `LoadStatus`/`RenderStatus`,
-  `NormalizeOrigin`, `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`,
-  version stamping (`SetVersion`, `VersionString`, `NodeCapver`,
-  `GenscaleVersion`), and overlay range helpers (`OverlayRange`, `OrgPrefix`,
-  `ReservedSubnets`, `HintDefaultRoute`, `CleanUpInterface`).
+  `StateDir`), `Service`, `Diagnostics`, `LoadStatus`/`RenderStatus`/
+  `RenderStatusFor`, `SiteRuntimeForwardFor`, `NormalizeOrigin`,
+  `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
+  (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
+  range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
+  `HintDefaultRoute`, `CleanUpInterface`).
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`).
 - `sixnet/egress` — approved egress CONNECT relay (`RunRelay`) and loopback
-  preflight proxy (`RunProxy` with optional `SiteRuntime` forward,
-  `ProxyListenAddr`).
+  preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
+  product-specific `SiteRuntimeSocket`, `ProxyListenAddr`).
 - `sixnet/embedded` — userspace embedded node for in-process / `gomobile`
   consumers such as iOS `phonenode` (`DecodeEnrollment`, `Join`, `Rejoin`,
   `Node.DialInOrg`, `Node.Status`, `Node.Grants`, `Node.Ended`, `Node.Close`,
   `HintDefaultRoute`, `OverlayRange`), without leaking `internal/` or
-  `tailscale.com` types.
+  `tailscale.com` types. `Node.Ended()` is a buffered channel and is preferred
+  over `Options.OnEnded` when a shutdown handler closes over the `*Node`
+  returned by `Join`/`Rejoin`.
 - `sixnet/state` — atomic `0600`/`0711` state store (`Store`, `Node`,
-  `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`).
+  `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`). `Store` owns node
+  identity, staged enrollments, status snapshots, and net-check observations
+  only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
   `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`) plus companion unit
   activation (`Activation`, `Activate`).

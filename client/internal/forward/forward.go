@@ -46,11 +46,56 @@ var Kinds = []string{"vmrunner"}
 // once; one that does not answer within this is treated as down too.
 const DialTimeout = 5 * time.Second
 
-const siteRuntime = "site_runtime"
+const (
+	// KindSiteRuntime is the service kind used by Sites guest forwarding.
+	KindSiteRuntime = "site_runtime"
 
-// SiteRuntime is the only forward available to a guest proxy.
+	// DefaultSiteRuntimeSocket is the default Unix socket path for site_runtime
+	// when a consumer does not configure a product-specific watchdog socket.
+	DefaultSiteRuntimeSocket = "/run/6net-sites/http.sock"
+
+	// SiteRuntimePort is the fixed overlay port required for site_runtime.
+	SiteRuntimePort = 7471
+)
+
+// SiteRuntime is the default forward for a Sites guest proxy.
 func SiteRuntime() Spec {
-	return Spec{Kind: siteRuntime, Socket: "/run/6net-sites/http.sock"}
+	return Spec{Kind: KindSiteRuntime, Socket: DefaultSiteRuntimeSocket}
+}
+
+// SiteRuntimeFor constructs a site_runtime Spec pinned to socket (or
+// DefaultSiteRuntimeSocket when socket is empty). The socket path must be
+// absolute, clean, and free of control characters.
+func SiteRuntimeFor(socket string) (Spec, error) {
+	if socket == "" {
+		socket = DefaultSiteRuntimeSocket
+	}
+	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || strings.ContainsAny(socket, "\x00\r\n") {
+		return Spec{}, usage("site_runtime socket must be an absolute clean path, not %q", socket)
+	}
+	return Spec{Kind: KindSiteRuntime, Socket: socket}, nil
+}
+
+// CheckAllowed verifies that spec is well-formed and permitted by this binary's
+// build profile. A zero Spec is always allowed. KindSiteRuntime requires a
+// connector compiled with ts_omit_peerapiserver.
+func CheckAllowed(spec Spec) error {
+	if spec == (Spec{}) {
+		return nil
+	}
+	if spec.Kind == "" || !filepath.IsAbs(spec.Socket) || filepath.Clean(spec.Socket) != spec.Socket || strings.ContainsAny(spec.Socket, "\x00\r\n") {
+		return usage("--forward wants <kind>=<socket>, with an absolute socket path, not %q", spec.String())
+	}
+	if spec.Kind == KindSiteRuntime {
+		if tsnode.HasPeerAPIServer {
+			return usage("site_runtime requires a connector built with ts_omit_peerapiserver")
+		}
+		return nil
+	}
+	if !slices.Contains(Kinds, spec.Kind) {
+		return usage("--forward forwards only %s, not %q", strings.Join(Kinds, ", "), spec.Kind)
+	}
+	return nil
 }
 
 // Spec is the kind to forward and the socket to carry it to.
@@ -79,6 +124,11 @@ func Parse(value string) (Spec, error) {
 // documents say.
 type Forwarder struct {
 	Spec Spec
+
+	// SiteRuntimeSocket is the single trusted Unix socket path permitted when
+	// Spec.Kind is KindSiteRuntime. Empty defaults to DefaultSiteRuntimeSocket.
+	// Config documents can never select or redirect this socket.
+	SiteRuntimeSocket string
 
 	// Listen binds one explicit listener on this node's overlay address.
 	// tsnode.Node.Listen, outside the tests.
@@ -121,7 +171,7 @@ func (f *Forwarder) Apply(ctx context.Context, document *config.Document) {
 	want, reason := f.target(document, gateway)
 	// A Sites gateway change also withdraws its open connections. Never
 	// publish a new org's gateway to the old org's listener.
-	changedGateway := f.Spec.Kind == siteRuntime && f.currentGateway() != gateway
+	changedGateway := f.Spec.Kind == KindSiteRuntime && f.currentGateway() != gateway
 	if f.current != nil && (f.current.target != want || changedGateway) {
 		f.current.stop()
 		f.current = nil
@@ -210,8 +260,14 @@ func (f *Forwarder) target(document *config.Document, gateway netip.Addr) (targe
 		if err != nil {
 			continue
 		}
-		if service.Kind == siteRuntime {
-			if f.Spec != SiteRuntime() || service.Port != 7471 {
+		if service.Kind == KindSiteRuntime {
+			trustedSocket := f.SiteRuntimeSocket
+			if trustedSocket == "" {
+				trustedSocket = DefaultSiteRuntimeSocket
+			}
+			if !filepath.IsAbs(trustedSocket) || filepath.Clean(trustedSocket) != trustedSocket ||
+				strings.ContainsAny(trustedSocket, "\x00\r\n") ||
+				f.Spec != (Spec{Kind: KindSiteRuntime, Socket: trustedSocket}) || service.Port != SiteRuntimePort {
 				return target{}, "site_runtime requires the watchdog socket and port 7471"
 			}
 			own, err := netip.ParseAddr(service.Address)

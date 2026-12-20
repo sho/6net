@@ -208,6 +208,11 @@ type ProxyOptions struct {
 	// SiteRuntime forwards the approved site_runtime service to the guest
 	// watchdog socket. Requires a binary compiled with ts_omit_peerapiserver.
 	SiteRuntime bool
+	// SiteRuntimeSocket optionally overrides the trusted Unix socket path for
+	// site_runtime when SiteRuntime is true (for example
+	// "/run/gentility-sites/http.sock"). Empty defaults to
+	// "/run/6net-sites/http.sock".
+	SiteRuntimeSocket string
 	// OnListen is called once the loopback preflight listener is bound.
 	OnListen func(addr string)
 	// Log receives lifecycle lines (including "HTTPS_PROXY=http://..."). Nil is silence.
@@ -218,10 +223,18 @@ type ProxyOptions struct {
 
 // RunProxy brings the node up on the overlay and serves the loopback CONNECT
 // preflight proxy once the organization selects an egress relay. When
-// opts.SiteRuntime is true it also reconciles the fixed site_runtime forward.
+// opts.SiteRuntime is true it also reconciles the trusted site_runtime forward.
 func RunProxy(ctx context.Context, opts ProxyOptions) error {
-	if opts.SiteRuntime && tsnode.HasPeerAPIServer {
-		return exitcodes.Wrap(exitcodes.Usage, errors.New("--site-runtime requires a connector built with ts_omit_peerapiserver"))
+	var siteSpec forward.Spec
+	if opts.SiteRuntime {
+		var err error
+		siteSpec, err = forward.SiteRuntimeFor(opts.SiteRuntimeSocket)
+		if err != nil {
+			return err
+		}
+		if err := forward.CheckAllowed(siteSpec); err != nil {
+			return err
+		}
 	}
 
 	lookup := opts.LookupEnv
@@ -310,10 +323,11 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	var sites *forward.Forwarder
 	if opts.SiteRuntime {
 		sites = &forward.Forwarder{
-			Spec:      forward.SiteRuntime(),
-			Listen:    node.Listen,
-			Attribute: gateway.Attributor(node.WhoIs),
-			Log:       say,
+			Spec:              siteSpec,
+			SiteRuntimeSocket: siteSpec.Socket,
+			Listen:            node.Listen,
+			Attribute:         gateway.Attributor(node.WhoIs),
+			Log:               say,
 		}
 		defer sites.Stop()
 	}

@@ -82,6 +82,9 @@ type Options struct {
 // enrolled, beats presence and traffic, and applies config revisions until ctx
 // is cancelled or a fatal refusal occurs. Returns nil on clean cancellation.
 func Run(ctx context.Context, opts Options) error {
+	if err := forward.CheckAllowed(opts.Forward); err != nil {
+		return err
+	}
 	env := opts.Env
 	if env == (Env{}) {
 		lookup := opts.LookupEnv
@@ -158,6 +161,9 @@ func Run(ctx context.Context, opts Options) error {
 			Listen:    node.Listen,
 			Attribute: gateway.Attributor(node.WhoIs),
 			Log:       say,
+		}
+		if opts.Forward.Kind == forward.KindSiteRuntime {
+			forwarder.SiteRuntimeSocket = opts.Forward.Socket
 		}
 		defer forwarder.Stop()
 	}

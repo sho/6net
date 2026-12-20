@@ -143,3 +143,37 @@ func TestUnitInstalledAndUninstallStopError(t *testing.T) {
 		t.Fatalf("expected *supervise.StopError, got %v", err)
 	}
 }
+
+func TestInstallMessagesUseProductName(t *testing.T) {
+	prod := sixnet.ProductConfig{
+		Name:        "gentility",
+		Label:       "ai.gentility.connector",
+		ServiceUser: "gentility",
+		StateDir:    "/var/lib/gentility",
+		LogDir:      "/var/log/gentility",
+		StateDirEnv: "GENTILITY_STATE_DIR",
+	}
+	err := supervise.Install(t.Context(), supervise.Options{
+		Product:  prod,
+		GOOS:     "freebsd",
+		StateDir: "/var/lib/gentility",
+	}, &fakeRunner{})
+	if err == nil || !strings.Contains(err.Error(), "`gentility serve --state-dir /var/lib/gentility`") || strings.Contains(err.Error(), "6net") {
+		t.Fatalf("expected product-parameterized unsupported OS message, got: %v", err)
+	}
+
+	root := t.TempDir()
+	err = supervise.Install(t.Context(), supervise.Options{
+		Product:        prod,
+		GOOS:           "linux",
+		Root:           root,
+		BinaryPath:     "/usr/local/bin/gentility",
+		StateDir:       filepath.Join(root, "var/lib/gentility"),
+		LogDir:         filepath.Join(root, "var/log/gentility"),
+		SourceStateDir: filepath.Join(root, "missing-source"),
+		LookupEnv:      func(string) (string, bool) { return "", false },
+	}, &fakeRunner{})
+	if err == nil || !strings.Contains(err.Error(), "`gentility join`") || strings.Contains(err.Error(), "6net") {
+		t.Fatalf("expected product-parameterized missing enrollment message, got: %v", err)
+	}
+}

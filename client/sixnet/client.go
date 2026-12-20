@@ -53,8 +53,14 @@ func DefaultProduct() ProductConfig { return product.Default() }
 // ParseForward parses a `<kind>=<absolute-unix-socket>` forward specification.
 func ParseForward(value string) (ForwardSpec, error) { return forward.Parse(value) }
 
-// SiteRuntimeForward returns the fixed forward specification used by Sites guests.
+// SiteRuntimeForward returns the default forward specification used by Sites guests.
 func SiteRuntimeForward() ForwardSpec { return forward.SiteRuntime() }
+
+// SiteRuntimeForwardFor returns a site_runtime forward specification pinned to
+// socket (or the default "/run/6net-sites/http.sock" when socket is empty).
+func SiteRuntimeForwardFor(socket string) (ForwardSpec, error) {
+	return forward.SiteRuntimeFor(socket)
+}
 
 // ForwardKinds returns a copy of the service kinds accepted by ParseForward.
 func ForwardKinds() []string { return append([]string(nil), forward.Kinds...) }
@@ -92,12 +98,16 @@ func DecodeEnrollment(r io.Reader, trustedOrigin string) (Enrollment, error) {
 	return e, nil
 }
 
-func validate(e Enrollment) error {
+func validate(e Enrollment) error { return validateEnrollment(e, true) }
+
+func validateEnrollment(e Enrollment, requireOrigin bool) error {
 	if e.EnrollmentID == "" || e.Nonce == "" || e.PreauthKey == "" {
 		return errors.New("incomplete enrollment")
 	}
-	if o, err := origin.Normalize(e.Origin); err != nil || o != e.Origin {
-		return errors.New("invalid revocation origin")
+	if requireOrigin || e.Origin != "" {
+		if o, err := origin.Normalize(e.Origin); err != nil || o != e.Origin {
+			return errors.New("invalid revocation origin")
+		}
 	}
 	if _, err := origin.Normalize(e.HeadURL); err != nil {
 		return errors.New("invalid head URL")
@@ -185,6 +195,13 @@ func (c Client) Stage(e Enrollment) error {
 // Run joins or reconnects and blocks until cancellation or fatal refusal.
 // Cancel the context to stop without revoking the identity.
 func (c Client) Run(ctx context.Context) error {
+	return c.run(ctx, serve.Default(c.Log))
+}
+
+func (c Client) run(ctx context.Context, deps serve.Deps) error {
+	if err := forward.CheckAllowed(c.Forward); err != nil {
+		return err
+	}
 	if c.Forward != (ForwardSpec{}) && c.Interface {
 		return exitcodes.Wrap(exitcodes.Usage, errors.New("--forward cannot be used with --interface: a forwarding node stays in userspace"))
 	}
@@ -208,7 +225,13 @@ func (c Client) Run(ctx context.Context) error {
 	return c.exclusive(func(store *state.Store) error {
 		if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 			if e, err := store.LoadEnrollment(); err == nil {
-				if err := validate(e); err != nil {
+				// Unattended supervise.Install stages OVERLAY_* enrollments with an
+				// empty Origin (which is filled from the first config document).
+				// When Origin is present, still enforce strict canonicalization.
+				if err := validateEnrollment(e, false); err != nil {
+					if _, fatal := exitcodes.Of(err); !fatal {
+						return exitcodes.Wrap(exitcodes.Usage, err)
+					}
 					return err
 				}
 			}
@@ -222,7 +245,7 @@ func (c Client) Run(ctx context.Context) error {
 			EgressPort: c.EgressPort,
 			Forward:    c.Forward,
 		}
-		return serve.Run(ctx, opts, serve.Default(c.Log))
+		return serve.Run(ctx, opts, deps)
 	})
 }
 
@@ -235,6 +258,10 @@ func LoadStatus(dir string, now time.Time) (Status, error) {
 }
 
 func RenderStatus(s Status) string { return status.Render(s) }
+
+// RenderStatusFor renders a status snapshot using the product's CLI name in
+// operator hints.
+func RenderStatusFor(s Status, p ProductConfig) string { return status.RenderFor(s, p) }
 
 // Revoke confirms whole-device withdrawal without removing local files.
 func (c Client) Revoke(ctx context.Context) error {
