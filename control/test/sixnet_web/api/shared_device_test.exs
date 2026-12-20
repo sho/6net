@@ -1041,6 +1041,226 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     end
   end
 
+  describe "what a tenant is answered about a device it let go" do
+    # Every route that names a node, or something a node had, read from the
+    # router so that one added later is asked here too.
+    @about_a_node for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
+                      path =~ ~r/:(node|service|reach|refusal|enrollment)_id/,
+                      do: {verb, path}
+
+    # A laptop of `tenant`'s, and of `other`'s unless that is nil, with a
+    # service, a path each way and a refusal in `tenant`'s first network. Then
+    # `tenant` lets it go.
+    defp let_go!(ctx, tenant, other) do
+      [network, _second] = tenant.networks
+      laptop = join_laptop!(tenant)
+      if other, do: attach!(%{ctx | two: other, laptop: laptop})
+
+      own = service!(tenant.credential, network, laptop.id, 8080)
+      port = 20_000 + System.unique_integer([:positive, :monotonic])
+      servers = service!(tenant.credential, network, tenant.server, port)
+
+      [reach, _back] =
+        for {from, service} <- [{tenant.server, own}, {laptop.id, servers}] do
+          body = %{node_id: from, service_id: service, expires_at: in_an_hour()}
+          ask(tenant, :post, "/networks/#{network}/reach", 201, body)["id"]
+        end
+
+      place = fn node ->
+        NodeGrant
+        |> Repo.get_by!(node_id: node, organization_id: network)
+        |> Repo.preload(:organization)
+      end
+
+      node = Repo.get!(Node, laptop.id)
+      refusal = reach_refusal_fixture(node, place.(tenant.server), place.(laptop.id), port: 22)
+      run_jobs()
+      ask(tenant, :delete, "/nodes/#{laptop.id}", 200)
+      run_jobs()
+
+      ids = %{
+        "network_id" => network,
+        "node_id" => laptop.id,
+        "service_id" => own,
+        "reach_id" => reach,
+        "refusal_id" => refusal.id,
+        "enrollment_id" => laptop.material["enrollment_id"],
+        "port" => "8080"
+      }
+
+      %{laptop: laptop, ids: ids, servers: servers, expires_at: in_an_hour()}
+    end
+
+    defp fill(route, ids), do: Regex.replace(~r/:(\w+)/, route, fn _, name -> ids[name] end)
+
+    # Everything the tenant can ask about it: `{what was asked, status, body}`.
+    defp told(tenant, gone) do
+      %{laptop: laptop, ids: ids, servers: servers, expires_at: expires_at} = gone
+      base = "/networks/:network_id"
+      node = laptop.id
+      path = %{node_id: node, service_id: servers, expires_at: expires_at}
+
+      by_route =
+        for {verb, route} <- @about_a_node do
+          body = %{
+            kind: "api",
+            credential: laptop.credential,
+            reach: "this_machine",
+            expires_at: expires_at
+          }
+
+          {verb, route, body}
+        end
+
+      named_otherwise = [
+        {:put, "#{base}/nodes/:node_id/services/9090", %{kind: "api", approve: true}},
+        {:put, "#{base}/nodes/:node_id/services/9090", %{kind: "nonsense"}},
+        {:post, "#{base}/reach", path},
+        {:post, "#{base}/reach", %{path | expires_at: nil}},
+        {:post, "#{base}/reach",
+         %{node_id: node, service_id: servers, basis: "machine_operator", basis_ref: node}},
+        {:post, "#{base}/reach", %{path | node_id: tenant.server, service_id: ids["service_id"]}},
+        {:put, "#{base}/exit", %{service_id: ids["service_id"]}},
+        {:get, "#{base}/nodes/:node_id/world?revision=1", %{}},
+        {:get, "#{base}/nodes/:node_id/world?revision=99999", %{}},
+        {:get, "#{base}/nodes/:node_id/world?revision=x", %{}},
+        {:get, "#{base}/check?from=#{node}&to=#{tenant.server}&port=8080", %{}},
+        {:get, "#{base}/check?from=#{tenant.server}&to=#{node}&port=8080", %{}},
+        {:get, "#{base}/timeline?limit=200&node_id=#{node}", %{}},
+        {:get, "#{base}/timeline?limit=200", %{}},
+        {:get, "#{base}/nodes", %{}},
+        {:get, "#{base}/services?node_id=#{node}", %{}},
+        {:get, "#{base}/reach?node_id=#{node}", %{}},
+        {:get, "#{base}/map", %{}},
+        {:get, "#{base}/health", %{}},
+        {:get, "#{base}/traffic?machine=#{node}&window=1h&top=5", %{}},
+        {:get, "#{base}/exits", %{}},
+        {:get, "#{base}/refusals", %{}}
+      ]
+
+      for {verb, route, body} <- by_route ++ named_otherwise do
+        conn = call(tenant.credential, verb, fill(route, ids), body, acting(tenant.person))
+        {{verb, route, body}, conn.status, timeless(route, Jason.decode!(conn.resp_body))}
+      end
+    end
+
+    # Two of them say what the time is, and how long the head took.
+    defp timeless("/networks/:network_id/health", answer),
+      do: Map.take(answer, ~w(below_capver_floor stale_config_revisions stalled_enrollments))
+
+    defp timeless("/networks/:network_id/traffic?" <> _, answer),
+      do: Map.take(answer, ~w(error machine peer top_peers))
+
+    defp timeless(_route, answer), do: answer
+
+    defp answered(told, verb, route),
+      do: for({{^verb, ^route, _body}, status, answer} <- told, do: {status, answer["error"]})
+
+    defp feed(tenant), do: ask(tenant, :get, "/events?after=0&limit=500", 200)["events"]
+
+    test "is the same while another has it, once that one lets go, and if none ever had", ctx do
+      for {tenant, other} <- both_ways(ctx) do
+        gone = let_go!(ctx, tenant, other)
+        assert status(gone.laptop) == :active
+        [theirs, _second] = other.networks
+        service!(other.credential, theirs, gone.laptop.id, 8080)
+        world = head_world(gone.laptop)
+        marks = marks(other)
+
+        while_another_has_it = told(tenant, gone)
+        assert live_claims(gone.laptop) == [other.id]
+        assert head_world(gone.laptop) == world
+        refute_leaks(Enum.map(while_another_has_it, &elem(&1, 2)), marks)
+
+        before = feed(tenant)
+        ask(other, :delete, "/nodes/#{gone.laptop.id}", 200)
+        run_jobs()
+        assert status(gone.laptop) == :revoked
+        assert feed(tenant) == before
+
+        for {before, since} <- Enum.zip(while_another_has_it, told(tenant, gone)),
+            do: assert(since == before)
+
+        # One that was never anybody else's is answered in the same words.
+        alone = let_go!(ctx, tenant, nil)
+        assert status(alone.laptop) == :revoked
+
+        words = fn told ->
+          for {{verb, route, _body}, status, answer} <- told,
+              not (route =~ "?"),
+              do: {verb, route, status, answer["error"], answer["status"], answer["state"]}
+        end
+
+        assert words.(told(tenant, alone)) == words.(while_another_has_it)
+      end
+    end
+
+    test "is that it had it, that it is not there, and that nothing may be done with it", ctx do
+      gone = let_go!(ctx, ctx.one, ctx.two)
+      told = told(ctx.one, gone)
+      base = "/networks/:network_id"
+      node = "#{base}/nodes/:node_id"
+      id = gone.laptop.id
+
+      for {verb, route, answers} <- [
+            # What it was is still the tenant's to read.
+            {:get, "/nodes/:node_id", [{200, nil}]},
+            {:get, "#{base}/timeline?limit=200&node_id=#{id}", [{200, nil}]},
+            {:get, "#{base}/services/:service_id", [{200, nil}]},
+            {:get, "#{base}/reach/:reach_id", [{200, nil}]},
+            # What it is now is not.
+            {:get, node, [{404, "not_found"}]},
+            {:get, "#{node}/world", [{404, "not_found"}]},
+            {:get, "#{node}/world?revision=1", [{404, "not_found"}]},
+            {:post, "/nodes/:node_id/verify-credential", [{401, "invalid_credential"}]},
+            # Letting go again is as before, and nothing else is done.
+            {:delete, node, [{200, nil}]},
+            {:delete, "#{base}/services/:service_id", [{200, nil}]},
+            {:put, "#{node}/services/:port", [{409, "node_not_active"}]},
+            {:put, "#{base}/services/:service_id/approval", [{409, "service_removed"}]},
+            {:get, "#{base}/services/:service_id/lease-request", [{409, "not_leasable"}]},
+            {:post, "#{base}/reach",
+             [
+               {409, "node_not_active"},
+               {422, "expiry_required"},
+               {409, "node_not_active"},
+               {409, "service_removed"}
+             ]}
+          ],
+          do: assert({verb, route, answered(told, verb, route)} == {verb, route, answers})
+
+      for {{:get, "/networks/:network_id/check?" <> _, _}, status, answer} <- told,
+          do: assert({status, answer["allowed"]} == {200, false})
+    end
+
+    test "is nothing at all where it never was, nor of a node it never had", ctx do
+      %{one: one, two: two} = ctx
+      gone = let_go!(ctx, one, two)
+      [network, _second] = one.networks
+      never = network!(one.credential)
+
+      ask_all = fn ->
+        for {network, node} <- [
+              {never, gone.laptop.id},
+              {network, two.server},
+              {network, ctx.gateway},
+              {network, UUIDv7.generate()}
+            ] do
+          base = "/networks/#{network}"
+          path = %{node_id: node, service_id: gone.servers, expires_at: in_an_hour()}
+          ask(one, :get, "#{base}/nodes/#{node}/world", 404)
+          ask(one, :get, "#{base}/timeline?node_id=#{node}", 404)
+          ask(one, :put, "#{base}/nodes/#{node}/services/80", 404, %{kind: "api"})
+          ask(one, :post, "#{base}/reach", 404, path)
+        end
+      end
+
+      ask_all.()
+      ask(two, :delete, "/nodes/#{gone.laptop.id}", 200)
+      ask_all.()
+    end
+  end
+
   describe "a tenant that let the device go" do
     test "can have it again, with a new enrolment and not the old one", ctx do
       old = attach!(ctx)

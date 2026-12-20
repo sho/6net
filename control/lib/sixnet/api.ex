@@ -425,7 +425,7 @@ defmodule Sixnet.Api do
     reason = Params.reason(attrs, "revoked through the control API")
 
     with {:ok, network} <- get_network(tenant, network_id),
-         {:ok, node} <- Lookup.revocable_node(tenant, node_id) do
+         {:ok, node} <- Lookup.past_node(tenant, node_id) do
       case Overlay.revoke_node(%{actor | network_id: network.id}, node, network, reason) do
         {:error, :node_not_in_organization} -> {:error, :not_found}
         other -> other

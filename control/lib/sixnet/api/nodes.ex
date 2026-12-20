@@ -64,7 +64,7 @@ defmodule Sixnet.Api.Nodes do
   """
   @spec get(Tenant.t(), term()) :: {:ok, map()} | error()
   def get(%Tenant{} = tenant, id) do
-    with {:ok, node} <- Lookup.revocable_node(tenant, id),
+    with {:ok, node} <- Lookup.past_node(tenant, id),
          do: {:ok, Map.merge(identity(tenant, node), %{id: node.id, presence: presence(node)})}
   end
 
@@ -106,7 +106,7 @@ defmodule Sixnet.Api.Nodes do
   def release(%Tenant{} = tenant, %Actor{} = actor, id, attrs) do
     reason = Params.reason(attrs, "revoked through the control API")
 
-    with {:ok, node} <- Lookup.revocable_node(tenant, id) do
+    with {:ok, node} <- Lookup.past_node(tenant, id) do
       case Overlay.release_node(actor, node, tenant.id, reason) do
         {:error, :node_not_claimed} -> {:error, :not_found}
         {:error, {:revocation_orgs_changed, _id}} -> {:error, :machine_access_changed}
@@ -125,7 +125,7 @@ defmodule Sixnet.Api.Nodes do
   """
   @spec verify_credential(Tenant.t(), term(), term()) :: {:ok, map()} | error()
   def verify_credential(%Tenant{} = tenant, id, credential) do
-    with {:ok, node} <- Lookup.revocable_node(tenant, id) do
+    with {:ok, node} <- Lookup.past_node(tenant, id) do
       case admitted(node, credential) do
         :ok ->
           identity = tenant |> identity(node) |> Map.delete(:status)
