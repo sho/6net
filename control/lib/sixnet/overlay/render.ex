@@ -231,7 +231,7 @@ defmodule Sixnet.Overlay.Render do
       `names[]` entry is qualified under and what the document carries at the
       top level; see the moduledoc for why Sixnet composes the name rather
       than the head.
-    * `:public_records` — `{name, ipv6_address}` pairs mirroring the public
+    * `:public_records` — `{name, ip_address}` pairs mirroring the public
       DNS for names under the base domain; see "Public records" below.
     * `:derp_map` — rendered verbatim, it is configuration;
     * `:now` — the clock the liveness gate is judged against.
@@ -262,9 +262,12 @@ defmodule Sixnet.Overlay.Render do
   A joined node routes the whole base domain to 6net's resolver, so a public
   name under it — the 6net.io website — would not resolve there at all.
   `:public_records` mirrors those names: each is rendered once per World, after
-  the platform records, with the same name-and-address shape. They are AAAA
-  only by design, and a name outside the base domain would never be asked of
-  6net's resolver, so either is a misconfiguration and raises.
+  the platform records, with the same name-and-address shape. An address is
+  IPv4 or IPv6 and the client tells which from the value, so a name with both
+  an A and an AAAA record is two pairs. Anything that is not one whole address
+  would be dropped by the client without a word, and a name outside the base
+  domain would never be asked of 6net's resolver, so either is a
+  misconfiguration and raises.
 
   ## A computer's own node
 
@@ -939,8 +942,8 @@ defmodule Sixnet.Overlay.Render do
   end
 
   defp public_record!({name, addr}, base_domain) do
-    unless match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(addr))) do
-      raise "overlay render: public record #{name} has a non-IPv6 address #{inspect(addr)}"
+    unless match?({:ok, _}, :inet.parse_strict_address(String.to_charlist(addr))) do
+      raise "overlay render: public record #{name} has an invalid IP address #{inspect(addr)}"
     end
 
     unless name == base_domain or String.ends_with?(name, "." <> base_domain) do
