@@ -200,18 +200,22 @@ func Outages() map[string]http.HandlerFunc {
 // not notice that the head no longer holds the node.
 func (h *Head) Enroll(t *testing.T, ctx context.Context, dir string) {
 	t.Helper()
-	node := h.Up(t, ctx, dir, nil)
-	for !CachedNetmap(t, dir) {
-		select {
-		case <-ctx.Done():
-			t.Fatal("the library never cached a netmap")
-		case <-time.After(10 * time.Millisecond):
+	cached := func() {
+		t.Helper()
+		for !CachedNetmap(t, dir) {
+			select {
+			case <-ctx.Done():
+				t.Fatal("the library left no cached netmap")
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 	}
+	node := h.Up(t, ctx, dir, nil)
+	cached()
 	node.Close()
-	if !CachedNetmap(t, dir) {
-		t.Fatal("the cached netmap went with the node")
-	}
+	// Close does not wait for a netmap the library is still taking on, and that
+	// one empties the cache's files before it writes them.
+	cached()
 }
 
 // CachedNetmap reports whether dir holds a netmap the library would start on.
