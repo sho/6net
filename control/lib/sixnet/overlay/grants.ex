@@ -77,10 +77,14 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeGrantReducer
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrantEvent
@@ -95,7 +99,13 @@ defmodule Sixnet.Overlay.Grants do
   # locks in — `Sixnet.Overlay`'s moduledoc says why it is this order and
   # what breaks without it. `deactivate/3` takes all four up front; every other
   # writer here reaches them in this order anyway.
-  @lock_order [NodeGrantEvent, NodeServiceEvent, ReachGrantEvent, OrgEgressEvent]
+  @lock_order [
+    NodeGrantEvent,
+    NodeServiceEvent,
+    ReachGrantEvent,
+    OrgEgressEvent,
+    NetworkPolicyEvent
+  ]
 
   @doc "The organizations in which a node currently holds an active grant."
   @spec active_organization_ids(Ecto.UUID.t()) :: [Ecto.UUID.t()]
@@ -749,6 +759,14 @@ defmodule Sixnet.Overlay.Grants do
         {:ok, grant}
       end
     end)
+    |> case do
+      {:ok, %NodeGrant{link_id: nil} = grant} ->
+        OrgLinks.deactivate_node_exports(actor, node_id, org_id)
+        {:ok, grant}
+
+      other ->
+        other
+    end
   end
 
   defp end_once(actor, grant_id, org_id, reason) do
@@ -759,6 +777,136 @@ defmodule Sixnet.Overlay.Grants do
       %NodeGrant{} = ended ->
         {:ok, ended}
     end
+  end
+
+  @doc """
+  Replaces the org-scoped tags (`tag:*`) on a node's active non-guest grant in
+  `org_id`.
+
+  Tags are orthogonal to node ownership (`NodeClaim` / `user_id`): tagging a
+  person's device never strips their ownership or breaks `autogroup:self`.
+  """
+  @spec set_tags(term(), Ecto.UUID.t(), Ecto.UUID.t(), [String.t()]) ::
+          {:ok, NodeGrant.t()} | {:error, :not_found | :invalid_tag | term()}
+  def set_tags(actor, node_id, org_id, tags) when is_list(tags) do
+    with {:ok, normalized} <- normalize_tags(tags),
+         :ok <- Policies.check_tag_owners(org_id, actor, normalized) do
+      AfterCommit.transact(fn ->
+        with :ok <- lock_org(NodeGrantEvent, org_id),
+             %NodeGrant{id: grant_id, status: :active, link_id: nil} <-
+               Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
+          append(actor, grant_id, org_id, [%{kind: "tags_set", payload: %{"tags" => normalized}}])
+        else
+          nil -> {:error, :not_found}
+          %NodeGrant{} -> {:error, :not_found}
+          {:error, reason} -> {:error, reason}
+        end
+      end)
+      |> case do
+        {:ok, grant} ->
+          OrgLinks.sync_provider(actor, org_id)
+          {:ok, grant}
+
+        other ->
+          other
+      end
+    end
+  end
+
+  defp normalize_tags(tags) do
+    tags
+    |> Enum.reduce_while({:ok, []}, fn tag, {:ok, acc} ->
+      if is_binary(tag) and Validator.valid_tag?(String.trim(tag)) do
+        {:cont, {:ok, [String.trim(tag) | acc]}}
+      else
+        {:halt, {:error, :invalid_tag}}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, list |> Enum.uniq() |> Enum.sort()}
+      error -> error
+    end
+  end
+
+  @doc """
+  Projects or reactivates a scoped link-guest `NodeGrant` for `node_id` inside
+  `consumer_org`'s `/64`.
+
+  Guest grants never derive `platform_default` gateway reach, never participate
+  in `OwnerReach`, and never match `*` or `autogroup:member` in the consumer's
+  ACL policy. If the node already holds a regular (non-guest) grant in
+  `consumer_org`, returns `{:ok, :already_member}` and leaves it untouched.
+  """
+  @spec ensure_link_guest(term(), Ecto.UUID.t(), Network.t(), Ecto.UUID.t(), String.t()) ::
+          {:ok, NodeGrant.t() | :already_member} | {:error, term()}
+  def ensure_link_guest(
+        actor,
+        node_id,
+        %Network{id: org_id} = consumer_org,
+        link_id,
+        desired_label
+      ) do
+    with :ok <- node_active(node_id),
+         {:ok, _prefix} <- Prefix.ensure(consumer_org) do
+      AfterCommit.transact(fn ->
+        with :ok <- lock_org(NodeGrantEvent, org_id),
+             :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
+             :ok <- node_active(node_id) do
+          case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
+            %NodeGrant{link_id: nil, status: :active} ->
+              {:ok, :already_member}
+
+            %NodeGrant{link_id: ^link_id, status: :active} = grant ->
+              {:ok, grant}
+
+            %NodeGrant{id: grant_id, link_id: existing_link_id}
+            when not is_nil(existing_link_id) ->
+              append(actor, grant_id, org_id, [
+                %{kind: "reactivated", payload: %{"link_id" => link_id}}
+              ])
+
+            %NodeGrant{link_id: nil, status: :inactive} ->
+              # Node previously had a regular grant in this org; keep slot separate from guest links.
+              {:ok, :already_member}
+
+            nil ->
+              grant_id = UUIDv7.generate()
+
+              with {:ok, host_index} <- spend_slot(org_id, node_id) do
+                dns_label = mint_dns_label(%Node{name: desired_label}, org_id)
+
+                payload = %{
+                  "node_id" => node_id,
+                  "organization_id" => org_id,
+                  "host_index" => host_index,
+                  "dns_label" => dns_label,
+                  "link_id" => link_id
+                }
+
+                append(actor, grant_id, org_id, [%{kind: "granted", payload: payload}])
+              end
+          end
+        end
+      end)
+    end
+  end
+
+  @doc "Deactivates a link-guest `NodeGrant` and re-renders both the node and consumer org."
+  @spec deactivate_link_guest(term(), NodeGrant.t(), String.t()) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def deactivate_link_guest(
+        actor,
+        %NodeGrant{id: grant_id, organization_id: org_id, link_id: link_id},
+        reason
+      )
+      when not is_nil(link_id) do
+    AfterCommit.transact(fn ->
+      with :ok <- lock_org(NodeGrantEvent, org_id),
+           {:ok, grant} <- end_once(actor, grant_id, org_id, reason),
+           {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
+        {:ok, grant}
+      end
+    end)
   end
 
   @doc """
@@ -945,7 +1093,7 @@ defmodule Sixnet.Overlay.Grants do
                events,
                [organization_id: org_id] ++ Keyword.take(opts, [:causation_id])
              ),
-           {:ok, _renders} <- RenderWorker.enqueue([grant.node_id]) do
+           {:ok, _renders} <- enqueue_after_grant_change(grant) do
         ResourceChanges.announce(org_id, "node_grants", grant.node_id)
         ResourceChanges.refusals_changed(org_id)
         {:ok, {appended, grant}}
@@ -954,6 +1102,14 @@ defmodule Sixnet.Overlay.Grants do
     |> case do
       {:ok, {appended, grant}} -> {:ok, appended, grant}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp enqueue_after_grant_change(grant) do
+    if Policies.has_policy?(grant.organization_id) do
+      RenderWorker.enqueue_organization(grant.organization_id)
+    else
+      RenderWorker.enqueue([grant.node_id])
     end
   end
 
@@ -978,7 +1134,9 @@ defmodule Sixnet.Overlay.Grants do
       organization_id: state.organization_id,
       host_index: state.host_index,
       dns_label: state.dns_label,
-      status: state.status
+      status: state.status,
+      tags: state.tags,
+      link_id: state.link_id
     }
 
     # An empty stream folds to `node_id: nil, status: nil`, and

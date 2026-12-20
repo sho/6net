@@ -1,0 +1,433 @@
+defmodule Sixnet.Overlay.Policy.Compiler do
+  @moduledoc """
+  Pure compiler from a validated per-organization JSON ACL policy (`acls` and
+  `grants`, with orthogonal org-scoped tags and bilateral `link:` targets) to
+  normalized overlay filter edges.
+
+  Invariants enforced here:
+    * Every edge stays strictly inside the organization's `/64`.
+    * Tagging a device never erases its `user_id` ownership (`autogroup:self`
+      and user selectors keep matching).
+    * Link-guest grants (`not is_nil(grant.link_id)`) are excluded from `*`,
+      `autogroup:member`, `autogroup:self`, `tag:*`, `group:*`, `hosts`, and
+      ordinary `dns_label` selectors — they are matched ONLY by explicit
+      `link:<provider-slug>/<label|*>` selectors, and every resulting edge is
+      intersected with the provider organization's `exports` ceiling.
+    * Gateway-only service ports (`site_runtime`, `vmrunner`) are subtracted
+      from every non-gateway source edge.
+  """
+
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.Policy.Validator
+  alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.ReachGrants
+
+  @type proto :: pos_integer() | nil
+  @type port_range :: {non_neg_integer(), non_neg_integer()}
+  @type edge :: {String.t(), String.t(), proto(), port_range()}
+  @type cap :: {proto(), port_range()}
+
+  @default_protos [6, 17, 58]
+
+  @doc """
+  Compiles `parsed_policy` (`acls` + `grants`) for one organization into
+  `{src_cidr, dst_cidr, proto, {first, last}}` edges.
+
+  Inputs in `opts`:
+    * `:grants` — active `NodeGrant` structs in this organization (with `:organization` preloaded).
+    * `:claims` — `%{node_id => %{user_id: uuid | nil, handle: String.t() | nil}}`.
+    * `:services` — `NodeService` structs in this org.
+    * `:links_by_id` — optional `%{link_id => %{provider_slug: String.t()}}` for guest grants.
+    * `:link_ceilings` — optional `%{{link_id, node_id} => [cap]}` from the provider's `exports`.
+  """
+  @spec compile(map() | nil, map()) :: [edge()]
+  def compile(nil, _opts), do: []
+
+  def compile(%{} = policy, opts) do
+    ctx = build_ctx(policy, opts)
+    acls = Map.get(policy, "acls", [])
+    grants = Map.get(policy, "grants", [])
+
+    Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
+      Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
+  end
+
+  @doc """
+  Compiles a provider organization's `exports` rules targeting `consumer_slug`.
+
+  Returns `%{node_id => %{source_label: String.t(), caps: [cap]}}` for every
+  active non-gateway, non-guest provider node matched by at least one export
+  rule for `consumer_slug`.
+  """
+  @spec compile_exports(map() | nil, String.t(), map()) ::
+          %{Ecto.UUID.t() => %{source_label: String.t(), caps: [cap()]}}
+  def compile_exports(nil, _consumer_slug, _opts), do: %{}
+
+  def compile_exports(%{"exports" => exports} = policy, consumer_slug, opts)
+      when is_list(exports) and is_binary(consumer_slug) do
+    matching = Enum.filter(exports, &(&1["to"] == consumer_slug))
+
+    if matching == [] do
+      %{}
+    else
+      ctx = build_ctx(policy, opts)
+
+      Enum.reduce(matching, %{}, fn %{"dst" => dsts, "ip" => ips}, acc ->
+        endpoints =
+          dsts
+          |> resolve_selectors(ctx, :local)
+          |> Enum.reject(&(&1.gateway? or not is_nil(&1.link_id)))
+
+        caps =
+          Enum.flat_map(ips, fn %{"proto" => proto, "port_ranges" => ranges} ->
+            Enum.map(ranges, fn [a, b] -> {proto, {a, b}} end)
+          end)
+
+        Enum.reduce(endpoints, acc, fn ep, map ->
+          forbidden = Map.get(ctx.gateway_only_ports, ep.node_id, MapSet.new())
+
+          safe_caps =
+            Enum.flat_map(caps, fn {proto, range} ->
+              range
+              |> List.wrap()
+              |> subtract_ports(forbidden)
+              |> Enum.map(&{proto, &1})
+            end)
+
+          if safe_caps == [] do
+            map
+          else
+            Map.update(
+              map,
+              ep.node_id,
+              %{source_label: ep.dns_label, caps: safe_caps},
+              fn existing -> %{existing | caps: existing.caps ++ safe_caps} end
+            )
+          end
+        end)
+      end)
+    end
+  end
+
+  def compile_exports(_policy, _consumer_slug, _opts), do: %{}
+
+  @doc """
+  Sorts and coalesces overlapping or adjacent `{first, last}` port ranges.
+  """
+  @spec merge_port_ranges([port_range()]) :: [port_range()]
+  def merge_port_ranges(ranges) do
+    ranges
+    |> Enum.sort()
+    |> Enum.reduce([], fn
+      {first, last}, [] ->
+        [{first, last}]
+
+      {first, last}, [{prev_first, prev_last} | rest] when first <= prev_last + 1 ->
+        [{prev_first, max(prev_last, last)} | rest]
+
+      {first, last}, acc ->
+        [{first, last} | acc]
+    end)
+    |> Enum.reverse()
+  end
+
+  @doc """
+  Subtracts a set of forbidden single ports from a list of `{first, last}`
+  port ranges, splitting ranges cleanly around each forbidden port.
+  """
+  @spec subtract_ports([port_range()], MapSet.t(non_neg_integer())) :: [port_range()]
+  def subtract_ports(ranges, forbidden) do
+    if MapSet.size(forbidden) == 0 do
+      ranges
+    else
+      forbidden_list = forbidden |> MapSet.to_list() |> Enum.sort()
+
+      Enum.reduce(forbidden_list, ranges, fn port, acc ->
+        Enum.flat_map(acc, &split_around(&1, port))
+      end)
+    end
+  end
+
+  @doc """
+  Intersects a `{proto, {first, last}}` capability with a provider's list of
+  exported `{proto, {first, last}}` capabilities.
+  """
+  @spec intersect_cap(cap(), [cap()]) :: [cap()]
+  def intersect_cap({proto, {a1, a2}}, ceiling_caps) do
+    for {c_proto, {b1, b2}} <- ceiling_caps,
+        first = max(a1, b1),
+        last = min(a2, b2),
+        first <= last,
+        out_proto <- intersect_proto(proto, c_proto) do
+      {out_proto, {first, last}}
+    end
+  end
+
+  defp intersect_proto(nil, nil), do: [nil]
+  defp intersect_proto(nil, p) when p in @default_protos, do: [p]
+  defp intersect_proto(p, nil) when p in @default_protos, do: [p]
+  defp intersect_proto(p, p), do: [p]
+  defp intersect_proto(_a, _b), do: []
+
+  defp split_around({first, last}, port) when port < first or port > last, do: [{first, last}]
+  defp split_around({port, port}, port), do: []
+  defp split_around({port, last}, port), do: [{port + 1, last}]
+  defp split_around({first, port}, port), do: [{first, port - 1}]
+  defp split_around({first, last}, port), do: [{first, port - 1}, {port + 1, last}]
+
+  # ── Context builder ───────────────────────────────────────────────────────
+
+  defp build_ctx(policy, opts) do
+    grants = Enum.filter(opts.grants, &(&1.status == :active))
+    claims = Map.get(opts, :claims, %{})
+    services = Map.get(opts, :services, [])
+    links_by_id = Map.get(opts, :links_by_id, %{})
+    link_ceilings = Map.get(opts, :link_ceilings, %{})
+
+    gateway_node_ids =
+      services
+      |> Enum.filter(&(&1.kind == :gateway and &1.status == :approved))
+      |> MapSet.new(& &1.node_id)
+
+    gateway_only_ports =
+      services
+      |> Enum.filter(&(&1.status == :approved and &1.kind in ReachGrants.gateway_only_kinds()))
+      |> Enum.group_by(& &1.node_id, & &1.port)
+      |> Map.new(fn {node_id, ports} -> {node_id, MapSet.new(ports)} end)
+
+    endpoints =
+      Enum.map(grants, fn %NodeGrant{} = grant ->
+        %Postgrex.INET{address: addr_tuple} =
+          Prefix.address(grant.organization.overlay_prefix, grant.host_index)
+
+        addr_str = addr_tuple |> :inet.ntoa() |> to_string()
+        claim = Map.get(claims, grant.node_id, %{})
+        link_info = grant.link_id && Map.get(links_by_id, grant.link_id)
+        provider_slug = link_info && link_info.provider_slug
+
+        # Guest dns_label is "<source_label>.<provider_slug>"; extract source_label.
+        source_label =
+          if provider_slug do
+            String.trim_trailing(grant.dns_label, "." <> provider_slug)
+          else
+            nil
+          end
+
+        %{
+          node_id: grant.node_id,
+          dns_label: grant.dns_label,
+          addr_tuple: addr_tuple,
+          cidr: "#{addr_str}/128",
+          user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
+          handle:
+            if(is_nil(grant.link_id), do: normalize_handle(Map.get(claim, :handle)), else: nil),
+          tags: MapSet.new(grant.tags || []),
+          link_id: grant.link_id,
+          link_provider_slug: provider_slug,
+          link_source_label: source_label,
+          gateway?: MapSet.member?(gateway_node_ids, grant.node_id)
+        }
+      end)
+
+    %{
+      endpoints: endpoints,
+      groups: Map.get(policy, "groups", %{}),
+      hosts: parse_hosts(Map.get(policy, "hosts", %{})),
+      gateway_only_ports: gateway_only_ports,
+      link_ceilings: link_ceilings
+    }
+  end
+
+  # ── Rule compilation ──────────────────────────────────────────────────────
+
+  defp compile_acl_rule(
+         %{"action" => "accept", "proto" => proto, "src" => srcs, "dst" => dsts},
+         ctx
+       ) do
+    src_endpoints = resolve_selectors(srcs, ctx, :local)
+
+    Enum.flat_map(dsts, fn %{"target" => target, "port_ranges" => raw_ranges} ->
+      caps = Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
+      compile_target(src_endpoints, srcs, target, caps, ctx)
+    end)
+  end
+
+  defp compile_acl_rule(_other, _ctx), do: []
+
+  defp compile_grant_rule(%{"src" => srcs, "dst" => dsts, "ip" => ips}, ctx) do
+    src_endpoints = resolve_selectors(srcs, ctx, :local)
+
+    caps =
+      Enum.flat_map(ips, fn %{"proto" => proto, "port_ranges" => raw_ranges} ->
+        Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
+      end)
+
+    Enum.flat_map(dsts, fn target ->
+      compile_target(src_endpoints, srcs, target, caps, ctx)
+    end)
+  end
+
+  defp compile_grant_rule(_other, _ctx), do: []
+
+  defp compile_target(src_endpoints, srcs, "autogroup:self", caps, ctx) do
+    compile_self_dst(src_endpoints, srcs, caps, ctx)
+  end
+
+  defp compile_target(src_endpoints, _srcs, target, caps, ctx) do
+    dst_endpoints = resolve_selector(target, ctx, :dst)
+    emit_pairs(src_endpoints, dst_endpoints, caps, ctx)
+  end
+
+  defp compile_self_dst(src_endpoints, srcs, caps, ctx) do
+    sources =
+      if Enum.member?(srcs, "autogroup:self") do
+        Enum.filter(
+          ctx.endpoints,
+          &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.gateway?)
+        )
+      else
+        Enum.filter(src_endpoints, &(is_nil(&1.link_id) and not is_nil(&1.user_id)))
+      end
+
+    by_user =
+      ctx.endpoints
+      |> Enum.filter(&(is_nil(&1.link_id) and not is_nil(&1.user_id)))
+      |> Enum.group_by(& &1.user_id)
+
+    for src <- sources,
+        dst <- Map.get(by_user, src.user_id, []),
+        src.node_id != dst.node_id,
+        {proto, range} <- effective_caps(src, dst, caps, ctx) do
+      {src.cidr, dst.cidr, proto, range}
+    end
+  end
+
+  defp emit_pairs(src_endpoints, dst_endpoints, caps, ctx) do
+    for src <- src_endpoints,
+        dst <- dst_endpoints,
+        src.node_id != dst.node_id,
+        {proto, range} <- effective_caps(src, dst, caps, ctx) do
+      {src.cidr, dst.cidr, proto, range}
+    end
+  end
+
+  # For link-guest destinations, intersect with the provider's export ceiling.
+  # For local destinations, strip gateway-only ports for non-gateway sources.
+  defp effective_caps(_src, %{link_id: link_id, node_id: dst_node_id}, caps, ctx)
+       when not is_nil(link_id) do
+    ceiling = Map.get(ctx.link_ceilings, {link_id, dst_node_id}, [])
+    Enum.flat_map(caps, &intersect_cap(&1, ceiling))
+  end
+
+  defp effective_caps(%{gateway?: true}, _dst, caps, _ctx), do: caps
+
+  defp effective_caps(_src, %{node_id: dst_node_id}, caps, ctx) do
+    forbidden = Map.get(ctx.gateway_only_ports, dst_node_id, MapSet.new())
+
+    if MapSet.size(forbidden) == 0 do
+      caps
+    else
+      Enum.flat_map(caps, fn {proto, range} ->
+        [range] |> subtract_ports(forbidden) |> Enum.map(&{proto, &1})
+      end)
+    end
+  end
+
+  # ── Selector resolution ───────────────────────────────────────────────────
+
+  defp resolve_selectors(selectors, ctx, mode) do
+    selectors
+    |> Enum.flat_map(&resolve_selector(&1, ctx, mode))
+    |> Enum.uniq_by(& &1.node_id)
+  end
+
+  defp resolve_selector("*", ctx, _mode) do
+    Enum.filter(ctx.endpoints, &(is_nil(&1.link_id) and not &1.gateway?))
+  end
+
+  defp resolve_selector("autogroup:member", ctx, _mode) do
+    Enum.filter(
+      ctx.endpoints,
+      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.gateway?)
+    )
+  end
+
+  defp resolve_selector("autogroup:self", ctx, _mode) do
+    Enum.filter(
+      ctx.endpoints,
+      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.gateway?)
+    )
+  end
+
+  defp resolve_selector("group:" <> _ = group_name, ctx, mode) do
+    members = Map.get(ctx.groups, group_name, [])
+    resolve_selectors(members, ctx, mode)
+  end
+
+  defp resolve_selector("tag:" <> _ = tag, ctx, _mode) do
+    Enum.filter(ctx.endpoints, &(is_nil(&1.link_id) and MapSet.member?(&1.tags, tag)))
+  end
+
+  defp resolve_selector("link:" <> _ = selector, ctx, :dst) do
+    case Validator.parse_link_selector(selector) do
+      {:ok, provider_slug, "*"} ->
+        Enum.filter(ctx.endpoints, &(&1.link_provider_slug == provider_slug))
+
+      {:ok, provider_slug, label} ->
+        Enum.filter(
+          ctx.endpoints,
+          &(&1.link_provider_slug == provider_slug and &1.link_source_label == label)
+        )
+
+      :error ->
+        []
+    end
+  end
+
+  defp resolve_selector("link:" <> _, _ctx, _mode), do: []
+
+  defp resolve_selector("user:" <> uuid, ctx, _mode) do
+    Enum.filter(ctx.endpoints, &(is_nil(&1.link_id) and &1.user_id == uuid))
+  end
+
+  defp resolve_selector(selector, ctx, _mode) do
+    local = Enum.filter(ctx.endpoints, &is_nil(&1.link_id))
+
+    cond do
+      Map.has_key?(ctx.hosts, selector) ->
+        {net_addr, mask} = Map.fetch!(ctx.hosts, selector)
+        Enum.filter(local, &Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
+
+      String.contains?(selector, ":") ->
+        case Validator.parse_ipv6_cidr(selector) do
+          {:ok, net_addr, mask} ->
+            Enum.filter(local, &Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
+
+          {:error, _} ->
+            []
+        end
+
+      true ->
+        lower = String.downcase(selector)
+        by_handle = Enum.filter(local, &(&1.handle == lower))
+
+        if by_handle != [] do
+          by_handle
+        else
+          Enum.filter(local, &(&1.dns_label == lower))
+        end
+    end
+  end
+
+  defp parse_hosts(hosts) do
+    Enum.reduce(hosts, %{}, fn {name, cidr}, acc ->
+      case Validator.parse_ipv6_cidr(cidr) do
+        {:ok, addr, mask} -> Map.put(acc, name, {addr, mask})
+        {:error, _} -> acc
+      end
+    end)
+  end
+
+  defp normalize_handle(nil), do: nil
+  defp normalize_handle(h) when is_binary(h), do: h |> String.trim() |> String.downcase()
+end

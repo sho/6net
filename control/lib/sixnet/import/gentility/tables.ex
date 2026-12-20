@@ -31,6 +31,7 @@ defmodule Sixnet.Import.Gentility.Tables do
           enums: %{String.t() => [String.t()]},
           secrets: [String.t()],
           free_text: [String.t()],
+          added_columns: [String.t()],
           ledger: boolean()
         }
 
@@ -86,12 +87,16 @@ defmodule Sixnet.Import.Gentility.Tables do
       ),
       table("node_grants",
         refs: [organization(), of_node()],
-        enums: enums(Overlay.NodeGrant, [:status])
+        enums: enums(Overlay.NodeGrant, [:status]),
+        added_columns: ["tags", "link_id"]
       ),
-      ledger("node_grant_events", Overlay.NodeGrantEvent, [
-        organization(),
-        {"node_grant_id", "node_grants", :drop}
-      ]),
+      # `tags_set` is this service's own: Gentility has no org-scoped node tags.
+      table("node_grant_events",
+        refs: [organization(), {"node_grant_id", "node_grants", :drop}],
+        enums: %{"kind" => Overlay.NodeGrantEvent.kinds() -- ~w(tags_set)},
+        free_text: ["payload", "actor_subject_id"],
+        ledger: true
+      ),
       table("node_services",
         refs: [organization(), of_node()],
         enums: enums(Overlay.NodeService, [:kind, :status])
@@ -188,9 +193,9 @@ defmodule Sixnet.Import.Gentility.Tables do
   def names, do: Enum.map(all(), & &1.name)
 
   @doc """
-  Each table's columns as `{name, type}`, the target's, having checked that the
-  source's are the same. A column either side lacks would be data lost or made
-  up, so it stops the import.
+  Each table's shared columns as `{name, type}`, having checked that both sides
+  agree on every copied column (ignoring columns explicitly declared in
+  `added_columns` that belong only to this service and carry database defaults).
   """
   @spec columns(Source.t()) :: {:ok, %{String.t() => [{String.t(), String.t()}]}} | {:error, list}
   def columns(%Source{} = source) do
@@ -204,31 +209,50 @@ defmodule Sixnet.Import.Gentility.Tables do
     ORDER BY class.relname, attribute.attnum
     """
 
+    tables = all()
     ours = by_table(Repo.query!(sql, [names()], log: false).rows)
     theirs = by_table(Source.rows(source, sql, [names()]))
 
-    case Enum.flat_map(names(), &drift(&1, ours[&1], theirs[&1])) do
-      [] -> {:ok, ours}
-      problems -> {:error, problems}
+    case Enum.flat_map(tables, &drift(&1.name, ours[&1.name], theirs[&1.name], &1.added_columns)) do
+      [] ->
+        shared =
+          Map.new(tables, fn table ->
+            {table.name,
+             Enum.reject(ours[table.name], fn {col, _type} -> col in table.added_columns end)}
+          end)
+
+        {:ok, shared}
+
+      problems ->
+        {:error, problems}
     end
   end
 
   defp by_table(rows),
     do: Enum.group_by(rows, &hd/1, fn [_table, column, type] -> {column, type} end)
 
-  defp drift(table, nil, _theirs), do: ["#{table} is missing here: run the migrations"]
-  defp drift(table, _ours, nil), do: ["#{table} is missing in the source"]
+  defp drift(table, nil, _theirs, _added), do: ["#{table} is missing here: run the migrations"]
+  defp drift(table, _ours, nil, _added), do: ["#{table} is missing in the source"]
 
-  defp drift(table, ours, theirs) do
-    case {ours -- theirs, theirs -- ours} do
-      {[], []} ->
-        []
+  defp drift(table, ours, theirs, added) do
+    our_names = MapSet.new(ours, &elem(&1, 0))
+    missing_added = Enum.reject(added, &MapSet.member?(our_names, &1))
 
-      {here, there} ->
-        [
-          "#{table} has different columns: only here #{spell(here)}; only in the source " <>
-            spell(there)
-        ]
+    if missing_added != [] do
+      ["#{table} is missing columns here (#{Enum.join(missing_added, ", ")}): run the migrations"]
+    else
+      shared_ours = Enum.reject(ours, fn {col, _type} -> col in added end)
+
+      case {shared_ours -- theirs, theirs -- shared_ours} do
+        {[], []} ->
+          []
+
+        {here, there} ->
+          [
+            "#{table} has different columns: only here #{spell(here)}; only in the source " <>
+              spell(there)
+          ]
+      end
     end
   end
 
@@ -248,6 +272,7 @@ defmodule Sixnet.Import.Gentility.Tables do
         enums: %{},
         secrets: [],
         free_text: [],
+        added_columns: [],
         ledger: false
       },
       Map.new(opts)

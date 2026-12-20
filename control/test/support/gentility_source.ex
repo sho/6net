@@ -260,9 +260,20 @@ defmodule Sixnet.GentilitySource do
     end)
   end
 
+  # Gentility has no org-scoped node tags, so skip `tags_set` grant events.
+  defp copy!(conn, %{name: "node_grant_events"} = table) do
+    ~s[SELECT * FROM node_grant_events WHERE kind <> 'tags_set' ORDER BY node_grant_id, seq]
+    |> rows()
+    |> Enum.chunk_by(& &1["node_grant_id"])
+    |> Enum.each(fn stream ->
+      for {row, seq} <- Enum.with_index(stream, 1),
+          do: insert!(conn, "node_grant_events", spoil(%{row | "seq" => seq}, table))
+    end)
+  end
+
   defp copy!(conn, table) do
     for row <- rows("SELECT * FROM #{table.name} ORDER BY #{Enum.join(table.key, ", ")}"),
-        do: insert!(conn, table.name, spoil(row, table))
+        do: insert!(conn, table.name, row |> Map.drop(table.added_columns) |> spoil(table))
   end
 
   defp spoil(row, table) do

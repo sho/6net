@@ -62,6 +62,12 @@ defmodule SixnetWeb.Api.Reply do
     not_allowable: {409, "not_allowable"},
     not_for_gateway: {409, "not_allowable"},
     not_same_owner: {409, "not_same_owner"},
+    etag_mismatch: {409, "etag_mismatch"},
+    no_prefix: {409, "no_prefix"},
+    invalid_tag: {422, "invalid_tag"},
+    tag_not_allowed: {403, "tag_not_allowed"},
+    self_link: {422, "self_link"},
+    already_linked: {409, "already_linked"},
     unknown_cursor: {410, "unknown_cursor"},
     invalid_credential: {401, "invalid_credential"},
     machine_access_changed: {503, "retry"},
@@ -102,6 +108,9 @@ defmodule SixnetWeb.Api.Reply do
 
   def refuse({:machine_has_live_node, %{node_ids: node_ids}}),
     do: {409, %{error: "machine_has_live_node", node_ids: node_ids}}
+
+  def refuse({:invalid_policy, diagnostics}),
+    do: {422, %{error: "invalid_policy", diagnostics: diagnostics}}
 
   def refuse({:port_taken, held}),
     do:

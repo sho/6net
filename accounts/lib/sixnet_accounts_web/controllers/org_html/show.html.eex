@@ -9,6 +9,8 @@
 <%= if @org.prefix do %>
   <dt>Addresses</dt>
   <dd><code><%= @org.prefix %></code></dd>
+  <dt>Access policy</dt>
+  <dd><a href="<%= ~p"/orgs/#{@org.slug}/policy" %>"><%= if @role == :owner, do: "Edit access policy", else: "View access policy" %></a></dd>
 <% end %>
 </dl>
 

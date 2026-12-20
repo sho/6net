@@ -26,6 +26,8 @@ defmodule Sixnet.Overlay.ResourceChanges do
     "node_services" => "services",
     "reach_grants" => "reach",
     "org_egress" => "exit",
+    "network_policies" => "policy",
+    "org_links" => "links",
     "reach_refusals" => "refusals",
     "overlay_traffic" => "traffic"
   }

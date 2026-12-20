@@ -19,6 +19,7 @@ defmodule Sixnet.Overlay.Inspection do
 
   alias Sixnet.Subjects.Subject
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.EgressRefusals
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.NodeGrant
@@ -35,6 +36,9 @@ defmodule Sixnet.Overlay.Inspection do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.Render
@@ -135,20 +139,50 @@ defmodule Sixnet.Overlay.Inspection do
         })
       end)
 
+    policy = Policies.get(org.id)
+
     connections =
-      %{reach_grants: reaches, grants: grants, services: services, now: DateTime.utc_now()}
-      |> Render.filters_for()
-      |> Enum.map(fn %{"src" => source, "dst" => target, "ports" => ports} ->
-        source_id = Map.fetch!(ids_by_address, source)
-        target_id = Map.fetch!(ids_by_address, target)
+      if policy.parsed_policy do
+        link_ctx = OrgLinks.consumer_link_context(org.id)
 
         %{
-          source: source_id,
-          target: target_id,
-          ports: ports,
-          transport: transport(source_id, target_id, observations)
+          reach_grants: reaches,
+          grants: grants,
+          services: services,
+          policies: %{org.id => policy.parsed_policy},
+          claims: %{org.id => Policies.claims_with_handles(org.id)},
+          links_by_org: %{org.id => link_ctx.links_by_id},
+          link_ceilings_by_org: %{org.id => link_ctx.link_ceilings},
+          now: DateTime.utc_now()
         }
-      end)
+        |> Render.filters_v2_for()
+        |> Enum.map(fn filter ->
+          source_id = Map.fetch!(ids_by_address, filter["src"])
+          target_id = Map.fetch!(ids_by_address, filter["dst"])
+
+          %{
+            source: source_id,
+            target: target_id,
+            port_ranges: filter["port_ranges"],
+            protos: filter["protos"],
+            transport: transport(source_id, target_id, observations)
+          }
+        end)
+      else
+        %{reach_grants: reaches, grants: grants, services: services, now: DateTime.utc_now()}
+        |> Render.filters_for()
+        |> Enum.map(fn %{"src" => source, "dst" => target, "ports" => ports} ->
+          source_id = Map.fetch!(ids_by_address, source)
+          target_id = Map.fetch!(ids_by_address, target)
+
+          %{
+            source: source_id,
+            target: target_id,
+            ports: ports,
+            transport: transport(source_id, target_id, observations)
+          }
+        end)
+      end
 
     %{subnet: subnet(org.overlay_prefix), machines: inhabitants, connections: connections}
   end
@@ -460,18 +494,39 @@ defmodule Sixnet.Overlay.Inspection do
   org cannot name answers `:cross_org` without confirming the address exists —
   naming an org you cannot see is not an oracle.
   """
-  @spec check(Network.ref(), String.t(), String.t(), pos_integer()) ::
+  @spec check(Network.ref(), String.t(), String.t(), pos_integer(), String.t() | pos_integer()) ::
           {:allowed, map()} | {:denied, map()}
-  def check(%{id: _} = org, src, dst, port) do
+  def check(%{id: _} = org, src, dst, port, proto \\ 6) do
     with {:ok, src_grant} <- resolve_endpoint(org, src),
-         {:ok, dst_grant} <- resolve_endpoint(org, dst) do
-      decide(org, src_grant, dst_grant, port)
+         {:ok, dst_grant} <- resolve_endpoint(org, dst),
+         {:ok, proto_num} <- parse_check_proto(proto) do
+      decide(org, src_grant, dst_grant, port, proto_num)
     else
       :not_found -> {:denied, %{reason: :cross_org}}
+      :invalid_proto -> {:denied, %{reason: :invalid_proto}}
     end
   end
 
-  defp decide(org, src_grant, dst_grant, port) do
+  defp parse_check_proto(p) when is_integer(p) and p >= 1 and p <= 255, do: {:ok, p}
+
+  defp parse_check_proto(p) when is_binary(p) do
+    lower = p |> String.trim() |> String.downcase()
+
+    case Map.fetch(Validator.named_protos(), lower) do
+      {:ok, num} ->
+        {:ok, num}
+
+      :error ->
+        case Integer.parse(lower) do
+          {n, ""} when n >= 1 and n <= 255 -> {:ok, n}
+          _ -> :invalid_proto
+        end
+    end
+  end
+
+  defp parse_check_proto(_), do: :invalid_proto
+
+  defp decide(org, src_grant, dst_grant, port, proto) do
     now = DateTime.utc_now()
 
     from_reach =
@@ -493,18 +548,48 @@ defmodule Sixnet.Overlay.Inspection do
       |> preload(:organization)
       |> Repo.all()
 
-    filters =
-      Render.filters_for(%{
-        reach_grants: from_reach,
-        grants: grants,
-        services: services,
-        now: now
-      })
-
+    policy = Policies.get(org.id)
     src_addr = Render.address(src_grant) <> "/128"
     dst_addr = Render.address(dst_grant) <> "/128"
-    matching = Enum.filter(filters, &(&1["src"] == src_addr and &1["dst"] == dst_addr))
-    allowing = Enum.find(matching, &(port in &1["ports"]))
+
+    {matching, allowing} =
+      if policy.parsed_policy do
+        link_ctx = OrgLinks.consumer_link_context(org.id)
+
+        filters =
+          Render.filters_v2_for(%{
+            reach_grants: from_reach,
+            grants: grants,
+            services: services,
+            policies: %{org.id => policy.parsed_policy},
+            claims: %{org.id => Policies.claims_with_handles(org.id)},
+            links_by_org: %{org.id => link_ctx.links_by_id},
+            link_ceilings_by_org: %{org.id => link_ctx.link_ceilings},
+            now: now
+          })
+
+        m = Enum.filter(filters, &(&1["src"] == src_addr and &1["dst"] == dst_addr))
+
+        a =
+          Enum.find(m, fn f ->
+            proto_allowed?(f["protos"], proto) and
+              Enum.any?(f["port_ranges"], fn [first, last] -> port >= first and port <= last end)
+          end)
+
+        {m, a}
+      else
+        filters =
+          Render.filters_for(%{
+            reach_grants: from_reach,
+            grants: grants,
+            services: services,
+            now: now
+          })
+
+        m = Enum.filter(filters, &(&1["src"] == src_addr and &1["dst"] == dst_addr))
+        a = if proto in [6, 17, 58], do: Enum.find(m, &(port in &1["ports"])), else: nil
+        {m, a}
+      end
 
     to_dst_reach = Enum.filter(from_reach, &(&1.service.node_id == dst_grant.node_id))
 
@@ -516,6 +601,9 @@ defmodule Sixnet.Overlay.Inspection do
     end
   end
 
+  defp proto_allowed?(nil, proto), do: proto in [6, 17, 58]
+  defp proto_allowed?(protos, proto) when is_list(protos), do: proto in protos
+
   defp allowed_detail(from_reach, dst_grant, port, filter) do
     reach =
       Enum.find(from_reach, fn reach ->
@@ -525,7 +613,7 @@ defmodule Sixnet.Overlay.Inspection do
 
     %{
       reach_grant_id: reach && reach.id,
-      basis: reach && reach.basis,
+      basis: (reach && reach.basis) || :acl_policy,
       service: service_endpoint(reach && reach.service),
       filter: filter
     }
@@ -693,7 +781,8 @@ defmodule Sixnet.Overlay.Inspection do
       node_grant_entries(org, q_opts),
       node_service_entries(org, q_opts),
       reach_grant_entries(org, q_opts),
-      org_egress_entries(org, q_opts)
+      org_egress_entries(org, q_opts),
+      network_policy_entries(org, q_opts)
     ]
     |> Enum.concat()
     |> Enum.sort_by(& &1.at, {:desc, DateTime})
@@ -841,6 +930,18 @@ defmodule Sixnet.Overlay.Inspection do
     |> Repo.all()
     |> Enum.map(
       &entry(:org_egress_events, &1, %{kind: :organization, id: org.id, name: org.name})
+    )
+  end
+
+  defp network_policy_entries(_org, %{node: node_id}) when not is_nil(node_id), do: []
+
+  defp network_policy_entries(org, q_opts) do
+    NetworkPolicyEvent
+    |> where([event], event.organization_id == ^org.id)
+    |> scope_recent(q_opts)
+    |> Repo.all()
+    |> Enum.map(
+      &entry(:network_policy_events, &1, %{kind: :organization, id: org.id, name: org.name})
     )
   end
 

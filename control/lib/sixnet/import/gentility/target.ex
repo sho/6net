@@ -24,8 +24,8 @@ defmodule Sixnet.Import.Gentility.Target do
 
   @forever [timeout: :infinity, log: false]
   @records ~w(networks subjects memberships node_claims)
-  # Not written to, but a row in either means a client has used this service.
-  @used ~w(events idempotency_keys)
+  # Not written to, but a row in any means a client has used this service.
+  @used ~w(events idempotency_keys network_policies network_policy_events org_links)
 
   @doc """
   Runs `fun` in one transaction nobody else can write the network beside. An

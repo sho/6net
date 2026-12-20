@@ -56,7 +56,11 @@ defmodule Sixnet.Subjects do
         where: fragment("? = EXCLUDED.kind", s.kind),
         where: fragment("? IS NOT DISTINCT FROM EXCLUDED.organization_id", s.organization_id),
         update: [
-          set: [label: fragment("EXCLUDED.label"), updated_at: fragment("EXCLUDED.updated_at")]
+          set: [
+            label: fragment("EXCLUDED.label"),
+            handle: fragment("COALESCE(EXCLUDED.handle, ?)", s.handle),
+            updated_at: fragment("EXCLUDED.updated_at")
+          ]
         ]
       )
 
@@ -83,7 +87,7 @@ defmodule Sixnet.Subjects do
   def remove(%Subject{removed_at: %DateTime{}} = subject, _at), do: {:ok, subject}
 
   def remove(%Subject{} = subject, %DateTime{} = at),
-    do: subject |> Ecto.Changeset.change(removed_at: at) |> Repo.update()
+    do: subject |> Ecto.Changeset.change(removed_at: at, handle: nil) |> Repo.update()
 
   @doc """
   The machines made for a computer, removed ones included, as a query: those in

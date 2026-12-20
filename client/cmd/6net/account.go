@@ -70,7 +70,7 @@ func defaultAccountDeps(stderr io.Writer) accountDeps {
 
 func isAccountCommand(cmd string) bool {
 	switch cmd {
-	case "login", "orgs", "accept", "devices", "share", "unshare", "logout":
+	case "login", "orgs", "accept", "devices", "share", "unshare", "policy", "tag", "link", "logout":
 		return true
 	default:
 		return false
@@ -82,7 +82,7 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 
-	var dir, accountsOrigin, label, orgSlug, kind string
+	var dir, accountsOrigin, label, orgSlug, kind, ifMatch string
 	var noBrowser, asJSON bool
 
 	f.StringVar(&dir, "state-dir", "", "device state directory")
@@ -100,6 +100,13 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 		f.StringVar(&kind, "kind", "", "service kind: ssh, desk, or api (required)")
 	case "unshare":
 		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+	case "policy":
+		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+		f.StringVar(&ifMatch, "if-match", "", "expected ETag for optimistic concurrency")
+		f.BoolVar(&asJSON, "json", false, "emit JSON")
+	case "tag", "link":
+		f.StringVar(&orgSlug, "org", "", "organization slug (required)")
+		f.BoolVar(&asJSON, "json", false, "emit JSON")
 	}
 
 	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
@@ -115,6 +122,9 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	// Refuse invite link or token positional arguments before doing anything else.
 	if cmd == "accept" && len(positional) > 0 {
 		return exitcodes.Wrap(exitcodes.Usage, errors.New("accept does not take an invite link or token as a command-line argument (arguments appear in shell history and process lists); run `6net accept` and paste it when prompted or pipe it on stdin"))
+	}
+	if cmd == "link" && len(positional) > 1 && positional[0] == "accept" {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("link accept does not take a link token as a command-line argument (arguments appear in shell history and process lists); run `6net link accept --org <slug>` and paste it when prompted or pipe it on stdin"))
 	}
 
 	p := sixnet.DefaultProduct()
@@ -151,6 +161,12 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net unshare <port> --org <slug>"))
 		}
 		return cmdUnshare(ctx, p, accountsOrigin, positional[0], orgSlug, out, deps)
+	case "policy":
+		return cmdPolicy(ctx, p, accountsOrigin, positional, orgSlug, ifMatch, asJSON, in, out, stderr, deps)
+	case "tag":
+		return cmdTag(ctx, p, accountsOrigin, positional, orgSlug, asJSON, out, deps)
+	case "link":
+		return cmdLink(ctx, p, accountsOrigin, positional, orgSlug, asJSON, in, out, stderr, deps)
 	case "logout":
 		if len(positional) != 0 {
 			return bad
@@ -567,6 +583,332 @@ func cmdUnshare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag,
 		fmt.Fprintln(out, "Change queued and taking effect.")
 	}
 	return nil
+}
+
+const maxPolicyFileBytes = 256 * 1024
+
+func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, positional []string, orgFlag, ifMatch string, asJSON bool, in io.Reader, out, stderr io.Writer, deps accountDeps) error {
+	policyUsage := exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy <get|validate|set|clear> --org <slug> [file|-]"))
+	if len(positional) == 0 {
+		return policyUsage
+	}
+	sub := positional[0]
+	orgSlug, err := accountscli.ValidateShareOrg(orgFlag)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "get":
+		if len(positional) != 1 {
+			return policyUsage
+		}
+		resp, err := client.GetPolicy(ctx, orgSlug)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		if resp.Policy == nil || *resp.Policy == "" {
+			fmt.Fprintln(out, "// No access policy configured (default-deny).")
+		} else {
+			fmt.Fprint(out, *resp.Policy)
+			if !strings.HasSuffix(*resp.Policy, "\n") {
+				fmt.Fprintln(out)
+			}
+		}
+		fmt.Fprintf(stderr, "etag: %s (revision %d)\n", terminal.Text(resp.ETag), resp.Revision)
+		return nil
+
+	case "validate":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy validate --org <slug> <file|->"))
+		}
+		raw, err := readPolicySource(positional[1], in)
+		if err != nil {
+			return err
+		}
+		resp, err := client.ValidatePolicy(ctx, orgSlug, raw)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		fmt.Fprintf(out, "Valid policy (%d tests passed, %d compiled rules).\n", resp.TestsPassed, resp.CompiledRules)
+		printPolicyWarnings(stderr, resp.Warnings)
+		return nil
+
+	case "set":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy set --org <slug> [--if-match ETAG] <file|->"))
+		}
+		raw, err := readPolicySource(positional[1], in)
+		if err != nil {
+			return err
+		}
+		resp, err := client.SetPolicy(ctx, orgSlug, raw, ifMatch)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		tests := 0
+		if resp.TestsPassed != nil {
+			tests = *resp.TestsPassed
+		}
+		fmt.Fprintf(out, "Policy saved (revision %d, etag %s, %d tests passed).\n", resp.Revision, terminal.Text(resp.ETag), tests)
+		printPolicyWarnings(stderr, resp.Warnings)
+		return nil
+
+	case "clear":
+		if len(positional) != 1 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy clear --org <slug> [--if-match ETAG]"))
+		}
+		resp, err := client.ClearPolicy(ctx, orgSlug, ifMatch)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		fmt.Fprintf(out, "Policy cleared (revision %d, reverted to default-deny).\n", resp.Revision)
+		return nil
+
+	default:
+		return policyUsage
+	}
+}
+
+func printPolicyWarnings(stderr io.Writer, warnings []accountscli.PolicyWarning) {
+	for _, w := range warnings {
+		fmt.Fprintf(stderr, "warning [%s] %s: %s\n", terminal.Text(w.Code), terminal.Text(w.Path), terminal.Text(w.Message))
+	}
+}
+
+func cmdTag(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, positional []string, orgFlag string, asJSON bool, out io.Writer, deps accountDeps) error {
+	tagUsage := exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net tag <set|clear> --org <slug> <node-id> [tag:name...]"))
+	if len(positional) < 2 {
+		return tagUsage
+	}
+	sub := positional[0]
+	nodeID := strings.TrimSpace(positional[1])
+	if nodeID == "" {
+		return tagUsage
+	}
+	orgSlug, err := accountscli.ValidateShareOrg(orgFlag)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	var tags []string
+	switch sub {
+	case "set":
+		if len(positional) < 3 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net tag set --org <slug> <node-id> <tag:name> [tag:name...]"))
+		}
+		tags = positional[2:]
+	case "clear":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net tag clear --org <slug> <node-id>"))
+		}
+		tags = []string{}
+	default:
+		return tagUsage
+	}
+
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+	resp, err := client.SetNodeTags(ctx, orgSlug, nodeID, tags)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(resp)
+	}
+	if len(resp.Tags) == 0 {
+		fmt.Fprintf(out, "Cleared tags on node %s in %s.\n", terminal.Text(resp.NodeID), terminal.Text(orgSlug))
+		return nil
+	}
+	safeTags := make([]string, len(resp.Tags))
+	for i, t := range resp.Tags {
+		safeTags[i] = terminal.Text(t)
+	}
+	fmt.Fprintf(out, "Tags on node %s in %s: %s\n", terminal.Text(resp.NodeID), terminal.Text(orgSlug), strings.Join(safeTags, ", "))
+	return nil
+}
+
+func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, positional []string, orgFlag string, asJSON bool, in io.Reader, out, stderr io.Writer, deps accountDeps) error {
+	linkUsage := exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net link <list|offer|accept|revoke> --org <slug> [target]"))
+	if len(positional) == 0 {
+		return linkUsage
+	}
+	sub := positional[0]
+	orgSlug, err := accountscli.ValidateShareOrg(orgFlag)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	client, _, err := loadAuthenticatedClient(p.StateDir, accountsOriginFlag, deps)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "list":
+		if len(positional) != 1 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net link list --org <slug>"))
+		}
+		resp, err := client.ListLinks(ctx, orgSlug)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		if len(resp.Outgoing) == 0 && len(resp.Incoming) == 0 {
+			fmt.Fprintln(out, "No cross-organization links.")
+			return nil
+		}
+		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "DIRECTION\tORG\tSTATUS\tID")
+		for _, l := range resp.Outgoing {
+			fmt.Fprintf(tw, "outgoing\t%s\t%s\t%s\n", terminal.Text(l.Consumer.Slug), terminal.Text(l.Status), terminal.Text(l.ID))
+		}
+		for _, l := range resp.Incoming {
+			fmt.Fprintf(tw, "incoming\t%s\t%s\t%s\n", terminal.Text(l.Provider.Slug), terminal.Text(l.Status), terminal.Text(l.ID))
+		}
+		_ = tw.Flush()
+		return nil
+
+	case "offer":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net link offer --org <slug> <consumer-slug>"))
+		}
+		consumerSlug, err := accountscli.ValidateShareOrg(positional[1])
+		if err != nil {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("invalid consumer organization slug"))
+		}
+		resp, err := client.OfferLink(ctx, orgSlug, consumerSlug)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp)
+		}
+		fmt.Fprintf(out, "Link offer created (id %s) for %s.\n", terminal.Text(resp.Link.ID), terminal.Text(consumerSlug))
+		fmt.Fprintf(out, "One-time token: %s\n", terminal.Text(resp.Token))
+		fmt.Fprintf(out, "An owner of %s can accept with:\n  6net link accept --org %s\n", terminal.Text(consumerSlug), terminal.Text(consumerSlug))
+		return nil
+
+	case "accept":
+		if len(positional) != 1 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net link accept --org <slug> (paste token when prompted or pipe on stdin)"))
+		}
+		if in == nil {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("no link token provided"))
+		}
+		if deps.IsTerminal != nil && deps.IsTerminal(in) {
+			fmt.Fprint(stderr, "Paste link token: ")
+		}
+		reader := bufio.NewReader(io.LimitReader(in, 4096))
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return errors.New("failed to read link token")
+		}
+		token := strings.TrimSpace(line)
+		if token == "" || strings.ContainsAny(token, " \t\r\n") {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("link token must be a single non-empty token without spaces"))
+		}
+		link, err := client.AcceptLink(ctx, orgSlug, token)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(link)
+		}
+		fmt.Fprintf(out, "Linked %s -> %s (id %s, status %s).\n",
+			terminal.Text(link.Provider.Slug),
+			terminal.Text(link.Consumer.Slug),
+			terminal.Text(link.ID),
+			terminal.Text(link.Status),
+		)
+		return nil
+
+	case "revoke":
+		if len(positional) != 2 {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net link revoke --org <slug> <link-id>"))
+		}
+		linkID := strings.TrimSpace(positional[1])
+		if linkID == "" {
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net link revoke --org <slug> <link-id>"))
+		}
+		link, err := client.RevokeLink(ctx, orgSlug, linkID)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(link)
+		}
+		fmt.Fprintf(out, "Revoked link %s (%s -> %s).\n",
+			terminal.Text(link.ID),
+			terminal.Text(link.Provider.Slug),
+			terminal.Text(link.Consumer.Slug),
+		)
+		return nil
+
+	default:
+		return linkUsage
+	}
+}
+
+func readPolicySource(path string, in io.Reader) (string, error) {
+	var r io.Reader
+	if path == "-" {
+		r = in
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxPolicyFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxPolicyFileBytes {
+		return "", fmt.Errorf("policy exceeds maximum size of %d bytes", maxPolicyFileBytes)
+	}
+	return string(raw), nil
 }
 
 func checkCleanFreshState(store *state.Store) error {

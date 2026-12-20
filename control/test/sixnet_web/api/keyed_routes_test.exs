@@ -19,18 +19,20 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
-  # Checking a credential changes nothing and takes no key, so that nothing
-  # about the credential is kept: `SixnetWeb.Api.NodeLookupTest`'s.
-  @unkeyed "/nodes/:node_id/verify-credential"
+  # Checking a credential or dry-run validating a policy changes nothing and
+  # takes no key.
+  @unkeyed ["/nodes/:node_id/verify-credential", "/networks/:network_id/policy/validate"]
 
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
-              verb != :get and path != @unkeyed,
+              verb != :get and path not in @unkeyed,
               do: {verb, path}
 
   setup do
     platform!()
     credential = credential!()
     network = network!(credential)
+    partner = network!(credential)
+    partner_slug = Repo.get!(Sixnet.Overlay.Network, partner).slug
     person = member!(credential, network)
     machine = machine!(credential, network)
     from = node!(network, %{machine_id: machine})
@@ -38,6 +40,11 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     service = service!(credential, network, to, 8080)
     exit = service!(credential, network, to, 8443, "egress")
     site = site_computer!(credential, network)
+
+    %{"link" => %{"id" => link_id}, "token" => link_token} =
+      call!(credential, :post, "/networks/#{partner}/links", 201, %{
+        consumer_slug: Repo.get!(Sixnet.Overlay.Network, network).slug
+      })
 
     %{"id" => reach} =
       call!(credential, :post, "/networks/#{network}/reach", 201, %{
@@ -59,6 +66,8 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       network: network,
       exit: exit,
       from: from,
+      partner_slug: partner_slug,
+      link_token: link_token,
       computer_machine: site.machine,
       ids: %{
         "network_id" => network,
@@ -70,6 +79,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
         "reach_id" => reach,
         "refusal_id" => refusal.id,
         "enrollment_id" => site.enrollment.id,
+        "link_id" => link_id,
         "port" => "7000"
       }
     }
@@ -116,7 +126,13 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:delete, "/networks/:network_id/refusals/:refusal_id/mute"} => {%{}, 200, 200},
       {:put, "/networks/:network_id/exit"} => {%{service_id: ctx.exit}, 200, 200},
       {:delete, "/networks/:network_id/exit"} => {%{}, 200, 200},
-      {:put, "/networks/:network_id/exit/allowed-hosts"} => {%{hosts: ["example.com"]}, 200, 200}
+      {:put, "/networks/:network_id/exit/allowed-hosts"} => {%{hosts: ["example.com"]}, 200, 200},
+      {:put, "/networks/:network_id/policy"} => {%{policy: "{}"}, 200, 200},
+      {:delete, "/networks/:network_id/policy"} => {%{}, 200, 200},
+      {:put, "/networks/:network_id/nodes/:node_id/tags"} => {%{tags: ["tag:web"]}, 200, 200},
+      {:post, "/networks/:network_id/links"} => {%{consumer_slug: ctx.partner_slug}, 201, 409},
+      {:post, "/networks/:network_id/links/accept"} => {%{token: ctx.link_token}, 200, 404},
+      {:delete, "/networks/:network_id/links/:link_id"} => {%{}, 200, 200}
     }
   end
 

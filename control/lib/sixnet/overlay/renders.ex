@@ -171,6 +171,19 @@ defmodule Sixnet.Overlay.Renders do
             JOIN node_grants g ON g.organization_id = e.organization_id
            WHERE g.node_id = n.id AND g.status = 'active'
           UNION ALL
+          SELECT e.inserted_at
+            FROM network_policy_events e
+            JOIN node_grants g ON g.organization_id = e.organization_id
+           WHERE g.node_id = n.id AND g.status = 'active'
+          UNION ALL
+          SELECT e.inserted_at
+            FROM node_grant_events e
+            JOIN network_policies np ON np.organization_id = e.organization_id
+            JOIN node_grants g ON g.organization_id = e.organization_id
+           WHERE np.parsed_policy IS NOT NULL
+             AND g.node_id = n.id
+             AND g.status = 'active'
+          UNION ALL
           SELECT r.expires_at
             FROM reach_grants r
             LEFT JOIN node_services s ON s.id = r.service_id

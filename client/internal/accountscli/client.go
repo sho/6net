@@ -32,9 +32,10 @@ const (
 	// DeviceCodeGrantType is the RFC 8628 grant type for polling /oauth/token.
 	DeviceCodeGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 
-	defaultHTTPTimeout = 30 * time.Second
-	maxResponseBytes   = 1 << 20
-	maxErrorBytes      = 4096
+	defaultHTTPTimeout  = 30 * time.Second
+	maxResponseBytes    = 1 << 20
+	maxErrorBytes       = 4096
+	maxPolicyErrorBytes = 64 * 1024
 
 	defaultPollInterval = 5 * time.Second
 	slowDownIncrement   = 5 * time.Second
@@ -103,16 +104,31 @@ var knownErrorCodes = map[string]struct{}{
 	"conflict":           {},
 	"forbidden":          {},
 	"unavailable":        {},
+	// Policy, tags, and cross-org link endpoints
+	"invalid_policy":  {},
+	"etag_mismatch":   {},
+	"no_prefix":       {},
+	"invalid_tag":     {},
+	"tag_not_allowed": {},
+	"self_link":       {},
+	"already_linked":  {},
 	// Client-side refusal
 	"redirect_refused": {},
 }
 
+// PolicyDiagnostic is one validation or inline-test failure from the policy API.
+type PolicyDiagnostic struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
 // APIError is a structured, secret-free error returned by the accounts service.
 type APIError struct {
-	StatusCode int
-	Code       string
-	RetryAfter time.Duration
-	Until      time.Time
+	StatusCode  int
+	Code        string
+	RetryAfter  time.Duration
+	Until       time.Time
+	Diagnostics []PolicyDiagnostic
 }
 
 func (e *APIError) Error() string {
@@ -145,6 +161,28 @@ func (e *APIError) Error() string {
 		return "organization is closed"
 	case "org_full":
 		return "organization has reached its member limit"
+	case "forbidden":
+		return "only an organization owner can perform this action"
+	case "tag_not_allowed":
+		return "one or more tags are not allowed by the organization's tagOwners policy"
+	case "invalid_tag":
+		return "invalid tag format (tags must look like tag:name)"
+	case "self_link":
+		return "an organization cannot link to itself"
+	case "already_linked":
+		return "a link between these organizations is already open"
+	case "etag_mismatch":
+		return "policy was modified concurrently (etag mismatch); fetch the latest policy and retry"
+	case "invalid_policy":
+		if len(e.Diagnostics) > 0 {
+			lines := make([]string, 0, len(e.Diagnostics)+1)
+			lines = append(lines, "policy validation failed:")
+			for _, d := range e.Diagnostics {
+				lines = append(lines, fmt.Sprintf("  %s: %s", d.Path, d.Message))
+			}
+			return strings.Join(lines, "\n")
+		}
+		return "policy validation failed"
 	case "rate_limited":
 		if e.RetryAfter > 0 {
 			return fmt.Sprintf("rate limited; retry after %ds", int(e.RetryAfter/time.Second))
@@ -304,14 +342,18 @@ func parseAPIError(resp *http.Response) *APIError {
 		}
 	}
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxPolicyErrorBytes))
 	var body struct {
-		Error string `json:"error"`
-		Until string `json:"until"`
+		Error       string             `json:"error"`
+		Until       string             `json:"until"`
+		Diagnostics []PolicyDiagnostic `json:"diagnostics"`
 	}
 	if json.Unmarshal(raw, &body) == nil {
 		if _, ok := knownErrorCodes[body.Error]; ok {
 			apiErr.Code = body.Error
+		}
+		if apiErr.Code == "invalid_policy" && len(body.Diagnostics) > 0 {
+			apiErr.Diagnostics = body.Diagnostics
 		}
 		if body.Until != "" {
 			if parsed, err := time.Parse(time.RFC3339Nano, body.Until); err == nil {
@@ -762,6 +804,213 @@ func (c *Client) RemoveDevice(ctx context.Context) (RemoveDeviceResponse, error)
 // EndToken calls DELETE /cli/v1/token to revoke an unbound CLI token.
 func (c *Client) EndToken(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodDelete, "/cli/v1/token", true, nil, nil, nil, http.StatusNoContent)
+}
+
+// --- Access Policy ---
+
+// PolicyOrgRef identifies the organization on a policy response.
+type PolicyOrgRef struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
+// PolicyWarning is a non-fatal lint warning from the policy API.
+type PolicyWarning struct {
+	Path    string `json:"path"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// PolicyResponse is returned by GET/PUT/DELETE /cli/v1/orgs/:slug/policy.
+type PolicyResponse struct {
+	Policy      *string         `json:"policy"`
+	Revision    int             `json:"revision"`
+	ETag        string          `json:"etag"`
+	UpdatedAt   *string         `json:"updated_at"`
+	TestsPassed *int            `json:"tests_passed,omitempty"`
+	Warnings    []PolicyWarning `json:"warnings,omitempty"`
+	Org         PolicyOrgRef    `json:"org"`
+}
+
+// PolicyValidateResponse is returned by POST /cli/v1/orgs/:slug/policy/validate.
+type PolicyValidateResponse struct {
+	Valid         bool            `json:"valid"`
+	TestsPassed   int             `json:"tests_passed"`
+	CompiledRules int             `json:"compiled_rules"`
+	Warnings      []PolicyWarning `json:"warnings,omitempty"`
+}
+
+// GetPolicy calls GET /cli/v1/orgs/:slug/policy.
+func (c *Client) GetPolicy(ctx context.Context, orgSlug string) (PolicyResponse, error) {
+	var resp PolicyResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy"
+	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, nil, &resp, http.StatusOK); err != nil {
+		return PolicyResponse{}, err
+	}
+	return resp, nil
+}
+
+// ValidatePolicy calls POST /cli/v1/orgs/:slug/policy/validate.
+func (c *Client) ValidatePolicy(ctx context.Context, orgSlug, rawPolicy string) (PolicyValidateResponse, error) {
+	var resp PolicyValidateResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy/validate"
+	body := map[string]string{"policy": rawPolicy}
+	if err := c.doJSON(ctx, http.MethodPost, path, true, nil, body, &resp, http.StatusOK); err != nil {
+		return PolicyValidateResponse{}, err
+	}
+	return resp, nil
+}
+
+// SetPolicy calls PUT /cli/v1/orgs/:slug/policy with an optional If-Match ETag.
+func (c *Client) SetPolicy(ctx context.Context, orgSlug, rawPolicy, ifMatch string) (PolicyResponse, error) {
+	var resp PolicyResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("pol"),
+	}
+	if strings.TrimSpace(ifMatch) != "" {
+		headers["If-Match"] = strings.TrimSpace(ifMatch)
+	}
+	body := map[string]string{"policy": rawPolicy}
+	if err := c.doJSON(ctx, http.MethodPut, path, true, headers, body, &resp, http.StatusOK); err != nil {
+		return PolicyResponse{}, err
+	}
+	return resp, nil
+}
+
+// ClearPolicy calls DELETE /cli/v1/orgs/:slug/policy with an optional If-Match ETag.
+func (c *Client) ClearPolicy(ctx context.Context, orgSlug, ifMatch string) (PolicyResponse, error) {
+	var resp PolicyResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/policy"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("pol"),
+	}
+	if strings.TrimSpace(ifMatch) != "" {
+		headers["If-Match"] = strings.TrimSpace(ifMatch)
+	}
+	if err := c.doJSON(ctx, http.MethodDelete, path, true, headers, nil, &resp, http.StatusOK); err != nil {
+		return PolicyResponse{}, err
+	}
+	return resp, nil
+}
+
+// --- Node Tags & Cross-Org Links ---
+
+// NodeTagsResponse is returned by PUT /cli/v1/orgs/:slug/nodes/:node_id/tags.
+type NodeTagsResponse struct {
+	NodeID    string       `json:"node_id"`
+	NetworkID string       `json:"network_id"`
+	Tags      []string     `json:"tags"`
+	Org       PolicyOrgRef `json:"org"`
+}
+
+// SetNodeTags calls PUT /cli/v1/orgs/:slug/nodes/:node_id/tags.
+func (c *Client) SetNodeTags(ctx context.Context, orgSlug, nodeID string, tags []string) (NodeTagsResponse, error) {
+	var resp NodeTagsResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/nodes/" + url.PathEscape(nodeID) + "/tags"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("tag"),
+	}
+	if tags == nil {
+		tags = []string{}
+	}
+	body := map[string]any{"tags": tags}
+	if err := c.doJSON(ctx, http.MethodPut, path, true, headers, body, &resp, http.StatusOK); err != nil {
+		return NodeTagsResponse{}, err
+	}
+	return resp, nil
+}
+
+// OrgLink describes a bilateral cross-organization link.
+type OrgLink struct {
+	ID         string       `json:"id"`
+	Status     string       `json:"status"`
+	Provider   PolicyOrgRef `json:"provider"`
+	Consumer   PolicyOrgRef `json:"consumer"`
+	OfferedAt  *string      `json:"offered_at,omitempty"`
+	AcceptedAt *string      `json:"accepted_at,omitempty"`
+	RevokedAt  *string      `json:"revoked_at,omitempty"`
+}
+
+// OrgLinksResponse is returned by GET /cli/v1/orgs/:slug/links.
+type OrgLinksResponse struct {
+	Outgoing []OrgLink    `json:"outgoing"`
+	Incoming []OrgLink    `json:"incoming"`
+	Org      PolicyOrgRef `json:"org"`
+}
+
+// OfferLinkResponse is returned by POST /cli/v1/orgs/:slug/links.
+// String redacts Token.
+type OfferLinkResponse struct {
+	Link  OrgLink `json:"link"`
+	Token string  `json:"token"`
+}
+
+// String redacts Token so it never leaks into logs or errors.
+func (o OfferLinkResponse) String() string {
+	tok := "none"
+	if o.Token != "" {
+		tok = "REDACTED"
+	}
+	return fmt.Sprintf("org link offer (id %s, token %s)", o.Link.ID, tok)
+}
+
+// ListLinks calls GET /cli/v1/orgs/:slug/links.
+func (c *Client) ListLinks(ctx context.Context, orgSlug string) (OrgLinksResponse, error) {
+	var resp OrgLinksResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/links"
+	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, nil, &resp, http.StatusOK); err != nil {
+		return OrgLinksResponse{}, err
+	}
+	return resp, nil
+}
+
+// OfferLink calls POST /cli/v1/orgs/:slug/links.
+func (c *Client) OfferLink(ctx context.Context, orgSlug, consumerSlug string) (OfferLinkResponse, error) {
+	var resp OfferLinkResponse
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/links"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("lnk"),
+	}
+	body := map[string]string{"consumer_slug": strings.TrimSpace(consumerSlug)}
+	if err := c.doJSON(ctx, http.MethodPost, path, true, headers, body, &resp, http.StatusCreated); err != nil {
+		return OfferLinkResponse{}, err
+	}
+	return resp, nil
+}
+
+// AcceptLink calls POST /cli/v1/orgs/:slug/links/accept.
+func (c *Client) AcceptLink(ctx context.Context, orgSlug, token string) (OrgLink, error) {
+	var resp OrgLink
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/links/accept"
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("lnk"),
+	}
+	body := map[string]string{"token": strings.TrimSpace(token)}
+	if err := c.doJSON(ctx, http.MethodPost, path, true, headers, body, &resp, http.StatusOK); err != nil {
+		return OrgLink{}, err
+	}
+	return resp, nil
+}
+
+// RevokeLink calls DELETE /cli/v1/orgs/:slug/links/:link_id.
+func (c *Client) RevokeLink(ctx context.Context, orgSlug, linkID string) (OrgLink, error) {
+	var resp OrgLink
+	path := "/cli/v1/orgs/" + url.PathEscape(orgSlug) + "/links/" + url.PathEscape(linkID)
+	headers := map[string]string{
+		"Idempotency-Key": newRandomKey("lnk"),
+	}
+	if err := c.doJSON(ctx, http.MethodDelete, path, true, headers, nil, &resp, http.StatusOK); err != nil {
+		return OrgLink{}, err
+	}
+	return resp, nil
+}
+
+func newRandomKey(prefix string) string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return prefix + ":" + hex.EncodeToString(b[:])
 }
 
 // --- Input Validation Helpers ---

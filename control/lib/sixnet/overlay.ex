@@ -272,6 +272,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.Health
   alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.InternalToken
+  alias Sixnet.Overlay.NetworkPolicy
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
@@ -280,8 +281,11 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgEgress
+  alias Sixnet.Overlay.OrgLink
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
   alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.Presence
   alias Sixnet.Overlay.Renders
@@ -1107,7 +1111,7 @@ defmodule Sixnet.Overlay do
   defdelegate paths(organization), to: Inspection
 
   @doc "Whether `src` may reach `dst` on `port`, by the rendered filters: `Sixnet.Overlay.Inspection.check/4`."
-  defdelegate check(organization, src, dst, port), to: Inspection
+  defdelegate check(organization, src, dst, port, proto \\ 6), to: Inspection
 
   @doc "The node grant a label, address or id names: `Sixnet.Overlay.Inspection.resolve_grant/2`."
   defdelegate resolve_grant(organization, ref), to: Inspection
@@ -1664,6 +1668,78 @@ defmodule Sixnet.Overlay do
   @spec egress_for(Actor.t(), Network.t()) :: {:ok, OrgEgress.t()} | {:error, term()}
   def egress_for(actor, %Network{id: org_id} = organization) do
     with :ok <- reads(actor, organization), do: {:ok, EgressSelection.get(org_id)}
+  end
+
+  @doc "One organization's JSON access control policy."
+  @spec policy_for(Actor.t(), Network.t()) :: {:ok, NetworkPolicy.t()} | {:error, term()}
+  def policy_for(actor, %Network{id: org_id} = organization) do
+    with :ok <- reads(actor, organization), do: {:ok, Policies.get(org_id)}
+  end
+
+  @doc "Validates a HuJSON access control policy and runs its inline tests without saving."
+  @spec validate_policy(Actor.t(), Network.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def validate_policy(actor, %Network{} = organization, raw_policy) do
+    with :ok <- reads(actor, organization), do: Policies.validate(organization, raw_policy)
+  end
+
+  @doc "Replaces an organization's JSON access control policy."
+  @spec set_policy(Actor.t(), Network.t(), String.t(), keyword()) ::
+          {:ok, NetworkPolicy.t(), map()} | {:error, term()}
+  def set_policy(actor, %Network{} = organization, raw_policy, opts \\ []) do
+    with :ok <- manages(actor, organization) do
+      Policies.set(actor, organization, raw_policy, opts)
+    end
+  end
+
+  @doc "Clears an organization's JSON access control policy."
+  @spec clear_policy(Actor.t(), Network.t(), keyword()) ::
+          {:ok, NetworkPolicy.t()} | {:error, term()}
+  def clear_policy(actor, %Network{} = organization, opts \\ []) do
+    with :ok <- manages(actor, organization) do
+      Policies.clear(actor, organization, opts)
+    end
+  end
+
+  @doc "Sets org-scoped tags (`tag:*`) on a node's active grant in `organization`."
+  @spec set_node_tags(Actor.t(), Network.t(), Ecto.UUID.t(), [String.t()]) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def set_node_tags(actor, %Network{id: org_id} = organization, node_id, tags) do
+    with :ok <- manages(actor, organization) do
+      Grants.set_tags(actor, node_id, org_id, tags)
+    end
+  end
+
+  @doc "Lists open outgoing and incoming cross-organization links."
+  @spec list_org_links(Actor.t(), Network.t()) :: {:ok, map()} | {:error, term()}
+  def list_org_links(actor, %Network{id: org_id} = organization) do
+    with :ok <- reads(actor, organization), do: {:ok, OrgLinks.list(org_id)}
+  end
+
+  @doc "Offers a bilateral cross-organization link to `consumer_slug`."
+  @spec offer_org_link(Actor.t(), Network.t(), String.t()) ::
+          {:ok, OrgLink.t(), String.t()} | {:error, term()}
+  def offer_org_link(actor, %Network{} = provider_org, consumer_slug) do
+    with :ok <- manages(actor, provider_org) do
+      OrgLinks.offer(actor, provider_org, consumer_slug)
+    end
+  end
+
+  @doc "Accepts a pending cross-organization link offer using its one-time token."
+  @spec accept_org_link(Actor.t(), Network.t(), String.t()) ::
+          {:ok, OrgLink.t()} | {:error, term()}
+  def accept_org_link(actor, %Network{} = consumer_org, token) do
+    with :ok <- manages(actor, consumer_org) do
+      OrgLinks.accept(actor, consumer_org, token)
+    end
+  end
+
+  @doc "Revokes an open cross-organization link from either side."
+  @spec revoke_org_link(Actor.t(), Network.t(), Ecto.UUID.t()) ::
+          {:ok, OrgLink.t()} | {:error, term()}
+  def revoke_org_link(actor, %Network{} = organization, link_id) do
+    with :ok <- manages(actor, organization) do
+      OrgLinks.revoke(actor, organization, link_id)
+    end
   end
 
   @doc """
