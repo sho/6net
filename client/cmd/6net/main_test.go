@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet"
 )
 
@@ -112,5 +114,35 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 	}
 	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check); err == nil || !strings.Contains(err.Error(), "not enrolled") {
 		t.Fatalf("userspace did not reach state check: %v", err)
+	}
+}
+
+// What a supervisor and a person see of a revoked device: serve exits 3 and
+// says what to do, and status then says revoked and exits 0.
+func TestServeExitsThreeOnceRevokedAndStatusSaysSo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	s := &state.Store{Dir: t.TempDir()}
+	t.Setenv("SIXNET_STATE_DIR", s.Dir)
+	head.Enroll(t, ctx, filepath.Join(s.Dir, state.TSNetDir))
+	if err := s.SaveNode(state.Node{
+		NodeID: "device", NodeCredential: "secret", HeadURL: head.URL, Hostname: "device",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, CAPEM: "unused",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	head.Answer(tsnodetest.NodeNotFound)
+	var out bytes.Buffer
+	if code := run(ctx, []string{"serve", "--userspace"}, nil, &out, &out); code != 3 || !strings.Contains(out.String(), "this device was revoked") {
+		t.Fatalf("serve exited %d: %s", code, &out)
+	}
+
+	for args, want := range map[string]string{"status": "sudo 6net leave", "status --json": `"state":"revoked"`} {
+		out.Reset()
+		if code := run(ctx, strings.Fields(args), nil, &out, &out); code != 0 || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "secret") {
+			t.Fatalf("%s exited %d: %s", args, code, &out)
+		}
 	}
 }

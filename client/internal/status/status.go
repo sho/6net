@@ -48,7 +48,7 @@ import (
 // longer would present a dead daemon's document as the current one for minutes.
 const StaleAfter = 90 * time.Second
 
-// State is which of the four answers a snapshot is. They are ordered as a
+// State is which of the answers a snapshot is. They are ordered as a
 // machine passes through them.
 type State string
 
@@ -63,6 +63,9 @@ const (
 	Joined State = "joined"
 	// Live: an identity and a snapshot. Everything below is populated.
 	Live State = "live"
+	// Revoked: an identity that was withdrawn, as the daemon wrote down when it
+	// learned so and stopped. Age is how long ago that was.
+	Revoked State = "revoked"
 	// Unreadable: an identity this process may not open and no snapshot it
 	// can read, which is a person without sudo reading a daemon that has
 	// written nothing they may see. Whether the node joined is the daemon's to
@@ -215,6 +218,12 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.State = Live
 	snapshot.Revision = last.Revision
 	snapshot.Age = age(last.WrittenAt, now)
+	if last.State == state.StateRevoked {
+		// Never Stale: no daemon is meant to be refreshing it.
+		snapshot.State = Revoked
+		snapshot.Name = last.Name
+		return snapshot, nil
+	}
 	snapshot.Stale = snapshot.Age >= StaleAfter
 	if !last.UnheardSince.IsZero() {
 		if unheard := age(last.UnheardSince, now); unheard >= StaleAfter {
@@ -349,6 +358,20 @@ the daemon has not written a status yet. On a server, start it:
 		section(&b, "organizations", organizations(snapshot), "none granted")
 		section(&b, "services", services(snapshot), "none advertised")
 		section(&b, "egress", egress(snapshot), "no relay selected")
+
+	case Revoked:
+		field(&b, "state", fmt.Sprintf("revoked, noticed %s ago", snapshot.Age))
+		if snapshot.Name != "" {
+			field(&b, "name", snapshot.Name)
+		}
+		identity(&b, snapshot)
+		fmt.Fprintf(&b, `
+this device was revoked and the daemon has stopped. Starting it again will not
+bring it back. Its saved identity is still here. Remove it, then join again
+with a new enrollment:
+
+  sudo %s leave
+`, name)
 
 	case Unreadable:
 		field(&b, "note", "the daemon's status could not be read")

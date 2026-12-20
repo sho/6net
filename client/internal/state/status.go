@@ -2,7 +2,9 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -34,6 +36,9 @@ var ErrNoStatus = errors.New("no status snapshot")
 // IsNoStatus reports whether err means "no snapshot written".
 func IsNoStatus(err error) bool { return errors.Is(err, ErrNoStatus) }
 
+// StateRevoked is Status.State once this device has been revoked.
+const StateRevoked = "revoked"
+
 // Status is what the daemon was doing the last time it said so: the document it
 // holds, the path it holds it over, and the instant it wrote that down.
 //
@@ -43,6 +48,10 @@ func IsNoStatus(err error) bool { return errors.Is(err, ErrNoStatus) }
 type Status struct {
 	WrittenAt time.Time `json:"written_at"`
 	Revision  int64     `json:"revision"`
+
+	// State is StateRevoked in the last snapshot a revoked device writes, and
+	// empty in every snapshot of a running one.
+	State string `json:"state,omitempty"`
 
 	// UnheardSince is when the first of the heartbeats the mothership has not
 	// taken failed, and zero while the last one landed. The daemon rewrites
@@ -160,6 +169,39 @@ func (s *Store) LoadStatus() (Status, error) {
 		return Status{}, ErrNoStatus
 	}
 	return status, nil
+}
+
+// MarkRevoked replaces the snapshot with one that says this device was revoked
+// at now. It keeps the revision and the name, and drops what the device no
+// longer has: its addresses, organizations, services and peers. The identity
+// files are not touched.
+//
+// Without an identity it writes nothing: a first join that was revoked before
+// its exchange has no node.json, and the mark would outlive it and be read as
+// the next enrollment's.
+func (s *Store) MarkRevoked(now time.Time, connector string) error {
+	if _, err := s.LoadNode(); IsNotEnrolled(err) {
+		return nil
+	}
+	marked := Status{Revision: NoRevision, State: StateRevoked, WrittenAt: now, Connector: connector}
+	// A snapshot that is missing or cannot be read is no reason not to mark.
+	if last, err := s.LoadStatus(); err == nil {
+		marked.Revision, marked.Name = last.Revision, last.Name
+	}
+	return s.SaveStatus(marked)
+}
+
+// ClearRevoked removes the mark of a device that is being served again. Serve
+// does not need it, because its next snapshot replaces the mark; an embedded
+// node writes no snapshots.
+func (s *Store) ClearRevoked() error {
+	if last, err := s.LoadStatus(); err != nil || last.State != StateRevoked {
+		return nil
+	}
+	if err := os.Remove(filepath.Join(s.Dir, statusFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", statusFile, err)
+	}
+	return nil
 }
 
 // SaveStatus writes the snapshot, readable by anyone who knows its path.

@@ -4,6 +4,7 @@ go 1.26.4
 
 require (
 	github.com/coder/websocket v1.8.12 // indirect
+	golang.org/x/net v0.61.0
 	golang.org/x/sys v0.51.0
 	// gvisor is a DIRECT require because internal/tsnode reaches netstack.Impl's
 	// gonet types through it, and it must move with the tailscale pin as one
@@ -55,7 +56,6 @@ require (
 	golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b // indirect
 	golang.org/x/image v0.47.0 // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/net v0.61.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/term v0.47.0 // indirect

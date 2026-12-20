@@ -53,6 +53,9 @@ var (
 	ErrNoIdentity = tsnode.ErrNoIdentity
 	// ErrRejoinRefused reports that the head refused the persisted node key.
 	ErrRejoinRefused = tsnode.ErrRejoinRefused
+	// ErrNodeRevoked reports that this device was revoked. Run returns it with
+	// exitcodes.EnrollRefused; do not restart on it.
+	ErrNodeRevoked = tsnode.ErrNodeRevoked
 	// ErrCrossOrgPeer reports that a peer reached a listener in a different organization.
 	ErrCrossOrgPeer = tsnode.ErrCrossOrgPeer
 	// ErrNeedsRoot reports that interface mode requires root privileges.

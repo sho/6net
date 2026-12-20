@@ -272,6 +272,7 @@ func TestLoadStatusAndBindingSurface(t *testing.T) {
 		{sixnet.StateEnrolled, "gentility serve"},
 		{sixnet.StateJoined, "gentility serve"},
 		{sixnet.StateUnreadable, "sudo gentility status"},
+		{sixnet.StatusRevoked, "sudo gentility leave"},
 	} {
 		rendered := sixnet.RenderStatusFor(sixnet.Status{State: tc.st, Connector: "1.0.0", NodeCapver: 1, Revision: state.NoRevision}, prod)
 		if !strings.HasPrefix(rendered, "gentility 1.0.0") || !strings.Contains(rendered, tc.want) || strings.Contains(rendered, "6net") {

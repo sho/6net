@@ -3,6 +3,7 @@ package embedded
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -119,6 +120,9 @@ func TestStartNodeLifecycleAndUnexpectedEnd(t *testing.T) {
 		if code, fatal := exitcodes.Of(endErr); !fatal || code != exitcodes.EnrollRefused {
 			t.Fatalf("expected EnrollRefused on Ended, got code=%d fatal=%v err=%v", code, fatal, endErr)
 		}
+		if !errors.Is(endErr, ErrNodeRevoked) {
+			t.Fatalf("expected ErrNodeRevoked on Ended, got %v", endErr)
+		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for Ended")
 	}
@@ -184,5 +188,96 @@ func TestStartNodeDoesNotInvokeOnEndedWhenStartupFails(t *testing.T) {
 	}
 	if called.Load() {
 		t.Fatal("OnEnded must not fire when startup fails before returning *Node")
+	}
+}
+
+// The head's answer ends a running node once, with the config channel still
+// open and silent, and no outage does. The node then closes itself.
+func TestNodeEndsOnceWhenTheHeadNoLongerHoldsIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	tsNode := head.Up(t, ctx, t.TempDir(), nil)
+	addresses, err := tsNode.AdoptAddresses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store := &state.Store{Dir: t.TempDir()}
+	stored := state.Node{NodeID: "phone-1", NodeCredential: "cred", LastRevision: state.NoRevision}
+	if err := store.SaveNode(stored); err != nil {
+		t.Fatal(err)
+	}
+	// Left by an earlier revocation that was undone: a served node clears it.
+	if err := store.MarkRevoked(time.Now(), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != config.Path {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if polls.Add(1) == 1 {
+			json.NewEncoder(w).Encode(config.Document{
+				RendererVersion: config.RendererVersion, Revision: 1, NodeID: "phone-1",
+				Gateway: config.Gateway{Address: addresses[0].Next().String(), Port: 443},
+				Grants:  []tsnode.ConfigGrant{{Org: "acme", Address: addresses[0].String()}},
+			})
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	var calls atomic.Int32
+	called := make(chan error, 2)
+	n, _, err := startNode(ctx, tsNode, addresses, stored, store, srv.URL, srv.Client(), time.Now(),
+		0, 0, 10*time.Second, t.Logf, func(err error) { calls.Add(1); called <- err })
+	if err != nil {
+		t.Fatalf("startNode: %v", err)
+	}
+	defer n.Close()
+	if _, err := store.LoadStatus(); !state.IsNoStatus(err) {
+		t.Fatalf("a served node kept the mark of a revocation: %v", err)
+	}
+
+	for name, outage := range tsnodetest.Outages() {
+		head.Fails(t, 2, outage)
+		if len(n.Ended()) != 0 {
+			t.Fatalf("%s ended the node: %v", name, <-n.Ended())
+		}
+	}
+
+	head.Answer(tsnodetest.NodeNotFound)
+	for what, ended := range map[string]<-chan error{"Ended": n.Ended(), "OnEnded": called} {
+		select {
+		case err := <-ended:
+			if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNodeRevoked) || code != exitcodes.EnrollRefused {
+				t.Fatalf("%s got %v, want ErrNodeRevoked as EnrollRefused", what, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s never fired", what)
+		}
+	}
+	if last, err := store.LoadStatus(); err != nil || last.State != state.StateRevoked {
+		t.Fatalf("status = %+v, %v", last, err)
+	}
+	if _, err := store.LoadNode(); err != nil {
+		t.Fatalf("the identity is gone: %v", err)
+	}
+	for {
+		if _, err := tsNode.Status(ctx); err != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the node did not close itself")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if len(n.Ended()) != 0 || calls.Load() != 1 {
+		t.Fatalf("the node ended more than once: %d callbacks", calls.Load())
 	}
 }

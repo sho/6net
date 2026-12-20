@@ -1,0 +1,11 @@
+6net 0.1.0 (node_capver 1)
+state      revoked, noticed 3h0m0s ago
+name       cedar.morgan.acme.6net.io
+node       node-1  (relay-1)
+head       https://head.example
+
+this device was revoked and the daemon has stopped. Starting it again will not
+bring it back. Its saved identity is still here. Remove it, then join again
+with a new enrollment:
+
+  sudo 6net leave

@@ -55,7 +55,7 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 	return node, addresses, nil
 }
 
-// upRefusal names the exit code for the two refusals Up can make that a
+// upRefusal names the exit code for the refusals Up can make that a
 // restart would only repeat.
 //
 // Interface mode started without root is Usage: the command is wrong, not the
@@ -70,6 +70,9 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 // directory stops the service instead of knocking on the head every two
 // seconds forever.
 //
+// A head that answers the first poll with "node not found" is the same fact
+// found a moment later, and the same code.
+//
 // Everything else Up can fail with stays retryable and comes back as Temporary,
 // because everything else — a head that is down, a network that is not up yet —
 // is fixed by starting again.
@@ -77,10 +80,29 @@ func upRefusal(err error) error {
 	if errors.Is(err, tsnode.ErrNeedsRoot) {
 		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
-	if errors.Is(err, tsnode.ErrRejoinRefused) {
+	if errors.Is(err, tsnode.ErrRejoinRefused) || errors.Is(err, tsnode.ErrNodeRevoked) {
 		return exitcodes.Wrap(exitcodes.EnrollRefused, err)
 	}
 	return err
+}
+
+// Revoked returns the error a joined session ends with when this device was
+// revoked, and nil when it ended for any other reason. ctx is the one the
+// session ran on (tsnode.Node.UntilRevoked), and err what it returned.
+//
+// There are two ways to learn it and either may come first. The head says so
+// on its next poll, which ends ctx; the config channel says so with a 401
+// node_revoked, which is err. The second cannot arrive once the head has taken
+// the overlay path to the gateway away.
+func Revoked(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(err, tsnode.ErrNodeRevoked):
+		return exitcodes.Wrap(exitcodes.EnrollRefused, fmt.Errorf("%w (%w)", tsnode.ErrNodeRevoked, err))
+	case errors.Is(context.Cause(ctx), tsnode.ErrNodeRevoked):
+		return exitcodes.Wrap(exitcodes.EnrollRefused, tsnode.ErrNodeRevoked)
+	default:
+		return nil
+	}
 }
 
 // Dialer is the dial every call to 6net is made through: the destination

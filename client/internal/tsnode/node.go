@@ -66,6 +66,10 @@ type Node struct {
 	// and empty in userspace mode, where there is none.
 	iface string
 
+	// revoked is closed when the head answers that it holds no such node. See
+	// revoked.go.
+	revoked <-chan struct{}
+
 	mu        sync.Mutex
 	grants    []Grant
 	listeners map[netip.Addr]net.Listener
