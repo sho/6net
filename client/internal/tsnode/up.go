@@ -121,16 +121,64 @@ func forgetNetmap(dir string) error {
 	if dir == "" {
 		return nil
 	}
-	profiles := filepath.Join(dir, "profile-data")
-	entries, err := os.ReadDir(profiles)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	// Every step is taken inside dir and follows no symbolic link: interface
+	// mode runs this as root, and a link here could point anywhere.
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("tsnode: the cached netmap: %w", err)
+	}
+	defer root.Close()
+
+	// A linked directory on the way to the cache is refused, not skipped: the
+	// library would follow it, and start on what is at the other end.
+	notLinked := func(name string) error {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("tsnode: %s is a symbolic link, and the cached netmap is looked for "+
+				"through it; remove it", filepath.Join(dir, name))
+		}
+		return nil
+	}
+	const profiles = "profile-data"
+	if err := notLinked(profiles); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	f, err := root.Open(profiles)
+	if err != nil {
+		return fmt.Errorf("tsnode: the cached netmap: %w", err)
+	}
+	entries, err := f.ReadDir(-1)
+	f.Close()
+	if err != nil {
 		return fmt.Errorf("tsnode: the cached netmap: %w", err)
 	}
 	for _, profile := range entries {
+		name := filepath.Join(profiles, profile.Name())
+		if profile.Type()&os.ModeSymlink != 0 {
+			return notLinked(name)
+		}
 		if !profile.IsDir() {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(profiles, profile.Name(), "netmap-cache")); err != nil {
+		cache := filepath.Join(name, "netmap-cache")
+		info, err := root.Lstat(cache)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+		case info.Mode()&os.ModeSymlink != 0:
+			err = root.Remove(cache) // the link, and not what it points at
+		default:
+			err = root.RemoveAll(cache)
+		}
+		if err != nil {
 			return fmt.Errorf("tsnode: the cached netmap: %w", err)
 		}
 	}
