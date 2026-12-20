@@ -510,16 +510,13 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
         expires_at: in_an_hour
       })
 
-    documents =
-      for node <- [from, to], into: %{} do
-        {node,
-         documents(
-           one,
-           network,
-           node,
-           &Enum.any?(&1["filters"], fn filter -> 8080 in filter["ports"] end)
-         )}
-      end
+    # Approving the service has already opened 8080 on `to` to the gateway, so
+    # wait for the path from `from`: an earlier World would differ later.
+    [from_address, to_address] =
+      for node <- [from, to], do: api!(one, :get, "#{base}/nodes/#{node}", 200)["address"]
+
+    reached = &(parse(from_address) in into(&1, to_address, 8080))
+    documents = Map.new([from, to], &{&1, documents(one, network, &1, reached)})
 
     Map.merge(one, %{
       network: network,
