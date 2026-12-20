@@ -134,19 +134,22 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 		return nil, err
 	}
 
+	revoked := newRevocation()
 	srv := &tsnet.Server{
 		ControlURL: opts.ControlURL,
 		AuthKey:    opts.AuthKey,
 		Hostname:   opts.Hostname,
 		Dir:        opts.Dir,
 		Ephemeral:  opts.Ephemeral,
-		Logf:       opts.Logf,
+		Logf:       revoked.watch(opts.Logf),
 		UserLogf:   opts.Logf,
 	}
 
 	// The watcher's context, and the one Up itself waits on, so that seeing a
-	// login request is enough to end the wait.
-	ctx, cancel := context.WithCancel(ctx)
+	// login request is enough to end the wait. So is a head that takes the
+	// registration and then holds no such node.
+	ctx, stop := untilClosed(ctx, revoked.ch)
+	cancel := func() { stop(nil) }
 	defer cancel()
 
 	// Armed on a REJOIN only. On a first join the backend passes through
@@ -178,6 +181,9 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 			)
 		default:
 		}
+		if revoked.raised() {
+			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, ErrNodeRevoked)
+		}
 
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
@@ -196,6 +202,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 		return nil, err
 	}
 	node.close = func() { srv.Close() }
+	node.revoked = revoked.ch
 
 	return node, nil
 }

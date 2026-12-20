@@ -199,10 +199,10 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: state directory: %w", err)
 	}
 
-	logf := logger.Logf(logger.Discard)
-	if opts.Logf != nil {
-		logf = opts.Logf
-	}
+	revoked := newRevocation()
+	logf := revoked.watch(opts.Logf)
+	ctx, stop := untilClosed(ctx, revoked.ch)
+	defer stop(nil)
 
 	// undo is what has been opened, last first. Each step that hands
 	// ownership on (the TUN, router and DNS to the engine; the engine to the
@@ -362,17 +362,22 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		if errors.Is(err, ErrRejoinRefused) {
 			return nil, fmt.Errorf("tsnode: rejoining %s from %q: %w", opts.ControlURL, opts.Dir, err)
 		}
+		if revoked.raised() {
+			err = ErrNodeRevoked
+		}
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
 
-	return interfaceNode(lb, devName, func() {
+	node := interfaceNode(lb, devName, func() {
 		// tsnet Server.close's order, without the LocalAPI.
 		ns.Close()
 		lb.Shutdown()
 		netMon.Close()
 		dialer.Close()
 		bus.Close()
-	}), nil
+	})
+	node.revoked = revoked.ch
+	return node, nil
 }
 
 // awaitRunning waits on lb's IPN bus until the backend is Running, the context

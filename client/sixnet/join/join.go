@@ -45,11 +45,13 @@ const (
 	VarProxyPort       = enroll.VarProxyPort
 )
 
-func Read() (Env, error)                                             { return enroll.Read() }
-func ReadOrRejoin() (Env, error)                                     { return enroll.ReadOrRejoin() }
-func ReadEnv(lookup func(string) (string, bool)) (Env, error)        { return enroll.ReadEnv(lookup) }
-func ReadEnvOrRejoin(lookup func(string) (string, bool)) (Env, error) { return enroll.ReadEnvOrRejoin(lookup) }
-func ReadJoin(lookup func(string) (string, bool)) (Env, error)       { return enroll.ReadJoin(lookup) }
+func Read() (Env, error)                                      { return enroll.Read() }
+func ReadOrRejoin() (Env, error)                              { return enroll.ReadOrRejoin() }
+func ReadEnv(lookup func(string) (string, bool)) (Env, error) { return enroll.ReadEnv(lookup) }
+func ReadEnvOrRejoin(lookup func(string) (string, bool)) (Env, error) {
+	return enroll.ReadEnvOrRejoin(lookup)
+}
+func ReadJoin(lookup func(string) (string, bool)) (Env, error) { return enroll.ReadJoin(lookup) }
 func ReadJoinOrRejoin(lookup func(string) (string, bool)) (Env, error) {
 	return enroll.ReadJoinOrRejoin(lookup)
 }

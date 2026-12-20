@@ -3,6 +3,8 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // A server that has already enrolled comes back on the identity it wrote down,
@@ -177,6 +180,76 @@ func TestRunExitsFatalWhenTheMothershipRefusesThisCapver(t *testing.T) {
 	assertFatal(t, err, exitcodes.CapverTooOld, "upgrade it")
 }
 
+// The config channel saying node_revoked, and the head refusing a rejoin's
+// first poll, end Run the same way: the typed error, exit 3, the mark in
+// status.json, and everything else in the state directory untouched.
+func TestRunMarksARevokedDeviceAndKeepsItsState(t *testing.T) {
+	refused := exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 401, Reason: "node_revoked"})
+	atJoin := exitcodes.Wrap(exitcodes.EnrollRefused, fmt.Errorf("tsnode: joining: %w", tsnode.ErrNodeRevoked))
+	for name, s := range map[string]*spy{"config channel": {attend: refused}, "join": {join: atJoin}} {
+		t.Run(name, func(t *testing.T) {
+			store := enrolledStore(t)
+			if err := store.SaveStatus(state.Status{
+				WrittenAt: time.Now().Add(-time.Hour), Revision: 7, Name: "relay-1.acme.6net.io",
+				Organizations: []state.OrgStatus{{Org: "acme", Address: "fd06:6e7:0:1::a"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.LoadNode()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = Run(context.Background(), Options{StateDir: store.Dir}, s.deps())
+
+			assertFatal(t, err, exitcodes.EnrollRefused, "revoked")
+			if !errors.Is(err, tsnode.ErrNodeRevoked) {
+				t.Fatalf("Run = %v, want ErrNodeRevoked", err)
+			}
+			got, err := store.LoadStatus()
+			if err != nil || got.State != state.StateRevoked || got.Revision != 7 || got.Name != "relay-1.acme.6net.io" ||
+				len(got.Organizations) != 0 || time.Since(got.WrittenAt) > time.Minute {
+				t.Fatalf("status.json = %+v, %v", got, err)
+			}
+			if after, err := store.LoadNode(); err != nil || after != before {
+				t.Fatalf("node.json = %v, %v; want it untouched", after, err)
+			}
+		})
+	}
+}
+
+// Every other refusal ends Run too, and says nothing about a revocation.
+func TestRunDoesNotMarkAnotherRefusal(t *testing.T) {
+	for _, attend := range []error{
+		nil,
+		context.Canceled,
+		exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 401, Reason: "bad_credential"}),
+		exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 403, Reason: "unknown_peer"}),
+		exitcodes.Wrap(exitcodes.CapverTooOld, &config.CapverTooOldError{Declared: 1, Floor: 2}),
+	} {
+		store := enrolledStore(t)
+		err := Run(context.Background(), Options{StateDir: store.Dir}, (&spy{attend: attend}).deps())
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			t.Errorf("Attend = %v made Run = %v", attend, err)
+		}
+		if _, err := store.LoadStatus(); !state.IsNoStatus(err) {
+			t.Errorf("Attend = %v wrote a status (%v)", attend, err)
+		}
+	}
+}
+
+func enrolledStore(t *testing.T) *state.Store {
+	t.Helper()
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{
+		NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision,
+		HeadURL: "https://head.example", Hostname: "relay-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 // --interface is a property of this start and not of the identity: both doors
 // carry it to the join, and a start without it joins in userspace.
 func TestRunCarriesTheInterfaceModeToTheJoin(t *testing.T) {
@@ -244,6 +317,7 @@ type spy struct {
 	exchanges int
 	attended  Attendance
 	attend    error
+	join      error
 }
 
 func (s *spy) deps() Deps {
@@ -251,7 +325,7 @@ func (s *spy) deps() Deps {
 		Join: func(_ context.Context, env enroll.Env) (Session, error) {
 			s.joins++
 			s.joined = env
-			return Session{}, nil
+			return Session{}, s.join
 		},
 		Exchange: func(_ context.Context, env enroll.Env, store *state.Store, _ Session) (state.Node, error) {
 			s.exchanges++

@@ -102,6 +102,18 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
 
+### When a device is revoked
+
+The daemon stops and exits 3, which the systemd unit does not restart. It
+learns of a revocation in two ways, and either is enough: the config channel
+answers `401 node_revoked`, or the head answers a poll with `404 node not
+found`. An outage or a restart of the head or the gateway is neither, and is
+waited out.
+
+`6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
+The identity is kept. Run `sudo 6net leave` to remove it, then join again with
+a new enrollment.
+
 ## Platform gateway
 
 `6net-gateway` (`cmd/6net-gateway`) is 6net's own gateway node. It is a
@@ -167,6 +179,16 @@ return client.Run(ctx)
 
 On subsequent starts call Run directly. Context cancellation closes the
 session. Status, Diagnostics, Revoke and Leave use the same state directory.
+Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
+status is then `sixnet.StatusRevoked`. The state directory is kept:
+
+```go
+err := client.Run(ctx)
+if errors.Is(err, sixnet.ErrNodeRevoked) {
+    // exitcodes.Of(err) is EnrollRefused (3). Do not restart: enroll again.
+}
+```
+
 Customize a copy of ProductConfig for another product. The label determines
 the service name. A Lifecycle extension gets a new Binding on adoption and
 refresh, including the home organization, pinned client and credential.
@@ -206,6 +228,7 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `Origin`, `Interface`, `Organization`, `OrganizationID`, `NodeID`, `Revision`,
   `StateDir`), `Service`, `Diagnostics`, `LoadStatus`/`RenderStatus`/
   `RenderStatusFor`, `SiteRuntimeForwardFor`, `NormalizeOrigin`,
+  `ErrNodeRevoked`/`StatusRevoked`,
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
   range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
@@ -221,7 +244,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `HintDefaultRoute`, `OverlayRange`), without leaking `internal/` or
   `tailscale.com` types. `Node.Ended()` is a buffered channel and is preferred
   over `Options.OnEnded` when a shutdown handler closes over the `*Node`
-  returned by `Join`/`Rejoin`.
+  returned by `Join`/`Rejoin`. A revoked node ends with
+  `embedded.ErrNodeRevoked`, marks `status.json`, and closes itself.
 - `sixnet/state` — atomic `0600`/`0711` state store (`Store`, `Node`,
   `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`). `Store` owns node
   identity, staged enrollments, status snapshots, and net-check observations

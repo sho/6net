@@ -1,0 +1,197 @@
+package tsnodetest
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/tsnode"
+	"golang.org/x/net/http2"
+	"tailscale.com/control/controlhttp/controlhttpserver"
+	"tailscale.com/control/ts2021"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
+	"tailscale.com/net/tsdial"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
+)
+
+// Head is a local head for one node, whose answer to a map poll a test can
+// change. The answer travels the way the real head's does, inside the node's
+// Noise session: Head ends that session itself, and passes what it does not
+// answer to testcontrol over a session of its own.
+type Head struct {
+	URL string
+
+	mu      sync.Mutex
+	answer  http.HandlerFunc
+	changed context.Context // ends when the answer changes
+	change  context.CancelFunc
+	polls   chan struct{}
+}
+
+// NodeNotFound is the head's answer to a poll from a node it does not hold,
+// exactly as headscale's PollNetMapHandler writes it.
+func NodeNotFound(w http.ResponseWriter, _ *http.Request) {
+	http.Error(w, "node not found", http.StatusNotFound)
+}
+
+// NewHead starts a head that holds its node.
+func NewHead(t *testing.T) *Head {
+	t.Helper()
+	netns.SetEnabled(false)
+	t.Cleanup(func() { netns.SetEnabled(true) })
+
+	control := &testcontrol.Server{DERPMap: snapshotDERP(t), AllOnline: true, Logf: logger.Discard}
+	control.HTTPTestServer = httptest.NewServer(control)
+	t.Cleanup(control.HTTPTestServer.Close)
+
+	h := &Head{polls: make(chan struct{}, 1024)}
+	h.changed, h.change = context.WithCancel(context.Background())
+	private := key.NewMachine()
+	pass := passTo(t, control.HTTPTestServer.URL)
+
+	session := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/machine/map" {
+			pass.ServeHTTP(w, r)
+			return
+		}
+		h.mu.Lock()
+		answer, changed := h.answer, h.changed
+		h.mu.Unlock()
+		if answer != nil {
+			defer func() { // an answer may abort the stream by panicking
+				select {
+				case h.polls <- struct{}{}:
+				default:
+				}
+			}()
+			answer(w, r)
+			return
+		}
+		// A held poll ends when the answer changes, as a removed node's does.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		defer context.AfterFunc(changed, cancel)()
+		pass.ServeHTTP(w, r.WithContext(ctx))
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/key", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(tailcfg.OverTLSPublicKeyResponse{PublicKey: private.Public()})
+	})
+	mux.HandleFunc("/ts2021", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := controlhttpserver.AcceptHTTP(r.Context(), w, r, private, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		(&http2.Server{}).ServeConn(conn, &http2.ServeConnOpts{Context: r.Context(), Handler: session})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	h.URL = server.URL
+	return h
+}
+
+// passTo forwards a request to the testcontrol server at target. Its streams
+// end with the request's context, without a word in the test's log.
+func passTo(t *testing.T, target string) http.Handler {
+	t.Helper()
+	response, err := http.Get(target + "/key?v=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var keys tailcfg.OverTLSPublicKeyResponse
+	if err := json.NewDecoder(response.Body).Decode(&keys); err != nil {
+		t.Fatal(err)
+	}
+	client, err := ts2021.NewClient(ts2021.ClientOpts{
+		ServerURL: target, PrivKey: key.NewMachine(), ServerPubKey: keys.PublicKey,
+		Dialer: tsdial.NewDialer(netmon.NewStatic()), Logf: logger.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	to, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to.Scheme = "https" // what the Noise transport dials by
+	return &httputil.ReverseProxy{
+		Rewrite:       func(r *httputil.ProxyRequest) { r.SetURL(to) },
+		Transport:     client.Transport,
+		FlushInterval: -1,
+		ErrorHandler:  func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(http.StatusBadGateway) },
+	}
+}
+
+// Answer makes the head answer every poll with fn, and ends the poll it is
+// holding. Nil holds the node again.
+func (h *Head) Answer(fn http.HandlerFunc) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.answer = fn
+	h.change()
+	h.changed, h.change = context.WithCancel(context.Background())
+}
+
+// Fails makes the head answer every poll with fn until the node has polled
+// and been answered n times.
+func (h *Head) Fails(t *testing.T, n int, fn http.HandlerFunc) {
+	t.Helper()
+	for len(h.polls) > 0 {
+		<-h.polls
+	}
+	h.Answer(fn)
+	for range n {
+		select {
+		case <-h.polls:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the node stopped polling its head")
+		}
+	}
+}
+
+// Outages are answers to a poll that say nothing about the node: what a head
+// that is restarting, or a proxy in front of one, sends.
+func Outages() map[string]http.HandlerFunc {
+	status := func(code int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { http.Error(w, body, code) }
+	}
+	return map[string]http.HandlerFunc{
+		"502":                     status(http.StatusBadGateway, "Bad Gateway"),
+		"503 with the same words": status(http.StatusServiceUnavailable, "node not found"),
+		"a proxy's 404":           http.NotFound,
+		"a dropped stream":        func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
+	}
+}
+
+// Enroll joins the head once from dir, the library's own state directory, and
+// goes down again. What is left is what a later start rejoins on.
+func (h *Head) Enroll(t *testing.T, ctx context.Context, dir string) {
+	t.Helper()
+	h.Up(t, ctx, dir, nil).Close()
+}
+
+// Up brings a node up against the head, through tsnode.Up as the connector
+// does.
+func (h *Head) Up(t *testing.T, ctx context.Context, dir string, logf func(string, ...any)) *tsnode.Node {
+	t.Helper()
+	node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: h.URL, AuthKey: "test", Hostname: "device", Dir: dir, Logf: logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(node.Close)
+	return node
+}

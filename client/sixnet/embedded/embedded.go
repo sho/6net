@@ -21,6 +21,7 @@ import (
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
 )
 
 // DefaultReadyTimeout bounds how long Join or Rejoin waits for the first config
@@ -40,6 +41,8 @@ var (
 	ErrNoGrant       = tsnode.ErrNoGrant
 	ErrNoIdentity    = tsnode.ErrNoIdentity
 	ErrRejoinRefused = tsnode.ErrRejoinRefused
+	// ErrNodeRevoked is what a node ends with once it has been revoked.
+	ErrNodeRevoked = tsnode.ErrNodeRevoked
 )
 
 // HintDefaultRoute tells the underlying networking stack which interface carries
@@ -91,9 +94,11 @@ type Options struct {
 	ReadyTimeout time.Duration
 	// Log receives lifecycle and overlay log lines. Nil is silence.
 	Log func(format string, args ...any)
-	// OnEnded is invoked at most once if the config channel terminates
-	// unexpectedly after the node is running (for example on revocation). It is
-	// not called on Close. Calling Node.Close from inside OnEnded is safe.
+	// OnEnded is invoked at most once if the node ends unexpectedly after it is
+	// running: the config channel was refused, or the node was revoked
+	// (ErrNodeRevoked), which the head can say as well as the config channel. It
+	// is not called on Close. Calling Node.Close from inside OnEnded is safe.
+	// A revoked node closes itself once OnEnded returns.
 	OnEnded func(err error)
 }
 
@@ -178,13 +183,16 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 
 	t0 := time.Now()
 	tsNode, addresses, err := enroll.Join(ctx, env, logf)
+	store := &state.Store{Dir: env.StateDir}
 	if err != nil {
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			markRevoked(store, logf)
+		}
 		return nil, JoinMetrics{}, fmt.Errorf("join: %w", err)
 	}
 	netmap := time.Since(t0)
 	logf("embedded: netmap in %s, %d address(es)", netmap.Round(time.Millisecond), len(addresses))
 
-	store := &state.Store{Dir: env.StateDir}
 	base, client, err := enroll.Mothership(env, stored, tsNode, addresses)
 	if err != nil {
 		tsNode.Close()
@@ -220,7 +228,7 @@ func startNode(
 	logf func(string, ...any),
 	onEnded func(error),
 ) (*Node, JoinMetrics, error) {
-	runCtx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := tsNode.UntilRevoked(context.Background())
 	configs := config.New(base, stored, store, client)
 	configs.Log = logf
 
@@ -292,16 +300,26 @@ func (n *Node) follow(
 		if err := document.Adopt(tsNode, store); err != nil {
 			return err
 		}
+		if err := store.ClearRevoked(); err != nil {
+			logf("embedded: %v", err)
+		}
 		n.mu.Lock()
 		n.grants = slices.Clone(document.Grants)
 		n.mu.Unlock()
 		logf("embedded: config rev %d applied, %d grant(s)", document.Revision, len(document.Grants))
 		return nil
 	})
-	if ctx.Err() != nil {
+	revoked := enroll.Revoked(ctx, err)
+	if revoked != nil {
+		err = revoked
+		markRevoked(store, logf)
+		// Last, so the callback still has a node. An engine left running would
+		// go on polling a head that has already refused it.
+		defer n.Close()
+	} else if ctx.Err() != nil {
 		return
 	}
-	logf("embedded: the config channel ended: %v", err)
+	logf("embedded: the node ended: %v", err)
 	n.mu.Lock()
 	n.endedErr = err
 	callOnEnded := n.started && onEnded != nil
@@ -312,6 +330,12 @@ func (n *Node) follow(
 	}
 	if callOnEnded {
 		onEnded(err)
+	}
+}
+
+func markRevoked(store *state.Store, logf func(string, ...any)) {
+	if err := store.MarkRevoked(time.Now(), version.Connector); err != nil {
+		logf("embedded: could not write down that this device was revoked: %v", err)
 	}
 }
 
@@ -360,8 +384,8 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 	return n.dialFn(ctx, dst)
 }
 
-// Ended receives an error if the config channel ends unexpectedly while the
-// node is running (for example, credential revocation).
+// Ended receives an error if the node ends unexpectedly while it is running:
+// ErrNodeRevoked once it has been revoked, or a refusal by the config channel.
 func (n *Node) Ended() <-chan error { return n.ended }
 
 // Close stops background loops and shuts down the embedded overlay engine.

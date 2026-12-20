@@ -16,6 +16,7 @@ import (
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -337,6 +338,30 @@ func TestPull401IsFatalNotRetried(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "bad_credential") {
 		t.Fatalf("the refusal does not name what the mothership said: %v", err)
+	}
+}
+
+// node_revoked is the one refusal that is the same fact as the head no longer
+// holding this node, so a caller can test for both with one error.
+func TestPullOnlyNodeRevokedIsErrNodeRevoked(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		reason string
+		want   bool
+	}{
+		{401, "node_revoked", true},
+		{401, "bad_credential", false},
+		{401, "organization_closed", false},
+		{403, "unknown_peer", false},
+		{403, "node_revoked", false},
+		{502, "node_revoked", false},
+	} {
+		c := client(t, store(t), func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(t, w, tc.status, map[string]string{"error": tc.reason})
+		})
+		if _, err := c.Pull(context.Background()); errors.Is(err, tsnode.ErrNodeRevoked) != tc.want {
+			t.Errorf("%d %s: Pull = %v, want ErrNodeRevoked %v", tc.status, tc.reason, err, tc.want)
+		}
 	}
 }
 

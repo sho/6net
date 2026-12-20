@@ -160,3 +160,47 @@ func TestAStatusWriteDoesNotLoosenAnEarlierSecret(t *testing.T) {
 		t.Fatalf("enrollment.json %o after status writes, want 600", info.Mode().Perm())
 	}
 }
+
+// A first join revoked before its exchange has no node.json, and a mark left
+// there would be read as the next enrollment's.
+func TestMarkRevokedNeedsAnIdentity(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	if err := store.MarkRevoked(time.Now(), "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadStatus(); !IsNoStatus(err) {
+		t.Fatalf("LoadStatus = %v, want no status", err)
+	}
+}
+
+func TestMarkRevokedAndClearRevoked(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	if err := store.SaveNode(Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := store.MarkRevoked(now, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadStatus()
+	if err != nil || got.State != StateRevoked || got.Revision != NoRevision || got.Connector != "1.0.0" || !got.WrittenAt.Equal(now) {
+		t.Fatalf("status = %+v, %v", got, err)
+	}
+	if err := store.ClearRevoked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadStatus(); !IsNoStatus(err) {
+		t.Fatalf("LoadStatus after ClearRevoked = %v, want no status", err)
+	}
+
+	// A running daemon's snapshot is not a mark, and stays.
+	if err := store.SaveStatus(Status{WrittenAt: now, Revision: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearRevoked(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.LoadStatus(); err != nil || got.Revision != 3 {
+		t.Fatalf("ClearRevoked removed a live snapshot: %+v, %v", got, err)
+	}
+}

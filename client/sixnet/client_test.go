@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 func fixture(t *testing.T) Enrollment {
@@ -221,5 +223,75 @@ func TestClientRunAllowsUnattendedEmptyOriginAndRejectsMalformedOrigin(t *testin
 	}
 	if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
 		t.Fatalf("expected Usage exit code for malformed origin, got code=%d fatal=%v err=%v", code, fatal, err)
+	}
+}
+
+// The incident, end to end: a running device whose gateway is out of reach, so
+// the config channel can say nothing, and whose head then stops holding it.
+// Run waits out every outage first.
+func TestClientRunEndsWhenTheHeadNoLongerHoldsTheNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	store := &state.Store{Dir: t.TempDir()}
+	head.Enroll(t, ctx, filepath.Join(store.Dir, state.TSNetDir))
+	e := fixture(t)
+	if err := store.SaveNode(state.Node{
+		NodeID: "device", NodeCredential: "secret", HeadURL: head.URL, Hostname: "device", LastRevision: 4,
+		GatewayAddr: e.GatewayAddr, GatewayPort: e.GatewayPort, CAPEM: e.GatewayCA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	identity := func() string {
+		t.Helper()
+		var all string
+		for _, name := range []string{"node.json", filepath.Join(state.TSNetDir, "tailscaled.state")} {
+			raw, err := os.ReadFile(filepath.Join(store.Dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			all += string(raw)
+		}
+		return all
+	}
+
+	joined := make(chan struct{})
+	client := Client{Dir: store.Dir, Log: func(format string, _ ...any) {
+		if strings.HasPrefix(format, "joined as") {
+			close(joined)
+		}
+	}}
+	done := make(chan error, 1)
+	go func() { done <- client.Run(ctx) }()
+	select {
+	case <-joined:
+	case err := <-done:
+		t.Fatalf("Run = %v before it joined", err)
+	}
+	before := identity()
+
+	for name, outage := range tsnodetest.Outages() {
+		head.Fails(t, 2, outage)
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended Run: %v", name, err)
+		default:
+		}
+	}
+	if got, err := client.Status(); err != nil || got.State == StatusRevoked {
+		t.Fatalf("status in an outage = %+v, %v", got, err)
+	}
+
+	head.Answer(tsnodetest.NodeNotFound)
+	err := <-done
+	if code, fatal := exitcodes.Of(err); !errors.Is(err, ErrNodeRevoked) || !fatal || code != exitcodes.EnrollRefused {
+		t.Fatalf("Run = %v (exit %d, fatal %v), want ErrNodeRevoked as exit %d", err, code, fatal, exitcodes.EnrollRefused)
+	}
+	got, err := LoadStatus(store.Dir, time.Now())
+	if err != nil || got.State != StatusRevoked || got.NodeID != "device" || !strings.Contains(RenderStatus(got), "this device was revoked") {
+		t.Fatalf("status = %+v, %v", got, err)
+	}
+	if identity() != before {
+		t.Fatal("the identity was changed")
 	}
 }

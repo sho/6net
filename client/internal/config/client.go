@@ -15,6 +15,7 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -92,6 +93,13 @@ func (e *HTTPError) Error() string {
 	default:
 		return fmt.Sprintf("config: the mothership answered %d", e.StatusCode)
 	}
+}
+
+// Is makes the mothership's 401 node_revoked the same error as the head's
+// answer that it holds no such node: one fact, whichever of them says it first.
+func (e *HTTPError) Is(target error) bool {
+	return target == tsnode.ErrNodeRevoked &&
+		e.StatusCode == http.StatusUnauthorized && e.Reason == "node_revoked"
 }
 
 // Client pulls this node's config document and remembers how far it has got.

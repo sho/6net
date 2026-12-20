@@ -38,6 +38,7 @@ func TestRenderGoldens(t *testing.T) {
 		{"older_daemon", olderDaemon()},
 		{"no_peers", noPeers()},
 		{"unheard", unheard()},
+		{"revoked", revoked()},
 	}
 
 	for _, c := range cases {
@@ -408,6 +409,32 @@ func unheard() Snapshot {
 	s := relayed()
 	s.Unheard = 5*time.Hour + 31*time.Minute
 	return s
+}
+
+func revoked() Snapshot {
+	s := joined()
+	s.State, s.Age, s.Name = Revoked, 3*time.Hour, "cedar.morgan.acme.6net.io"
+	return s
+}
+
+// The mark does not age into a stale live snapshot, and a person without sudo
+// can read it.
+func TestLoadSaysTheDeviceWasRevoked(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred", Hostname: "relay-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkRevoked(now().Add(-3*time.Hour), "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(store, now())
+	if err != nil || got.State != Revoked || got.Stale || got.Age != 3*time.Hour || got.NodeID != "node-1" {
+		t.Fatalf("Load = %+v, %v", got, err)
+	}
+	denying(t, true, false)
+	if got, err := Load(store, now()); err != nil || got.State != Revoked || !got.Partial {
+		t.Fatalf("Load without sudo = %+v, %v", got, err)
+	}
 }
 
 func joined() Snapshot {
