@@ -9,6 +9,7 @@ defmodule Sixnet.Api.Policy do
 
   alias Sixnet.Actor
   alias Sixnet.Api.Lookup
+  alias Sixnet.Api.Params
   alias Sixnet.Overlay
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
@@ -23,11 +24,14 @@ defmodule Sixnet.Api.Policy do
 
   ## Services
 
-  @doc "The network's services, removed ones included; `filters` is `kind`, `state` and `node_id`."
+  @doc """
+  The network's services, removed ones included; `filters` is `kind`, `state`,
+  `node_id` and `desk_machine_id`.
+  """
   @spec list_services(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
   def list_services(tenant, network_id, filters) do
     with {:ok, network} <- Lookup.network(tenant, network_id) do
-      {:ok, matching(services(network), filters, [:kind, :state, :node_id])}
+      {:ok, matching(services(network), filters, [:kind, :state, :node_id, :desk_machine_id])}
     end
   end
 
@@ -41,7 +45,20 @@ defmodule Sixnet.Api.Policy do
   @doc """
   Says what listens on a port of one of the tenant's nodes: `kind`, and for a
   `db` or `preview` the `destination` it forwards to, as `host:port`. It
-  carries nothing until it is approved. See `Sixnet.Overlay.put_service/4`.
+  carries nothing until it is approved.
+
+  A Desk's door says more about itself:
+
+    * `desk_machine_id` is the install that opened it, in the client's own ids.
+      It is kept and not looked up. A live door another install declares is that
+      install's from then on, and waits for approval again. No other kind
+      takes one.
+    * `rekind: true` lets the port's withdrawn service become this kind.
+    * `approve` approves it in the same transaction: `true`, or `"desk_door"`
+      for a `desk` alone.
+
+  The kinds the server places take neither `rekind` nor `approve`:
+  `{:error, :server_only}`. See `Sixnet.Overlay.put_service/5`.
   """
   @spec put_service(Tenant.t(), Actor.t(), term(), term(), term(), map()) ::
           {:ok, map()} | error()
@@ -51,14 +68,36 @@ defmodule Sixnet.Api.Policy do
          {:ok, port} <- port(port),
          {:ok, kind} <- kind(attrs["kind"]),
          {:ok, destination} <- destination(kind, attrs["destination"]),
+         {:ok, install} <- install(kind, attrs["desk_machine_id"]),
+         {:ok, rekind} <- rekind(attrs["rekind"]),
+         {:ok, approve} <- approve_at_once(kind, attrs),
          {:ok, service} <-
-           Overlay.put_service(in_network(actor, network), network, node, %{
-             kind: kind,
-             port: port,
-             destination: destination
-           }) do
+           Overlay.put_service(
+             in_network(actor, network),
+             network,
+             node,
+             %{kind: kind, port: port, destination: destination, desk_machine_id: install},
+             rekind ++ approve
+           ) do
       service_view(network, service.id)
     end
+  end
+
+  defp install(_kind, nil), do: {:ok, nil}
+  defp install(:desk, id), do: Params.uuid(id)
+  defp install(_kind, _id), do: {:error, :invalid}
+
+  defp rekind(asked) do
+    with {:ok, rekind?} <- Params.flag(asked),
+         do: {:ok, if(rekind?, do: [rekind: :listener], else: [])}
+  end
+
+  defp approve_at_once(:desk, %{"approve" => "desk_door"} = attrs),
+    do: {:ok, [approve: Params.reason(attrs, "a desk door, approved for its owner")]}
+
+  defp approve_at_once(_kind, attrs) do
+    with {:ok, approve?} <- Params.flag(attrs["approve"]),
+         do: {:ok, if(approve?, do: [approve: reason(attrs, "approved")], else: [])}
   end
 
   @spec approve_service(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
@@ -160,7 +199,8 @@ defmodule Sixnet.Api.Policy do
 
   @doc """
   Every path in the network, ended ones included; `filters` is `status`,
-  `basis`, `service_id` and `node_id`, which matches either end.
+  `basis`, `basis_ref`, `service_id`, `from_node_id` and `node_id`, which
+  matches either end.
   """
   @spec list_reach(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
   def list_reach(tenant, network_id, filters) do
@@ -168,9 +208,10 @@ defmodule Sixnet.Api.Policy do
       {:ok,
        network
        |> Overlay.paths()
-       |> matching(filters, [:status, :basis])
+       |> matching(filters, [:status, :basis, :basis_ref])
        |> Enum.filter(fn path ->
          filters["service_id"] in [nil, path.service.id] and
+           filters["from_node_id"] in [nil, path.grantee.node_id] and
            filters["node_id"] in [nil, path.service.node_id, path.grantee.node_id]
        end)}
     end
@@ -184,8 +225,17 @@ defmodule Sixnet.Api.Policy do
   end
 
   @doc """
-  Opens a path from one of the tenant's nodes to a service until `expires_at`,
-  which is required and in the future. See `Sixnet.Overlay.open_reach/5`.
+  Opens a path from one of the tenant's nodes to a service.
+
+  `basis` is `explicit` if absent: until `expires_at`, which is required and in
+  the future. See `Sixnet.Overlay.open_reach/5`.
+
+  `machine_operator` has no expiry, so `expires_at` must be absent or null, and
+  `basis_ref` is required: the client's own id for the decision, a UUID, which
+  finds the path again when that decision ends. See
+  `Sixnet.Overlay.open_operator_reach/5`.
+
+  No other basis is a client's to name.
   """
   @spec grant_reach(Tenant.t(), Actor.t(), term(), map()) ::
           {:ok, {:opened | :exists, map()}} | error()
@@ -193,13 +243,41 @@ defmodule Sixnet.Api.Policy do
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, node} <- Lookup.node(tenant, network, attrs["node_id"]),
          {:ok, service_id} <- Lookup.uuid(attrs["service_id"]),
-         {:ok, expires_at} <- future(attrs["expires_at"]),
+         {:ok, basis} <- basis(attrs),
          {:ok, {outcome, path}} <-
-           Overlay.open_reach(in_network(actor, network), network, node, service_id, expires_at),
+           open_reach(basis, in_network(actor, network), network, node, service_id),
          {:ok, view} <- path_view(network, path.id) do
       {:ok, {outcome, view}}
     end
   end
+
+  defp open_reach({:explicit, expires_at}, actor, network, node, service_id),
+    do: Overlay.open_reach(actor, network, node, service_id, expires_at)
+
+  defp open_reach({:machine_operator, ref}, actor, network, node, service_id),
+    do: Overlay.open_operator_reach(actor, network, node, service_id, ref)
+
+  defp basis(%{"basis" => "machine_operator"} = attrs) do
+    with {:ok, nil} <- {:ok, attrs["expires_at"]},
+         {:ok, ref} <- basis_ref(attrs["basis_ref"]) do
+      {:ok, {:machine_operator, ref}}
+    else
+      {:ok, _an_expiry} -> {:error, :invalid}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # A path kept without the reference its caller named could not be found by it.
+  defp basis(%{"basis_ref" => ref}) when not is_nil(ref), do: {:error, :invalid}
+
+  defp basis(attrs) do
+    with true <- attrs["basis"] in [nil, "explicit"] || {:error, :invalid},
+         {:ok, expires_at} <- future(attrs["expires_at"]),
+         do: {:ok, {:explicit, expires_at}}
+  end
+
+  defp basis_ref(missing) when missing in [nil, ""], do: {:error, :basis_ref_required}
+  defp basis_ref(ref), do: Params.uuid(ref)
 
   @spec revoke_reach(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
   def revoke_reach(tenant, actor, network_id, id, attrs) do
@@ -283,7 +361,7 @@ defmodule Sixnet.Api.Policy do
          {:ok, actor} <- acting_person(tenant, actor, network_id),
          {:ok, reach} <- fetch(@allow_reaches, attrs["reach"]),
          {:ok, kind} <- kind(attrs["kind"]),
-         {:ok, expires_at} <- optional_future(attrs["expires_at"]),
+         {:ok, expires_at} <- optional(attrs["expires_at"], &future/1),
          {:ok, allowed} <-
            Overlay.allow_refusal(actor, id, %{reach: reach, kind: kind, expires_at: expires_at}),
          {:ok, service} <- service_view(network, allowed.service.id) do
@@ -357,10 +435,7 @@ defmodule Sixnet.Api.Policy do
 
   defp in_network(%Actor{} = actor, network), do: %{actor | network_id: network.id}
 
-  defp reason(%{"reason" => reason}, _done) when is_binary(reason) and reason != "",
-    do: String.slice(reason, 0, 500)
-
-  defp reason(_attrs, done), do: "#{done} through the control API"
+  defp reason(attrs, done), do: Params.reason(attrs, "#{done} through the control API")
 
   defp kind(kind), do: fetch(@kinds, kind)
 
@@ -385,28 +460,24 @@ defmodule Sixnet.Api.Policy do
 
   defp destination(_kind, _destination), do: {:error, :invalid}
 
-  defp optional_future(nil), do: {:ok, nil}
-  defp optional_future(at), do: future(at)
+  defp optional(nil, _read), do: {:ok, nil}
+  defp optional(value, read), do: read.(value)
 
   defp future(nil), do: {:error, :expiry_required}
 
-  defp future(at) when is_binary(at) do
-    with {:ok, %DateTime{microsecond: {microsecond, _digits}} = at, _offset} <-
-           DateTime.from_iso8601(at),
-         true <- DateTime.after?(at, DateTime.utc_now()) do
-      {:ok, %{at | microsecond: {microsecond, 6}}}
-    else
-      _not_a_future_time -> {:error, :invalid}
-    end
+  defp future(at) do
+    with {:ok, at} <- Params.time(at),
+         do: if(DateTime.after?(at, DateTime.utc_now()), do: {:ok, at}, else: {:error, :invalid})
   end
 
-  defp future(_at), do: {:error, :invalid}
-
-  # An unknown value for a filter matches nothing.
+  # An unknown value for a filter matches nothing, and neither does any value,
+  # an empty one included, match a row that has none.
   defp matching(rows, filters, fields) do
     Enum.filter(rows, fn row ->
       Enum.all?(fields, fn field ->
-        filters[to_string(field)] in [nil, to_string(Map.fetch!(row, field))]
+        asked = filters[to_string(field)]
+        held = Map.fetch!(row, field)
+        is_nil(asked) or (not is_nil(held) and asked == to_string(held))
       end)
     end)
   end

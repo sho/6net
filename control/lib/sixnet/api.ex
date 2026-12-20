@@ -16,6 +16,7 @@ defmodule Sixnet.Api do
 
   alias Sixnet.Actor
   alias Sixnet.Api.Lookup
+  alias Sixnet.Api.Params
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Network
   alias Sixnet.Repo
@@ -261,11 +262,117 @@ defmodule Sixnet.Api do
   end
 
   defp enrol_options(attrs) do
-    reason =
-      if is_binary(attrs["reason"]), do: [reason: String.slice(attrs["reason"], 0, 500)], else: []
-
-    [replace: attrs["replace"] == true] ++ reason
+    [replace: attrs["replace"] == true] ++ given_reason(attrs)
   end
+
+  defp given_reason(%{"reason" => reason}) when is_binary(reason) and reason != "",
+    do: [reason: String.slice(reason, 0, 500)]
+
+  defp given_reason(_attrs), do: []
+
+  ## A computer's nodes
+
+  # The client asks for these as its computer does, at each boot until it has
+  # joined, and when it retires one. A computer's machine is refused everywhere
+  # else, so that nothing but the computer's own join can give it a node.
+
+  @doc """
+  Enrols a computer's machine, `"machine_id"`, or says that it need not be.
+
+  `"node_key"` is the key the guest holds, if it holds one. When that is the key
+  of the machine's live node and the node finished joining through this call,
+  the answer is `{:kept, node_id}`: nothing is minted and nothing changes.
+  Otherwise it is `{:minted, join_material}`. The machine's live nodes are then
+  revoked, with `"reason"`, and its enrolments nobody has used are ended, so
+  asking again leaves one that works.
+
+  The old nodes go before the new key is made, so a guest never holds one
+  beside a live node: if the head then refuses, the computer has neither until
+  the call is made again. See `Sixnet.Overlay.enroll_computer/5`.
+  """
+  @spec enroll_computer(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, {:kept, Ecto.UUID.t()} | {:minted, map()}} | error()
+  def enroll_computer(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
+    with {:ok, %Network{closed_at: closed_at} = network} <- get_network(tenant, network_id),
+         {:ok, %Subject{removed_at: nil} = computer} <- computer(tenant, network, id),
+         computer_id = computer.id,
+         {:ok, %Subject{kind: "machine", computer_id: ^computer_id, removed_at: nil} = machine} <-
+           subject(tenant, network, attrs["machine_id"]),
+         {:ok, node_key} <- node_key(attrs["node_key"]),
+         nil <- closed_at do
+      Overlay.enroll_computer(
+        %{actor | network_id: network.id},
+        network,
+        computer,
+        machine,
+        [node_key: node_key] ++ given_reason(attrs)
+      )
+    else
+      {:ok, %Subject{}} -> {:error, :not_found}
+      %DateTime{} -> {:error, :organization_closed}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp node_key(key) when key in [nil, ""], do: {:ok, nil}
+  defp node_key(key) when is_binary(key), do: {:ok, key}
+  defp node_key(_other), do: {:error, :invalid}
+
+  @doc """
+  Revokes every live node of a computer and ends the enrolments nobody has used,
+  and leaves the computer and its machine as they are. Answers the ids of the
+  nodes it revoked. A computer that has been removed, or whose network is
+  closed, is still retired by this.
+  """
+  @spec revoke_computer_nodes(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, [Ecto.UUID.t()]} | error()
+  def revoke_computer_nodes(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
+    reason = Params.reason(attrs, "the computer's nodes were revoked through the control API")
+
+    with {:ok, network} <- get_network(tenant, network_id),
+         {:ok, computer} <- computer(tenant, network, id) do
+      actor = %{actor | network_id: network.id}
+
+      computer
+      |> Subjects.machines_of()
+      |> order_by([machine], machine.id)
+      |> Repo.all()
+      |> Enum.reduce_while({:ok, []}, fn machine, {:ok, revoked} ->
+        case Overlay.revoke_computer_nodes(actor, network, machine, reason) do
+          {:ok, node_ids} -> {:cont, {:ok, revoked ++ node_ids}}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Whether a machine, runtime or computer has been on the network. `seen_since`
+  is whether a live node of its joined or was heard from after `"since"`, or at
+  all without one, and `last_seen_at` is when one was last heard from.
+  """
+  @spec presence(Tenant.t(), term(), term(), map()) ::
+          {:ok, %{seen_since: boolean(), last_seen_at: DateTime.t() | nil}} | error()
+  def presence(%Tenant{} = tenant, network_id, id, params) do
+    with {:ok, network} <- get_network(tenant, network_id),
+         {:ok, subject} <- subject(tenant, network, id),
+         {:ok, since} <- since(params["since"]) do
+      %{joined_at: joined_at, last_seen_at: last_seen_at} = Overlay.subject_presence(subject)
+
+      {:ok,
+       %{
+         seen_since: Enum.any?([joined_at, last_seen_at], &after?(&1, since)),
+         last_seen_at: last_seen_at
+       }}
+    end
+  end
+
+  defp since(nil), do: {:ok, nil}
+  defp since(at), do: Params.time(at)
+
+  defp after?(nil, _since), do: false
+  defp after?(%DateTime{}, nil), do: true
+  defp after?(%DateTime{} = at, since), do: DateTime.after?(at, since)
 
   @doc """
   Mints the join material for a device of a person who is a member of the
@@ -314,10 +421,7 @@ defmodule Sixnet.Api do
   @spec revoke_node(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, Overlay.Node.t()} | error()
   def revoke_node(%Tenant{} = tenant, %Actor{} = actor, network_id, node_id, attrs) do
-    reason =
-      if is_binary(attrs["reason"]),
-        do: String.slice(attrs["reason"], 0, 500),
-        else: "revoked through the control API"
+    reason = Params.reason(attrs, "revoked through the control API")
 
     with {:ok, network} <- get_network(tenant, network_id),
          {:ok, node} <- Lookup.revocable_node(tenant, node_id) do
@@ -343,6 +447,14 @@ defmodule Sixnet.Api do
       {:ok, subject}
     else
       _missing -> {:error, :not_found}
+    end
+  end
+
+  # Removed or not.
+  defp computer(tenant, network, id) do
+    case subject(tenant, network, id) do
+      {:ok, %Subject{kind: "computer"} = computer} -> {:ok, computer}
+      _another_or_none -> {:error, :not_found}
     end
   end
 

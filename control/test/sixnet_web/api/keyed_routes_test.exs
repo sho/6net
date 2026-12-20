@@ -33,7 +33,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     to = machine_node!(credential, network)
     service = service!(credential, network, to, 8080)
     exit = service!(credential, network, to, 8443, "egress")
-    site_computer!(credential, network)
+    site = site_computer!(credential, network)
 
     %{"id" => reach} =
       call!(credential, :post, "/networks/#{network}/reach", 201, %{
@@ -55,10 +55,12 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       network: network,
       exit: exit,
       from: from,
+      computer_machine: site.machine,
       ids: %{
         "network_id" => network,
         "person_id" => person,
         "subject_id" => machine,
+        "computer_id" => site.computer,
         "node_id" => from,
         "service_id" => service,
         "reach_id" => reach,
@@ -91,6 +93,9 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
         {%{replace: true}, 201, 201},
       {:post, "/networks/:network_id/members/:person_id/enrollments"} =>
         {%{label: "laptop"}, 201, 201},
+      {:post, "/networks/:network_id/computers/:computer_id/enrollments"} =>
+        {%{machine_id: ctx.computer_machine}, 201, 201},
+      {:delete, "/networks/:network_id/computers/:computer_id/nodes"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/nodes/:node_id"} => {%{}, 200, 200},
       {:put, "/networks/:network_id/nodes/:node_id/services/:port"} => {%{kind: "api"}, 200, 200},
       {:put, "/networks/:network_id/services/:service_id/approval"} => {%{}, 200, 200},

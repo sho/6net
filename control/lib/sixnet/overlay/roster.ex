@@ -113,7 +113,7 @@ defmodule Sixnet.Overlay.Roster do
           {:ok, Membership.t()} | {:error, :organization_closed | term()}
   def add_membership(%Subject{kind: "user", id: user_id}, %Network{id: network_id}) do
     AfterCommit.transact(fn ->
-      with :ok <- open_for_members(network_id),
+      with :ok <- hold_open(network_id),
            :ok <- Overlay.lock_user_admission(user_id),
            {:ok, added} <- Subjects.add_member(network_id, user_id),
            {:ok, _job} <- Overlay.enqueue_user_grant_reconciliation(user_id) do
@@ -276,8 +276,13 @@ defmodule Sixnet.Overlay.Roster do
     end)
   end
 
-  # Held until commit, so a close cannot pass a join that has read it open.
-  defp open_for_members(network_id) do
+  @doc """
+  `:ok` while the network is open, held until the caller's transaction commits,
+  so a close cannot pass a join that has read it open. Taken before any
+  advisory lock, as a close takes it.
+  """
+  @spec hold_open(Ecto.UUID.t()) :: :ok | {:error, :organization_closed}
+  def hold_open(network_id) do
     query = from(n in Network, where: n.id == ^network_id, select: n.closed_at, lock: "FOR SHARE")
 
     case Repo.all(query) do
@@ -327,19 +332,21 @@ defmodule Sixnet.Overlay.Roster do
     Membership
     |> where([m], m.organization_id == ^network_id and m.user_id == ^user_id)
     |> where([m], is_nil(m.ended_at))
-    |> stamp()
+    |> stamp(DateTime.utc_now())
   end
 
+  # A reopen restores whatever ended at `closed_at` exactly, so this end is
+  # after it even where this host's clock is behind the one that closed it.
   defp end_row(network_id, user_id, %DateTime{} = closed_at) do
+    after_close = DateTime.add(closed_at, 1, :microsecond)
+
     Membership
     |> where([m], m.organization_id == ^network_id and m.user_id == ^user_id)
     |> where([m], m.ended_at == ^closed_at)
-    |> stamp()
+    |> stamp(Enum.max([DateTime.utc_now(), after_close], DateTime))
   end
 
-  defp stamp(query) do
-    now = DateTime.utc_now()
-
+  defp stamp(query, now) do
     case Repo.update_all(select(query, [m], m), set: [ended_at: now, updated_at: now]) do
       {1, [membership]} -> {:ok, membership}
       {0, []} -> {:error, :membership_not_found}

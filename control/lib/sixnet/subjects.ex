@@ -85,6 +85,39 @@ defmodule Sixnet.Subjects do
   def remove(%Subject{} = subject, %DateTime{} = at),
     do: subject |> Ecto.Changeset.change(removed_at: at) |> Repo.update()
 
+  @doc """
+  The machines made for a computer, removed ones included, as a query: those in
+  its own network that name it. A `computer_id` is not a reference, so a machine
+  elsewhere that names it is not its.
+  """
+  @spec machines_of(Subject.t()) :: Ecto.Query.t()
+  def machines_of(%Subject{kind: "computer"} = computer) do
+    from(machine in Subject,
+      where: machine.kind == "machine" and machine.computer_id == ^computer.id,
+      where: machine.organization_id == ^computer.organization_id
+    )
+  end
+
+  @doc """
+  `:ok` while none of these subjects has been removed, held until the caller's
+  transaction commits: a removal waits for it, and one that committed first is
+  `{:error, :not_found}`.
+  """
+  @spec hold_live([Ecto.UUID.t()]) :: :ok | {:error, :not_found}
+  def hold_live(ids) do
+    live =
+      Repo.all(
+        from(s in Subject,
+          where: s.id in ^ids and is_nil(s.removed_at),
+          order_by: s.id,
+          select: s.id,
+          lock: "FOR SHARE"
+        )
+      )
+
+    if length(live) == length(ids), do: :ok, else: {:error, :not_found}
+  end
+
   @doc "Adds a person to a network, or restores a membership that had ended."
   @spec add_member(Ecto.UUID.t(), Ecto.UUID.t()) ::
           {:ok, Membership.t()} | {:error, Ecto.Changeset.t()}

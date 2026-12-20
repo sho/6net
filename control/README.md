@@ -149,10 +149,13 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
-| `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there |
+| `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
 | `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. The network's gateway is placed with the first enrolment |
+| `POST /api/v1/networks/:id/computers/:computer_id/enrollments` | Lets a computer's machine join: see [a computer's node](#a-computers-node) |
+| `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
+| `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
 | `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
 | `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
@@ -165,15 +168,15 @@ Who reaches what, under `/api/v1/networks/:id`:
 
 | Call | What it does |
 |---|---|
-| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first |
-| `GET /services`, `GET /services/:service_id` | Reads them, removed ones included. Filters: `kind`, `state`, `node_id` |
+| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first. Optional: `desk_machine_id`, `rekind` and `approve`, for [a Desk's door](#a-desks-door) |
+| `GET /services`, `GET /services/:service_id` | Reads them, removed ones included. Filters: `kind`, `state`, `node_id`, `desk_machine_id` |
 | `PUT /services/:service_id/approval` | Approves one |
 | `DELETE /services/:service_id` | Removes one, with every path to it |
 | `GET /services/:service_id/lease-request` | What to ask the gateway with for one connection to an approved service: send `{"node_service_id": ...}` to `url` with `bearer` within a minute, from the host that will dial |
 | `PUT /site-runtime` | Places the service of the network's [Sites computer](#a-networks-sites-computer), approved, for the gateway alone |
 | `GET /site-runtime` | Reads it, while a connection may be made to it |
-| `POST /reach` | Opens a path from `node_id` to `service_id` until `expires_at`, which is required. 201 when that opened or extended it, 200 when a live path already lasts as long |
-| `GET /reach`, `GET /reach/:reach_id` | Reads paths, ended ones included. Filters: `status`, `basis`, `service_id`, `node_id` (either end) |
+| `POST /reach` | Opens a path from `node_id` to `service_id` until `expires_at`, which is required unless the path is [an operator's](#an-operators-path). 201 when that opened or extended it, 200 when a live path already lasts as long |
+| `GET /reach`, `GET /reach/:reach_id` | Reads paths, ended ones included. Filters: `status`, `basis`, `basis_ref`, `service_id`, `from_node_id`, `node_id` (either end) |
 | `DELETE /reach/:reach_id` | Revokes one. The gateway's own paths (`platform_default`) cannot be ended |
 | `PUT /reach/:reach_id/expiry` | Ends one now, recorded as expired and not as revoked |
 | `GET /refusals` | The refused connections the acting person should hear about |
@@ -182,6 +185,8 @@ Who reaches what, under `/api/v1/networks/:id`:
 | `GET /exits` | The exits on offer, which is selected, and the hosts allowed and refused |
 | `PUT /exit`, `DELETE /exit` | Selects the approved exit `service_id`, or none |
 | `PUT /exit/allowed-hosts` | Replaces the list: `hosts` |
+
+An empty filter matches nothing; it is not the same as leaving it out.
 
 The refusal calls are one person's, so the actor headers must name a person
 of this tenant; anything else is 422 `person_required`.
@@ -195,6 +200,45 @@ How a network is doing, under the same path:
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
+
+### A computer's node
+
+`POST /computers/:computer_id/enrollments` takes the `machine_id` of a machine
+made with that `computer_id`, the `node_key` the computer still holds if it
+has one, and an optional `reason` for replacing a node.
+
+- 200 `{"status": "kept", "node_id": ...}`: the machine's live node has that
+  key and has joined. Nothing changed.
+- 201 `{"status": "minted", "enrollment_id": ..., "enrollment": {...}}`: join
+  material, returned once. Any other node of the machine is revoked first, so
+  if the call then fails the computer has none until the call is sent again.
+
+### A Desk's door
+
+A service of kind `desk` is one Desk install's door. Three parameters of
+`PUT /nodes/:node_id/services/:port` let a client declare it in one call:
+
+- `desk_machine_id`, a UUID, says which install it is. Naming another on a live
+  door moves the door to it, and it waits for approval again unless `approve`
+  is given too. On any other kind it is 422 `invalid`.
+- `rekind: true` lets it take a port whose service of another kind was removed.
+  A live one is still 409 `port_taken`.
+- `approve: true` approves it in the same call, for any kind that a client may
+  declare. `"desk_door"` does the same for a `desk` only.
+
+None of them declares, replaces or approves a `gateway`, `site_runtime` or
+`vmrunner`: asking for one is 422 `kind_not_allowed`.
+
+### An operator's path
+
+A path that lasts as long as a decision of the client's own has no expiry. Send
+`POST /reach` with `basis` `machine_operator`, a `basis_ref` (a UUID that names
+the decision) and `expires_at` null or absent. Without a `basis_ref` it is 422
+`basis_ref_required`. End it with `DELETE /reach/:reach_id`.
+
+While it is live, asking again answers 200 with the path as it is, `basis_ref`
+included. To give it another, end it first. No other `basis` but `explicit`,
+the default, can be asked for.
 
 ### A network's Sites computer
 

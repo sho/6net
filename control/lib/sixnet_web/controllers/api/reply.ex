@@ -33,6 +33,7 @@ defmodule SixnetWeb.Api.Reply do
     invalid_top: {422, "invalid_top"},
     machine_required: {422, "machine_required"},
     expiry_required: {422, "expiry_required"},
+    basis_ref_required: {422, "basis_ref_required"},
     person_required: {422, "person_required"},
     kind_not_allowed: {422, "kind_not_allowed"},
     kind_not_allowed_for_owner: {422, "kind_not_allowed"},
