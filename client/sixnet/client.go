@@ -14,6 +14,7 @@ import (
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/serve"
@@ -27,9 +28,42 @@ type Lifecycle = serve.Lifecycle
 type Binding = serve.Binding
 type Gateway = config.Gateway
 type Status = status.Snapshot
+type StatusState = status.State
 type Enrollment = state.Enrollment
+type ForwardSpec = forward.Spec
+
+const (
+	// DefaultEgressPort is the default TCP port a server advertises its egress
+	// relay on unless overridden.
+	DefaultEgressPort = serve.DefaultEgressPort
+
+	// StaleAfter is how old a status or diagnostic snapshot must be before it
+	// is considered stale.
+	StaleAfter = status.StaleAfter
+
+	StateNotEnrolled StatusState = status.NotEnrolled
+	StateEnrolled    StatusState = status.Enrolled
+	StateJoined      StatusState = status.Joined
+	StateLive        StatusState = status.Live
+	StateUnreadable  StatusState = status.Unreadable
+)
 
 func DefaultProduct() ProductConfig { return product.Default() }
+
+// ParseForward parses a `<kind>=<absolute-unix-socket>` forward specification.
+func ParseForward(value string) (ForwardSpec, error) { return forward.Parse(value) }
+
+// SiteRuntimeForward returns the default forward specification used by Sites guests.
+func SiteRuntimeForward() ForwardSpec { return forward.SiteRuntime() }
+
+// SiteRuntimeForwardFor returns a site_runtime forward specification pinned to
+// socket (or the default "/run/6net-sites/http.sock" when socket is empty).
+func SiteRuntimeForwardFor(socket string) (ForwardSpec, error) {
+	return forward.SiteRuntimeFor(socket)
+}
+
+// ForwardKinds returns a copy of the service kinds accepted by ParseForward.
+func ForwardKinds() []string { return append([]string(nil), forward.Kinds...) }
 
 // DecodeEnrollment accepts the inner object or a control API response. The
 // caller supplies the trusted self-revocation origin separately. Neither the
@@ -64,12 +98,16 @@ func DecodeEnrollment(r io.Reader, trustedOrigin string) (Enrollment, error) {
 	return e, nil
 }
 
-func validate(e Enrollment) error {
+func validate(e Enrollment) error { return validateEnrollment(e, true) }
+
+func validateEnrollment(e Enrollment, requireOrigin bool) error {
 	if e.EnrollmentID == "" || e.Nonce == "" || e.PreauthKey == "" {
 		return errors.New("incomplete enrollment")
 	}
-	if o, err := origin.Normalize(e.Origin); err != nil || o != e.Origin {
-		return errors.New("invalid revocation origin")
+	if requireOrigin || e.Origin != "" {
+		if o, err := origin.Normalize(e.Origin); err != nil || o != e.Origin {
+			return errors.New("invalid revocation origin")
+		}
 	}
 	if _, err := origin.Normalize(e.HeadURL); err != nil {
 		return errors.New("invalid head URL")
@@ -94,7 +132,11 @@ type Client struct {
 	Lifecycle     Lifecycle
 	// EgressPort explicitly opts a userspace server into offering a relay.
 	EgressPort int
-	Log        func(string, ...any)
+	// Forward carries a single server-declared forwardable service to a local
+	// Unix socket. Mutually exclusive with Interface; a forwarding node stays
+	// in userspace and advertises no egress relay.
+	Forward ForwardSpec
+	Log     func(string, ...any)
 }
 
 func (c Client) store() *state.Store {
@@ -153,6 +195,16 @@ func (c Client) Stage(e Enrollment) error {
 // Run joins or reconnects and blocks until cancellation or fatal refusal.
 // Cancel the context to stop without revoking the identity.
 func (c Client) Run(ctx context.Context) error {
+	return c.run(ctx, serve.Default(c.Log))
+}
+
+func (c Client) run(ctx context.Context, deps serve.Deps) error {
+	if err := forward.CheckAllowed(c.Forward); err != nil {
+		return err
+	}
+	if c.Forward != (ForwardSpec{}) && c.Interface {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("--forward cannot be used with --interface: a forwarding node stays in userspace"))
+	}
 	if c.Interface {
 		if err := (Service{Product: c.Product}).CheckOwner(); err != nil {
 			return err
@@ -173,18 +225,43 @@ func (c Client) Run(ctx context.Context) error {
 	return c.exclusive(func(store *state.Store) error {
 		if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 			if e, err := store.LoadEnrollment(); err == nil {
-				if err := validate(e); err != nil {
+				// Unattended supervise.Install stages OVERLAY_* enrollments with an
+				// empty Origin (which is filled from the first config document).
+				// When Origin is present, still enforce strict canonicalization.
+				if err := validateEnrollment(e, false); err != nil {
+					if _, fatal := exitcodes.Of(err); !fatal {
+						return exitcodes.Wrap(exitcodes.Usage, err)
+					}
 					return err
 				}
 			}
 		}
-		opts := serve.Options{StateDir: store.Dir, Hostname: c.Hostname, Interface: c.Interface, Product: c.Product, Lifecycle: c.Lifecycle, EgressPort: c.EgressPort}
-		return serve.Run(ctx, opts, serve.Default(c.Log))
+		opts := serve.Options{
+			StateDir:   store.Dir,
+			Hostname:   c.Hostname,
+			Interface:  c.Interface,
+			Product:    c.Product,
+			Lifecycle:  c.Lifecycle,
+			EgressPort: c.EgressPort,
+			Forward:    c.Forward,
+		}
+		return serve.Run(ctx, opts, deps)
 	})
 }
 
 func (c Client) Status() (Status, error) { return status.Load(c.store(), time.Now()) }
-func RenderStatus(s Status) string       { return status.Render(s) }
+
+// LoadStatus reads a status snapshot from dir using now to compute age and
+// staleness.
+func LoadStatus(dir string, now time.Time) (Status, error) {
+	return status.Load(&state.Store{Dir: dir}, now)
+}
+
+func RenderStatus(s Status) string { return status.Render(s) }
+
+// RenderStatusFor renders a status snapshot using the product's CLI name in
+// operator hints.
+func RenderStatusFor(s Status, p ProductConfig) string { return status.RenderFor(s, p) }
 
 // Revoke confirms whole-device withdrawal without removing local files.
 func (c Client) Revoke(ctx context.Context) error {

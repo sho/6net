@@ -1,0 +1,139 @@
+package sixnet
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"net/netip"
+
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/origin"
+	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
+)
+
+// HTTPClient is the request boundary implemented by pinned gateway HTTP clients.
+type HTTPClient = overlayhttp.Client
+
+// ConfigGrant is one wire-level organization grant from a config document.
+type ConfigGrant = tsnode.ConfigGrant
+
+// Grant is a validated overlay address grant belonging to one organization.
+type Grant = tsnode.Grant
+
+// ReservedSubnet describes a /64 inside the 6net ULA range reserved by genscale.
+type ReservedSubnet = tsnode.ReservedSubnet
+
+const (
+	// OrgPrefixBits is the IPv6 prefix length allocated to each organization.
+	OrgPrefixBits = tsnode.OrgPrefixBits
+
+	// HasPeerAPIServer reports whether this binary was compiled with Tailscale's
+	// PeerAPI server enabled (false when built with -tags ts_omit_peerapiserver).
+	HasPeerAPIServer = tsnode.HasPeerAPIServer
+
+	// TailscaleVersion is the upstream Tailscale tag genscale is forked from.
+	TailscaleVersion = version.Tailscale
+
+	// GenscaleVersion is the pinned genscale fork tag required in go.mod.
+	GenscaleVersion = version.Genscale
+
+	// NodeCapver is the node-to-control protocol capability version sent in
+	// X-Node-Capver headers.
+	NodeCapver = version.NodeCapver
+)
+
+var (
+	// ErrNoGrant reports that this node holds no address in the destination's organization.
+	ErrNoGrant = tsnode.ErrNoGrant
+	// ErrNoIdentity reports that a state directory holds no node identity to rejoin on.
+	ErrNoIdentity = tsnode.ErrNoIdentity
+	// ErrRejoinRefused reports that the head refused the persisted node key.
+	ErrRejoinRefused = tsnode.ErrRejoinRefused
+	// ErrCrossOrgPeer reports that a peer reached a listener in a different organization.
+	ErrCrossOrgPeer = tsnode.ErrCrossOrgPeer
+	// ErrNeedsRoot reports that interface mode requires root privileges.
+	ErrNeedsRoot = tsnode.ErrNeedsRoot
+)
+
+// NormalizeOrigin validates and canonicalizes a control origin without echoing
+// untrusted input in errors. Only HTTPS origins (or HTTP on loopback) are allowed.
+func NormalizeOrigin(raw string) (string, error) {
+	return origin.Normalize(raw)
+}
+
+// GatewayTLS resolves a gateway endpoint and pinned CA PEM into a base URL and
+// TLS configuration. InsecureSkipVerify is never set; a non-loopback gateway
+// requires a valid caPEM unless insecure is explicitly true.
+func GatewayTLS(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Config, error) {
+	return enroll.Gateway(addr, caPEM, insecure)
+}
+
+// NewGatewayHTTPClient builds an HTTP client that disables ambient proxies,
+// refuses HTTP redirects (http.ErrUseLastResponse), pins tlsConfig, and dials
+// through dial (or the default dialer when dial is nil).
+func NewGatewayHTTPClient(dial func(context.Context, string, string) (net.Conn, error), tlsConfig *tls.Config) *http.Client {
+	return enroll.Client(dial, tlsConfig, netip.Addr{})
+}
+
+// SanitizeTerminal replaces ASCII/C1 control characters (including line breaks)
+// with the Unicode replacement character so untrusted strings are safe to print.
+func SanitizeTerminal(value string) string {
+	return terminal.Text(value)
+}
+
+// ConnectorVersion returns the active connector release string.
+func ConnectorVersion() string { return version.Connector }
+
+// CommitVersion returns the active connector build commit SHA, if stamped.
+func CommitVersion() string { return version.Commit }
+
+// SetVersion stamps the connector release and optional commit string used in
+// status snapshots, presence reports, and dev-origin checks. Call once at
+// process startup before starting a client or parsing origins.
+func SetVersion(connector, commit string) {
+	version.Connector = connector
+	version.Commit = commit
+}
+
+// VersionString formats the release string alongside the pinned Tailscale and
+// genscale tags. When name is empty it returns the default "6net ..." string.
+func VersionString(name string) string {
+	if name == "" {
+		return version.String()
+	}
+	release := version.Connector
+	if version.Commit != "" {
+		release += " (commit " + version.Commit + ")"
+	}
+	return name + " " + release + " (tailscale " + version.Tailscale + ", genscale " + version.Genscale + ")"
+}
+
+// OverlayRange returns 6net's IPv6 ULA prefix (fd06:6e7::/48).
+func OverlayRange() netip.Prefix { return tsnode.OverlayRange() }
+
+// ULARange returns the ULA prefix used by the pinned genscale library.
+func ULARange() netip.Prefix { return tsnode.ULARange() }
+
+// OrgPrefix returns the /64 organization prefix for an overlay IPv6 address.
+func OrgPrefix(addr netip.Addr) (netip.Prefix, error) { return tsnode.OrgPrefix(addr) }
+
+// ReservedSubnets returns every /64 inside the 6net ULA range reserved by genscale.
+func ReservedSubnets() ([]ReservedSubnet, error) { return tsnode.ReservedSubnets() }
+
+// ParseGrants validates wire-level config grants into Grants.
+func ParseGrants(in []ConfigGrant) ([]Grant, error) { return tsnode.ParseGrants(in) }
+
+// SourceFor returns the grant whose /64 matches dst.
+func SourceFor(grants []Grant, dst netip.Addr) (Grant, error) { return tsnode.SourceFor(grants, dst) }
+
+// HintDefaultRoute tells the underlying networking stack which interface carries
+// the system default route (used on Darwin/iOS from NWPathMonitor; no-op on Linux).
+func HintDefaultRoute(ifName string) { tsnode.HintDefaultRoute(ifName) }
+
+// CleanUpInterface restores resolver configuration left behind by an unclean
+// interface-mode daemon shutdown for the given product.
+func CleanUpInterface(p ProductConfig) error { return tsnode.CleanUp(nil, p) }

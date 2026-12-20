@@ -11,6 +11,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/forward"
+	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
 )
@@ -88,13 +89,20 @@ func TestRunSpendsTheEnrollmentOnceAndThenForgetsIt(t *testing.T) {
 // to do the second step first. It is a refusal and not a retry: the supervisor
 // must not start it again, because it will be just as unenrolled next time.
 func TestRunRefusesAMachineThatWasNeverEnrolled(t *testing.T) {
-	spy := &spy{}
-	err := Run(context.Background(), Options{StateDir: t.TempDir()}, spy.deps())
+	s := &spy{}
+	err := Run(context.Background(), Options{StateDir: t.TempDir()}, s.deps())
 
 	assertFatal(t, err, exitcodes.Usage, "not enrolled")
-	if spy.joins != 0 {
-		t.Fatalf("joined %d time(s) with no material, want 0", spy.joins)
+	if s.joins != 0 {
+		t.Fatalf("joined %d time(s) with no material, want 0", s.joins)
 	}
+
+	custom := &spy{}
+	err = Run(context.Background(), Options{
+		StateDir: t.TempDir(),
+		Product:  product.ProductConfig{Name: "gentility", Label: "ai.gentility.connector"},
+	}, custom.deps())
+	assertFatal(t, err, exitcodes.Usage, "`gentility join`")
 }
 
 // The pre-auth key lives ten minutes. A `login --server` that was

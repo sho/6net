@@ -185,3 +185,53 @@ go test -race ./internal/serve -run 'TestLiveGatewayRotation|TestCAOnlyRotationA
 The network packages and contract vectors were extracted from the Gentility
 node at `3692db28d5dc6de883ae12cde467c3a78cf69856`. No checkout of that
 project is needed to build or test the module.
+
+### Library seams for consuming Go modules (e.g. `gentility/node`)
+
+Consuming modules require `github.com/sho/6net/client` (tagged on `main` as
+`client/vX.Y.Z`) and **must** copy the `replace` directive from `client/go.mod`
+into their own main `go.mod`, because Go ignores `replace` directives in
+dependency modules:
+
+```go
+replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.8
+```
+
+Build release binaries and Sites guest connectors with the restricted profile
+(`-tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop`).
+All supported public seams live under `github.com/sho/6net/client/sixnet`:
+
+- `sixnet` — persistent `Client` (`Stage`, `Run` with `Forward` and `Lifecycle`
+  receiving `Binding` snapshots with `BaseURL`, `HTTP`, `Gateway`, `Credential`,
+  `Origin`, `Interface`, `Organization`, `OrganizationID`, `NodeID`, `Revision`,
+  `StateDir`), `Service`, `Diagnostics`, `LoadStatus`/`RenderStatus`/
+  `RenderStatusFor`, `SiteRuntimeForwardFor`, `NormalizeOrigin`,
+  `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
+  (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
+  range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
+  `HintDefaultRoute`, `CleanUpInterface`).
+- `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
+  `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`).
+- `sixnet/egress` — approved egress CONNECT relay (`RunRelay`) and loopback
+  preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
+  product-specific `SiteRuntimeSocket`, `ProxyListenAddr`).
+- `sixnet/embedded` — userspace embedded node for in-process / `gomobile`
+  consumers such as iOS `phonenode` (`DecodeEnrollment`, `Join`, `Rejoin`,
+  `Node.DialInOrg`, `Node.Status`, `Node.Grants`, `Node.Ended`, `Node.Close`,
+  `HintDefaultRoute`, `OverlayRange`), without leaking `internal/` or
+  `tailscale.com` types. `Node.Ended()` is a buffered channel and is preferred
+  over `Options.OnEnded` when a shutdown handler closes over the `*Node`
+  returned by `Join`/`Rejoin`.
+- `sixnet/state` — atomic `0600`/`0711` state store (`Store`, `Node`,
+  `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`). `Store` owns node
+  identity, staged enrollments, status snapshots, and net-check observations
+  only; consuming applications keep their own login/OAuth auth store separately.
+- `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
+  `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`) plus companion unit
+  activation (`Activation`, `Activate`).
+- `sixnet/exitcodes` — fatal vs retryable process exit vocabulary (`Wrap`, `Of`,
+  `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `Restart`,
+  `Temporary`).
+
+Platform gateways should run the standalone `6net-gateway` binary / image
+(`cmd/6net-gateway`) rather than embedding a gateway subcommand.

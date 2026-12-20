@@ -1,0 +1,240 @@
+// Package join runs headless foreground 6net sessions driven by OVERLAY_*
+// environment variables (such as sandbox and container connectors).
+package join
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/netip"
+	"os"
+	"sync"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/forward"
+	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/traffic"
+	"github.com/sho/6net/client/internal/tsnode"
+)
+
+type (
+	// Env is the join environment parsed from OVERLAY_* variables or stored state.
+	Env = enroll.Env
+	// EnrollmentOptions carries the machine-local options needed to turn stored
+	// enrollment or node state into an Env.
+	EnrollmentOptions = enroll.EnrollmentOptions
+)
+
+const (
+	VarHeadURL         = enroll.VarHeadURL
+	VarPreauthKey      = enroll.VarPreauthKey
+	VarEnrollmentID    = enroll.VarEnrollmentID
+	VarNonce           = enroll.VarNonce
+	VarGatewayAddr     = enroll.VarGatewayAddr
+	VarEphemeral       = enroll.VarEphemeral
+	VarStateDir        = enroll.VarStateDir
+	VarHostname        = enroll.VarHostname
+	VarGatewayInsecure = enroll.VarGatewayInsecure
+	VarGatewayCA       = enroll.VarGatewayCA
+	VarExpiresAt       = enroll.VarExpiresAt
+	VarProxyPort       = enroll.VarProxyPort
+)
+
+func Read() (Env, error)                                             { return enroll.Read() }
+func ReadOrRejoin() (Env, error)                                     { return enroll.ReadOrRejoin() }
+func ReadEnv(lookup func(string) (string, bool)) (Env, error)        { return enroll.ReadEnv(lookup) }
+func ReadEnvOrRejoin(lookup func(string) (string, bool)) (Env, error) { return enroll.ReadEnvOrRejoin(lookup) }
+func ReadJoin(lookup func(string) (string, bool)) (Env, error)       { return enroll.ReadJoin(lookup) }
+func ReadJoinOrRejoin(lookup func(string) (string, bool)) (Env, error) {
+	return enroll.ReadJoinOrRejoin(lookup)
+}
+func EnvFromEnrollment(e state.Enrollment, opts EnrollmentOptions) (Env, error) {
+	return enroll.EnvFromEnrollment(e, opts)
+}
+func EnvFromNode(n state.Node, opts EnrollmentOptions) (Env, error) {
+	return enroll.EnvFromNode(n, opts)
+}
+
+// Options configures a foreground headless join session.
+type Options struct {
+	// Env is the join environment. When zero, Run reads OVERLAY_* variables
+	// through LookupEnv (or os.LookupEnv).
+	Env Env
+	// LookupEnv overrides os.LookupEnv when Env is zero.
+	LookupEnv func(string) (string, bool)
+	// Product supplies optional product configuration when Env.Product is zero.
+	Product product.ProductConfig
+	// Forward optionally carries a single server-declared forwardable service
+	// to a local Unix socket. Mutually exclusive with Env.Interface.
+	Forward forward.Spec
+	// Log receives lifecycle lines. Nil is silence.
+	Log func(format string, args ...any)
+	// LibraryLog receives verbose overlay library logs. Nil is quiet.
+	LibraryLog func(format string, args ...any)
+}
+
+// Run brings a headless node onto the overlay, exchanges once if not yet
+// enrolled, beats presence and traffic, and applies config revisions until ctx
+// is cancelled or a fatal refusal occurs. Returns nil on clean cancellation.
+func Run(ctx context.Context, opts Options) error {
+	if err := forward.CheckAllowed(opts.Forward); err != nil {
+		return err
+	}
+	env := opts.Env
+	if env == (Env{}) {
+		lookup := opts.LookupEnv
+		if lookup == nil {
+			lookup = os.LookupEnv
+		}
+		var err error
+		env, err = enroll.ReadEnv(lookup)
+		if err != nil {
+			return err
+		}
+	}
+	if opts.Forward != (forward.Spec{}) && env.Interface {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("--forward cannot be used with --interface: a forwarding node stays in userspace"))
+	}
+	if env.Product == (product.ProductConfig{}) && opts.Product != (product.ProductConfig{}) {
+		env.Product = opts.Product
+	}
+
+	say := opts.Log
+	if say == nil {
+		say = func(string, ...any) {}
+	}
+
+	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
+
+	store := &state.Store{Dir: env.StateDir}
+	stored, base, client, err := resolveIdentity(ctx, env, store, node, addresses)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	say("exchanged: node %s", stored.NodeID)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	configs := config.New(base, stored, store, client)
+	configs.Log = say
+
+	presence := &report.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Status:     heartbeat(node, say),
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	wg.Go(func() { presence.Run(runCtx) })
+
+	counted := &traffic.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Read:       node.PeerCounters,
+		Ready:      configs.Ready,
+		Log:        say,
+	}
+	wg.Go(func() { counted.Run(runCtx) })
+
+	var forwarder *forward.Forwarder
+	if opts.Forward != (forward.Spec{}) {
+		forwarder = &forward.Forwarder{
+			Spec:      opts.Forward,
+			Listen:    node.Listen,
+			Attribute: gateway.Attributor(node.WhoIs),
+			Log:       say,
+		}
+		if opts.Forward.Kind == forward.KindSiteRuntime {
+			forwarder.SiteRuntimeSocket = opts.Forward.Socket
+		}
+		defer forwarder.Stop()
+	}
+
+	err = configs.Run(runCtx, func(document *config.Document) error {
+		if err := document.Adopt(node, store); err != nil {
+			if forwarder != nil {
+				configs.OnUnchanged = nil
+				forwarder.Stop()
+			}
+			return err
+		}
+		if forwarder != nil {
+			configs.OnUnchanged = func() { forwarder.Apply(runCtx, document) }
+			forwarder.Apply(runCtx, document)
+		}
+		say("config rev %d applied", document.Revision)
+		return nil
+	})
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, node *tsnode.Node, addresses []netip.Addr) (state.Node, string, *http.Client, error) {
+	stored, err := store.LoadNode()
+	enrolled := err == nil
+	if err != nil && !state.IsNotEnrolled(err) {
+		return state.Node{}, "", nil, err
+	}
+
+	base, client, err := enroll.Mothership(env, stored, node, addresses)
+	if err != nil {
+		return state.Node{}, "", nil, err
+	}
+	if enrolled {
+		return stored, base, client, nil
+	}
+
+	stored, err = enroll.Exchange(ctx, client, base, env, store)
+	if err != nil {
+		client.CloseIdleConnections()
+		return state.Node{}, "", nil, err
+	}
+	return stored, base, client, nil
+}
+
+func heartbeat(node *tsnode.Node, say func(string, ...any)) func(context.Context) (report.Status, error) {
+	return func(ctx context.Context) (report.Status, error) {
+		seen, err := node.Status(ctx)
+		if err != nil {
+			return report.Status{}, err
+		}
+		if seen.ObservationsErr != nil {
+			say("network observations incomplete: %v", seen.ObservationsErr)
+		}
+
+		addresses := make([]string, 0, len(seen.Addresses))
+		for _, address := range seen.Addresses {
+			addresses = append(addresses, address.String())
+		}
+
+		return report.Status{
+			NetworkReportVersion: 1,
+			PeerPaths:            seen.PeerPaths,
+			LocalAddresses:       seen.LocalAddresses,
+			HomeDERP:             seen.HomeDERP,
+			Endpoint:             seen.Endpoint,
+			Relayed:              seen.Relayed,
+			Addresses:            addresses,
+		}, nil
+	}
+}

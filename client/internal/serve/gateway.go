@@ -32,6 +32,35 @@ type Binding struct {
 	HTTP                                   *http.Client
 	Gateway                                config.Gateway
 	Organization, OrganizationID           string
+	NodeID                                 string
+	Revision                               int64
+	StateDir                               string
+}
+
+// String renders Binding without its node credential so %v/%+v/%s on both value
+// and pointer receivers cannot leak secrets into logs.
+func (b Binding) String() string {
+	return fmt.Sprintf(
+		"binding node %s org %s (%s) base %s (credential %s, origin %s, interface %s, rev %d, state %s)",
+		b.NodeID, b.Organization, b.OrganizationID, b.BaseURL,
+		redacted(b.Credential), b.Origin, b.Interface, b.Revision, b.StateDir,
+	)
+}
+
+// GoString redacts Credential for %#v formatting.
+func (b Binding) GoString() string {
+	return fmt.Sprintf(
+		"serve.Binding{BaseURL:%q, Credential:%q, Origin:%q, Interface:%q, Organization:%q, OrganizationID:%q, NodeID:%q, Revision:%d, StateDir:%q}",
+		b.BaseURL, redacted(b.Credential), b.Origin, b.Interface,
+		b.Organization, b.OrganizationID, b.NodeID, b.Revision, b.StateDir,
+	)
+}
+
+func redacted(secret string) string {
+	if secret == "" {
+		return "none"
+	}
+	return "REDACTED"
 }
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -101,6 +130,7 @@ func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, 
 		BaseURL: ep.base.String(), HTTP: ep.client, Gateway: ep.gateway,
 		Credential: n.NodeCredential, Origin: n.Origin, Interface: a.Session.Node.Interface(),
 		Organization: grant.Org, OrganizationID: grant.OrgID,
+		NodeID: n.NodeID, Revision: doc.Revision, StateDir: a.Store.Dir,
 	})
 }
 

@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/internal/version"
@@ -274,21 +275,26 @@ func age(written, now time.Time) time.Duration {
 	return since.Truncate(time.Second)
 }
 
-// Render is the block a person reads. Pure, and the only thing that decides
-// what a state shows.
+// Render is the block a person reads using the default 6net CLI name.
 func Render(snapshot Snapshot) string {
+	return RenderFor(snapshot, product.Default())
+}
+
+// RenderFor is the block a person reads with CLI hints parameterized by p.
+func RenderFor(snapshot Snapshot, p product.ProductConfig) string {
+	name := p.Resolve().Name
 	var b strings.Builder
-	fmt.Fprintf(&b, "6net %s (node_capver %d)\n", snapshot.Connector, snapshot.NodeCapver)
+	fmt.Fprintf(&b, "%s %s (node_capver %d)\n", name, snapshot.Connector, snapshot.NodeCapver)
 
 	switch snapshot.State {
 	case NotEnrolled:
-		b.WriteString(`
+		fmt.Fprintf(&b, `
 this machine is not enrolled in any organization.
 
 join with the trusted control origin and a private file:
 
-  6net join --origin https://control.example --file enrollment.json
-`)
+  %s join --origin https://control.example --file enrollment.json
+`, name)
 
 	case Enrolled:
 		if snapshot.Partial {
@@ -297,23 +303,23 @@ join with the trusted control origin and a private file:
 			field(&b, "enrollment", snapshot.EnrollmentID)
 			field(&b, "head", snapshot.HeadURL)
 		}
-		b.WriteString(`
+		fmt.Fprintf(&b, `
 this machine is enrolled and has not joined the overlay yet.
 
 the daemon has not written a status yet. On a server, start it, which is what
 spends the enrollment:
 
-  6net serve
-`)
+  %s serve
+`, name)
 
 	case Joined:
 		identity(&b, snapshot)
 		field(&b, "config", applied(snapshot))
-		b.WriteString(`
+		fmt.Fprintf(&b, `
 the daemon has not written a status yet. On a server, start it:
 
-  6net serve
-`)
+  %s serve
+`, name)
 
 	case Live:
 		if snapshot.Name != "" {
@@ -346,12 +352,12 @@ the daemon has not written a status yet. On a server, start it:
 
 	case Unreadable:
 		field(&b, "note", "the daemon's status could not be read")
-		b.WriteString(`
+		fmt.Fprintf(&b, `
 this machine holds an identity this account may not open, and the daemon has
 written no status it can read. Ask as root:
 
-  sudo 6net status
-`)
+  sudo %s status
+`, name)
 
 	default:
 		fmt.Fprintf(&b, "\nthis connector cannot describe the state %q.\n", snapshot.State)

@@ -1,0 +1,64 @@
+// Package supervise renders and manages launchd and systemd service units for
+// 6net connectors and companion user units.
+package supervise
+
+import (
+	"context"
+	"io"
+
+	internal "github.com/sho/6net/client/internal/supervise"
+)
+
+const DefaultLabel = internal.DefaultLabel
+
+var (
+	ErrPlaceBinaryPath      = internal.ErrPlaceBinaryPath
+	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
+	ErrUntrustedBinary      = internal.ErrUntrustedBinary
+)
+
+type (
+	Options    = internal.Options
+	Unit       = internal.Unit
+	Runner     = internal.Runner
+	Exec       = internal.Exec
+	StopError  = internal.StopError
+	Activation = internal.Activation
+)
+
+// Install installs and activates the connector's system service unit.
+func Install(ctx context.Context, opts Options, runner Runner) error {
+	return internal.Install(ctx, opts, runner)
+}
+
+// Uninstall stops supervision and removes the unit without removing identity state.
+func Uninstall(ctx context.Context, opts Options, runner Runner) error {
+	return internal.Uninstall(ctx, opts, runner)
+}
+
+// Activate runs the supervisor activation state machine for a companion unit
+// (such as a per-user launchd agent or systemd --user service).
+func Activate(ctx context.Context, runner Runner, a Activation, changed, restart bool, out io.Writer) error {
+	return internal.Activate(ctx, runner, a, changed, restart, out)
+}
+
+// RenderLaunchd renders the macOS launchd daemon plist for u.
+func RenderLaunchd(u Unit) (string, error) { return internal.RenderLaunchd(u) }
+
+// RenderSystemd renders the Linux systemd service unit for u.
+func RenderSystemd(u Unit) (string, error) { return internal.RenderSystemd(u) }
+
+// UnitInstalled reports whether the connector unit for label exists under root on goos.
+func UnitInstalled(goos, root, label string) bool { return internal.UnitInstalled(goos, root, label) }
+
+// UnitIsInterface reports whether the installed unit runs in interface mode.
+func UnitIsInterface(goos, root, label string) bool {
+	return internal.UnitIsInterface(goos, root, label)
+}
+
+// OwnsState reports whether the installed unit runs against opts.StateDir.
+func OwnsState(opts Options) (bool, error) { return internal.OwnsState(opts) }
+
+// CheckPlacement verifies that every directory above path is safe for root to
+// place a supervised binary under.
+func CheckPlacement(path string) error { return internal.CheckPlacement(path) }

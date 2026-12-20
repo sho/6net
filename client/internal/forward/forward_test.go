@@ -632,3 +632,74 @@ func TestSiteRuntimeWithdrawsTheOldGatewaysConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSiteRuntimeCustomTrustedSocketBindsAndRejectsMismatchedSocket(t *testing.T) {
+	const gentilitySocket = "/run/gentility-sites/http.sock"
+	spec, err := SiteRuntimeFor(gentilitySocket)
+	if err != nil {
+		t.Fatalf("SiteRuntimeFor valid: %v", err)
+	}
+	if spec != (Spec{Kind: KindSiteRuntime, Socket: gentilitySocket}) {
+		t.Fatalf("SiteRuntimeFor = %+v", spec)
+	}
+
+	if def, err := SiteRuntimeFor(""); err != nil || def != SiteRuntime() {
+		t.Fatalf("SiteRuntimeFor(\"\") = (%+v, %v), want %+v", def, err, SiteRuntime())
+	}
+	for _, bad := range []string{"relative/http.sock", "/run/../etc/passwd", "/run/bad\nsock"} {
+		if _, err := SiteRuntimeFor(bad); err == nil {
+			t.Fatalf("SiteRuntimeFor(%q) unexpectedly succeeded", bad)
+		} else if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+			t.Fatalf("SiteRuntimeFor(%q) code=(%d,%v), want Usage", bad, code, fatal)
+		}
+	}
+
+	// Custom trusted socket binds and carries gateway traffic.
+	h := newHarness(t)
+	h.echo()
+	h.forwarder.Spec = spec
+	h.forwarder.SiteRuntimeSocket = gentilitySocket
+	var dialledSocket string
+	h.forwarder.Dial = func(ctx context.Context, socket string) (net.Conn, error) {
+		h.dials.Add(1)
+		dialledSocket = socket
+		return dialUnix(ctx, h.socket)
+	}
+	h.apply(siteDocument())
+	want := netip.AddrPortFrom(netip.MustParseAddr(nodeAddress), SiteRuntimePort)
+	if binds := h.binds(); len(binds) != 1 || binds[0] != want {
+		t.Fatalf("bound %v, want [%s]", binds, want)
+	}
+	if got, err := roundTrip(h.connect(), "gentility"); err != nil || got != "GENTILITY\n" {
+		t.Fatalf("roundTrip = (%q, %v)", got, err)
+	}
+	if dialledSocket != gentilitySocket {
+		t.Fatalf("dialled socket = %q, want %q", dialledSocket, gentilitySocket)
+	}
+
+	// A mismatched Spec.Socket must still be rejected even when SiteRuntimeSocket is set.
+	for _, mismatch := range []string{DefaultSiteRuntimeSocket, "/run/vmrunner/door.sock"} {
+		mh := newHarness(t)
+		mh.forwarder.SiteRuntimeSocket = gentilitySocket
+		mh.forwarder.Spec = Spec{Kind: KindSiteRuntime, Socket: mismatch}
+		mh.apply(siteDocument())
+		if len(mh.binds()) != 0 {
+			t.Fatalf("bound mismatched socket %q when trusted socket is %q", mismatch, gentilitySocket)
+		}
+	}
+}
+
+func TestCheckAllowedSiteRuntimeRequiresRestrictedBuild(t *testing.T) {
+	spec, err := SiteRuntimeFor("/run/gentility-sites/http.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = CheckAllowed(spec)
+	if tsnode.HasPeerAPIServer {
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+			t.Fatalf("CheckAllowed(site_runtime) with PeerAPI enabled = %v (code %d, fatal %v), want Usage", err, code, fatal)
+		}
+	} else if err != nil {
+		t.Fatalf("CheckAllowed(site_runtime) with ts_omit_peerapiserver = %v, want nil", err)
+	}
+}

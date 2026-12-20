@@ -1,0 +1,400 @@
+// Package embedded runs a userspace 6net overlay node inside an application
+// process (such as a mobile app bound with gomobile), without leaking any
+// internal or Tailscale types across the boundary.
+package embedded
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
+)
+
+// DefaultReadyTimeout bounds how long Join or Rejoin waits for the first config
+// document after joining the overlay.
+const DefaultReadyTimeout = 60 * time.Second
+
+type (
+	ConfigGrant    = tsnode.ConfigGrant
+	Report         = tsnode.Report
+	PeerPath       = tsnode.PeerPath
+	LocalAddress   = tsnode.LocalAddress
+	UDPProbe       = tsnode.UDPProbe
+	PeerDiagnostic = tsnode.PeerDiagnostic
+)
+
+var (
+	ErrNoGrant       = tsnode.ErrNoGrant
+	ErrNoIdentity    = tsnode.ErrNoIdentity
+	ErrRejoinRefused = tsnode.ErrRejoinRefused
+)
+
+// HintDefaultRoute tells the underlying networking stack which interface carries
+// the system default route (used on Darwin/iOS from NWPathMonitor).
+func HintDefaultRoute(ifName string) { tsnode.HintDefaultRoute(ifName) }
+
+// OverlayRange returns 6net's IPv6 ULA prefix (fd06:6e7::/48).
+func OverlayRange() netip.Prefix { return tsnode.OverlayRange() }
+
+// DecodeEnrollment parses a bare enrollment JSON object or an API response
+// envelope ({"enrollment":{...}}) without echoing secrets in errors. Any origin
+// embedded in the untrusted JSON is cleared so callers must pin trusted origins
+// out of band if needed.
+func DecodeEnrollment(raw []byte) (state.Enrollment, error) {
+	const limit = 64 << 10
+	if len(raw) > limit {
+		return state.Enrollment{}, errors.New("the join material exceeds 64 KiB")
+	}
+	var wrapped struct {
+		Enrollment json.RawMessage `json:"enrollment"`
+	}
+	if json.Unmarshal(raw, &wrapped) != nil {
+		return state.Enrollment{}, errors.New("the join material is not JSON")
+	}
+	if wrapped.Enrollment != nil {
+		raw = wrapped.Enrollment
+	}
+	var e state.Enrollment
+	if json.Unmarshal(raw, &e) != nil {
+		return state.Enrollment{}, errors.New("the join material is not an enrollment")
+	}
+	e.Origin = ""
+	if e.PreauthKey == "" {
+		return state.Enrollment{}, errors.New("the join material names no preauth_key")
+	}
+	return e, nil
+}
+
+// Options configures an embedded userspace overlay node.
+type Options struct {
+	// StateDir holds node.json and the tsnet key directory. Required.
+	StateDir string
+	// Hostname is the tailnet hostname used on a first Join (ignored on Rejoin).
+	Hostname string
+	// Product supplies optional product configuration. Zero uses 6net defaults.
+	Product product.ProductConfig
+	// ReadyTimeout bounds waiting for the first config document. Zero uses
+	// DefaultReadyTimeout.
+	ReadyTimeout time.Duration
+	// Log receives lifecycle and overlay log lines. Nil is silence.
+	Log func(format string, args ...any)
+	// OnEnded is invoked at most once if the config channel terminates
+	// unexpectedly after the node is running (for example on revocation). It is
+	// not called on Close. Calling Node.Close from inside OnEnded is safe.
+	OnEnded func(err error)
+}
+
+// JoinMetrics records startup timings and initial network status for a Join or
+// Rejoin call.
+type JoinMetrics struct {
+	Addresses []netip.Addr
+	Name      string
+	NodeID    string
+	Netmap    time.Duration
+	Exchange  time.Duration
+	Ready     time.Duration
+	Relayed   bool
+	HomeDERP  string
+}
+
+// Node is one running embedded userspace overlay session.
+type Node struct {
+	nodeID    string
+	statusFn  func(context.Context) (Report, error)
+	dialFn    func(context.Context, netip.AddrPort) (net.Conn, error)
+	readyFn   func() bool
+	revFn     func() int64
+	closeFn   func()
+	closeOnce sync.Once
+	ended     chan error
+
+	mu       sync.Mutex
+	grants   []ConfigGrant
+	started  bool
+	endedErr error
+}
+
+// Join brings a new embedded node up from enrollment material, exchanges once
+// for a node credential, starts presence reporting and the config channel, and
+// blocks until the first config document is adopted (or ctx/ReadyTimeout ends).
+// Cancelling ctx cancels startup; once Join returns a running *Node, call Close
+// to shut it down.
+func Join(ctx context.Context, enrollment state.Enrollment, opts Options) (*Node, JoinMetrics, error) {
+	env, err := enroll.EnvFromEnrollment(enrollment, enroll.EnrollmentOptions{
+		StateDir: opts.StateDir,
+		Hostname: opts.Hostname,
+	})
+	if err != nil {
+		return nil, JoinMetrics{}, err
+	}
+	env.Product = opts.Product
+	return bring(ctx, env, state.Node{}, false, opts)
+}
+
+// Rejoin brings an already-enrolled embedded node back up from the identity in
+// opts.StateDir without presenting a pre-auth key or exchanging again. Returns
+// state.ErrNotEnrolled if opts.StateDir holds no node identity.
+func Rejoin(ctx context.Context, opts Options) (*Node, JoinMetrics, error) {
+	if opts.StateDir == "" {
+		return nil, JoinMetrics{}, errors.New("embedded: StateDir is required")
+	}
+	stored, err := (&state.Store{Dir: opts.StateDir}).LoadNode()
+	if err != nil {
+		return nil, JoinMetrics{}, err
+	}
+	env, err := enroll.EnvFromNode(stored, enroll.EnrollmentOptions{
+		StateDir: opts.StateDir,
+		Hostname: opts.Hostname,
+	})
+	if err != nil {
+		return nil, JoinMetrics{}, err
+	}
+	env.Product = opts.Product
+	return bring(ctx, env, stored, true, opts)
+}
+
+func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options) (*Node, JoinMetrics, error) {
+	logf := opts.Log
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	readyTimeout := opts.ReadyTimeout
+	if readyTimeout <= 0 {
+		readyTimeout = DefaultReadyTimeout
+	}
+
+	t0 := time.Now()
+	tsNode, addresses, err := enroll.Join(ctx, env, logf)
+	if err != nil {
+		return nil, JoinMetrics{}, fmt.Errorf("join: %w", err)
+	}
+	netmap := time.Since(t0)
+	logf("embedded: netmap in %s, %d address(es)", netmap.Round(time.Millisecond), len(addresses))
+
+	store := &state.Store{Dir: env.StateDir}
+	base, client, err := enroll.Mothership(env, stored, tsNode, addresses)
+	if err != nil {
+		tsNode.Close()
+		return nil, JoinMetrics{}, fmt.Errorf("mothership hop: %w", err)
+	}
+
+	var exchange time.Duration
+	if !enrolled {
+		t1 := time.Now()
+		stored, err = enroll.Exchange(ctx, client, base, env, store)
+		if err != nil {
+			client.CloseIdleConnections()
+			tsNode.Close()
+			return nil, JoinMetrics{}, fmt.Errorf("exchange: %w", err)
+		}
+		exchange = time.Since(t1)
+		logf("embedded: exchanged in %s, node %s", exchange.Round(time.Millisecond), stored.NodeID)
+	}
+
+	return startNode(ctx, tsNode, addresses, stored, store, base, client, t0, netmap, exchange, readyTimeout, logf, opts.OnEnded)
+}
+
+func startNode(
+	startCtx context.Context,
+	tsNode *tsnode.Node,
+	addresses []netip.Addr,
+	stored state.Node,
+	store *state.Store,
+	base string,
+	client *http.Client,
+	t0 time.Time,
+	netmap, exchange, readyTimeout time.Duration,
+	logf func(string, ...any),
+	onEnded func(error),
+) (*Node, JoinMetrics, error) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	configs := config.New(base, stored, store, client)
+	configs.Log = logf
+
+	n := &Node{
+		nodeID:   stored.NodeID,
+		statusFn: tsNode.Status,
+		dialFn:   tsNode.DialInOrg,
+		readyFn:  configs.Ready,
+		revFn:    configs.Revision,
+		ended:    make(chan error, 1),
+		closeFn: func() {
+			cancel()
+			client.CloseIdleConnections()
+			tsNode.Close()
+		},
+	}
+
+	presence := &report.Reporter{
+		BaseURL:    base,
+		Credential: stored.NodeCredential,
+		HTTP:       client,
+		Status:     heartbeat(tsNode, logf),
+		Ready:      configs.Ready,
+		Log:        logf,
+	}
+	go presence.Run(runCtx)
+	go n.follow(runCtx, configs, tsNode, store, logf, onEnded)
+
+	if err := n.awaitReady(startCtx, readyTimeout); err != nil {
+		n.Close()
+		return nil, JoinMetrics{}, err
+	}
+	n.mu.Lock()
+	if n.endedErr != nil {
+		endedErr := n.endedErr
+		n.mu.Unlock()
+		n.Close()
+		return nil, JoinMetrics{}, fmt.Errorf("the config channel ended as the node came up: %w", endedErr)
+	}
+	n.started = true
+	n.mu.Unlock()
+
+	ready := time.Since(t0)
+	logf("embedded: up in %s", ready.Round(time.Millisecond))
+
+	seen, _ := tsNode.Status(startCtx)
+	metrics := JoinMetrics{
+		Addresses: slices.Clone(addresses),
+		Name:      seen.Name,
+		NodeID:    stored.NodeID,
+		Netmap:    netmap,
+		Exchange:  exchange,
+		Ready:     ready,
+		Relayed:   seen.Relayed,
+		HomeDERP:  seen.HomeDERP,
+	}
+	return n, metrics, nil
+}
+
+func (n *Node) follow(
+	ctx context.Context,
+	configs *config.Client,
+	tsNode *tsnode.Node,
+	store *state.Store,
+	logf func(string, ...any),
+	onEnded func(error),
+) {
+	err := configs.Run(ctx, func(document *config.Document) error {
+		if err := document.Adopt(tsNode, store); err != nil {
+			return err
+		}
+		n.mu.Lock()
+		n.grants = slices.Clone(document.Grants)
+		n.mu.Unlock()
+		logf("embedded: config rev %d applied, %d grant(s)", document.Revision, len(document.Grants))
+		return nil
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	logf("embedded: the config channel ended: %v", err)
+	n.mu.Lock()
+	n.endedErr = err
+	callOnEnded := n.started && onEnded != nil
+	n.mu.Unlock()
+	select {
+	case n.ended <- err:
+	default:
+	}
+	if callOnEnded {
+		onEnded(err)
+	}
+}
+
+func (n *Node) awaitReady(ctx context.Context, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for !n.Ready() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-n.ended:
+			return fmt.Errorf("the config channel ended before its first document: %w", err)
+		case <-deadline.C:
+			return fmt.Errorf("no config document within %s", timeout)
+		case <-tick.C:
+		}
+	}
+	return nil
+}
+
+// NodeID returns this node's control-plane identifier.
+func (n *Node) NodeID() string { return n.nodeID }
+
+// Ready reports whether at least one config document has been adopted.
+func (n *Node) Ready() bool { return n.readyFn() }
+
+// Revision returns the latest adopted config revision (state.NoRevision before
+// the first document).
+func (n *Node) Revision() int64 { return n.revFn() }
+
+// Grants returns a copy of the latest adopted organization grants.
+func (n *Node) Grants() []ConfigGrant {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.grants)
+}
+
+// Status queries the live overlay node for its addresses, peer paths, and relay state.
+func (n *Node) Status(ctx context.Context) (Report, error) { return n.statusFn(ctx) }
+
+// DialInOrg opens a TCP connection to dst pinned to this node's own overlay
+// address in dst's organization.
+func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	return n.dialFn(ctx, dst)
+}
+
+// Ended receives an error if the config channel ends unexpectedly while the
+// node is running (for example, credential revocation).
+func (n *Node) Ended() <-chan error { return n.ended }
+
+// Close stops background loops and shuts down the embedded overlay engine.
+// Calling Close multiple times is safe.
+func (n *Node) Close() {
+	n.closeOnce.Do(func() {
+		if n.closeFn != nil {
+			n.closeFn()
+		}
+	})
+}
+
+func heartbeat(node *tsnode.Node, logf func(string, ...any)) func(context.Context) (report.Status, error) {
+	return func(ctx context.Context) (report.Status, error) {
+		seen, err := node.Status(ctx)
+		if err != nil {
+			return report.Status{}, err
+		}
+		if seen.ObservationsErr != nil {
+			logf("embedded: network observations incomplete: %v", seen.ObservationsErr)
+		}
+		addresses := make([]string, 0, len(seen.Addresses))
+		for _, a := range seen.Addresses {
+			addresses = append(addresses, a.String())
+		}
+		return report.Status{
+			NetworkReportVersion: 1,
+			PeerPaths:            seen.PeerPaths,
+			LocalAddresses:       seen.LocalAddresses,
+			HomeDERP:             seen.HomeDERP,
+			Endpoint:             seen.Endpoint,
+			Relayed:              seen.Relayed,
+			Addresses:            addresses,
+		}, nil
+	}
+}

@@ -129,6 +129,9 @@ type Deps struct {
 // revocations and allowlists, and a node that kept serving while its lifeline
 // was being refused would be a node nobody could revoke.
 func Run(ctx context.Context, opts Options, deps Deps) error {
+	if err := forward.CheckAllowed(opts.Forward); err != nil {
+		return err
+	}
 	logf := deps.Log
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -199,20 +202,21 @@ func door(store *state.Store, opts Options) (enroll.Env, state.Node, bool, error
 		return enroll.Env{}, state.Node{}, false, err
 	}
 
+	name := opts.Product.Resolve().Name
 	enrollment, err := store.LoadEnrollment()
 	switch {
 	case state.IsNoEnrollment(err):
-		return enroll.Env{}, state.Node{}, false, exitcodes.Wrap(exitcodes.Usage, errors.New(
-			"not enrolled — run `6net join` first",
+		return enroll.Env{}, state.Node{}, false, exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+			"not enrolled — run `%s join` first", name,
 		))
 	case err != nil:
 		return enroll.Env{}, state.Node{}, false, err
 	}
 
-	if err := unexpired(enrollment); err != nil {
+	if err := unexpired(enrollment, name); err != nil {
 		return enroll.Env{}, state.Node{}, false, err
 	}
-	if err := gatewayPlaced(enrollment); err != nil {
+	if err := gatewayPlaced(enrollment, name); err != nil {
 		return enroll.Env{}, state.Node{}, false, err
 	}
 
@@ -229,19 +233,19 @@ func door(store *state.Store, opts Options) (enroll.Env, state.Node, bool, error
 // value that is not one is material this binary does not understand, and
 // joining on it would spend a nonce to reach the same refusal without the
 // sentence that says what to do.
-func unexpired(e state.Enrollment) error {
+func unexpired(e state.Enrollment, name string) error {
 	expires, err := time.Parse(time.RFC3339, e.ExpiresAt)
 	if err != nil {
 		return exitcodes.Wrap(exitcodes.MaterialExpired, fmt.Errorf(
 			"the stored enrollment expires at %q, which is not a time this connector can read — "+
-				"run `6net join` again", e.ExpiresAt,
+				"run `%s join` again", e.ExpiresAt, name,
 		))
 	}
 
 	if time.Now().After(expires) {
 		return exitcodes.Wrap(exitcodes.MaterialExpired, fmt.Errorf(
-			"this enrollment expired at %s — run `6net join` again",
-			expires.Format(time.RFC3339),
+			"this enrollment expired at %s — run `%s join` again",
+			expires.Format(time.RFC3339), name,
 		))
 	}
 	return nil
@@ -255,12 +259,12 @@ func unexpired(e state.Enrollment) error {
 // organization that has no placed gateway, so this is defensive — but it is the
 // difference between a sentence naming what an admin has to do and a node that
 // joins, finds nowhere to go, and times out without a reason.
-func gatewayPlaced(e state.Enrollment) error {
+func gatewayPlaced(e state.Enrollment, name string) error {
 	if e.GatewayAddr != "" && e.GatewayPort != 0 && e.GatewayCA != "" {
 		return nil
 	}
-	return exitcodes.Wrap(exitcodes.Usage, errors.New(
+	return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
 		"no gateway is placed in this organization — an admin must place one, then run "+
-			"`6net join` again",
+			"`%s join` again", name,
 	))
 }
