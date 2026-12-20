@@ -8,7 +8,9 @@ defmodule Sixnet.Subjects.Subject do
   place a node and to stop placing it: an id the client chose, the kind, the
   network, a label to build the node's name from, and when the client removed
   it. A computer also carries the runner it is placed on, and is live until the
-  client removes it.
+  client removes it. One dedicated to a job says so in its `purpose`, which is
+  fixed when it is made; `site_runtime` is the only one
+  (`Sixnet.Overlay.ComputerNodes.site_runtime/1`).
 
   A machine, a runtime or a computer belongs to one network. A person belongs to none
   here; the networks a person is in are their `Sixnet.Subjects.Membership`s.
@@ -21,6 +23,7 @@ defmodule Sixnet.Subjects.Subject do
   alias Sixnet.Overlay.Network
 
   @kinds ~w(machine user runtime computer)
+  @purposes ~w(site_runtime)
 
   @primary_key {:id, Ecto.UUID, autogenerate: false}
 
@@ -33,6 +36,8 @@ defmodule Sixnet.Subjects.Subject do
     field :computer_id, Ecto.UUID
     # On a computer: the id of the runner it is placed on, once placed.
     field :runner, :string
+    # On a computer: what it is dedicated to, or nil.
+    field :purpose, :string
     # The client that pushed it. Nil for subjects the service made itself.
     field :tenant_id, :binary_id
 
@@ -55,12 +60,21 @@ defmodule Sixnet.Subjects.Subject do
       :removed_at,
       :computer_id,
       :runner,
+      :purpose,
       :tenant_id
     ])
     |> validate_required([:id, :kind])
     |> validate_inclusion(:kind, @kinds)
+    |> validate_inclusion(:purpose, @purposes)
+    |> validate_purpose()
     |> validate_network()
     |> foreign_key_constraint(:organization_id)
+  end
+
+  defp validate_purpose(changeset) do
+    if get_field(changeset, :purpose) && get_field(changeset, :kind) != "computer",
+      do: add_error(changeset, :purpose, "is a computer's alone"),
+      else: changeset
   end
 
   defp validate_network(changeset) do

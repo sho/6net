@@ -93,6 +93,9 @@ defmodule SixnetWeb.Router do
         PolicyController,
         :lease_request
 
+    put "/networks/:network_id/site-runtime", PolicyController, :place_site_runtime
+    get "/networks/:network_id/site-runtime", PolicyController, :show_site_runtime
+
     get "/networks/:network_id/reach", PolicyController, :list_reach
     post "/networks/:network_id/reach", PolicyController, :grant_reach
     get "/networks/:network_id/reach/:reach_id", PolicyController, :show_reach

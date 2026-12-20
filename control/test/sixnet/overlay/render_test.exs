@@ -875,7 +875,7 @@ defmodule Sixnet.Overlay.RenderTest do
     end
 
     test "a relay whose own grant was deactivated is no egress", context do
-      # `edge/3` drops an endpoint whose grant is inactive, because there is no
+      # `edge/4` drops an endpoint whose grant is inactive, because there is no
       # address left to render. The config answers the same way rather than
       # naming an address nobody holds.
       grants = [
@@ -1047,7 +1047,7 @@ defmodule Sixnet.Overlay.RenderTest do
     end
 
     test "a service whose host's grant was deactivated is gone from the directory", context do
-      # `edge/3` drops an endpoint whose grant is inactive because there is no
+      # `edge/4` drops an endpoint whose grant is inactive because there is no
       # address left to render the path from, and there is none to render the
       # service's `address` from either.
       grants = [
@@ -1090,11 +1090,11 @@ defmodule Sixnet.Overlay.RenderTest do
     end
   end
 
-  describe "config_for/6 — a runner's door is the one forwardable listener" do
+  describe "config_for/6 — forwardable listeners" do
     # T-642 D3 N-4 and T23 (X5, Z2): the host's connector forwards only a kind
     # the server declared for its node and marked forwardable. The mark is on
-    # the `vmrunner` entry of the node's own `services`, written only where it
-    # is true, and never on the gateway's `leasable`.
+    # the `vmrunner` or `site_runtime` entry of the node's own `services`,
+    # written only where it is true, and never on the gateway's `leasable`.
     setup do
       platform = org("platform", 1)
 
@@ -1162,8 +1162,22 @@ defmodule Sixnet.Overlay.RenderTest do
       refute Map.has_key?(door, "forwardable")
     end
 
+    test "a Sites computer's is marked the same, and leased by its gateway", context do
+      sites = %{context.door | kind: :site_runtime, port: 7471}
+      [gateway_platform, _door] = context.services
+      context = %{context | services: [gateway_platform, sites]}
+
+      assert [%{"kind" => "site_runtime", "port" => 7471, "forwardable" => true}] =
+               render(context, context.runner)["services"]
+
+      assert [%{"kind" => "site_runtime", "port" => 7471} = leased] =
+               render(context, context.gateway)["leasable"]
+
+      refute Map.has_key?(leased, "forwardable")
+    end
+
     test "no other kind carries the key at all", context do
-      others = NodeService.kinds() -- [:vmrunner]
+      others = NodeService.kinds() -- [:vmrunner, :site_runtime]
       platform = org("platform", 1)
 
       services =
@@ -1177,6 +1191,79 @@ defmodule Sixnet.Overlay.RenderTest do
 
       assert Enum.map(rendered["services"], & &1["kind"]) == Enum.map(others, &to_string/1)
       refute Enum.any?(rendered["services"], &Map.has_key?(&1, "forwardable"))
+    end
+  end
+
+  describe "a path to a Sites computer" do
+    setup do
+      acme = org("acme", 1)
+      beta = org("beta", 2)
+      [gateway, former, guest] = [node("gateway", "1"), node("former", "2"), node("guest", "3")]
+      sites = service("sites", guest, acme, :site_runtime, 7471)
+
+      %{
+        gateway: gateway,
+        former: former,
+        sites: sites,
+        nodes: [gateway, former, guest],
+        grants: [
+          grant(gateway, acme, 1, "gateway"),
+          grant(former, acme, 2, "former"),
+          grant(former, beta, 2, "former"),
+          grant(guest, acme, 3, "guest")
+        ],
+        # `former` is a gateway still, of another organization.
+        services: [
+          service("acme-gateway", gateway, acme, :gateway, 443),
+          service("beta-gateway", former, beta, :gateway, 443),
+          sites
+        ]
+      }
+    end
+
+    # What the filters and the holder's own directory make of one path.
+    defp drawn(context, holder, path) do
+      filters =
+        Render.filters_for(%{
+          grants: context.grants,
+          services: context.services,
+          reach_grants: [path],
+          now: @now
+        })
+
+      config =
+        Render.config_for(
+          holder,
+          context.grants,
+          context.services,
+          [path],
+          nil,
+          config_opts(%{nodes: context.nodes})
+        )
+
+      {Enum.map(filters, & &1["ports"]), Enum.map(config["leasable"], & &1["port"])}
+    end
+
+    test "is drawn for its organization's gateway", context do
+      assert drawn(context, context.gateway, reach(context.gateway, context.sites)) ==
+               {[[7471]], [7471]}
+    end
+
+    test "is not drawn for a node that is the gateway of another organization only", context do
+      assert drawn(context, context.former, reach(context.former, context.sites)) == {[], []}
+    end
+
+    test "is not drawn on any basis but the platform's own", context do
+      allowed =
+        reach(context.gateway, context.sites, %{basis: :explicit, expires_at: @expires_at})
+
+      assert drawn(context, context.gateway, allowed) == {[], []}
+    end
+
+    test "is not drawn while the organization has no gateway", context do
+      context = %{context | services: [context.sites]}
+
+      assert drawn(context, context.gateway, reach(context.gateway, context.sites)) == {[], []}
     end
   end
 

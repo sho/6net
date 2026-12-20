@@ -95,4 +95,5 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
   defp service_kind("ssh"), do: :ssh
   defp service_kind("desk"), do: :desk
   defp service_kind("vmrunner"), do: :vmrunner
+  defp service_kind("site_runtime"), do: :site_runtime
 end

@@ -187,7 +187,9 @@ defmodule Sixnet.Api do
 
   @doc """
   Creates a machine, runtime or computer in a network, or changes its label.
-  Its kind and its network never change.
+  Its kind and its network never change. A computer may name its `purpose`,
+  `site_runtime` for the one that runs the network's Sites, which never changes
+  either: `{:error, :purpose_fixed}`.
   """
   @spec put_subject(Tenant.t(), term(), term(), map()) :: {:ok, Subject.t()} | error()
   def put_subject(%Tenant{} = tenant, network_id, id, attrs) do
@@ -201,6 +203,7 @@ defmodule Sixnet.Api do
         organization_id: network.id,
         computer_id: attrs["computer_id"],
         runner: attrs["runner"],
+        purpose: attrs["purpose"],
         tenant_id: tenant.id
       })
     end

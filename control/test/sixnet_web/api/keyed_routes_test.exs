@@ -33,6 +33,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     to = machine_node!(credential, network)
     service = service!(credential, network, to, 8080)
     exit = service!(credential, network, to, 8443, "egress")
+    site_computer!(credential, network)
 
     %{"id" => reach} =
       call!(credential, :post, "/networks/#{network}/reach", 201, %{
@@ -94,6 +95,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:put, "/networks/:network_id/nodes/:node_id/services/:port"} => {%{kind: "api"}, 200, 200},
       {:put, "/networks/:network_id/services/:service_id/approval"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/services/:service_id"} => {%{}, 200, 200},
+      {:put, "/networks/:network_id/site-runtime"} => {%{}, 200, 200},
       {:post, "/networks/:network_id/reach"} => {grant, 201, 200},
       {:delete, "/networks/:network_id/reach/:reach_id"} => {%{}, 200, 200},
       {:put, "/networks/:network_id/reach/:reach_id/expiry"} => {%{}, 200, 200},

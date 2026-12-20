@@ -55,6 +55,11 @@ config :sixnet, Sixnet.Overlay.Head,
   user_id: "1",
   plug: {Req.Test, Sixnet.Overlay.Head.Client}
 
+# One runner, for the tests that place a computer. Nothing runs on its node.
+config :sixnet, Sixnet.Overlay.ComputerRunners,
+  runners: ~s([{"id": "test-runner", "node_id": "00000000-0000-7000-8000-000000000001"}]),
+  retired: ""
+
 config :sixnet, Sixnet.Overlay.DerpMetricsWorker,
   token: "test-derp-operations-token",
   plug: {Req.Test, Sixnet.Overlay.DerpMetricsWorker}

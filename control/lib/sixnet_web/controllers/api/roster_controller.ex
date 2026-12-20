@@ -101,6 +101,7 @@ defmodule SixnetWeb.Api.RosterController do
       network_id: subject.organization_id,
       computer_id: subject.computer_id,
       runner: subject.runner,
+      purpose: subject.purpose,
       removed_at: subject.removed_at
     }
   end
