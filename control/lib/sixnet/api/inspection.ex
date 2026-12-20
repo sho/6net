@@ -17,9 +17,11 @@ defmodule Sixnet.Api.Inspection do
 
   @doc """
   The documents the head and the node were last given, or those numbered
-  `revision`. Only for the tenant's own node: the gateway's name every network
-  it is in. Where the device is another tenant's too, only what is in this
-  tenant's networks (`Sixnet.Overlay.TenantView`).
+  `revision`. Only for a node the tenant has now: the gateway's name every
+  network it is in, and one the tenant has let go of goes on being given more for
+  as long as another tenant has it, so it is `{:error, :not_found}` from then on.
+  Where the device is another tenant's too, only what is in this tenant's
+  networks (`Sixnet.Overlay.TenantView`).
   """
   @spec world(Tenant.t(), term(), term(), String.t() | nil) :: {:ok, map()} | error()
   def world(tenant, network_id, node_id, revision) do

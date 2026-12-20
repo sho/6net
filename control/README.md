@@ -189,14 +189,14 @@ Who reaches what, under `/api/v1/networks/:id`:
 
 | Call | What it does |
 |---|---|
-| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first. Optional: `desk_machine_id`, `rekind` and `approve`, for [a Desk's door](#a-desks-door) |
+| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first. 409 `node_not_active` for a node the tenant has let go of. Optional: `desk_machine_id`, `rekind` and `approve`, for [a Desk's door](#a-desks-door) |
 | `GET /services`, `GET /services/:service_id` | Reads them, removed ones included. Filters: `kind`, `state`, `node_id`, `desk_machine_id` |
 | `PUT /services/:service_id/approval` | Approves one |
 | `DELETE /services/:service_id` | Removes one, with every path to it |
 | `GET /services/:service_id/lease-request` | What to ask the gateway with for one connection to an approved service: send `{"node_service_id": ...}` to `url` with `bearer` within a minute, from the host that will dial |
 | `PUT /site-runtime` | Places the service of the network's [Sites computer](#a-networks-sites-computer), approved, for the gateway alone |
 | `GET /site-runtime` | Reads it, while a connection may be made to it |
-| `POST /reach` | Opens a path from `node_id` to `service_id` until `expires_at`, which is required unless the path is [an operator's](#an-operators-path). 201 when that opened or extended it, 200 when a live path already lasts as long |
+| `POST /reach` | Opens a path from `node_id` to `service_id` until `expires_at`, which is required unless the path is [an operator's](#an-operators-path). 201 when that opened or extended it, 200 when a live path already lasts as long. 409 `node_not_active` for a node the tenant has let go of |
 | `GET /reach`, `GET /reach/:reach_id` | Reads paths, ended ones included. Filters: `status`, `basis`, `basis_ref`, `service_id`, `from_node_id`, `node_id` (either end) |
 | `DELETE /reach/:reach_id` | Revokes one. The gateway's own paths (`platform_default`) cannot be ended |
 | `PUT /reach/:reach_id/expiry` | Ends one now, recorded as expired and not as revoked |
@@ -219,7 +219,7 @@ How a network is doing, under the same path:
 |---|---|
 | `GET /map` | The nodes and the connections policy permits |
 | `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not |
-| `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only |
+| `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only: 404 once it has let the node go |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
@@ -345,6 +345,13 @@ lost, send the same call again. Otherwise the answer is an `error`:
 Each tenant sees the device as its own, with its own owner and name for it, and
 nothing that says another has it. That covers every call above, `world`
 included.
+
+A tenant that has let the device go is answered the same whether or not another
+still has it, and the same as for any node it revoked. What the node was can
+still be read: `GET /nodes/:node_id`, the timeline, and its services and paths,
+which have ended. What it is now is 404: `GET /networks/:id/nodes/:node_id` and
+its `world`. Declaring a service on it or opening a path from it is 409
+`node_not_active`.
 
 Revoking the device, removing its person or machine, or ending their last
 membership takes it out of that tenant's networks only. When no tenant has it

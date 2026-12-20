@@ -5,6 +5,9 @@ defmodule Sixnet.Api.Policy do
   found and what the actor means.
 
   A call that asks for what is already so answers it and records nothing.
+
+  A node the tenant has let go of is found and refused, as `:node_not_active`:
+  it has no address in the tenant's networks, whoever else still has it.
   """
 
   alias Sixnet.Actor
@@ -64,7 +67,7 @@ defmodule Sixnet.Api.Policy do
           {:ok, map()} | error()
   def put_service(tenant, actor, network_id, node_id, port, attrs) do
     with {:ok, network} <- Lookup.network(tenant, network_id),
-         {:ok, node} <- Lookup.node(tenant, network, node_id),
+         {:ok, node} <- Lookup.past_node(tenant, network, node_id),
          {:ok, port} <- port(port),
          {:ok, kind} <- kind(attrs["kind"]),
          {:ok, destination} <- destination(kind, attrs["destination"]),
@@ -241,7 +244,7 @@ defmodule Sixnet.Api.Policy do
           {:ok, {:opened | :exists, map()}} | error()
   def grant_reach(tenant, actor, network_id, attrs) do
     with {:ok, network} <- Lookup.network(tenant, network_id),
-         {:ok, node} <- Lookup.node(tenant, network, attrs["node_id"]),
+         {:ok, node} <- Lookup.past_node(tenant, network, attrs["node_id"]),
          {:ok, service_id} <- Lookup.uuid(attrs["service_id"]),
          {:ok, basis} <- basis(attrs),
          {:ok, {outcome, path}} <-
