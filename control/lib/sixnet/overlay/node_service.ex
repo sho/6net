@@ -19,9 +19,10 @@ defmodule Sixnet.Overlay.NodeService do
       from that person's other machines (`same_owner` paths), as `ssh` is.
       What the phone app dials.
     * `vmrunner` — a computer runner's door, on its host's node (T-642 D3,
-      X5). Only the server declares it, on a configured runner's node in the
-      platform organization (`Sixnet.Overlay.RunnerDoorWorker`);
-      only the platform's gateway reaches it.
+      X5). In the platform organization the server declares it, on a configured
+      runner's node (`Sixnet.Overlay.RunnerDoorWorker`). In a tenant's network
+      the tenant's own server advertises it in its heartbeat and the tenant
+      approves it. Only the organization's gateway reaches it.
     * `site_runtime` — the organization's dedicated Sites computer. Only the
       server places it (`Sixnet.Overlay.Services.place_site_runtime/2`), on
       port 7471, and only the organization's gateway reaches it.

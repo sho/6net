@@ -29,11 +29,11 @@ defmodule Sixnet.Overlay.ReachGrants do
   a repair is `mix ledger.rebuild --ledger overlay_reach_grants`, never an
   `UPDATE`.
 
-  ## A Sites computer is the gateway's alone
+  ## A Sites computer and a runner's door are the gateway's alone
 
-  A path to a `site_runtime` service is the platform's own, `platform_default`,
-  from the gateway of the service's organization. Every entry point here refuses
-  any other with `{:error, :gateway_only}`.
+  A path to a `site_runtime` or `vmrunner` service is the platform's own,
+  `platform_default`, from the gateway of the service's organization. Every
+  entry point here refuses any other with `{:error, :gateway_only}`.
 
   ## Whose organization
 
@@ -58,6 +58,15 @@ defmodule Sixnet.Overlay.ReachGrants do
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
+
+  @gateway_only_kinds [:site_runtime, :vmrunner]
+
+  @doc """
+  The kinds only the gateway of their own organization reaches. The renderer
+  asks it again of every path (`Sixnet.Overlay.Render`).
+  """
+  @spec gateway_only_kinds() :: [atom()]
+  def gateway_only_kinds, do: @gateway_only_kinds
 
   @doc """
   Opens a path from a node to a declared service.
@@ -575,18 +584,20 @@ defmodule Sixnet.Overlay.ReachGrants do
   end
 
   defp permitted_source(
-         %NodeService{kind: :site_runtime, organization_id: org_id},
+         %NodeService{kind: kind, organization_id: org_id},
          grantee_node_id,
          %{"basis" => "platform_default"}
-       ) do
+       )
+       when kind in @gateway_only_kinds do
     case Grants.gateway_service(org_id) do
       %NodeService{node_id: ^grantee_node_id} -> :ok
       _another_or_none -> {:error, :gateway_only}
     end
   end
 
-  defp permitted_source(%NodeService{kind: :site_runtime}, _grantee_node_id, _basis_fields),
-    do: {:error, :gateway_only}
+  defp permitted_source(%NodeService{kind: kind}, _grantee_node_id, _basis_fields)
+       when kind in @gateway_only_kinds,
+       do: {:error, :gateway_only}
 
   defp permitted_source(%NodeService{}, _grantee_node_id, _basis_fields), do: :ok
 
@@ -594,7 +605,7 @@ defmodule Sixnet.Overlay.ReachGrants do
     case Repo.get(NodeService, service_id) do
       nil -> {:error, :unknown_service}
       %NodeService{status: :removed} -> {:error, :service_removed}
-      %NodeService{kind: :site_runtime} -> {:error, :gateway_only}
+      %NodeService{kind: kind} when kind in @gateway_only_kinds -> {:error, :gateway_only}
       %NodeService{} = service -> {:ok, service}
     end
   end

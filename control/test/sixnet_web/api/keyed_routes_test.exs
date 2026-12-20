@@ -19,8 +19,12 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
+  # Checking a credential changes nothing and takes no key, so that nothing
+  # about the credential is kept: `SixnetWeb.Api.NodeLookupTest`'s.
+  @unkeyed "/nodes/:node_id/verify-credential"
+
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
-              verb != :get,
+              verb != :get and path != @unkeyed,
               do: {verb, path}
 
   setup do
@@ -97,6 +101,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
         {%{machine_id: ctx.computer_machine}, 201, 201},
       {:delete, "/networks/:network_id/computers/:computer_id/nodes"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/nodes/:node_id"} => {%{}, 200, 200},
+      {:delete, "/nodes/:node_id"} => {%{reason: "stolen"}, 200, 200},
       {:put, "/networks/:network_id/nodes/:node_id/services/:port"} => {%{kind: "api"}, 200, 200},
       {:put, "/networks/:network_id/services/:service_id/approval"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/services/:service_id"} => {%{}, 200, 200},
@@ -156,7 +161,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       route = unquote(Macro.escape(route))
       {body, _status, _again} = ctx |> calls() |> Map.fetch!(route)
 
-      # Somebody else's network or person. Every route names one or the other.
+      # Somebody else's network, person or node. Every route names one of them.
       stranger = credential!()
       headers = Map.put(acting(ctx.ids["person_id"]), "idempotency-key", "one")
       {verb, path} = route
@@ -167,16 +172,18 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     end
   end
 
-  test "a keyed revocation revokes the node", ctx do
-    route = {:delete, "/networks/:network_id/nodes/:node_id"}
+  for path <- ["/networks/:network_id/nodes/:node_id", "/nodes/:node_id"] do
+    test "a keyed DELETE #{path} revokes the node", ctx do
+      route = {:delete, unquote(path)}
 
-    for replayed <- [false, true] do
-      conn = send_keyed(ctx, route, %{reason: "stolen"}, "revoke")
-      assert %{"status" => "revoked"} = json_response(conn, 200)
-      assert replayed?(conn) == replayed
+      for replayed <- [false, true] do
+        conn = send_keyed(ctx, route, %{reason: "stolen"}, "revoke")
+        assert %{"status" => "revoked"} = json_response(conn, 200)
+        assert replayed?(conn) == replayed
+      end
+
+      assert Repo.get!(Node, ctx.from).status == :revoked
     end
-
-    assert Repo.get!(Node, ctx.from).status == :revoked
   end
 
   test "a closed network is reopened under a key, and closed again", ctx do

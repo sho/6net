@@ -846,6 +846,136 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     assert length(addresses(ctx.one, ctx.laptop)) == 2
   end
 
+  describe "a device both have, by its own id:" do
+    setup ctx do
+      attach!(ctx)
+      body = %{version: "1.0.0", capver: 1, home_derp: "900"}
+      assert {204, nil} = as_device(ctx.laptop, :post, "/overlay/self/presence", body)
+      :ok
+    end
+
+    defp ask(tenant, method, path, status, body \\ %{}),
+      do: call!(tenant.credential, method, path, status, body)
+
+    defp verify(tenant, laptop, status) do
+      path = "/nodes/#{laptop.id}/verify-credential"
+      ask(tenant, :post, path, status, %{credential: laptop.credential})
+    end
+
+    test "each reads it, and checks its credential, as its own alone", ctx do
+      for {tenant, other} <- both_ways(ctx) do
+        node = ask(tenant, :get, "/nodes/#{ctx.laptop.id}", 200)
+        assert %{"status" => "active", "owner" => %{"kind" => "user", "id" => owner}} = node
+        assert owner == tenant.person
+        assert node["network_ids"] == Enum.sort(tenant.networks)
+        assert node["presence"]["connector_version"] == "1.0.0"
+
+        verified = verify(tenant, ctx.laptop, 200)
+        same = ~w(name owner network_ids control_closed)
+        assert Map.take(verified, same) == Map.take(node, same)
+
+        for answer <- [
+              node,
+              verified,
+              read(tenant, "/nodes"),
+              read(tenant, "/timeline?limit=200")
+            ],
+            do: refute_leaks(answer, marks(other))
+      end
+    end
+
+    test "closed to one is not closed to the other, nor the other way", ctx do
+      for network <- ctx.one.networks,
+          do: ask(ctx.one, :put, "/networks/#{network}/closure", 200)
+
+      for {tenant, closed} <- [{ctx.one, true}, {ctx.two, false}] do
+        assert ask(tenant, :get, "/nodes/#{ctx.laptop.id}", 200)["control_closed"] == closed
+        assert verify(tenant, ctx.laptop, 200)["control_closed"] == closed
+      end
+
+      # It is still served, for the one that is open.
+      refute Overlay.node_control_closed?(Repo.get!(Node, ctx.laptop.id))
+    end
+
+    test "an address of it is found by the tenant whose network it is in", ctx do
+      for {tenant, other} <- both_ways(ctx), address <- addresses(tenant, ctx.laptop) do
+        path = "/resolve?" <> URI.encode_query(address: address)
+        found = ask(tenant, :get, path, 200)
+        assert found["node_id"] == ctx.laptop.id
+        assert found["network_id"] in tenant.networks
+        refute_leaks(found, marks(other))
+        assert ask(other, :get, path, 404) == %{"error" => "not_found"}
+      end
+    end
+
+    test "each has its own enrolment of it", ctx do
+      path = "/enrollments/#{ctx.laptop.material["enrollment_id"]}"
+      assert %{"node_id" => node, "status" => "exchanged"} = ask(ctx.one, :get, path, 200)
+      assert node == ctx.laptop.id
+      ask(ctx.two, :get, path, 404)
+    end
+
+    test "a beat is in both feeds, each with its own networks", ctx do
+      cursor = fn tenant ->
+        Stream.iterate(0, &ask(tenant, :get, "/events?limit=500&after=#{&1}", 200)["cursor"])
+        |> Enum.at(3)
+      end
+
+      before = Map.new([ctx.one, ctx.two], &{&1.id, cursor.(&1)})
+      body = %{version: "1.0.1", capver: 1}
+      assert {204, nil} = as_device(ctx.laptop, :post, "/overlay/self/presence", body)
+
+      for tenant <- [ctx.one, ctx.two] do
+        %{"events" => events} = ask(tenant, :get, "/events?after=#{before[tenant.id]}", 200)
+        assert Enum.all?(events, &(&1["resource"] == "presence"))
+        assert Enum.sort(Enum.map(events, & &1["network_id"])) == Enum.sort(tenant.networks)
+      end
+    end
+
+    test "letting it go is one tenant's alone, and tells it nothing of the other", ctx do
+      path = "/nodes/#{ctx.laptop.id}"
+      before = addresses(ctx.one, ctx.laptop)
+
+      for _twice <- 1..2 do
+        assert %{"status" => "revoked"} = answer = ask(ctx.two, :delete, path, 200)
+        refute_leaks(answer, marks(ctx.one))
+        run_jobs()
+        assert live_claims(ctx.laptop) == [ctx.one.id]
+        assert status(ctx.laptop) == :active
+        assert addresses(ctx.one, ctx.laptop) == before
+        assert addresses(ctx.two, ctx.laptop) == []
+      end
+
+      # It goes on reporting, for the tenant that still has it.
+      body = %{version: "1.0.2", capver: 1}
+      assert {204, nil} = as_device(ctx.laptop, :post, "/overlay/self/presence", body)
+      assert %{"status" => "active"} = ask(ctx.one, :get, path, 200)
+      assert %{"ok" => true} = verify(ctx.one, ctx.laptop, 200)
+
+      told = fn ->
+        for address <- before do
+          query = URI.encode_query(address: address)
+          ask(ctx.two, :get, "/resolve?" <> query, 404)
+        end
+
+        {ask(ctx.two, :get, path, 200), verify(ctx.two, ctx.laptop, 401),
+         ask(ctx.two, :delete, path, 200)}
+      end
+
+      while_another_has_it = told.()
+
+      assert {%{"status" => "revoked", "network_ids" => [], "presence" => nil}, refused, _again} =
+               while_another_has_it
+
+      assert refused == %{"error" => "invalid_credential"}
+
+      # Gone altogether, it answers no differently.
+      ask(ctx.one, :delete, path, 200)
+      assert status(ctx.laptop) == :revoked
+      assert told.() == while_another_has_it
+    end
+  end
+
   describe "a tenant that let the device go" do
     test "can have it again, with a new enrolment and not the old one", ctx do
       old = attach!(ctx)

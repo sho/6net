@@ -114,6 +114,7 @@ defmodule SixnetWeb.Router do
     put "/networks/:network_id/reach/:reach_id/expiry", PolicyController, :expire_reach
 
     get "/networks/:network_id/refusals", PolicyController, :list_refusals
+    get "/networks/:network_id/refusals/:refusal_id", PolicyController, :show_refusal
     post "/networks/:network_id/refusals/:refusal_id/allow", PolicyController, :allow_refusal
     put "/networks/:network_id/refusals/:refusal_id/mute", PolicyController, :mute_refusal
     delete "/networks/:network_id/refusals/:refusal_id/mute", PolicyController, :unmute_refusal
@@ -128,8 +129,29 @@ defmodule SixnetWeb.Router do
     get "/networks/:network_id/map", InspectionController, :map
     get "/networks/:network_id/health", InspectionController, :health
     get "/networks/:network_id/traffic", InspectionController, :traffic
+    get "/networks/:network_id/timeline", InspectionController, :timeline
     get "/networks/:network_id/check", InspectionController, :check
 
+    get "/nodes/:node_id", NodeController, :show
+    delete "/nodes/:node_id", NodeController, :release
+    # It is sent a node's credential.
+    post "/nodes/:node_id/verify-credential", NodeController, :verify_credential, log: false
+    get "/enrollments/:enrollment_id", NodeController, :show_enrollment
+    get "/resolve", NodeController, :resolve
+
     get "/events", EventsController, :index
+  end
+
+  # One response that goes on until the caller leaves, so it is asked for as
+  # the event stream it is.
+  pipeline :tenant_stream do
+    plug :accepts, ["event-stream", "json"]
+    plug SixnetWeb.Plugs.TenantAuth
+  end
+
+  scope "/api/v1", SixnetWeb.Api do
+    pipe_through :tenant_stream
+
+    get "/networks/:network_id/traffic/live", LiveTrafficController, :stream
   end
 end

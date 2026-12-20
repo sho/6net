@@ -17,6 +17,7 @@ defmodule SixnetWeb.Api.RosterController do
     ]
 
   alias Sixnet.Api
+  alias Sixnet.Api.Nodes
 
   def put_network(conn, %{"network_id" => id} = params) do
     case Api.put_network(conn.assigns.tenant, id, params) do
@@ -102,7 +103,7 @@ defmodule SixnetWeb.Api.RosterController do
   end
 
   def list_nodes(conn, %{"network_id" => network_id}) do
-    answer(Api.list_nodes(conn.assigns.tenant, network_id), &%{nodes: &1})
+    answer(Nodes.list(conn.assigns.tenant, network_id), &%{nodes: &1})
   end
 
   def revoke_node(conn, %{"network_id" => network_id, "node_id" => id} = params) do
@@ -116,7 +117,8 @@ defmodule SixnetWeb.Api.RosterController do
       name: network.name,
       slug: network.slug,
       prefix: network.overlay_prefix && to_string(network.overlay_prefix),
-      closed_at: network.closed_at
+      closed_at: network.closed_at,
+      gateway: Api.gateway(network)
     }
   end
 

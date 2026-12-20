@@ -673,13 +673,18 @@ defmodule Sixnet.Overlay.Inspection do
 
   Under a node filter, `org_egress_events` is excluded: its subject is the
   organization, not a node.
+
+  `opts[:platform_nodes]` set to false leaves out the platform's own nodes'
+  ledger, which says what its operators did to them and not what happened here.
+  Their addresses, services and paths in this organization stay.
   """
   @spec timeline(Network.ref(), keyword()) :: [map()]
   def timeline(%{id: _} = org, opts \\ []) do
     q_opts = %{
       limit: Keyword.get(opts, :limit, @default_timeline_limit),
       before: Keyword.get(opts, :before),
-      node: Keyword.get(opts, :node)
+      node: Keyword.get(opts, :node),
+      platform_nodes: Keyword.get(opts, :platform_nodes, true)
     }
 
     [
@@ -735,7 +740,7 @@ defmodule Sixnet.Overlay.Inspection do
 
     events =
       base
-      |> told_to(org.id)
+      |> told_to(org.id, q_opts.platform_nodes)
       |> scope_recent(q_opts)
       |> Repo.all()
 
@@ -875,8 +880,9 @@ defmodule Sixnet.Overlay.Inspection do
 
   # A node's stream is every tenant's that has had it. One tenant is told what
   # happened while it had the node, and nothing of another's claim. The
-  # platform's own nodes are everyone's to see.
-  defp told_to(events, org_id) do
+  # platform's own nodes are everyone's to see, unless the caller leaves them
+  # out.
+  defp told_to(events, org_id, platform_nodes?) do
     tenant_id = NodeClaims.tenant_of(org_id)
     platform = Network.platform_id()
 
@@ -887,7 +893,7 @@ defmodule Sixnet.Overlay.Inspection do
         where: claim.node_id == parent_as(:event).node_id,
         where:
           fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id)) or
-            machine.organization_id == ^platform,
+            (^platform_nodes? and machine.organization_id == ^platform),
         where: parent_as(:event).occurred_at >= claim.claimed_at,
         where: is_nil(claim.ended_at) or parent_as(:event).occurred_at <= claim.ended_at
       )
@@ -1030,6 +1036,13 @@ defmodule Sixnet.Overlay.Inspection do
   defp service_map(%NodeService{} = service) do
     %{id: service.id, kind: service.kind, port: service.port, state: service.status}
   end
+
+  @doc """
+  The owner of one node, as a list of machines shows it. Of the node as
+  `Sixnet.Overlay.NodeClaims` gave it, so it is that tenant's owner.
+  """
+  @spec owner(Node.t()) :: %{kind: atom(), id: Ecto.UUID.t() | nil, name: String.t() | nil}
+  def owner(%Node{id: id} = node), do: [node] |> owners_by_node() |> Map.fetch!(id)
 
   # One owner map per node id, resolving the three ownerships in three batched
   # reads rather than one per node.

@@ -25,8 +25,9 @@ defmodule Sixnet.Overlay.RunnerDoorWorker do
 
   A deploy with `COMPUTER_RUNNERS` unset, or an old container in a rolling
   deploy, would otherwise cut off a live runner: a removal withdraws every path
-  to the service with it. A `vmrunner` service on a node no configured runner
-  names is reported instead.
+  to the service with it. A `vmrunner` service in the platform organization, on
+  a node no configured runner names, is reported instead. One in a tenant's
+  network is that tenant's own runner, which nothing here configures.
 
   ## Once per cause, not once per run
 
@@ -47,6 +48,7 @@ defmodule Sixnet.Overlay.RunnerDoorWorker do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay.ComputerRunners
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
@@ -84,6 +86,7 @@ defmodule Sixnet.Overlay.RunnerDoorWorker do
 
     NodeService
     |> where([service], service.kind == :vmrunner and service.status != :removed)
+    |> where([service], service.organization_id == ^Network.platform_id())
     |> where([service], service.node_id not in ^configured)
     |> order_by([service], service.id)
     |> Repo.all()

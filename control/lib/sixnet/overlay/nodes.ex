@@ -541,26 +541,29 @@ defmodule Sixnet.Overlay.Nodes do
   counts: a live machine's organization for a machine's node, and every
   organization it holds a live grant in for any other. A node several tenants
   have is refused only when it is closed to all of them.
+
+  `told` asks it of one tenant's claim and networks alone, which says nothing
+  about anybody else's.
   """
-  @spec control_closed?(Node.t()) :: boolean()
-  def control_closed?(%Node{} = node) do
+  @spec control_closed?(Node.t(), :every_tenant | NodeClaims.tenant_id()) :: boolean()
+  def control_closed?(%Node{} = node, told \\ :every_tenant) do
     {machines, others} =
       node.id
-      |> machines_closed()
+      |> machines_closed(told)
       |> Enum.split_with(&is_boolean/1)
 
     case {machines, others} do
-      {[], _others} -> every_place_closed?(node.id)
+      {[], _others} -> every_place_closed?(node.id, told)
       {machines, []} -> Enum.all?(machines)
-      {machines, _others} -> Enum.all?(machines) and every_place_closed?(node.id)
+      {machines, _others} -> Enum.all?(machines) and every_place_closed?(node.id, told)
     end
   end
 
   # For each live claim, whether its live machine's organization is closed: nil
   # for a claim no live machine made.
-  defp machines_closed(node_id) do
+  defp machines_closed(node_id, told) do
     Repo.all(
-      from(claim in NodeClaim,
+      from(claim in of_tenant(NodeClaim, told),
         left_join: machine in Subject,
         on: machine.id == claim.machine_id and is_nil(machine.removed_at),
         left_join: org in Network,
@@ -572,17 +575,26 @@ defmodule Sixnet.Overlay.Nodes do
     )
   end
 
-  defp every_place_closed?(node_id) do
+  defp every_place_closed?(node_id, told) do
     closed =
       Repo.all(
         from(grant in NodeGrant,
-          join: org in assoc(grant, :organization),
+          join: org in ^of_tenant(Network, told),
+          on: org.id == grant.organization_id,
           where: grant.node_id == ^node_id and grant.status == :active,
           select: not is_nil(org.closed_at)
         )
       )
 
     closed != [] and Enum.all?(closed)
+  end
+
+  defp of_tenant(records, :every_tenant), do: from(record in records)
+
+  defp of_tenant(records, tenant_id) do
+    from(record in records,
+      where: fragment("? IS NOT DISTINCT FROM ?", record.tenant_id, type(^tenant_id, :binary_id))
+    )
   end
 
   @doc """

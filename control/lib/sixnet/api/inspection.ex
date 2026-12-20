@@ -8,23 +8,12 @@ defmodule Sixnet.Api.Inspection do
   """
 
   alias Sixnet.Api.Lookup
+  alias Sixnet.Api.Params
   alias Sixnet.Overlay
   alias Sixnet.Overlay.TenantView
   alias Sixnet.Tenants.Tenant
 
   @type error :: {:error, atom() | {atom(), map()}}
-
-  @doc "One node in the network's list."
-  @spec get_node(Tenant.t(), term(), term()) :: {:ok, map()} | error()
-  def get_node(tenant, network_id, id) do
-    with {:ok, network} <- Lookup.network(tenant, network_id),
-         {:ok, id} <- Lookup.uuid(id) do
-      case Enum.find(Overlay.machines_for_display(network), &(&1.node_id == id)) do
-        nil -> {:error, :not_found}
-        node -> {:ok, node}
-      end
-    end
-  end
 
   @doc """
   The documents the head and the node were last given, or those numbered
@@ -90,6 +79,37 @@ defmodule Sixnet.Api.Inspection do
       Overlay.organization_traffic(network, Map.take(params, ~w(machine peer window top)))
     end
   end
+
+  @timeline_default 50
+  @timeline_max 200
+
+  @doc """
+  What happened in the network, newest first: at most `limit` events, and those
+  before the time `before`. `node_id` narrows it to one of the tenant's nodes.
+  A node's own events are told for as long as the tenant had it, and the
+  gateway's, which say what the platform's operators did, not at all.
+  """
+  @spec timeline(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
+  def timeline(tenant, network_id, params) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, limit} <- limit(params["limit"]),
+         {:ok, before} <- before(params["before"]),
+         {:ok, node} <- timeline_node(tenant, network, params["node_id"]) do
+      {:ok,
+       Overlay.timeline(network, limit: limit, before: before, node: node, platform_nodes: false)}
+    end
+  end
+
+  defp limit(nil), do: {:ok, @timeline_default}
+  defp limit(limit), do: positive(limit, @timeline_max)
+
+  defp before(nil), do: {:ok, nil}
+  defp before(at), do: Params.time(at)
+
+  defp timeline_node(_tenant, _network, nil), do: {:ok, nil}
+
+  defp timeline_node(tenant, network, id),
+    do: with({:ok, node} <- Lookup.node(tenant, network, id), do: {:ok, node.id})
 
   @doc "Whether `from` may reach `to` on `port`, and by which path or why not."
   @spec check(Tenant.t(), term(), map()) :: {:ok, map()} | error()

@@ -8,11 +8,14 @@ defmodule SixnetWeb.ApiHelpers do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Head.Client
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
   alias Sixnet.Tenants
+  alias SixnetWeb.OverlayRouter
 
   @endpoint SixnetWeb.Endpoint
 
@@ -71,6 +74,30 @@ defmodule SixnetWeb.ApiHelpers do
 
   def machine_node!(credential, network),
     do: node!(network, %{machine_id: machine!(credential, network)})
+
+  @doc "Gives a node a credential, and answers the only copy of it."
+  def node_credential!(node_id) do
+    {credential, hash} = Credentials.mint()
+    node = Repo.get!(Node, node_id)
+    {:ok, _node} = Overlay.issue_node_credential(Actor.system(:test), node, hash)
+    credential
+  end
+
+  @doc "A node's address in a network, as the gateway spells it."
+  def address!(network, node) do
+    NodeGrant |> Repo.get_by!(node_id: node, organization_id: network) |> grant_address_string()
+  end
+
+  @doc "One heartbeat from a node in a network, as the gateway forwards it."
+  def beat(network, node, credential, body) do
+    :post
+    |> Plug.Test.conn("/overlay/self/presence", Jason.encode!(body))
+    |> put_req_header("content-type", "application/json")
+    |> put_req_header("x-overlay-peer", address!(network, node))
+    |> put_req_header("x-node-capver", "1")
+    |> put_req_header("authorization", "Bearer " <> credential)
+    |> OverlayRouter.call(OverlayRouter.init([]))
+  end
 
   @doc "An approved service on a node, through the API."
   def service!(credential, network, node, port, kind \\ "api") do

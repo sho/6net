@@ -1,0 +1,32 @@
+defmodule SixnetWeb.Api.NodeController do
+  @moduledoc """
+  The control API's calls for a node by its own id, address or credential, with
+  no network named. Each answers for the calling tenant alone
+  (`Sixnet.Api.Nodes`).
+  """
+
+  # A credential is checked afresh every time it is presented, and leaves no
+  # trace of itself beside a key.
+  use SixnetWeb.Api.Reply, claimed: [:release], unkeyed: [:verify_credential]
+
+  alias Sixnet.Api.Nodes
+
+  def show(conn, %{"node_id" => id}), do: answer(Nodes.get(conn.assigns.tenant, id), & &1)
+
+  def release(conn, %{"node_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Nodes.release(tenant, actor, id, params), &Map.take(&1, [:id, :name, :status]))
+  end
+
+  # Read from the body alone: a query string is kept by whatever logs URLs.
+  def verify_credential(conn, %{"node_id" => id}) do
+    credential = conn.body_params["credential"]
+    answer(Nodes.verify_credential(conn.assigns.tenant, id, credential), & &1)
+  end
+
+  def resolve(conn, params),
+    do: answer(Nodes.resolve(conn.assigns.tenant, params["address"]), & &1)
+
+  def show_enrollment(conn, %{"enrollment_id" => id}),
+    do: answer(Nodes.enrollment(conn.assigns.tenant, id), & &1)
+end
