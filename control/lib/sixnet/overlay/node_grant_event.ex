@@ -42,7 +42,7 @@ defmodule Sixnet.Overlay.NodeGrantEvent do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantReducer
 
-  @kinds ~w(granted deactivated reactivated)
+  @kinds ~w(granted deactivated reactivated tags_set)
 
   @doc "Every valid event kind — master plan §2.6, exact."
   def kinds, do: @kinds

@@ -28,6 +28,7 @@ defmodule Sixnet.Overlay.NodeGrant do
 
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.OrgLink
 
   @statuses [:active, :inactive]
 
@@ -38,9 +39,11 @@ defmodule Sixnet.Overlay.NodeGrant do
     field :host_index, :integer
     field :dns_label, :string
     field :status, Ecto.Enum, values: @statuses, default: :active
+    field :tags, {:array, :string}, default: []
 
     belongs_to :node, Node
     belongs_to :organization, Network
+    belongs_to :link, OrgLink
 
     timestamps()
   end
@@ -48,11 +51,12 @@ defmodule Sixnet.Overlay.NodeGrant do
   @doc false
   def changeset(node_grant, attrs) do
     node_grant
-    |> cast(attrs, [:node_id, :organization_id, :host_index, :dns_label, :status])
+    |> cast(attrs, [:node_id, :organization_id, :host_index, :dns_label, :status, :tags, :link_id])
     |> validate_required([:node_id, :organization_id, :host_index, :dns_label, :status])
     |> validate_format(:dns_label, ~r/^[a-z0-9-]+(\.[a-z0-9-]+)*\z/)
     |> unique_constraint([:node_id, :organization_id])
     |> unique_constraint([:organization_id, :host_index])
     |> unique_constraint([:organization_id, :dns_label])
+    |> foreign_key_constraint(:link_id)
   end
 end

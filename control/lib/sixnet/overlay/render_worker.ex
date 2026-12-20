@@ -178,6 +178,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeUpdate
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrants
@@ -358,8 +359,10 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   defp inputs(%Node{} = node, now) do
     with {:ok, places} <- live_places(node.id),
-         {:ok, gateways} <- gateways(places) do
-      home = hd(places)
+         direct_places = Enum.filter(places, &is_nil(&1.link_id)),
+         true <- direct_places != [] || {:skip, :ungranted},
+         {:ok, gateways} <- gateways(direct_places) do
+      home = hd(direct_places)
       org_ids = Enum.map(places, & &1.organization_id)
       policies = Policies.parsed_by_org(org_ids)
       policy_org_ids = Map.keys(policies)
@@ -368,6 +371,10 @@ defmodule Sixnet.Overlay.RenderWorker do
       services = services(node.id, reach_grants, org_egress, gateways, policy_org_ids)
       grants = grants(node.id, reach_grants, services, policy_org_ids)
       claims = Map.new(policy_org_ids, &{&1, Policies.claims_with_handles(&1)})
+
+      link_ctxs = Map.new(policy_org_ids, &{&1, OrgLinks.consumer_link_context(&1)})
+      links_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.links_by_id} end)
+      link_ceilings_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.link_ceilings} end)
 
       gateway_addresses =
         Map.new(gateways, fn {org_id, service} ->
@@ -384,6 +391,8 @@ defmodule Sixnet.Overlay.RenderWorker do
          org_egress: org_egress,
          policies: policies,
          claims: claims,
+         links_by_org: links_by_org,
+         link_ceilings_by_org: link_ceilings_by_org,
          gateway_addresses: gateway_addresses,
          gateway: %{
            address: Map.fetch!(gateway_addresses, home.organization_id),
@@ -428,8 +437,9 @@ defmodule Sixnet.Overlay.RenderWorker do
     # The platform's gateway has places in tenants that have no claim on it.
     # They come after its own, in prefix order as ever.
     Enum.sort_by(places, fn place ->
+      guest_rank = if is_nil(place.link_id), do: 0, else: 1
       rank = Enum.find_index(tenants, &(&1 == place.organization.tenant_id)) || length(tenants)
-      {rank, org_index(place)}
+      {guest_rank, rank, org_index(place)}
     end)
   end
 
@@ -584,6 +594,8 @@ defmodule Sixnet.Overlay.RenderWorker do
         derp_map: DerpMap.build(setting(:derp)),
         policies: inputs.policies,
         claims: inputs.claims,
+        links_by_org: inputs.links_by_org,
+        link_ceilings_by_org: inputs.link_ceilings_by_org,
         computer: computer?(node),
         now: inputs.now
       }

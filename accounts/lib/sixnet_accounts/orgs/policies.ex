@@ -25,6 +25,10 @@ defmodule SixnetAccounts.Orgs.Policies do
           | :org_not_ready
           | :etag_mismatch
           | :invalid_request
+          | :invalid_tag
+          | :tag_not_allowed
+          | :self_link
+          | :already_linked
           | :not_ready
           | :retry
           | {:invalid_policy, [map()]}
@@ -115,6 +119,112 @@ defmodule SixnetAccounts.Orgs.Policies do
     end
   end
 
+  @doc "Sets org-scoped tags (`tag:*`) on one node in the organisation. Owner-only."
+  @spec set_node_tags(Account.t(), String.t(), String.t(), term(), keyword()) ::
+          {:ok, Org.t(), map()} | {:error, error()}
+  def set_node_tags(account, slug, node_id, tags, opts \\ [])
+
+  def set_node_tags(%Account{} = account, slug, node_id, tags, opts)
+      when is_binary(slug) and is_binary(node_id) and is_list(tags) do
+    with {:ok, org, role} <- Orgs.for_member(account, slug),
+         :ok <- owner(role),
+         :ok <- ready(org),
+         {:ok, body} <-
+           call_control(%{
+             method: :put,
+             path: "/networks/#{org.id}/nodes/#{URI.encode_www_form(node_id)}/tags",
+             body: %{"tags" => tags},
+             key: opts[:idempotency_key] || "tag:#{UUIDv7.generate()}",
+             actor: Commands.actor(account)
+           }) do
+      {:ok, org, body}
+    end
+  end
+
+  def set_node_tags(_account, _slug, _node_id, _tags, _opts), do: {:error, :invalid_request}
+
+  @doc "Lists open outgoing and incoming cross-organisation links. Any member may read."
+  @spec list_links(Account.t(), String.t()) :: {:ok, Org.t(), map()} | {:error, error()}
+  def list_links(%Account{} = account, slug) when is_binary(slug) do
+    with {:ok, org, _role} <- Orgs.for_member(account, slug),
+         :ok <- ready(org),
+         {:ok, body} <-
+           call_control(%{
+             method: :get,
+             path: "/networks/#{org.id}/links",
+             actor: Commands.actor(account)
+           }) do
+      {:ok, org, body}
+    end
+  end
+
+  @doc "Offers a bilateral cross-org link to `consumer_slug`. Owner-only."
+  @spec offer_link(Account.t(), String.t(), term(), keyword()) ::
+          {:ok, Org.t(), map()} | {:error, error()}
+  def offer_link(account, slug, consumer_slug, opts \\ [])
+
+  def offer_link(%Account{} = account, slug, consumer_slug, opts)
+      when is_binary(slug) and is_binary(consumer_slug) do
+    with {:ok, org, role} <- Orgs.for_member(account, slug),
+         :ok <- owner(role),
+         :ok <- ready(org),
+         {:ok, body} <-
+           call_control(%{
+             method: :post,
+             path: "/networks/#{org.id}/links",
+             body: %{"consumer_slug" => String.trim(consumer_slug)},
+             key: opts[:idempotency_key] || "lnk:#{UUIDv7.generate()}",
+             actor: Commands.actor(account)
+           }) do
+      {:ok, org, body}
+    end
+  end
+
+  def offer_link(_account, _slug, _other, _opts), do: {:error, :invalid_request}
+
+  @doc "Accepts a pending cross-org link offer with its one-time token. Owner-only."
+  @spec accept_link(Account.t(), String.t(), term(), keyword()) ::
+          {:ok, Org.t(), map()} | {:error, error()}
+  def accept_link(account, slug, token, opts \\ [])
+
+  def accept_link(%Account{} = account, slug, token, opts)
+      when is_binary(slug) and is_binary(token) do
+    with {:ok, org, role} <- Orgs.for_member(account, slug),
+         :ok <- owner(role),
+         :ok <- ready(org),
+         {:ok, body} <-
+           call_control(%{
+             method: :post,
+             path: "/networks/#{org.id}/links/accept",
+             body: %{"token" => String.trim(token)},
+             key: opts[:idempotency_key] || "lnk:#{UUIDv7.generate()}",
+             actor: Commands.actor(account)
+           }) do
+      {:ok, org, body}
+    end
+  end
+
+  def accept_link(_account, _slug, _other, _opts), do: {:error, :invalid_request}
+
+  @doc "Revokes an open cross-org link from either side. Owner-only."
+  @spec revoke_link(Account.t(), String.t(), String.t(), keyword()) ::
+          {:ok, Org.t(), map()} | {:error, error()}
+  def revoke_link(%Account{} = account, slug, link_id, opts \\ [])
+      when is_binary(slug) and is_binary(link_id) do
+    with {:ok, org, role} <- Orgs.for_member(account, slug),
+         :ok <- owner(role),
+         :ok <- ready(org),
+         {:ok, body} <-
+           call_control(%{
+             method: :delete,
+             path: "/networks/#{org.id}/links/#{URI.encode_www_form(link_id)}",
+             key: opts[:idempotency_key] || "lnk:#{UUIDv7.generate()}",
+             actor: Commands.actor(account)
+           }) do
+      {:ok, org, body}
+    end
+  end
+
   @doc "Live members of the organisation with their canonical email handles, for the policy editor reference."
   @spec members(Org.t()) :: [
           %{account_id: Ecto.UUID.t(), label: String.t(), email: String.t() | nil, role: atom()}
@@ -144,17 +254,29 @@ defmodule SixnetAccounts.Orgs.Policies do
 
   defp call_control(req, opts \\ []) do
     case Client.call(req, Keyword.put_new(opts, :timeout_ms, @read_ms)) do
-      {:ok, %Answer{status: 200, body: %{} = body}} ->
+      {:ok, %Answer{status: status, body: %{} = body}} when status in [200, 201] ->
         {:ok, body}
+
+      {:ok, %Answer{status: 403, body: %{"error" => "tag_not_allowed"}}} ->
+        {:error, :tag_not_allowed}
 
       {:ok, %Answer{status: 409, body: %{"error" => "etag_mismatch"}}} ->
         {:error, :etag_mismatch}
+
+      {:ok, %Answer{status: 409, body: %{"error" => "already_linked"}}} ->
+        {:error, :already_linked}
 
       {:ok, %Answer{status: 409, body: %{"error" => "no_prefix"}}} ->
         {:error, :org_not_ready}
 
       {:ok, %Answer{status: 404}} ->
-        {:error, :org_not_ready}
+        {:error, :not_found}
+
+      {:ok, %Answer{status: 422, body: %{"error" => "invalid_tag"}}} ->
+        {:error, :invalid_tag}
+
+      {:ok, %Answer{status: 422, body: %{"error" => "self_link"}}} ->
+        {:error, :self_link}
 
       {:ok, %Answer{status: 422, body: %{"error" => "invalid_policy", "diagnostics" => diags}}}
       when is_list(diags) ->

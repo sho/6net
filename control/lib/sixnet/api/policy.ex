@@ -470,7 +470,8 @@ defmodule Sixnet.Api.Policy do
        %{
          valid: true,
          tests_passed: result.tests_passed,
-         compiled_rules: result.compiled_rules
+         compiled_rules: result.compiled_rules,
+         warnings: result.warnings
        }}
     end
   end
@@ -487,7 +488,10 @@ defmodule Sixnet.Api.Policy do
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, policy, meta} <-
            Overlay.set_policy(in_network(actor, network), network, raw_policy, opts) do
-      {:ok, Map.put(policy_view(policy), :tests_passed, meta.tests_passed)}
+      {:ok,
+       policy_view(policy)
+       |> Map.put(:tests_passed, meta.tests_passed)
+       |> Map.put(:warnings, meta.warnings)}
     end
   end
 
@@ -510,6 +514,96 @@ defmodule Sixnet.Api.Policy do
       revision: policy.revision,
       etag: policy.etag,
       updated_at: policy.updated_at
+    }
+  end
+
+  ## Org-scoped Node Tags
+
+  @doc "Sets org-scoped tags (`tag:*`) on one node in the network."
+  @spec set_node_tags(Tenant.t(), Actor.t(), term(), term(), term()) :: {:ok, map()} | error()
+  def set_node_tags(tenant, actor, network_id, node_id, tags) when is_list(tags) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, node_uuid} <- Lookup.uuid(node_id),
+         {:ok, grant} <-
+           Overlay.set_node_tags(in_network(actor, network), network, node_uuid, tags) do
+      {:ok, %{node_id: grant.node_id, network_id: grant.organization_id, tags: grant.tags}}
+    end
+  end
+
+  def set_node_tags(tenant, _actor, network_id, _node_id, _tags) do
+    with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
+  end
+
+  ## Bilateral Cross-Organization Links
+
+  @doc "Lists open outgoing and incoming links for the network."
+  @spec list_links(Tenant.t(), Actor.t(), term()) :: {:ok, map()} | error()
+  def list_links(tenant, actor, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, %{outgoing: outgoing, incoming: incoming}} <-
+           Overlay.list_org_links(in_network(actor, network), network) do
+      {:ok,
+       %{
+         outgoing: Enum.map(outgoing, &link_view/1),
+         incoming: Enum.map(incoming, &link_view/1)
+       }}
+    end
+  end
+
+  @doc "Offers a bilateral cross-org link to `consumer_slug`."
+  @spec offer_link(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def offer_link(tenant, actor, network_id, consumer_slug) when is_binary(consumer_slug) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, link, token} <-
+           Overlay.offer_org_link(in_network(actor, network), network, consumer_slug) do
+      {:ok, %{link: link_view(link), token: token}}
+    end
+  end
+
+  def offer_link(tenant, _actor, network_id, _other) do
+    with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
+  end
+
+  @doc "Accepts a pending cross-org link offer using its one-time token."
+  @spec accept_link(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def accept_link(tenant, actor, network_id, token) when is_binary(token) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, link} <- Overlay.accept_org_link(in_network(actor, network), network, token) do
+      {:ok, link_view(link)}
+    end
+  end
+
+  def accept_link(tenant, _actor, network_id, _other) do
+    with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
+  end
+
+  @doc "Revokes an open cross-org link from either side."
+  @spec revoke_link(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def revoke_link(tenant, actor, network_id, link_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, link_uuid} <- Lookup.uuid(link_id),
+         {:ok, link} <- Overlay.revoke_org_link(in_network(actor, network), network, link_uuid) do
+      {:ok, link_view(link)}
+    end
+  end
+
+  defp link_view(link) do
+    %{
+      id: link.id,
+      status: link.status,
+      provider: %{
+        id: link.provider_org.id,
+        slug: link.provider_org.slug,
+        name: link.provider_org.name
+      },
+      consumer: %{
+        id: link.consumer_org.id,
+        slug: link.consumer_org.slug,
+        name: link.consumer_org.name
+      },
+      accepted_at: link.accepted_at,
+      revoked_at: link.revoked_at,
+      inserted_at: link.inserted_at
     }
   end
 

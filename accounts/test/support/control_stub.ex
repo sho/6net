@@ -127,13 +127,54 @@ defmodule SixnetAccounts.ControlStub do
         etag = :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower)
 
         {200,
-         %{policy: raw, revision: 1, etag: etag, tests_passed: 0, updated_at: DateTime.utc_now()}}
+         %{
+           policy: raw,
+           revision: 1,
+           etag: etag,
+           tests_passed: 0,
+           warnings: [],
+           updated_at: DateTime.utc_now()
+         }}
 
       {"DELETE", ["networks", _id, "policy"]} ->
         {200, %{policy: nil, revision: 2, etag: "empty", updated_at: DateTime.utc_now()}}
 
       {"POST", ["networks", _id, "policy", "validate"]} ->
-        {200, %{valid: true, tests_passed: 0, compiled_rules: 0}}
+        {200, %{valid: true, tests_passed: 0, compiled_rules: 0, warnings: []}}
+
+      {"PUT", ["networks", id, "nodes", node_id, "tags"]} ->
+        {200, %{node_id: node_id, network_id: id, tags: call.body["tags"]}}
+
+      {"GET", ["networks", _id, "links"]} ->
+        {200, %{outgoing: [], incoming: []}}
+
+      {"POST", ["networks", id, "links"]} ->
+        link = %{
+          id: UUIDv7.generate(),
+          status: "pending",
+          provider: %{id: id, slug: "provider", name: "Provider"},
+          consumer: %{id: UUIDv7.generate(), slug: call.body["consumer_slug"], name: "Consumer"}
+        }
+
+        {201, %{link: link, token: "6nl_stub_token"}}
+
+      {"POST", ["networks", id, "links", "accept"]} ->
+        {200,
+         %{
+           id: UUIDv7.generate(),
+           status: "active",
+           provider: %{id: UUIDv7.generate(), slug: "provider", name: "Provider"},
+           consumer: %{id: id, slug: "consumer", name: "Consumer"}
+         }}
+
+      {"DELETE", ["networks", id, "links", link_id]} ->
+        {200,
+         %{
+           id: link_id,
+           status: "revoked",
+           provider: %{id: id, slug: "provider", name: "Provider"},
+           consumer: %{id: UUIDv7.generate(), slug: "consumer", name: "Consumer"}
+         }}
 
       {"GET", ["networks", _id, "nodes"]} ->
         {200, %{nodes: []}}

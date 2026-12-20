@@ -21,10 +21,12 @@ defmodule Sixnet.Overlay.Policies do
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.HuJSON
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Validator
+  alias Sixnet.Overlay.Policy.Warnings
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Repo
@@ -77,7 +79,12 @@ defmodule Sixnet.Overlay.Policies do
   """
   @spec validate(Network.t(), String.t()) ::
           {:ok,
-           %{parsed: map(), tests_passed: non_neg_integer(), compiled_rules: non_neg_integer()}}
+           %{
+             parsed: map(),
+             tests_passed: non_neg_integer(),
+             compiled_rules: non_neg_integer(),
+             warnings: [Warnings.warning()]
+           }}
           | {:error, :no_prefix | {:invalid_policy, [diagnostic()]}}
   def validate(%Network{overlay_prefix: nil}, _raw_policy), do: {:error, :no_prefix}
 
@@ -87,12 +94,14 @@ defmodule Sixnet.Overlay.Policies do
          eval_opts = load_eval_opts(network),
          {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, eval_opts)) do
       edges = Compiler.compile(parsed, eval_opts)
+      warnings = Warnings.check(parsed, eval_opts)
 
       {:ok,
        %{
          parsed: parsed,
          tests_passed: tests_passed,
-         compiled_rules: length(edges)
+         compiled_rules: length(edges),
+         warnings: warnings
        }}
     end
   end
@@ -128,7 +137,8 @@ defmodule Sixnet.Overlay.Policies do
       with :ok <- lock_org(org_id),
            current = get(org_id),
            :ok <- check_etag(current, expected_etag),
-           {:ok, %{parsed: parsed, tests_passed: tests_passed}} <- validate(network, raw_policy),
+           {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}} <-
+             validate(network, raw_policy),
            etag = compute_etag(raw_policy),
            next_rev = current.revision + 1,
            event = %{
@@ -151,12 +161,16 @@ defmodule Sixnet.Overlay.Policies do
              ),
            {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
         ResourceChanges.announce(org_id, "network_policies", nil)
-        {:ok, {policy, tests_passed}}
+        {:ok, {policy, tests_passed, warnings}}
       end
     end)
     |> case do
-      {:ok, {policy, tests_passed}} -> {:ok, policy, %{tests_passed: tests_passed}}
-      {:error, reason} -> {:error, reason}
+      {:ok, {policy, tests_passed, warnings}} ->
+        OrgLinks.sync_provider(actor, org_id)
+        {:ok, policy, %{tests_passed: tests_passed, warnings: warnings}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -202,6 +216,80 @@ defmodule Sixnet.Overlay.Policies do
         end
       end
     end)
+    |> case do
+      {:ok, policy} ->
+        OrgLinks.sync_provider(actor, org_id)
+        {:ok, policy}
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
+  Checks whether `tags` are allowed to be assigned in `org_id` under its
+  current policy's `tagOwners` (if the org has a policy with `tagOwners`).
+  Clearing tags (`[]`) is always permitted.
+  """
+  @spec check_tag_owners(Ecto.UUID.t(), term(), [String.t()]) :: :ok | {:error, :tag_not_allowed}
+  def check_tag_owners(_org_id, _actor, []), do: :ok
+
+  def check_tag_owners(org_id, actor, tags) when is_list(tags) do
+    case get(org_id) do
+      %NetworkPolicy{parsed_policy: %{"tagOwners" => tag_owners} = policy}
+      when map_size(tag_owners) > 0 ->
+        if Enum.all?(tags, &tag_owned_by?(tag_owners, policy, &1, actor)) do
+          :ok
+        else
+          {:error, :tag_not_allowed}
+        end
+
+      _no_tag_owners ->
+        :ok
+    end
+  end
+
+  defp tag_owned_by?(tag_owners, policy, tag, actor) do
+    case Map.get(tag_owners, tag) do
+      nil ->
+        false
+
+      owners ->
+        actor_kind = Map.get(actor, :kind)
+
+        cond do
+          actor_kind in ["system", :system] ->
+            true
+
+          "*" in owners ->
+            true
+
+          true ->
+            actor_id = Map.get(actor, :id)
+            actor_handle = actor_id && user_handle(actor_id)
+            groups = Map.get(policy, "groups", %{})
+
+            Enum.any?(owners, fn
+              "user:" <> uid -> uid == actor_id
+              "group:" <> _ = grp -> member_of_group?(groups[grp] || [], actor_id, actor_handle)
+              handle -> actor_handle != nil and String.downcase(handle) == actor_handle
+            end)
+        end
+    end
+  end
+
+  defp member_of_group?(members, actor_id, actor_handle) do
+    Enum.any?(members, fn
+      "user:" <> uid -> uid == actor_id
+      handle -> actor_handle != nil and String.downcase(handle) == actor_handle
+    end)
+  end
+
+  defp user_handle(user_id) do
+    case Repo.get(Subject, user_id) do
+      %Subject{handle: h} when is_binary(h) -> String.downcase(h)
+      _ -> nil
+    end
   end
 
   @doc """
@@ -284,11 +372,17 @@ defmodule Sixnet.Overlay.Policies do
       |> Repo.all()
       |> Map.new(fn {handle, u} -> {String.downcase(handle), u} end)
 
+    link_ctx = OrgLinks.consumer_link_context(org_id)
+
     %{
       grants: grants,
       services: services,
       claims: claims,
-      subjects_by_handle: subjects_by_handle
+      subjects_by_handle: subjects_by_handle,
+      links_by_id: link_ctx.links_by_id,
+      link_ceilings: link_ctx.link_ceilings,
+      active_import_slugs: link_ctx.provider_slugs,
+      active_export_slugs: OrgLinks.active_export_slugs(org_id)
     }
   end
 end

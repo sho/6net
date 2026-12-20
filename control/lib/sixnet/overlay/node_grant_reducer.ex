@@ -39,7 +39,9 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
     node_id: nil,
     organization_id: nil,
     host_index: nil,
-    dns_label: nil
+    dns_label: nil,
+    tags: [],
+    link_id: nil
   }
 
   @doc "The state a grant with no events is in."
@@ -64,15 +66,23 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
         node_id: state.node_id || payload["node_id"],
         organization_id: state.organization_id || payload["organization_id"],
         host_index: state.host_index || payload["host_index"],
-        dns_label: payload["dns_label"]
+        dns_label: payload["dns_label"],
+        link_id: state.link_id || payload["link_id"]
     }
   end
 
   defp apply_kind("deactivated", _payload, state), do: %{state | status: :inactive}
 
   # The same grant, back: the slot and the label were never given up (a slot
-  # is spent forever, design §2), so there is nothing to carry in the payload.
-  defp apply_kind("reactivated", _payload, state), do: %{state | status: :active}
+  # is spent forever, design §2). A link guest grant reactivated for a new link
+  # updates `link_id` when carried in the payload.
+  defp apply_kind("reactivated", payload, state) do
+    %{state | status: :active, link_id: Map.get(payload, "link_id", state.link_id)}
+  end
+
+  defp apply_kind("tags_set", payload, state) do
+    %{state | tags: payload["tags"] || []}
+  end
 
   # Deliberately last and deliberately total: see the moduledoc.
   defp apply_kind(_kind, _payload, state), do: state

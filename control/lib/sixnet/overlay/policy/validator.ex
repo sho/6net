@@ -3,25 +3,35 @@ defmodule Sixnet.Overlay.Policy.Validator do
   Pure schema and semantic validator for a parsed Tailscale-style network ACL
   policy, scoped to one organization's `/64` prefix.
 
-  Unknown top-level keys and unknown rule keys are rejected (fail-closed) so
-  features not yet enforced (such as `ssh` or `autoApprovers`) produce an
-  explicit diagnostic instead of silent acceptance.
+  Supports both classic `acls` and modern `grants` (`src`, `dst`, `ip`),
+  orthogonal org-scoped `tagOwners`/`tag:*`, bilateral provider `exports`,
+  consumer `link:<provider-slug>/<label|*>`, and inline `tests`.
+
+  Unknown top-level keys and unknown rule keys are rejected (fail-closed).
   """
 
   import Bitwise
 
-  @allowed_top_keys ~w(groups hosts acls tests)
+  @allowed_top_keys ~w(groups hosts tagOwners acls grants exports tests)
   @allowed_acl_keys ~w(action proto src dst)
+  @allowed_grant_keys ~w(src dst ip)
+  @allowed_export_keys ~w(to dst ip)
   @allowed_test_keys ~w(src proto accept deny)
 
   @max_groups 256
   @max_hosts 1_000
+  @max_tags 256
   @max_acls 1_000
+  @max_grants 1_000
+  @max_exports 256
   @max_tests 256
 
   @group_name_re ~r/\Agroup:[a-z0-9][a-z0-9._-]{0,62}\z/
+  @tag_name_re ~r/\Atag:[a-z0-9][a-z0-9._-]{0,62}\z/
   @host_name_re ~r/\A[a-z0-9][a-z0-9._-]{0,62}\z/
-  @reserved_host_prefixes ~w(group: tag: autogroup: user: service:)
+  @slug_re ~r/\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\z/
+  @link_selector_re ~r/\Alink:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\/(\*|[a-z0-9-]+(?:\.[a-z0-9-]+)*)\z/
+  @reserved_host_prefixes ~w(group: tag: autogroup: user: service: link:)
 
   @named_protos %{
     "tcp" => 6,
@@ -31,7 +41,7 @@ defmodule Sixnet.Overlay.Policy.Validator do
     "sctp" => 132
   }
 
-  # Protocols that do not carry TCP/UDP-style L4 ports: dst port must be "*".
+  # Protocols that do not carry TCP/UDP-style L4 ports: port spec must be "*".
   @portless_protos [1, 58]
 
   @type diagnostic :: %{path: String.t(), message: String.t()}
@@ -40,11 +50,24 @@ defmodule Sixnet.Overlay.Policy.Validator do
   @spec named_protos() :: %{String.t() => pos_integer()}
   def named_protos, do: @named_protos
 
+  @doc "Regex for a valid org-scoped tag name (`tag:<name>`)."
+  @spec valid_tag?(term()) :: boolean()
+  def valid_tag?(tag) when is_binary(tag), do: Regex.match?(@tag_name_re, tag)
+  def valid_tag?(_), do: false
+
+  @doc "Parses `link:<provider-slug>/<target>` into `{:ok, provider_slug, target}` or `:error`."
+  @spec parse_link_selector(String.t()) :: {:ok, String.t(), String.t()} | :error
+  def parse_link_selector(str) when is_binary(str) do
+    case Regex.run(@link_selector_re, str) do
+      [_all, slug, target] -> {:ok, slug, target}
+      nil -> :error
+    end
+  end
+
   @doc """
   Validates a decoded policy map against the organization's `/64` prefix.
 
-  Returns `{:ok, normalized_policy}` (with string keys, canonicalized
-  `groups`, `hosts`, `acls`, `tests`) or `{:error, [diagnostic]}`.
+  Returns `{:ok, normalized_policy}` or `{:error, [diagnostic]}`.
   """
   @spec validate(map(), Postgrex.INET.t()) :: {:ok, map()} | {:error, [diagnostic()]}
   def validate(%{} = policy, %Postgrex.INET{netmask: 64} = org_prefix) do
@@ -53,23 +76,35 @@ defmodule Sixnet.Overlay.Policy.Validator do
     {groups, group_errs} = validate_groups(Map.get(policy, "groups"))
     {hosts, host_errs} = validate_hosts(Map.get(policy, "hosts"), org_prefix)
 
+    group_names = MapSet.new(Map.keys(groups))
+    {tag_owners, tag_errs} = validate_tag_owners(Map.get(policy, "tagOwners"), group_names)
+
     ctx = %{
       org_prefix: org_prefix,
-      group_names: MapSet.new(Map.keys(groups)),
-      host_names: MapSet.new(Map.keys(hosts))
+      group_names: group_names,
+      host_names: MapSet.new(Map.keys(hosts)),
+      tag_names: MapSet.new(Map.keys(tag_owners))
     }
 
     {acls, acl_errs} = validate_acls(Map.get(policy, "acls"), ctx)
+    {grants, grant_errs} = validate_grants(Map.get(policy, "grants"), ctx)
+    {exports, export_errs} = validate_exports(Map.get(policy, "exports"), ctx)
     {tests, test_errs} = validate_tests(Map.get(policy, "tests"), ctx)
 
-    errors = unknown_errs ++ group_errs ++ host_errs ++ acl_errs ++ test_errs
+    errors =
+      unknown_errs ++
+        group_errs ++
+        host_errs ++ tag_errs ++ acl_errs ++ grant_errs ++ export_errs ++ test_errs
 
     if errors == [] do
       {:ok,
        %{
          "groups" => groups,
          "hosts" => hosts,
+         "tagOwners" => tag_owners,
          "acls" => acls,
+         "grants" => grants,
+         "exports" => exports,
          "tests" => tests
        }}
     else
@@ -77,7 +112,7 @@ defmodule Sixnet.Overlay.Policy.Validator do
     end
   end
 
-  # ── Top-level sections ────────────────────────────────────────────────────
+  # ── Top-level sections: groups, hosts, tagOwners ──────────────────────────
 
   defp validate_groups(nil), do: {%{}, []}
 
@@ -115,7 +150,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
     do: {%{}, [%{path: "$.groups", message: "groups must be a JSON object"}]}
 
   defp validate_group_members(members, path) when is_list(members) do
-    Enum.with_index(members)
+    members
+    |> Enum.with_index()
     |> Enum.reduce({[], []}, fn {member, idx}, {acc, errs} ->
       mpath = "#{path}[#{idx}]"
 
@@ -126,7 +162,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
         String.starts_with?(member, "group:") ->
           {acc, errs ++ [%{path: mpath, message: "nested groups are not supported"}]}
 
-        String.starts_with?(member, "autogroup:") or String.starts_with?(member, "tag:") ->
+        String.starts_with?(member, "autogroup:") or String.starts_with?(member, "tag:") or
+            String.starts_with?(member, "link:") ->
           {acc, errs ++ [%{path: mpath, message: "group members must be user identifiers"}]}
 
         true ->
@@ -178,7 +215,92 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_hosts(_other, _org_prefix),
     do: {%{}, [%{path: "$.hosts", message: "hosts must be a JSON object"}]}
 
-  # ── ACL rules ─────────────────────────────────────────────────────────────
+  defp validate_tag_owners(nil, _group_names), do: {%{}, []}
+
+  defp validate_tag_owners(%{} = tag_owners, _group_names)
+       when map_size(tag_owners) > @max_tags do
+    {%{}, [%{path: "$.tagOwners", message: "at most #{@max_tags} tags are allowed"}]}
+  end
+
+  defp validate_tag_owners(%{} = tag_owners, group_names) do
+    Enum.reduce(tag_owners, {%{}, []}, fn {tag, owners}, {acc, errs} ->
+      path = "$.tagOwners.#{tag}"
+
+      name_errs =
+        if valid_tag?(tag) do
+          []
+        else
+          [
+            %{
+              path: path,
+              message: "tag name must match tag:<name> (lowercase alphanumeric, ., _, -)"
+            }
+          ]
+        end
+
+      {norm_owners, owner_errs} = validate_tag_owner_list(owners, path, group_names)
+
+      if name_errs == [] and owner_errs == [] do
+        {Map.put(acc, tag, norm_owners), errs}
+      else
+        {acc, errs ++ name_errs ++ owner_errs}
+      end
+    end)
+  end
+
+  defp validate_tag_owners(_other, _group_names),
+    do: {%{}, [%{path: "$.tagOwners", message: "tagOwners must be a JSON object"}]}
+
+  defp validate_tag_owner_list(owners, path, group_names) when is_list(owners) and owners != [] do
+    owners
+    |> Enum.with_index()
+    |> Enum.reduce({[], []}, fn {owner, idx}, {acc, errs} ->
+      opath = "#{path}[#{idx}]"
+
+      cond do
+        not is_binary(owner) or String.trim(owner) == "" ->
+          {acc, errs ++ [%{path: opath, message: "tag owner must be a non-empty string"}]}
+
+        String.trim(owner) == "*" ->
+          {acc ++ ["*"], errs}
+
+        String.starts_with?(String.trim(owner), "group:") ->
+          trimmed = String.trim(owner)
+
+          if MapSet.member?(group_names, trimmed) do
+            {acc ++ [trimmed], errs}
+          else
+            {acc, errs ++ [%{path: opath, message: "undefined group #{inspect(trimmed)}"}]}
+          end
+
+        String.starts_with?(String.trim(owner), "user:") ->
+          rest = owner |> String.trim() |> String.trim_leading("user:")
+
+          case Ecto.UUID.cast(rest) do
+            {:ok, uuid} ->
+              {acc ++ ["user:" <> uuid], errs}
+
+            :error ->
+              {acc, errs ++ [%{path: opath, message: "user: owner must contain a valid UUID"}]}
+          end
+
+        String.starts_with?(String.trim(owner), "tag:") or
+          String.starts_with?(String.trim(owner), "autogroup:") or
+            String.starts_with?(String.trim(owner), "link:") ->
+          {acc,
+           errs ++
+             [%{path: opath, message: "tag owners must be a group, user identifier, or \"*\""}]}
+
+        true ->
+          {acc ++ [String.trim(owner)], errs}
+      end
+    end)
+  end
+
+  defp validate_tag_owner_list(_other, path, _group_names),
+    do: {[], [%{path: path, message: "tagOwners value must be a non-empty list of owners"}]}
+
+  # ── Classic `acls` rules ──────────────────────────────────────────────────
 
   defp validate_acls(nil, _ctx), do: {[], []}
 
@@ -222,10 +344,10 @@ defmodule Sixnet.Overlay.Policy.Validator do
       end
 
     {proto, proto_errs} = parse_proto(Map.get(rule, "proto"), "#{path}.proto")
-    {srcs, src_errs} = validate_src_list(Map.get(rule, "src"), "#{path}.src", ctx)
-    {dsts, dst_errs} = validate_dst_list(Map.get(rule, "dst"), "#{path}.dst", proto, ctx)
+    {srcs, src_errs} = validate_selector_list(Map.get(rule, "src"), "#{path}.src", ctx, :src)
+    {dsts, dst_errs} = validate_acl_dst_list(Map.get(rule, "dst"), "#{path}.dst", proto, ctx)
 
-    self_errs = validate_autogroup_self(srcs, dsts, path)
+    self_errs = validate_autogroup_self(srcs, Enum.map(dsts, & &1["target"]), path)
 
     errs = key_errs ++ action_errs ++ proto_errs ++ src_errs ++ dst_errs ++ self_errs
 
@@ -246,43 +368,191 @@ defmodule Sixnet.Overlay.Policy.Validator do
     {:error, [%{path: "$.acls[#{idx}]", message: "ACL rule must be a JSON object"}]}
   end
 
-  defp validate_src_list(srcs, path, ctx) when is_list(srcs) and srcs != [] do
-    srcs
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
-      epath = "#{path}[#{idx}]"
-
-      case validate_selector(entry, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
-      end
-    end)
-  end
-
-  defp validate_src_list(_other, path, _ctx),
-    do: {[], [%{path: path, message: "src must be a non-empty list"}]}
-
-  defp validate_dst_list(dsts, path, proto, ctx) when is_list(dsts) and dsts != [] do
+  defp validate_acl_dst_list(dsts, path, proto, ctx) when is_list(dsts) and dsts != [] do
     dsts
     |> Enum.with_index()
     |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
       epath = "#{path}[#{idx}]"
 
-      case parse_dst(entry, proto, ctx) do
+      case parse_acl_dst(entry, proto, ctx) do
         {:ok, norm} -> {acc ++ [norm], errs}
         {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
       end
     end)
   end
 
-  defp validate_dst_list(_other, path, _proto, _ctx),
+  defp validate_acl_dst_list(_other, path, _proto, _ctx),
     do: {[], [%{path: path, message: "dst must be a non-empty list"}]}
 
-  # `autogroup:self` in src requires `autogroup:self` in dst so a rule never
-  # widens "self" into every user reaching a third-party host.
-  defp validate_autogroup_self(srcs, dsts, path) do
+  # ── Modern `grants` rules ─────────────────────────────────────────────────
+
+  defp validate_grants(nil, _ctx), do: {[], []}
+
+  defp validate_grants(grants, _ctx) when is_list(grants) and length(grants) > @max_grants do
+    {[], [%{path: "$.grants", message: "at most #{@max_grants} grant rules are allowed"}]}
+  end
+
+  defp validate_grants(grants, ctx) when is_list(grants) do
+    grants
+    |> Enum.with_index()
+    |> Enum.reduce({[], []}, fn {rule, idx}, {acc, errs} ->
+      case validate_grant_rule(rule, idx, ctx) do
+        {:ok, norm} -> {acc ++ [norm], errs}
+        {:error, r_errs} -> {acc, errs ++ r_errs}
+      end
+    end)
+  end
+
+  defp validate_grants(_other, _ctx),
+    do: {[], [%{path: "$.grants", message: "grants must be a list of rules"}]}
+
+  defp validate_grant_rule(%{} = rule, idx, ctx) do
+    path = "$.grants[#{idx}]"
+    key_errs = check_allowed_keys(rule, @allowed_grant_keys, path)
+
+    {srcs, src_errs} = validate_selector_list(Map.get(rule, "src"), "#{path}.src", ctx, :src)
+    {dsts, dst_errs} = validate_selector_list(Map.get(rule, "dst"), "#{path}.dst", ctx, :dst)
+    {ips, ip_errs} = validate_ip_list(Map.get(rule, "ip"), "#{path}.ip")
+
+    self_errs = validate_autogroup_self(srcs, dsts, path)
+
+    errs = key_errs ++ src_errs ++ dst_errs ++ ip_errs ++ self_errs
+
+    if errs == [] do
+      {:ok, %{"src" => srcs, "dst" => dsts, "ip" => ips}}
+    else
+      {:error, errs}
+    end
+  end
+
+  defp validate_grant_rule(_other, idx, _ctx) do
+    {:error, [%{path: "$.grants[#{idx}]", message: "grant rule must be a JSON object"}]}
+  end
+
+  # ── Bilateral provider `exports` rules ────────────────────────────────────
+
+  defp validate_exports(nil, _ctx), do: {[], []}
+
+  defp validate_exports(exports, _ctx) when is_list(exports) and length(exports) > @max_exports do
+    {[], [%{path: "$.exports", message: "at most #{@max_exports} export rules are allowed"}]}
+  end
+
+  defp validate_exports(exports, ctx) when is_list(exports) do
+    exports
+    |> Enum.with_index()
+    |> Enum.reduce({[], []}, fn {rule, idx}, {acc, errs} ->
+      case validate_export_rule(rule, idx, ctx) do
+        {:ok, norm} -> {acc ++ [norm], errs}
+        {:error, r_errs} -> {acc, errs ++ r_errs}
+      end
+    end)
+  end
+
+  defp validate_exports(_other, _ctx),
+    do: {[], [%{path: "$.exports", message: "exports must be a list of rules"}]}
+
+  defp validate_export_rule(%{} = rule, idx, ctx) do
+    path = "$.exports[#{idx}]"
+    key_errs = check_allowed_keys(rule, @allowed_export_keys, path)
+
+    {to, to_errs} =
+      case Map.get(rule, "to") do
+        slug when is_binary(slug) ->
+          trimmed = String.trim(slug)
+
+          if Regex.match?(@slug_re, trimmed) do
+            {trimmed, []}
+          else
+            {nil,
+             [%{path: "#{path}.to", message: "export target must be a valid organization slug"}]}
+          end
+
+        _other ->
+          {nil, [%{path: "#{path}.to", message: "export target `to` is required"}]}
+      end
+
+    {dsts, dst_errs} = validate_selector_list(Map.get(rule, "dst"), "#{path}.dst", ctx, :export)
+    {ips, ip_errs} = validate_ip_list(Map.get(rule, "ip"), "#{path}.ip")
+
+    errs = key_errs ++ to_errs ++ dst_errs ++ ip_errs
+
+    if errs == [] do
+      {:ok, %{"to" => to, "dst" => dsts, "ip" => ips}}
+    else
+      {:error, errs}
+    end
+  end
+
+  defp validate_export_rule(_other, idx, _ctx) do
+    {:error, [%{path: "$.exports[#{idx}]", message: "export rule must be a JSON object"}]}
+  end
+
+  # ── `ip` spec list for `grants` and `exports` ─────────────────────────────
+
+  defp validate_ip_list(ips, path) when is_list(ips) and ips != [] do
+    ips
+    |> Enum.with_index()
+    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
+      epath = "#{path}[#{idx}]"
+
+      case parse_ip_spec(entry) do
+        {:ok, norm} -> {acc ++ [norm], errs}
+        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
+      end
+    end)
+  end
+
+  defp validate_ip_list(_other, path),
+    do: {[], [%{path: path, message: "ip must be a non-empty list (e.g. [\"tcp:443\", \"*\"])"}]}
+
+  defp parse_ip_spec(entry) when is_binary(entry) do
+    trimmed = String.trim(entry)
+
+    case String.split(trimmed, ":", parts: 2) do
+      [ports_only] ->
+        with {:ok, ranges} <- parse_ports(ports_only, nil) do
+          {:ok, %{"proto" => nil, "port_ranges" => ranges}}
+        end
+
+      [proto_str, ports_str] ->
+        case parse_proto(proto_str, "") do
+          {nil, []} ->
+            {:error, "invalid protocol in ip spec #{inspect(entry)}"}
+
+          {proto, []} ->
+            with {:ok, ranges} <- parse_ports(ports_str, proto) do
+              {:ok, %{"proto" => proto, "port_ranges" => ranges}}
+            end
+
+          {_proto, [%{message: msg} | _]} ->
+            {:error, msg}
+        end
+    end
+  end
+
+  defp parse_ip_spec(_other), do: {:error, "ip spec must be a string"}
+
+  # ── Shared selector list & autogroup:self validation ──────────────────────
+
+  defp validate_selector_list(list, path, ctx, role) when is_list(list) and list != [] do
+    list
+    |> Enum.with_index()
+    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
+      epath = "#{path}[#{idx}]"
+
+      case validate_selector(entry, ctx, role) do
+        {:ok, norm} -> {acc ++ [norm], errs}
+        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
+      end
+    end)
+  end
+
+  defp validate_selector_list(_other, path, _ctx, _role),
+    do: {[], [%{path: path, message: "must be a non-empty list"}]}
+
+  defp validate_autogroup_self(srcs, dst_targets, path) do
     src_has_self? = Enum.any?(srcs, &(&1 == "autogroup:self"))
-    dst_all_self? = dsts != [] and Enum.all?(dsts, &(&1["target"] == "autogroup:self"))
+    dst_all_self? = dst_targets != [] and Enum.all?(dst_targets, &(&1 == "autogroup:self"))
 
     if src_has_self? and not dst_all_self? do
       [
@@ -334,7 +604,6 @@ defmodule Sixnet.Overlay.Policy.Validator do
           {nil, [%{path: "#{path}.src", message: "test src must be a non-empty string"}]}
       end
 
-    # Default test proto is tcp (6) when omitted, matching Tailscale.
     raw_proto = Map.get(test, "proto", "tcp")
     {proto, proto_errs} = parse_proto(raw_proto, "#{path}.proto")
 
@@ -372,11 +641,12 @@ defmodule Sixnet.Overlay.Policy.Validator do
 
   defp validate_test_src(src, ctx) do
     cond do
-      src == "*" or String.starts_with?(src, "group:") or String.starts_with?(src, "autogroup:") ->
-        {:error, "test src must name a specific user, host, dns_label, or IPv6 address"}
+      src == "*" or String.starts_with?(src, "group:") or String.starts_with?(src, "autogroup:") or
+          String.starts_with?(src, "link:") ->
+        {:error, "test src must name a specific user, tag, host, dns_label, or IPv6 address"}
 
       true ->
-        validate_selector(src, ctx)
+        validate_selector(src, ctx, :src)
     end
   end
 
@@ -403,7 +673,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
       cond do
         target == "*" or String.starts_with?(target, "group:") or
             String.starts_with?(target, "autogroup:") ->
-          {:error, "test target must name a specific user, host, dns_label, or IPv6 address"}
+          {:error,
+           "test target must name a specific user, tag, host, dns_label, link, or IPv6 address"}
 
         proto in @portless_protos ->
           {:ok, %{"raw" => entry, "target" => target, "port" => 0}}
@@ -425,10 +696,10 @@ defmodule Sixnet.Overlay.Policy.Validator do
 
   # ── Selectors, dst, ports, protocols, IPv6 CIDRs ──────────────────────────
 
-  defp validate_selector(entry, _ctx) when not is_binary(entry),
+  defp validate_selector(entry, _ctx, _role) when not is_binary(entry),
     do: {:error, "selector must be a string"}
 
-  defp validate_selector(entry, ctx) do
+  defp validate_selector(entry, ctx, role) do
     entry = String.trim(entry)
 
     cond do
@@ -438,15 +709,44 @@ defmodule Sixnet.Overlay.Policy.Validator do
       entry == "*" ->
         {:ok, "*"}
 
-      entry in ["autogroup:member", "autogroup:self"] ->
+      entry == "autogroup:member" ->
         {:ok, entry}
+
+      entry == "autogroup:self" ->
+        if role == :export do
+          {:error, "autogroup:self is not allowed in exports"}
+        else
+          {:ok, entry}
+        end
 
       String.starts_with?(entry, "autogroup:") ->
         {:error,
          "unsupported autogroup #{inspect(entry)}; supported: autogroup:member, autogroup:self"}
 
       String.starts_with?(entry, "tag:") ->
-        {:error, "device tags (#{entry}) are not supported yet"}
+        cond do
+          not valid_tag?(entry) ->
+            {:error, "invalid tag name #{inspect(entry)}"}
+
+          not MapSet.member?(ctx.tag_names, entry) ->
+            {:error, "tag #{inspect(entry)} must be declared in tagOwners before use"}
+
+          true ->
+            {:ok, entry}
+        end
+
+      String.starts_with?(entry, "link:") ->
+        cond do
+          role != :dst ->
+            {:error, "link: selectors are only allowed in dst (not in #{role})"}
+
+          parse_link_selector(entry) == :error ->
+            {:error,
+             "invalid link selector #{inspect(entry)}; expected link:<org-slug>/<label|*>"}
+
+          true ->
+            {:ok, entry}
+        end
 
       String.starts_with?(entry, "service:") ->
         {:error, "service selectors (#{entry}) are not supported yet"}
@@ -473,30 +773,28 @@ defmodule Sixnet.Overlay.Policy.Validator do
         {:error, "invalid selector #{inspect(entry)}"}
 
       true ->
-        # Either a host alias, a dns_label, or a user handle (e.g. ada@example.com)
         {:ok, entry}
     end
   end
 
-  defp parse_dst(entry, proto, ctx) when is_binary(entry) do
+  defp parse_acl_dst(entry, proto, ctx) when is_binary(entry) do
     with {:ok, %{target: target, ports: ranges}} <- split_dst_and_ports(entry, proto, ctx) do
       {:ok, %{"target" => target, "port_ranges" => ranges}}
     end
   end
 
-  defp parse_dst(_other, _proto, _ctx), do: {:error, "dst entry must be a string"}
+  defp parse_acl_dst(_other, _proto, _ctx), do: {:error, "dst entry must be a string"}
 
   defp split_dst_and_ports(entry, proto, ctx) do
     entry = String.trim(entry)
 
     with {:ok, raw_target, raw_ports} <- split_target_ports(entry),
-         {:ok, target} <- validate_selector(raw_target, ctx),
+         {:ok, target} <- validate_selector(raw_target, ctx, :dst),
          {:ok, ranges} <- parse_ports(raw_ports, proto) do
       {:ok, %{target: target, ports: ranges}}
     end
   end
 
-  # Bracketed IPv6 literal or CIDR: "[fd06:6e7:0:1::12]:5432" or "[fd06:6e7:0:1::/120]:*"
   defp split_target_ports("[" <> rest) do
     case String.split(rest, "]:", parts: 2) do
       [target, ports] when target != "" and ports != "" ->
@@ -508,8 +806,6 @@ defmodule Sixnet.Overlay.Policy.Validator do
   end
 
   defp split_target_ports(entry) do
-    # Split on the LAST colon so selectors like "group:eng:80,443" and
-    # "autogroup:self:*" work, while rejecting unbracketed IPv6 literals.
     case :binary.matches(entry, ":") do
       [] ->
         {:error, "destination #{inspect(entry)} must include :<ports> (e.g. #{entry}:*)"}
@@ -628,8 +924,6 @@ defmodule Sixnet.Overlay.Policy.Validator do
   # ── IPv6 / org-prefix containment ─────────────────────────────────────────
 
   defp looks_like_ipv6?(str) do
-    # Anything with two or more colons is either an IPv6 literal/CIDR or an
-    # invalid multi-colon token (our prefixes only have one colon).
     length(:binary.matches(str, ":")) >= 2
   end
 

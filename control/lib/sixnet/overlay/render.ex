@@ -283,9 +283,12 @@ defmodule Sixnet.Overlay.Render do
         ) :: map()
   def world_for(%Node{} = node, grants, services, reach_grants, _org_egress, opts) do
     own = own_grants(grants, node.id)
+    own_direct = Enum.filter(own, &is_nil(&1.link_id))
     services_by_id = by_id(services)
     policies = Map.get(opts, :policies, %{})
     claims = Map.get(opts, :claims, %{})
+    links_by_org = Map.get(opts, :links_by_org, %{})
+    link_ceilings_by_org = Map.get(opts, :link_ceilings_by_org, %{})
     touching_reach = Enum.filter(reach_grants, &touches?(&1, node.id, services_by_id))
 
     {version, filters} =
@@ -305,10 +308,14 @@ defmodule Sixnet.Overlay.Render do
            services: services,
            policies: policies,
            claims: claims,
+           links_by_org: links_by_org,
+           link_ceilings_by_org: link_ceilings_by_org,
            node_id: node.id,
            now: opts.now
          })}
       end
+
+    link_dns = link_dns_records(own_direct, grants, filters, links_by_org, opts.base_domain)
 
     %{
       "renderer_version" => version,
@@ -319,16 +326,57 @@ defmodule Sixnet.Overlay.Render do
       "names" => Enum.map(own, &name(&1, opts.base_domain)),
       "dns" =>
         Enum.map(
-          own,
+          own_direct,
           &%{
             "name" => opts.platform_hostname,
             "addr" => fetch_gateway!(opts.gateway_addresses, &1.organization_id)
           }
-        ) ++ Enum.map(opts.public_records, &public_record!(&1, opts.base_domain)),
+        ) ++ Enum.map(opts.public_records, &public_record!(&1, opts.base_domain)) ++ link_dns,
       "filters" => filters,
       "derp_map" => opts.derp_map
     }
     |> computer(opts.computer)
+  end
+
+  # Canonical provider FQDN aliases (`<source_label>.<provider_slug>.<base>`)
+  # pointing at the consumer-org guest `/128` for every linked target this node
+  # has a filter edge to, omitted when this node already holds a direct grant in
+  # that provider org (preventing DNS collision with the direct `/64`).
+  defp link_dns_records(_own_direct, _grants, _filters, links_by_org, _base_domain)
+       when map_size(links_by_org) == 0,
+       do: []
+
+  defp link_dns_records(own_direct, grants, filters, links_by_org, base_domain) do
+    direct_org_ids = MapSet.new(own_direct, & &1.organization_id)
+
+    visible_dsts =
+      filters
+      |> Enum.map(& &1["dst"])
+      |> MapSet.new()
+
+    grants
+    |> Enum.filter(&(&1.status == :active and not is_nil(&1.link_id)))
+    |> Enum.flat_map(fn grant ->
+      org_links = Map.get(links_by_org, grant.organization_id, %{})
+
+      case Map.get(org_links, grant.link_id) do
+        %{provider_org_id: provider_org_id} ->
+          addr = address(grant)
+
+          if MapSet.member?(visible_dsts, "#{addr}/128") and
+               not MapSet.member?(direct_org_ids, provider_org_id) do
+            # `grant.dns_label` is already "<source_label>.<provider_slug>".
+            [%{"name" => "#{grant.dns_label}.#{base_domain}", "addr" => addr}]
+          else
+            []
+          end
+
+        nil ->
+          []
+      end
+    end)
+    |> Enum.uniq()
+    |> Enum.sort_by(&{&1["name"], &1["addr"]})
   end
 
   # Written only when true: a `false` on every World would move every World.
@@ -501,6 +549,8 @@ defmodule Sixnet.Overlay.Render do
     gateways = gateways(services)
     policies = Map.get(input, :policies, %{})
     claims = Map.get(input, :claims, %{})
+    links_by_org = Map.get(input, :links_by_org, %{})
+    link_ceilings_by_org = Map.get(input, :link_ceilings_by_org, %{})
     node_id = Map.get(input, :node_id)
 
     reach_edges =
@@ -509,17 +559,34 @@ defmodule Sixnet.Overlay.Render do
       |> Enum.flat_map(&edge(&1, grants_by_place, services_by_id, gateways))
       |> Enum.map(fn {src, dst, port} -> {src, dst, nil, {port, port}} end)
 
-    policy_edges = compile_policy_edges(policies, grants, services, claims, node_id)
+    policy_edges =
+      compile_policy_edges(
+        policies,
+        grants,
+        services,
+        claims,
+        links_by_org,
+        link_ceilings_by_org,
+        node_id
+      )
 
     (reach_edges ++ policy_edges)
     |> collapse_v2()
   end
 
-  defp compile_policy_edges(policies, _grants, _services, _claims, _node_id)
+  defp compile_policy_edges(policies, _grants, _services, _claims, _links, _ceilings, _node_id)
        when map_size(policies) == 0,
        do: []
 
-  defp compile_policy_edges(policies, grants, services, claims, node_id) do
+  defp compile_policy_edges(
+         policies,
+         grants,
+         services,
+         claims,
+         links_by_org,
+         link_ceilings_by_org,
+         node_id
+       ) do
     grants_by_org = Enum.group_by(grants, & &1.organization_id)
     services_by_org = Enum.group_by(services, & &1.organization_id)
 
@@ -540,7 +607,9 @@ defmodule Sixnet.Overlay.Render do
       Compiler.compile(parsed_policy, %{
         grants: org_grants,
         services: org_services,
-        claims: org_claims
+        claims: org_claims,
+        links_by_id: Map.get(links_by_org, org_id, %{}),
+        link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
       })
     end)
     |> filter_for_node(own_cidrs)

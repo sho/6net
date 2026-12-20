@@ -252,6 +252,54 @@ defmodule SixnetAccountsWeb.CliController do
     end
   end
 
+  @doc "Sets org-scoped tags (`tag:*`) on a node in an organisation. Owner-only."
+  def set_node_tags(conn, %{"slug" => slug, "node_id" => node_id} = params) do
+    opts = [idempotency_key: conn |> get_req_header("idempotency-key") |> List.first()]
+
+    case Policies.set_node_tags(conn.assigns.account, slug, node_id, params["tags"], opts) do
+      {:ok, org, updated} -> json(conn, Map.put(updated, "org", org_view(org)))
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Lists open cross-organisation links. Any member may read."
+  def list_links(conn, %{"slug" => slug}) do
+    case Policies.list_links(conn.assigns.account, slug) do
+      {:ok, org, links} -> json(conn, Map.put(links, "org", org_view(org)))
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Offers a cross-organisation link to `consumer_slug`. Owner-only."
+  def offer_link(conn, %{"slug" => slug} = params) do
+    opts = [idempotency_key: conn |> get_req_header("idempotency-key") |> List.first()]
+
+    case Policies.offer_link(conn.assigns.account, slug, params["consumer_slug"], opts) do
+      {:ok, _org, offered} -> conn |> put_status(201) |> json(offered)
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Accepts a pending cross-organisation link offer using its one-time token. Owner-only."
+  def accept_link(conn, %{"slug" => slug} = params) do
+    opts = [idempotency_key: conn |> get_req_header("idempotency-key") |> List.first()]
+
+    case Policies.accept_link(conn.assigns.account, slug, params["token"], opts) do
+      {:ok, _org, accepted} -> json(conn, accepted)
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
+  @doc "Revokes an open cross-organisation link from either side. Owner-only."
+  def revoke_link(conn, %{"slug" => slug, "link_id" => link_id}) do
+    opts = [idempotency_key: conn |> get_req_header("idempotency-key") |> List.first()]
+
+    case Policies.revoke_link(conn.assigns.account, slug, link_id, opts) do
+      {:ok, _org, revoked} -> json(conn, revoked)
+      {:error, reason} -> refuse(conn, reason)
+    end
+  end
+
   defp refuse(conn, {:invalid_policy, diagnostics}) do
     conn
     |> put_status(422)
@@ -307,7 +355,11 @@ defmodule SixnetAccountsWeb.CliController do
   defp status(:invite_expired), do: {410, "invite_expired"}
   defp status(:wrong_account), do: {403, "wrong_account"}
   defp status(:forbidden), do: {403, "forbidden"}
+  defp status(:tag_not_allowed), do: {403, "tag_not_allowed"}
   defp status(:etag_mismatch), do: {409, "etag_mismatch"}
+  defp status(:already_linked), do: {409, "already_linked"}
+  defp status(:invalid_tag), do: {422, "invalid_tag"}
+  defp status(:self_link), do: {422, "self_link"}
   defp status(:org_closed), do: {410, "org_closed"}
   defp status(:org_full), do: {409, "org_full"}
   defp status(other), do: {422, to_string(other)}

@@ -10,13 +10,22 @@
 <% end %>
 </dl>
 
-<p>Write a Tailscale-style HuJSON policy (<code>groups</code>, <code>hosts</code>, <code>acls</code>, and inline <code>tests</code>). Rules apply strictly inside <code><%= @org.prefix %></code> and add to existing service shares and platform defaults.</p>
+<p>Write a Tailscale-style HuJSON policy (<code>groups</code>, <code>hosts</code>, <code>tagOwners</code>, <code>grants</code>, <code>acls</code>, <code>exports</code>, and inline <code>tests</code>). Rules apply strictly inside <code><%= @org.prefix %></code> and add to existing service shares and platform defaults.</p>
 
 <%= if @diagnostics != [] do %>
 <h2>Policy errors</h2>
 <ul>
 <%= for diag <- @diagnostics do %>
   <li><code><%= diag["path"] %></code>: <%= diag["message"] %></li>
+<% end %>
+</ul>
+<% end %>
+
+<%= if @warnings != [] do %>
+<h2>Warnings</h2>
+<ul>
+<%= for warn <- @warnings do %>
+  <li><code><%= warn["path"] %></code> (<%= warn["code"] %>): <%= warn["message"] %></li>
 <% end %>
 </ul>
 <% end %>
@@ -41,6 +50,65 @@
 <% else %>
 <p>Only an owner can edit this policy.</p>
 <pre><code><%= if @draft == "", do: "// No access policy configured (default-deny).", else: @draft %></code></pre>
+<% end %>
+
+<h2>Cross-organisation links</h2>
+<%= if @link_token do %>
+<p>One-time link offer token (shown once): <code id="link-token"><%= @link_token %></code></p>
+<% end %>
+
+<h3>Outgoing (exported to another organisation)</h3>
+<%= if @links["outgoing"] == [] do %>
+<p>None.</p>
+<% else %>
+<ul class="rows">
+<%= for link <- @links["outgoing"] do %>
+  <li>
+    <span>to <code><%= link["consumer"]["slug"] %></code> · <%= link["status"] %></span>
+<%= if @role == :owner do %>
+    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/#{link["id"]}/revoke" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">Revoke</button>
+    </form>
+<% end %>
+  </li>
+<% end %>
+</ul>
+<% end %>
+
+<h3>Incoming (imported from another organisation)</h3>
+<%= if @links["incoming"] == [] do %>
+<p>None.</p>
+<% else %>
+<ul class="rows">
+<%= for link <- @links["incoming"] do %>
+  <li>
+    <span>from <code><%= link["provider"]["slug"] %></code> · <%= link["status"] %></span>
+<%= if @role == :owner do %>
+    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/#{link["id"]}/revoke" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="quiet">Revoke</button>
+    </form>
+<% end %>
+  </li>
+<% end %>
+</ul>
+<% end %>
+
+<%= if @role == :owner do %>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/offer" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="consumer_slug">Offer link to organisation slug</label>
+  <input id="consumer_slug" name="consumer_slug" type="text" autocomplete="off" required>
+  <button type="submit" class="quiet">Offer link</button>
+</form>
+
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/accept" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <label for="token">Accept link offer token</label>
+  <input id="token" name="token" type="text" autocomplete="off" required>
+  <button type="submit" class="quiet">Accept link</button>
+</form>
 <% end %>
 
 <h2>Reference</h2>

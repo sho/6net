@@ -36,6 +36,7 @@ defmodule Sixnet.Overlay.Inspection do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.ReachGrant
@@ -142,12 +143,16 @@ defmodule Sixnet.Overlay.Inspection do
 
     connections =
       if policy.parsed_policy do
+        link_ctx = OrgLinks.consumer_link_context(org.id)
+
         %{
           reach_grants: reaches,
           grants: grants,
           services: services,
           policies: %{org.id => policy.parsed_policy},
           claims: %{org.id => Policies.claims_with_handles(org.id)},
+          links_by_org: %{org.id => link_ctx.links_by_id},
+          link_ceilings_by_org: %{org.id => link_ctx.link_ceilings},
           now: DateTime.utc_now()
         }
         |> Render.filters_v2_for()
@@ -549,6 +554,8 @@ defmodule Sixnet.Overlay.Inspection do
 
     {matching, allowing} =
       if policy.parsed_policy do
+        link_ctx = OrgLinks.consumer_link_context(org.id)
+
         filters =
           Render.filters_v2_for(%{
             reach_grants: from_reach,
@@ -556,6 +563,8 @@ defmodule Sixnet.Overlay.Inspection do
             services: services,
             policies: %{org.id => policy.parsed_policy},
             claims: %{org.id => Policies.claims_with_handles(org.id)},
+            links_by_org: %{org.id => link_ctx.links_by_id},
+            link_ceilings_by_org: %{org.id => link_ctx.link_ceilings},
             now: now
           })
 

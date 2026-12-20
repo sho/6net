@@ -3,9 +3,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
   Evaluates the inline `tests` block of a validated network ACL policy.
 
   Runs against live organization grants AND synthesises ephemeral endpoints for
-  users, `hosts` aliases, or IPv6 literals named in a test that do not yet have
-  an enrolled device — so an admin can write and verify a policy before every
-  machine joins the network.
+  users, `tag:*` selectors, `hosts` aliases, `link:` targets, or IPv6 literals
+  named in a test that do not yet have an enrolled device.
   """
 
   alias Sixnet.Overlay.Network
@@ -101,26 +100,24 @@ defmodule Sixnet.Overlay.Policy.Tester do
     end)
   end
 
-  # `nil` proto in Tailscale FilterRule matches TCP (6), UDP (17), and ICMPv6 (58).
   defp proto_matches?(nil, proto), do: proto in [6, 17, 58]
   defp proto_matches?(e_proto, proto), do: e_proto == proto
 
-  # Ensures both the test's `src` and every `accept`/`deny` target resolve to at
-  # least one endpoint in `opts` — reusing real org grants when present, or
-  # creating synthetic grants inside the org's `/64` (starting from high
-  # host_index values that do not collide with real grants) when a user/host has
-  # no live device yet.
   defp augment_for_test(src_sel, targets, policy, network, opts) do
     base_grants = Enum.filter(opts.grants, &(&1.status == :active))
     base_claims = Map.get(opts, :claims, %{})
     subjects_by_handle = Map.get(opts, :subjects_by_handle, %{})
+    links_by_id = Map.get(opts, :links_by_id, %{})
+    link_ceilings = Map.get(opts, :link_ceilings, %{})
     hosts = Map.get(policy, "hosts", %{})
 
     used_indices = MapSet.new(base_grants, & &1.host_index)
-    # Start synthetic indices near the top of the 32-bit host space.
+
     state = %{
       grants: base_grants,
       claims: base_claims,
+      links_by_id: links_by_id,
+      link_ceilings: link_ceilings,
       used_indices: used_indices,
       next_synthetic: 0xFFFF_0000,
       hosts: hosts,
@@ -135,13 +132,17 @@ defmodule Sixnet.Overlay.Policy.Tester do
       |> Enum.map(& &1["target"])
       |> Enum.uniq()
       |> Enum.reduce({%{}, state}, fn target, {map, st} ->
-        # When a test checks `src: ada` -> `dst: ada:22` (testing autogroup:self),
-        # `ada` needs a SECOND device if she only had one so `src != dst` holds.
         {cidrs, st} = ensure_endpoint(target, {:dst, src_sel, src_cidrs}, st)
         {Map.put(map, target, cidrs), st}
       end)
 
-    aug_opts = %{opts | grants: state.grants, claims: state.claims}
+    aug_opts =
+      opts
+      |> Map.put(:grants, state.grants)
+      |> Map.put(:claims, state.claims)
+      |> Map.put(:links_by_id, state.links_by_id)
+      |> Map.put(:link_ceilings, state.link_ceilings)
+
     {aug_opts, src_cidrs, target_map}
   end
 
@@ -149,10 +150,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
     existing = matching_cidrs(selector, state)
 
     cond do
-      # If testing same-user self reach (`src: ada` -> `dst: ada:22`) and `ada`
-      # has only one device, synthesise a sibling device for `ada`.
       match?({:dst, ^selector, [_single]}, role) and length(existing) == 1 and
-          user_selector?(selector, state) ->
+          (user_selector?(selector, state) or String.starts_with?(selector, "tag:")) ->
         {cidr, state} = add_synthetic_for_selector(selector, state)
         {[cidr], state}
 
@@ -177,6 +176,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     grants = state.grants
     claims = state.claims
     hosts = state.hosts
+    links_by_id = state.links_by_id
 
     endpoints =
       Enum.map(grants, fn grant ->
@@ -184,32 +184,66 @@ defmodule Sixnet.Overlay.Policy.Tester do
           Prefix.address(grant.organization.overlay_prefix, grant.host_index)
 
         claim = Map.get(claims, grant.node_id, %{})
+        link_info = grant.link_id && Map.get(links_by_id, grant.link_id)
+        provider_slug = link_info && link_info.provider_slug
+
+        source_label =
+          if provider_slug,
+            do: String.trim_trailing(grant.dns_label, "." <> provider_slug),
+            else: nil
 
         %{
           dns_label: grant.dns_label,
           addr_tuple: addr_tuple,
           cidr: "#{:inet.ntoa(addr_tuple)}/128",
-          user_id: Map.get(claim, :user_id),
-          handle: claim[:handle] && String.downcase(claim[:handle])
+          user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
+          handle:
+            if(is_nil(grant.link_id),
+              do: claim[:handle] && String.downcase(claim[:handle]),
+              else: nil
+            ),
+          tags: MapSet.new(grant.tags || []),
+          link_id: grant.link_id,
+          link_provider_slug: provider_slug,
+          link_source_label: source_label
         }
       end)
+
+    local = Enum.filter(endpoints, &is_nil(&1.link_id))
 
     cond do
       String.starts_with?(selector, "user:") ->
         uuid = String.trim_leading(selector, "user:")
-        endpoints |> Enum.filter(&(&1.user_id == uuid)) |> Enum.map(& &1.cidr)
+        local |> Enum.filter(&(&1.user_id == uuid)) |> Enum.map(& &1.cidr)
+
+      String.starts_with?(selector, "tag:") ->
+        local |> Enum.filter(&MapSet.member?(&1.tags, selector)) |> Enum.map(& &1.cidr)
+
+      String.starts_with?(selector, "link:") ->
+        case Validator.parse_link_selector(selector) do
+          {:ok, slug, "*"} ->
+            endpoints |> Enum.filter(&(&1.link_provider_slug == slug)) |> Enum.map(& &1.cidr)
+
+          {:ok, slug, label} ->
+            endpoints
+            |> Enum.filter(&(&1.link_provider_slug == slug and &1.link_source_label == label))
+            |> Enum.map(& &1.cidr)
+
+          :error ->
+            []
+        end
 
       Map.has_key?(hosts, selector) ->
         {:ok, net_addr, mask} = Validator.parse_ipv6_cidr(Map.fetch!(hosts, selector))
 
-        endpoints
+        local
         |> Enum.filter(&Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
         |> Enum.map(& &1.cidr)
 
       String.contains?(selector, ":") ->
         case Validator.parse_ipv6_cidr(selector) do
           {:ok, net_addr, mask} ->
-            endpoints
+            local
             |> Enum.filter(&Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
             |> Enum.map(& &1.cidr)
 
@@ -219,12 +253,10 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
       true ->
         lower = String.downcase(selector)
-        by_handle = Enum.filter(endpoints, &(&1.handle == lower))
+        by_handle = Enum.filter(local, &(&1.handle == lower))
 
         matched =
-          if by_handle != [],
-            do: by_handle,
-            else: Enum.filter(endpoints, &(&1.dns_label == lower))
+          if by_handle != [], do: by_handle, else: Enum.filter(local, &(&1.dns_label == lower))
 
         Enum.map(matched, & &1.cidr)
     end
@@ -234,7 +266,24 @@ defmodule Sixnet.Overlay.Policy.Tester do
     cond do
       String.starts_with?(selector, "user:") ->
         uuid = String.trim_leading(selector, "user:")
-        add_synthetic_grant(%{user_id: uuid, handle: nil, dns_label: "syn-u"}, nil, state)
+
+        add_synthetic_grant(
+          %{user_id: uuid, handle: nil, dns_label: "syn-u", tags: []},
+          nil,
+          state
+        )
+
+      String.starts_with?(selector, "tag:") ->
+        add_synthetic_grant(
+          %{user_id: nil, handle: nil, dns_label: "syn-tag", tags: [selector]},
+          nil,
+          state
+        )
+
+      String.starts_with?(selector, "link:") ->
+        # A test targeting a link that isn't currently live/exported has no live
+        # provider ceiling; leave unmatched so accept fails honestly unless linked.
+        {nil, state}
 
       Map.has_key?(state.hosts, selector) ->
         cidr_str = Map.fetch!(state.hosts, selector)
@@ -249,18 +298,16 @@ defmodule Sixnet.Overlay.Policy.Tester do
         case Map.get(state.subjects_by_handle, lower) do
           %{id: user_id} ->
             add_synthetic_grant(
-              %{user_id: user_id, handle: lower, dns_label: "syn-u"},
+              %{user_id: user_id, handle: lower, dns_label: "syn-u", tags: []},
               nil,
               state
             )
 
           nil ->
-            # Treat unknown handle-like strings (or names in groups) as synthetic users;
-            # otherwise as synthetic dns_label.
             syn_user_id = deterministic_uuid(lower)
 
             add_synthetic_grant(
-              %{user_id: syn_user_id, handle: lower, dns_label: lower},
+              %{user_id: syn_user_id, handle: lower, dns_label: lower, tags: []},
               nil,
               state
             )
@@ -273,10 +320,13 @@ defmodule Sixnet.Overlay.Policy.Tester do
       {:ok, addr_tuple, _mask} ->
         case Prefix.locate(%Postgrex.INET{address: addr_tuple, netmask: 128}) do
           {:ok, _prefix, host_index} ->
-            add_synthetic_grant(%{user_id: nil, handle: nil, dns_label: label}, host_index, state)
+            add_synthetic_grant(
+              %{user_id: nil, handle: nil, dns_label: label, tags: []},
+              host_index,
+              state
+            )
 
           {:error, _} ->
-            # Address inside the /64 with host_index 0 (e.g. a /120 network base): pick host_index 1 if in CIDR.
             {nil, state}
         end
 
@@ -305,6 +355,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
       organization: state.network,
       host_index: host_index,
       dns_label: claim_info.dns_label,
+      tags: claim_info.tags || [],
       status: :active
     }
 
@@ -339,15 +390,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
     <<a::32, b::16, c::16, d::16, e::48, _rest::binary>> =
       :crypto.hash(:sha256, "6net:test:" <> name)
 
-    # Format as UUID string
     Enum.join(
-      [
-        hex(a, 8),
-        hex(b, 4),
-        hex(c, 4),
-        hex(d, 4),
-        hex(e, 12)
-      ],
+      [hex(a, 8), hex(b, 4), hex(c, 4), hex(d, 4), hex(e, 12)],
       "-"
     )
   end
