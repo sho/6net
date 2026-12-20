@@ -88,6 +88,13 @@ defmodule Sixnet.Overlay do
   projection, so the removal row commits with the revoke and a render's
   foreign-key lock on the node cannot invert the order.
 
+  A transaction that needs the locks of several organizations takes them all
+  in one sorted pass and none after it, because one taken later may sort before
+  one it holds. A node may gain a place in another tenant's organization after
+  that pass, under that tenant's locks. What turns out to need a lock it does
+  not hold rolls back and starts again
+  (`Sixnet.Overlay.Nodes.with_fresh_orgs/1`).
+
   Desk service changes then take `desk_machine_node:<node_id>` before
   `desk_machine:<install_id>`, to serialize sibling install links across
   organizations. A Desk declaration takes the reach and egress org locks up
@@ -132,7 +139,7 @@ defmodule Sixnet.Overlay do
   So no node's lock is taken after it. A transaction that revokes several
   nodes locks every one of them before the first revoke: a machine's removal
   (`Sixnet.Accounts`) and a person's last membership ending
-  (`Sixnet.Overlay.UserGrants.reconcile_locked/1`). Otherwise the second
+  (`Sixnet.Overlay.UserGrants.reconcile_locked/2`). Otherwise the second
   node's lock would wait beneath this one, while a rotation of that node from
   head holds the node's lock and waits for this one.
   `Sixnet.Overlay.DerpLockOrderTest` pins it.
@@ -435,8 +442,10 @@ defmodule Sixnet.Overlay do
   @doc "The organizations `lock_user_organizations/2` would lock for these people, as one set: `Sixnet.Overlay.UserGrants.organization_ids_for_users/1`."
   defdelegate organization_ids_for_users(user_ids), to: UserGrants
 
-  @doc "Reconciles a person's grants for a caller that already holds their person lock: `Sixnet.Overlay.UserGrants.reconcile_locked/1`."
-  defdelegate reconcile_locked_user_grants(user), to: UserGrants, as: :reconcile_locked
+  @doc "Reconciles a person's grants for a caller that already holds their person lock and the organization locks `lock_user_organizations/2` answered: `Sixnet.Overlay.UserGrants.reconcile_locked/2`."
+  defdelegate reconcile_locked_user_grants(user, locked_org_ids),
+    to: UserGrants,
+    as: :reconcile_locked
 
   @doc "Removes a machine and everything it holds on the network: `Sixnet.Overlay.Roster.remove_machine/2`."
   defdelegate remove_machine(actor, machine), to: Sixnet.Overlay.Roster
@@ -446,6 +455,9 @@ defmodule Sixnet.Overlay do
 
   @doc "Ends a person's membership and the addresses it gave: `Sixnet.Overlay.Roster.end_membership/2`."
   defdelegate end_membership(user, network), to: Sixnet.Overlay.Roster
+
+  @doc "Ends every membership a person holds and marks them removed: `Sixnet.Overlay.Roster.remove_person/1`."
+  defdelegate remove_person(user), to: Sixnet.Overlay.Roster
 
   @doc "Closes a network: `Sixnet.Overlay.Roster.close_network/1`."
   defdelegate close_network(network), to: Sixnet.Overlay.Roster

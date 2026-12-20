@@ -30,6 +30,9 @@ defmodule Sixnet.Overlay.Roster do
   instant, and a reopen restores exactly those. Ending one then moves its
   end from that instant to now, so a reopen leaves it ended.
 
+  `remove_person/1` ends all they hold and marks them removed, in one
+  transaction that takes its locks once.
+
   ## A network
 
   `close_network/1` stops the network carrying anything: every live
@@ -42,6 +45,17 @@ defmodule Sixnet.Overlay.Roster do
   Both take the network's row, then each member's lock in ascending id, then
   the network locks of every network those members are in: the order a join
   and a removal take them in.
+
+  ## A network it has not locked
+
+  Every call here locks all the networks it may need at once, in order, and
+  none after that. A person's device can be attached to another tenant while
+  the call runs, under locks that are not this call's, and so be in a network
+  that was not there to lock. If what is being done needs that network the call
+  starts again from the beginning, at most three times. It cannot where it is
+  part of a caller's transaction, whose locks it cannot let go: there, or after
+  the third, the answer is `{:error, :machine_access_changed}`, nothing is
+  written and the caller tries again.
   """
 
   import Ecto.Query
@@ -54,6 +68,7 @@ defmodule Sixnet.Overlay.Roster do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Repo
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Membership
@@ -109,11 +124,11 @@ defmodule Sixnet.Overlay.Roster do
 
   @spec close_network(Network.t()) :: {:ok, Network.t()} | {:error, :already_closed | term()}
   def close_network(%Network{id: network_id}) do
-    AfterCommit.transact(fn ->
+    transact(fn ->
       with :ok <- lock_network(network_id),
-           :ok <- lock_members(live_member_ids(network_id), network_id),
+           {:ok, locked} <- lock_members(live_member_ids(network_id), network_id),
            {:ok, closed} <- mark_closed(network_id),
-           :ok <- end_for_close(closed),
+           :ok <- end_for_close(closed, locked),
            {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
         {:ok, closed}
       end
@@ -124,18 +139,26 @@ defmodule Sixnet.Overlay.Roster do
 
   @spec reopen_network(Network.t()) :: {:ok, Network.t()} | {:error, :not_closed | term()}
   def reopen_network(%Network{id: network_id}) do
-    AfterCommit.transact(fn ->
+    transact(fn ->
       with :ok <- lock_network(network_id),
            %DateTime{} = closed_at <- closed_at(network_id) || {:error, :not_closed},
-           :ok <- lock_members(ended_by_close_ids(network_id, closed_at), network_id),
+           {:ok, locked} <- lock_members(ended_by_close_ids(network_id, closed_at), network_id),
            {:ok, reopened} <- mark_reopened(network_id),
-           :ok <- restore_ended_by_close(network_id, closed_at),
+           :ok <- restore_ended_by_close(network_id, closed_at, locked),
            {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
         {:ok, reopened}
       end
       |> unless_already(:not_closed)
     end)
     |> already()
+  end
+
+  # For a transaction that locks networks and then reconciles under them.
+  defp transact(fun) do
+    case Nodes.with_fresh_orgs(fn -> AfterCommit.transact(fun) end) do
+      {:error, {:revocation_orgs_changed, _node_id}} -> {:error, :machine_access_changed}
+      result -> result
+    end
   end
 
   # A network that is already so has had nothing written, so its transaction
@@ -179,10 +202,10 @@ defmodule Sixnet.Overlay.Roster do
   # the members after them; a membership ended meanwhile is simply not found
   # live by the update that follows.
   defp lock_members(user_ids, network_id) do
-    with :ok <- each(user_ids, &Overlay.lock_user_admission/1) do
-      Overlay.lock_machine_organizations([
-        network_id | Overlay.organization_ids_for_users(user_ids)
-      ])
+    with :ok <- each(user_ids, &Overlay.lock_user_admission/1),
+         org_ids = [network_id | Overlay.organization_ids_for_users(user_ids)],
+         :ok <- Overlay.lock_machine_organizations(org_ids) do
+      {:ok, MapSet.new(org_ids)}
     end
   end
 
@@ -207,7 +230,7 @@ defmodule Sixnet.Overlay.Roster do
   end
 
   # Stamped with the close's own instant, which is how a reopen finds them.
-  defp end_for_close(%Network{id: network_id, closed_at: closed_at}) do
+  defp end_for_close(%Network{id: network_id, closed_at: closed_at}, locked) do
     {_count, user_ids} =
       from(m in Membership,
         where: m.organization_id == ^network_id and is_nil(m.ended_at),
@@ -215,12 +238,12 @@ defmodule Sixnet.Overlay.Roster do
       )
       |> Repo.update_all(set: [ended_at: closed_at, updated_at: closed_at])
 
-    reconcile(user_ids)
+    reconcile(user_ids, locked)
   end
 
   # After `closed_at` is cleared, so each pass reads the membership as live
   # in an open network.
-  defp restore_ended_by_close(network_id, closed_at) do
+  defp restore_ended_by_close(network_id, closed_at, locked) do
     {_count, user_ids} =
       from(m in Membership,
         where: m.organization_id == ^network_id and m.ended_at == ^closed_at,
@@ -228,18 +251,20 @@ defmodule Sixnet.Overlay.Roster do
       )
       |> Repo.update_all(set: [ended_at: nil, updated_at: DateTime.utc_now()])
 
-    reconcile(user_ids)
+    reconcile(user_ids, locked)
   end
 
-  defp reconcile(user_ids) do
+  defp reconcile(user_ids, locked) do
     user_ids
     |> Enum.sort()
-    |> each(fn user_id ->
-      with {:ok, _reconciled} <- Overlay.reconcile_locked_user_grants(Subjects.get(user_id)),
-           {:ok, _job} <- Overlay.enqueue_user_grant_reconciliation(user_id) do
-        :ok
-      end
-    end)
+    |> each(&reconcile_person(Subjects.get(&1), locked))
+  end
+
+  defp reconcile_person(%Subject{id: user_id} = user, locked) do
+    with {:ok, _reconciled} <- Overlay.reconcile_locked_user_grants(user, locked),
+         {:ok, _job} <- Overlay.enqueue_user_grant_reconciliation(user_id) do
+      :ok
+    end
   end
 
   defp each(items, fun) do
@@ -264,14 +289,33 @@ defmodule Sixnet.Overlay.Roster do
   @spec end_membership(Subject.t(), Network.t()) ::
           {:ok, Membership.t()} | {:error, :membership_not_found | term()}
   def end_membership(%Subject{kind: "user", id: user_id} = user, %Network{id: network_id}) do
-    AfterCommit.transact(fn ->
+    transact(fn ->
       with :ok <- Overlay.lock_user_admission(user_id),
-           :ok <- Overlay.lock_user_organizations(user_id, [network_id]),
+           {:ok, locked} <- Overlay.lock_user_organizations(user_id, [network_id]),
            {:ok, ended} <- end_row(network_id, user_id, closed_at(network_id)),
-           {:ok, _reconciled} <- Overlay.reconcile_locked_user_grants(user),
-           {:ok, _job} <- Overlay.enqueue_user_grant_reconciliation(user_id) do
+           :ok <- reconcile_person(user, locked) do
         {:ok, ended}
       end
+    end)
+  end
+
+  @spec remove_person(Subject.t()) :: {:ok, Subject.t()} | {:error, term()}
+  def remove_person(%Subject{kind: "user", id: user_id} = user) do
+    transact(fn ->
+      with :ok <- Overlay.lock_user_admission(user_id),
+           {:ok, locked} <- Overlay.lock_user_organizations(user_id),
+           :ok <- end_rows(user),
+           :ok <- reconcile_person(user, locked) do
+        Subjects.remove(user)
+      end
+    end)
+  end
+
+  defp end_rows(%Subject{id: user_id} = user) do
+    user
+    |> Subjects.networks_of()
+    |> each(fn %Network{id: network_id} ->
+      with {:ok, _ended} <- end_row(network_id, user_id, nil), do: :ok
     end)
   end
 

@@ -25,6 +25,7 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeReducer
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Subjects
 
   describe "the fold" do
     @start ~U[2026-12-20 10:00:00.000000Z]
@@ -267,11 +268,11 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
 
   describe "what may not be attached" do
     setup do
-      platform!()
+      %{node: gateway} = platform!()
       stub_head!()
       scope = overlay_scope_fixture()
       %{node: node} = registered_enrollment_fixture(scope)
-      %{scope: scope, node: node}
+      %{scope: scope, node: node, gateway: gateway}
     end
 
     test "a runtime's enrolment", ctx do
@@ -284,6 +285,68 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
       {node, _grant} = case_node_fixture(ctx.scope)
       %{enrollment: enrollment, nonce: nonce} = issued(ctx.scope, %{user_id: ctx.scope.id})
       assert refused(node, enrollment, nonce)
+    end
+
+    test "the platform's enrolment, whatever it is for", ctx do
+      platform = Actor.system(:test, network_id: Network.platform_id())
+      staff = person_of(ctx.scope).id
+      {:ok, _membership} = Subjects.add_member(platform.network_id, staff)
+
+      for owner <- [%{machine_id: ctx.gateway.machine_id}, %{user_id: staff}] do
+        %{enrollment: enrollment, nonce: nonce} = issued(platform, owner)
+        assert refused(ctx.node, enrollment, nonce)
+      end
+
+      assert [%{user_id: user_id}] = NodeClaims.live(ctx.node.id)
+      assert user_id == ctx.scope.id
+    end
+
+    test "the platform's gateway", ctx do
+      %{enrollment: enrollment, nonce: nonce} = issued(ctx.scope, %{user_id: ctx.scope.id})
+      assert refused(ctx.gateway, enrollment, nonce)
+    end
+
+    # Marked by the trade that minted it, or only by the machine it is for.
+    test "a computer's enrolment", ctx do
+      {computer, machine} = computers_machine!(ctx.scope)
+
+      for owner <- [
+            %{machine_id: machine, computer_id: computer},
+            %{machine_id: machine}
+          ] do
+        %{enrollment: enrollment, nonce: nonce} = issued(ctx.scope, owner)
+        assert refused(ctx.node, enrollment, nonce)
+      end
+    end
+
+    test "a computer's node", ctx do
+      {_computer, machine} = computers_machine!(ctx.scope)
+      {node, _grant} = granted_node_fixture(ctx.scope, %{machine_id: machine})
+      %{enrollment: enrollment, nonce: nonce} = issued(ctx.scope, %{user_id: ctx.scope.id})
+      assert refused(node, enrollment, nonce)
+    end
+
+    # Asked of the writer itself, which decides under the node's lock.
+    test "and the claim is what refuses the node", ctx do
+      {runtime, _grant} = case_node_fixture(ctx.scope)
+      {_computer, machine} = computers_machine!(ctx.scope)
+      {computers, _grant} = granted_node_fixture(ctx.scope, %{machine_id: machine})
+
+      for node <- [ctx.gateway, runtime, computers] do
+        assert {:error, :node_not_shareable} =
+                 Nodes.claim(ctx.scope, node, %{user_id: ctx.scope.id, name: "theirs"})
+      end
+    end
+
+    defp computers_machine!(scope) do
+      [computer, machine] = [UUIDv7.generate(), UUIDv7.generate()]
+      subject = %{label: "box", organization_id: scope.network_id}
+      {:ok, _} = Subjects.put(Map.merge(subject, %{id: computer, kind: "computer"}))
+
+      {:ok, _} =
+        Subjects.put(Map.merge(subject, %{id: machine, kind: "machine", computer_id: computer}))
+
+      {computer, machine}
     end
 
     defp issued(scope, owner) do

@@ -246,6 +246,10 @@ days.
   lasts up to five minutes, and the call then runs again.
 - A call that was refused does not spend its key. Nothing it began is left
   open, so it can be sent again with the same key.
+- 503 `retry` means what the call was about changed while it ran: ending a
+  membership, removing a person or a machine, or closing or reopening a network
+  may meet a device being attached to another tenant. Nothing was changed. Send
+  it again.
 
 ### Events
 

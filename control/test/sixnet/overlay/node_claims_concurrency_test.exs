@@ -30,6 +30,7 @@ defmodule Sixnet.Overlay.NodeClaimsConcurrencyTest do
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
+  alias Sixnet.Subjects.Membership
   alias Sixnet.Subjects.Subject
   alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
@@ -313,6 +314,181 @@ defmodule Sixnet.Overlay.NodeClaimsConcurrencyTest do
       race([fn -> release(ctx.one, ctx.laptop) end, end_membership])
       assert assert_consistent(ctx.laptop) == []
       assert placed(ctx.laptop) == []
+    end
+  end
+
+  # What a person's tenant does to their memberships holds the locks of the
+  # person's networks while another tenant, under another person's lock, gives
+  # the device a network sorting before them. The membership's row is held here,
+  # which stops the first between taking its locks and acting on them.
+  describe "a second tenant attaches and lets go while the first ends a membership," do
+    setup ctx do
+      # `behind` is the one whose network is locked first.
+      [behind, owner] = Enum.sort_by([ctx.one, ctx.two], & &1.network)
+      laptop = if owner == ctx.one, do: ctx.laptop, else: unboxed(fn -> join!(owner) end)
+      %{behind: behind, owner: owner, laptop: laptop, material: unboxed(fn -> mint!(behind) end)}
+    end
+
+    defp person(tenant), do: Repo.get!(Subject, tenant.person)
+    defp network(tenant), do: Repo.get!(Network, tenant.network)
+
+    # `fun` on a connection of its own. An error is an answer, so that a
+    # deadlock is reported as one and not as a crash.
+    defp connected(fun) do
+      parent = self()
+
+      task =
+        Task.async(fn ->
+          unboxed(fn ->
+            %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:connected, self(), backend})
+
+            try do
+              fun.()
+            rescue
+              error -> {:raised, Exception.message(error)}
+            end
+          end)
+        end)
+
+      pid = task.pid
+      assert_receive {:connected, ^pid, backend}, 10_000
+      {task, backend}
+    end
+
+    defp await_blocked({task, backend}, left \\ 2_000) do
+      %{rows: [[blocked]]} =
+        unboxed(fn -> Repo.query!("SELECT cardinality(pg_blocking_pids($1)) > 0", [backend]) end)
+
+      cond do
+        blocked ->
+          :ok
+
+        answer = Task.yield(task, 5) ->
+          flunk("it did not wait, and answered #{inspect(answer)}")
+
+        left == 0 ->
+          flunk("it neither waited nor answered")
+
+        true ->
+          await_blocked({task, backend}, left - 1)
+      end
+    end
+
+    # Runs `first` up to the owner's membership rows, then `meanwhile`, then
+    # lets `first` go on.
+    defp held_at_membership(owner, first, meanwhile) do
+      parent = self()
+
+      {holder, _backend} =
+        connected(fn ->
+          Repo.transaction(fn ->
+            Repo.all(from(m in Membership, where: m.user_id == ^owner.person, lock: "FOR UPDATE"))
+
+            send(parent, :held)
+            receive do: (:let_go -> :ok)
+          end)
+        end)
+
+      assert_receive :held, 10_000
+      {task, _backend} = running = connected(first)
+      await_blocked(running)
+      result = meanwhile.()
+      send(holder.pid, :let_go)
+      Task.await(holder, 10_000)
+      {Task.await(task, 30_000), result}
+    end
+
+    # The release is left waiting for the owner's network with its own locked.
+    defp against_attach_and_release(ctx, first) do
+      {answer, releasing} =
+        held_at_membership(ctx.owner, first, fn ->
+          assert {:ok, _} = unboxed(fn -> attach(ctx.laptop, ctx.material) end)
+          {task, _backend} = running = connected(fn -> release(ctx.behind, ctx.laptop) end)
+          await_blocked(running)
+          task
+        end)
+
+      {answer, Task.await(releasing, 30_000)}
+    end
+
+    test "ending a membership", ctx do
+      first = fn -> Overlay.end_membership(person(ctx.owner), network(ctx.owner)) end
+      assert {{:ok, _}, {:ok, _}} = against_attach_and_release(ctx, first)
+      assert assert_consistent(ctx.laptop) == []
+    end
+
+    test "closing the network", ctx do
+      first = fn -> Overlay.close_network(network(ctx.owner)) end
+      assert {{:ok, _}, {:ok, _}} = against_attach_and_release(ctx, first)
+      assert assert_consistent(ctx.laptop) == [ctx.owner.id]
+    end
+
+    test "reopening the network", ctx do
+      unboxed(fn -> {:ok, _} = Overlay.close_network(network(ctx.owner)) end)
+      first = fn -> Overlay.reopen_network(network(ctx.owner)) end
+      assert {{:ok, _}, {:ok, _}} = against_attach_and_release(ctx, first)
+      assert assert_consistent(ctx.laptop) == [ctx.owner.id]
+    end
+
+    # One transaction for both memberships, which is what a key makes of it.
+    test "removing the person from all their networks, with an Idempotency-Key", ctx do
+      unboxed(fn ->
+        second = network!(ctx.owner.credential)
+        path = "/networks/#{second}/members/#{ctx.owner.person}"
+        call!(ctx.owner.credential, :put, path, 200)
+      end)
+
+      first = fn ->
+        path = "/people/#{ctx.owner.person}"
+        call!(ctx.owner.credential, :delete, path, 200, %{}, %{"idempotency-key" => "leaving"})
+      end
+
+      assert {%{"removed_at" => removed}, {:ok, _}} = against_attach_and_release(ctx, first)
+      assert removed
+      assert assert_consistent(ctx.laptop) == []
+    end
+
+    # A tenant that came and went while the first was held: the device ends with
+    # the owner's claim, and takes with it a network the owner never locked.
+    defp come_and_go(ctx) do
+      unboxed(fn ->
+        {:ok, _} = attach(ctx.laptop, ctx.material)
+        only_theirs = MapSet.new([ctx.behind.network])
+
+        AfterCommit.transact(fn ->
+          :ok = Sixnet.Overlay.Grants.lock_organizations([ctx.behind.network])
+          Nodes.release(ctx.behind.actor, ctx.laptop, ctx.behind.id, "test", only_theirs)
+        end)
+      end)
+    end
+
+    test "and a set that has grown is locked anew, from the beginning", ctx do
+      first = fn -> Overlay.end_membership(person(ctx.owner), network(ctx.owner)) end
+
+      log =
+        capture_log(fn ->
+          assert {{:ok, _ended}, {:ok, _}} =
+                   held_at_membership(ctx.owner, first, fn -> come_and_go(ctx) end)
+        end)
+
+      assert log =~ "org set changed"
+      assert assert_consistent(ctx.laptop) == []
+    end
+
+    test "or, where the locks are a caller's, the caller is told to send it again", ctx do
+      path = "/networks/#{ctx.owner.network}/members/#{ctx.owner.person}"
+      key = %{"idempotency-key" => "ending"}
+      first = fn -> call!(ctx.owner.credential, :delete, path, 503, %{}, key) end
+
+      capture_log(fn ->
+        assert {%{"error" => "retry"}, {:ok, _}} =
+                 held_at_membership(ctx.owner, first, fn -> come_and_go(ctx) end)
+      end)
+
+      assert assert_consistent(ctx.laptop) == [ctx.owner.id]
+      unboxed(fn -> call!(ctx.owner.credential, :delete, path, 200, %{}, key) end)
+      assert assert_consistent(ctx.laptop) == []
     end
   end
 end

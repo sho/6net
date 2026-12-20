@@ -19,8 +19,10 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentEvent
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeEvent
@@ -29,6 +31,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
   alias Sixnet.Tenants
   alias SixnetWeb.OverlayRouter
 
@@ -450,6 +453,29 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert live_claims(ctx.laptop) == []
       assert status(ctx.laptop) == :revoked
       assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
+    end
+
+    test "an enrolment of the platform's, or of a computer's machine", ctx do
+      computer = machine!(ctx.two.credential, hd(ctx.two.networks))
+      Repo.update_all(from(s in Subject, where: s.id == ^computer), set: [computer_id: computer])
+      gateway = Repo.get!(Node, ctx.gateway).machine_id
+
+      for {network, machine} <- [
+            {Network.platform_id(), gateway},
+            {hd(ctx.two.networks), computer}
+          ] do
+        actor = Actor.system(:test, network_id: network)
+        owner = %{machine_id: machine, nonce_hash: Credentials.hash(machine)}
+        {:ok, minted} = Overlay.mint_enrollment(actor, owner)
+        until = DateTime.add(DateTime.utc_now(), 600)
+        {:ok, _issued} = Overlay.issue_enrollment(actor, minted, "pak-#{minted.id}", until)
+
+        material = %{"enrollment_id" => minted.id, "nonce" => machine}
+        assert_refused(ctx, ctx.laptop, material, {403, "refused"})
+        assert Repo.get!(Enrollment, minted.id).state == :issued
+      end
+
+      assert live_claims(ctx.laptop) == [ctx.one.id]
     end
 
     test "the platform's gateway", ctx do

@@ -10,6 +10,7 @@ defmodule Sixnet.Overlay.UserGrantsTest do
 
   use Sixnet.DataCase, async: true
 
+  import ExUnit.CaptureLog
   import Sixnet.AccountsFixtures
   import Sixnet.OverlayFixtures
 
@@ -144,6 +145,16 @@ defmodule Sixnet.Overlay.UserGrantsTest do
 
       assert {:ok, %{ensured: [], ended: []}} = UserGrants.reconcile(scope.id)
       assert %NodeGrant{status: :active} = Repo.reload!(granted)
+    end
+
+    test "a grant that ended with nothing to say why is left alone", %{scope: scope} do
+      {node, _grant} = user_node_fixture(scope)
+      joined = join_gated(scope)
+      {:ok, %{ensured: [grant]}} = UserGrants.reconcile(scope.id)
+      Repo.update_all(from(g in NodeGrant, where: g.id == ^grant.id), set: [status: :inactive])
+
+      assert {:ok, %{ensured: [], ended: []}} = UserGrants.reconcile(scope.id)
+      assert %NodeGrant{status: :inactive} = grant_of(node.id, joined.id)
     end
 
     test "a grant an admin deactivated is not brought back", %{scope: scope} do
@@ -335,14 +346,14 @@ defmodule Sixnet.Overlay.UserGrantsTest do
     end
   end
 
-  # Plan §2, the #7 invariant. A caller of `reconcile_locked/1` may hold the
+  # Plan §2, the #7 invariant. A caller of `reconcile_locked/2` may hold the
   # organizations row (`insert_membership/1`'s `FOR SHARE`, the close's `FOR NO
   # KEY UPDATE`) and the person's `UserGrants` lock. If its `ensure_each`
   # reached `Prefix.assign/2`, it would wait on `overlay:prefix` while a
   # `Grants.grant/3` holding `overlay:prefix` waited on that row. Every
   # assignment spends a slot, so a slot count that does not move is the proof
   # that no prefix was assigned.
-  describe "reconcile_locked/1 writes no prefix" do
+  describe "reconcile_locked/2 writes no prefix" do
     setup %{scope: scope} do
       gateway_fixture(scope)
       :ok
@@ -352,8 +363,9 @@ defmodule Sixnet.Overlay.UserGrantsTest do
 
     defp reconcile_locked(user) do
       Sixnet.AfterCommit.transact(fn ->
-        with :ok <- UserGrants.lock(user.id) do
-          UserGrants.reconcile_locked(user)
+        with :ok <- UserGrants.lock(user.id),
+             {:ok, locked} <- UserGrants.lock_organizations(user.id) do
+          UserGrants.reconcile_locked(user, locked)
         end
       end)
     end
@@ -361,7 +373,7 @@ defmodule Sixnet.Overlay.UserGrantsTest do
     test "for a member of an organization with no prefix, even with a platform gateway to place",
          %{scope: scope} do
       # What `reconcile/1` would place a gateway (and a prefix) for, before its
-      # lock. `reconcile_locked/1` must not.
+      # lock. `reconcile_locked/2` must not.
       gateway_fixture(platform_scope(scope))
       {node, _grant} = user_node_fixture(scope)
       gateless = organization_fixture()
@@ -391,6 +403,47 @@ defmodule Sixnet.Overlay.UserGrantsTest do
       assert slots() == before
       assert Repo.reload!(joined).overlay_prefix == prefix
       assert %NodeGrant{status: :active} = grant_of(node.id, joined.id)
+    end
+  end
+
+  describe "reconcile_locked/2 works only in what its caller locked" do
+    setup %{scope: scope} do
+      {node, _grant} = user_node_fixture(scope)
+      %{node: node, joined: join_gated(scope)}
+    end
+
+    defp reconcile_within(user, locked) do
+      Sixnet.AfterCommit.transact(fn ->
+        :ok = UserGrants.lock(user.id)
+        UserGrants.reconcile_locked(user, MapSet.new(locked))
+      end)
+    end
+
+    test "to place a node", %{scope: scope, node: node, joined: joined} do
+      person = Repo.reload!(person_of(scope))
+
+      capture_log(fn ->
+        assert {:error, {:revocation_orgs_changed, id}} =
+                 reconcile_within(person, [scope.network_id])
+
+        assert id == node.id
+      end)
+
+      refute grant_of(node.id, joined.id)
+      assert {:ok, %{ensured: [_]}} = reconcile_within(person, [scope.network_id, joined.id])
+    end
+
+    test "and to end one with the last membership", %{scope: scope, node: node} do
+      person = Repo.reload!(person_of(scope))
+      for org <- Sixnet.Subjects.networks_of(person), do: end_membership(org, person)
+
+      capture_log(fn ->
+        assert {:error, {:revocation_orgs_changed, _id}} = reconcile_within(person, [])
+      end)
+
+      assert Repo.get!(Node, node.id).status == :active
+      assert {:ok, _outcome} = reconcile_within(person, [scope.network_id])
+      assert Repo.get!(Node, node.id).status == :revoked
     end
   end
 

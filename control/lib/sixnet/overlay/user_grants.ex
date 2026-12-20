@@ -170,10 +170,13 @@ defmodule Sixnet.Overlay.UserGrants do
     with {:ok, nodes} <- admitted_nodes(user_id) do
       place_gateways(user, nodes, Platform.gateway_node())
 
-      AfterCommit.transact(fn ->
-        with :ok <- lock(user_id) do
-          reconcile_locked(user)
-        end
+      Nodes.with_fresh_orgs(fn ->
+        AfterCommit.transact(fn ->
+          with :ok <- lock(user_id),
+               {:ok, locked} <- lock_organizations(user_id) do
+            reconcile_locked(user, locked)
+          end
+        end)
       end)
     end
   end
@@ -287,15 +290,20 @@ defmodule Sixnet.Overlay.UserGrants do
     end
   end
 
-  @doc "Locks the full organization set after the person lock, enrollment before grant ledgers."
+  @doc """
+  Locks the full organization set after the person lock, enrollment before grant
+  ledgers, and answers the set: what `reconcile_locked/2` may work in.
+  """
+  @spec lock_organizations(Ecto.UUID.t(), [Ecto.UUID.t()]) ::
+          {:ok, MapSet.t()} | {:error, term()}
   def lock_organizations(user_id, extra_org_ids \\ []) do
     user = Repo.get!(Subject, user_id)
     member_orgs = Enum.map(Subjects.networks_of(user), & &1.id)
     node_orgs = Enum.flat_map(Nodes.active_for_user(user_id), &Nodes.revocation_org_ids(&1.id))
 
-    NodeSubject.lock_machine_organizations(
-      extra_org_ids ++ member_orgs ++ closed_with(user_id) ++ node_orgs
-    )
+    org_ids = extra_org_ids ++ member_orgs ++ closed_with(user_id) ++ node_orgs
+
+    with :ok <- NodeSubject.lock_machine_organizations(org_ids), do: {:ok, MapSet.new(org_ids)}
   end
 
   # The closed organizations whose close ended this person's membership: they
@@ -345,8 +353,21 @@ defmodule Sixnet.Overlay.UserGrants do
     |> Repo.all()
   end
 
-  @doc "Reconciles inside a membership transaction; caller must already hold the person lock."
-  def reconcile_locked(%Subject{kind: "user"} = user) do
+  @doc """
+  Reconciles inside a membership transaction, whose caller already holds the
+  person lock and the locks of `locked`, the set `lock_organizations/2` answered.
+
+  It locks no organization itself. The set may have grown since: the person's
+  device can be attached to another tenant meanwhile, under that tenant's
+  person's lock and not this one's. That tenant's organization may sort before
+  one held here, and to wait for it would be to wait out of order, for a
+  release there that is waiting for ours. Ending this tenant's place needs no
+  lock of that one's unless the device ends with it. Whatever does need one is
+  `{:error, {:revocation_orgs_changed, node_id}}`: the caller rolls its whole
+  transaction back and starts again (`Sixnet.Overlay.Nodes.with_fresh_orgs/1`).
+  """
+  @spec reconcile_locked(Subject.t(), MapSet.t()) :: {:ok, outcome()} | {:error, term()}
+  def reconcile_locked(%Subject{kind: "user"} = user, %MapSet{} = locked) do
     by_id = user |> organizations_for() |> Map.new(&{&1.id, &1})
     platform = Network.platform_id()
 
@@ -365,13 +386,11 @@ defmodule Sixnet.Overlay.UserGrants do
           do: org_id
 
     nodes = Nodes.active_for_user(user.id)
-    org_ids = MapSet.to_list(member_of) ++ Enum.flat_map(nodes, &Nodes.revocation_org_ids(&1.id))
-    :ok = NodeSubject.lock_machine_organizations(org_ids)
     :ok = lock_nodes_to_revoke(nodes, member_of)
 
     nodes
     |> Enum.reduce_while({:ok, %{ensured: [], ended: []}}, fn node, {:ok, acc} ->
-      case reconcile_node(user, node, by_id, member_of, MapSet.new(org_ids)) do
+      case reconcile_node(user, node, by_id, member_of, locked) do
         {:ok, outcome} ->
           {:cont,
            {:ok, %{ensured: acc.ensured ++ outcome.ensured, ended: acc.ended ++ outcome.ended}}}
@@ -402,7 +421,7 @@ defmodule Sixnet.Overlay.UserGrants do
     end
   end
 
-  defp reconcile_node(user, %Node{id: node_id} = node, by_id, member_of, seeded) do
+  defp reconcile_node(user, %Node{id: node_id} = node, by_id, member_of, locked) do
     # Only in their tenant's organizations: the device may be another tenant's
     # too, and its grants there follow that tenant's memberships.
     grants =
@@ -423,14 +442,19 @@ defmodule Sixnet.Overlay.UserGrants do
       actor = Actor.system(:overlay_membership)
 
       with {:ok, _} <-
-             Nodes.release(actor, node, user.tenant_id, "last membership ended", seeded) do
+             Nodes.release(actor, node, user.tenant_id, "last membership ended", locked) do
         ended = grants |> Enum.filter(&(&1.status == :active)) |> Enum.map(&Repo.reload!/1)
         {:ok, %{ensured: [], ended: ended}}
       end
     else
-      reconcile_grants(node, grants, by_id, member_of)
+      with :ok <-
+             Nodes.check_orgs(node_id, Map.keys(by_id) ++ organization_ids(grants), locked) do
+        reconcile_grants(node, grants, by_id, member_of)
+      end
     end
   end
+
+  defp organization_ids(grants), do: Enum.map(grants, & &1.organization_id)
 
   defp reconcile_grants(node, grants, by_id, member_of) do
     by_org = Map.new(grants, &{&1.organization_id, &1})
@@ -454,11 +478,18 @@ defmodule Sixnet.Overlay.UserGrants do
   defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
 
   defp ours_to_ensure?(%NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id}) do
-    {reason, ended_at} = last_end(grant_id)
-    claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
+    case last_end(grant_id) do
+      {@membership_ended, _ended_at} ->
+        true
 
-    reason == @membership_ended or
-      (not is_nil(claim) and DateTime.before?(ended_at, claim.claimed_at))
+      {_reason, ended_at} ->
+        claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
+        not is_nil(claim) and DateTime.before?(ended_at, claim.claimed_at)
+
+      # An end nothing recorded is not known to be ours.
+      nil ->
+        false
+    end
   end
 
   defp last_end(grant_id) do
@@ -482,7 +513,7 @@ defmodule Sixnet.Overlay.UserGrants do
 
       # `Grants.ensure/4` calls `Prefix.ensure/1` first, and that must return
       # at once here, never reaching `Prefix.assign/2`. A caller of
-      # `reconcile_locked/1` may hold a lock on the organizations row: the
+      # `reconcile_locked/2` may hold a lock on the organizations row: the
       # close's `FOR NO KEY UPDATE`, or `insert_membership/1`'s `FOR SHARE`,
       # taken before `UserGrants.lock/1`. An assign would then wait for the
       # installation-wide `overlay:prefix` advisory lock, while a
@@ -491,7 +522,7 @@ defmodule Sixnet.Overlay.UserGrants do
       # column): a deadlock. It can't happen while every organization in
       # `by_id` has a prefix, which `organizations_for/1` guarantees by
       # keeping only organizations with a gateway (a gateway implies a
-      # prefix). `UserGrantsTest` pins it: `reconcile_locked/1` spends no
+      # prefix). `UserGrantsTest` pins it: `reconcile_locked/2` spends no
       # prefix slot.
       case Grants.ensure(actor(organization), node, organization, owner_id: node.user_id) do
         {:ok, grant} -> {:cont, {:ok, done ++ [grant]}}

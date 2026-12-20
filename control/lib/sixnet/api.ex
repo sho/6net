@@ -154,17 +154,11 @@ defmodule Sixnet.Api do
 
   @doc """
   Removes a person: ends every membership they hold, which withdraws the
-  addresses their nodes held, then marks them removed.
+  addresses their nodes held, and marks them removed, all or nothing.
   """
   @spec remove_person(Tenant.t(), term()) :: {:ok, Subject.t()} | error()
   def remove_person(%Tenant{} = tenant, id) do
-    with {:ok, person} <- Lookup.person(tenant, id) do
-      for network <- Subjects.networks_of(person) do
-        {:ok, _ended} = Overlay.end_membership(person, network)
-      end
-
-      Subjects.remove(person)
-    end
+    with {:ok, person} <- Lookup.person(tenant, id), do: Overlay.remove_person(person)
   end
 
   ## Members

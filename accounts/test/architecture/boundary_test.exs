@@ -125,15 +125,14 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
   test "the node-facing routes are never called" do
     assert offenders(&(&1 =~ "/overlay/"), service_files()) == []
 
-    # Only the integration test, as the head does, and only the head's routes.
+    # Only the integration test, as the head and as a device, and only the
+    # routes those two have.
+    played = ["/overlay/enroll", "/overlay/head", "/overlay/self"]
+
     for path <- offenders(&(&1 =~ "/overlay/")) do
       assert String.starts_with?(path, @e2e), path
-      text = files()[path]
-
-      assert Regex.scan(~r{/overlay/\w+}, text) |> List.flatten() |> Enum.uniq() == [
-               "/overlay/head"
-             ],
-             path
+      named = Regex.scan(~r{/overlay/\w*}, files()[path]) |> List.flatten() |> Enum.uniq()
+      assert named -- played == [], path
     end
   end
 

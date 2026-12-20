@@ -178,7 +178,6 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Head
   alias Sixnet.Overlay.Node
-  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeEvent
@@ -965,8 +964,9 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     * `:refused` — there is no such enrolment, the nonce is not its nonce, or it
       is spent, expired or ended; the device is revoked; the person, machine or
       membership it names is gone. Nor is everything attachable. A runtime's or
-      a computer's enrolment is for the guest it was made for, and a device that
-      is the platform's, a runtime's or a computer's is nobody else's to have.
+      a computer's enrolment is for the guest it was made for, the platform's is
+      for its gateway, and a device that is the platform's, a runtime's or a
+      computer's is nobody else's to have.
     * `:compromised` — another device has it. Whoever has a nonce that is
       right but not theirs took it from somewhere, so this is recorded as
       `exchange/2` records it.
@@ -1046,8 +1046,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
          %Node{} = node
        ) do
     with true <- live?(enrollment) || {:error, :refused},
-         :ok <- Network.check_open(enrollment.organization_id),
-         :ok <- attachable(node) do
+         :ok <- admitted(enrollment),
+         :ok <- Network.check_open(enrollment.organization_id) do
       claim(enrollment, node)
     else
       {:cancel, :organization_closed} -> {:error, :organization_closed}
@@ -1056,28 +1056,6 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   end
 
   defp attach_bound(%Enrollment{}, _node), do: {:error, :refused}
-
-  # A device somebody carries or keeps: a tenant's person's or its machine's.
-  defp attachable(%Node{} = node) do
-    claims = NodeClaims.live(node.id)
-
-    if claims != [] and Enum.all?(claims, &shareable?/1),
-      do: :ok,
-      else: {:error, :refused}
-  end
-
-  defp shareable?(%NodeClaim{case_runtime_id: run_id}) when is_binary(run_id), do: false
-
-  defp shareable?(%NodeClaim{machine_id: machine_id}) when is_binary(machine_id) do
-    platform = Network.platform_id()
-
-    case Repo.get(Subject, machine_id) do
-      %Subject{organization_id: ^platform} -> false
-      %Subject{computer_id: computer_id} -> is_nil(computer_id)
-    end
-  end
-
-  defp shareable?(%NodeClaim{}), do: true
 
   # The claim, then the enrolment it spends, then what a registration owes
   # (`bind/2`). `exchanged` as well as `registered`, because the nonce is spent
@@ -1088,8 +1066,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     attrs =
       Map.merge(subject(enrollment), %{name: node_name(enrollment), enrollment_id: enrollment.id})
 
-    with :ok <- admitted(enrollment),
-         {:ok, node} <- Nodes.claim(actor, node, attrs),
+    with {:ok, node} <- Nodes.claim(actor, node, attrs),
          {:ok, bound, registered_event_id} <-
            Enrollments.register_returning(actor, enrollment, %{
              node_id: node.id,
@@ -1102,7 +1079,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
          :ok <- reconcile_person(enrollment) do
       {:ok, {attached(enrollment, node.id), enrollment.preauth_key_id}}
     else
-      {:error, reason} when reason in [:node_not_active, :subject_not_in_organization] ->
+      {:error, reason}
+      when reason in [:node_not_active, :node_not_shareable, :subject_not_in_organization] ->
         {:error, :refused}
 
       {:error, reason} ->
@@ -1123,12 +1101,17 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     )
   end
 
-  # A machine made for a computer is its computer's, whoever minted this.
-  defp admitted(%Enrollment{machine_id: machine_id}) when is_binary(machine_id) do
-    if is_nil(Repo.get!(Subject, machine_id).computer_id), do: :ok, else: {:error, :refused}
+  # The platform's network is its gateway's, and no device a tenant has may have
+  # a place there. A machine made for a computer is its computer's, whoever
+  # minted this.
+  defp admitted(%Enrollment{organization_id: org_id, machine_id: machine_id}) do
+    cond do
+      org_id == Network.platform_id() -> {:error, :refused}
+      is_nil(machine_id) -> :ok
+      is_nil(Repo.get!(Subject, machine_id).computer_id) -> :ok
+      true -> {:error, :refused}
+    end
   end
-
-  defp admitted(%Enrollment{}), do: :ok
 
   defp attached(%Enrollment{organization_id: org_id}, node_id),
     do: %{node_id: node_id, network_id: org_id}

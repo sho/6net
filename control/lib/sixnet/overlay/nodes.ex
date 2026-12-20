@@ -99,9 +99,10 @@ defmodule Sixnet.Overlay.Nodes do
   caller's to have checked (`Sixnet.Overlay.EnrollmentFlow.attach/3`), and the
   caller holds the subject's lock.
 
-  `{:error, :node_not_active}` for a revoked node and `{:error,
-  :already_claimed}` where the tenant has a live claim on it, both read under
-  the node's lock.
+  `{:error, :node_not_active}` for a revoked node, `{:error,
+  :node_not_shareable}` for one that is the platform's, a runtime's or a
+  computer's, and `{:error, :already_claimed}` where the tenant has a live claim
+  on it, all read under the node's lock.
   """
   @spec claim(Actor.t(), Node.t(), map()) :: {:ok, Node.t()} | {:error, term()}
   def claim(%Actor{} = actor, %Node{id: node_id}, attrs) do
@@ -112,6 +113,7 @@ defmodule Sixnet.Overlay.Nodes do
       with :ok <- NodeSubject.in_organization(actor, attrs),
            {:ok, _locked} <- lock_node(node_id),
            :ok <- active(node_id),
+           :ok <- shareable(node_id),
            nil <- NodeClaims.live_for(node_id, tenant_id) do
         append(actor, node_id, [%{kind: "claimed", payload: payload}], tenant_id)
       else
@@ -120,6 +122,28 @@ defmodule Sixnet.Overlay.Nodes do
       end
     end)
   end
+
+  # A device somebody carries or keeps: a tenant's person's or its machine's.
+  defp shareable(node_id) do
+    claims = NodeClaims.live(node_id)
+
+    if claims != [] and Enum.all?(claims, &shareable?/1),
+      do: :ok,
+      else: {:error, :node_not_shareable}
+  end
+
+  defp shareable?(%NodeClaim{case_runtime_id: run_id}) when is_binary(run_id), do: false
+
+  defp shareable?(%NodeClaim{machine_id: machine_id}) when is_binary(machine_id) do
+    platform = Network.platform_id()
+
+    case Repo.get(Subject, machine_id) do
+      %Subject{organization_id: ^platform} -> false
+      %Subject{computer_id: computer_id} -> is_nil(computer_id)
+    end
+  end
+
+  defp shareable?(%NodeClaim{}), do: true
 
   defp claimed_payload(attrs) do
     attrs
@@ -306,7 +330,7 @@ defmodule Sixnet.Overlay.Nodes do
 
       {:error, :revocation_locks_required}
     else
-      with {:ok, [node]} <- attempt([node_id], &revoke(actor, &1, reason, &2), 3),
+      with {:ok, [node]} <- attempt([node_id], &revoke(actor, &1, reason, &2)),
            do: {:ok, node}
     end
   end
@@ -342,7 +366,7 @@ defmodule Sixnet.Overlay.Nodes do
           {:ok, [Node.t()]} | {:error, term()}
   def release_together(actor, nodes, tenant_id, reason) do
     false = Repo.in_transaction?()
-    attempt(Enum.map(nodes, & &1.id), &release(actor, &1, tenant_id, reason, &2), 3)
+    attempt(Enum.map(nodes, & &1.id), &release(actor, &1, tenant_id, reason, &2))
   end
 
   @doc """
@@ -419,16 +443,31 @@ defmodule Sixnet.Overlay.Nodes do
     end
   end
 
-  # `fun` ends one node's place under a locked org set; here it is given one.
-  defp attempt(node_ids, fun, attempts) do
-    case end_each(node_ids, fun) do
+  @doc """
+  Runs `fun`, a transaction that locks a set of organizations and then works
+  inside it, again when a node turned out to be in one it had not locked: a
+  new transaction, with a set read anew, at most three times in all.
+
+  Inside a caller's transaction it runs once. The locks are the caller's and
+  cannot be let go here, so the caller gets `{:error,
+  {:revocation_orgs_changed, node_id}}` and must roll back.
+  """
+  @spec with_fresh_orgs((-> result)) :: result when result: {:ok, term()} | {:error, term()}
+  def with_fresh_orgs(fun) when is_function(fun, 0),
+    do: with_fresh_orgs(fun, if(Repo.in_transaction?(), do: 1, else: 3))
+
+  defp with_fresh_orgs(fun, attempts) do
+    case fun.() do
       {:error, {:revocation_orgs_changed, _node_id}} when attempts > 1 ->
-        attempt(node_ids, fun, attempts - 1)
+        with_fresh_orgs(fun, attempts - 1)
 
       result ->
         result
     end
   end
+
+  # `fun` ends one node's place under a locked org set; here it is given one.
+  defp attempt(node_ids, fun), do: with_fresh_orgs(fn -> end_each(node_ids, fun) end)
 
   # Every node's lock before the first is revoked: a revocation takes the
   # render lock, which comes after them.
@@ -460,7 +499,13 @@ defmodule Sixnet.Overlay.Nodes do
   def check_revocation_orgs(node_id, seeded),
     do: check_orgs(node_id, revocation_org_ids(node_id), seeded)
 
-  defp check_orgs(node_id, org_ids, seeded) do
+  @doc """
+  `:ok` when every one of `org_ids`, which are the node's, is in the set the
+  caller locked. What is done to the node there then takes no further lock.
+  """
+  @spec check_orgs(Ecto.UUID.t(), [Ecto.UUID.t()], MapSet.t()) ::
+          :ok | {:error, {:revocation_orgs_changed, Ecto.UUID.t()}}
+  def check_orgs(node_id, org_ids, seeded) do
     current = MapSet.new(org_ids)
 
     if MapSet.subset?(current, seeded) do
