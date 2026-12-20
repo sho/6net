@@ -269,17 +269,40 @@ defmodule Sixnet.Overlay.RenderTest do
              ]
     end
 
-    test "a public record with an IPv4 address is refused — AAAA only", context do
-      opts = world_opts(%{public_records: [{"overlay.test", "203.0.113.9"}]})
+    test "public records may be IPv4 or IPv6, one name holding both", context do
+      opts =
+        world_opts(%{
+          public_records: [
+            {"overlay.test", "104.21.0.191"},
+            {"overlay.test", "2606:4700:3030::6815:bf"},
+            {"login.overlay.test", "203.0.113.9"}
+          ]
+        })
 
-      assert_raise RuntimeError, ~r/non-IPv6 address/, fn ->
-        Render.world_for(context.laptop, context.grants, context.services, [], nil, opts)
+      world = Render.world_for(context.laptop, context.grants, context.services, [], nil, opts)
+
+      assert world["dns"] == [
+               %{"name" => @platform_hostname, "addr" => @gateway_address},
+               %{"name" => "overlay.test", "addr" => "104.21.0.191"},
+               %{"name" => "overlay.test", "addr" => "2606:4700:3030::6815:bf"},
+               %{"name" => "login.overlay.test", "addr" => "203.0.113.9"}
+             ]
+    end
+
+    test "a public record whose address is not a whole IP address is refused", context do
+      for addr <- ["not-an-ip", "104.21.0.191/32", "1.2.3", ""] do
+        opts = world_opts(%{public_records: [{"overlay.test", addr}]})
+
+        assert_raise RuntimeError, ~r/invalid IP address/, fn ->
+          Render.world_for(context.laptop, context.grants, context.services, [], nil, opts)
+        end
       end
     end
 
     test "a public record outside the base domain is refused", context do
-      for name <- ["6net.io", "notoverlay.test"] do
-        opts = world_opts(%{public_records: [{name, "2606:4700:3030::6815:bf"}]})
+      for name <- ["6net.io", "notoverlay.test"],
+          addr <- ["2606:4700:3030::6815:bf", "104.21.0.191"] do
+        opts = world_opts(%{public_records: [{name, addr}]})
 
         assert_raise RuntimeError, ~r/outside the base domain/, fn ->
           Render.world_for(context.laptop, context.grants, context.services, [], nil, opts)

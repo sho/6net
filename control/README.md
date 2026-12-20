@@ -59,7 +59,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_SIGNING_KEY_ID`, `OVERLAY_DERP_SIGNING_KEY` | What relay answers are signed with: an id and a 32-byte Ed25519 seed in base64 |
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the relay's metrics |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
-| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address` |
+| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6 |
 | `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |

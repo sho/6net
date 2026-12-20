@@ -35,7 +35,7 @@ a different value moves every node. The check finds each of them.
 |---|---|
 | `OVERLAY_PLATFORM_HOSTNAME` | Gentility's platform hostname, `gentility-overlay.internal`. The default here is another |
 | `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | Gentility's |
-| `OVERLAY_DERP_*` | Gentility's, the signing key and its id included |
+| `OVERLAY_DERP_*` | Gentility's, the signing key and its id included. Set `OVERLAY_DERP_REGION_CODE=gentility` and `OVERLAY_DERP_REGION_NAME="Gentility Overlay"` explicitly, even if Gentility's own environment leaves them out: the defaults here are `sixnet` and `6net`, and with those the check says `world.derp_map` differs on every node |
 | `LOGIN_ORIGIN`, or the tenant's own | The address Gentility's nodes sign in at. A node refuses a config that names another |
 | `OVERLAY_INGRESS_SECRET`, `OVERLAY_HEAD_*` | What the gateway and the head already use |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | Gentility's. Without them no node is a computer's, and the check says `world.computer` differs |
@@ -128,8 +128,13 @@ migrate it and make the tenant.
    any difference before production with `NODE_RELEASE_DIR` (the connectors and
    their `VERSION`), `CONNECTOR_MIN_VERSION` (the lowest version) and `BASE_URL`
    (where the manifest is): see the settings in
-   [`control/README.md`](../control/README.md). Give the check the same settings
-   as the service.
+   [`control/README.md`](../control/README.md).
+
+   Give the check the same settings as the service. A one-shot container does
+   not get them from the service's Compose file by itself. Pass it the exact
+   `OVERLAY_PLATFORM_HOSTNAME` in the service's Compose environment, and
+   `NODE_RELEASE_DIR` too if it is set there, with that directory mounted.
+   Otherwise `world.dns` and `config.update` differ though the import is right.
 
 4. **Start the service** and do the cut-over below on staging, with a real
    device that was connected before.
