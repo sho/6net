@@ -155,8 +155,11 @@ unset. A bind mount, or a volume created before this image existed, must be
 
 Exit code 2 is fatal. It means a variable is missing or malformed, or the
 control plane refused the boot-time certificate fetch with a 401 because the two
-do not hold the same `OVERLAY_INGRESS_SECRET`. Exit code 75 is retryable. Use a
-bounded `on-failure` restart policy.
+do not hold the same `OVERLAY_INGRESS_SECRET`. Exit code 3 is fatal too. It
+includes a gateway that was revoked, which is learned as
+[above](#when-a-device-is-revoked): its volume is kept, and a new enrollment
+needs an empty one. Exit code 75 is retryable. Use a bounded `on-failure`
+restart policy.
 
 ## Embed the client
 
@@ -180,7 +183,7 @@ return client.Run(ctx)
 On subsequent starts call Run directly. Context cancellation closes the
 session. Status, Diagnostics, Revoke and Leave use the same state directory.
 Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
-status is then `sixnet.StatusRevoked`. The state directory is kept:
+status is then `sixnet.StateRevoked`. The state directory is kept:
 
 ```go
 err := client.Run(ctx)
@@ -228,16 +231,18 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `Origin`, `Interface`, `Organization`, `OrganizationID`, `NodeID`, `Revision`,
   `StateDir`), `Service`, `Diagnostics`, `LoadStatus`/`RenderStatus`/
   `RenderStatusFor`, `SiteRuntimeForwardFor`, `NormalizeOrigin`,
-  `ErrNodeRevoked`/`StatusRevoked`,
+  `ErrNodeRevoked`/`StateRevoked`,
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
   range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
   `HintDefaultRoute`, `CleanUpInterface`).
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
-  `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`).
+  `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
+  ends with `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
 - `sixnet/egress` — approved egress CONNECT relay (`RunRelay`) and loopback
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
-  product-specific `SiteRuntimeSocket`, `ProxyListenAddr`).
+  product-specific `SiteRuntimeSocket`, `ProxyListenAddr`). Both end with
+  `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
 - `sixnet/embedded` — userspace embedded node for in-process / `gomobile`
   consumers such as iOS `phonenode` (`DecodeEnrollment`, `Join`, `Rejoin`,
   `Node.DialInOrg`, `Node.Status`, `Node.Grants`, `Node.Ended`, `Node.Close`,

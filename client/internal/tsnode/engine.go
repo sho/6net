@@ -198,6 +198,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("tsnode: state directory: %w", err)
 	}
+	if err := forgetNetmap(opts.Dir); err != nil {
+		return nil, err
+	}
 
 	revoked := newRevocation()
 	logf := revoked.watch(opts.Logf)

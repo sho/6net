@@ -83,6 +83,10 @@ type Options struct {
 // Run brings a headless node onto the overlay, exchanges once if not yet
 // enrolled, beats presence and traffic, and applies config revisions until ctx
 // is cancelled or a fatal refusal occurs. Returns nil on clean cancellation.
+//
+// A revoked node ends with sixnet.ErrNodeRevoked as exitcodes.EnrollRefused,
+// whether the head or the config channel said so, and status.json says it too.
+// The identity is kept.
 func Run(ctx context.Context, opts Options) error {
 	if err := forward.CheckAllowed(opts.Forward); err != nil {
 		return err
@@ -111,22 +115,32 @@ func Run(ctx context.Context, opts Options) error {
 		say = func(string, ...any) {}
 	}
 
+	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
 	if err != nil {
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			enroll.MarkRevoked(store, say)
+		}
 		return err
 	}
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
-	store := &state.Store{Dir: env.StateDir}
-	stored, base, client, err := resolveIdentity(ctx, env, store, node, addresses)
+	// The head takes the overlay away before the config channel can say the
+	// node was revoked, so the head's own answer has to end the session too.
+	runCtx, cancel := node.UntilRevoked(ctx)
+	defer cancel()
+
+	stored, base, client, err := resolveIdentity(runCtx, env, store, node, addresses)
 	if err != nil {
+		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
+			return revoked
+		}
 		return err
 	}
 	defer client.CloseIdleConnections()
 	say("exchanged: node %s", stored.NodeID)
 
-	runCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
@@ -182,9 +196,18 @@ func Run(ctx context.Context, opts Options) error {
 			configs.OnUnchanged = func() { forwarder.Apply(runCtx, document) }
 			forwarder.Apply(runCtx, document)
 		}
+		// A served node is not a revoked one, and nothing else here writes
+		// status.json to replace the mark.
+		if err := store.ClearRevoked(); err != nil {
+			say("%v", err)
+		}
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
+	if revoked := enroll.Revoked(runCtx, err); revoked != nil {
+		enroll.MarkRevoked(store, say)
+		return revoked
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

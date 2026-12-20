@@ -47,9 +47,12 @@ const (
 	StateLive        StatusState = status.Live
 	StateUnreadable  StatusState = status.Unreadable
 
-	// StatusRevoked is the state of a device whose daemon learned that it was
+	// StateRevoked is the state of a device whose daemon learned that it was
 	// revoked and stopped. Its state directory is left as it was.
-	StatusRevoked StatusState = status.Revoked
+	StateRevoked StatusState = status.Revoked
+
+	// StatusRevoked is StateRevoked.
+	StatusRevoked = StateRevoked
 )
 
 func DefaultProduct() ProductConfig { return product.Default() }
@@ -199,7 +202,7 @@ func (c Client) Stage(e Enrollment) error {
 // Run joins or reconnects and blocks until cancellation or fatal refusal.
 // Cancel the context to stop without revoking the identity. A revoked device
 // ends with ErrNodeRevoked and exit code EnrollRefused, its status becomes
-// StatusRevoked, and its state directory is kept.
+// StateRevoked, and its state directory is kept.
 func (c Client) Run(ctx context.Context) error {
 	return c.run(ctx, serve.Default(c.Log))
 }

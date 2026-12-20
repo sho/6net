@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/net/http2"
 	"tailscale.com/control/controlhttp/controlhttpserver"
 	"tailscale.com/control/ts2021"
+	"tailscale.com/ipn/ipnlocal/netmapcache"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/tsdial"
@@ -44,13 +46,28 @@ func NodeNotFound(w http.ResponseWriter, _ *http.Request) {
 	http.Error(w, "node not found", http.StatusNotFound)
 }
 
+// LateNodeNotFound is NodeNotFound from a head that takes its time, which
+// leaves a node that would come up without the head's answer long enough to.
+func LateNodeNotFound(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-time.After(3 * time.Second):
+	case <-r.Context().Done():
+	}
+	NodeNotFound(w, r)
+}
+
 // NewHead starts a head that holds its node.
 func NewHead(t *testing.T) *Head {
 	t.Helper()
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
 
-	control := &testcontrol.Server{DERPMap: snapshotDERP(t), AllOnline: true, Logf: logger.Discard}
+	control := &testcontrol.Server{
+		DERPMap: snapshotDERP(t), AllOnline: true, Logf: logger.Discard,
+		// The library writes a netmap cache for our own head only when the home
+		// DERP changes. Asked for, it writes one every time. See Enroll.
+		DefaultNodeCapabilities: &tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil},
+	}
 	control.HTTPTestServer = httptest.NewServer(control)
 	t.Cleanup(control.HTTPTestServer.Close)
 
@@ -178,10 +195,42 @@ func Outages() map[string]http.HandlerFunc {
 }
 
 // Enroll joins the head once from dir, the library's own state directory, and
-// goes down again. What is left is what a later start rejoins on.
+// goes down again. What is left is what a later start rejoins on, and always
+// has a netmap in the library's cache: a start that came up on that one would
+// not notice that the head no longer holds the node.
 func (h *Head) Enroll(t *testing.T, ctx context.Context, dir string) {
 	t.Helper()
-	h.Up(t, ctx, dir, nil).Close()
+	cached := func() {
+		t.Helper()
+		for !CachedNetmap(t, dir) {
+			select {
+			case <-ctx.Done():
+				t.Fatal("the library left no cached netmap")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	node := h.Up(t, ctx, dir, nil)
+	cached()
+	node.Close()
+	// Close does not wait for a netmap the library is still taking on, and that
+	// one empties the cache's files before it writes them.
+	cached()
+}
+
+// CachedNetmap reports whether dir holds a netmap the library would start on.
+func CachedNetmap(t *testing.T, dir string) bool {
+	t.Helper()
+	caches, err := filepath.Glob(filepath.Join(dir, "profile-data", "*", "netmap-cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cache := range caches {
+		if nm, err := netmapcache.NewCache(netmapcache.FileStore(cache)).Load(t.Context()); err == nil && nm.SelfNode.Valid() {
+			return true
+		}
+	}
+	return false
 }
 
 // Up brings a node up against the head, through tsnode.Up as the connector

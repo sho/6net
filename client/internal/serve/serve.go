@@ -38,7 +38,6 @@ import (
 	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
-	"github.com/sho/6net/client/internal/version"
 )
 
 // DefaultEgressPort is the port a server offers its egress relay on unless
@@ -154,7 +153,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	session, err := deps.Join(ctx, env)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
-			markRevoked(store, logf)
+			enroll.MarkRevoked(store, logf)
 		}
 		return err
 	}
@@ -193,21 +192,13 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	// engine is still up: closing it can wait out a poll's backoff, and the
 	// mark must not depend on that finishing.
 	if revoked := enroll.Revoked(ctx, err); revoked != nil {
-		markRevoked(store, logf)
+		enroll.MarkRevoked(store, logf)
 		return revoked
 	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
 	return err
-}
-
-// markRevoked writes down that this device was revoked, for `6net status`.
-// Failing to is a line in the log: the exit says the same.
-func markRevoked(store *state.Store, logf func(string, ...any)) {
-	if err := store.MarkRevoked(time.Now(), version.Connector); err != nil {
-		logf("could not write down that this device was revoked: %v", err)
-	}
 }
 
 // door decides how this start gets onto the overlay: on the identity it already

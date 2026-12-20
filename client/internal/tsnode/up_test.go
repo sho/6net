@@ -261,3 +261,84 @@ func TestUpNamesAMissingIdentity(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNoIdentity", err)
 	}
 }
+
+// Only the cached netmaps go, from every profile, and nothing beside them.
+func TestForgetNetmapTakesNothingElse(t *testing.T) {
+	if err := forgetNetmap(filepath.Join(t.TempDir(), "absent")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	kept := []string{write(stateFile), write("profile-data/one/files/kept"), write("profile-data/stray")}
+	cached := []string{write("profile-data/one/netmap-cache/73656c66"), write("profile-data/two/netmap-cache/73656c66")}
+
+	if err := forgetNetmap(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range kept {
+		if raw, err := os.ReadFile(path); err != nil || len(raw) == 0 {
+			t.Errorf("%s is gone (%v)", path, err)
+		}
+	}
+	for _, path := range cached {
+		if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there (%v)", path, err)
+		}
+	}
+}
+
+// Interface mode runs as root, so no symbolic link on the way to a cache is
+// followed, and nothing outside the directory is touched. A linked directory
+// is refused, because the library would look for a cache through it.
+func TestForgetNetmapFollowsNoLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, link, to string // link under dir, pointing at to under outside
+		refused        bool
+	}{
+		{"profile-data", "profile-data", ".", true},
+		{"a profile", "profile-data/one", "one", true},
+		{"the cache", "profile-data/one/netmap-cache", "one/netmap-cache", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, outside := t.TempDir(), t.TempDir()
+			victim := filepath.Join(outside, "one", "netmap-cache", "73656c66")
+			if err := os.MkdirAll(filepath.Dir(victim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(victim, []byte("not ours"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, tc.link)
+			if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(outside, tc.to), link); err != nil {
+				t.Fatal(err)
+			}
+
+			err := forgetNetmap(dir)
+			if tc.refused != (err != nil) {
+				t.Fatalf("forgetNetmap = %v, want refused %v", err, tc.refused)
+			}
+			if tc.refused && !strings.Contains(err.Error(), link) {
+				t.Fatalf("the refusal does not name %s: %v", link, err)
+			}
+			if raw, err := os.ReadFile(victim); err != nil || string(raw) != "not ours" {
+				t.Fatalf("%s was touched (%v)", victim, err)
+			}
+			if _, err := os.Lstat(link); tc.refused != (err == nil) {
+				t.Fatalf("the link: %v, want it kept %v", err, tc.refused)
+			}
+		})
+	}
+}
