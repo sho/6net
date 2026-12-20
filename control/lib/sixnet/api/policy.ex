@@ -57,7 +57,7 @@ defmodule Sixnet.Api.Policy do
     * `approve` approves it in the same transaction: `true`, or `"desk_door"`
       for a `desk` alone.
 
-  The kinds the server places take neither `rekind` nor `approve`:
+  A `gateway`, `vmrunner` or `site_runtime` is not a client's to declare:
   `{:error, :server_only}`. See `Sixnet.Overlay.put_service/5`.
   """
   @spec put_service(Tenant.t(), Actor.t(), term(), term(), term(), map()) ::
@@ -332,6 +332,18 @@ defmodule Sixnet.Api.Policy do
   def list_refusals(tenant, actor, network_id) do
     with {:ok, actor} <- acting_person(tenant, actor, network_id),
          do: Overlay.refused_edges(actor)
+  end
+
+  @doc """
+  One refusal with what allowing it needs: what listens on the port, or did,
+  the kinds it may be allowed as, and the path that has opened it since. One
+  that `list_refusals/3` would never tell the person of is
+  `{:error, :not_found}`.
+  """
+  @spec get_refusal(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
+  def get_refusal(tenant, actor, network_id, id) do
+    with {:ok, actor} <- acting_person(tenant, actor, network_id),
+         do: Overlay.refusal_page(actor, id)
   end
 
   @doc "Stops listing a refusal to the acting person."

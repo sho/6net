@@ -89,7 +89,8 @@ defmodule Sixnet.Overlay.Services do
   # `Sixnet.Sessions.Door`): reached by the machine's designated operators
   # alone (`Sixnet.Overlay.OperatorReach`), never the platform's gateway.
   # `vmrunner` is a computer runner's door on its host's node, narrowed below
-  # to a registered runner's node in the platform organization (T-642 D3, X5).
+  # to a registered runner's node in the platform organization (T-642 D3, X5)
+  # and a tenant's own server in the tenant's network (`registered_runner/2`).
   # `site_runtime` is in none of these lists on purpose, so nobody declares
   # one. Its only writer is `place_site_runtime/2`, which takes neither a node
   # nor a port.
@@ -105,7 +106,7 @@ defmodule Sixnet.Overlay.Services do
   # What a laptop's HEARTBEAT may declare, which is narrower than what its
   # person may. Opening ssh is the person's decision, made through the
   # mothership with their own credential; a node claiming it from a beat is
-  # the node deciding on the person's behalf. So `declarable_kind/2` has no
+  # the node deciding on the person's behalf. So `declarable_kind/3` has no
   # "ssh" clause and a beat naming it is `kind_refused`.
   @user_self_declarable [:api]
 
@@ -117,13 +118,14 @@ defmodule Sixnet.Overlay.Services do
   @spec user_kinds() :: [atom()]
   def user_kinds, do: @user_kinds
 
-  # The kinds no client decides about: the platform's gateway, a computer
-  # runner's door and a network's Sites computer.
+  # The kinds no client declares: the platform's gateway, a computer runner's
+  # door and a network's Sites computer.
   @server_kinds [:gateway, :vmrunner, :site_runtime]
 
   @doc """
-  The kinds the server alone places. One is never re-kinded into anything else,
-  and no client approves one as it declares it.
+  The kinds no client may declare. One is never re-kinded into anything else.
+  A runner's door on a tenant's own server is declared by that server's
+  heartbeat and approved by the tenant; the others the server alone places.
   """
   @spec server_kinds() :: [atom()]
   def server_kinds, do: @server_kinds
@@ -194,7 +196,7 @@ defmodule Sixnet.Overlay.Services do
 
   @doc """
   The organization's `vmrunner` services that wait for a person, by id: whether
-  a configured runner still names the node, so that `approve/3` would admit it,
+  the node may still be a runner there, so that `approve/3` would admit it,
   and the latest `removed`, which is what a returned one waits after. `by` is
   the person who removed it, or whom an agent removed it for (`agent`), and
   `nil` when it was neither.
@@ -334,9 +336,11 @@ defmodule Sixnet.Overlay.Services do
   :kind_not_allowed_for_owner}` otherwise, refused before anything is appended.
   `:gateway` is narrower still — it belongs to the platform's own machine, and
   a node whose machine is a customer's is `{:error, :gateway_not_platform_owned}`.
-  `:vmrunner` is narrower again: only on a configured runner's host node
-  (`Sixnet.Overlay.ComputerRunners`) whose machine is the platform's, in the
-  platform organization, and otherwise `{:error, :runner_not_registered}`.
+  `:vmrunner` is narrower again: in the platform organization only on a
+  configured runner's host node (`Sixnet.Overlay.ComputerRunners`) whose
+  machine is the platform's, in a tenant's network only on a server that
+  network owns and that is no computer's guest, and otherwise
+  `{:error, :runner_not_registered}`.
   A revoked node declares nothing at all: `{:error, :node_not_active}`.
   A node the organization has not granted an address to is refused by the
   database, as `{:error, changeset}` on `:node_id`.
@@ -701,7 +705,10 @@ defmodule Sixnet.Overlay.Services do
   platform's and belongs to `Sixnet.Overlay.place_gateway/3` alone and no
   node may ever mint for itself, or `ssh`, which only the person who owns the
   machine may open — is refused as `{:error, {:kind_refused, %{kind:
-  kind}}}`, loudly and before anything is appended. Refused loudly rather than
+  kind}}}`, loudly and before anything is appended. `vmrunner` is admitted only
+  where a tenant's own server advertises it in that tenant's network, where it
+  waits for the tenant to approve it; the platform's runners get their doors
+  from configuration. Refused loudly rather than
   filtered out, because a compromised case probing the boundary is a thing an
   operator must be able to see, and one refused kind refuses the whole batch:
   the heartbeat is a claim about the node, and a claim with a forbidden part is
@@ -793,7 +800,7 @@ defmodule Sixnet.Overlay.Services do
 
       admitted =
         for {organization_id, node} <- places,
-            {:ok, kind} <- [declarable_kind(node, raw_kind)] do
+            {:ok, kind} <- [declarable_kind(node, organization_id, raw_kind)] do
           {organization_id,
            %{
              kind: kind,
@@ -812,12 +819,16 @@ defmodule Sixnet.Overlay.Services do
   # The advertised kind is a string off the wire; the vocabulary is closed and
   # spelled out rather than reached through `String.to_atom/1` on node input.
   # An unknown word is `:refused`, not a crash.
-  defp declarable_kind(%Node{} = node, "db"), do: gate(node, :db)
-  defp declarable_kind(%Node{} = node, "preview"), do: gate(node, :preview)
-  defp declarable_kind(%Node{} = node, "egress"), do: gate(node, :egress)
-  defp declarable_kind(%Node{} = node, "api"), do: gate(node, :api)
-  defp declarable_kind(%Node{} = node, "gateway"), do: gate(node, :gateway)
-  defp declarable_kind(%Node{}, _unknown), do: :refused
+  defp declarable_kind(%Node{} = node, _org_id, "db"), do: gate(node, :db)
+  defp declarable_kind(%Node{} = node, _org_id, "preview"), do: gate(node, :preview)
+  defp declarable_kind(%Node{} = node, _org_id, "egress"), do: gate(node, :egress)
+  defp declarable_kind(%Node{} = node, _org_id, "api"), do: gate(node, :api)
+  defp declarable_kind(%Node{} = node, _org_id, "gateway"), do: gate(node, :gateway)
+
+  defp declarable_kind(%Node{} = node, org_id, "vmrunner"),
+    do: if(tenant_runner?(node, org_id), do: {:ok, :vmrunner}, else: :refused)
+
+  defp declarable_kind(%Node{}, _org_id, _unknown), do: :refused
 
   defp gate(%Node{} = node, kind) do
     if kind in self_declarable(node), do: {:ok, kind}, else: :refused
@@ -831,8 +842,8 @@ defmodule Sixnet.Overlay.Services do
   # door the server's, from its configuration
   # (`Sixnet.Overlay.RunnerDoorWorker`), all made through the mothership,
   # not the connector's heartbeat deciding on the organisation's behalf.
-  # `declarable_kind/2` has no "vmrunner" clause either, nor one for
-  # "site_runtime", which no owner may declare at all.
+  # `declarable_kind/3` asks its own question about a tenant's "vmrunner", and
+  # has no clause for "site_runtime", which no owner may declare at all.
   defp self_declarable(%Node{machine_id: id}) when not is_nil(id),
     do: @machine_kinds -- [:gateway, :ssh, :desk, :vmrunner]
 
@@ -953,8 +964,8 @@ defmodule Sixnet.Overlay.Services do
   admitted still existing: a `:removed` service is `{:error, :service_removed}`
   — re-entry is `declare_or_reenter/3` then `approve/3` — and a service whose node has
   been revoked is `{:error, :node_not_active}`. The third is `declare/3`'s own
-  rule asked again: a `vmrunner` service whose node is no configured runner's
-  any longer is `{:error, :runner_not_registered}`. A `site_runtime` is never
+  rule asked again: a `vmrunner` service whose node may no longer be a runner
+  there is `{:error, :runner_not_registered}`. A `site_runtime` is never
   approved here: `{:error, :server_only}`.
   """
   @spec approve(term(), NodeService.t(), String.t()) ::
@@ -1034,16 +1045,34 @@ defmodule Sixnet.Overlay.Services do
 
   # A runner's door exists only where a runner is registered: on the host node
   # `Sixnet.Overlay.ComputerRunners` names, whose machine is the platform's,
-  # and in the platform organization alone (T-642 D3, X5). Anything else is
-  # `{:error, :runner_not_registered}`, the one refusal for all three.
+  # in the platform organization (T-642 D3, X5), and on a tenant's own server
+  # in its own network. Anything else is `{:error, :runner_not_registered}`.
   defp registered_runner(%Node{} = node, %{kind: :vmrunner, organization_id: org_id}) do
-    if org_id == Network.platform_id() and ComputerRunners.host_node?(node.id) and
-         platform_machine?(node),
-       do: :ok,
-       else: {:error, :runner_not_registered}
+    registered? =
+      if org_id == Network.platform_id(),
+        do: ComputerRunners.host_node?(node.id) and platform_machine?(node),
+        else: tenant_runner?(node, org_id)
+
+    if registered?, do: :ok, else: {:error, :runner_not_registered}
   end
 
   defp registered_runner(%Node{}, _attrs), do: :ok
+
+  # `node` is as the organization sees it, so its machine is that tenant's. A
+  # computer is what a runner hosts and never one itself.
+  defp tenant_runner?(%Node{machine_id: nil}, _org_id), do: false
+
+  defp tenant_runner?(%Node{machine_id: machine_id}, org_id) do
+    org_id != Network.platform_id() and
+      Repo.exists?(
+        from(machine in Subject,
+          join: network in Network,
+          on: network.id == machine.organization_id,
+          where: machine.id == ^machine_id and network.id == ^org_id,
+          where: is_nil(machine.computer_id) and not is_nil(network.tenant_id)
+        )
+      )
+  end
 
   defp platform_machine?(%Node{machine_id: machine_id}) do
     Repo.exists?(

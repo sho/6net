@@ -117,6 +117,15 @@ defmodule Sixnet.Api do
   @spec get_network(Tenant.t(), term()) :: {:ok, Network.t()} | error()
   defdelegate get_network(tenant, id), to: Lookup, as: :network
 
+  @doc "Where the network's nodes dial its gateway, or nil until one is placed there."
+  @spec gateway(Network.t()) :: %{address: String.t(), port: pos_integer()} | nil
+  def gateway(%Network{id: id}) do
+    case Overlay.gateway_endpoint(id) do
+      {:ok, endpoint} -> Map.take(endpoint, [:address, :port])
+      {:error, :no_gateway} -> nil
+    end
+  end
+
   @doc """
   Closes a network. Its members' and machines' nodes keep their credentials
   and addresses but the network carries nothing until it is reopened. Closing
@@ -402,14 +411,6 @@ defmodule Sixnet.Api do
   end
 
   defp device_label(_other), do: {:error, :invalid}
-
-  @doc "The nodes holding an address in the network, with their owner, address and last-seen time."
-  @spec list_nodes(Tenant.t(), term()) :: {:ok, [map()]} | error()
-  def list_nodes(%Tenant{} = tenant, network_id) do
-    with {:ok, network} <- get_network(tenant, network_id) do
-      {:ok, Overlay.machines_for_display(network)}
-    end
-  end
 
   @doc """
   Revokes one of the tenant's nodes that the network carries. The node loses

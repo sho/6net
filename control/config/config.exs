@@ -35,6 +35,10 @@ config :logger, :default_formatter,
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
 
+# Never written to a log: a node's credential, which a tenant sends to be
+# checked (`POST /api/v1/nodes/:node_id/verify-credential`).
+config :phoenix, :filter_parameters, ["password", "credential"]
+
 # Background jobs. Every network job runs on `overlay`; `maintenance` takes
 # the one sweep that is not urgent.
 config :sixnet, Oban,

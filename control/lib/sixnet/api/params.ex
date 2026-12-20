@@ -31,6 +31,17 @@ defmodule Sixnet.Api.Params do
 
   def uuid(_other), do: {:error, :invalid}
 
+  @doc "An IPv6 address, which is all an overlay address is ever written as."
+  @spec ipv6(term()) :: {:ok, String.t()} | invalid()
+  def ipv6(address) when is_binary(address) do
+    case address |> String.to_charlist() |> :inet.parse_ipv6strict_address() do
+      {:ok, _parsed} -> {:ok, address}
+      {:error, :einval} -> {:error, :invalid}
+    end
+  end
+
+  def ipv6(_other), do: {:error, :invalid}
+
   @doc "`true`, or `false` where it is absent."
   @spec flag(term()) :: {:ok, boolean()} | invalid()
   def flag(nil), do: {:ok, false}

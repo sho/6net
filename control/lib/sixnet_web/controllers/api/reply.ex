@@ -13,6 +13,10 @@ defmodule SixnetWeb.Api.Reply do
   `claimed:` names the actions that cannot share a transaction with their key:
   an enrolment calls the head part way through, and a revocation starts again
   when the networks it must lock have changed.
+
+  `unkeyed:` names the actions that change nothing though they are not a `GET`.
+  Their key is ignored and nothing is stored for it, not even a hash of what
+  was sent.
   """
 
   import Plug.Conn
@@ -59,6 +63,7 @@ defmodule SixnetWeb.Api.Reply do
     not_for_gateway: {409, "not_allowable"},
     not_same_owner: {409, "not_same_owner"},
     unknown_cursor: {410, "unknown_cursor"},
+    invalid_credential: {401, "invalid_credential"},
     machine_access_changed: {503, "retry"},
     head_unavailable: {503, "head_unavailable"},
     gateway_not_configured: {503, "gateway_not_configured"},
@@ -66,15 +71,13 @@ defmodule SixnetWeb.Api.Reply do
   }
 
   defmacro __using__(opts) do
-    claimed = Keyword.get(opts, :claimed, [])
-
     quote do
       use SixnetWeb, :controller
 
       import SixnetWeb.Api.Reply, only: [answer: 2, created: 2, refuse: 1]
 
       def action(conn, _opts) do
-        SixnetWeb.Api.Reply.run(conn, unquote(claimed), fn ->
+        SixnetWeb.Api.Reply.run(conn, unquote(opts), fn ->
           apply(__MODULE__, action_name(conn), [conn, conn.params])
         end)
       end
@@ -116,18 +119,22 @@ defmodule SixnetWeb.Api.Reply do
   end
 
   @doc false
-  @spec run(Plug.Conn.t(), [atom()], (-> t())) :: Plug.Conn.t()
-  def run(%Plug.Conn{method: "GET"} = conn, _claimed, fun), do: reply(conn, encode(fun.()))
+  @spec run(Plug.Conn.t(), keyword([atom()]), (-> t())) :: Plug.Conn.t()
+  def run(%Plug.Conn{method: "GET"} = conn, _opts, fun), do: reply(conn, encode(fun.()))
 
-  def run(conn, claimed, fun) do
-    mode = if Phoenix.Controller.action_name(conn) in claimed, do: :claimed, else: :atomic
+  def run(conn, opts, fun) do
+    action = Phoenix.Controller.action_name(conn)
 
-    case get_req_header(conn, "idempotency-key") do
-      [] -> reply(conn, encode(fun.()))
-      [key] -> keyed(conn, key, mode, fun)
-      _several -> reply(conn, encode({422, %{error: "invalid_idempotency_key"}}))
+    case {action in Keyword.get(opts, :unkeyed, []), get_req_header(conn, "idempotency-key")} do
+      {true, _any} -> reply(conn, encode(fun.()))
+      {false, []} -> reply(conn, encode(fun.()))
+      {false, [key]} -> keyed(conn, key, mode(action, opts), fun)
+      {false, _several} -> reply(conn, encode({422, %{error: "invalid_idempotency_key"}}))
     end
   end
+
+  defp mode(action, opts),
+    do: if(action in Keyword.get(opts, :claimed, []), do: :claimed, else: :atomic)
 
   defp keyed(conn, key, mode, fun) do
     if key =~ ~r/\A[\x21-\x7e]{1,255}\z/ do

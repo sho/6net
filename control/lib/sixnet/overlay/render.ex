@@ -130,12 +130,13 @@ defmodule Sixnet.Overlay.Render do
   node's grants and services go with it in one transaction — and it is here
   because this list is the one that authorises a connection.
 
-  ## A path to a Sites computer is its own gateway's
+  ## A path to a Sites computer or a runner's door is its own gateway's
 
-  A `site_runtime` service is drawn, in the filters and in `leasable`, only for
-  a `platform_default` path held by the gateway of its own organization as it
-  stands now. A node that was the gateway there and is no longer, or is one in
-  another organization only, draws nothing whatever row it still holds. This is
+  A `site_runtime` or `vmrunner` service is drawn, in the filters and in
+  `leasable`, only for a `platform_default` path held by the gateway of its own
+  organization as it stands now. A node that was the gateway there and is no
+  longer, or is one in another organization only, draws nothing whatever row it
+  still holds. This is
   `Sixnet.Overlay.ReachGrants`' rule asked again of the rows in hand, because
   the gateway can move after a path was written.
 
@@ -194,6 +195,7 @@ defmodule Sixnet.Overlay.Render do
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrants
 
   @renderer_version 1
 
@@ -567,13 +569,13 @@ defmodule Sixnet.Overlay.Render do
     end
   end
 
-  # See the moduledoc, "A path to a Sites computer is its own gateway's".
-  defp permitted_source?(%NodeService{kind: :site_runtime} = service, reach, gateways) do
-    reach.basis == :platform_default and
-      Map.get(gateways, service.organization_id) == reach.grantee_node_id
+  # See the moduledoc, "A path to a Sites computer or a runner's door is its
+  # own gateway's".
+  defp permitted_source?(%NodeService{} = service, reach, gateways) do
+    service.kind not in ReachGrants.gateway_only_kinds() or
+      (reach.basis == :platform_default and
+         Map.get(gateways, service.organization_id) == reach.grantee_node_id)
   end
-
-  defp permitted_source?(%NodeService{}, _reach, _gateways), do: true
 
   # What makes a node the platform's door in an organization is that it hosts
   # the approved listener of kind `gateway` there — the kind IS the identity

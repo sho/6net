@@ -102,6 +102,11 @@ defmodule Sixnet.Overlay.Traffic.Live do
     Phoenix.PubSub.subscribe(@pubsub, topic(org_id))
   end
 
+  @doc "Ends `subscribe/1` for the caller."
+  @spec unsubscribe(Ecto.UUID.t()) :: :ok
+  def unsubscribe(org_id) when is_binary(org_id),
+    do: Phoenix.PubSub.unsubscribe(@pubsub, topic(org_id))
+
   @doc """
   This organization's process, started if it is not running. `opts` reach
   `init/1` only when this call starts it.
@@ -164,6 +169,18 @@ defmodule Sixnet.Overlay.Traffic.Live do
   def watch(org_id, watcher) when is_pid(watcher) do
     {:ok, pid} = ensure_started(org_id)
     {:ok, pid, pid |> GenServer.call({:watch, watcher}) |> ring()}
+  end
+
+  @doc """
+  Ends `watch/2` for a watcher that goes on living, as a process serving one
+  request after another does. One that dies need not call it.
+  """
+  @spec unwatch(Ecto.UUID.t(), pid()) :: :ok
+  def unwatch(org_id, watcher) when is_pid(watcher) do
+    case whereis(org_id) do
+      nil -> :ok
+      pid -> GenServer.cast(pid, {:unwatch, watcher})
+    end
   end
 
   @spec watched?(Ecto.UUID.t()) :: boolean()
@@ -276,16 +293,15 @@ defmodule Sixnet.Overlay.Traffic.Live do
   def handle_call(:flush, _from, state), do: {:reply, :ok, flush_minutes(state, :all)}
 
   @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
-    state = %{
-      state
-      | watchers: Map.delete(state.watchers, ref),
-        last_activity: state.clock.()
-    }
-
-    publish_watched(state)
-    {:noreply, state}
+  def handle_cast({:unwatch, watcher}, state) do
+    refs = for {ref, ^watcher} <- state.watchers, do: ref
+    Enum.each(refs, &Process.demonitor(&1, [:flush]))
+    {:noreply, forget(state, refs)}
   end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state),
+    do: {:noreply, forget(state, [ref])}
 
   def handle_info(:tick, state) do
     now = state.clock.()
@@ -320,6 +336,17 @@ defmodule Sixnet.Overlay.Traffic.Live do
   def terminate(_reason, state) do
     flush_minutes(state, :all)
     :ok
+  end
+
+  defp forget(state, refs) do
+    state = %{
+      state
+      | watchers: Map.drop(state.watchers, refs),
+        last_activity: state.clock.()
+    }
+
+    publish_watched(state)
+    state
   end
 
   defp ingest_row(row, reporter_id, now, acc) do

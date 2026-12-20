@@ -143,11 +143,11 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | Call | What it does |
 |---|---|
 | `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
-| `GET /api/v1/networks/:id` | Reads it, with its address prefix |
+| `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
 | `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
-| `DELETE /api/v1/people/:id` | Ends their memberships and removes them |
+| `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
@@ -157,12 +157,33 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
 | `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
 | `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
-| `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network |
+| `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network. `presence` is [what the node last reported](#a-node-by-itself), and for the gateway only `last_seen_at` |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
 
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
+
+### A node by itself
+
+These name no network. They answer for the calling tenant's own claim on the
+node: its networks, its owner, its name for it.
+
+| Call | What it does |
+|---|---|
+| `GET /api/v1/nodes/:node_id` | `id`, `name`, `status`, `owner`, the `network_ids` it has an address in, `control_closed` and `presence`. A node the tenant let go of is `revoked`, with no networks and a null `presence` |
+| `DELETE /api/v1/nodes/:node_id` | Takes it out of every network of the tenant's, with an optional `reason`. Safe to send again |
+| `POST /api/v1/nodes/:node_id/verify-credential` | Whether `credential`, in the body, is the node's: 200 `{"ok": true, "node_id", "name", "network_ids", "owner", "control_closed"}`, or 401 `invalid_credential` if it is wrong or missing or the node is revoked. It is not logged or stored, so an `Idempotency-Key` is ignored |
+| `GET /api/v1/resolve?address=` | Which node has an overlay address: `node_id`, `network_id`, `grant_id` and `status`. 422 `invalid` if it is not an IPv6 address, 404 if no node of the tenant's has it now |
+| `GET /api/v1/enrollments/:enrollment_id` | How far an enrolment got: `status`, `network_id`, the `node_id` that joined, and the `machine_id` or `person_id` it was for. Never the join material |
+
+`control_closed` is true when the tenant has closed every network the node could
+be served from. Its credential is still good, and whether to serve it is the
+client's decision.
+
+`presence` is `last_seen_at`, `local_addresses`, `relayed`, `home_derp`, `capver`
+and `connector_version`, as the node last reported them. Each is null, or an
+empty list, until it has.
 
 Who reaches what, under `/api/v1/networks/:id`:
 
@@ -180,6 +201,7 @@ Who reaches what, under `/api/v1/networks/:id`:
 | `DELETE /reach/:reach_id` | Revokes one. The gateway's own paths (`platform_default`) cannot be ended |
 | `PUT /reach/:reach_id/expiry` | Ends one now, recorded as expired and not as revoked |
 | `GET /refusals` | The refused connections the acting person should hear about |
+| `GET /refusals/:refusal_id` | One of them, and what allowing it needs: the `service` on the port or the one `withdrawn` from it, the `kinds` it may be allowed as and the `proposed_kind`, the `owner` of the machine, `same_owner`, and `open` with its `until` if a path has opened it since |
 | `POST /refusals/:refusal_id/allow` | Opens what it names: `kind`, and `reach` as `this_machine` with an `expires_at`, or `all_my_machines` |
 | `PUT`, `DELETE /refusals/:refusal_id/mute` | Stops, or starts again, listing it to the acting person |
 | `GET /exits` | The exits on offer, which is selected, and the hosts allowed and refused |
@@ -200,6 +222,24 @@ How a network is doing, under the same path:
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
+| `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
+| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it |
+
+### Live traffic
+
+`GET /traffic/live` is a `text/event-stream`:
+
+- `snapshot`, once and first: the last 900 seconds, `from` a unix second.
+  Each of `edges` has nodes `a` and `b`, and `a_to_b_bytes` and `b_to_a_bytes`
+  by the second, null where nothing was measuring.
+- `rates`, every second: `at`, and `edges` with `a_to_b_bps` and `b_to_a_bps`,
+  quiet ones left out.
+- a `: keepalive` comment every 15 seconds.
+
+Nodes report more often while somebody reads it, so close it when nobody is
+looking. It ends when the tenant's credential is replaced or disabled. Connect
+again whenever it ends: a new `snapshot` fills the gap. Errors come before the
+stream, as JSON.
 
 ### A computer's node
 
@@ -228,6 +268,20 @@ A service of kind `desk` is one Desk install's door. Three parameters of
 
 None of them declares, replaces or approves a `gateway`, `site_runtime` or
 `vmrunner`: asking for one is 422 `kind_not_allowed`.
+
+### A runner's door
+
+A machine that runs computers advertises a service of kind `vmrunner` in its own
+heartbeat. Only a tenant's own machine may, in its own network, and not one that
+is a computer's.
+
+1. Find it with `GET /services?kind=vmrunner`. It is `declared` and carries
+   nothing.
+2. Approve it with `PUT /services/:service_id/approval`. The gateway then has a
+   path to it and nothing else can: `POST /reach` to it is 409 `gateway_only`.
+3. Before each connection, ask `GET /services/:service_id/lease-request`.
+
+One that was removed and is advertised again waits for approval again.
 
 ### An operator's path
 
@@ -328,17 +382,20 @@ tenant's networks, oldest first: `{"events": [...], "cursor": n}`. Keep
 to 500 (100 if absent). `wait` holds the call for up to 30 seconds when there
 is nothing yet.
 
-An event names a `network_id`, a `resource` (`nodes`, `services`, `reach`,
-`refusals`, `exit` or `traffic`) and the `record_id` that changed, where it is
-one record. It does not say what the record became: read that.
+An event names a `network_id`, a `resource` (`nodes`, `presence`, `services`,
+`reach`, `refusals`, `exit` or `traffic`) and the `record_id` that changed,
+where it is one record. It does not say what the record became: read that.
 
 `traffic` means new byte counts were kept for the network, and `GET /traffic`
 now answers with them. Counts are kept once a minute while nodes report any, so
 a busy network has about one such event a minute. It names no record: ask for
 the nodes you are showing.
 
-A node's last-seen time, and the client's own changes to networks, people and
-subjects, are not events.
+`presence` means one of the tenant's nodes reported something new of itself, or
+was heard from after two minutes of silence. A report that says what the last
+one did is not an event, and nor is a node going quiet: compare `last_seen_at`.
+
+The client's own changes to networks, people and subjects are not events.
 
 410 `unknown_cursor` means the database was restored to before that cursor.
 Read everything again, and start from 0.

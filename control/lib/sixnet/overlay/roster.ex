@@ -31,7 +31,8 @@ defmodule Sixnet.Overlay.Roster do
   end from that instant to now, so a reopen leaves it ended.
 
   `remove_person/1` ends all they hold and marks them removed, in one
-  transaction that takes its locks once.
+  transaction that takes its locks once. What a close had ended is ended
+  again after it, as `end_membership/2` does, so no reopen restores them.
 
   ## A network
 
@@ -316,12 +317,27 @@ defmodule Sixnet.Overlay.Roster do
     end)
   end
 
+  # Both reads follow the person's lock, which a close and a reopen take, so a
+  # membership is live or a close's, and stays the one it is.
   defp end_rows(%Subject{id: user_id} = user) do
-    user
-    |> Subjects.networks_of()
-    |> each(fn %Network{id: network_id} ->
-      with {:ok, _ended} <- end_row(network_id, user_id, nil), do: :ok
+    live = for %Network{id: network_id} <- Subjects.networks_of(user), do: {network_id, nil}
+
+    (live ++ ended_by_close(user_id))
+    |> Enum.sort_by(fn {network_id, _closed_at} -> network_id end)
+    |> each(fn {network_id, closed_at} ->
+      with {:ok, _ended} <- end_row(network_id, user_id, closed_at), do: :ok
     end)
+  end
+
+  defp ended_by_close(user_id) do
+    Repo.all(
+      from(m in Membership,
+        join: n in Network,
+        on: n.id == m.organization_id and n.closed_at == m.ended_at,
+        where: m.user_id == ^user_id,
+        select: {n.id, n.closed_at}
+      )
+    )
   end
 
   # Read after the person's lock, which a close holds until it commits.

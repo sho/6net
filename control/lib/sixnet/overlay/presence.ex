@@ -21,6 +21,12 @@ defmodule Sixnet.Overlay.Presence do
   nothing: `last_seen_at`, `network_reported_at` and `updated_at` move on
   every beat and are not what anybody is looking at.
 
+  The same is kept as `presence` in the events feed (`Sixnet.Events.Feed`) of
+  each tenant that has the node, in the transaction that writes the row. The
+  platform's gateway is no tenant's and is in every network, so it is in no
+  tenant's feed. A node that goes quiet says nothing, so nothing is announced:
+  a reader tells that from `last_seen_at`.
+
   ## A heartbeat is total, not a patch
 
   Every column in `@heartbeat_columns` is written on **every** beat, from the
@@ -52,15 +58,29 @@ defmodule Sixnet.Overlay.Presence do
   import Ecto.Query
 
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.LocalAddress
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.AfterCommit
   alias Sixnet.Events
+  alias Sixnet.Events.Feed
   alias Sixnet.Subjects
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
+
+  @typedoc "What a node last said of itself, as its own tenant reads it."
+  @type report :: %{
+          last_seen_at: DateTime.t() | nil,
+          local_addresses: [LocalAddress.t()],
+          relayed: boolean() | nil,
+          home_derp: String.t() | nil,
+          capver: integer() | nil,
+          connector_version: String.t() | nil
+        }
 
   # Everything a heartbeat is allowed to overwrite, and nothing else. The two
   # probe columns are absent on purpose: a node's heartbeat may not silently
@@ -120,16 +140,42 @@ defmodule Sixnet.Overlay.Presence do
     changeset = NodePresence.changeset(%NodePresence{}, attrs)
     report_time = if get_field(changeset, :network_report_version) == 1, do: now
 
-    changeset
-    |> put_change(:node_id, node_id)
-    |> put_change(:last_seen_at, now)
-    |> put_change(:network_reported_at, report_time)
-    |> Repo.insert(
-      on_conflict: {:replace, @heartbeat_columns},
-      conflict_target: [:node_id],
-      returning: true
-    )
-    |> announce_change(previous, now)
+    heartbeat =
+      changeset
+      |> put_change(:node_id, node_id)
+      |> put_change(:last_seen_at, now)
+      |> put_change(:network_reported_at, report_time)
+
+    AfterCommit.transact(fn ->
+      heartbeat
+      |> Repo.insert(
+        on_conflict: {:replace, @heartbeat_columns},
+        conflict_target: [:node_id],
+        returning: true
+      )
+      |> announce_change(previous, now)
+    end)
+  end
+
+  @doc """
+  What each of these nodes last said of itself, by id, blank for one not heard
+  from. A node's own networks' addresses are in it, so it is for the tenant
+  that has the node and nobody else.
+  """
+  @spec reports([Ecto.UUID.t()]) :: %{Ecto.UUID.t() => report()}
+  def reports(node_ids) do
+    heard =
+      from(presence in NodePresence, where: presence.node_id in ^node_ids)
+      |> Repo.all()
+      |> Map.new(&{&1.node_id, &1})
+
+    Map.new(node_ids, &{&1, report(Map.get(heard, &1, %NodePresence{}))})
+  end
+
+  defp report(%NodePresence{} = presence) do
+    presence
+    |> Map.take([:last_seen_at, :local_addresses, :relayed, :home_derp, :capver])
+    |> Map.put(:connector_version, presence.version)
   end
 
   @doc """
@@ -221,6 +267,24 @@ defmodule Sixnet.Overlay.Presence do
         key: {:node_presence, org_id, node_id}
       )
     end)
+
+    node_id |> claimed_network_ids() |> Enum.each(&Feed.record(&1, "presence", node_id))
+  end
+
+  # The networks a node is live in whose tenant has it.
+  defp claimed_network_ids(node_id) do
+    Repo.all(
+      from(grant in NodeGrant,
+        join: network in Network,
+        on: network.id == grant.organization_id,
+        join: claim in NodeClaim,
+        on: claim.node_id == grant.node_id and claim.tenant_id == network.tenant_id,
+        where: grant.node_id == ^node_id and grant.status == :active,
+        where: is_nil(claim.ended_at),
+        order_by: network.id,
+        select: network.id
+      )
+    )
   end
 
   @doc """

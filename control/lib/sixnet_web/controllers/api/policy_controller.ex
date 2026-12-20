@@ -88,6 +88,11 @@ defmodule SixnetWeb.Api.PolicyController do
     end)
   end
 
+  def show_refusal(conn, %{"network_id" => network_id, "refusal_id" => id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Policy.get_refusal(tenant, actor, network_id, id), &refusal/1)
+  end
+
   def allow_refusal(conn, %{"network_id" => network_id, "refusal_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Policy.allow_refusal(tenant, actor, network_id, id, params), & &1)
@@ -126,6 +131,21 @@ defmodule SixnetWeb.Api.PolicyController do
   def allow_hosts(conn, %{"network_id" => network_id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Policy.allow_hosts(tenant, actor, network_id, params["hosts"]), & &1)
+  end
+
+  # The same fields as in the list, and what the person decides with.
+  defp refusal(page) do
+    page.edge
+    |> Map.drop([:key, :organization_slug])
+    |> Map.merge(%{
+      same_owner: page.same_owner?,
+      owner: page.owner && %{id: page.owner.id, name: page.owner.label},
+      service: page.service && %{kind: page.service.kind, state: page.service.status},
+      withdrawn: page.withdrawn && %{kind: page.withdrawn.kind},
+      kinds: page.kinds,
+      proposed_kind: page.proposed_kind,
+      open: page.open && %{until: page.open.until}
+    })
   end
 
   defp views(paths), do: Enum.map(paths, &path/1)

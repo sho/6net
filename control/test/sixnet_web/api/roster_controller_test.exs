@@ -1,6 +1,7 @@
 defmodule SixnetWeb.Api.RosterControllerTest do
   use SixnetWeb.ConnCase, async: true
 
+  import Ecto.Query, only: [from: 2]
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Overlay.Network
@@ -469,6 +470,49 @@ defmodule SixnetWeb.Api.RosterControllerTest do
       assert membership.(stays).ended_at == nil
       assert Subjects.live_membership(id, removed) == nil
       assert %{} = Subjects.live_membership(id, stays)
+    end
+
+    test "a person removed while networks are closed stays out of them when they reopen", ctx do
+      [one, two, open] = for _ <- 1..3, do: network!(ctx.conn, ctx.credential)
+      removed = member!(ctx.conn, ctx.credential, one)
+      stays = member!(ctx.conn, ctx.credential, one)
+      membership = &Repo.get_by!(Sixnet.Subjects.Membership, organization_id: &1, user_id: &2)
+
+      for id <- [two, open], person <- [removed, stays] do
+        path = "/networks/#{id}/members/#{person}"
+        assert ctx.conn |> call(ctx.credential, :put, path) |> json_response(200)
+      end
+
+      for id <- [one, two] do
+        path = "/networks/#{id}/closure"
+        assert ctx.conn |> call(ctx.credential, :put, path) |> json_response(200)
+      end
+
+      # One was closed by a host whose clock runs ahead of this one's.
+      ahead = DateTime.add(DateTime.utc_now(), 60)
+      Network |> Repo.get!(one) |> Ecto.Changeset.change(closed_at: ahead) |> Repo.update!()
+
+      Repo.update_all(
+        from(m in Sixnet.Subjects.Membership, where: m.organization_id == ^one),
+        set: [ended_at: ahead]
+      )
+
+      path = "/people/#{removed}"
+      assert ctx.conn |> call(ctx.credential, :delete, path) |> json_response(200)
+
+      for id <- [one, two] do
+        closed_at = Repo.get!(Network, id).closed_at
+        assert DateTime.compare(membership.(id, removed).ended_at, closed_at) == :gt
+        assert membership.(id, stays).ended_at == closed_at
+
+        path = "/networks/#{id}/closure"
+        assert ctx.conn |> call(ctx.credential, :delete, path) |> json_response(200)
+      end
+
+      for id <- [one, two, open] do
+        assert Subjects.live_membership(id, removed) == nil
+        assert %{} = Subjects.live_membership(id, stays)
+      end
     end
 
     test "a member's node keeps its address through a close and a reopen", ctx do

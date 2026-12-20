@@ -197,4 +197,80 @@ defmodule SixnetWeb.Api.EventsTest do
   test "a wait with nothing to say ends with the same cursor", ctx do
     assert %{"events" => [], "cursor" => 0} = read(ctx.one, "wait=1")
   end
+
+  describe "a node's presence" do
+    @beat %{version: "0.4.1", capver: 106, network_report_version: 1, local_addresses: []}
+
+    # What each of `changes` adds to a tenant's feed.
+    defp told(credential, change) do
+      {_seen, cursor} = catch_up(credential, 0, 500)
+      change.()
+      {events, _last} = catch_up(credential, cursor, 500)
+      events
+    end
+
+    test "is an event when it changes, and not at every beat", ctx do
+      %{one: one, network: network} = ctx
+      id = machine_node!(one, network)
+      node = Repo.get!(Node, id)
+      beat = fn attrs -> fn -> presence_fixture(node, attrs) end end
+
+      assert [%{"resource" => "presence", "record_id" => ^id, "network_id" => ^network}] =
+               told(one, beat.(@beat))
+
+      for _beat <- 1..3, do: assert(told(one, beat.(@beat)) == [])
+
+      for change <- [%{version: "0.4.2"}, %{relayed: true}, %{home_derp: "901"}] do
+        assert [{"presence", ^id}] = one |> told(beat.(Map.merge(@beat, change))) |> named()
+      end
+
+      # Back from silence, saying what it said before.
+      last = Map.put(@beat, :home_derp, "901")
+      assert told(one, beat.(last)) == []
+      quiet = DateTime.add(DateTime.utc_now(), -300)
+      Repo.update_all(Sixnet.Overlay.NodePresence, set: [last_seen_at: quiet])
+      assert [{"presence", ^id}] = one |> told(beat.(last)) |> named()
+    end
+
+    test "is told in each network it is in, and to its own tenant alone", ctx do
+      %{one: one, two: two, network: network} = ctx
+      person = member!(one, network)
+      second = network!(one)
+      call!(one, :put, "/networks/#{second}/members/#{person}", 200)
+      laptop = node!(network, %{user_id: person})
+      actor = Sixnet.Actor.system(:test, network_id: second)
+      node = Repo.get!(Node, laptop)
+      organization = Repo.get!(Sixnet.Overlay.Network, second)
+      {:ok, _grant} = Sixnet.Overlay.grant_address(actor, node, organization)
+
+      {_seen, cursor} = catch_up(two, 0, 500)
+      events = told(one, fn -> presence_fixture(node, @beat) end)
+      assert events |> Enum.map(& &1["network_id"]) |> Enum.sort() == Enum.sort([network, second])
+      assert events |> named() |> Enum.uniq() == [{"presence", laptop}]
+      assert {[], ^cursor} = catch_up(two, cursor, 500)
+    end
+
+    # It is in every tenant's networks, so its beats would be in every feed.
+    test "is never the gateway's", ctx do
+      %{one: one, network: network} = ctx
+      place_gateway!(one, network)
+      gateway = Sixnet.Overlay.platform_gateway_node()
+      assert told(one, fn -> presence_fixture(gateway, @beat) end) == []
+    end
+
+    test "is recorded with the beat or not at all", ctx do
+      %{one: one, network: network} = ctx
+      node = Repo.get!(Node, machine_node!(one, network))
+
+      undone = fn ->
+        Sixnet.AfterCommit.transact(fn ->
+          presence_fixture(node, @beat)
+          {:error, :undone}
+        end)
+      end
+
+      assert told(one, undone) == []
+      refute Repo.get_by(Sixnet.Overlay.NodePresence, node_id: node.id)
+    end
+  end
 end

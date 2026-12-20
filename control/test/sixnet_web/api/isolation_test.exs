@@ -16,10 +16,11 @@ defmodule SixnetWeb.Api.IsolationTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
-  # Every one that names a record. `GET /events` names none: it is
-  # `SixnetWeb.Api.EventsTest`'s.
+  # Every one that names a record in its path. `GET /events` names none and
+  # `GET /resolve` an address: they are `SixnetWeb.Api.EventsTest`'s and
+  # `SixnetWeb.Api.NodeLookupTest`'s.
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
-              path != "/events",
+              path not in ["/events", "/resolve"],
               do: {verb, path}
 
   # Enough for each route to get past its own checks to the record.
@@ -78,6 +79,7 @@ defmodule SixnetWeb.Api.IsolationTest do
         "service_id" => service,
         "reach_id" => reach,
         "refusal_id" => refusal.id,
+        "enrollment_id" => site.enrollment.id,
         "port" => "9000"
       }
     }
@@ -109,8 +111,11 @@ defmodule SixnetWeb.Api.IsolationTest do
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 44
-    assert Enum.all?(@routes, fn {_verb, path} -> path =~ ~r/\A\/(networks|people)\/:/ end)
+    assert length(@routes) == 51
+
+    assert Enum.all?(@routes, fn {_verb, path} ->
+             path =~ ~r/\A\/(networks|people|nodes|enrollments)\/:/
+           end)
   end
 
   test "another tenant's network answers as one that does not exist", ctx do

@@ -487,6 +487,17 @@ defmodule Sixnet.Overlay do
   @doc "Whether a node's control channel is refused because its organization is closed: `Sixnet.Overlay.Nodes.control_closed?/1`."
   defdelegate node_control_closed?(node), to: Nodes, as: :control_closed?
 
+  @doc "`node_control_closed?/1` of one tenant's networks alone."
+  defdelegate node_control_closed?(node, tenant_id), to: Nodes, as: :control_closed?
+
+  @doc """
+  Lets go of a node for one tenant, in every network of that tenant's at once:
+  `Sixnet.Overlay.Nodes.release/4`. For a caller that found the node through
+  the tenant, which is all that authorizes it. `revoke_node/4` is for an actor
+  in one network.
+  """
+  defdelegate release_node(actor, node, tenant_id, reason), to: Nodes, as: :release
+
   @doc """
   Confirms a node's own credential and withdraws only that node, even off the
   overlay, and even while an organization it is granted in is closed.
@@ -681,8 +692,11 @@ defmodule Sixnet.Overlay do
   active address in the organization is `{:error, :node_not_active}`, asked
   under the lock that ending an address takes.
 
+  A `:vmrunner` is `{:error, :server_only}`: its server declares it, in its
+  heartbeat.
+
   `attrs` may name the `:desk_machine_id` whose door this is. `opts` are for
-  that door too, and neither is for a kind the server alone places
+  that door too, and neither is for a kind no client declares
   (`Sixnet.Overlay.Services.server_kinds/0`), which is `{:error,
   :server_only}`:
 
@@ -697,7 +711,7 @@ defmodule Sixnet.Overlay do
         ]) :: {:ok, NodeService.t()} | {:error, term()}
   def put_service(actor, %Network{id: org_id} = organization, %Node{} = node, attrs, opts \\ []) do
     with :ok <- manages(actor, organization),
-         :ok <- options_allowed(attrs.kind, opts) do
+         :ok <- declarable_by_client(attrs.kind, opts) do
       AfterCommit.transact(fn ->
         with :ok <- Grants.lock_org(NodeGrantEvent, org_id),
              :ok <- holds_address(node, org_id),
@@ -715,9 +729,10 @@ defmodule Sixnet.Overlay do
     end
   end
 
-  defp options_allowed(_kind, []), do: :ok
+  defp declarable_by_client(:vmrunner, _opts), do: {:error, :server_only}
+  defp declarable_by_client(_kind, []), do: :ok
 
-  defp options_allowed(kind, _opts),
+  defp declarable_by_client(kind, _opts),
     do: if(kind in Services.server_kinds(), do: {:error, :server_only}, else: :ok)
 
   defp approve_put(_actor, service, nil), do: {:ok, service}
@@ -1066,6 +1081,12 @@ defmodule Sixnet.Overlay do
 
   @doc "`machines/1` with presence cut to what a member may see: `Sixnet.Overlay.Inspection.machines_for_display/1`."
   defdelegate machines_for_display(organization), to: Inspection
+
+  @doc "Who has this node, as the claim it is read through says: `Sixnet.Overlay.Inspection.owner/1`."
+  defdelegate node_owner(node), to: Inspection, as: :owner
+
+  @doc "What nodes last said of themselves, for the tenant that has them: `Sixnet.Overlay.Presence.reports/1`."
+  defdelegate presence_reports(node_ids), to: Presence, as: :reports
 
   @doc "An organization's declared services and its egress: `Sixnet.Overlay.Inspection.services/1`."
   defdelegate services(organization), to: Inspection
