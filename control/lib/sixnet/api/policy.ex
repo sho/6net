@@ -51,7 +51,8 @@ defmodule Sixnet.Api.Policy do
 
     * `desk_machine_id` is the install that opened it, in the client's own ids.
       It is kept and not looked up. A live door another install declares is that
-      install's from then on, and waits for approval again.
+      install's from then on, and waits for approval again. No other kind
+      takes one.
     * `rekind: true` lets the port's withdrawn service become this kind.
     * `approve` approves it in the same transaction: `true`, or `"desk_door"`
       for a `desk` alone.
@@ -67,7 +68,7 @@ defmodule Sixnet.Api.Policy do
          {:ok, port} <- port(port),
          {:ok, kind} <- kind(attrs["kind"]),
          {:ok, destination} <- destination(kind, attrs["destination"]),
-         {:ok, install} <- optional(attrs["desk_machine_id"], &Params.uuid/1),
+         {:ok, install} <- install(kind, attrs["desk_machine_id"]),
          {:ok, rekind} <- rekind(attrs["rekind"]),
          {:ok, approve} <- approve_at_once(kind, attrs),
          {:ok, service} <-
@@ -81,6 +82,10 @@ defmodule Sixnet.Api.Policy do
       service_view(network, service.id)
     end
   end
+
+  defp install(_kind, nil), do: {:ok, nil}
+  defp install(:desk, id), do: Params.uuid(id)
+  defp install(_kind, _id), do: {:error, :invalid}
 
   defp rekind(asked) do
     with {:ok, rekind?} <- Params.flag(asked),

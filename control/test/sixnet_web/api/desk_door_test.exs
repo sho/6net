@@ -10,10 +10,13 @@ defmodule SixnetWeb.Api.DeskDoorTest do
   import Ecto.Query, only: [where: 2]
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Actor
   alias Sixnet.Idempotency.Key
+  alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.Services
   alias Sixnet.Repo
 
   setup do
@@ -167,12 +170,115 @@ defmodule SixnetWeb.Api.DeskDoorTest do
           %{approve: "yes"},
           %{approve: 1},
           # The word is for a desk.
-          %{kind: "ssh"}
+          %{kind: "ssh", desk_machine_id: nil}
         ] do
       assert declare(ctx, 7443, door(ctx, extra), 422) == %{"error" => "invalid"}
     end
 
     assert listed(ctx, %{}) == []
+  end
+
+  describe "an install named on anything but a desk" do
+    # `db` and `preview` forward to a destination. Taken for a claim, the
+    # install would move it with the paths to the service still open.
+    setup ctx do
+      machine = machine_node!(ctx.credential, ctx.network)
+      # A preview is a runtime's and no machine's.
+      runtime = UUIDv7.generate()
+      made = %{kind: "runtime", label: "run"}
+      call!(ctx.credential, :put, "#{ctx.base}/subjects/#{runtime}", 200, made)
+      preview = node!(ctx.network, %{case_runtime_id: runtime})
+
+      live =
+        for {node, kind, port, destination} <- [
+              {machine, "db", 5432, "10.0.0.5:5432"},
+              {preview, "preview", 3000, "127.0.0.1:3000"},
+              {machine, "ssh", 22, nil},
+              {machine, "api", 8080, nil}
+            ] do
+          body = %{kind: kind, destination: destination, approve: true}
+          %{"id" => id, "state" => "approved"} = declare(%{ctx | node: node}, port, body)
+          path = %{node_id: ctx.node, service_id: id, expires_at: in_an_hour()}
+          %{"id" => reach} = call!(ctx.credential, :post, "#{ctx.base}/reach", 201, path)
+
+          %{
+            id: id,
+            node: node,
+            reach: reach,
+            kind: kind,
+            port: port,
+            destination: destination
+          }
+        end
+
+      Map.put(ctx, :live, live)
+    end
+
+    defp elsewhere(%{destination: nil}), do: nil
+    defp elsewhere(_service), do: "10.9.9.9:9999"
+
+    defp unchanged!(live, before) do
+      assert count() == before
+
+      for %{id: id, reach: reach, destination: destination} <- live do
+        assert %NodeService{status: :approved, destination: ^destination, desk_machine_id: nil} =
+                 Repo.get!(NodeService, id)
+
+        assert Repo.get!(ReachGrant, reach).status == :active
+      end
+    end
+
+    test "is refused, and leaves a live service and its paths as they are", ctx do
+      before = count()
+
+      for service <- ctx.live,
+          to <- Enum.uniq([service.destination, elsewhere(service)]),
+          more <- [%{}, %{approve: true}, %{rekind: true, approve: true}] do
+        at = %{ctx | node: service.node}
+
+        body =
+          Map.merge(%{kind: service.kind, destination: to, desk_machine_id: ctx.install}, more)
+
+        assert declare(at, service.port, body, 422) == %{"error" => "invalid"}
+        # Nor is a fresh port taken with one.
+        assert declare(at, service.port + 1, body, 422) == %{"error" => "invalid"}
+      end
+
+      # Without it, another destination is still a taken port.
+      for %{destination: "" <> _} = service <- ctx.live do
+        body = %{kind: service.kind, destination: elsewhere(service), approve: true}
+
+        assert %{"error" => "port_taken"} =
+                 declare(%{ctx | node: service.node}, service.port, body, 409)
+      end
+
+      unchanged!(ctx.live, before)
+    end
+
+    test "is no claim to the writer either", ctx do
+      before = count()
+      actor = Actor.system(:test, network_id: ctx.network)
+
+      for %{id: id} = service <- ctx.live, opts <- [[], [rekind: :listener]] do
+        attrs = %{
+          organization_id: ctx.network,
+          kind: String.to_existing_atom(service.kind),
+          port: service.port,
+          destination: elsewhere(service),
+          desk_machine_id: ctx.install
+        }
+
+        assert {:ok, %NodeService{id: ^id, status: :approved}} =
+                 Services.declare_or_reenter(
+                   actor,
+                   Repo.get!(Node, service.node),
+                   attrs,
+                   opts
+                 )
+      end
+
+      unchanged!(ctx.live, before)
+    end
   end
 
   test "services are found by install, node and kind", ctx do

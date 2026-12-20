@@ -142,6 +142,14 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
       assert Enum.count(states(ctx.machine), &(&1 == :issued)) == 1
     end
 
+    test "an empty reason is none given", ctx do
+      node = ctx |> enrol(201) |> join!()
+      enrol(ctx, 201, %{reason: ""})
+
+      assert [%{payload: %{"reason" => "replaced at the computer's join trade"}}] =
+               for(e <- Repo.all_by(NodeEvent, node_id: node.id), e.kind == "revoked", do: e)
+    end
+
     test "does not keep a node that has registered and not exchanged", ctx do
       material = enrol(ctx, 201)["enrollment"]
       "hskey-auth-" <> ordinal = material["preauth_key"]

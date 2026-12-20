@@ -265,7 +265,7 @@ defmodule Sixnet.Api do
     [replace: attrs["replace"] == true] ++ given_reason(attrs)
   end
 
-  defp given_reason(%{"reason" => reason}) when is_binary(reason),
+  defp given_reason(%{"reason" => reason}) when is_binary(reason) and reason != "",
     do: [reason: String.slice(reason, 0, 500)]
 
   defp given_reason(_attrs), do: []

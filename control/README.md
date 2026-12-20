@@ -220,7 +220,7 @@ A service of kind `desk` is one Desk install's door. Three parameters of
 
 - `desk_machine_id`, a UUID, says which install it is. Naming another on a live
   door moves the door to it, and it waits for approval again unless `approve`
-  is given too.
+  is given too. On any other kind it is 422 `invalid`.
 - `rekind: true` lets it take a port whose service of another kind was removed.
   A live one is still 409 `port_taken`.
 - `approve: true` approves it in the same call, for any kind that a client may

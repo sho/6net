@@ -378,8 +378,8 @@ defmodule Sixnet.Overlay.Services do
       same listener, and repurposing a port is not something a repeated
       declaration gets to do (`remove/3` retires it first). A caller that cares
       which kind it got back compares. The one thing a repeat may move is the
-      Desk install a door records: a live door of the same kind that another
-      install now declares (a non-nil `:desk_machine_id`) gets a fresh
+      Desk install a door records: a live `desk` that another install now
+      declares (a non-nil `:desk_machine_id`) gets a fresh
       `declared` naming it, so its next door replaces this one and the
       install that left it does not (T-135). That `declared` takes the
       service back to `declared`, and the caller's approval, idempotent,
@@ -448,8 +448,10 @@ defmodule Sixnet.Overlay.Services do
     end)
   end
 
-  defp reclaimed?(%NodeService{kind: kind, desk_machine_id: held}, %{
-         kind: kind,
+  # A door alone: it has no destination. Declaring any other kind afresh could
+  # move its destination with the paths to it still open.
+  defp reclaimed?(%NodeService{kind: :desk, desk_machine_id: held}, %{
+         kind: :desk,
          desk_machine_id: claim
        })
        when is_binary(claim),
