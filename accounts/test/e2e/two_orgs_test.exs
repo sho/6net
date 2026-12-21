@@ -219,7 +219,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
             {"x-overlay-peer", peer},
             {"x-overlay-peer-ts", "#{at}"},
             {"x-overlay-peer-sig", signature},
-            {"x-node-capver", "1"}
+            {"x-node-capver", "2"}
           ] ++ if(credential, do: [{"authorization", "Bearer " <> credential}], else: []),
         json: body,
         retry: false
@@ -307,7 +307,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   defp given?(fun, world, config) when is_function(fun, 2),
     do: is_map(config) and fun.(world, config)
 
-  # The device's addresses are in exactly these organisations' /64s, and its
+  # The device's addresses are in exactly these organisations' /80s, and its
   # settings name `home`'s gateway.
   defp addressed_in?(world, config, orgs, home) do
     addresses = world["addresses"]
@@ -326,8 +326,8 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     ip
   end
 
-  defp net64(address), do: address |> parse() |> Tuple.to_list() |> Enum.take(4)
-  defp in_prefix?(address, prefix), do: net64(address) == net64(prefix)
+  defp net80(address), do: address |> parse() |> Tuple.to_list() |> Enum.take(5)
+  defp in_prefix?(address, prefix), do: net80(address) == net80(prefix)
 
   ## Paths
 
@@ -339,7 +339,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
         do: parse(src)
   end
 
-  # Whether any filter opens `port` on an address in the organisation's /64.
+  # Whether any filter opens `port` on an address in the organisation's /80.
   defp opened_in?(world, org, port) do
     Enum.any?(world["filters"], &(in_prefix?(&1["dst"], org.prefix) and port in &1["ports"]))
   end
@@ -582,7 +582,9 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     for %{id: id, slug: slug, prefix: prefix} <- others do
       refute text =~ id
       refute text =~ ~s("#{slug}")
-      refute text =~ ~r/#{String.trim_trailing(prefix, "::/64")}:/
+
+      for [address] <- Regex.scan(~r/fd06:[0-9a-f:]+/, text),
+          do: refute(in_prefix?(address, prefix))
     end
   end
 
@@ -631,7 +633,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert networks |> Enum.map(& &1["id"]) |> Enum.sort() == Enum.sort([personal.id, acme.id])
     assert Enum.all?(networks, &(&1["pending"] == false))
 
-    # 5. One node id and one key, and exactly two addresses, in Ada's /64 and
+    # 5. One node id and one key, and exactly two addresses, in Ada's /80 and
     #    Acme's. Its settings name Acme's gateway: Acme is her home. Each
     #    address is a job of its own, so Acme's may come after her own.
     addressed!(native, acme.id, laptop)
@@ -718,7 +720,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
     # 6b. Ada is in tenant `one` too, and brings it the same laptop. It proves
     #     itself with the credential it got when it joined, and nothing else is
-    #     registered: one node id, one key, and three addresses in three /64s.
+    #     registered: one node id, one key, and three addresses in three /80s.
     %{"prefix" => prefix, "slug" => slug} = api!(one, :get, "/networks/#{one.network}", 200)
     place_of_one = %{id: one.network, slug: slug, prefix: prefix}
     head_node = laptop_docs.world["head_node_id"]
@@ -788,7 +790,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
           [whole_world(device), laptop_docs.world, phone_docs.world] ++
             Enum.map(Map.values(one.documents), & &1.world),
         %{"src" => src, "dst" => dst} <- world["filters"] do
-      assert net64(src) == net64(dst)
+      assert net80(src) == net80(dst)
     end
 
     # 8. The tenants cannot see each other.
@@ -1013,7 +1015,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     refute State.paused?()
   end
 
-  # 5. One node id, and exactly two addresses, in Ada's /64 and Acme's, none
+  # 5. One node id, and exactly two addresses, in Ada's /80 and Acme's, none
   #    in Beta; its settings name Acme's gateway.
   defp step_5!(native, laptop, personal, acme, beta) do
     for org <- [personal, acme] do

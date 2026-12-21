@@ -241,5 +241,5 @@ defmodule SixnetAccounts.ControlStub do
   end
 
   def service_id, do: "0193a000-0000-7000-8000-00000000005e"
-  def prefix(_network), do: "fd06:6e7:0:3::/64"
+  def prefix(_network), do: "fd06:6e7:0:3::/80"
 end

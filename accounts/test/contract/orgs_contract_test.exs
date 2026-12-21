@@ -151,7 +151,7 @@ defmodule SixnetAccounts.OrgsContractTest do
     deliver_all()
 
     acme = Repo.reload!(acme)
-    assert acme.prefix =~ ~r{/64\z}
+    assert acme.prefix =~ ~r{/80\z}
 
     assert {:ok, %{status: 200, body: network}} =
              Client.call(%{method: :get, path: "/networks/#{acme.id}"})

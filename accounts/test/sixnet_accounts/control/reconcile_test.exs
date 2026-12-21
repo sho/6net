@@ -34,7 +34,7 @@ defmodule SixnetAccounts.Control.ReconcileTest do
             name: "Acme",
             slug: "acme-#{System.unique_integer([:positive])}",
             network_requested_at: DateTime.utc_now(),
-            prefix: "fd06:6e7:0:9::/64"
+            prefix: "fd06:6e7:0:9::/80"
           },
           fields
         )
