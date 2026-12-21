@@ -42,8 +42,9 @@ defmodule SixnetAccountsWeb.UI do
   def mark(class \\ "mark") do
     {:safe,
      ~s(<svg class="#{escape(class)}" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">) <>
-       ~s(<path class="mark-six" d="M 13.9 4.82 L 8.11 10.61 A 5.5 5.5 0 1 0 12 9"/>) <>
-       ~s(<circle class="mark-core" cx="12" cy="14.5" r="2.1"/></svg>)}
+       ~s(<path class="mark-six" d="M 13.9 4.82 L 8.11 10.61 A 5.5 5.5 0 1 0 12 9" ) <>
+       ~s(stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"/>) <>
+       ~s(<circle class="mark-core" cx="12" cy="14.5" r="2.1" fill="#ea580c"/></svg>)}
   end
 
   @doc "An inline icon by name. It is decoration: say what it means in text."

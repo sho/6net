@@ -125,10 +125,21 @@ defmodule SixnetAccountsWeb.PagesTest do
     refute html =~ "<script>"
   end
 
+  test "the mark draws without its stylesheet" do
+    html = SixnetAccountsWeb.UI.mark() |> Phoenix.HTML.safe_to_string()
+
+    assert html =~
+             ~S|12 9" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"/>|
+
+    assert html =~ ~S|r="2.1" fill="#ea580c"/>|
+    refute html =~ "style="
+  end
+
   test "signing in is a focused card", %{conn: conn} do
     page = conn |> get("/login") |> html_response(200)
     assert page =~ ~s(<body class="shell-auth">)
-    assert page =~ ~s(<link rel="icon" type="image/svg+xml" href="/favicon.svg">)
+    assert page =~ ~s(<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">)
+    assert page =~ ~s(<link rel="stylesheet" href="/app.css?v=2">)
     refute page =~ "aria-current"
 
     icon = get(conn, "/favicon.svg")
