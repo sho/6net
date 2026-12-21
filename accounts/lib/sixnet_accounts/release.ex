@@ -10,6 +10,7 @@ defmodule SixnetAccounts.Release do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Control.Handles
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
 
@@ -55,6 +56,29 @@ defmodule SixnetAccounts.Release do
 
       {:error, reason} ->
         raise "Nothing was changed: #{reason}."
+    end
+  end
+
+  @doc """
+  Backfills canonical email handles (`PUT /people/:id`) to the control API for
+  every active account in a networked organisation. Safe to run live while the
+  service is up; pass `dry_run: true` to preview the count without sending.
+  """
+  def sync_member_handles(opts \\ []) when is_list(opts) do
+    case with_repo(fn -> Handles.sync_all(opts) end) do
+      {:ok, %{dry_run: true, total: total} = summary} ->
+        IO.puts("dry run: would sync handles for #{total} active member(s)")
+        summary
+
+      {:ok, %{total: total, synced: synced, failed: []} = summary} ->
+        IO.puts("synced handles for #{synced}/#{total} active member(s)")
+        summary
+
+      {:ok, %{total: total, synced: synced, failed: failed}} ->
+        raise "Synced #{synced}/#{total} handles; #{length(failed)} failed: #{inspect(failed)}"
+
+      {:error, reason} ->
+        raise "Could not sync member handles: #{inspect(reason)}"
     end
   end
 

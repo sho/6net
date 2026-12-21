@@ -296,6 +296,7 @@ defmodule Sixnet.Overlay.Inspection do
       owner: Map.fetch!(owners, node.id),
       address: Render.address(grant),
       dns_label: grant.dns_label,
+      tags: grant.tags || [],
       version: version(presence),
       capver: capver(presence),
       presence: presence_map(presence),

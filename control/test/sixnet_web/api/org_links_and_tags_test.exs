@@ -136,6 +136,13 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
 
     assert tagged["tags"] == ["tag:dev"]
 
+    # GET /networks/:id/nodes exposes org-scoped tags for each node
+    %{"nodes" => nodes} = call!(cred, :get, "/networks/#{acme}/nodes", 200)
+    laptop_entry = Enum.find(nodes, &(&1["node_id"] == ada_laptop))
+    phone_entry = Enum.find(nodes, &(&1["node_id"] == ada_phone))
+    assert laptop_entry["tags"] == ["tag:dev"]
+    assert phone_entry["tags"] == []
+
     # Orthogonal ownership: ada_laptop is tagged AND STILL belongs to Ada (autogroup:self works!)
     self_check =
       call!(

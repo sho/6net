@@ -125,6 +125,14 @@ writes.
 
     bin/sixnet_accounts eval 'SixnetAccounts.Release.disable_account("someone@example.com")'
 
+## Backfilling member handles for access policies
+
+New memberships send each person's email address as their `handle` to
+`control/`, so email selectors work in HuJSON access policies. To backfill
+accounts created before handles were synced (safe to run live without pausing):
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles(dry_run: true)'
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles()'
 
 ## When the control API is not what we left
 

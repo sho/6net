@@ -212,12 +212,59 @@ defmodule SixnetAccountsWeb.PolicyController do
     end
   end
 
+  def set_node_tags(conn, %{"slug" => slug, "node_id" => node_id} = params) do
+    with {:ok, _org, _role} <- member(conn, slug) do
+      tags = parse_tags(params["tags"])
+
+      case Policies.set_node_tags(account(conn), slug, node_id, tags) do
+        {:ok, _org, %{"tags" => []}} ->
+          conn
+          |> put_flash(:info, "Device tags cleared.")
+          |> redirect(to: ~p"/orgs/#{slug}/policy")
+
+        {:ok, _org, %{"tags" => updated}} when is_list(updated) ->
+          conn
+          |> put_flash(:info, "Device tags updated (#{Enum.join(updated, ", ")}).")
+          |> redirect(to: ~p"/orgs/#{slug}/policy")
+
+        {:ok, _org, _other} ->
+          conn
+          |> put_flash(:info, "Device tags updated.")
+          |> redirect(to: ~p"/orgs/#{slug}/policy")
+
+        {:error, reason} ->
+          conn
+          |> put_flash(:error, problem(reason))
+          |> redirect(to: ~p"/orgs/#{slug}/policy")
+      end
+    end
+  end
+
+  defp parse_tags(raw) when is_binary(raw) do
+    raw
+    |> String.split(~r/[\s,]+/, trim: true)
+    |> Enum.uniq()
+  end
+
+  defp parse_tags(_other), do: []
+
   defp render_page(conn, org, role, state) do
     links =
       case Policies.list_links(account(conn), org.slug) do
         {:ok, _org, body} -> body
         _ -> %{"outgoing" => [], "incoming" => []}
       end
+
+    tags_by_node =
+      case Policies.node_tags(account(conn), org.slug) do
+        {:ok, tags} -> tags
+        _ -> %{}
+      end
+
+    devices =
+      Enum.map(Orgs.devices(org), fn device ->
+        Map.put(device, :tags, Map.get(tags_by_node, device.node_id, []))
+      end)
 
     render(conn, :show,
       title: "Access policy · #{org.name}",
@@ -231,7 +278,7 @@ defmodule SixnetAccountsWeb.PolicyController do
       link_token: state.link_token,
       links: links,
       members: Policies.members(org),
-      devices: Orgs.devices(org)
+      devices: devices
     )
   end
 
@@ -255,7 +302,14 @@ defmodule SixnetAccountsWeb.PolicyController do
   defp problem(:org_not_ready), do: "This organisation's network is not ready yet."
   defp problem(:self_link), do: "An organisation cannot link to itself."
   defp problem(:already_linked), do: "A link between these organisations is already open."
-  defp problem(:not_found), do: "That organisation or link token was not found."
+
+  defp problem(:invalid_tag),
+    do: "Invalid tag format. Tags must start with tag: (for example tag:db)."
+
+  defp problem(:tag_not_allowed),
+    do: "One or more tags are not allowed by this organisation's tagOwners policy."
+
+  defp problem(:not_found), do: "That organisation, device, or link token was not found."
   defp problem(_other), do: "Could not update the policy right now. Please try again."
 
   defp account(conn), do: conn.assigns.session.account

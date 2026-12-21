@@ -119,6 +119,36 @@ defmodule SixnetAccounts.Orgs.Policies do
     end
   end
 
+  @doc "Reads per-node org-scoped tags from the control API's node listing. Any member may read."
+  @spec node_tags(Account.t(), String.t()) ::
+          {:ok, %{String.t() => [String.t()]}} | {:error, error()}
+  def node_tags(%Account{} = account, slug) when is_binary(slug) do
+    with {:ok, org, _role} <- Orgs.for_member(account, slug),
+         :ok <- ready(org),
+         {:ok, %{"nodes" => nodes}} when is_list(nodes) <-
+           call_control(%{
+             method: :get,
+             path: "/networks/#{org.id}/nodes",
+             actor: Commands.actor(account)
+           }) do
+      tags_by_node =
+        for %{"node_id" => node_id} = node <- nodes, is_binary(node_id), into: %{} do
+          tags =
+            case node["tags"] do
+              list when is_list(list) -> Enum.filter(list, &is_binary/1)
+              _other -> []
+            end
+
+          {node_id, tags}
+        end
+
+      {:ok, tags_by_node}
+    else
+      {:ok, _unexpected} -> {:error, :retry}
+      error -> error
+    end
+  end
+
   @doc "Sets org-scoped tags (`tag:*`) on one node in the organisation. Owner-only."
   @spec set_node_tags(Account.t(), String.t(), String.t(), term(), keyword()) ::
           {:ok, Org.t(), map()} | {:error, error()}
