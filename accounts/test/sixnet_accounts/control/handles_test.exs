@@ -1,6 +1,7 @@
 defmodule SixnetAccounts.Control.HandlesTest do
   use SixnetAccounts.DataCase, async: false
 
+  alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Control
   alias SixnetAccounts.Control.Handles
   alias SixnetAccounts.Control.State
@@ -14,15 +15,18 @@ defmodule SixnetAccounts.Control.HandlesTest do
     :ok
   end
 
-  test "syncs handles once per active member of a networked org and skips unnetworked/ended/closed accounts" do
+  test "syncs handles once per active member of an open networked org and skips unnetworked/ended/closed orgs and closed accounts" do
     alice = account!("alice@example.com")
     bob = account!("bob@example.com")
     charlie = account!("charlie@example.com")
+    dana = account!("dana@example.com")
+    eve = account!("eve@example.com")
     _unnetworked = account!("unnetworked@example.com")
 
     {:ok, org1} = Orgs.create(alice, "Alpha")
     {:ok, org2} = Orgs.create(alice, "Beta")
-    Control.deliver([org1.id, org2.id])
+    {:ok, closed_org} = Orgs.create(dana, "ClosedOrg")
+    Control.deliver([org1.id, org2.id, closed_org.id])
 
     {:ok, _inv, tok1} = Invites.create(alice, org1.id, bob.email)
     {:ok, :joined, _org} = Invites.accept(bob, tok1, "127.0.0.1")
@@ -32,7 +36,20 @@ defmodule SixnetAccounts.Control.HandlesTest do
 
     {:ok, _inv, tok3} = Invites.create(alice, org1.id, charlie.email)
     {:ok, :joined, _org} = Invites.accept(charlie, tok3, "127.0.0.1")
+
+    {:ok, _inv, tok4} = Invites.create(alice, org1.id, eve.email)
+    {:ok, :joined, _org} = Invites.accept(eve, tok4, "127.0.0.1")
     Control.deliver([org1.id, org2.id])
+
+    # Close Dana's only networked org (memberships stay intact when an org closes)
+    {:ok, _closed} = Orgs.close(dana, closed_org.id)
+    Control.deliver([closed_org.id])
+
+    # Mark Eve's account closed while her membership row is still open
+    Repo.update_all(
+      from(a in Account, where: a.id == ^eve.id),
+      set: [state: :closed, closed_at: DateTime.utc_now()]
+    )
 
     # End Charlie's only membership
     Repo.update_all(

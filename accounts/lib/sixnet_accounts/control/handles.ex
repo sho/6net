@@ -28,7 +28,7 @@ defmodule SixnetAccounts.Control.Handles do
 
   @doc """
   Syncs `label` and `handle` (`email`) to the control API for every active
-  account with an email address and at least one live membership in an
+  account with an email address and at least one live membership in an open
   organisation whose network has been requested.
 
   Options:
@@ -69,7 +69,7 @@ defmodule SixnetAccounts.Control.Handles do
         join: m in Membership,
         on: m.account_id == a.id and is_nil(m.ended_at),
         join: o in Org,
-        on: o.id == m.org_id and not is_nil(o.network_requested_at),
+        on: o.id == m.org_id and not is_nil(o.network_requested_at) and is_nil(o.closed_at),
         where: a.state == :active and not is_nil(a.email),
         distinct: a.id,
         order_by: a.id

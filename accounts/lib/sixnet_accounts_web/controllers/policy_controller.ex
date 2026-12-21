@@ -214,39 +214,46 @@ defmodule SixnetAccountsWeb.PolicyController do
 
   def set_node_tags(conn, %{"slug" => slug, "node_id" => node_id} = params) do
     with {:ok, _org, _role} <- member(conn, slug) do
-      tags = parse_tags(params["tags"])
+      case parse_tags(params["tags"]) do
+        {:ok, tags} ->
+          case Policies.set_node_tags(account(conn), slug, node_id, tags) do
+            {:ok, _org, %{"tags" => []}} ->
+              conn
+              |> put_flash(:info, "Device tags cleared.")
+              |> redirect(to: ~p"/orgs/#{slug}/policy")
 
-      case Policies.set_node_tags(account(conn), slug, node_id, tags) do
-        {:ok, _org, %{"tags" => []}} ->
-          conn
-          |> put_flash(:info, "Device tags cleared.")
-          |> redirect(to: ~p"/orgs/#{slug}/policy")
+            {:ok, _org, %{"tags" => updated}} when is_list(updated) ->
+              conn
+              |> put_flash(:info, "Device tags updated (#{Enum.join(updated, ", ")}).")
+              |> redirect(to: ~p"/orgs/#{slug}/policy")
 
-        {:ok, _org, %{"tags" => updated}} when is_list(updated) ->
-          conn
-          |> put_flash(:info, "Device tags updated (#{Enum.join(updated, ", ")}).")
-          |> redirect(to: ~p"/orgs/#{slug}/policy")
+            {:ok, _org, _other} ->
+              conn
+              |> put_flash(:info, "Device tags updated.")
+              |> redirect(to: ~p"/orgs/#{slug}/policy")
 
-        {:ok, _org, _other} ->
-          conn
-          |> put_flash(:info, "Device tags updated.")
-          |> redirect(to: ~p"/orgs/#{slug}/policy")
+            {:error, reason} ->
+              conn
+              |> put_flash(:error, problem(reason))
+              |> redirect(to: ~p"/orgs/#{slug}/policy")
+          end
 
-        {:error, reason} ->
+        :error ->
           conn
-          |> put_flash(:error, problem(reason))
+          |> put_flash(:error, problem(:invalid_tag))
           |> redirect(to: ~p"/orgs/#{slug}/policy")
       end
     end
   end
 
   defp parse_tags(raw) when is_binary(raw) do
-    raw
-    |> String.split(~r/[\s,]+/, trim: true)
-    |> Enum.uniq()
+    {:ok,
+     raw
+     |> String.split(~r/[\s,]+/, trim: true)
+     |> Enum.uniq()}
   end
 
-  defp parse_tags(_other), do: []
+  defp parse_tags(_other), do: :error
 
   defp render_page(conn, org, role, state) do
     links =

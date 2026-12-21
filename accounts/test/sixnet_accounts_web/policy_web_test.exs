@@ -325,6 +325,17 @@ defmodule SixnetAccountsWeb.PolicyWebTest do
       assert redirected_to(cleared) == "/orgs/#{org.slug}/policy"
       assert Phoenix.Flash.get(cleared.assigns.flash, :info) =~ "cleared"
 
+      # Missing or non-string tags param is refused without calling control (never clears silently)
+      _ = ControlStub.full_calls()
+
+      for malformed <- [%{}, %{"tags" => ["tag:db"]}, %{"tags" => %{"a" => "b"}}] do
+        rejected = post(owner_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", malformed)
+        assert redirected_to(rejected) == "/orgs/#{org.slug}/policy"
+        assert Phoenix.Flash.get(rejected.assigns.flash, :error) =~ "Invalid tag format"
+      end
+
+      assert ControlStub.full_calls() == []
+
       # Friendly flash on tag_not_allowed and invalid_tag
       ControlStub.answer_with(fn
         %{method: "PUT", body: %{"tags" => ["tag:secret"]}} ->
