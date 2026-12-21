@@ -75,3 +75,38 @@ func TestReservedSubnetsRefusesASourceOutsideTheULA(t *testing.T) {
 		t.Fatalf("error %q does not name the source that moved", err)
 	}
 }
+
+// The list names whole /64s, and an organization is a /80 inside one. A range
+// wider than a /64 would be reported as the one /64 its first address is in,
+// and the allocator would hand out organizations in the rest of it.
+func TestReservedSubnetsRefusesASourceWiderThanA64(t *testing.T) {
+	ula := netip.MustParsePrefix("fd06:6e7::/48")
+	_, err := reservedSubnets(ula, []reservedSource{
+		{netip.MustParsePrefix("fd06:6e7:0:b00::/56"), "WideRange"},
+	})
+	if err == nil {
+		t.Fatal("reservedSubnets accepted a /56 and would have reported one /64 of it")
+	}
+	if !strings.Contains(err.Error(), "WideRange") {
+		t.Fatalf("error %q does not name the source that is too wide", err)
+	}
+}
+
+// What an organization is given is not what a reserved range is widened to.
+func TestAnOrganizationIsA80InsideTheReserved64s(t *testing.T) {
+	if OrgPrefixBits != 80 {
+		t.Fatalf("OrgPrefixBits = %d, want 80", OrgPrefixBits)
+	}
+	subnets, err := ReservedSubnets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range subnets {
+		if s.Prefix.Bits() != 64 {
+			t.Errorf("%s is reserved as %s, want a /64", s.Source, s.Prefix)
+		}
+	}
+	if ULARange().Bits() != 48 {
+		t.Fatalf("the pinned library routes %s, want a /48", ULARange())
+	}
+}

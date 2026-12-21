@@ -44,7 +44,7 @@ type Document struct {
 
 	// Grants are this node's addresses, one per organization it holds a live
 	// grant in. tsnode.ConfigGrant is the wire shape and tsnode.ParseGrants is
-	// what turns it into something a dial can be pinned to — the /64 is what
+	// what turns it into something a dial can be pinned to — the /80 is what
 	// picks a source address, so a grant that does not parse is a document the
 	// node refuses rather than a node that dials from the wrong org.
 	Grants   []tsnode.ConfigGrant `json:"grants"`

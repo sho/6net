@@ -88,7 +88,7 @@ defmodule SixnetWeb.Api.RosterControllerTest do
              } =
                json_response(conn, 201)
 
-      assert prefix =~ ~r{^fd06:6e7:0:[0-9a-f]+::/64$}
+      assert prefix =~ ~r{^fd06:6e7:0:[0-9a-f]+(:[0-9a-f]+)?::/80$}
       assert Repo.get!(Network, id).tenant_id == ctx.tenant.id
     end
 

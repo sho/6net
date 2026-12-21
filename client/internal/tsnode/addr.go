@@ -24,10 +24,17 @@ import (
 	"tailscale.com/net/tsaddr"
 )
 
-// OrgPrefixBits is exported because it is the size of the slice an org is
-// given, and cmd/clientcontract publishes it in the file the server's allocator
-// checks itself against.
-const OrgPrefixBits = 64
+// OrgPrefixBits is the length of an organization's prefix: a /80 inside
+// fd06:6e7::/48, so the org is 32 bits and 65,536 organizations share each
+// /64. Nothing may take a /64 for an organization. A node in two of them is
+// told apart by all 80 bits here, and by the operating system too, which
+// picks a source address by the longest match against the /128s on the
+// interface.
+//
+// It is exported because it is the size of the slice an org is given, and
+// cmd/clientcontract publishes it in the file the server's allocator checks
+// itself against.
+const OrgPrefixBits = 80
 
 // ErrNoGrant is what SourceFor says when this node holds no address in the
 // destination's organization. The dial cannot be made from anywhere, and a
@@ -48,7 +55,7 @@ type ConfigGrant struct {
 // `node_grants` row. A node holds one per org it belongs to.
 //
 // Grants are made by ParseGrants, so a Grant in hand is already a well-formed
-// overlay address in a /64 no other grant claims.
+// overlay address in a /80 no other grant claims.
 type Grant struct {
 	OrgID   string
 	Org     string
@@ -84,7 +91,7 @@ func ParseGrants(in []ConfigGrant) ([]Grant, error) {
 
 		if other, taken := claimed[prefix]; taken {
 			return nil, fmt.Errorf(
-				"tsnode: orgs %q and %q both claim %s; the /64 is what a source is chosen by, "+
+				"tsnode: orgs %q and %q both claim %s; the /80 is what a source is chosen by, "+
 					"so one of the two could never be dialled",
 				other, cg.Org, prefix,
 			)
@@ -108,7 +115,7 @@ var ula = tsaddr.TailscaleULARange()
 // import the library (boundary_test).
 func OverlayRange() netip.Prefix { return ula }
 
-// OrgPrefix returns the /64 an overlay address belongs to — the org's prefix.
+// OrgPrefix returns the /80 an overlay address belongs to — the org's prefix.
 //
 // It refuses anything outside 6net's range, including every IPv4 address:
 // the overlay is v6-only, and a v4 address here
@@ -133,9 +140,9 @@ func OrgPrefix(a netip.Addr) (netip.Prefix, error) {
 }
 
 // SourceFor returns the grant this node must dial dst from: the one whose
-// address shares dst's /64.
+// address shares dst's /80.
 //
-// The /64 is the authority: Grant.Org is a label carried for diagnostics and
+// The /80 is the authority: Grant.Org is a label carried for diagnostics and
 // is never matched on.
 //
 // There is no fallback to a primary address on purpose. A dial from the wrong

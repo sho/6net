@@ -6,7 +6,7 @@ defmodule Sixnet.Overlay.OrgLink do
   A provider org offers a link (minting a one-time offer token) and declares
   `exports` in its network policy. Once the consumer org accepts the link,
   `Sixnet.Overlay.OrgLinks` projects scoped guest `NodeGrant`s for each exported
-  provider node into the consumer org's `/64`.
+  provider node into the consumer org's `/80`.
 
   Either organization may revoke the link at any instant, which immediately
   deactivates every guest grant hanging off `link_id` and re-renders both ends.

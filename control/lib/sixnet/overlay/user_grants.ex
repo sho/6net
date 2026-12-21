@@ -22,7 +22,7 @@ defmodule Sixnet.Overlay.UserGrants do
     * it **places** the platform's gateway, through
       `Sixnet.Overlay.Platform.place_gateway/3`, in every organization the
       person belongs to that has none — skipped for a person with no active
-      node, so an organization's `/64` and gateway arrive with its first
+      node, so an organization's `/80` and gateway arrive with its first
       machine and not with a signup, and on an installation whose platform has
       no gateway yet. A placement that is refused is logged and that
       organization left as it was; a gateway standing on another node is the
@@ -236,7 +236,7 @@ defmodule Sixnet.Overlay.UserGrants do
     end
   end
 
-  # A person with no node has nothing to bring onto 6net: an organization's /64
+  # A person with no node has nothing to bring onto 6net: an organization's /80
   # and its gateway arrive with its first machine. An installation whose
   # platform has no gateway yet has nothing to place.
   defp place_gateways(%Subject{kind: "user"}, [], _gateway), do: :ok

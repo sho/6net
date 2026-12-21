@@ -392,7 +392,7 @@ func needsLogin(notify ipn.Notify) bool {
 // was told about.
 //
 // Org is left empty because only the config document names organizations, and
-// nothing matches on it — SourceFor picks a source by the destination's /64,
+// nothing matches on it — SourceFor picks a source by the destination's /80,
 // which is the only thing an org is on the wire.
 func (n *Node) AdoptAddresses(ctx context.Context) ([]netip.Addr, error) {
 	addresses, err := n.Addresses(ctx)

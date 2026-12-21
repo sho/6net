@@ -9,13 +9,17 @@ import (
 )
 
 // ReservedSubnet is one /64 inside 6net's range that the pinned
-// library has already spoken for. 6net allocates one /64 per organization
-// out of the same /48, so these are the indices the allocator must skip.
+// library has already spoken for. 6net allocates one /80 per organization
+// out of the same /48, so every organization inside one of these — the
+// 65,536 whose index has Index for its high half — is one the allocator must
+// skip.
 type ReservedSubnet struct {
-	// Index is bits 48..63 of the prefix — the org index 6net allocates.
+	// Index is bits 48..63 of the prefix: the number of the /64, and the high
+	// half of the index of every organization in it.
 	Index int
-	// Prefix is the reserved range widened to the /64 it sits in, because a /64
-	// is the unit an org is given.
+	// Prefix is the reserved range widened to the /64 it sits in. The
+	// library's ranges are /64s or sit inside one, and a whole /64 is skipped
+	// so that no organization shares one with the library.
 	Prefix netip.Prefix
 	// Source names the tsaddr function or constant the range was read from, so
 	// a new entry says who reserved it.
@@ -81,6 +85,14 @@ func reservedSubnets(ula netip.Prefix, sources []reservedSource) ([]ReservedSubn
 				s.name, s.prefix, ula,
 			)
 		}
+		if s.prefix.Bits() < reservedBits {
+			return nil, fmt.Errorf(
+				"tsnode: %s is %s, wider than a /%d — it covers more than one of the "+
+					"/64s this list names, so the list would under-report what the "+
+					"pinned tailscale.com reserves",
+				s.name, s.prefix, reservedBits,
+			)
+		}
 		subnet := to64(s.prefix)
 		index := orgIndexOf(subnet)
 		if seen[index] {
@@ -95,7 +107,13 @@ func reservedSubnets(ula netip.Prefix, sources []reservedSource) ([]ReservedSubn
 	return out, nil
 }
 
-// orgIndexOf reads bits 48..63 — the org index — out of a prefix in the ULA.
+// reservedBits is the length a reserved range is widened to. It is not
+// OrgPrefixBits: an organization is a /80, and what is skipped is the whole
+// /64 a reserved range sits in.
+const reservedBits = 64
+
+// orgIndexOf reads bits 48..63 — the number of the /64 — out of a prefix in
+// the ULA.
 func orgIndexOf(p netip.Prefix) int {
 	b := p.Addr().As16()
 	return int(b[6])<<8 | int(b[7])
@@ -103,9 +121,9 @@ func orgIndexOf(p netip.Prefix) int {
 
 // to64 widens a reserved range to the /64 containing it.
 func to64(p netip.Prefix) netip.Prefix {
-	masked, err := p.Addr().Prefix(OrgPrefixBits)
+	masked, err := p.Addr().Prefix(reservedBits)
 	if err != nil {
-		// Unreachable: OrgPrefixBits is 64 and every address here is a v6 address.
+		// Unreachable: reservedBits is 64 and every address here is a v6 address.
 		panic(err)
 	}
 	return masked

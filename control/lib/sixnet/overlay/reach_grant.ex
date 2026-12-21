@@ -49,7 +49,7 @@ defmodule Sixnet.Overlay.ReachGrant do
       this is what stops the copy drifting from its source. Without it a path
       could point at a listener in one tenant while claiming another, and a
       grantee holding an address in both would have it rendered as a filter in
-      the wrong `/64` — reaching a listener that organization never declared.
+      the wrong `/80` — reaching a listener that organization never declared.
       `Sixnet.Overlay.Render` refuses such a row again, by taking the
       service's word over the path's and raising if they differ.
 

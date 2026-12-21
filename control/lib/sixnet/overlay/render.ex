@@ -25,8 +25,8 @@ defmodule Sixnet.Overlay.Render do
   renderers facts that disagree.
 
   Rows must arrive preloaded: a `NodeGrant`'s `:organization` (for its slug and
-  its `/64`) and a `NodeService`'s `:organization` (for its slug, and for the
-  `/64` the config orders its services by). An address is never stored — it is
+  its `/80`) and a `NodeService`'s `:organization` (for its slug, and for the
+  `/80` the config orders its services by). An address is never stored — it is
   the organization's prefix plus the grant's `host_index`, rendered here through
   `Sixnet.Overlay.Prefix.address/2` and nowhere else.
 
@@ -245,12 +245,12 @@ defmodule Sixnet.Overlay.Render do
 
   `dns` carries **one record per live grant this node holds**: the same
   platform hostname, resolving to a different gateway in each organization's
-  own `/64`. Several answers for one name is the point rather than a
+  own `/80`. Several answers for one name is the point rather than a
   duplication — `tsnode`'s `SourceFor` (`node/internal/tsnode/addr.go`) picks
-  the source address by the DESTINATION's `/64` and has no fallback, so each
+  the source address by the DESTINATION's `/80` and has no fallback, so each
   answer is dialled from the address of the organization it belongs to, and the
   gateway's filter admits it. A single record would send every dial out of one
-  tenant's `/64` and the other tenant's gateway would drop it.
+  tenant's `/80` and the other tenant's gateway would drop it.
 
   The record has a **name and an address and no type** (design §13): the pinned
   client ignores an extra record whose type is non-empty, and the fork's
@@ -344,7 +344,7 @@ defmodule Sixnet.Overlay.Render do
   # Canonical provider FQDN aliases (`<source_label>.<provider_slug>.<base>`)
   # pointing at the consumer-org guest `/128` for every linked target this node
   # has a filter edge to, omitted when this node already holds a direct grant in
-  # that provider org (preventing DNS collision with the direct `/64`).
+  # that provider org (preventing DNS collision with the direct `/80`).
   defp link_dns_records(_own_direct, _grants, _filters, links_by_org, _base_domain)
        when map_size(links_by_org) == 0,
        do: []
@@ -867,7 +867,7 @@ defmodule Sixnet.Overlay.Render do
   @doc """
   The address a grant names, as both documents render it.
 
-  The organization's `/64` plus the grant's host index, as a string. Public
+  The organization's `/80` plus the grant's host index, as a string. Public
   because the moduledoc's claim — an address is rendered *here and nowhere
   else* — has to survive its first caller outside a document:
   `Sixnet.Overlay.RenderWorker` builds `opts.gateway_addresses` out of the

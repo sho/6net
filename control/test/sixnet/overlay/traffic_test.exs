@@ -131,7 +131,7 @@ defmodule Sixnet.Overlay.TrafficTest do
       assert rows |> Enum.map(& &1.peer_node_id) |> Enum.uniq() == [ctx.ryzen.id]
     end
 
-    test "an address outside every organization's /64 is counted, not stored", ctx do
+    test "an address outside every organization's /80 is counted, not stored", ctx do
       log =
         capture_log(fn ->
           assert {:ok, %{accepted: 0, unplaced: 3}} =
@@ -141,7 +141,7 @@ defmodule Sixnet.Overlay.TrafficTest do
                    )
         end)
 
-      assert log =~ "outside every organization's /64"
+      assert log =~ "outside every organization's /80"
       assert {:ok, []} = Live.rows(ctx.scope.network_id, 0)
     end
 

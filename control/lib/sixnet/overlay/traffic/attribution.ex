@@ -3,7 +3,7 @@ defmodule Sixnet.Overlay.Traffic.Attribution do
   Which organization each peer row of a traffic batch belongs to, and whether
   the reporter may speak for it.
 
-  **By the peer's /64** (design "Attribution by peer prefix"): a row is filed
+  **By the peer's /80** (design "Attribution by peer prefix"): a row is filed
   under the organization whose prefix holds the PEER address, read as a number
   — `:inet.parse_ipv6strict_address/1`, `Sixnet.Overlay.Prefix.locate/1`,
   `Prefix.index_of/1`, the steps `Sixnet.Overlay.Refusals` takes — so every
@@ -20,10 +20,10 @@ defmodule Sixnet.Overlay.Traffic.Attribution do
 
   **The peer must be a node there.** A row is kept only when its address is
   held by a node with an active grant in that organization; any other address
-  in the /64 — a grant that ended, a host no grant holds — is counted per
+  in the /80 — a grant that ended, a host no grant holds — is counted per
   organization as unresolved and never stored, so a member cannot fill the
-  organization's live state with the /64's 2^64 addresses. One outside every
-  organization's /64, or not an address at all, is counted as unplaced.
+  organization's live state with the /80's 2^48 addresses. One outside every
+  organization's /80, or not an address at all, is counted as unplaced.
   """
 
   import Ecto.Query

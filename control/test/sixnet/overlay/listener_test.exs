@@ -51,7 +51,7 @@ defmodule Sixnet.Overlay.ListenerTest do
           params: [timeout_ms: 0],
           headers: [
             {"x-overlay-peer", ctx.address},
-            {"x-node-capver", "1"},
+            {"x-node-capver", "2"},
             {"authorization", "Bearer " <> ctx.credential}
           ],
           retry: false
@@ -70,7 +70,7 @@ defmodule Sixnet.Overlay.ListenerTest do
       {:ok, response} =
         Req.new(
           url: "http://127.0.0.1:#{ctx.port}/overlay/self/config",
-          headers: [{"x-node-capver", "1"}],
+          headers: [{"x-node-capver", "2"}],
           retry: false
         )
         |> then(

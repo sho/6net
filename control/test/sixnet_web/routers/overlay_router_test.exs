@@ -58,7 +58,7 @@ defmodule SixnetWeb.OverlayRouterTest do
   defp headers(conn, opts) do
     [
       {"x-overlay-peer", Keyword.get(opts, :peer)},
-      {"x-node-capver", Keyword.get(opts, :capver, "1")},
+      {"x-node-capver", Keyword.get(opts, :capver, "2")},
       {"authorization", bearer(Keyword.get(opts, :credential))}
     ]
     |> Enum.reject(fn {_name, value} -> is_nil(value) end)
@@ -434,9 +434,9 @@ defmodule SixnetWeb.OverlayRouterTest do
     test "the capver recorded is the one the request was admitted under", ctx do
       # The header, not the body: only one of them was checked against the
       # floor, and the row must not claim a version this request never used.
-      beat(ctx, %{version: "0.1.0", capver: 99}, capver: "1")
+      beat(ctx, %{version: "0.1.0", capver: 99}, capver: "2")
 
-      assert Repo.get_by!(NodePresence, node_id: ctx.node.id).capver == 1
+      assert Repo.get_by!(NodePresence, node_id: ctx.node.id).capver == 2
     end
 
     test "presence is not a fact and appends nothing", ctx do
@@ -955,7 +955,7 @@ defmodule SixnetWeb.OverlayRouterTest do
         conn(:post, "/overlay/self/presence", "{not json")
         |> put_req_header("content-type", "application/json")
         |> put_req_header("x-overlay-peer", ctx.address)
-        |> put_req_header("x-node-capver", "1")
+        |> put_req_header("x-node-capver", "2")
         |> put_req_header("authorization", "Bearer " <> ctx.credential)
         |> OverlayRouter.call(@opts)
       end
@@ -972,7 +972,7 @@ defmodule SixnetWeb.OverlayRouterTest do
         conn(:post, "/overlay/self/presence", oversized)
         |> put_req_header("content-type", "application/json")
         |> put_req_header("x-overlay-peer", ctx.address)
-        |> put_req_header("x-node-capver", "1")
+        |> put_req_header("x-node-capver", "2")
         |> put_req_header("authorization", "Bearer " <> ctx.credential)
         |> OverlayRouter.call(@opts)
       end

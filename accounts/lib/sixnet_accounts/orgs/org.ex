@@ -3,7 +3,7 @@ defmodule SixnetAccounts.Orgs.Org do
   An organisation. Its id is its network's id in the control API.
 
   `network_requested_at` is when that network was asked for, and is empty
-  while there is none to ask about. `prefix` is the network's `/64`, known
+  while there is none to ask about. `prefix` is the network's `/80`, known
   once the control API has made it.
   """
 

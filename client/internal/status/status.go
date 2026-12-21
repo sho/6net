@@ -481,7 +481,7 @@ func peerPath(peer state.PeerPath) string {
 func organizations(snapshot Snapshot) [][]string {
 	rows := make([][]string, 0, len(snapshot.Organizations))
 	for _, org := range snapshot.Organizations {
-		rows = append(rows, []string{org.Org, org.Address + "/64", org.Label})
+		rows = append(rows, []string{org.Org, org.Address + "/80", org.Label})
 	}
 	return rows
 }

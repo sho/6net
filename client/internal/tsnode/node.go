@@ -162,7 +162,7 @@ func (n *Node) Addresses(ctx context.Context) ([]netip.Addr, error) {
 // overlayAddresses keeps the addresses that are this node's to serve.
 //
 // The filter is OrgPrefix, not Is6: the head hands out a CGNAT v4 alongside
-// every overlay address, and a v6 address outside 6net's range has no /64
+// every overlay address, and a v6 address outside 6net's range has no /80
 // this overlay recognises — neither can be an org's address, and ListenAll
 // binds exactly what this returns.
 func overlayAddresses(ips []netip.Addr) []netip.Addr {
@@ -299,7 +299,7 @@ func (n *Node) DialBound(ctx context.Context, src netip.Addr, dst netip.AddrPort
 }
 
 // granted checks src against this node's grants. DialBound is not a way around
-// the grant model: the /64 is what an org is, so a source outside every grant
+// the grant model: the /80 is what an org is, so a source outside every grant
 // is either a mistake or a node reaching for an address it was never given.
 func (n *Node) granted(src netip.Addr) error {
 	prefix, err := OrgPrefix(src)
@@ -312,7 +312,7 @@ func (n *Node) granted(src netip.Addr) error {
 	n.mu.Unlock()
 
 	for _, grant := range grants {
-		// The /64 says the grant is for src's org; the equality says src is the
+		// The /80 says the grant is for src's org; the equality says src is the
 		// address that grant handed over, not merely a neighbour of it.
 		got, err := OrgPrefix(grant.Address)
 		if err != nil {

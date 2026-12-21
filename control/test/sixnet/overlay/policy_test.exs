@@ -22,7 +22,7 @@ defmodule Sixnet.Overlay.PolicyTest do
       id: UUIDv7.generate(),
       name: "Acme",
       slug: "acme",
-      overlay_prefix: Prefix.for_index(index)
+      overlay_prefix: Prefix.for_index(index * 0x10000)
     }
   end
 
@@ -78,7 +78,7 @@ defmodule Sixnet.Overlay.PolicyTest do
   end
 
   describe "Validator.validate/2" do
-    test "accepts valid Tailscale-style HuJSON policy within the org's /64" do
+    test "accepts valid Tailscale-style HuJSON policy within the org's /80" do
       org = org_fixture(1)
 
       raw = """
@@ -109,14 +109,33 @@ defmodule Sixnet.Overlay.PolicyTest do
       assert {:error, [%{path: "$.ssh"}]} =
                Validator.validate(%{"ssh" => []}, org.overlay_prefix)
 
-      # Other org's /64 (index 2 instead of 1)
+      # Another org, in another /64
       assert {:error, [%{path: "$.hosts.other", message: msg}]} =
                Validator.validate(
                  %{"hosts" => %{"other" => "fd06:6e7:0:2::1"}},
                  org.overlay_prefix
                )
 
-      assert msg =~ "outside this organization's /64"
+      assert msg =~ "outside this organization's /80"
+
+      # Another org in the same /64: organizations share one, so it is the /80
+      # that an address is held to.
+      assert {:error, [%{path: "$.hosts.neighbour", message: msg}]} =
+               Validator.validate(
+                 %{"hosts" => %{"neighbour" => "fd06:6e7:0:1:1::1"}},
+                 org.overlay_prefix
+               )
+
+      assert msg =~ "outside this organization's /80"
+
+      # The /64 this org sits in is wider than the org.
+      assert {:error, [%{path: "$.hosts.wide", message: msg}]} =
+               Validator.validate(
+                 %{"hosts" => %{"wide" => "fd06:6e7:0:1::/64"}},
+                 org.overlay_prefix
+               )
+
+      assert msg =~ "wider than the organization's /80"
 
       # Unbracketed IPv6 in dst
       assert {:error, [%{message: msg}]} =
@@ -321,7 +340,7 @@ defmodule Sixnet.Overlay.PolicyTest do
           id: UUIDv7.generate(),
           name: "Policy Org",
           slug: "policy-org-#{System.unique_integer([:positive])}",
-          overlay_prefix: Prefix.for_index(100)
+          overlay_prefix: Prefix.for_index(100 * 0x10000)
         }
         |> Repo.insert!()
 

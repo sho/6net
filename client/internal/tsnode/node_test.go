@@ -280,7 +280,28 @@ func TestWhoIsRefusesAPeerInAnotherOrg(t *testing.T) {
 	if !errors.Is(err, ErrCrossOrgPeer) {
 		t.Fatalf("WhoIs error = %v, want ErrCrossOrgPeer", err)
 	}
-	if !strings.Contains(err.Error(), "fd06:6e7:0:2::/64") || !strings.Contains(err.Error(), "fd06:6e7:0:1::/64") {
+	if !strings.Contains(err.Error(), "fd06:6e7:0:2::/80") || !strings.Contains(err.Error(), "fd06:6e7:0:1::/80") {
+		t.Fatalf("error %q does not name both org prefixes", err)
+	}
+}
+
+// The other org is in the same /64, as most are. A check that stopped at the
+// /64 would let a node of one organization reach a listener of another.
+func TestWhoIsRefusesAPeerInANeighbouringOrgOfTheSameSlash64(t *testing.T) {
+	n := testNode(nil)
+	n.whois = func(_ context.Context, _ string) (*apitype.WhoIsResponse, error) {
+		return whoIsResponse("stranger.example.ts.net.", "someone@beta.example"), nil
+	}
+
+	_, err := n.WhoIs(
+		context.Background(),
+		netip.AddrPortFrom(addr(t, "fd06:6e7:0:1:1::9"), 41234),
+		addr(t, "fd06:6e7:0:1::1"),
+	)
+	if !errors.Is(err, ErrCrossOrgPeer) {
+		t.Fatalf("WhoIs error = %v, want ErrCrossOrgPeer", err)
+	}
+	if !strings.Contains(err.Error(), "fd06:6e7:0:1:1::/80") || !strings.Contains(err.Error(), "fd06:6e7:0:1::/80") {
 		t.Fatalf("error %q does not name both org prefixes", err)
 	}
 }

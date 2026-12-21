@@ -22,16 +22,16 @@ defmodule Sixnet.Overlay.Egress do
   that legitimately carries that org's traffic. An unresolvable source is a
   refusal with a named reason, never a widening:
 
-    1. the source overlay address → the `/64` it belongs to and the host index
+    1. the source overlay address → the `/80` it belongs to and the host index
        it spent (`Sixnet.Overlay.Prefix.locate/1`);
-    2. → the organization that owns that `/64`
+    2. → the organization that owns that `/80`
        (`Sixnet.Accounts.Organization.overlay_prefix`);
     3. → **the binding**: that organization's `org_egress` selection must name
        an `approved` `egress` listener on **this** relay. A node has no home
        org and one relay serves many orgs, so the binding is against the
        source-prefix org, never a presumed relay home org. Steps 1–3 failing is
        one identical refusal (`not_selected`) with no fact — an unparseable
-       address, an unknown `/64`, and a caller the org did not select are
+       address, an unknown `/80`, and a caller the org did not select are
        indistinguishable, and none writes into a foreign tenant;
     4. → the **active** `Sixnet.Overlay.NodeGrant` at that address (the
        address is not a column — it is the org's prefix plus the grant's host
@@ -106,7 +106,7 @@ defmodule Sixnet.Overlay.Egress do
         }
 
   # The single reason every pre-binding failure answers with. An unparseable
-  # source, a `/64` no organization owns, and a caller the source's org did not
+  # source, a `/80` no organization owns, and a caller the source's org did not
   # select are all one refusal, so no caller can read a per-address oracle out
   # of the reason — and none writes a fact in a tenant it does not serve.
   @unbound_reason "not_selected"
@@ -189,8 +189,8 @@ defmodule Sixnet.Overlay.Egress do
   # ── the chain, walked live ──────────────────────────────────────────────
 
   # The relay-selection binding first (steps 1–3), before any source-tenant
-  # fact: parse the source address to its `/64` and host index, resolve the
-  # `/64` to the organization that owns it, and check that organization's
+  # fact: parse the source address to its `/80` and host index, resolve the
+  # `/80` to the organization that owns it, and check that organization's
   # selected egress service names an `approved` `:egress` listener on THIS
   # caller. Any of the three failing is `{:refuse_unbound, @unbound_reason}` —
   # one identical reason for all, and no fact, because there is no tenant a
@@ -208,7 +208,7 @@ defmodule Sixnet.Overlay.Egress do
     end
   end
 
-  # The `/64` back to the organization that owns it. A source address names a
+  # The `/80` back to the organization that owns it. A source address names a
   # tenant only through the org that holds its prefix; no such org, or a closed
   # one, is a pre-binding refusal, indistinguishable from every other.
   defp prefix_organization(prefix) do
@@ -260,7 +260,7 @@ defmodule Sixnet.Overlay.Egress do
   end
 
   # The address is not stored (`Sixnet.Overlay.NodeGrant`): it is the org's
-  # `/64` plus the grant's host index, so within the bound organization the
+  # `/80` plus the grant's host index, so within the bound organization the
   # source is the one active grant at that host index.
   defp grant_at(organization_id, host_index) do
     Repo.one(

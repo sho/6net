@@ -3,7 +3,7 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
   Pure fold over one node grant's `node_grant_events` stream.
 
   A grant is `node × org → address`, and the address is not stored: it is the
-  organization's `/64` plus this grant's `host_index`
+  organization's `/80` plus this grant's `host_index`
   (`Sixnet.Overlay.Prefix.address/2`), so an org's prefix and a node's
   address cannot disagree.
 

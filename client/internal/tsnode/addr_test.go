@@ -16,13 +16,49 @@ func addr(t *testing.T, s string) netip.Addr {
 	return a
 }
 
-func TestOrgPrefixMasksToTheOrg64(t *testing.T) {
-	got, err := OrgPrefix(addr(t, "fd06:6e7:0:2::a"))
+func TestOrgPrefixMasksToTheOrg80(t *testing.T) {
+	got, err := OrgPrefix(addr(t, "fd06:6e7:0:2:5::a"))
 	if err != nil {
 		t.Fatalf("OrgPrefix: %v", err)
 	}
-	if got.String() != "fd06:6e7:0:2::/64" {
-		t.Fatalf("OrgPrefix = %q, want fd06:6e7:0:2::/64", got.String())
+	if got.String() != "fd06:6e7:0:2:5::/80" {
+		t.Fatalf("OrgPrefix = %q, want fd06:6e7:0:2:5::/80", got.String())
+	}
+}
+
+// Organizations share a /64: 65,536 of them sit in each. Taking the /64 for
+// the organization would pick one org's source address for another org's
+// destination, and the destination's filter drops that without a word.
+func TestOrgsInOneSlash64AreToldApart(t *testing.T) {
+	grants, err := ParseGrants([]ConfigGrant{
+		{Org: "acme", Address: "fd06:6e7:0:1::a"},
+		{Org: "beta", Address: "fd06:6e7:0:1:1::a"},
+		{Org: "last", Address: "fd06:6e7:0:1:ffff::a"},
+	})
+	if err != nil {
+		t.Fatalf("ParseGrants refused three orgs in one /64: %v", err)
+	}
+
+	for dst, want := range map[string]string{
+		"fd06:6e7:0:1::b":               "acme",
+		"fd06:6e7:0:1:0:0:ffff:ffff":    "acme",
+		"fd06:6e7:0:1:1::b":             "beta",
+		"fd06:6e7:0:1:1:0:ffff:ffff":    "beta",
+		"fd06:6e7:0:1:ffff::b":          "last",
+		"fd06:6e7:0:1:ffff:0:ffff:ffff": "last",
+	} {
+		got, err := SourceFor(grants, addr(t, dst))
+		if err != nil {
+			t.Fatalf("SourceFor(%s): %v", dst, err)
+		}
+		if got.Org != want {
+			t.Errorf("SourceFor(%s) = %s (%s), want %s", dst, got.Org, got.Address, want)
+		}
+	}
+
+	// A fourth org in the same /64, which this node is not in.
+	if _, err := SourceFor(grants, addr(t, "fd06:6e7:0:1:2::b")); !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("SourceFor into a neighbouring org = %v, want ErrNoGrant", err)
 	}
 }
 
@@ -101,17 +137,18 @@ func TestOrgPrefix(t *testing.T) {
 		in   string
 		want string // "" means the address must be refused
 	}{
-		{"masks to the org /64", "fd06:6e7:0:2::a", "fd06:6e7:0:2::/64"},
+		{"masks to the org /80", "fd06:6e7:0:2::a", "fd06:6e7:0:2::/80"},
+		{"the org is the fourth and fifth hextets", "fd06:6e7:0:2:9::a", "fd06:6e7:0:2:9::/80"},
 		{"4-in-6 is still IPv4", "::ffff:100.64.0.1", ""},
 		{"one /48 below the ULA", "fd06:6e6:ffff:ffff::1", ""},
 		{"one /48 above the ULA", "fd06:6e8::1", ""},
 		{"Tailscale's range", "fd7a:115c:a1e0:2::1", ""},
 		{"zoned address", "fd06:6e7:0:2::a%eth0", ""},
-		{"last address in the ULA", "fd06:6e7:0:ffff:ffff:ffff:ffff:ffff", "fd06:6e7:0:ffff::/64"},
-		// A subnet tsaddr reserves is a perfectly well-formed /64 here.
+		{"last address in the ULA", "fd06:6e7:0:ffff:ffff:ffff:ffff:ffff", "fd06:6e7:0:ffff:ffff::/80"},
+		// A subnet tsaddr reserves is a perfectly well-formed /80 here.
 		// Refusing to allocate one is the server allocator's job, checked
 		// by the reserved-address parity test; this function only masks.
-		{"reserved via subnet", "fd06:6e7:0:b1a::1", "fd06:6e7:0:b1a::/64"},
+		{"reserved via subnet", "fd06:6e7:0:b1a::1", "fd06:6e7:0:b1a::/80"},
 	}
 
 	for _, c := range cases {
@@ -201,14 +238,14 @@ func TestParseGrantsRefusesAnAddressOutsideTheOverlay(t *testing.T) {
 }
 
 func TestParseGrantsRefusesTwoGrantsInOneOrgPrefix(t *testing.T) {
-	// Two orgs sharing a /64 is a malformed document: the /64 is what
+	// Two orgs sharing a /80 is a malformed document: the /80 is what
 	// SourceFor matches on, so one of them could never be reached.
 	_, err := ParseGrants([]ConfigGrant{
 		{Org: "acme", Address: "fd06:6e7:0:1::a"},
 		{Org: "beta", Address: "fd06:6e7:0:1::b"},
 	})
 	if err == nil {
-		t.Fatal("ParseGrants accepted two grants in one /64")
+		t.Fatal("ParseGrants accepted two grants in one /80")
 	}
 	if !strings.Contains(err.Error(), "acme") || !strings.Contains(err.Error(), "beta") {
 		t.Fatalf("error %q does not name both orgs sharing the prefix", err)

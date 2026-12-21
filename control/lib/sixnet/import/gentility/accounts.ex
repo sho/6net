@@ -89,7 +89,7 @@ defmodule Sixnet.Import.Gentility.Accounts do
         id: id,
         name: Scrub.label(name) || slug,
         slug: slug,
-        overlay_prefix: prefix,
+        overlay_prefix: rehomed(prefix),
         closed_at: closed_at,
         tenant_id: nil,
         inserted_at: inserted_at,
@@ -97,6 +97,17 @@ defmodule Sixnet.Import.Gentility.Accounts do
       }
     end)
   end
+
+  # Gentility gave an organization a whole /64. Here it holds the first /80 of
+  # that /64, in which every address it issued still is.
+  defp rehomed(%Postgrex.INET{} = prefix) do
+    case Prefix.legacy(prefix) do
+      {:ok, here, _index} -> here
+      {:error, :not_a_legacy_prefix} -> prefix
+    end
+  end
+
+  defp rehomed(nil), do: nil
 
   defp users(source) do
     source
@@ -244,7 +255,7 @@ defmodule Sixnet.Import.Gentility.Accounts do
     slots =
       source
       |> Source.rows("SELECT index, organization_id FROM public.overlay_prefixes")
-      |> Map.new(&List.to_tuple/1)
+      |> Map.new(fn [index, organization] -> {Prefix.legacy_index(index), organization} end)
 
     prefixes = for %{overlay_prefix: prefix} = org <- organizations, prefix, do: {org, prefix}
 
@@ -270,8 +281,12 @@ defmodule Sixnet.Import.Gentility.Accounts do
     case Prefix.index_of(prefix) do
       {:ok, index} ->
         cond do
-          index in Prefix.reserved_indices() ->
+          Prefix.reserved?(index) ->
             "organization #{Ecto.UUID.load!(org.id)} has a reserved prefix"
+
+          index > Prefix.max_index() ->
+            "organization #{Ecto.UUID.load!(org.id)} has a prefix past the last one " <>
+              "overlay_prefixes can hold"
 
           slots[index] != org.id ->
             "organization #{Ecto.UUID.load!(org.id)} has a prefix that overlay_prefixes does " <>

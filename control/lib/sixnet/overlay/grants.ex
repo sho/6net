@@ -39,7 +39,7 @@ defmodule Sixnet.Overlay.Grants do
 
   ## The address is not stored
 
-  It is the organization's `/64` plus the grant's host index, rendered on
+  It is the organization's `/80` plus the grant's host index, rendered on
   demand by `address/1` out of `Sixnet.Overlay.Prefix`. An org's prefix and
   a node's address cannot disagree when only one of them is written down.
 
@@ -830,7 +830,7 @@ defmodule Sixnet.Overlay.Grants do
 
   @doc """
   Projects or reactivates a scoped link-guest `NodeGrant` for `node_id` inside
-  `consumer_org`'s `/64`.
+  `consumer_org`'s `/80`.
 
   Guest grants never derive `platform_default` gateway reach, never participate
   in `OwnerReach`, and never match `*` or `autogroup:member` in the consumer's
@@ -966,7 +966,7 @@ defmodule Sixnet.Overlay.Grants do
   end
 
   @doc """
-  The address this grant names: the organization's `/64` plus its host index.
+  The address this grant names: the organization's `/80` plus its host index.
 
   Derived on every read, never stored. **The arithmetic lives in
   `Sixnet.Overlay.Prefix.address/2`**, and this is the row-shaped door onto

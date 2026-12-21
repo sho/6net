@@ -478,8 +478,8 @@ func TestExchangePostsEnrollmentAndNonceWithNoBearer(t *testing.T) {
 	if body["enrollment_id"] != env.EnrollmentID || body["nonce"] != env.Nonce {
 		t.Fatalf("body = %v", body)
 	}
-	if headers.Get("X-Node-Capver") != "1" {
-		t.Fatalf("X-Node-Capver = %q, want 1", headers.Get("X-Node-Capver"))
+	if headers.Get("X-Node-Capver") != "2" {
+		t.Fatalf("X-Node-Capver = %q, want 2", headers.Get("X-Node-Capver"))
 	}
 	// The nonce IS the authentication. A bearer here would be a
 	// credential the node does not have yet.

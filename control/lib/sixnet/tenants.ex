@@ -8,7 +8,7 @@ defmodule Sixnet.Tenants do
 
   ## How many networks a tenant may make
 
-  Every network takes one of about 65,500 address prefixes that the whole
+  Every network takes one of about two billion address prefixes that the whole
   installation shares and never gives back (`Sixnet.Overlay.Prefix`). A tenant
   whose own users make networks is given a limit, so that it cannot spend the
   rest of them. The limit is on networks ever made: closing one returns
