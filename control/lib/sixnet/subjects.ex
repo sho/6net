@@ -21,13 +21,21 @@ defmodule Sixnet.Subjects do
   def get(id) when is_binary(id), do: Repo.get(Subject, id)
 
   @doc """
-  Creates the subject, or changes the label of the one with this id.
+  Creates the subject, or changes the label of the one with this id, and a
+  computer's runner.
 
-  Only the label of an existing subject changes. One of another tenant, kind
-  or network is not the subject the caller means: it is left as it is, and the
-  answer is `{:error, :not_found}`. A computer's purpose is fixed when it is
-  made: naming another one later is `{:error, :purpose_fixed}` and changes
-  nothing, and naming none leaves it.
+  Of an existing subject, the label changes, and so does a computer's runner
+  when one is named: a computer is put before it is placed, with no runner,
+  and again when it is placed or moved, naming the runner. Naming none leaves
+  the runner it has. A client never takes a computer off its runner without
+  ending it, which is a removal, so a put without one is never an unplacing,
+  and a late or repeated put from before the placement must not undo it.
+
+  One of another tenant, kind or network is not the subject the caller means:
+  it is left as it is, and the answer is `{:error, :not_found}`. A computer's
+  purpose is fixed when it is made: naming another one later is
+  `{:error, :purpose_fixed}` and changes nothing, runner included, and naming
+  none leaves it. Only a computer has a runner (`Subject.changeset/2`).
 
   Whose the id is gets decided by the statement that writes the row. Reading
   it first would leave a moment in which another tenant could take the id and
@@ -45,6 +53,7 @@ defmodule Sixnet.Subjects do
   end
 
   # The statement leaves an existing row's purpose alone and returns the row.
+  # A refusal here rolls back the statement, the runner it set included.
   defp same_purpose(%Subject{}, nil), do: :ok
   defp same_purpose(%Subject{purpose: purpose}, purpose), do: :ok
   defp same_purpose(%Subject{}, _another), do: {:error, :purpose_fixed}
@@ -59,6 +68,8 @@ defmodule Sixnet.Subjects do
           set: [
             label: fragment("EXCLUDED.label"),
             handle: fragment("COALESCE(EXCLUDED.handle, ?)", s.handle),
+            # Only a computer carries one, and the row is of the same kind.
+            runner: fragment("COALESCE(EXCLUDED.runner, ?)", s.runner),
             updated_at: fragment("EXCLUDED.updated_at")
           ]
         ]
