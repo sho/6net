@@ -2,7 +2,7 @@
 <h1>Your account is being deleted</h1>
 <p class="lede">You are signed out everywhere, and nothing can be added to the account. Your devices lose their addresses as each organisation finishes.</p>
 <%= if @unfinished != [] do %>
-<h2 class="eyebrow">Still to finish:</h2>
+<h2 class="list-label">Still to finish:</h2>
 <ul class="link-list">
 <%= for org <- @unfinished do %>
   <li><span class="row-pad"><span class="status status-pending"><span class="dot"></span><%= org.name %></span></span></li>

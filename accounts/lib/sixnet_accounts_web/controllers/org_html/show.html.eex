@@ -3,48 +3,49 @@
 </nav>
 <header class="page-head">
   <div class="page-title">
-    <div class="title-row">
-      <h1><%= @org.name %></h1>
-      <span class="pill"><%= if @org.personal, do: "Personal", else: "Shared" %></span>
-      <span class="pill<%= if @role == :owner do %> pill-accent<% end %>"><%= @role %></span>
-    </div>
-    <p class="lede">You are <%= if @role == :owner, do: "an owner", else: "a member" %>.</p>
+    <h1><%= @org.name %></h1>
+    <dl class="meta-line">
+      <div>
+        <dt class="visually-hidden">Organisation</dt>
+        <dd><%= if @org.personal, do: "Personal", else: "Shared" %></dd>
+      </div>
+      <div>
+        <dt class="visually-hidden">Your role</dt>
+        <dd>You are <%= if @role == :owner, do: "an owner", else: "a member" %></dd>
+      </div>
+      <div>
+        <dt>Network name</dt>
+        <dd><code><%= @org.slug %></code></dd>
+      </div>
+<%= if @org.prefix do %>
+      <div>
+        <dt>Prefix</dt>
+        <dd class="copyable"><code><%= @org.prefix %></code><%= copy_button(@org.prefix, "Copy prefix #{@org.prefix}") %></dd>
+      </div>
+<% end %>
+      <div>
+        <dt class="visually-hidden">Network</dt>
+        <dd><span class="status status-<%= tone(@status) %>"><span class="dot"></span><%= status(@status) %></span></dd>
+      </div>
+    </dl>
   </div>
 <%= if @org.prefix do %>
   <div class="page-actions">
-    <a class="btn<%= if @role != :owner do %> secondary<% end %> sm" href="<%= ~p"/orgs/#{@org.slug}/policy" %>"><%= icon(:shield) %><%= if @role == :owner, do: "Edit access policy", else: "View access policy" %></a>
+    <a class="btn<%= if @role != :owner do %> secondary<% end %> sm" href="<%= ~p"/orgs/#{@org.slug}/policy" %>"><%= if @role == :owner, do: "Edit access policy", else: "View access policy" %></a>
   </div>
 <% end %>
 </header>
 
-<dl class="meta">
-  <div>
-    <dt>Name on the network</dt>
-    <dd><code class="chip"><%= @org.slug %></code></dd>
-  </div>
-  <div>
-    <dt>Network</dt>
-    <dd><span class="status status-<%= tone(@status) %>"><span class="dot"></span><%= status(@status) %></span></dd>
-  </div>
-<%= if @org.prefix do %>
-  <div>
-    <dt>Addresses</dt>
-    <dd class="copyable"><code class="chip"><%= @org.prefix %></code><%= copy_button(@org.prefix, "Copy prefix #{@org.prefix}") %></dd>
-  </div>
-<% end %>
-</dl>
-
 <div class="grid-2">
-  <section class="panel" aria-labelledby="members-title">
-    <div class="panel-head">
-      <h2 id="members-title"><%= icon(:users) %>Members</h2>
+  <section class="section" aria-labelledby="members-title">
+    <div class="section-head">
+      <h2 id="members-title">Members</h2>
       <span class="count"><%= length(@members) %></span>
     </div>
-    <ul class="rows">
+    <ul class="box rows">
 <%= for member <- @members do %>
       <li>
-        <div class="row-main row-who">
-          <span class="avatar<%= if member.role == :owner do %> avatar-accent<% end %>"><%= initial(member.label) %></span>
+        <div class="row-main">
           <span class="break"><%= member.label %><%= if member.account_id == @me do %> (you)<% end %> · <%= member.role %></span>
         </div>
 <%= if @role == :owner and not @org.personal and member.account_id != @me do %>
@@ -65,17 +66,19 @@
     </ul>
   </section>
 
-  <section class="panel" aria-labelledby="org-devices-title">
-    <div class="panel-head">
-      <h2 id="org-devices-title"><%= icon(:device) %>Devices</h2>
+  <section class="section" aria-labelledby="org-devices-title">
+    <div class="section-head">
+      <h2 id="org-devices-title">Devices</h2>
 <%= if @devices != [] do %>
       <span class="count"><%= length(@devices) %></span>
 <% end %>
     </div>
 <%= if @devices == [] do %>
-    <p class="empty">No device has an address here yet.</p>
+    <div class="box">
+      <p class="empty">No device has an address here yet.</p>
+    </div>
 <% else %>
-    <ul class="rows">
+    <ul class="box rows">
 <%= for device <- @devices do %>
       <li>
         <div class="row-main">
@@ -91,55 +94,57 @@
 </div>
 
 <%= if @role == :owner and not @org.personal do %>
-<section class="panel" aria-labelledby="invite-title">
-  <div class="panel-head">
-    <h2 id="invite-title"><%= icon(:mail) %>Invitations</h2>
+<section class="section" aria-labelledby="invite-title">
+  <div class="section-head">
+    <h2 id="invite-title">Invitations</h2>
   </div>
 <%= if @link do %>
   <div class="secret">
-    <p class="secret-note"><%= icon(:link) %><span>Share this link with the person you are inviting. It is shown once, works once, and for <%= invite_days() %> days. Anybody signed in who has it can join.</span></p>
+    <p class="secret-note">Share this link with the person you are inviting. It is shown once, works once, and for <%= invite_days() %> days. Anybody signed in who has it can join.</p>
     <div class="secret-value"><code id="invite-link"><%= @link %></code><%= copy_from("invite-link", "Copy the invitation link") %></div>
   </div>
 <% end %>
-  <div class="panel-body invite-forms">
-    <form class="inline-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/invites" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <div class="field grow">
-        <label for="email">Email address</label>
-        <input id="email" name="email" type="email" autocomplete="off" placeholder="teammate@example.com">
-      </div>
-      <button type="submit">Send an invitation</button>
-    </form>
-    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/invites" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="quiet"><%= icon(:link) %>Make a link instead</button>
-    </form>
-  </div>
-<%= if @invites != [] do %>
-  <h3 class="sub-head">Open invitations</h3>
-  <ul class="rows">
-<%= for invite <- @invites do %>
-    <li>
-      <div class="row-main">
-        <span class="break"><%= invite.email || "A link" %> · until <%= day(invite.expires_at) %></span>
-      </div>
-      <form class="row-action" method="post" action="<%= ~p"/orgs/#{@org.slug}/invites/#{invite.id}/revoke" %>">
+  <div class="box">
+    <div class="box-body invite-forms">
+      <form class="inline-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/invites" %>">
         <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-        <button type="submit" class="quiet danger-text">Revoke</button>
+        <div class="field grow">
+          <label for="email">Email address</label>
+          <input id="email" name="email" type="email" autocomplete="off" placeholder="teammate@example.com">
+        </div>
+        <button type="submit">Send an invitation</button>
       </form>
-    </li>
+      <form method="post" action="<%= ~p"/orgs/#{@org.slug}/invites" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <button type="submit" class="quiet">Make a link instead</button>
+      </form>
+    </div>
+<%= if @invites != [] do %>
+    <h3 class="sub-head">Open invitations</h3>
+    <ul class="rows">
+<%= for invite <- @invites do %>
+      <li>
+        <div class="row-main">
+          <span class="break"><%= invite.email || "A link" %> · until <%= day(invite.expires_at) %></span>
+        </div>
+        <form class="row-action" method="post" action="<%= ~p"/orgs/#{@org.slug}/invites/#{invite.id}/revoke" %>">
+          <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+          <button type="submit" class="quiet danger-text">Revoke</button>
+        </form>
+      </li>
 <% end %>
-  </ul>
+    </ul>
 <% end %>
+  </div>
 </section>
 <% end %>
 
 <%= if @role == :owner do %>
-<section class="panel" aria-labelledby="name-title">
-  <div class="panel-head">
+<section class="section" aria-labelledby="name-title">
+  <div class="section-head">
     <h2 id="name-title">Settings</h2>
   </div>
-  <form class="panel-body inline-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/name" %>">
+  <form class="box box-body inline-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/name" %>">
     <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
     <div class="field grow">
       <label for="name">Name</label>
@@ -151,25 +156,27 @@
 <% end %>
 
 <%= if not @org.personal do %>
-<section class="panel panel-danger" aria-labelledby="leave-title">
-  <div class="panel-head">
+<section class="section section-danger" aria-labelledby="leave-title">
+  <div class="section-head">
     <h2 id="leave-title">Leave or close</h2>
   </div>
-  <div class="panel-body split">
-    <p>You can leave whenever you like.</p>
-    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/leave" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="danger-outline sm">Leave <%= @org.name %></button>
-    </form>
-  </div>
+  <div class="box">
+    <div class="box-body split">
+      <p>You can leave whenever you like.</p>
+      <form method="post" action="<%= ~p"/orgs/#{@org.slug}/leave" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <button type="submit" class="danger-outline sm">Leave <%= @org.name %></button>
+      </form>
+    </div>
 <%= if @role == :owner do %>
-  <div class="panel-body split">
-    <p>Closing it takes every member's address in it away, for good.</p>
-    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/close" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="danger sm">Close <%= @org.name %></button>
-    </form>
-  </div>
+    <div class="box-body split">
+      <p>Closing it takes every member's address in it away, for good.</p>
+      <form method="post" action="<%= ~p"/orgs/#{@org.slug}/close" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <button type="submit" class="danger sm">Close <%= @org.name %></button>
+      </form>
+    </div>
 <% end %>
+  </div>
 </section>
 <% end %>

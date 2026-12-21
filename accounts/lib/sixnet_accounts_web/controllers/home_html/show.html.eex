@@ -1,62 +1,53 @@
 <header class="page-head">
   <div class="page-title">
-    <p class="eyebrow">Personal organisation</p>
-    <div class="title-row">
-      <h1><%= @org.name %></h1>
-      <span class="badge badge-<%= tone(@status) %>"><span class="dot"></span><%= short(@status) %></span>
-    </div>
+    <h1><%= @org.name %></h1>
+    <dl class="meta-line">
+      <div>
+        <dt class="visually-hidden">Organisation</dt>
+        <dd>Personal</dd>
+      </div>
+      <div>
+        <dt>Network name</dt>
+        <dd><code><%= @org.slug %></code></dd>
+      </div>
+<%= if @org.prefix do %>
+      <div>
+        <dt>Prefix</dt>
+        <dd class="copyable"><code><%= @org.prefix %></code><%= copy_button(@org.prefix, "Copy prefix #{@org.prefix}") %></dd>
+      </div>
+<% end %>
+      <div>
+        <dt class="visually-hidden">Network</dt>
+        <dd><span class="status status-<%= tone(@status) %>"><span class="dot"></span><%= status(@status) %></span></dd>
+      </div>
+    </dl>
   </div>
   <div class="page-actions">
-    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}" %>">Org settings</a>
+    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}" %>">Settings</a>
 <%= if @org.prefix do %>
-    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/policy" %>"><%= icon(:shield) %>Access policy</a>
+    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/policy" %>">Access policy</a>
 <% end %>
   </div>
 </header>
 
-<dl class="meta">
-  <div>
-    <dt>Organisation</dt>
-    <dd>Personal · <a href="<%= ~p"/orgs/#{@org.slug}" %>">its page</a></dd>
-  </div>
-  <div>
-    <dt>Name on the network</dt>
-    <dd><code class="chip"><%= @org.slug %></code></dd>
-  </div>
-  <div>
-    <dt>Network</dt>
-    <dd><span class="status status-<%= tone(@status) %>"><span class="dot"></span><%= status(@status) %></span></dd>
-  </div>
-<%= if @org.prefix do %>
-  <div>
-    <dt>Addresses</dt>
-    <dd class="copyable"><code class="chip"><%= @org.prefix %></code><%= copy_button(@org.prefix, "Copy prefix #{@org.prefix}") %></dd>
-  </div>
-<% end %>
-</dl>
-
-<section class="panel" aria-labelledby="devices-title">
-  <div class="panel-head">
-    <h2 id="devices-title"><%= icon(:device) %>Your devices</h2>
+<section class="section" aria-labelledby="devices-title">
+  <div class="section-head">
+    <h2 id="devices-title">Your devices</h2>
 <%= if @devices != [] do %>
     <span class="count"><%= length(@devices) %></span>
 <% end %>
   </div>
 <%= if @devices == [] do %>
-  <div class="empty-state">
-    <p>None yet. Run <code>6net login</code> on a device to add it.</p>
-    <div class="snippet"><span class="snippet-prompt" aria-hidden="true">$</span><code>6net login</code><%= copy_button("6net login", "Copy the command 6net login") %></div>
+  <div class="box">
+    <p class="empty">None yet. Run <span class="cmd"><code>6net login</code><%= copy_button("6net login", "Copy the command 6net login") %></span> on a device to add it.</p>
   </div>
 <% else %>
-  <ul class="devices">
+  <ul class="box devices">
 <%= for device <- @devices do %>
     <li class="device">
       <div class="device-id">
-        <span class="device-icon"><%= icon(:device) %></span>
-        <div>
-          <strong class="device-name"><%= device.name || "A device" %></strong>
-          <span class="status status-<%= seen_tone(device) %> small"><span class="dot"></span><%= if device.removing do %>being removed<% else %><%= seen(device.last_seen_at) %><% end %></span>
-        </div>
+        <strong class="device-name"><%= device.name || "A device" %></strong>
+        <span class="status status-<%= seen_tone(device) %> small"><span class="dot"></span><%= if device.removing do %>being removed<% else %><%= seen(device.last_seen_at) %><% end %></span>
       </div>
       <div class="device-detail">
 <%= if device.addresses != [] do %>
@@ -69,7 +60,7 @@
 <%= if device.shares != [] do %>
         <ul class="shares">
 <%= for share <- device.shares do %>
-          <li><%= icon(:share) %><span class="dim small">Port <%= share.port %> (<%= share.kind %>) shared with your devices<%= if share.kind == "api" do %> and 6net's gateway<% end %> in <%= share.name %></span></li>
+          <li><%= icon(:share) %><span>Port <%= share.port %> (<%= share.kind %>) shared with your devices<%= if share.kind == "api" do %> and 6net's gateway<% end %> in <%= share.name %></span></li>
 <% end %>
         </ul>
 <% end %>
@@ -80,48 +71,47 @@
 <%= if not device.removing do %>
       <form class="device-action" method="post" action="<%= ~p"/devices/#{device.node_id}/remove" %>">
         <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-        <button type="submit" class="ghost sm danger-text">Remove device</button>
+        <button type="submit" class="quiet">Remove device</button>
       </form>
 <% end %>
     </li>
 <% end %>
   </ul>
-  <p class="panel-note">Removing a device takes it out of every organisation at once. Only you can remove your devices.</p>
+  <p class="section-note">Removing a device takes it out of every organisation at once. Only you can remove your devices.</p>
 <% end %>
 </section>
 
-<section class="panel" aria-labelledby="shared-title">
-  <div class="panel-head">
-    <h2 id="shared-title"><%= icon(:users) %>Shared organisations</h2>
+<section class="section" aria-labelledby="shared-title">
+  <div class="section-head">
+    <h2 id="shared-title">Shared organisations</h2>
 <%= if @shared != [] do %>
     <span class="count"><%= length(@shared) %></span>
 <% end %>
   </div>
+  <div class="box">
 <%= if @shared == [] do %>
-  <p class="empty">You are in none yet.</p>
+    <p class="empty">You are in none yet.</p>
 <% else %>
-  <ul class="link-list">
+    <ul class="link-list">
 <%= for %{org: org, role: role, status: status} <- @shared do %>
-    <li>
-      <a href="<%= ~p"/orgs/#{org.slug}" %>">
-        <span class="avatar"><%= initial(org.name) %></span>
-        <span class="link-main">
-          <strong><%= org.name %></strong>
+      <li>
+        <a href="<%= ~p"/orgs/#{org.slug}" %>">
+          <strong class="link-name"><%= org.name %></strong>
           <span class="status status-<%= tone(status) %> small"><span class="dot"></span><%= status(status) %></span>
-        </span>
-        <span class="pill<%= if role == :owner do %> pill-accent<% end %>"><%= role %></span>
-        <%= icon(:arrow) %>
-      </a>
-    </li>
+          <span class="role"><%= role %></span>
+          <%= icon(:arrow) %>
+        </a>
+      </li>
 <% end %>
-  </ul>
+    </ul>
 <% end %>
-  <form class="panel-foot inline-form" method="post" action="<%= ~p"/orgs" %>">
-    <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-    <div class="field grow">
-      <label for="name">Create an organisation</label>
-      <input id="name" name="name" type="text" maxlength="64" placeholder="e.g. Acme" required>
-    </div>
-    <button type="submit" class="secondary"><%= icon(:plus) %>Create</button>
-  </form>
+    <form class="box-foot inline-form" method="post" action="<%= ~p"/orgs" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <div class="field grow">
+        <label for="name">Create an organisation</label>
+        <input id="name" name="name" type="text" maxlength="64" placeholder="e.g. Acme" required>
+      </div>
+      <button type="submit" class="secondary">Create</button>
+    </form>
+  </div>
 </section>
