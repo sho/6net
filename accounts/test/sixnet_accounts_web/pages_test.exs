@@ -35,6 +35,38 @@ defmodule SixnetAccountsWeb.PagesTest do
       assert page =~ ControlStub.prefix(org.id)
     end
 
+    test "offers to copy the prefix, with a button only the page's own script shows", %{
+      conn: conn,
+      account: account
+    } do
+      org = request_network!(account)
+      ControlStub.answer_with(fn _call -> :ok end)
+      assert Control.deliver([org.id]) == :in_force
+      prefix = ControlStub.prefix(org.id)
+
+      page = conn |> get("/") |> html_response(200)
+      assert page =~ ~s(<script src="/ui.js" defer></script>)
+
+      assert page =~
+               ~r/<button type="button" class="copy" data-copy="#{Regex.escape(prefix)}" aria-label="[^"]+" hidden>/
+
+      script = conn |> get("/ui.js") |> response(200)
+      assert script =~ "navigator.clipboard.writeText"
+      assert script =~ "button.hidden = false"
+      refute script =~ "innerHTML"
+    end
+
+    test "is a wide console, and says where it is in the top bar", %{conn: conn} do
+      ControlStub.expect_silence()
+      home = conn |> get("/") |> html_response(200)
+      assert home =~ ~s(<body class="shell-console">)
+      assert home =~ ~s(<a href="/" aria-current="page">Overview</a>)
+
+      account = conn |> get("/account") |> html_response(200)
+      assert account =~ ~s(<a href="/account" aria-current="page">Account</a>)
+      refute account =~ ~s(<a href="/" aria-current="page">)
+    end
+
     test "says when a change is not in effect, and works while paused", %{
       conn: conn,
       account: account
@@ -81,6 +113,12 @@ defmodule SixnetAccountsWeb.PagesTest do
       assert %{"oldest_removal_seconds" => seconds} = conn |> get("/readyz") |> json_response(200)
       assert seconds in 90..95
     end
+  end
+
+  test "signing in is a focused card", %{conn: conn} do
+    page = conn |> get("/login") |> html_response(200)
+    assert page =~ ~s(<body class="shell-auth">)
+    refute page =~ "aria-current"
   end
 
   test "an address with nothing at it shows the error page", %{conn: conn} do

@@ -3,14 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title><%= @title %> · 6net</title>
   <link rel="stylesheet" href="/app.css">
 </head>
-<body>
-  <main>
-    <h1><%= @title %></h1>
-    <p><%= @detail %></p>
-    <p><a href="/">Back to 6net</a></p>
+<body class="shell-auth">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><%= mark() %><span class="brand-name">6net</span></a>
+    </div>
+  </header>
+  <main id="main" class="shell">
+    <div class="frame">
+      <div class="card-icon card-icon-bad"><%= icon(:alert) %></div>
+      <h1><%= @title %></h1>
+      <p class="lede"><%= @detail %></p>
+      <div class="card-foot">
+        <a class="back" href="/"><%= icon(:back) %>Back to 6net</a>
+      </div>
+    </div>
   </main>
 </body>
 </html>

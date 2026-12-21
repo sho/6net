@@ -1,9 +1,11 @@
+<div class="card-icon card-icon-brand"><%= mark() %></div>
 <h1>Sign in to 6net</h1>
+<p class="lede">Your sign-in link is ready. It works once.</p>
 <form id="use-link" method="post" action="<%= ~p"/login/email" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <input type="hidden" id="token" name="token" value="">
-  <button type="submit" id="sign-in" disabled>Sign in</button>
+  <button type="submit" id="sign-in" class="block" disabled>Sign in</button>
 </form>
-<p id="no-token" hidden>This page needs the link from your mail. Open the link again, or <a href="<%= ~p"/login" %>">ask for a new one</a>.</p>
-<noscript><p>This page needs JavaScript to read your link.</p></noscript>
+<p id="no-token" class="callout callout-warn" hidden>This page needs the link from your mail. Open the link again, or <a href="<%= ~p"/login" %>">ask for a new one</a>.</p>
+<noscript><p class="callout callout-warn">This page needs JavaScript to read your link.</p></noscript>
 <script src="<%= ~p"/login_email.js" %>" defer></script>

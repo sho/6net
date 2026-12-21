@@ -1,9 +1,12 @@
+<div class="card-icon"><%= icon(:shield) %></div>
 <h1>Delete your account</h1>
-<p>To delete your account, sign in again first. We will send a link to <strong><%= @account.email %></strong>.</p>
+<p class="lede">To delete your account, sign in again first. We will send a link to <strong><%= @account.email %></strong>.</p>
 <form method="post" action="<%= ~p"/login" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <input type="hidden" name="return_to" value="delete">
   <input type="hidden" name="email" value="<%= @account.email %>">
-  <button type="submit">Send me a link</button>
+  <button type="submit" class="block"><%= icon(:mail) %>Send me a link</button>
 </form>
-<p><a href="<%= ~p"/login?return_to=delete&reauth=1" %>">Sign in again with a passkey or GitHub</a></p>
+<div class="card-foot">
+  <a class="back" href="<%= ~p"/login?return_to=delete&reauth=1" %>">Sign in again with a passkey or GitHub<%= icon(:arrow) %></a>
+</div>

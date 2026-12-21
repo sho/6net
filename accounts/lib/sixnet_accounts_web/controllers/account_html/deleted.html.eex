@@ -1,10 +1,11 @@
+<div class="card-icon"><%= icon(:check) %></div>
 <h1>Your account is being deleted</h1>
-<p>You are signed out everywhere, and nothing can be added to the account. Your devices lose their addresses as each organisation finishes.</p>
+<p class="lede">You are signed out everywhere, and nothing can be added to the account. Your devices lose their addresses as each organisation finishes.</p>
 <%= if @unfinished != [] do %>
-<p>Still to finish:</p>
-<ul>
+<h2 class="eyebrow">Still to finish:</h2>
+<ul class="link-list">
 <%= for org <- @unfinished do %>
-  <li><%= org.name %></li>
+  <li><span class="row-pad"><span class="status status-pending"><span class="dot"></span><%= org.name %></span></span></li>
 <% end %>
 </ul>
 <% end %>

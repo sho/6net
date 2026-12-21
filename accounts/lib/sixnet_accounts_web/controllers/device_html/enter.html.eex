@@ -1,11 +1,14 @@
+<div class="card-icon"><%= icon(:terminal) %></div>
 <h1>Approve a 6net login</h1>
-<p>Enter the code your terminal shows.</p>
+<p class="lede">Enter the code your terminal shows after <code class="chip">6net login</code>.</p>
 <%= if @problem do %>
 <p class="problem" role="alert"><%= @problem %></p>
 <% end %>
-<form method="post" action="<%= ~p"/device" %>">
+<form class="stack" method="post" action="<%= ~p"/device" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <label for="user_code">Code</label>
-  <input id="user_code" name="user_code" type="text" value="<%= @code %>" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="BCDF-GHJK" required>
-  <button type="submit">Continue</button>
+  <div class="field">
+    <label for="user_code">Code</label>
+    <input id="user_code" name="user_code" type="text" class="code-input" value="<%= @code %>" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="BCDF-GHJK" required>
+  </div>
+  <button type="submit" class="block">Continue</button>
 </form>
