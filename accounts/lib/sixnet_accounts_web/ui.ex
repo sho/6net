@@ -24,21 +24,14 @@ defmodule SixnetAccountsWeb.UI do
     mail: ~s(<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6 8.5-6"/>),
     terminal:
       ~s(<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/>),
-    device: ~s(<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>),
     shield: ~s(<path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.2 7.5 9.5 4.3-1.3 7.5-5 7.5-9.5V6Z"/>),
-    link:
-      ~s(<path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/>) <>
-        ~s(<path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/>),
-    plus: ~s(<path d="M12 5v14M5 12h14"/>),
     users:
       ~s(<circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/>) <>
         ~s(<path d="M16 5.2a3.5 3.5 0 0 1 0 6.6M18.5 14.5a6.5 6.5 0 0 1 3 5.5"/>),
     alert: ~s(<path d="M12 3.5 2.5 20h19Z"/><path d="M12 10v4.5M12 17.5h.01"/>),
     info: ~s(<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/>),
     share:
-      ~s(<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.8 7.6-3.6M8.2 13.2l7.6 3.6"/>),
-    tag:
-      ~s(<path d="M3.5 12.6V4.5a1 1 0 0 1 1-1h8.1l8 8a1 1 0 0 1 0 1.4l-7.7 7.7a1 1 0 0 1-1.4 0Z"/><circle cx="8" cy="8" r="1.25"/>)
+      ~s(<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.8 7.6-3.6M8.2 13.2l7.6 3.6"/>)
   }
 
   # The Octicons GitHub mark (MIT), filled rather than stroked.
@@ -89,27 +82,9 @@ defmodule SixnetAccountsWeb.UI do
   def tone(:no_room), do: "warn"
   def tone(_status), do: "idle"
 
-  @doc "A short name for a network status, for a badge beside the long one."
-  def short(:in_force), do: "Active"
-  def short(:none), do: "Ready"
-  def short(:taking_effect), do: "Taking effect"
-  def short(:held), do: "Held"
-  def short(:no_room), do: "Waiting"
-  def short(_status), do: "Unknown"
-
   @doc "The tone of a cross-organisation link's status."
   def link_tone("active"), do: "ok"
   def link_tone(status) when status in ["pending", "offered"], do: "pending"
   def link_tone(status) when status in ["revoked", "rejected", "closed"], do: "bad"
   def link_tone(_status), do: "idle"
-
-  @doc "The first letter of a name, for its avatar."
-  def initial(nil), do: "?"
-
-  def initial(label) do
-    case label |> to_string() |> String.trim() |> String.first() do
-      nil -> "?"
-      letter -> String.upcase(letter)
-    end
-  end
 end
