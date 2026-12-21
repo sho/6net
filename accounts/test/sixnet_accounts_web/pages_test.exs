@@ -128,7 +128,12 @@ defmodule SixnetAccountsWeb.PagesTest do
   test "signing in is a focused card", %{conn: conn} do
     page = conn |> get("/login") |> html_response(200)
     assert page =~ ~s(<body class="shell-auth">)
+    assert page =~ ~s(<link rel="icon" type="image/svg+xml" href="/favicon.svg">)
     refute page =~ "aria-current"
+
+    icon = get(conn, "/favicon.svg")
+    assert response(icon, 200) =~ "<svg"
+    assert List.first(get_resp_header(icon, "content-type")) =~ "image/svg+xml"
   end
 
   test "an address with nothing at it shows the error page", %{conn: conn} do

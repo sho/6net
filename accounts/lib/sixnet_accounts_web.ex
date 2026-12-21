@@ -6,7 +6,8 @@ defmodule SixnetAccountsWeb do
       use SixnetAccountsWeb, :html
   """
 
-  def static_paths, do: ~w(app.css ui.js login_email.js invite_link.js passkeys.js robots.txt)
+  def static_paths,
+    do: ~w(app.css favicon.svg ui.js login_email.js invite_link.js passkeys.js robots.txt)
 
   def router do
     quote do

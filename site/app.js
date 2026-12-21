@@ -19,6 +19,7 @@ copy.addEventListener("click", async () => {
     copy.dataset.state = "done";
     status.textContent = "Commands copied to the clipboard.";
   } catch {
+    delete copy.dataset.state;
     copy.textContent = "Select to copy";
     status.textContent = "The clipboard is unavailable. Select the commands to copy them.";
   }

@@ -83,8 +83,7 @@ code { font-size: 0.875em; }
 
 .brand { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--ink); font-size: 1.0625rem; font-weight: 650; letter-spacing: -0.03em; text-decoration: none; }
 .brand .mark { width: 1.5rem; height: 1.5rem; }
-.mark .mark-hex { stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
-.mark .mark-mesh { stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; opacity: 0.4; }
+.mark .mark-six { stroke: currentColor; stroke-width: 2.75; stroke-linecap: round; stroke-linejoin: round; }
 .mark .mark-core { fill: var(--accent); }
 
 /* ---------- Buttons ---------- */
