@@ -12,6 +12,7 @@ for (const button of document.querySelectorAll("button[data-copy], button[data-c
   button.addEventListener("click", async () => {
     const from = button.dataset.copyFrom && document.getElementById(button.dataset.copyFrom);
     const value = from ? from.textContent.trim() : button.dataset.copy;
+    if (value == null) return;
 
     try {
       await navigator.clipboard.writeText(value);

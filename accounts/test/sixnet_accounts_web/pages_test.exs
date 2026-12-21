@@ -115,6 +115,16 @@ defmodule SixnetAccountsWeb.PagesTest do
     end
   end
 
+  test "the mark escapes the class it is given" do
+    html =
+      ~S|"><script>alert(1)</script>|
+      |> SixnetAccountsWeb.UI.mark()
+      |> Phoenix.HTML.safe_to_string()
+
+    assert html =~ ~S|<svg class="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"|
+    refute html =~ "<script>"
+  end
+
   test "signing in is a focused card", %{conn: conn} do
     page = conn |> get("/login") |> html_response(200)
     assert page =~ ~s(<body class="shell-auth">)

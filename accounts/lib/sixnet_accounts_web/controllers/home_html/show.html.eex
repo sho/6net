@@ -69,7 +69,7 @@
 <%= if device.shares != [] do %>
         <ul class="shares">
 <%= for share <- device.shares do %>
-          <li><span class="pill mono"><%= share.port %> · <%= share.kind %></span><span class="dim small">Port <%= share.port %> (<%= share.kind %>) shared with your devices<%= if share.kind == "api" do %> and 6net's gateway<% end %> in <%= share.name %></span></li>
+          <li><%= icon(:share) %><span class="dim small">Port <%= share.port %> (<%= share.kind %>) shared with your devices<%= if share.kind == "api" do %> and 6net's gateway<% end %> in <%= share.name %></span></li>
 <% end %>
         </ul>
 <% end %>

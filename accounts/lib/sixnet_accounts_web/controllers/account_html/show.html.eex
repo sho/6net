@@ -32,7 +32,7 @@
     <li>
       <div class="row-main">
         <strong><%= passkey.name %></strong>
-        <span class="dim small">(added <%= time(passkey.inserted_at) %><%= if passkey.suspended_at do %> · suspended<% end %>)</span>
+        <span class="dim small">Added <%= time(passkey.inserted_at) %><%= if passkey.suspended_at do %> · suspended<% end %></span>
       </div>
       <form class="row-action" method="post" action="<%= ~p"/account/passkeys/#{passkey.id}/delete" %>">
         <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
@@ -95,7 +95,7 @@
 <%= for session <- @sessions do %>
       <li>
         <div class="row-main">
-          <span>Signed in <%= time(session.authenticated_at) %> via <%= method_label(session.method) %><%= if session.id == @current do %> <span class="pill pill-accent">(this browser)</span><% end %></span>
+          <span>Signed in <%= time(session.authenticated_at) %> via <%= method_label(session.method) %><%= if session.id == @current do %> <span class="pill pill-accent">This browser</span><% end %></span>
         </div>
       </li>
 <% end %>
@@ -114,7 +114,7 @@
       <li>
         <div class="row-main">
           <strong class="mono"><%= token.device_label %></strong>
-          <span class="dim small">(signed in <%= time(token.inserted_at) %><%= if token.last_used_at do %>, last used <%= time(token.last_used_at) %><% end %><%= if is_nil(token.node_id) do %> · no device yet<% end %>)</span>
+          <span class="dim small">Signed in <%= time(token.inserted_at) %><%= if token.last_used_at do %>, last used <%= time(token.last_used_at) %><% end %><%= if is_nil(token.node_id) do %> · no device yet<% end %></span>
         </div>
         <form class="row-action" method="post" action="<%= ~p"/account/cli_tokens/#{token.id}/revoke" %>">
           <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">

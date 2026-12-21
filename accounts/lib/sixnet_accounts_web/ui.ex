@@ -48,7 +48,7 @@ defmodule SixnetAccountsWeb.UI do
   @doc "The 6net mark: a hexagonal node with its three links and an ember core."
   def mark(class \\ "mark") do
     {:safe,
-     ~s(<svg class="#{class}" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">) <>
+     ~s(<svg class="#{escape(class)}" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">) <>
        ~s(<path class="mark-hex" d="M12 2.5 20.25 7.25v9.5L12 21.5 3.75 16.75v-9.5Z"/>) <>
        ~s(<path class="mark-mesh" d="M12 12V2.5M12 12l8.25 4.75M12 12l-8.25 4.75"/>) <>
        ~s(<circle class="mark-core" cx="12" cy="12" r="2.75"/></svg>)}
