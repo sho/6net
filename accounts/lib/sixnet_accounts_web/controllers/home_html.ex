@@ -19,4 +19,19 @@ defmodule SixnetAccountsWeb.HomeHTML do
       _other -> "not seen lately"
     end
   end
+
+  @doc "The tone of a device's dot: seen in the last quarter of an hour, or not."
+  def seen_tone(%{removing: true}), do: "warn"
+
+  def seen_tone(%{last_seen_at: at}) when is_binary(at) do
+    case DateTime.from_iso8601(at) do
+      {:ok, at, _offset} ->
+        if DateTime.diff(DateTime.utc_now(), at) < 15 * 60, do: "ok", else: "idle"
+
+      _other ->
+        "idle"
+    end
+  end
+
+  def seen_tone(_device), do: "idle"
 end

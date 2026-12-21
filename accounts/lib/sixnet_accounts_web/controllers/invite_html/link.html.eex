@@ -1,10 +1,11 @@
+<div class="card-icon"><%= icon(:users) %></div>
 <h1>An invitation to 6net</h1>
-<p>Somebody has invited you to an organisation. Continue to see which, and to accept it.</p>
+<p class="lede">Somebody has invited you to an organisation. Continue to see which, and to accept it.</p>
 <form id="hold-invite" method="post" action="<%= ~p"/invites" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <input type="hidden" id="token" name="token" value="">
-  <button type="submit" id="continue" disabled>Continue</button>
+  <button type="submit" id="continue" class="block" disabled>Continue</button>
 </form>
-<p id="no-token" hidden>This page needs the link from your invitation. Open the link again.</p>
-<noscript><p>This page needs JavaScript to read your link.</p></noscript>
+<p id="no-token" class="callout callout-warn" hidden>This page needs the link from your invitation. Open the link again.</p>
+<noscript><p class="callout callout-warn">This page needs JavaScript to read your link.</p></noscript>
 <script src="<%= ~p"/invite_link.js" %>" defer></script>

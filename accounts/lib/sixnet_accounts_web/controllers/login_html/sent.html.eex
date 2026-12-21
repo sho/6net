@@ -1,3 +1,6 @@
+<div class="card-icon"><%= icon(:mail) %></div>
 <h1>Check your mail</h1>
-<p>If that address can receive mail, we sent a link. It works once, for <%= @minutes %> minutes.</p>
-<p><a href="<%= ~p"/login" %>">Use another address</a></p>
+<p class="lede">If that address can receive mail, we sent a link. It works once, for <%= @minutes %> minutes.</p>
+<div class="card-foot">
+  <a class="back" href="<%= ~p"/login" %>"><%= icon(:back) %>Use another address</a>
+</div>

@@ -1,3 +1,6 @@
+<div class="card-icon card-icon-bad"><%= icon(:alert) %></div>
 <h1><%= @title %></h1>
-<p><%= @detail %></p>
-<p><a href="<%= @back_path || ~p"/login" %>"><%= @back_label || "Back to signing in" %></a></p>
+<p class="lede"><%= @detail %></p>
+<div class="card-foot">
+  <a class="back" href="<%= @back_path || ~p"/login" %>"><%= icon(:back) %><%= @back_label || "Back to signing in" %></a>
+</div>

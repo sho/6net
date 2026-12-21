@@ -1,3 +1,6 @@
+<div class="card-icon card-icon-ok"><%= icon(:check) %></div>
 <h1><%= @title %></h1>
-<p><%= @detail %></p>
-<p><a href="<%= ~p"/" %>">Your devices</a></p>
+<p class="lede"><%= @detail %></p>
+<div class="card-foot">
+  <a class="btn secondary block" href="<%= ~p"/" %>">Your devices</a>
+</div>

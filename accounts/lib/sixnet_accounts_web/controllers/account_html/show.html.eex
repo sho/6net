@@ -1,97 +1,152 @@
-<h1>Your account</h1>
+<header class="page-head">
+  <div class="page-title">
+    <p class="eyebrow">Account</p>
+    <h1>Your account</h1>
+    <p class="lede">You sign in as <strong class="break"><%= @account.email %></strong>. Whoever can read that mailbox can sign in to this account.</p>
+    <p class="dim small measure">If you lose access to your email, your passkeys and GitHub, your account cannot be recovered and an operator will not restore access.</p>
+  </div>
+</header>
 <%= if @info do %>
-<p class="notice" role="status"><%= @info %></p>
+<div class="callout callout-info" role="status"><%= icon(:info) %><span><%= @info %></span></div>
 <% end %>
 <%= if @error do %>
-<p class="problem" role="alert"><%= @error %></p>
+<div class="callout callout-error" role="alert"><%= icon(:alert) %><span><%= @error %></span></div>
 <% end %>
-<p>You sign in as <strong><%= @account.email %></strong>. Whoever can read that mailbox can sign in to this account.</p>
-<p class="dim">If you lose access to your email, your passkeys and GitHub, your account cannot be recovered and an operator will not restore access.</p>
 <%= if @only_email do %>
-<p class="notice">You currently only have email sign-in. Add a passkey<%= if @github_enabled do %> or connect GitHub<% end %> below so you have a second way in.</p>
+<div class="callout callout-warn"><%= icon(:alert) %><span>You currently only have email sign-in. Add a passkey<%= if @github_enabled do %> or connect GitHub<% end %> below so you have a second way in.</span></div>
 <% end %>
 <%= if not @fresh_session do %>
-<p class="notice">Adding or removing passkeys and connecting or disconnecting GitHub need a sign-in within the last 10 minutes. <a href="<%= ~p"/login?return_to=account&reauth=1" %>">Sign in again</a> first.</p>
+<div class="callout callout-info"><%= icon(:shield) %><span>Adding or removing passkeys and connecting or disconnecting GitHub need a sign-in within the last 10 minutes. <a href="<%= ~p"/login?return_to=account&reauth=1" %>">Sign in again</a> first.</span></div>
 <% end %>
 
-<h2>Passkeys</h2>
+<section class="panel" aria-labelledby="passkeys-title">
+  <div class="panel-head">
+    <h2 id="passkeys-title"><%= icon(:passkey) %>Passkeys</h2>
+    <span class="count"><%= length(@passkeys) %> / <%= @max_passkeys %></span>
+  </div>
 <%= if @passkeys == [] do %>
-<p class="dim">No passkeys added yet.</p>
+  <p class="empty">No passkeys added yet.</p>
 <% else %>
-<ul>
+  <ul class="rows">
 <%= for passkey <- @passkeys do %>
-  <li>
-    <strong><%= passkey.name %></strong>
-    (added <%= time(passkey.inserted_at) %><%= if passkey.suspended_at do %> · suspended<% end %>)
-    <form class="inline" method="post" action="<%= ~p"/account/passkeys/#{passkey.id}/delete" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="quiet">Remove</button>
-    </form>
-  </li>
+    <li>
+      <div class="row-main">
+        <strong><%= passkey.name %></strong>
+        <span class="dim small">Added <%= time(passkey.inserted_at) %><%= if passkey.suspended_at do %> · suspended<% end %></span>
+      </div>
+      <form class="row-action" method="post" action="<%= ~p"/account/passkeys/#{passkey.id}/delete" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <button type="submit" class="quiet danger-text">Remove</button>
+      </form>
+    </li>
 <% end %>
-</ul>
+  </ul>
 <% end %>
-
+  <div class="panel-foot">
 <%= if length(@passkeys) < @max_passkeys do %>
-<form id="passkey-register-form" method="post" action="<%= ~p"/account/passkeys/options" %>" data-register-url="<%= ~p"/account/passkeys" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <label for="passkey-name">Add a passkey</label>
-  <input id="passkey-name" name="name" type="text" maxlength="64" placeholder="e.g. Laptop or YubiKey" required>
-  <p id="passkey-problem" class="problem" role="alert" hidden></p>
-  <button type="submit" id="passkey-register">Register passkey</button>
-</form>
-<noscript><p class="dim">Adding a passkey needs JavaScript.</p></noscript>
+    <form id="passkey-register-form" class="inline-form" method="post" action="<%= ~p"/account/passkeys/options" %>" data-register-url="<%= ~p"/account/passkeys" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <div class="field grow">
+        <label for="passkey-name">Add a passkey</label>
+        <input id="passkey-name" name="name" type="text" maxlength="64" placeholder="e.g. Laptop or YubiKey" required>
+      </div>
+      <button type="submit" id="passkey-register" class="secondary"><%= icon(:plus) %>Register passkey</button>
+      <p id="passkey-problem" class="problem" role="alert" hidden></p>
+    </form>
+    <noscript><p class="dim small">Adding a passkey needs JavaScript.</p></noscript>
 <% else %>
-<p class="dim">You have reached the limit of <%= @max_passkeys %> passkeys. Remove one before adding another.</p>
+    <p class="dim small">You have reached the limit of <%= @max_passkeys %> passkeys. Remove one before adding another.</p>
 <% end %>
+  </div>
+</section>
 
 <%= if @github_enabled or @github_identity do %>
-<h2>GitHub</h2>
+<section class="panel" aria-labelledby="github-title">
+  <div class="panel-head">
+    <h2 id="github-title"><%= icon(:github) %>GitHub</h2>
 <%= if @github_identity do %>
-<p>GitHub is connected to this account.</p>
-<form method="post" action="<%= ~p"/account/github/disconnect" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <button type="submit" class="secondary">Disconnect GitHub</button>
-</form>
-<% else %>
-<p>Connect a GitHub account to sign in with it.</p>
-<form method="post" action="<%= ~p"/account/github/connect" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <button type="submit" class="secondary">Connect GitHub</button>
-</form>
+    <span class="status status-ok"><span class="dot"></span>Connected</span>
 <% end %>
-<% end %>
-
-<h2>Where you are signed in</h2>
-<ul>
-<%= for session <- @sessions do %>
-  <li>Signed in <%= time(session.authenticated_at) %> via <%= method_label(session.method) %><%= if session.id == @current do %> (this browser)<% end %></li>
-<% end %>
-</ul>
-
-<h2>CLI logins</h2>
-<%= if @cli_tokens == [] do %>
-<p class="dim">No CLI is signed in.</p>
-<% else %>
-<ul>
-<%= for token <- @cli_tokens do %>
-  <li>
-    <strong><%= token.device_label %></strong>
-    (signed in <%= time(token.inserted_at) %><%= if token.last_used_at do %>, last used <%= time(token.last_used_at) %><% end %><%= if is_nil(token.node_id) do %> · no device yet<% end %>)
-    <form class="inline" method="post" action="<%= ~p"/account/cli_tokens/#{token.id}/revoke" %>">
+  </div>
+  <div class="panel-body split">
+<%= if @github_identity do %>
+    <p>GitHub is connected to this account.</p>
+    <form method="post" action="<%= ~p"/account/github/disconnect" %>">
       <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="quiet">End</button>
+      <button type="submit" class="secondary sm">Disconnect GitHub</button>
     </form>
-  </li>
+<% else %>
+    <p>Connect a GitHub account to sign in with it.</p>
+    <form method="post" action="<%= ~p"/account/github/connect" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="secondary sm"><%= icon(:github) %>Connect GitHub</button>
+    </form>
 <% end %>
-</ul>
+  </div>
+</section>
 <% end %>
 
-<form method="post" action="<%= ~p"/logout/everywhere" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <button type="submit">Sign out everywhere</button>
-</form>
-<p class="dim">Signing out everywhere ends every browser session and CLI login. Ending a CLI login, or signing out everywhere, leaves your devices connected: each has its own key. Remove a device from <a href="<%= ~p"/" %>">your devices</a>.</p>
-<h2>Delete your account</h2>
-<p><a href="<%= ~p"/account/delete" %>">Delete your account</a>. This cannot be undone.</p>
+<div class="grid-2">
+  <section class="panel" aria-labelledby="sessions-title">
+    <div class="panel-head">
+      <h2 id="sessions-title">Where you are signed in</h2>
+    </div>
+    <ul class="rows">
+<%= for session <- @sessions do %>
+      <li>
+        <div class="row-main">
+          <span>Signed in <%= time(session.authenticated_at) %> via <%= method_label(session.method) %><%= if session.id == @current do %> <span class="pill pill-accent">This browser</span><% end %></span>
+        </div>
+      </li>
+<% end %>
+    </ul>
+  </section>
+
+  <section class="panel" aria-labelledby="cli-title">
+    <div class="panel-head">
+      <h2 id="cli-title"><%= icon(:terminal) %>CLI logins</h2>
+    </div>
+<%= if @cli_tokens == [] do %>
+    <p class="empty">No CLI is signed in.</p>
+<% else %>
+    <ul class="rows">
+<%= for token <- @cli_tokens do %>
+      <li>
+        <div class="row-main">
+          <strong class="mono"><%= token.device_label %></strong>
+          <span class="dim small">Signed in <%= time(token.inserted_at) %><%= if token.last_used_at do %>, last used <%= time(token.last_used_at) %><% end %><%= if is_nil(token.node_id) do %> · no device yet<% end %></span>
+        </div>
+        <form class="row-action" method="post" action="<%= ~p"/account/cli_tokens/#{token.id}/revoke" %>">
+          <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+          <button type="submit" class="quiet danger-text">End</button>
+        </form>
+      </li>
+<% end %>
+    </ul>
+<% end %>
+  </section>
+</div>
+
+<section class="panel" aria-labelledby="everywhere-title">
+  <div class="panel-head">
+    <h2 id="everywhere-title">Sign out everywhere</h2>
+  </div>
+  <div class="panel-body split">
+    <p class="dim">Signing out everywhere ends every browser session and CLI login. Ending a CLI login, or signing out everywhere, leaves your devices connected: each has its own key. Remove a device from <a href="<%= ~p"/" %>">your devices</a>.</p>
+    <form method="post" action="<%= ~p"/logout/everywhere" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <button type="submit" class="secondary sm">Sign out everywhere</button>
+    </form>
+  </div>
+</section>
+
+<section class="panel panel-danger" aria-labelledby="delete-title">
+  <div class="panel-head">
+    <h2 id="delete-title">Delete your account</h2>
+  </div>
+  <div class="panel-body split">
+    <p>This cannot be undone. Your devices are removed from 6net and you leave every organisation you are in.</p>
+    <a class="btn danger-outline sm" href="<%= ~p"/account/delete" %>">Delete your account</a>
+  </div>
+</section>
 <script src="<%= ~p"/passkeys.js" %>" defer></script>

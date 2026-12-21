@@ -6,7 +6,7 @@ defmodule SixnetAccountsWeb do
       use SixnetAccountsWeb, :html
   """
 
-  def static_paths, do: ~w(app.css login_email.js invite_link.js passkeys.js robots.txt)
+  def static_paths, do: ~w(app.css ui.js login_email.js invite_link.js passkeys.js robots.txt)
 
   def router do
     quote do
@@ -31,6 +31,7 @@ defmodule SixnetAccountsWeb do
     quote do
       import Phoenix.Template, only: [embed_templates: 1]
       import Phoenix.Controller, only: [get_csrf_token: 0]
+      import SixnetAccountsWeb.UI
 
       unquote(verified_routes())
     end

@@ -1,145 +1,213 @@
-<p><a href="<%= ~p"/orgs/#{@org.slug}" %>">&larr; Back to <%= @org.name %></a></p>
-<h1>Access policy · <%= @org.name %></h1>
-
-<dl>
-  <dt>Addresses</dt>
-  <dd><code><%= @org.prefix %></code></dd>
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="<%= ~p"/orgs/#{@org.slug}" %>"><%= icon(:back) %>Back to <%= @org.name %></a>
+</nav>
+<header class="page-head">
+  <div class="page-title">
+    <p class="eyebrow break"><%= @org.name %></p>
+    <div class="title-row">
+      <h1>Access policy</h1>
 <%= if @revision do %>
-  <dt>Revision</dt>
-  <dd><%= @revision %></dd>
+      <span class="pill mono">Revision <%= @revision %></span>
 <% end %>
+    </div>
+  </div>
+</header>
+
+<dl class="meta">
+  <div>
+    <dt>Addresses</dt>
+    <dd class="copyable"><code class="chip"><%= @org.prefix %></code><%= copy_button(@org.prefix, "Copy prefix #{@org.prefix}") %></dd>
+  </div>
+  <div>
+    <dt>Organisation</dt>
+    <dd><a href="<%= ~p"/orgs/#{@org.slug}" %>"><code class="chip"><%= @org.slug %></code></a></dd>
+  </div>
 </dl>
 
-<p>Write a Tailscale-style HuJSON policy (<code>groups</code>, <code>hosts</code>, <code>tagOwners</code>, <code>grants</code>, <code>acls</code>, <code>exports</code>, and inline <code>tests</code>). Rules apply strictly inside <code><%= @org.prefix %></code> and add to existing service shares and platform defaults.</p>
+<p class="measure">Write a Tailscale-style HuJSON policy (<code>groups</code>, <code>hosts</code>, <code>tagOwners</code>, <code>grants</code>, <code>acls</code>, <code>exports</code>, and inline <code>tests</code>). Rules apply strictly inside <code><%= @org.prefix %></code> and add to existing service shares and platform defaults.</p>
 
 <%= if @diagnostics != [] do %>
-<h2>Policy errors</h2>
-<ul>
+<section class="callout callout-error callout-block" aria-labelledby="errors-title">
+  <h2 id="errors-title"><%= icon(:alert) %>Policy errors</h2>
+  <ul class="diagnostics">
 <%= for diag <- @diagnostics do %>
-  <li><code><%= diag["path"] %></code>: <%= diag["message"] %></li>
+    <li><code><%= diag["path"] %></code><span><%= diag["message"] %></span></li>
 <% end %>
-</ul>
+  </ul>
+</section>
 <% end %>
 
 <%= if @warnings != [] do %>
-<h2>Warnings</h2>
-<ul>
+<section class="callout callout-warn callout-block" aria-labelledby="warnings-title">
+  <h2 id="warnings-title"><%= icon(:alert) %>Warnings</h2>
+  <ul class="diagnostics">
 <%= for warn <- @warnings do %>
-  <li><code><%= warn["path"] %></code> (<%= warn["code"] %>): <%= warn["message"] %></li>
+    <li><code><%= warn["path"] %></code><span><span class="pill mono"><%= warn["code"] %></span> <%= warn["message"] %></span></li>
 <% end %>
-</ul>
+  </ul>
+</section>
 <% end %>
 
-<%= if @role == :owner do %>
-<form method="post" action="<%= ~p"/orgs/#{@org.slug}/policy" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <input type="hidden" name="etag" value="<%= @etag %>">
-  <label for="policy">Policy (HuJSON)</label>
-  <textarea id="policy" name="policy" rows="20" cols="80" spellcheck="false"><%= @draft %></textarea>
-  <div>
-    <button type="submit" formaction="<%= ~p"/orgs/#{@org.slug}/policy/validate" %>" class="quiet">Validate</button>
-    <button type="submit">Save policy</button>
+<section class="editor" aria-labelledby="policy-title">
+  <div class="editor-bar">
+    <h2 id="policy-title"><%= icon(:shield) %><span>policy.hujson</span></h2>
+    <span class="pill mono">HuJSON</span>
   </div>
-</form>
-
-<form method="post" action="<%= ~p"/orgs/#{@org.slug}/policy/clear" %>">
+<%= if @role == :owner do %>
+  <form method="post" action="<%= ~p"/orgs/#{@org.slug}/policy" %>">
+    <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+    <input type="hidden" name="etag" value="<%= @etag %>">
+    <label for="policy" class="visually-hidden">Policy (HuJSON)</label>
+    <textarea id="policy" name="policy" rows="18" cols="80" spellcheck="false" autocapitalize="off" autocomplete="off"><%= @draft %></textarea>
+    <div class="editor-actions">
+      <button type="submit" formaction="<%= ~p"/orgs/#{@org.slug}/policy/validate" %>" class="secondary sm">Validate</button>
+      <button type="submit" class="sm">Save policy</button>
+    </div>
+  </form>
+<% else %>
+  <p class="editor-note">Only an owner can edit this policy.</p>
+  <pre class="code"><code><%= if @draft == "", do: "// No access policy configured (default-deny).", else: @draft %></code></pre>
+<% end %>
+</section>
+<%= if @role == :owner do %>
+<form class="clear-policy" method="post" action="<%= ~p"/orgs/#{@org.slug}/policy/clear" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <input type="hidden" name="etag" value="<%= @etag %>">
-  <button type="submit" class="quiet">Clear policy (revert to default-deny)</button>
+  <button type="submit" class="quiet danger-text">Clear policy (revert to default-deny)</button>
 </form>
-<% else %>
-<p>Only an owner can edit this policy.</p>
-<pre><code><%= if @draft == "", do: "// No access policy configured (default-deny).", else: @draft %></code></pre>
 <% end %>
 
-<h2>Cross-organisation links</h2>
+<section class="panel" aria-labelledby="links-title">
+  <div class="panel-head">
+    <h2 id="links-title"><%= icon(:link) %>Cross-organisation links</h2>
+  </div>
 <%= if @link_token do %>
-<p>One-time link offer token (shown once): <code id="link-token"><%= @link_token %></code></p>
+  <div class="secret">
+    <p class="secret-note"><%= icon(:link) %><span>One-time link offer token (shown once):</span></p>
+    <div class="secret-value"><code id="link-token"><%= @link_token %></code><%= copy_from("link-token", "Copy the link offer token") %></div>
+  </div>
 <% end %>
-
-<h3>Outgoing (exported to another organisation)</h3>
+  <div class="grid-2 grid-flush">
+    <div class="link-col">
+      <h3 class="sub-head">Outgoing (exported to another organisation)</h3>
 <%= if @links["outgoing"] == [] do %>
-<p>None.</p>
+      <p class="empty">None.</p>
 <% else %>
-<ul class="rows">
+      <ul class="rows">
 <%= for link <- @links["outgoing"] do %>
-  <li>
-    <span>to <code><%= link["consumer"]["slug"] %></code> · <%= link["status"] %></span>
+        <li>
+          <div class="row-main">
+            <span>to <code class="chip"><%= link["consumer"]["slug"] %></code> <span class="status status-<%= link_tone(link["status"]) %> small"><span class="dot"></span><%= link["status"] %></span></span>
+          </div>
 <%= if @role == :owner do %>
-    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/#{link["id"]}/revoke" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="quiet">Revoke</button>
-    </form>
+          <form class="row-action" method="post" action="<%= ~p"/orgs/#{@org.slug}/links/#{link["id"]}/revoke" %>">
+            <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+            <button type="submit" class="quiet danger-text">Revoke</button>
+          </form>
 <% end %>
-  </li>
+        </li>
 <% end %>
-</ul>
+      </ul>
 <% end %>
-
-<h3>Incoming (imported from another organisation)</h3>
+    </div>
+    <div class="link-col">
+      <h3 class="sub-head">Incoming (imported from another organisation)</h3>
 <%= if @links["incoming"] == [] do %>
-<p>None.</p>
+      <p class="empty">None.</p>
 <% else %>
-<ul class="rows">
+      <ul class="rows">
 <%= for link <- @links["incoming"] do %>
-  <li>
-    <span>from <code><%= link["provider"]["slug"] %></code> · <%= link["status"] %></span>
+        <li>
+          <div class="row-main">
+            <span>from <code class="chip"><%= link["provider"]["slug"] %></code> <span class="status status-<%= link_tone(link["status"]) %> small"><span class="dot"></span><%= link["status"] %></span></span>
+          </div>
 <%= if @role == :owner do %>
-    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/#{link["id"]}/revoke" %>">
+          <form class="row-action" method="post" action="<%= ~p"/orgs/#{@org.slug}/links/#{link["id"]}/revoke" %>">
+            <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+            <button type="submit" class="quiet danger-text">Revoke</button>
+          </form>
+<% end %>
+        </li>
+<% end %>
+      </ul>
+<% end %>
+    </div>
+  </div>
+<%= if @role == :owner do %>
+  <div class="grid-2 grid-flush panel-foot">
+    <form class="inline-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/links/offer" %>">
       <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <button type="submit" class="quiet">Revoke</button>
+      <div class="field grow">
+        <label for="consumer_slug">Offer link to organisation slug</label>
+        <input id="consumer_slug" name="consumer_slug" type="text" class="mono" autocomplete="off" spellcheck="false" required>
+      </div>
+      <button type="submit" class="secondary">Offer link</button>
     </form>
+    <form class="inline-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/links/accept" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <div class="field grow">
+        <label for="token">Accept link offer token</label>
+        <input id="token" name="token" type="text" class="mono" autocomplete="off" spellcheck="false" required>
+      </div>
+      <button type="submit" class="secondary">Accept link</button>
+    </form>
+  </div>
 <% end %>
-  </li>
-<% end %>
-</ul>
-<% end %>
+</section>
 
-<%= if @role == :owner do %>
-<form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/offer" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <label for="consumer_slug">Offer link to organisation slug</label>
-  <input id="consumer_slug" name="consumer_slug" type="text" autocomplete="off" required>
-  <button type="submit" class="quiet">Offer link</button>
-</form>
-
-<form method="post" action="<%= ~p"/orgs/#{@org.slug}/links/accept" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <label for="token">Accept link offer token</label>
-  <input id="token" name="token" type="text" autocomplete="off" required>
-  <button type="submit" class="quiet">Accept link</button>
-</form>
-<% end %>
-
-<h2>Reference</h2>
-<h3>Members</h3>
-<ul class="rows">
+<section class="panel" aria-labelledby="reference-title">
+  <div class="panel-head">
+    <h2 id="reference-title">Reference</h2>
+  </div>
+  <h3 class="sub-head"><%= icon(:users) %>Members</h3>
+  <table class="table">
+    <thead>
+      <tr><th scope="col">Name</th><th scope="col">Email</th></tr>
+    </thead>
+    <tbody>
 <%= for member <- @members do %>
-  <li><span><%= member.label %></span> <code><%= member.email %></code></li>
+      <tr>
+        <td data-label="Name"><%= member.label %></td>
+        <td data-label="Email"><code class="mono"><%= member.email %></code></td>
+      </tr>
 <% end %>
-</ul>
+    </tbody>
+  </table>
 
-<h3>Devices &amp; tags</h3>
-<p>Tags are scoped to this organisation and never remove a device's owner (<code>autogroup:self</code> keeps working).<%= if @role == :owner do %> Enter comma- or space-separated tags (for example <code>tag:db, tag:prod</code>), or leave blank and save to clear.<% end %></p>
+  <h3 class="sub-head"><%= icon(:tag) %>Devices &amp; tags</h3>
+  <p class="panel-note panel-note-top">Tags are scoped to this organisation and never remove a device's owner (<code>autogroup:self</code> keeps working).<%= if @role == :owner do %> Enter comma- or space-separated tags (for example <code>tag:db, tag:prod</code>), or leave blank and save to clear.<% end %></p>
 <%= if @devices == [] do %>
-<p>No device has an address here yet.</p>
+  <p class="empty">No device has an address here yet.</p>
 <% else %>
-<ul class="rows">
+  <table class="table">
+    <thead>
+      <tr><th scope="col">Device</th><th scope="col">Owner</th><th scope="col">Address</th><th scope="col">Tags</th></tr>
+    </thead>
+    <tbody>
 <%= for device <- @devices do %>
-  <li>
-    <span><%= device.name || "A device" %> · <%= device.owner %></span>
-    <code><%= device.address %></code>
+      <tr>
+        <td data-label="Device"><strong><%= device.name || "A device" %></strong></td>
+        <td data-label="Owner"><%= device.owner %></td>
+        <td data-label="Address"><span class="copyable"><code class="addr"><%= device.address %></code><%= copy_button(device.address, "Copy #{device.address}") %></span></td>
+        <td data-label="Tags">
 <%= if device.tags != [] do %>
-    <span><%= for tag <- device.tags do %><code><%= tag %></code> <% end %></span>
+          <span class="tags"><%= for tag <- device.tags do %><code class="tag"><%= tag %></code> <% end %></span>
 <% end %>
 <%= if @role == :owner do %>
-    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/nodes/#{device.node_id}/tags" %>">
-      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-      <input name="tags" type="text" value="<%= Enum.join(device.tags, ", ") %>" placeholder="tag:db, tag:prod" autocomplete="off">
-      <button type="submit" class="quiet">Save tags</button>
-    </form>
+          <form class="tag-form" method="post" action="<%= ~p"/orgs/#{@org.slug}/nodes/#{device.node_id}/tags" %>">
+            <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+            <input name="tags" type="text" class="mono" value="<%= Enum.join(device.tags, ", ") %>" placeholder="tag:db, tag:prod" autocomplete="off" spellcheck="false" aria-label="Tags for <%= device.name || "this device" %>">
+            <button type="submit" class="secondary sm">Save tags</button>
+          </form>
+<% else %>
+<%= if device.tags == [] do %>
+          <span class="dim small">None</span>
 <% end %>
-  </li>
 <% end %>
-</ul>
+        </td>
+      </tr>
 <% end %>
+    </tbody>
+  </table>
+<% end %>
+</section>

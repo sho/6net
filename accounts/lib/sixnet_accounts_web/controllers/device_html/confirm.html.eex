@@ -1,23 +1,32 @@
+<div class="card-icon"><%= icon(:terminal) %></div>
 <h1>Does your terminal show this code?</h1>
-<p class="code"><code><%= @code %></code></p>
-<dl>
-  <dt>Device</dt>
-  <dd><%= @authorization.device_label %></dd>
+<p class="user-code"><code><%= @code %></code></p>
+<dl class="facts">
+  <div>
+    <dt>Device</dt>
+    <dd><%= @authorization.device_label %></dd>
+  </div>
 <%= if @known_device do %>
-  <dt>Already joined</dt>
-  <dd>This is your device <strong><%= @known_device %></strong>, already joined. Approving signs it in again.</dd>
+  <div>
+    <dt>Already joined</dt>
+    <dd>This is your device <strong><%= @known_device %></strong>, already joined. Approving signs it in again.</dd>
+  </div>
 <% end %>
-  <dt>The login came from</dt>
-  <dd><code><%= @authorization.ip %></code></dd>
+  <div>
+    <dt>The login came from</dt>
+    <dd><code class="mono"><%= @authorization.ip %></code></dd>
+  </div>
 </dl>
-<p>Approve only if you started this login and your terminal shows this code. Whoever you approve can add a device to your account.</p>
-<form method="post" action="<%= ~p"/device/approve" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <input type="hidden" name="id" value="<%= @authorization.id %>">
-  <button type="submit">Approve</button>
-</form>
-<form method="post" action="<%= ~p"/device/deny" %>">
-  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-  <input type="hidden" name="id" value="<%= @authorization.id %>">
-  <button type="submit" class="secondary">Deny</button>
-</form>
+<p class="callout callout-warn"><%= icon(:alert) %><span>Approve only if you started this login and your terminal shows this code. Whoever you approve can add a device to your account.</span></p>
+<div class="actions actions-split">
+  <form method="post" action="<%= ~p"/device/deny" %>">
+    <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+    <input type="hidden" name="id" value="<%= @authorization.id %>">
+    <button type="submit" class="secondary block">Deny</button>
+  </form>
+  <form method="post" action="<%= ~p"/device/approve" %>">
+    <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+    <input type="hidden" name="id" value="<%= @authorization.id %>">
+    <button type="submit" class="block">Approve</button>
+  </form>
+</div>

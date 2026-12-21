@@ -1,3 +1,7 @@
+<div class="card-icon card-icon-bad"><%= icon(:alert) %></div>
 <h1><%= @title %></h1>
-<p><%= @detail %></p>
-<p><a href="<%= ~p"/device" %>">Enter a code</a> · <a href="<%= ~p"/" %>">Back to 6net</a></p>
+<p class="lede"><%= @detail %></p>
+<div class="card-foot card-foot-links">
+  <a class="btn secondary" href="<%= ~p"/device" %>">Enter a code</a>
+  <a class="back" href="<%= ~p"/" %>"><%= icon(:back) %>Back to 6net</a>
+</div>

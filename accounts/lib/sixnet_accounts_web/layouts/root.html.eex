@@ -3,30 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title><%= @title %> · 6net</title>
   <link rel="stylesheet" href="<%= ~p"/app.css" %>">
+  <script src="<%= ~p"/ui.js" %>" defer></script>
 </head>
-<body>
-  <header>
-    <a class="name" href="<%= ~p"/" %>">6net</a>
+<body class="shell-<%= shell(assigns) %>">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="<%= ~p"/" %>"><%= mark() %><span class="brand-name">6net</span></a>
 <%= if @session do %>
-    <nav>
-      <a href="<%= ~p"/account" %>">Account</a>
-      <form method="post" action="<%= ~p"/logout" %>">
+      <nav class="topnav" aria-label="Main">
+        <a href="<%= ~p"/" %>"<%= if section(assigns) == :overview do %> aria-current="page"<% end %>>Overview</a>
+        <a href="<%= ~p"/account" %>"<%= if section(assigns) == :account do %> aria-current="page"<% end %>>Account</a>
+      </nav>
+      <form class="signout" method="post" action="<%= ~p"/logout" %>">
         <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
-        <button type="submit" class="quiet">Sign out</button>
+        <button type="submit" class="ghost sm">Sign out</button>
       </form>
-    </nav>
 <% end %>
+    </div>
   </header>
-  <main>
+  <main id="main" class="shell">
 <%= if info = Phoenix.Flash.get(@flash, :info) do %>
-    <p class="notice" role="status"><%= info %></p>
+    <div class="flash flash-info" role="status"><%= icon(:info) %><p><%= info %></p></div>
 <% end %>
 <%= if error = Phoenix.Flash.get(@flash, :error) do %>
-    <p class="problem" role="alert"><%= error %></p>
+    <div class="flash flash-error" role="alert"><%= icon(:alert) %><p><%= error %></p></div>
 <% end %>
+    <div class="frame">
 <%= @inner_content %>
+    </div>
   </main>
 </body>
 </html>
