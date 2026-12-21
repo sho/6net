@@ -1,29 +1,29 @@
-const grant = document.querySelector("#grant");
-grant.addEventListener("click", () => {
-  const permitted = grant.getAttribute("aria-checked") !== "true";
-  grant.setAttribute("aria-checked", String(permitted));
-  document.querySelector(".network").classList.toggle("off", !permitted);
-  document.querySelector("#grant-state").textContent = permitted
-    ? "SSH access permitted"
-    : "SSH access denied";
-  document.querySelector("#route-status").textContent = permitted
-    ? "route: permitted"
-    : "route: denied";
-});
+// Copy the commands in the Get started block, without their prompts and comments.
 const copy = document.querySelector("#copy");
+const status = document.querySelector("#copy-status");
+const source = document.querySelector("#commands");
+
+const commands = () =>
+  source.textContent
+    .split("\n")
+    .filter((line) => line.startsWith("$ "))
+    .map((line) => line.slice(2))
+    .join("\n");
+
+let reset;
 copy.addEventListener("click", async () => {
-  const commands =
-    "gentility login\ngentility net join\ngentility net serve ssh";
-  await navigator.clipboard.writeText(commands).then(
-    () => {
-      copy.textContent = "Copied ✓";
-      document.querySelector("#copy-status").textContent =
-        "Commands copied to clipboard.";
-    },
-    () => {
-      document.querySelector("#copy-status").textContent =
-        "Clipboard unavailable. Select the commands to copy them.";
-      copy.textContent = "Select commands below";
-    },
-  );
+  clearTimeout(reset);
+  try {
+    await navigator.clipboard.writeText(commands());
+    copy.textContent = "Copied";
+    copy.dataset.state = "done";
+    status.textContent = "Commands copied to the clipboard.";
+  } catch {
+    copy.textContent = "Select to copy";
+    status.textContent = "The clipboard is unavailable. Select the commands to copy them.";
+  }
+  reset = setTimeout(() => {
+    copy.textContent = "Copy";
+    delete copy.dataset.state;
+  }, 2000);
 });
