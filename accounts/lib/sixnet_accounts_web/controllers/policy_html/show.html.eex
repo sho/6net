@@ -119,13 +119,27 @@
 <% end %>
 </ul>
 
-<h3>Devices</h3>
+<h3>Devices &amp; tags</h3>
+<p>Tags are scoped to this organisation and never remove a device's owner (<code>autogroup:self</code> keeps working).<%= if @role == :owner do %> Enter comma- or space-separated tags (for example <code>tag:db, tag:prod</code>), or leave blank and save to clear.<% end %></p>
 <%= if @devices == [] do %>
 <p>No device has an address here yet.</p>
 <% else %>
 <ul class="rows">
 <%= for device <- @devices do %>
-  <li><span><%= device.name || "A device" %> · <%= device.owner %></span> <code><%= device.address %></code></li>
+  <li>
+    <span><%= device.name || "A device" %> · <%= device.owner %></span>
+    <code><%= device.address %></code>
+<%= if device.tags != [] do %>
+    <span><%= for tag <- device.tags do %><code><%= tag %></code> <% end %></span>
+<% end %>
+<%= if @role == :owner do %>
+    <form method="post" action="<%= ~p"/orgs/#{@org.slug}/nodes/#{device.node_id}/tags" %>">
+      <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+      <input name="tags" type="text" value="<%= Enum.join(device.tags, ", ") %>" placeholder="tag:db, tag:prod" autocomplete="off">
+      <button type="submit" class="quiet">Save tags</button>
+    </form>
+<% end %>
+  </li>
 <% end %>
 </ul>
 <% end %>

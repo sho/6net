@@ -3,6 +3,8 @@ defmodule SixnetAccountsWeb.PolicyWebTest do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Control
+  alias SixnetAccounts.Orgs.Device
+  alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Invites
   alias SixnetAccounts.Orgs.Org
 
@@ -238,6 +240,125 @@ defmodule SixnetAccountsWeb.PolicyWebTest do
       revoked = post(owner_conn, "/orgs/#{org.slug}/links/#{UUIDv7.generate()}/revoke", %{})
       assert redirected_to(revoked) == "/orgs/#{org.slug}/policy"
       assert Phoenix.Flash.get(revoked.assigns.flash, :info) =~ "revoked"
+    end
+
+    test "shows device tags and lets owner set or clear them in the browser" do
+      {owner_conn, owner} = signed_in("tags-web-owner@example.com")
+      {member_conn, member} = signed_in("tags-web-member@example.com")
+
+      org = create_ready_org(owner_conn, "Epsilon")
+      add_member(owner, member, org)
+
+      node_id = UUIDv7.generate()
+      now = DateTime.utc_now()
+
+      Repo.insert!(%Device{
+        node_id: node_id,
+        account_id: owner.id,
+        name: "db-primary",
+        first_seen_at: now
+      })
+
+      Repo.insert!(%DeviceAddress{
+        node_id: node_id,
+        org_id: org.id,
+        address: "fd06:6e7:0:3::10"
+      })
+
+      ControlStub.answer_with(fn
+        %{method: "GET", path: "/networks/" <> rest} ->
+          if String.ends_with?(rest, "/nodes") do
+            {200,
+             %{
+               "nodes" => [
+                 ControlStub.node(node_id, owner.id, "fd06:6e7:0:3::10", %{
+                   "name" => "db-primary",
+                   "tags" => ["tag:db"]
+                 })
+               ]
+             }}
+          else
+            :ok
+          end
+
+        _other ->
+          :ok
+      end)
+
+      # Owner sees device, its existing tag, and the Save tags form
+      owner_html = owner_conn |> get("/orgs/#{org.slug}/policy") |> html_response(200)
+      assert owner_html =~ "db-primary"
+      assert owner_html =~ "tag:db"
+      assert owner_html =~ "/orgs/#{org.slug}/nodes/#{node_id}/tags"
+      assert owner_html =~ "Save tags"
+
+      # Member sees the tag read-only, without the edit form
+      member_html = member_conn |> get("/orgs/#{org.slug}/policy") |> html_response(200)
+      assert member_html =~ "tag:db"
+      refute member_html =~ "/orgs/#{org.slug}/nodes/#{node_id}/tags"
+
+      # Member cannot POST tags
+      denied =
+        post(member_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", %{"tags" => "tag:db"})
+
+      assert redirected_to(denied) == "/orgs/#{org.slug}/policy"
+      assert Phoenix.Flash.get(denied.assigns.flash, :error) =~ "Only an organisation owner"
+
+      # Owner updates tags (comma/space separated, deduplicated)
+      _ = ControlStub.full_calls()
+
+      updated =
+        post(owner_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", %{
+          "tags" => "tag:db, tag:prod tag:db"
+        })
+
+      assert redirected_to(updated) == "/orgs/#{org.slug}/policy"
+      assert Phoenix.Flash.get(updated.assigns.flash, :info) =~ "tag:db, tag:prod"
+
+      assert Enum.any?(ControlStub.full_calls(), fn c ->
+               c.method == "PUT" and String.ends_with?(c.path, "/nodes/#{node_id}/tags") and
+                 c.body == %{"tags" => ["tag:db", "tag:prod"]}
+             end)
+
+      # Owner clears tags with empty input
+      cleared = post(owner_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", %{"tags" => "  "})
+      assert redirected_to(cleared) == "/orgs/#{org.slug}/policy"
+      assert Phoenix.Flash.get(cleared.assigns.flash, :info) =~ "cleared"
+
+      # Missing or non-string tags param is refused without calling control (never clears silently)
+      _ = ControlStub.full_calls()
+
+      for malformed <- [%{}, %{"tags" => ["tag:db"]}, %{"tags" => %{"a" => "b"}}] do
+        rejected = post(owner_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", malformed)
+        assert redirected_to(rejected) == "/orgs/#{org.slug}/policy"
+        assert Phoenix.Flash.get(rejected.assigns.flash, :error) =~ "Invalid tag format"
+      end
+
+      assert ControlStub.full_calls() == []
+
+      # Friendly flash on tag_not_allowed and invalid_tag
+      ControlStub.answer_with(fn
+        %{method: "PUT", body: %{"tags" => ["tag:secret"]}} ->
+          {403, %{"error" => "tag_not_allowed"}}
+
+        %{method: "PUT", body: %{"tags" => ["bad"]}} ->
+          {422, %{"error" => "invalid_tag"}}
+
+        _other ->
+          :ok
+      end)
+
+      not_allowed =
+        post(owner_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", %{"tags" => "tag:secret"})
+
+      assert redirected_to(not_allowed) == "/orgs/#{org.slug}/policy"
+      assert Phoenix.Flash.get(not_allowed.assigns.flash, :error) =~ "tagOwners"
+
+      invalid =
+        post(owner_conn, "/orgs/#{org.slug}/nodes/#{node_id}/tags", %{"tags" => "bad"})
+
+      assert redirected_to(invalid) == "/orgs/#{org.slug}/policy"
+      assert Phoenix.Flash.get(invalid.assigns.flash, :error) =~ "Invalid tag format"
     end
   end
 

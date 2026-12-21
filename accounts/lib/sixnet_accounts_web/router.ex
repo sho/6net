@@ -153,6 +153,7 @@ defmodule SixnetAccountsWeb.Router do
     post "/orgs/:slug/policy", PolicyController, :save
     post "/orgs/:slug/policy/validate", PolicyController, :validate
     post "/orgs/:slug/policy/clear", PolicyController, :clear
+    post "/orgs/:slug/nodes/:node_id/tags", PolicyController, :set_node_tags
     post "/orgs/:slug/links/offer", PolicyController, :offer_link
     post "/orgs/:slug/links/accept", PolicyController, :accept_link
     post "/orgs/:slug/links/:link_id/revoke", PolicyController, :revoke_link

@@ -232,6 +232,7 @@ defmodule SixnetAccounts.ControlStub do
         "name" => "laptop.ada",
         "owner" => %{"kind" => "user", "id" => owner, "name" => "ada"},
         "address" => address,
+        "tags" => [],
         "status" => "active",
         "presence" => %{"path" => "direct", "last_seen_at" => nil}
       },

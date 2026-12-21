@@ -371,7 +371,7 @@ defmodule SixnetWeb.Api.NodeLookupTest do
       # What was there before the report is as it was.
       for {_id, node} <- nodes do
         assert Enum.sort(Map.keys(node)) ==
-                 ~w(address capver dns_label name node_id owner presence services status version)
+                 ~w(address capver dns_label name node_id owner presence services status tags version)
       end
 
       for id <- [ctx.node, quiet, ctx.gateway],
