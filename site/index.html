@@ -43,7 +43,7 @@
           <h1 id="hero-title">Private IPv6 networks for machines and agents.</h1>
           <p class="lede">
             Every device, server and agent gets an IPv6 address inside each
-            organisation’s <code>/64</code>, a readable <code>6net.io</code>
+            organisation’s <code>/80</code>, a readable <code>6net.io</code>
             DNS name, and default-deny service access governed by HuJSON
             policy. One node can belong to several organisations at once,
             without switching networks.
@@ -72,12 +72,12 @@
               <tbody>
                 <tr>
                   <th scope="row"><span class="host">acme</span></th>
-                  <td class="addr">fd06:6e7:0:2::/64</td>
+                  <td class="addr">fd06:6e7:0:2::/80</td>
                   <td class="muted">acme.6net.io</td>
                 </tr>
                 <tr>
                   <th scope="row"><span class="host">infra</span></th>
-                  <td class="addr">fd06:6e7:0:5::/64</td>
+                  <td class="addr">fd06:6e7:0:5::/80</td>
                   <td class="muted">infra.6net.io</td>
                 </tr>
               </tbody>
@@ -119,7 +119,7 @@
             <p class="pane-note">
               <span class="note-rule" aria-hidden="true"></span>
               <span><code>build-sgp</code> is one machine with an address in
-              <code>acme</code>’s <code>/64</code> and another in
+              <code>acme</code>’s <code>/80</code> and another in
               <code>infra</code>’s.</span>
             </p>
           </div>
@@ -174,7 +174,7 @@
             <article>
               <h3>One node, multiple organisations</h3>
               <p>
-                Each organisation gets its own <code>/64</code> inside
+                Each organisation gets its own <code>/80</code> inside
                 <code>fd06:6e7::/48</code>. A machine or agent joins every
                 organisation it belongs to at the same time, with no
                 disconnecting from one network to reach another.

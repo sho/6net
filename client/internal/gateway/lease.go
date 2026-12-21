@@ -236,7 +236,7 @@ func (s *Services) Lookup(nodeServiceID string) (Target, error) {
 // target is the address half: where the service listens, and which of this
 // gateway's own addresses may dial it.
 //
-// The organization is decided by the destination's /64 and not by the
+// The organization is decided by the destination's /80 and not by the
 // document's `org` label — `tsnode.SourceFor` is the authority on that, and it
 // is the same function every other outbound connection in this binary goes
 // through. The label is carried onto the Target for diagnostics only.

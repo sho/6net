@@ -125,7 +125,7 @@ shown once:
     bin/sixnet eval 'Sixnet.Release.create_tenant("name")'
 
 A tenant whose own users make networks needs a limit. Every network takes one
-of about 65,500 address prefixes that all tenants share, and closing a network
+of about two billion address prefixes that all tenants share, and closing a network
 does not give its prefix back. `max_networks` is how many a tenant may ever
 make, closed ones included. A tenant made without it has no limit.
 

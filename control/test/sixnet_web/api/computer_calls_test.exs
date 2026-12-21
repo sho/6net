@@ -72,7 +72,7 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
       Plug.Test.conn(:post, "/overlay/enroll/exchange", trade)
       |> put_req_header("content-type", "application/json")
       |> put_req_header("x-overlay-peer", grant_address_string(grant))
-      |> put_req_header("x-node-capver", "1")
+      |> put_req_header("x-node-capver", "2")
       |> OverlayRouter.call(OverlayRouter.init([]))
 
     assert conn.status == 200

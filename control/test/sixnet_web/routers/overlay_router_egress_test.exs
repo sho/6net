@@ -45,7 +45,7 @@ defmodule SixnetWeb.OverlayRouterEgressTest do
     |> conn(path, Jason.encode!(body))
     |> put_req_header("content-type", "application/json")
     |> put_req_header("x-overlay-peer", ctx.relay_address)
-    |> put_req_header("x-node-capver", "1")
+    |> put_req_header("x-node-capver", "2")
     |> put_req_header("authorization", "Bearer " <> ctx.relay_credential)
     |> OverlayRouter.call(@opts)
   end
@@ -147,7 +147,7 @@ defmodule SixnetWeb.OverlayRouterEgressTest do
           })
         )
         |> put_req_header("content-type", "application/json")
-        |> put_req_header("x-node-capver", "1")
+        |> put_req_header("x-node-capver", "2")
         |> OverlayRouter.call(@opts)
 
       assert conn.status == 401
@@ -163,7 +163,7 @@ defmodule SixnetWeb.OverlayRouterEgressTest do
         )
         |> put_req_header("content-type", "application/json")
         |> put_req_header("x-overlay-peer", ctx.relay_address)
-        |> put_req_header("x-node-capver", "1")
+        |> put_req_header("x-node-capver", "2")
         |> OverlayRouter.call(@opts)
 
       assert conn.status == 401

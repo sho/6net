@@ -3,7 +3,7 @@ defmodule Sixnet.Overlay do
   The org overlay network: orgs → IPv6 prefixes, nodes, grants, declared
   services and reach grants.
 
-  Every organization holds one `/64` inside 6net's own ULA, `fd06:6e7::/48`
+  Every organization holds one `/80` inside 6net's own ULA, `fd06:6e7::/48`
   (`Sixnet.Overlay.Prefix`); every machine, laptop and build sandbox that
   joins becomes a *node* with one address per org it belongs to. A headscale fork
   (the **head**) is the control plane and holds no truth this context cannot
@@ -23,7 +23,7 @@ defmodule Sixnet.Overlay do
 
   ## What lives here, slice by slice
 
-    * S0 — `Sixnet.Overlay.Prefix` (org `/64` allocation),
+    * S0 — `Sixnet.Overlay.Prefix` (org `/80` allocation),
       `Sixnet.Overlay.Capver` (`node_capver`)
     * S1 — the ledgers: enrollments, nodes, node grants, node services, reach
       grants, org egress
@@ -326,7 +326,7 @@ defmodule Sixnet.Overlay do
   defdelegate capver, to: Capver, as: :current
 
   @doc """
-  The organization's overlay `/64`, allocating one if it has none.
+  The organization's overlay `/80`, allocating one if it has none.
 
   See `Sixnet.Overlay.Prefix` for the allocation rule and why slots are
   never recycled.
@@ -556,7 +556,7 @@ defmodule Sixnet.Overlay do
   `approve_service/3` are checked against the organization they act on, which
   is right for a customer's own network and impossible for this: the gateway is
   a machine node the platform owns, it needs an address out of the customer's
-  `/64` before any node in that tenant can reach the mothership, and there is
+  `/80` before any node in that tenant can reach the mothership, and there is
   no customer admin in the loop when a deployment brings its own gateway up.
   Until this door existed the only recipe was
   `Sixnet.OverlayFixtures.gateway_fixture/1` borrowing the customer's admin,

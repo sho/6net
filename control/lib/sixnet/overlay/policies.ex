@@ -4,7 +4,7 @@ defmodule Sixnet.Overlay.Policies do
 
   Manages an organization's Tailscale-style HuJSON access control policy via the
   append-only `Sixnet.Overlay.NetworkPolicyEvent` ledger. Every write parses
-  HuJSON, validates against the network's `/64` prefix, executes inline `tests`,
+  HuJSON, validates against the network's `/80` prefix, executes inline `tests`,
   checks optimistic concurrency (`If-Match` / `:expected_etag`) under the
   organization's ledger lock, appends the event, enqueues renders for every node
   in the organization, and announces the change on the tenant events feed.
@@ -74,7 +74,7 @@ defmodule Sixnet.Overlay.Policies do
   end
 
   @doc """
-  Validates a raw HuJSON policy string against the network's `/64` prefix and
+  Validates a raw HuJSON policy string against the network's `/80` prefix and
   runs its inline `tests` without persisting anything.
   """
   @spec validate(Network.t(), String.t()) ::

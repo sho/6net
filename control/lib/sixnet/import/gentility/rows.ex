@@ -6,6 +6,10 @@ defmodule Sixnet.Import.Gentility.Rows do
   is what was meant to be written, and a change to a rule cannot reach one and
   miss the other.
 
+  One thing every node's address rests on is read differently from how it
+  is stored there: Gentility gave an organization a whole `/64`, and here it
+  holds the first `/80` of that `/64`. Every address is the same either way.
+
   A `t:t/0` goes through the tables in order (`Sixnet.Import.Gentility.Tables`)
   and gathers as it goes: which rows were left out, so their children are too;
   how many there were; and every reason the import cannot happen.
@@ -16,6 +20,7 @@ defmodule Sixnet.Import.Gentility.Rows do
   alias Sixnet.Import.Gentility.Source
   alias Sixnet.Import.Gentility.Tables
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Prefix
 
   @enforce_keys [:source, :columns, :accounts, :people]
   defstruct [
@@ -164,7 +169,11 @@ defmodule Sixnet.Import.Gentility.Rows do
         rows = rows |> check_enums(table, row) |> check_texts(table, texts, row)
 
         {row, rows} =
-          row |> renumber(table, rows) |> scrub(table, rows) |> open_secrets(table, rows)
+          row
+          |> renumber(table, rows)
+          |> rehome(table)
+          |> scrub(table, rows)
+          |> open_secrets(table, rows)
 
         {[row], rows}
     end
@@ -210,6 +219,14 @@ defmodule Sixnet.Import.Gentility.Rows do
   end
 
   defp renumber(row, _table, _rows), do: row
+
+  # Gentility numbers the /64s it gave its organizations; here each is the
+  # first /80 of its /64 (`Sixnet.Overlay.Prefix.legacy/1`), and the slot
+  # says so. `Sixnet.Import.Gentility.Accounts` reads the prefix the same way.
+  defp rehome(%{"index" => index} = row, %{name: "overlay_prefixes"}),
+    do: %{row | "index" => Prefix.legacy_index(index)}
+
+  defp rehome(row, _table), do: row
 
   defp scrub(row, table, rows) do
     row = Enum.reduce(table.free_text, row, &Map.update!(&2, &1, fn v -> Scrub.redact(v) end))

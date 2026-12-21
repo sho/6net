@@ -84,7 +84,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
     conn(:post, "/overlay/self/presence", Jason.encode!(body))
     |> put_req_header("content-type", "application/json")
     |> put_req_header("x-overlay-peer", who[:peer])
-    |> put_req_header("x-node-capver", "1")
+    |> put_req_header("x-node-capver", "2")
     |> put_req_header("authorization", "Bearer " <> who[:credential])
     |> OverlayRouter.call(@opts)
   end
@@ -369,7 +369,7 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
     route =
       conn(:get, "/overlay/self/config")
       |> put_req_header("x-overlay-peer", ctx.runner_beat[:peer])
-      |> put_req_header("x-node-capver", "1")
+      |> put_req_header("x-node-capver", "2")
       |> put_req_header("authorization", "Bearer " <> ctx.runner_beat[:credential])
       |> OverlayRouter.call(@opts)
 

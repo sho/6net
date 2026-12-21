@@ -51,7 +51,7 @@ func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []net
 
 	// No overlay hop and no gateway: the listener is on this machine, and
 	// dialling it through the netstack would ask tsnode for the source address
-	// of a destination that is in no organization's /64.
+	// of a destination that is in no organization's /80.
 	if Direct(env.GatewayAddr) {
 		dial = nil
 		if peer, err = SelfPeer(addresses); err != nil {
@@ -81,7 +81,7 @@ func Direct(addr netip.AddrPort) bool { return version.Connector == "dev" && add
 // SelfPeer is the address a node names as its own on a direct hop.
 //
 // tsnode.SourceFor cannot answer this. It picks the source by the
-// DESTINATION's /64, and a loopback listener has no /64 to pick by — the dev
+// DESTINATION's /80, and a loopback listener has no /80 to pick by — the dev
 // recipe's one listener stands for every organization at once.
 //
 // So the lowest address is taken. Every address this node holds resolves to

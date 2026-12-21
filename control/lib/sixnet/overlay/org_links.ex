@@ -5,10 +5,10 @@ defmodule Sixnet.Overlay.OrgLinks do
   A provider organization offers a link to a consumer organization (minting a
   one-time offer token) and declares `exports` in its network policy. Once the
   consumer organization accepts the link with that token, `sync_link/2` projects
-  scoped guest `NodeGrant`s inside the consumer's `/64` for every exported
+  scoped guest `NodeGrant`s inside the consumer's `/80` for every exported
   provider node.
 
-  Because guest addresses live inside the consumer's `/64`, RFC 6724 OS source
+  Because guest addresses live inside the consumer's `/80`, RFC 6724 OS source
   address selection and `tsnode.SourceFor` always choose the consumer org's
   source IP cleanly—even on multi-org devices—and MagicDNS gives linked nodes
   first-class names (`<label>.<provider-slug>.<consumer-slug>.<base>` and
@@ -94,7 +94,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   @doc """
   Accepts a pending link offer on behalf of `consumer_org` using the one-time
   offer token, activating the link and projecting any currently exported
-  provider nodes into `consumer_org`'s `/64`.
+  provider nodes into `consumer_org`'s `/80`.
   """
   @spec accept(term(), Network.t(), String.t()) ::
           {:ok, OrgLink.t()} | {:error, :not_found | :organization_closed | term()}

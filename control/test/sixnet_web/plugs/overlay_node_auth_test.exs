@@ -36,7 +36,7 @@ defmodule SixnetWeb.Plugs.OverlayNodeAuthTest do
     |> OverlayNodeAuth.call(OverlayNodeAuth.init([]))
   end
 
-  defp authed(node, credential, capver \\ "1") do
+  defp authed(node, credential, capver \\ "2") do
     call(node, [{"authorization", "Bearer #{credential}"}, {"x-node-capver", capver}])
   end
 
@@ -47,7 +47,7 @@ defmodule SixnetWeb.Plugs.OverlayNodeAuthTest do
       conn = authed(ctx.node, ctx.credential)
 
       refute conn.halted
-      assert conn.assigns.node_capver == 1
+      assert conn.assigns.node_capver == 2
     end
 
     test "a credential belonging to ANOTHER node is refused", ctx do
@@ -94,10 +94,10 @@ defmodule SixnetWeb.Plugs.OverlayNodeAuthTest do
 
     test "a missing or malformed bearer is refused", ctx do
       for headers <- [
-            [{"x-node-capver", "1"}],
-            [{"authorization", ctx.credential}, {"x-node-capver", "1"}],
-            [{"authorization", "Bearer "}, {"x-node-capver", "1"}],
-            [{"authorization", "Basic #{ctx.credential}"}, {"x-node-capver", "1"}]
+            [{"x-node-capver", "2"}],
+            [{"authorization", ctx.credential}, {"x-node-capver", "2"}],
+            [{"authorization", "Bearer "}, {"x-node-capver", "2"}],
+            [{"authorization", "Basic #{ctx.credential}"}, {"x-node-capver", "2"}]
           ] do
         conn = call(ctx.node, headers)
 
@@ -160,7 +160,7 @@ defmodule SixnetWeb.Plugs.OverlayNodeAuthTest do
     assert_raise KeyError, fn ->
       conn(:get, "/overlay/self/config")
       |> put_req_header("authorization", "Bearer #{ctx.credential}")
-      |> put_req_header("x-node-capver", "1")
+      |> put_req_header("x-node-capver", "2")
       |> OverlayNodeAuth.call(OverlayNodeAuth.init([]))
     end
   end

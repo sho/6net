@@ -101,8 +101,8 @@ func TestPullSendsTheBearerTheCapverAndNoSinceBeforeTheFirstDocument(t *testing.
 	if want := "Bearer " + credential; got.Header.Get("Authorization") != want {
 		t.Fatalf("Authorization = %q, want %q", got.Header.Get("Authorization"), want)
 	}
-	if got.Header.Get("X-Node-Capver") != "1" {
-		t.Fatalf("X-Node-Capver = %q, want 1", got.Header.Get("X-Node-Capver"))
+	if got.Header.Get("X-Node-Capver") != "2" {
+		t.Fatalf("X-Node-Capver = %q, want 2", got.Header.Get("X-Node-Capver"))
 	}
 	// A node with no document has no cursor, and an absent `since` is what
 	// asks for the whole document rather than a claim to hold revision 0.

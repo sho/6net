@@ -32,7 +32,7 @@ defmodule Sixnet.Overlay.RenderTest do
   @expires_at ~U[2026-08-29 12:00:00.000000Z]
 
   defp org(slug, index) do
-    %Network{id: "org-#{slug}", slug: slug, overlay_prefix: Prefix.for_index(index)}
+    %Network{id: "org-#{slug}", slug: slug, overlay_prefix: Prefix.for_index(index * 0x10000)}
   end
 
   defp node(id, head_node_id) do
@@ -686,7 +686,7 @@ defmodule Sixnet.Overlay.RenderTest do
       assert config == %{
                "renderer_version" => 1,
                "revision" => 5,
-               "capver_floor" => 1,
+               "capver_floor" => 2,
                "origin" => "https://login.example.com",
                "node_id" => context.server.id,
                "grants" => [

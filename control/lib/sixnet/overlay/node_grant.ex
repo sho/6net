@@ -6,7 +6,7 @@ defmodule Sixnet.Overlay.NodeGrant do
   puts it in a tenant — and the only one. A laptop whose owner belongs to two
   organizations holds two grants, two addresses, both live.
 
-  **The address is not a column.** It is the organization's `/64` plus this
+  **The address is not a column.** It is the organization's `/80` plus this
   grant's `host_index`, rendered by `Sixnet.Overlay.Grants.address/1`. An
   org's prefix and a node's address cannot disagree when only one of them is
   written down.

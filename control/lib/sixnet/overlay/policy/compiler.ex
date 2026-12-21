@@ -5,7 +5,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   normalized overlay filter edges.
 
   Invariants enforced here:
-    * Every edge stays strictly inside the organization's `/64`.
+    * Every edge stays strictly inside the organization's `/80`.
     * Tagging a device never erases its `user_id` ownership (`autogroup:self`
       and user selectors keep matching).
     * Link-guest grants (`not is_nil(grant.link_id)`) are excluded from `*`,

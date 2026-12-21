@@ -13,7 +13,7 @@ defmodule Sixnet.Overlay.Ingress do
 
   Every node → Sixnet request over the overlay carries `X-Overlay-Peer`, the
   address the gateway attributed to the connection it read the request off.
-  Resolution is the exact inverse of how that address was issued: the `/64` is
+  Resolution is the exact inverse of how that address was issued: the `/80` is
   an organization's (`Sixnet.Overlay.Prefix`), the low 32 bits are a
   `node_grants.host_index`, and the pair names one grant. There is no address
   column anywhere and there must not be one — an organization's prefix and a

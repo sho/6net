@@ -108,8 +108,8 @@ func TestHeartbeatBodyCarriesVersionCapverEndpointRelayedAndAddresses(t *testing
 	if want := "Bearer cred-shhh"; request.Header.Get("Authorization") != want {
 		t.Fatalf("Authorization = %q, want %q", request.Header.Get("Authorization"), want)
 	}
-	if request.Header.Get("X-Node-Capver") != "1" {
-		t.Fatalf("X-Node-Capver = %q, want 1", request.Header.Get("X-Node-Capver"))
+	if request.Header.Get("X-Node-Capver") != "2" {
+		t.Fatalf("X-Node-Capver = %q, want 2", request.Header.Get("X-Node-Capver"))
 	}
 
 	if body["version"] != version.Connector {

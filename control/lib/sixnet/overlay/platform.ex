@@ -4,7 +4,7 @@ defmodule Sixnet.Overlay.Platform do
 
   Every other decision in this context belongs to the tenant it acts on. This
   one does not: the gateway is a machine node the **platform** owns, and it
-  needs an address out of the customer's `/64` and an approved `gateway`
+  needs an address out of the customer's `/80` and an approved `gateway`
   listener in the customer's organization before a single node there can reach
   the mothership. Nobody in that tenant asked for it, and there is no customer
   admin in the loop when a deployment brings its own gateway up.

@@ -121,7 +121,7 @@ func OverlayRange() netip.Prefix { return tsnode.OverlayRange() }
 // ULARange returns the ULA prefix used by the pinned genscale library.
 func ULARange() netip.Prefix { return tsnode.ULARange() }
 
-// OrgPrefix returns the /64 organization prefix for an overlay IPv6 address.
+// OrgPrefix returns the /80 organization prefix for an overlay IPv6 address.
 func OrgPrefix(addr netip.Addr) (netip.Prefix, error) { return tsnode.OrgPrefix(addr) }
 
 // ReservedSubnets returns every /64 inside the 6net ULA range reserved by genscale.
@@ -130,7 +130,7 @@ func ReservedSubnets() ([]ReservedSubnet, error) { return tsnode.ReservedSubnets
 // ParseGrants validates wire-level config grants into Grants.
 func ParseGrants(in []ConfigGrant) ([]Grant, error) { return tsnode.ParseGrants(in) }
 
-// SourceFor returns the grant whose /64 matches dst.
+// SourceFor returns the grant whose /80 matches dst.
 func SourceFor(grants []Grant, dst netip.Addr) (Grant, error) { return tsnode.SourceFor(grants, dst) }
 
 // HintDefaultRoute tells the underlying networking stack which interface carries

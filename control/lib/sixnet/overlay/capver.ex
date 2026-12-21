@@ -19,8 +19,13 @@ defmodule Sixnet.Overlay.Capver do
   means is `protocol/capvers.md`.
   """
 
-  @current 1
-  @floor 1
+  # 2: an organization is a /80, and several share a /64. A client on 1 takes
+  # a /64 for an organization, so it picks the wrong source address, or
+  # refuses its config document outright, as soon as a node is in two
+  # organizations of one /64. The floor moved with it: there is no serving
+  # both.
+  @current 2
+  @floor 2
 
   @doc "The `node_capver` this deploy speaks."
   @spec current() :: pos_integer()

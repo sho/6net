@@ -45,7 +45,7 @@ defmodule SixnetAccounts.ControlContractTest do
     assert {:ok, _tenant} = Client.tenant_id()
     assert Lanes.deliver(org.id) == :done
     org = Repo.reload!(org)
-    assert org.prefix =~ ~r{/64\z}
+    assert org.prefix =~ ~r{/80\z}
 
     assert %{tenant: :ok, networks_made: 1, networks_found: 1, unanswered: []} =
              Reconcile.report()

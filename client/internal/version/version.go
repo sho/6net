@@ -38,7 +38,11 @@ const Genscale = "v1.101.0-pre.6net.8"
 // monotonic integer, additive-only within a version; the register of what each
 // one means is protocol/capvers.md, and the server's capability table is the
 // mothership's half of this same number.
-const NodeCapver = 1
+//
+// 2: an organization is a /80 (tsnode.OrgPrefixBits), and several share a
+// /64. A binary on 1 takes a /64 for an organization, and the mothership
+// refuses it.
+const NodeCapver = 2
 
 // String is what `connector version` prints.
 func String() string {

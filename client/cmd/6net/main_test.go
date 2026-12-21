@@ -88,7 +88,7 @@ func TestCLIComposedStatus(t *testing.T) {
 	if run(t.Context(), []string{"status"}, nil, &out, &out) != 0 || strings.Contains(out.String(), "secret") {
 		t.Fatal("status failed")
 	}
-	for _, want := range []string{"acme", "beta", "fd06:6e7:0:1::a/64", "fd06:6e7:0:2::a/64"} {
+	for _, want := range []string{"acme", "beta", "fd06:6e7:0:1::a/80", "fd06:6e7:0:2::a/80"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %s in %s", want, &out)
 		}

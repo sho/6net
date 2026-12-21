@@ -238,7 +238,7 @@ defmodule SixnetWeb.Api.SiteRuntimeTest do
         Plug.Test.conn(:post, "/overlay/self/presence", Jason.encode!(body))
         |> put_req_header("content-type", "application/json")
         |> put_req_header("x-overlay-peer", grant_address_string(ctx.guest.grant))
-        |> put_req_header("x-node-capver", "1")
+        |> put_req_header("x-node-capver", "2")
         |> put_req_header("authorization", "Bearer " <> credential)
         |> OverlayRouter.call(OverlayRouter.init([]))
 

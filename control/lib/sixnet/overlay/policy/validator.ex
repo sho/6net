@@ -1,7 +1,7 @@
 defmodule Sixnet.Overlay.Policy.Validator do
   @moduledoc """
   Pure schema and semantic validator for a parsed Tailscale-style network ACL
-  policy, scoped to one organization's `/64` prefix.
+  policy, scoped to one organization's `/80` prefix.
 
   Supports both classic `acls` and modern `grants` (`src`, `dst`, `ip`),
   orthogonal org-scoped `tagOwners`/`tag:*`, bilateral provider `exports`,
@@ -65,12 +65,12 @@ defmodule Sixnet.Overlay.Policy.Validator do
   end
 
   @doc """
-  Validates a decoded policy map against the organization's `/64` prefix.
+  Validates a decoded policy map against the organization's `/80` prefix.
 
   Returns `{:ok, normalized_policy}` or `{:error, [diagnostic]}`.
   """
   @spec validate(map(), Postgrex.INET.t()) :: {:ok, map()} | {:error, [diagnostic()]}
-  def validate(%{} = policy, %Postgrex.INET{netmask: 64} = org_prefix) do
+  def validate(%{} = policy, %Postgrex.INET{netmask: 80} = org_prefix) do
     unknown_errs = check_allowed_keys(policy, @allowed_top_keys, "$")
 
     {groups, group_errs} = validate_groups(Map.get(policy, "groups"))
@@ -929,18 +929,18 @@ defmodule Sixnet.Overlay.Policy.Validator do
 
   @doc """
   Parses an IPv6 literal or CIDR and checks that it falls strictly inside
-  `org_prefix` (a `/64`). Returns canonical `"<ip>/<len>"`.
+  `org_prefix` (a `/80`). Returns canonical `"<ip>/<len>"`.
   """
   @spec parse_org_cidr(term(), Postgrex.INET.t()) :: {:ok, String.t()} | {:error, String.t()}
-  def parse_org_cidr(value, %Postgrex.INET{address: org_addr, netmask: 64})
+  def parse_org_cidr(value, %Postgrex.INET{address: org_addr, netmask: 80})
       when is_binary(value) do
     with {:ok, addr, mask} <- parse_ipv6_cidr(String.trim(value)) do
       cond do
-        mask < 64 ->
-          {:error, "prefix #{value} is wider than the organization's /64"}
+        mask < 80 ->
+          {:error, "prefix #{value} is wider than the organization's /80"}
 
-        not same_org_64?(addr, org_addr) ->
-          {:error, "address #{value} is outside this organization's /64 prefix"}
+        not cidr_contains?(org_addr, 80, addr) ->
+          {:error, "address #{value} is outside this organization's /80 prefix"}
 
         true ->
           masked = mask_ipv6(addr, mask)
@@ -985,9 +985,6 @@ defmodule Sixnet.Overlay.Policy.Validator do
   def cidr_contains?(net_addr, mask, ip_addr) do
     ipv6_to_int(mask_ipv6(ip_addr, mask)) == ipv6_to_int(mask_ipv6(net_addr, mask))
   end
-
-  defp same_org_64?({a, b, c, d, _, _, _, _}, {a, b, c, d, _, _, _, _}), do: true
-  defp same_org_64?(_a, _b), do: false
 
   defp mask_ipv6(addr, 128), do: addr
 

@@ -366,6 +366,57 @@ defmodule Sixnet.Import.GentilityTest do
       assert network(there.closed).closed_at
     end
 
+    test "reads an organization's /64 as the first /80 inside it, and its slot with it", ctx do
+      %{tenant: tenant} = ctx
+
+      # Gentility's own layout, which the source made here does not have: every
+      # organization a whole /64, numbered from 1.
+      GentilitySource.query!("""
+      WITH ranked AS (SELECT index, row_number() OVER (ORDER BY index) AS rank FROM overlay_prefixes)
+      UPDATE overlay_prefixes SET index = ranked.rank
+      FROM ranked WHERE overlay_prefixes.index = ranked.index
+      """)
+
+      GentilitySource.query!("""
+      UPDATE organizations
+      SET overlay_prefix = set_masklen(('fd06:6e7:0:' || to_hex(overlay_prefixes.index) || '::')::inet, 64)
+      FROM overlay_prefixes WHERE overlay_prefixes.organization_id = organizations.id
+      """)
+
+      %{rows: held} =
+        GentilitySource.query!(
+          "SELECT index, organization_id FROM overlay_prefixes WHERE organization_id IS NOT NULL"
+        )
+
+      assert length(held) > 1
+      import!(tenant)
+
+      for [old, id] <- held do
+        id = Ecto.UUID.load!(id)
+        here = %Postgrex.INET{address: {0xFD06, 0x06E7, 0, old, 0, 0, 0, 0}, netmask: 80}
+
+        assert network(id).overlay_prefix == here
+        assert Prefix.index_of(here) == {:ok, old * 0x10000}
+
+        assert %{rows: [[^id]]} =
+                 Repo.query!(
+                   "SELECT organization_id::text FROM overlay_prefixes WHERE index = $1",
+                   [old * 0x10000]
+                 )
+      end
+
+      # No slot is left numbered the old way, and the next organization is
+      # given the /80 after the last one's, in the same /64.
+      assert %{rows: [[0]]} =
+               Repo.query!("SELECT count(*) FROM overlay_prefixes WHERE index < 65536")
+
+      %{rows: [[highest]]} = Repo.query!("SELECT max(index) FROM overlay_prefixes")
+      assert rem(highest, 0x10000) == 0
+
+      {:ok, next} = Prefix.ensure(Sixnet.AccountsFixtures.organization_fixture())
+      assert Prefix.index_of(next) == {:ok, highest + 1}
+    end
+
     test "gives every node one claim, which its ledger says too", ctx do
       %{tenant: tenant, there: there} = ctx
       import!(tenant)

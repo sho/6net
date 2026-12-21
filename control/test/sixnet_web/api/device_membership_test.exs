@@ -83,7 +83,15 @@ defmodule SixnetWeb.Api.DeviceMembershipTest do
 
   defp prefix(ctx, network) do
     %{"prefix" => prefix} = call!(ctx.credential, :get, "/networks/#{network}", 200)
-    String.trim_trailing(prefix, "::/64") <> ":"
+    written_before(prefix)
+  end
+
+  # What every address in an organization's /80 starts with, as it is written.
+  # Organizations share a /64, so the first one of a /64, whose fifth hextet is
+  # zero, is told from the others by the `::` that zero is written as.
+  defp written_before(prefix) do
+    start = String.trim_trailing(prefix, "::/80")
+    if length(String.split(start, ":")) == 5, do: start <> ":", else: start <> "::"
   end
 
   # The membership, the grant, the API and the documents the head enforces all

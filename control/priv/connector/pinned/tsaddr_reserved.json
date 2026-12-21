@@ -1,6 +1,6 @@
 {
   "genscale_version": "v1.101.0-pre.6net.8",
-  "org_prefix_bits": 64,
+  "org_prefix_bits": 80,
   "reserved": [
     {
       "index": 0,

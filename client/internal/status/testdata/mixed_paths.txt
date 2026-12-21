@@ -13,8 +13,8 @@ peer paths
   fd06:6e7:0:1::f  unknown
 
 organizations
-  acme     fd06:6e7:0:1::a/64  n1
-  widgets  fd06:6e7:0:2::a/64  n1
+  acme     fd06:6e7:0:1::a/80  n1
+  widgets  fd06:6e7:0:2::a/80  n1
 
 services
   egress  :8443  approved  acme

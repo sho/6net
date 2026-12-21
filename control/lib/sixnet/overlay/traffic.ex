@@ -58,7 +58,7 @@ defmodule Sixnet.Overlay.Traffic do
         }
 
   @doc """
-  Files one node's batch: each peer row under the organization whose /64
+  Files one node's batch: each peer row under the organization whose /80
   holds the peer, where the node holds a grant (A1) and the peer is a node
   with a grant there, deduped against that organization's ring (A2). The seconds the batch covers go to
   `Sixnet.Overlay.Traffic.Coverage` once — coverage is the node's, not an
@@ -368,12 +368,12 @@ defmodule Sixnet.Overlay.Traffic do
       )
     end)
 
-    # A warning, not info: a peer outside every organization's /64 means a
+    # A warning, not info: a peer outside every organization's /80 means a
     # connector and this deploy disagree about the address space.
     if split.unplaced > 0 do
       Logger.warning(
         "traffic: node #{reporter.id} named #{split.unplaced} peer(s) outside every " <>
-          "organization's /64; not stored"
+          "organization's /80; not stored"
       )
     end
 

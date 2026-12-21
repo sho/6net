@@ -3,7 +3,7 @@ defmodule Sixnet.Overlay.Network do
   One network: a client's organisation, as 6net knows it.
 
   The client chooses the id, so it can use its own organisation id and never
-  keep a mapping. 6net adds the address prefix, a `/64` that every node in
+  keep a mapping. 6net adds the address prefix, a `/80` that every node in
   the network draws its address from.
   """
 

@@ -234,7 +234,7 @@ defmodule SixnetWeb.OverlayRouter do
 
   # Per-peer bytes, second by second, from a node's sampler (6net traffic
   # design). `Sixnet.Overlay.Traffic` files each peer row under the
-  # organization whose /64 holds the peer, and only where this node holds a
+  # organization whose /80 holds the peer, and only where this node holds a
   # grant (A1); a row it may not file is counted and logged, never refused.
   # Lenient: a field this deploy does not know is named in the log and read
   # past. The answer says how soon to send again — 2 s while somebody watches
