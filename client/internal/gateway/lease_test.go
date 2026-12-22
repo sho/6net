@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -866,5 +867,127 @@ func TestServicesRefusesAServiceNotInLeasable(t *testing.T) {
 	_, err = directory.Lookup(leasedService)
 	if !errors.Is(err, ErrUnknownService) {
 		t.Fatalf("Lookup of a service not in leasable = %v, want %v", err, ErrUnknownService)
+	}
+}
+
+// throughLease asks for a lease and connects to it, which is what starts the
+// onward dial.
+func throughLease(t *testing.T, lease *Lease) net.Conn {
+	t.Helper()
+
+	answer := granted(t, askForLease(t, leaseAPI(t, lease), leasedService))
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), time.Second)
+	if err != nil {
+		t.Fatalf("dialling the lease: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	return conn
+}
+
+// unanswered is a dial the far end never answers: it ends when its context
+// does, with that context's error, as the netstack's own dial does.
+func unanswered(ctx context.Context) (net.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A source port the far end still holds in TIME-WAIT is a SYN that is never
+// answered. The next attempt is a new connection from a new port, and it is
+// the one the caller's bytes go over.
+func TestLeaseDialsAgainWhenAnAttemptGoesUnanswered(t *testing.T) {
+	upstream := echoServer(t)
+
+	var attempts atomic.Int32
+	log := &leaseLog{}
+	lease := NewLease([][]byte{testSecret}, reachable(), func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+		if attempts.Add(1) == 1 {
+			return unanswered(ctx)
+		}
+		return net.DialTimeout("tcp", upstream, time.Second)
+	}, log.logf)
+	lease.DialAttempt = 50 * time.Millisecond
+
+	conn := throughLease(t, lease)
+	if _, err := conn.Write([]byte("written once")); err != nil {
+		t.Fatalf("writing through the lease: %v", err)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	read := make([]byte, len("written once"))
+	if _, err := io.ReadFull(conn, read); err != nil {
+		t.Fatalf("reading back through the lease: %v", err)
+	}
+	if string(read) != "written once" {
+		t.Errorf("the lease carried %q", read)
+	}
+
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("the lease dialled %d times, want 2", got)
+	}
+	if !strings.Contains(log.String(), "was dialled on attempt 2") {
+		t.Errorf("the second attempt left no line in the log:\n%s", log)
+	}
+}
+
+// A refusal is an answer, and it is given once.
+func TestLeaseDoesNotDialAgainAfterARefusal(t *testing.T) {
+	var attempts atomic.Int32
+	log := &leaseLog{}
+	lease := NewLease([][]byte{testSecret}, reachable(), func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		attempts.Add(1)
+		return nil, errors.New("connection was refused")
+	}, log.logf)
+	lease.DialAttempt = 50 * time.Millisecond
+
+	conn := throughLease(t, lease)
+
+	// The gateway closes the caller's socket when the dial fails.
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the lease answered over a connection that was refused")
+	}
+
+	// Long enough for three more attempts, had it been trying again.
+	time.Sleep(200 * time.Millisecond)
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("the lease dialled %d times after a refusal, want 1", got)
+	}
+	if !strings.Contains(log.String(), "could not be dialled in 1 attempt(s)") {
+		t.Errorf("the refusal left no line in the log:\n%s", log)
+	}
+}
+
+// A far end that answers nothing at all is given up on at the budget, and not
+// at one attempt past it.
+func TestLeaseStopsDiallingAtItsBudget(t *testing.T) {
+	var attempts atomic.Int32
+	log := &leaseLog{}
+	lease := NewLease([][]byte{testSecret}, reachable(), func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+		attempts.Add(1)
+		return unanswered(ctx)
+	}, log.logf)
+	lease.DialAttempt = 50 * time.Millisecond
+	lease.DialTimeout = 220 * time.Millisecond
+
+	conn := throughLease(t, lease)
+	began := time.Now()
+
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the lease answered over a connection that never opened")
+	}
+
+	if spent := time.Since(began); spent > time.Second {
+		t.Errorf("the lease went on dialling for %s past a 220ms budget", spent)
+	}
+	// 220ms of 50ms attempts: four whole ones and the part of a fifth the
+	// budget cuts short.
+	if got := attempts.Load(); got < 4 || got > 5 {
+		t.Errorf("the lease dialled %d times inside its budget, want 4 or 5", got)
+	}
+	if !strings.Contains(log.String(), "could not be dialled in") {
+		t.Errorf("giving up left no line in the log:\n%s", log)
 	}
 }
