@@ -23,6 +23,22 @@ Needs Elixir 1.20, Erlang/OTP 29 and PostgreSQL 18.
 The image runs `bin/server`. Run `bin/migrate` once before each new version
 starts; it is safe to run again.
 
+### Moving a deployment to a `/80` per organization
+
+Migration `20261222000100` turns each organization's `/64` into the first
+`/80` of it. Two things about that one release:
+
+* **Stop the old version before migrating.** The old code cannot read the
+  migrated tables: it answers every node 403 `unknown_peer`, and a node told
+  that stops. With the service stopped, nodes get 502 and retry, and they are
+  back within seconds of the new version starting. Stop, `bin/migrate`,
+  start.
+* **Update every node first.** This version refuses `node_capver` 1 with 426,
+  and a refused node stops until its binary is replaced. Clients from
+  `client/v0.3.0` speak 2 and also work against the old version, so update
+  the gateway and every node, then deploy this. A node that was missed
+  recovers when its binary is replaced; it does not enrol again.
+
 The database is PostgreSQL 18. The migrations create the `btree_gist`
 extension, so the role that migrates must be allowed to. A pool of 5
 connections is the default (`POOL_SIZE`).
