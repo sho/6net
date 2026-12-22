@@ -96,11 +96,32 @@ const (
 	// descriptors.
 	leaseSlots = 64
 
-	// leaseDialTimeout bounds the onward dial onto the overlay. The netstack
-	// answers or it does not; an org whose packet filter drops the SYN is an
-	// eight-second timeout, and this is a little above it so the refusal that
-	// arrives is the real one.
+	// leaseDialTimeout bounds the onward dial onto the overlay, every attempt
+	// of it together. The netstack answers or it does not; an org whose packet
+	// filter drops the SYN is an eight-second timeout, and this is a little
+	// above it so the refusal that arrives is the real one.
 	leaseDialTimeout = 10 * time.Second
+
+	// leaseDialAttempt is how long one attempt at the onward dial waits for an
+	// answer before the next one starts from a new source port.
+	//
+	// The source address is pinned and the destination is one address and one
+	// port, so the source port is all that tells two connections apart. The
+	// netstack picks it at random, and avoids only the ports it still holds
+	// itself. When the far end closed a connection first, the far end
+	// remembers that port for a minute (TIME-WAIT) and this end does not. A
+	// dial that picks it again inside the minute is a SYN the far end drops
+	// without a word, every retransmission of it too: a far end that takes
+	// inbound connections through a forwarder has no listening endpoint to
+	// hand a reopened connection to. Under a few hundred connections a minute
+	// to one service that is a dial in a hundred, each one the whole ten
+	// seconds.
+	//
+	// An answer on a live path is back in well under a second. A second and a
+	// half spans the first SYN and its one-second retransmission, so a lost
+	// packet is still recovered inside an attempt, and leaves room for six
+	// attempts in the budget.
+	leaseDialAttempt = 1500 * time.Millisecond
 )
 
 // The lease bearer's key derivation: `Plug.Crypto.KeyGenerator.generate/2`'s
@@ -282,6 +303,11 @@ type Lease struct {
 	// spend ten seconds proving that it expires.
 	TTL time.Duration
 
+	// DialTimeout is the whole budget for the onward dial and DialAttempt the
+	// wait for one attempt at it. Exported for the same reason as TTL.
+	DialTimeout time.Duration
+	DialAttempt time.Duration
+
 	secrets   [][]byte
 	directory Directory
 	dial      Dialer
@@ -306,8 +332,11 @@ func NewLease(secrets [][]byte, directory Directory, dial Dialer, logf func(stri
 	}
 
 	lease := &Lease{
-		Now:       time.Now,
-		TTL:       leaseTTL,
+		Now:         time.Now,
+		TTL:         leaseTTL,
+		DialTimeout: leaseDialTimeout,
+		DialAttempt: leaseDialAttempt,
+
 		secrets:   secrets,
 		directory: directory,
 		dial:      dial,
@@ -510,17 +539,56 @@ func (l *Lease) forward(ctx context.Context, client net.Conn, target Target) {
 	// Its own deadline, and not the process's: a dial either answers or is
 	// dropped by a packet filter, and inheriting a context that lives as long
 	// as the gateway would make the second case a goroutine that never ends.
-	dialCtx, cancel := context.WithTimeout(ctx, leaseDialTimeout)
+	dialCtx, cancel := context.WithTimeout(ctx, l.DialTimeout)
 	defer cancel()
 
-	upstream, err := l.dial(dialCtx, target.Source, target.Dest)
+	upstream, attempts, err := l.dialOnward(dialCtx, target)
 	if err != nil {
-		l.logf("gateway: a lease to %s in %s could not be dialled: %v", target.Dest, target.Org, err)
+		l.logf("gateway: a lease to %s in %s could not be dialled in %d attempt(s): %v", target.Dest, target.Org, attempts, err)
 		return
 	}
 	defer upstream.Close()
 
+	if attempts > 1 {
+		// Said out loud because it is the only trace of a source port the far
+		// end was still holding: the caller sees a slow connection and nothing
+		// else.
+		l.logf("gateway: a lease to %s in %s was dialled on attempt %d", target.Dest, target.Org, attempts)
+	}
+
 	pipe(client, upstream)
+}
+
+// dialOnward dials the target, and dials again when an attempt gets no answer.
+//
+// Each attempt is a new connection, so the netstack picks it a new source
+// port; leaseDialAttempt says why that matters. Nothing has been written to
+// the service when an attempt is given up — the client's bytes are copied only
+// once a connection is open — so a second attempt cannot repeat a request,
+// which is what makes this safe here and unsafe for the caller to do itself.
+//
+// **Only silence is tried again.** A refusal is an answer: the service is not
+// listening, or the organization's filter said no, and asking five more times
+// would turn a prompt no into a slow one. An attempt has gone unanswered when
+// its own deadline is what ended it and the whole budget is not yet spent.
+//
+// It answers how many attempts were made alongside the connection or the
+// error, for the log.
+func (l *Lease) dialOnward(ctx context.Context, target Target) (net.Conn, int, error) {
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, l.DialAttempt)
+		conn, err := l.dial(attemptCtx, target.Source, target.Dest)
+		unanswered := errors.Is(err, context.DeadlineExceeded) && attemptCtx.Err() != nil
+		cancel()
+
+		if err == nil {
+			return conn, attempt, nil
+		}
+
+		if !unanswered || ctx.Err() != nil {
+			return nil, attempt, err
+		}
+	}
 }
 
 // pipe copies both ways until both ends are done.
