@@ -708,7 +708,8 @@ defmodule Sixnet.Overlay.Services do
   kind}}}`, loudly and before anything is appended. `vmrunner` is admitted only
   where a tenant's own server advertises it in that tenant's network, where it
   waits for the tenant to approve it; the platform's runners get their doors
-  from configuration. Refused loudly rather than
+  from configuration, and a configured one that advertises the kind declares
+  nothing and is not refused. Refused loudly rather than
   filtered out, because a compromised case probing the boundary is a thing an
   operator must be able to see, and one refused kind refuses the whole batch:
   the heartbeat is a claim about the node, and a claim with a forbidden part is
@@ -809,12 +810,27 @@ defmodule Sixnet.Overlay.Services do
            }}
         end
 
-      case admitted do
-        [] -> {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
-        admitted -> {:cont, {:ok, acc ++ admitted}}
+      cond do
+        admitted != [] -> {:cont, {:ok, acc ++ admitted}}
+        configured_runner?(places, raw_kind) -> {:cont, {:ok, acc}}
+        true -> {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
       end
     end)
   end
+
+  # A runner host's connector says it has a runner wherever it runs. On one of
+  # the platform's own configured runners that is true and declares nothing:
+  # its door is `Sixnet.Overlay.RunnerDoorWorker`'s, from configuration. It
+  # is not refused, because a refusal would fail every heartbeat of a host that
+  # is doing what it was set up to do.
+  defp configured_runner?(places, "vmrunner") do
+    Enum.any?(places, fn {organization_id, node} ->
+      organization_id == Network.platform_id() and ComputerRunners.host_node?(node.id) and
+        platform_machine?(node)
+    end)
+  end
+
+  defp configured_runner?(_places, _kind), do: false
 
   # The advertised kind is a string off the wire; the vocabulary is closed and
   # spelled out rather than reached through `String.to_atom/1` on node input.

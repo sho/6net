@@ -3,8 +3,10 @@
 // pass through untouched.
 //
 // A runner host uses `serve --forward`, limited to Kinds. A Sites guest uses
-// `proxy --site-runtime`, with a fixed port and socket. Neither can declare a
-// service by heartbeat or choose what the server marks forwardable.
+// `proxy --site-runtime`, with a fixed port and socket. Neither chooses what
+// the server marks forwardable. A runner host says in its heartbeat that it
+// has a runner (RunnerPort), which declares the service and no more: a person
+// approves it before the server marks it. A Sites guest declares nothing.
 //
 // The rule: the forward is bound only while the current document carries
 // exactly one approved, marked entry of the kind; otherwise nothing is bound,
@@ -40,7 +42,16 @@ import (
 
 // Kinds is every service kind accepted by `serve --forward`. It is a positive
 // list: a kind the server marks but that is not here is still refused.
-var Kinds = []string{"vmrunner"}
+var Kinds = []string{KindRunner}
+
+const (
+	// KindRunner is the service kind of a machine that runs computers.
+	KindRunner = "vmrunner"
+
+	// RunnerPort is the overlay port a runner host advertises its runner on.
+	// The server's own configured runners are declared on the same port.
+	RunnerPort = 7470
+)
 
 // DialTimeout bounds the dial to the socket. A runner that is down answers at
 // once; one that does not answer within this is treated as down too.

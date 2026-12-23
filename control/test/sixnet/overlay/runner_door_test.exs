@@ -392,10 +392,8 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
     assert Enum.sort(Map.keys(door)) == ~w(address id kind org port state)
   end
 
-  test "a beat naming the kind is refused kind_refused, from a configured runner's node too",
+  test "a beat naming the kind is refused kind_refused from a node no runner is configured on",
        ctx do
-    configure([ctx.runner.id])
-
     conn = beat(ctx.runner_beat, %{version: "0.1.0", services: [%{kind: "vmrunner", port: 7470}]})
 
     assert conn.status == 422
@@ -403,6 +401,15 @@ defmodule Sixnet.Overlay.RunnerDoorTest do
     assert %{"error" => "kind_refused", "detail" => %{"kind" => "vmrunner"}} =
              Jason.decode!(conn.resp_body)
 
+    assert doors(ctx.runner) == []
+  end
+
+  test "a configured runner's beat naming the kind is taken and declares nothing", ctx do
+    configure([ctx.runner.id])
+
+    conn = beat(ctx.runner_beat, %{version: "0.1.0", services: [%{kind: "vmrunner", port: 7470}]})
+
+    assert conn.status == 204
     assert doors(ctx.runner) == []
   end
 

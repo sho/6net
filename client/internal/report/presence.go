@@ -77,8 +77,8 @@ type Status struct {
 // **The parser is all-or-nothing**: one entry it will not accept and the whole
 // heartbeat is refused, so a node that advertised a kind it is not allowed to
 // declare would stop being seen at all — every thirty seconds, silently. A node
-// therefore advertises only kinds it is permitted to declare for itself, which
-// today is `egress`.
+// therefore advertises only kinds it is permitted to declare for itself:
+// `egress`, and `vmrunner` on a host that forwards a runner.
 //
 // Declaring is not being approved. The mothership records a declared service; a
 // person approves it; the approval comes back in a config document, and that
