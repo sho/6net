@@ -130,7 +130,7 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
       NodeClaim
       |> Repo.all()
       |> Enum.filter(&(&1.node_id == node.id))
-      |> Enum.sort_by(& &1.claimed_at)
+      |> Enum.sort_by(& &1.claimed_at, DateTime)
       |> Enum.map(&Map.drop(&1, [:__meta__, :inserted_at, :updated_at]))
     end
 
