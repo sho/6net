@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/tsnet"
 	"tailscale.com/wgengine/netstack"
 )
@@ -66,4 +69,42 @@ func netstackImpl(srv *tsnet.Server) (*netstack.Impl, error) {
 	}
 
 	return impl, nil
+}
+
+// timeWaitHold is how long this node's netstack remembers a connection it
+// closed first, in place of the library's sixty seconds.
+//
+// TIME-WAIT keeps a closed connection's addresses and ports so that a late
+// packet from it is not taken for part of a new one. A kernel also lets a new
+// SYN reopen the pair early. This netstack cannot: it takes inbound
+// connections through a forwarder, so there is no listening endpoint for the
+// reopened connection to be handed to, and the SYN is dropped without a reply
+// until the hold runs out. A peer that pins its source address, as every dial
+// in this package does, has only the source port to vary, and one that picks a
+// port this node closed in the last minute waits out its whole dial for
+// nothing. At a few hundred connections a minute to one service that was a
+// dial in a hundred.
+//
+// A second is the dialler's own retransmission interval, so a SYN that meets
+// a held pair is answered on its second try. It is still many times the
+// round trip of any path an overlay connection runs on, which is what the
+// hold exists to outlast.
+const timeWaitHold = time.Second
+
+// shortenTimeWait sets timeWaitHold on the server's netstack.
+//
+// Userspace mode only, which is the only mode that reaches New: in interface
+// mode the connections are the kernel's and so is their TIME-WAIT.
+func shortenTimeWait(srv *tsnet.Server) error {
+	impl, err := netstackImpl(srv)
+	if err != nil {
+		return err
+	}
+
+	hold := tcpip.TCPTimeWaitTimeoutOption(timeWaitHold)
+	if err := impl.SetTransportProtocolOption(tcp.ProtocolNumber, &hold); err != nil {
+		return fmt.Errorf("tsnode: setting the netstack's TIME-WAIT to %s: %s", timeWaitHold, err)
+	}
+
+	return nil
 }

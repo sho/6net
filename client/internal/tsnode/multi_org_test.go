@@ -8,10 +8,15 @@ import (
 	"net"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/envknob"
 	"tailscale.com/net/netns"
@@ -51,11 +56,13 @@ func TestMultiOrgConnections(t *testing.T) {
 		{addr(t, "fd06:6e7:0:2::2")},
 	}
 	nodes := make([]*Node, 3)
+	servers := make([]*tsnet.Server, 3)
 	records := make([]*tailcfg.Node, 3)
 	for i := range nodes {
 		srv := &tsnet.Server{Dir: t.TempDir(), Hostname: fmt.Sprintf("multi-org-%d", i),
 			ControlURL: control.HTTPTestServer.URL, AuthKey: "test", Logf: t.Logf}
 		t.Cleanup(func() { srv.Close() })
+		servers[i] = srv
 		st, err := srv.Up(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -233,6 +240,49 @@ func TestMultiOrgConnections(t *testing.T) {
 			check(t, 0, addresses[org+1][0], addresses[0][org])
 		})
 	}
+	// The listeners above answer and close first, so the far end is the one
+	// left holding the connection in TIME-WAIT. A second connection from the
+	// same source port must open once timeWaitHold has passed: with the
+	// library's sixty seconds its SYN is dropped until the minute is up.
+	t.Run("reused_source_port", func(t *testing.T) {
+		ipstack := netstackOf(t, servers[0])
+		local := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(addresses[0][0].AsSlice()), Port: 40123}
+		remote := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(addresses[1][0].AsSlice()), Port: 8080}
+		connect := func() error {
+			dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			conn, err := gonet.DialTCPWithBind(dialCtx, ipstack, local, remote, ipv6.ProtocolNumber)
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_, err = io.ReadAll(conn)
+			return err
+		}
+		if err := connect(); err != nil {
+			t.Fatalf("the first connection from port %d: %v", local.Port, err)
+		}
+		time.Sleep(timeWaitHold + 500*time.Millisecond)
+		if err := connect(); err != nil {
+			t.Fatalf("a second connection from port %d, %s after the first closed: %v", local.Port, timeWaitHold+500*time.Millisecond, err)
+		}
+	})
+}
+
+// netstackOf reaches the gvisor stack under a server's netstack, which the
+// library does not export, so a test can choose a connection's source port.
+func netstackOf(t *testing.T, srv *tsnet.Server) *stack.Stack {
+	t.Helper()
+	impl, err := netstackImpl(srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := reflect.ValueOf(impl).Elem().FieldByName("ipstack")
+	if !field.IsValid() || field.Kind() != reflect.Pointer {
+		t.Fatal("netstack.Impl has no ipstack pointer: the pinned library has moved")
+	}
+	return (*stack.Stack)(field.UnsafePointer())
 }
 
 // Keep the test's relay local; no public DERP or external credentials.

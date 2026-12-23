@@ -82,6 +82,10 @@ func New(srv *tsnet.Server) (*Node, error) {
 		return nil, err
 	}
 
+	if err := shortenTimeWait(srv); err != nil {
+		return nil, err
+	}
+
 	return &Node{
 		listen: srv.Listen,
 		dial: func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error) {
