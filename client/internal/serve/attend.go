@@ -263,8 +263,14 @@ func forwarding(opts Options, a Attendance, logf func(string, ...any)) *forward.
 }
 
 // offers is what this node advertises on every heartbeat: the egress relay, on
-// a server, and nothing at all on a person's machine or on a node that
-// forwards — whose one service the server declares, and a heartbeat cannot.
+// a server; the runner, on a host that forwards one; and nothing at all on a
+// person's machine.
+//
+// A runner host advertises that it has a runner, and a person approves it.
+// Until it is approved the server marks nothing forwardable and the forward
+// binds nothing, so the advertisement alone opens no path. Without it a new
+// host, or one that enrolled again, had no service for anyone to approve.
+// A node that forwards runs no relay and offers none.
 //
 // The mothership's presence parser is all-or-nothing — one kind it will not
 // accept and every heartbeat is refused — so nothing else goes in here, and
@@ -272,7 +278,10 @@ func forwarding(opts Options, a Attendance, logf func(string, ...any)) *forward.
 // relay, and a user node may not declare one, so offering it got every one of
 // its heartbeats answered 422.
 func offers(opts Options) []report.Service {
-	if opts.Interface || opts.EgressPort == 0 || opts.Forward != (forward.Spec{}) {
+	switch {
+	case opts.Forward.Kind == forward.KindRunner:
+		return []report.Service{{Kind: forward.KindRunner, Port: forward.RunnerPort}}
+	case opts.Interface || opts.EgressPort == 0 || opts.Forward != (forward.Spec{}):
 		return nil
 	}
 	return []report.Service{{Kind: "egress", Port: opts.EgressPort}}

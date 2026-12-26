@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -300,12 +301,22 @@ func TestOffersNothingFromAPersonsMachineAndTheRelayFromAServer(t *testing.T) {
 	}
 }
 
-// A node that forwards offers nothing: its one service is the server's to
-// declare, and with no egress offered no egress is declared and no relay runs.
-func TestOffersNothingFromANodeThatForwards(t *testing.T) {
+// A runner host advertises its runner and no egress: with none offered no
+// egress is declared and no relay runs.
+func TestOffersTheRunnerFromAHostThatForwardsOne(t *testing.T) {
 	forwarding := offers(Options{EgressPort: DefaultEgressPort, Forward: forward.Spec{Kind: "vmrunner", Socket: "/run/vmrunner/door.sock"}})
-	if len(forwarding) != 0 {
-		t.Fatalf("a forwarding node offers %+v, want nothing", forwarding)
+	want := []report.Service{{Kind: "vmrunner", Port: 7470}}
+	if !slices.Equal(forwarding, want) {
+		t.Fatalf("a runner host offers %+v, want %+v", forwarding, want)
+	}
+}
+
+// A Sites guest's service is the server's alone to declare: no owner may
+// advertise it, and one refused kind refuses the whole heartbeat.
+func TestOffersNothingFromASitesGuest(t *testing.T) {
+	guest := offers(Options{EgressPort: DefaultEgressPort, Forward: forward.SiteRuntime()})
+	if len(guest) != 0 {
+		t.Fatalf("a Sites guest offers %+v, want nothing", guest)
 	}
 }
 
