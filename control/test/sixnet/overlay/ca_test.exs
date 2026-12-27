@@ -7,9 +7,9 @@ defmodule Sixnet.Overlay.CATest do
   life and the key usage a ten-year internal root should have, and the private
   key behind it is never anywhere a person or a log can read it.
 
-  One more, at the end: a root the clock has passed is refused rather than
-  served, because there is no rotation yet and issuing under a dead root would
-  hand the gateway leaves every node rejects.
+  One more, at the end: nothing is signed with a root the clock has passed,
+  because issuing under a dead root would hand the gateway leaves every node
+  rejects. Replacing a root is `Sixnet.Overlay.CARotationTest`'s.
   """
 
   use Sixnet.DataCase, async: true
@@ -20,10 +20,6 @@ defmodule Sixnet.Overlay.CATest do
 
   alias Sixnet.Overlay.CA
   alias Sixnet.Overlay.CAKey
-
-  # Stands in for the private key of a root no test signs anything with, and is
-  # what the expiry refusal is checked NOT to be carrying.
-  @sentinel_key "sentinel: this string is not a key and must never be in a message"
 
   Record.defrecordp(
     :otp_certificate,
@@ -59,10 +55,11 @@ defmodule Sixnet.Overlay.CATest do
       assert Repo.aggregate(CAKey, :count) == 1
     end
 
-    test "the root is labelled, live, and dated the way the row says" do
+    test "the root is labelled, issuing, and dated the way the row says" do
       assert {:ok, root} = CA.ensure_root()
 
       assert root.label == "root"
+      assert root.state == :issuing
       assert root.retired_at == nil
       assert DateTime.compare(root.not_after, root.not_before) == :gt
     end
@@ -159,9 +156,9 @@ defmodule Sixnet.Overlay.CATest do
     end
   end
 
-  describe "root_pem/0" do
+  describe "trust_pem/0" do
     test "returns the certificate and never the key" do
-      pem = CA.root_pem()
+      pem = CA.trust_pem()
 
       assert pem =~ "BEGIN CERTIFICATE"
       refute pem =~ "PRIVATE KEY"
@@ -170,55 +167,79 @@ defmodule Sixnet.Overlay.CATest do
     test "mints the root when there is none, so a first render cannot pin nothing" do
       assert Repo.aggregate(CAKey, :count) == 0
 
-      assert CA.root_pem() =~ "BEGIN CERTIFICATE"
+      assert CA.trust_pem() =~ "BEGIN CERTIFICATE"
       assert Repo.aggregate(CAKey, :count) == 1
     end
 
-    test "is the same bytes as the row ensure_root/0 answers with" do
+    test "with one root, is the same bytes as the row ensure_root/0 answers with" do
       assert {:ok, root} = CA.ensure_root()
 
-      assert CA.root_pem() == root.certificate_pem
+      assert CA.trust_pem() == root.certificate_pem
     end
   end
 
-  describe "a root past its not_after" do
-    test "is refused rather than served, and nothing is minted behind it" do
+  describe "a table with rows and no issuing root" do
+    test "is refused, and no root is minted behind it" do
+      {:ok, root} = CA.ensure_root()
+
+      # Nothing writes this. It is what a restore of half a table would be.
+      Repo.update_all(CAKey,
+        set: [state: :retired, retired_at: DateTime.utc_now(), encrypted_private_key: nil]
+      )
+
+      assert CA.ensure_root() == {:error, :no_issuing_root}
+      assert_raise RuntimeError, ~r/could not read or mint/, fn -> CA.trust_pem() end
+      assert Repo.all(from(key in CAKey, select: key.id)) == [root.id]
+    end
+  end
+
+  describe "an issuing root past its not_after" do
+    test "signs nothing, and nothing is minted behind it" do
       expired_root()
 
-      assert_raise RuntimeError, ~r/expired/, fn -> CA.ensure_root() end
-      assert_raise RuntimeError, ~r/expired/, fn -> CA.root_pem() end
+      assert_raise RuntimeError, ~r/expired/, fn -> issue() end
 
-      # A second root would collide with the partial unique index anyway. The
-      # point is that this refuses loudly instead of trying.
       assert Repo.aggregate(CAKey, :count) == 1
     end
 
-    test "the refusal says when it expired and carries no key material" do
+    test "is still what a node is told to trust, so a render does not fail on the day" do
       root = expired_root()
 
-      message = assert_raise(RuntimeError, fn -> CA.root_pem() end).message
+      assert CA.trust_pem() == root.certificate_pem
+    end
+
+    test "the refusal says when it expired, what to run, and carries no key material" do
+      root = expired_root()
+
+      message = assert_raise(RuntimeError, fn -> issue() end).message
 
       assert message =~ DateTime.to_iso8601(root.not_after)
-      assert message =~ "not implemented"
-      refute message =~ @sentinel_key
+      assert message =~ "ca_stage"
       refute message =~ "PRIVATE KEY"
+      refute message =~ decrypted_key(root)
     end
   end
 
-  # A root the clock has passed. The certificate and key are placeholders: no
-  # code path reaches them, because refusing happens on the row's dates.
+  defp issue do
+    CA.issue_gateway_cert(hostname: "sixnet.internal", addresses: ["fd06:6e7::1"])
+  end
+
+  # A root the clock has passed. The refusal is decided on the row's dates, so
+  # moving those is enough, and the certificate stays one that can be read.
   defp expired_root do
+    {:ok, root} = CA.ensure_root()
     now = DateTime.utc_now()
 
-    %CAKey{}
-    |> CAKey.changeset(%{
-      label: "root",
-      certificate_pem: "-----BEGIN CERTIFICATE-----\nplaceholder\n-----END CERTIFICATE-----\n",
-      encrypted_private_key: @sentinel_key,
-      not_before: DateTime.add(now, -3650, :day),
-      not_after: DateTime.add(now, -1, :day)
-    })
-    |> Repo.insert!()
+    Repo.update_all(from(key in CAKey, where: key.id == ^root.id),
+      set: [not_before: DateTime.add(now, -3650, :day), not_after: DateTime.add(now, -1, :day)]
+    )
+
+    Repo.get!(CAKey, root.id)
+  end
+
+  # The base64 body of the root's key, which is what a message must not carry.
+  defp decrypted_key(%CAKey{encrypted_private_key: pem}) do
+    pem |> String.split("\n", trim: true) |> Enum.at(1)
   end
 
   defp der(pem) do

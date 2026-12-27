@@ -1957,12 +1957,18 @@ defmodule Sixnet.Overlay do
 
   @doc """
   `node_config/2`, waiting up to `timeout_ms` for an answer that is not the one
-  the node already has. See `Sixnet.Overlay.Config.await/3`.
+  the node already has. See `Sixnet.Overlay.Config.await/4`.
 
   What the node-facing `GET /overlay/self/config` calls: the node holds the
   request open and this is the end of it that decides when to answer.
+  `trust` is the poll's `trust` as it arrived: the roots the node says it
+  verifies the gateway against, or `nil` when it said nothing. `trust_from`
+  is its `trust_from`: the revision of the document it says those roots are
+  from (`Sixnet.Overlay.TrustReport`).
   """
-  defdelegate await_node_config(node, since, timeout_ms), to: Config, as: :await
+  defdelegate await_node_config(node, since, timeout_ms, trust \\ nil, trust_from \\ nil),
+    to: Config,
+    as: :await
 
   @doc """
   Mints an enrollment for a case runtime and issues its pre-auth key, in one
@@ -2649,13 +2655,17 @@ defmodule Sixnet.Overlay do
   defdelegate admit_internal_bearer(token), to: InternalToken, as: :verify
 
   @doc """
-  The internal CA's public root PEM. See `Sixnet.Overlay.CA.root_pem/0`.
+  The internal CA's roots a node is to trust, as PEM. See
+  `Sixnet.Overlay.CA.trust_pem/0`.
 
-  A public certificate, not a secret: a joining node is handed it in its join
-  material so the connector's first exchange can verify the gateway's TLS.
+  Public certificates, not a secret: a joining node is handed them in its join
+  material so the connector's first exchange can verify the gateway's TLS. One
+  certificate, and two while one root is replacing another — a node that joins
+  then has to trust whichever of them signs the gateway's certificate by the
+  time it connects.
   """
   @spec gateway_ca_pem() :: String.t()
-  defdelegate gateway_ca_pem, to: CA, as: :root_pem
+  defdelegate gateway_ca_pem, to: CA, as: :trust_pem
 
   @doc """
   A gateway TLS certificate for the platform's overlay hostname.

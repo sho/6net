@@ -257,7 +257,7 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       # The CA row, not a configured PEM: a node pins exactly what
       # `Sixnet.Overlay.CA` minted, and `root_pem/0` mints it on first ask
       # so the very first document carries it.
-      assert config["gateway"]["ca_pem"] == CA.root_pem()
+      assert config["gateway"]["ca_pem"] == CA.trust_pem()
       assert config["gateway"]["ca_pem"] =~ "BEGIN CERTIFICATE"
       assert config["egress"] == nil
     end

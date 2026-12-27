@@ -44,6 +44,7 @@ defmodule Sixnet.Overlay.Config do
   rather than one per revision.
   """
 
+  alias Sixnet.Overlay.TrustReport
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.Render.Store
@@ -84,10 +85,19 @@ defmodule Sixnet.Overlay.Config do
 
   The subscription is taken before the first read and given back on every path
   out — see "The long poll subscribes before it reads".
+
+  What the node says it trusts is noted on the way in
+  (`Sixnet.Overlay.TrustReport`), before it is answered, so it is about the
+  document the node had and never about the one this hands it. `trust` is the
+  poll's `trust` as it arrived, or `nil` for a poll that carried none, and
+  `trust_from` is its `trust_from`: the revision the node says those roots
+  are from. `since` says nothing about what a node trusts and is not kept.
   """
-  @spec await(Node.t(), non_neg_integer() | nil, non_neg_integer()) ::
+  @spec await(Node.t(), non_neg_integer() | nil, non_neg_integer(), term(), term()) ::
           {:ok, map()} | :unchanged | {:error, :not_rendered}
-  def await(%Node{id: node_id} = node, since, timeout_ms) when is_integer(timeout_ms) do
+  def await(%Node{id: node_id} = node, since, timeout_ms, trust \\ nil, trust_from \\ nil)
+      when is_integer(timeout_ms) do
+    :ok = TrustReport.record(node, TrustReport.parse(trust), TrustReport.parse_from(trust_from))
     :ok = Store.subscribe_config(node_id)
 
     answer = poll(node, since, System.monotonic_time(:millisecond) + timeout_ms)
