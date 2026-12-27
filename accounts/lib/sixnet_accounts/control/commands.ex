@@ -85,11 +85,51 @@ defmodule SixnetAccounts.Control.Commands do
     write(:close_network, org, nil, actor, %{}, opts)
   end
 
-  @doc "Revokes a device, in every network. `personal` is its owner's personal organisation."
+  @doc """
+  Lets go of a device, in every network: of the claim the account has on it,
+  and of no other. `personal` is its owner's personal organisation.
+
+  The command names the claim by the enrolment that made it, where the row
+  says which that was. A node is one device whoever has it, and by the time
+  the command is delivered it may be another account's: the control API then
+  finds this claim over already and leaves theirs alone. A row that does not
+  say has its claim read first (`steps/1`).
+  """
   @spec remove_device(Org.t(), Device.t(), actor(), opts()) :: Command.t()
   def remove_device(%Org{personal: true} = personal, %Device{} = device, actor, opts \\ []) do
-    body = %{"node_id" => device.node_id}
+    body =
+      if device.enrollment_id,
+        do: %{"node_id" => device.node_id, "enrollment_id" => device.enrollment_id},
+        else: %{"node_id" => device.node_id}
+
     write(:remove_device, personal, device.account_id, actor, body, opts)
+  end
+
+  @doc """
+  Whether a removal of this claim on the device is still on its way in its
+  owner's lane: one that names the same claim, or one that names none and
+  will let go of whichever the account has when it is delivered.
+  """
+  @spec removing_device?(Org.t(), Device.t()) :: boolean()
+  def removing_device?(%Org{id: lane}, %Device{node_id: node_id, enrollment_id: claim}) do
+    removals =
+      from(c in Command,
+        where: c.lane == ^lane and c.kind == :remove_device and c.state in @unfinished,
+        where: fragment("?->>'node_id'", c.body) == ^node_id
+      )
+
+    removals =
+      if claim,
+        do:
+          where(
+            removals,
+            [c],
+            is_nil(fragment("?->>'enrollment_id'", c.body)) or
+              fragment("?->>'enrollment_id'", c.body) == ^claim
+          ),
+        else: removals
+
+    Repo.exists?(removals)
   end
 
   @spec share_port(Org.t(), Share.t(), actor(), opts()) :: Command.t()
@@ -216,9 +256,36 @@ defmodule SixnetAccounts.Control.Commands do
     [fn _first -> step("closure", :closure, :put, path, %{}, named(org_id)) end]
   end
 
-  def steps(%Command{kind: :remove_device, org_id: org_id, body: %{"node_id" => node}}) do
+  # The claim the command names is taken back by its enrolment, which ends
+  # that claim and leaves a later one alone.
+  def steps(%Command{kind: :remove_device, body: %{"node_id" => node, "enrollment_id" => claim}})
+      when is_binary(claim) do
+    [fn _first -> release(claim, node) end]
+  end
+
+  # One that names none reads the account's claim first, in its personal
+  # network, where every device of a person's is and nobody else's. Not
+  # there, or not theirs: there is nothing of theirs to let go of. A control
+  # API that does not say which enrolment made the claim is asked for the
+  # node itself, as before it could say.
+  def steps(%Command{kind: :remove_device, org_id: org_id, account_id: owner, body: body}) do
+    %{"node_id" => node} = body
     path = "/networks/#{org_id}/nodes/#{node}"
-    [fn _first -> step("node", :removal, :delete, path, nil, named(node)) end]
+
+    [
+      fn _first -> step("find", :lookup, :get, path, nil, &(&1["node_id"] == node)) end,
+      fn
+        %{"owner" => %{"kind" => "user", "id" => ^owner}, "enrollment_id" => claim}
+        when is_binary(claim) ->
+          release(claim, node)
+
+        %{"owner" => %{"kind" => "user", "id" => ^owner}} ->
+          step("node", :removal, :delete, path, nil, named(node))
+
+        _not_theirs ->
+          nil
+      end
+    ]
   end
 
   def steps(%Command{kind: :share_port, org_id: org_id, body: body}) do
@@ -270,6 +337,11 @@ defmodule SixnetAccounts.Control.Commands do
 
   defp step(name, role, method, path, body, confirm),
     do: %{name: name, role: role, method: method, path: path, body: body, confirm: confirm}
+
+  defp release(claim, node) do
+    confirm = &(&1["id"] == claim and &1["node_id"] in [node, nil])
+    step("claim", :removal, :delete, "/enrollments/#{claim}", nil, confirm)
+  end
 
   defp named(id), do: &(&1["id"] == id)
 
@@ -325,10 +397,18 @@ defmodule SixnetAccounts.Control.Commands do
       not Repo.exists?(from(d in named, where: d.kind == :remove_person))
   end
 
-  # An event named it.
-  defp known?(%Command{kind: :remove_device, body: %{"node_id" => node}}) do
-    Repo.exists?(from(d in Device, where: d.node_id == ^node)) and
-      not removed_before?(:remove_device, "node_id", node)
+  # An event named it: the node, and the claim on it where the command names
+  # one.
+  defp known?(%Command{kind: :remove_device, body: %{"node_id" => node} = body}) do
+    case body["enrollment_id"] do
+      nil ->
+        Repo.exists?(from(d in Device, where: d.node_id == ^node)) and
+          not removed_before?(:remove_device, "node_id", node)
+
+      claim ->
+        Repo.exists?(from(d in Device, where: d.node_id == ^node and d.enrollment_id == ^claim)) and
+          not removed_before?(:remove_device, "enrollment_id", claim)
+    end
   end
 
   defp known?(%Command{kind: :unshare_port, body: %{"share_id" => share} = body}),

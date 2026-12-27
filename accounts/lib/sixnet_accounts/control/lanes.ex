@@ -367,12 +367,34 @@ defmodule SixnetAccounts.Control.Lanes do
   defp took_effect(%Command{kind: :remove_person, account_id: id}, _org, _body),
     do: Closing.finish(id)
 
-  defp took_effect(%Command{kind: :remove_device, body: %{"node_id" => node}}, _org, _body) do
+  # Only the claim that was let go of is marked: the account's row for the
+  # node, and that row only while it is still the claim the command named or
+  # the control API named for it. The node may be another account's by now,
+  # or this one's again by a later enrolment, and neither was removed. A row
+  # that names no claim is one written before claims were named, and is the
+  # account's only one.
+  defp took_effect(%Command{kind: :remove_device} = command, _org, answer) do
+    %Command{account_id: owner, body: %{"node_id" => node} = body} = command
     now = DateTime.utc_now()
 
-    Repo.update_all(from(d in Device, where: d.node_id == ^node and is_nil(d.removed_at)),
-      set: [removed_at: now, updated_at: now]
-    )
+    released =
+      case {body["enrollment_id"], answer} do
+        {claim, _answer} when is_binary(claim) -> claim
+        {nil, %{"id" => claim, "node_id" => ^node}} when is_binary(claim) -> claim
+        _none -> nil
+      end
+
+    theirs =
+      from(d in Device,
+        where: d.node_id == ^node and d.account_id == ^owner and is_nil(d.removed_at)
+      )
+
+    theirs =
+      if released,
+        do: where(theirs, [d], is_nil(d.enrollment_id) or d.enrollment_id == ^released),
+        else: where(theirs, [d], is_nil(d.enrollment_id))
+
+    Repo.update_all(theirs, set: [removed_at: now, updated_at: now])
   end
 
   defp took_effect(_command, _org, _body), do: :ok

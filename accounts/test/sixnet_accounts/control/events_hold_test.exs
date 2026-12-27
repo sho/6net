@@ -19,13 +19,16 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     flush_mail()
 
     # A CLI token ended an hour ago, with join material that works for two.
+    # The devices she had then have been set against the hold already
+    # (events_claims_test.exs), so what these tests see is the page.
     now = DateTime.utc_now()
 
     ada =
       ada
       |> Ecto.Changeset.change(
         enrolment_hold_from: DateTime.add(now, -3_600),
-        enrolment_hold_until: DateTime.add(now, 3_600)
+        enrolment_hold_until: DateTime.add(now, 3_600),
+        enrolment_hold_assessed_at: now
       )
       |> Repo.update!()
 
@@ -119,7 +122,15 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
 
     assert length(Repo.all(Device)) == 3
 
-    assert [%Command{kind: :remove_device, body: %{"node_id" => ^inside}}] =
+    # The removal names the claim, by the enrolment that made it.
+    claim = ControlStub.claim_of(inside)
+
+    assert [
+             %Command{
+               kind: :remove_device,
+               body: %{"node_id" => ^inside, "enrollment_id" => ^claim}
+             }
+           ] =
              Repo.all(from(c in Command, where: c.kind == :remove_device))
 
     mails =
@@ -140,7 +151,9 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     assert removed.text_body =~ "ended"
 
     ControlStub.answer_with(fn _call -> :ok end)
+    ControlStub.full_calls()
     assert Lanes.deliver(personal.id) == :done
+    assert ControlStub.calls() == [{"DELETE", "/enrollments/#{claim}"}]
     assert Repo.get!(Device, inside).removed_at
     refute Repo.get!(Device, before).removed_at
   end
@@ -239,28 +252,106 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     end
 
     # Our own removal marks the device while a list read a moment earlier may
-    # still name it. That is the device going, not one coming.
-    test "one she removed that is still listed, from before, stays removed", %{
+    # still name it. That is the device going, not one coming: it is the claim
+    # the row already is, however near the removal it was made.
+    test "one she removed that is still listed as the same claim stays removed", %{
       ada: ada,
       personal: personal,
       now: now
     } do
       removed_at = DateTime.add(now, -30)
-      going = device!(ada, name: "going.ada", removed_at: removed_at)
+      node = UUIDv7.generate()
+      claim = ControlStub.claim_of(node)
+
+      going =
+        device!(ada,
+          node_id: node,
+          name: "going.ada",
+          removed_at: removed_at,
+          enrollment_id: claim
+        )
 
       control(personal, [
         ControlStub.node(going.node_id, ada.id, "fd06::1", %{
           "name" => "going.ada",
-          "registered_at" => now |> DateTime.add(-7_200) |> DateTime.to_iso8601()
-        }),
-        # And one the control API gives no time for.
-        ControlStub.node(device!(ada, removed_at: removed_at).node_id, ada.id, "fd06::2")
+          # Two seconds before it was removed, by the control API's clock:
+          # nearer than its clock may be from ours.
+          "registered_at" => removed_at |> DateTime.add(-2) |> DateTime.to_iso8601()
+        })
       ])
 
       assert Events.poll(wait: 0) == :ok
       assert removed() == []
       refute_receive {:email, _mail}, 50
       assert Repo.get!(Device, going.node_id).removed_at == removed_at
+      # The row says which claim it is, so nothing had to be read again.
+      refute {"GET", "/networks/#{personal.id}/nodes/#{node}"} in ControlStub.calls()
+    end
+
+    test "one given to her again by another enrolment is new, though the row is hers", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      node = UUIDv7.generate()
+      device!(ada, node_id: node, name: "old.ada", enrollment_id: Ecto.UUID.generate())
+
+      control(personal, [
+        ControlStub.node(node, ada.id, "fd06::1", %{
+          "name" => "again.ada",
+          "registered_at" => now |> DateTime.add(-60) |> DateTime.to_iso8601()
+        })
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [node]
+      assert_receive {:email, %{subject: "again.ada was removed from 6net"}}
+      assert Repo.get!(Device, node).enrollment_id == ControlStub.claim_of(node)
+    end
+
+    # Written before claims were named. The claim listed was made in the
+    # hold, and every claim made in it was removed when the hold was set
+    # against her devices: this one has taken the place of the row's.
+    test "a live row that names no claim is not taken for one made in the hold", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      node = node_id_at(DateTime.add(now, -86_400))
+      device!(ada, node_id: node, name: "laptop.ada")
+      came = DateTime.add(now, -60)
+
+      control(personal, [
+        ControlStub.node(node, ada.id, "fd06::1", %{"registered_at" => DateTime.to_iso8601(came)})
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [node]
+      assert_receive {:email, %{subject: "laptop.ada was removed from 6net"}}
+    end
+
+    test "a live row that names no claim learns one made before the hold, and is not new", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      node = UUIDv7.generate()
+      device!(ada, node_id: node, name: "laptop.ada")
+      came = DateTime.add(now, -7_200)
+
+      control(personal, [
+        ControlStub.node(node, ada.id, "fd06::1", %{"registered_at" => DateTime.to_iso8601(came)})
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == []
+      refute_receive {:email, _mail}, 50
+
+      assert %Device{enrollment_id: claim, registered_at: at, removed_at: nil} =
+               Repo.get!(Device, node)
+
+      assert claim == ControlStub.claim_of(node)
+      assert DateTime.compare(at, came) == :eq
     end
   end
 

@@ -17,17 +17,27 @@ defmodule SixnetAccounts.Cli.Devices do
   network's node list when somebody asks, and left out if the control API
   does not answer.
 
-  ## When a device registered
+  ## A claim, and when it was made
 
-  The control API gives a node its id, a UUIDv7, in the transaction that
-  registers it, so the id's time is when it registered, by the control API's
-  own clock. `registered_at/1` reads it from the node the control API lists,
-  and prefers a `registered_at` the control API may add to it later.
+  A node is one device however many accounts and tenants have had it, so
+  what an account has is a claim on it. The control API says of each node it
+  lists which enrolment made our claim on it (`enrollment_id`) and when
+  (`registered_at`): `claim/1` reads both. The enrolment names the claim.
+  Two readings of a node are the same claim when they name the same
+  enrolment, and a removal takes that enrolment back, which ends that claim
+  and no later one (`SixnetAccounts.Control.Commands`).
 
-  That time is to the millisecond and by another host's clock, while the
-  times it is set against here are to the microsecond and by this one's. So
-  it is compared with `registered_since?/2` and `registered_within?/3`, which
-  cut both to the millisecond and allow five seconds either way.
+  The time is never taken from anywhere else. The time in a node's id is
+  when it first registered with anybody, which for a machine that was on
+  6net already is long before the account came to have it. A node whose
+  `registered_at` is missing or unreadable has no known time, and whatever
+  asks treats it as the worse case: a binding is refused, and a hold covers
+  it.
+
+  That time is by another host's clock, while the times it is set against
+  here are by this one's. So it is compared with `registered_since?/2` and
+  `registered_within?/3`, which cut both to the millisecond and allow five
+  seconds either way.
   """
 
   import Ecto.Query
@@ -45,6 +55,7 @@ defmodule SixnetAccounts.Cli.Devices do
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
+  alias SixnetAccounts.Orgs.Membership
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.Repo
 
@@ -86,6 +97,10 @@ defmodule SixnetAccounts.Cli.Devices do
         from(a in DeviceAddress,
           join: o in Org,
           on: o.id == a.org_id,
+          # Only where the account is a member now: an address is a fact about
+          # an organisation, and is its members' to read.
+          join: m in Membership,
+          on: m.org_id == o.id and m.account_id == ^id and is_nil(m.ended_at),
           where: a.node_id in ^ids and is_nil(o.closed_at),
           order_by: [desc: o.personal, asc: o.name, asc: o.id],
           select: {a.node_id, %{org_id: o.id, slug: o.slug, name: o.name, address: a.address}}
@@ -159,19 +174,48 @@ defmodule SixnetAccounts.Cli.Devices do
     end
   end
 
+  @typedoc "Our claim on a node, as the control API lists it. See the module's documentation."
+  @type claim :: %{enrollment_id: Ecto.UUID.t() | nil, registered_at: DateTime.t() | nil}
+
   @doc """
-  When a node registered, by the control API's clock: its `registered_at`,
-  or else the time in its id, which the control API makes as it registers it.
+  The claim a listed node is: the enrolment that made it and when, each nil
+  where the control API does not say or what it says cannot be read.
+  """
+  @spec claim(map()) :: claim()
+  def claim(%{} = node) do
+    %{
+      enrollment_id: uuid(node["enrollment_id"]),
+      registered_at:
+        case registered_at(node) do
+          {:ok, at} -> at
+          :error -> nil
+        end
+    }
+  end
+
+  defp uuid(value) do
+    case Ecto.UUID.cast(value) do
+      {:ok, id} -> id
+      :error -> nil
+    end
+  end
+
+  @doc """
+  When the account came to have a node, by the control API's clock: its
+  `registered_at`, and nothing else. `:error` when it does not say.
   """
   @spec registered_at(map()) :: {:ok, DateTime.t()} | :error
   def registered_at(%{"registered_at" => at}) when is_binary(at) do
     case DateTime.from_iso8601(at) do
-      {:ok, at, _offset} -> {:ok, at}
-      _other -> :error
+      # However many digits it was written with: it is kept to the microsecond.
+      {:ok, %DateTime{microsecond: {us, _digits}} = at, _offset} ->
+        {:ok, %{at | microsecond: {us, 6}}}
+
+      _other ->
+        :error
     end
   end
 
-  def registered_at(%{"node_id" => id}), do: uuid_time(id)
   def registered_at(_other), do: :error
 
   # How far the control API's clock may be from this one's.
@@ -201,15 +245,6 @@ defmodule SixnetAccounts.Cli.Devices do
 
   defp ms(at), do: DateTime.truncate(at, :millisecond)
 
-  @doc "The time in a UUIDv7, to the millisecond."
-  @spec uuid_time(term()) :: {:ok, DateTime.t()} | :error
-  def uuid_time(id) do
-    case Ecto.UUID.dump(id) do
-      {:ok, <<ms::48, 7::4, _rest::bits>>} -> {:ok, DateTime.from_unix!(ms, :millisecond)}
-      _other -> :error
-    end
-  end
-
   defp owner(%{"owner" => %{"kind" => "user", "id" => id}}), do: id
   defp owner(_node), do: nil
 
@@ -220,7 +255,8 @@ defmodule SixnetAccounts.Cli.Devices do
   node must be owned by the account, bound to no other live token, and have
   come to the account after this token's first enrolment began: registered
   with its key, or, for a machine that was on 6net already, attached with its
-  nonce. The control API's `registered_at` says when either happened.
+  nonce. The control API's `registered_at` says when either happened, and a
+  node it gives no time for is not bound (`:unknown`).
   """
   @spec bind(Account.t(), CliToken.t(), term()) ::
           {:ok, :bound | :already_bound}
@@ -367,9 +403,13 @@ defmodule SixnetAccounts.Cli.Devices do
             Tokens.end_token(token, DateTime.utc_now())
             {:ok, nil}
 
+          # Only the account's own row. The node may be another account's by
+          # now, and that row says nothing of what this account had.
           node_id ->
             device =
-              Repo.get(Device, node_id) || %Device{node_id: node_id, account_id: account_id}
+              Repo.one(
+                from(d in Device, where: d.node_id == ^node_id and d.account_id == ^account_id)
+              ) || %Device{node_id: node_id, account_id: account_id}
 
             revoke(account, device)
         end
@@ -391,16 +431,9 @@ defmodule SixnetAccounts.Cli.Devices do
     personal = Orgs.personal(account)
     now = DateTime.utc_now()
 
-    unfinished? =
-      Repo.exists?(
-        from(c in Command,
-          where: c.lane == ^personal.id and c.kind == :remove_device,
-          where: c.state in ^Command.unfinished(),
-          where: fragment("?->>'node_id'", c.body) == ^device.node_id
-        )
-      )
+    if not Commands.removing_device?(personal, device),
+      do: Commands.remove_device(personal, device, Commands.actor(account))
 
-    if not unfinished?, do: Commands.remove_device(personal, device, Commands.actor(account))
     Shares.withdraw_device(device.node_id, now)
 
     for token <-

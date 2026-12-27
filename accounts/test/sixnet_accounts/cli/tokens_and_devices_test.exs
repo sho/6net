@@ -232,10 +232,11 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       )
 
       node = ControlStub.node_id_at(started)
-      assert {:ok, at} = Devices.uuid_time(node)
+      listed = ControlStub.node(node, ada.id, "fd06::1")
+      assert {:ok, at} = Devices.registered_at(listed)
       assert DateTime.compare(at, started) == :lt
 
-      control_with([ControlStub.node(node, ada.id, "fd06::1")])
+      control_with([listed])
       assert {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
     end
 
@@ -247,6 +248,25 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       node = ControlStub.node_id_at(DateTime.add(DateTime.utc_now(), -3))
       control_with([ControlStub.node(node, ada.id, "fd06::1")])
       assert {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
+    end
+
+    # The time in a node's id is when it first joined anything, which says
+    # nothing of when this account came to have it.
+    test "a node the control API gives no time for is not bound", %{ada: ada, token: token} do
+      enrolled!(ada, token)
+
+      for said <- [%{"registered_at" => nil}, %{"registered_at" => "yesterday"}] do
+        node = UUIDv7.generate()
+        control_with([ControlStub.node(node, ada.id, "fd06::1", said)])
+        assert {:error, :unknown} = Devices.bind(ada, Repo.reload!(token), node)
+      end
+
+      # Nor one whose answer leaves the field out, as an older control API's does.
+      node = UUIDv7.generate()
+      listed = node |> ControlStub.node(ada.id, "fd06::1") |> Map.delete("registered_at")
+      control_with([listed])
+      assert {:error, :unknown} = Devices.bind(ada, Repo.reload!(token), node)
+      assert Repo.reload!(token).node_id == nil
     end
 
     test "a token that never enrolled cannot bind", %{ada: ada, token: token} do
@@ -287,7 +307,8 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       node = UUIDv7.generate()
       control_with([ControlStub.node(node, ada.id, "fd06::1")])
       {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
-      device!(ada, node_id: node)
+      claim = ControlStub.claim_of(node)
+      device!(ada, node_id: node, enrollment_id: claim)
 
       assert {:ok, lane} = Devices.remove_own(ada, Repo.reload!(token))
       assert lane == personal.id
@@ -297,9 +318,45 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       assert Repo.reload!(ada).enrolment_hold_until
 
       ControlStub.answer_with(fn _call -> :ok end)
+      ControlStub.full_calls()
       assert Lanes.deliver(lane) == :done
-      assert {"DELETE", "/networks/#{personal.id}/nodes/#{node}"} in ControlStub.calls()
+      # By the enrolment that made the claim, and by nothing that names the node.
+      assert ControlStub.calls() == [{"DELETE", "/enrollments/#{claim}"}]
       assert Repo.get!(Device, node).removed_at
+    end
+
+    # A machine is one node whoever has it. The token still names the node it
+    # was bound to, and the node is somebody else's now.
+    test "from a device that has since become another account's: theirs is left alone", %{
+      ada: ada,
+      text: text,
+      token: token
+    } do
+      personal = enrolled!(ada, token)
+      bob = account!("bob@example.com")
+      node = UUIDv7.generate()
+      token |> Ecto.Changeset.change(node_id: node) |> Repo.update!()
+      device!(bob, node_id: node, name: "laptop.bob")
+
+      assert {:ok, lane} = Devices.remove_own(ada, Repo.reload!(token))
+      assert lane == personal.id
+      refute live?(text)
+
+      # The removal is of what Ada had, and names nothing of Bob's.
+      assert [%Command{account_id: owner, body: body}] =
+               Repo.all(from(c in Command, where: c.kind == :remove_device))
+
+      assert owner == ada.id
+      assert body == %{"node_id" => node}
+
+      # Ada's personal network has no such node, so nothing is taken away.
+      control_with([])
+      ControlStub.full_calls()
+      assert Lanes.deliver(lane) == :done
+      assert ControlStub.calls() == [{"GET", "/networks/#{personal.id}/nodes/#{node}"}]
+
+      assert %Device{account_id: still, removed_at: nil} = Repo.get!(Device, node)
+      assert still == bob.id
     end
 
     test "from the web: only one's own, and the token bound to it ends", %{
@@ -371,16 +428,69 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
     assert [%{last_seen_at: nil}, %{last_seen_at: nil}] = Devices.list(ada)
   end
 
-  test "the time a node registered is in its id, unless the control API says" do
-    before = DateTime.utc_now() |> DateTime.truncate(:millisecond)
-    id = UUIDv7.generate()
-    assert {:ok, at} = Devices.registered_at(%{"node_id" => id})
-    assert DateTime.compare(at, before) != :lt
+  # An address is a fact about an organisation. A row left from when the node
+  # was in one the account is not in, or no longer in, is not the account's to
+  # read.
+  test "the device list has no address in an organisation the account is not a member of", %{
+    ada: ada,
+    token: token
+  } do
+    personal = enrolled!(ada, token)
+    laptop = device!(ada, name: "laptop.ada")
+    bob = account!("bob@example.com")
+    bobs = Orgs.personal(bob)
+    now = DateTime.utc_now()
 
-    assert {:ok, ~U[2026-12-17 10:00:00Z]} =
+    left =
+      Repo.insert!(%SixnetAccounts.Orgs.Org{
+        name: "Acme",
+        slug: "acme-#{System.unique_integer([:positive])}",
+        network_requested_at: now,
+        prefix: "fd06:6e7:0:9::/80"
+      })
+
+    membership!(left, ada, ended_at: now)
+
+    Repo.insert_all(
+      DeviceAddress,
+      for {org, address} <- [{personal, "fd06::1"}, {bobs, "fd06::b0b"}, {left, "fd06::1ef7"}] do
+        %{
+          node_id: laptop.node_id,
+          org_id: org.id,
+          address: address,
+          inserted_at: now,
+          updated_at: now
+        }
+      end
+    )
+
+    assert [%{addresses: [%{org_id: org_id, address: "fd06::1"}]}] =
+             Devices.list(ada, live: false)
+
+    assert org_id == personal.id
+  end
+
+  test "when an account came to have a node is what the control API says, and nothing else" do
+    id = UUIDv7.generate()
+
+    assert {:ok, ~U[2026-12-17 10:00:00.000000Z]} =
              Devices.registered_at(%{"node_id" => id, "registered_at" => "2026-12-17T10:00:00Z"})
 
-    assert :error = Devices.registered_at(%{"node_id" => Ecto.UUID.generate()})
+    # Never the time in the id, which is when the node first joined anything.
+    for said <- [%{}, %{"registered_at" => nil}, %{"registered_at" => "soon"}] do
+      assert :error = Devices.registered_at(Map.put(said, "node_id", id))
+    end
+
+    claim = Ecto.UUID.generate()
+
+    assert %{enrollment_id: ^claim, registered_at: ~U[2026-12-17 10:00:00.123000Z]} =
+             Devices.claim(%{
+               "enrollment_id" => claim,
+               "registered_at" => "2026-12-17T10:00:00.123Z"
+             })
+
+    assert %{enrollment_id: nil, registered_at: nil} =
+             Devices.claim(%{"node_id" => id, "enrollment_id" => "not one"})
   end
 
   test "a node's time and ours are compared to the millisecond, five seconds either way" do
