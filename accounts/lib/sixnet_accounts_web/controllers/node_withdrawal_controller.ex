@@ -35,9 +35,11 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
     credential of a length either can have: what the control plane says of
     one.
   - `429 rate_limited` with `Retry-After`, without asking, to a caller who has
-    asked ten times in ten minutes. The control plane counts withdrawals by
-    the address they come from, and every one passed on comes from this
-    service's. Its limit is thirty a minute, so one caller cannot use it up.
+    asked ten times in ten minutes. It is a count of every request, since
+    nothing here can tell a right credential from a wrong one. The control
+    plane counts only those whose credential failed, thirty a minute for the
+    address they come from, which for all of these is this service's; a
+    node with its credential is not counted there.
   - `503 revocation_unavailable` when the control plane did not answer, or
     answered with a redirect, with something that is not JSON, or at more
     length than any answer of its has. The same, with nothing sent, while the

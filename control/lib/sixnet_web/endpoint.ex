@@ -35,7 +35,7 @@ defmodule SixnetWeb.Endpoint do
   end
 
   plug Plug.RequestId
-  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint], log: {__MODULE__, :log_level, []}
 
   plug Plug.Parsers,
     parsers: [:urlencoded, :multipart, :json],
@@ -47,4 +47,18 @@ defmodule SixnetWeb.Endpoint do
   plug Plug.Head
   plug Plug.Session, @session_options
   plug SixnetWeb.Router
+
+  @doc """
+  The level a request's two lines are logged at ("POST /path", "Sent 200 in
+  1ms"): `:info`, and not at all for a node's own withdrawal.
+
+  That route looks at every request before anything has said who sent it, and
+  nothing counts a sender out first (`SixnetWeb.NodeRevokeController`). Two
+  lines for each would be a way for anybody to fill a disk. A withdrawal that
+  is made is in the node's ledger; one that is refused changes nothing. A
+  route's own `log: false` is about another line, the router's.
+  """
+  @spec log_level(Plug.Conn.t()) :: Logger.level() | false
+  def log_level(%Plug.Conn{request_path: "/overlay/self/revoke"}), do: false
+  def log_level(%Plug.Conn{}), do: :info
 end

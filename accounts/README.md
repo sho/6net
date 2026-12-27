@@ -174,11 +174,14 @@ control plane's route of the same name at `CONTROL_URL`.
   the parameter is filtered, and a failed request is logged by its kind
   alone.
 - **One caller is passed on ten times in ten minutes**, then answered `429`
-  with `Retry-After`. The control plane counts these by the address they come
-  from, thirty a minute, and every one passed on comes from this service's
-  address. So all the devices leaving through this service share that
-  thirty, and more than that in a minute are answered `429` by the control
-  plane and can leave a minute later.
+  with `Retry-After`. That count is this service's, and it is of every
+  request, since nothing here can tell a right credential from a wrong one.
+  The control plane counts only withdrawals whose credential failed, thirty
+  a minute for the address they come from, and every one passed on comes
+  from this service's address. So what fails through this service shares
+  that thirty and is answered `429` in place of `401` once it is spent; a
+  device with its credential is not counted there and is not refused for it
+  (`control/README.md`, "The origin a device holds").
 - **`TRUSTED_PROXY` must be set when this service is behind a proxy**, as it
   is wherever TLS ends in front of it. Without it every request comes from
   the proxy's address, so everyone is one caller and shares one count of ten

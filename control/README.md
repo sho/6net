@@ -794,6 +794,17 @@ A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
 The last one goes back to `LOGIN_ORIGIN`. Set either before the first device
 joins, and do not change it after.
 
+A device withdraws itself at the origin it holds, with its node id and its
+own credential (`POST /overlay/self/revoke`, which `6net leave` calls). The
+credential is checked first, and one that is right is always answered
+`revoked`. Only a request whose credential fails is counted, thirty a minute
+for the address it came from, and then answered `429` in place of `401`. So
+nobody without a node's credential can keep that node from leaving, however
+many addresses share one count behind a proxy or behind the accounts
+service, which passes these on for the devices that signed in there. The
+count does not bound work: every request costs one read of the node by its
+key and one comparison, and the route's requests are not logged.
+
 A device given a config that names another origin stays joined. It refuses
 that config and every one after it, logging `origin mismatch` each time, so
 its revision stops moving and nothing a config carries reaches it.
