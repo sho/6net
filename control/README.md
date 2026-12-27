@@ -301,6 +301,10 @@ roots it is verifying the gateway with: **a client release after
 node on an older client is never counted as holding a new root, so moving to
 one while such nodes remain has to be forced.
 
+> **To fill in at release:** the minimum client version. No client has been
+> tagged with this yet. When one is, replace "a client release after
+> `client/v0.3.3`" above with that tag.
+
 Four things to know before starting:
 
 - **A node is given its roots through the gateway.** So a node has to hold the
@@ -316,10 +320,15 @@ Four things to know before starting:
   name**, which is when a network has its first enrolment. It is not told that
   issuance has moved. Restart it to have it ask now; left alone, it changes
   over at one of the other two moments, which may be the next minute.
-- **Whether a node holds a root is the node's own word.** Its connector sends,
-  with each poll, the fingerprints of the roots in the pool it made that poll
-  with. Nothing here can check that, so this rests on connectors that tell the
-  truth.
+- **Whether a node holds a root is the node's own word, and its document.**
+  Its connector sends, with each poll, the fingerprints of the roots in the
+  pool it made that poll with. A node holds a root when it names it and the
+  newest document rendered for it carries it, because a connector installs
+  what its document carries. Nothing here can check what a connector verifies
+  with: **one that misreports its pool, by fault or on purpose, cannot be
+  detected**, and is counted on what it says. Nor does the count hold for
+  later: a device whose client is replaced with an older one after issuance
+  has moved is where an older client always was.
 
 Run every command where the service runs, as for the gateway above. Each says
 what it did, changes nothing when it refuses, and `ca_status` can be run at
@@ -330,13 +339,53 @@ any time:
 It lists the roots, oldest first, each with its state and its `sha256`: the
 fingerprint of its certificate, which is how every other command is told which
 root is meant. Under each root that nodes are told to trust it lists the nodes
-that do not hold it and why, and under a retired root the nodes that still
-trust it. The gateway's own node is not counted: it reaches the service beside
-the network and verifies nothing with these roots.
+that do not hold it and why. Under a retired root it says whether the
+retirement is finished, and lists the nodes that still trust it, the nodes
+that do not say what they trust, and the nodes you accepted. The gateway's own
+node is not counted: it reaches the service beside the network and verifies
+nothing with these roots.
 
 A root is `staged` (trusted, signs nothing), `issuing` (signs the gateway's
 certificate), `superseded` (was issuing, still trusted, still has its key) or
 `retired` (not trusted, key erased). One issues, and at most two are trusted.
+
+### Before you start: what `ca_status` cannot see
+
+`ca_status` counts a node on what its connector's own config loop verifies
+with. Two other things on a device talk to the gateway, and it sees neither.
+List the devices that run them before you stage, and decide for each:
+
+- **A program that makes its own HTTP client** with
+  `sixnet.NewGatewayHTTPClient` from the client library. That client keeps the
+  roots it was built with for as long as it is used, whatever the node's
+  connector has taken on. Find out from its owner where it gets its roots. If
+  it builds the client again from each `Binding` it is handed, it follows the
+  node. If it builds it once, restart it after `ca_status` shows its node
+  holding the staged root and before step 3, and again after step 8. If its
+  roots come from somewhere else, its owner has to change them. Then use the
+  program's own health check after step 4: nothing here reports on it.
+- **A lifecycle extension of `6net serve`.** The daemon hands the extension
+  each new document's gateway and roots. If the extension fails to take them,
+  the daemon logs `lifecycle update: …` and carries on, and goes on telling
+  the service that the node holds the root. After step 2, on each device that
+  runs one:
+
+      journalctl -u 6net-connector --since "-1 hour" | grep 'lifecycle update'
+
+  A line there is an extension still on the old roots. Restart the daemon, and
+  look again. (A product that installs the daemon under its own name has its
+  own unit, and on macOS the daemon writes to its log file.)
+
+And one thing about clients up to `client/v0.3.3`, which say nothing and are
+never counted. What each needs before issuance moves:
+
+| Mode on `v0.3.3` | What it does with a new root | What it needs |
+|---|---|---|
+| `6net serve` | takes it on as it runs | nothing, but it is not counted: upgrade it, or force |
+| `6net join`, the egress relay, an embedded node | writes it to `node.json`, and goes on verifying with what it started with | a restart after it has fetched the new document, or an upgrade |
+| the preflight proxy | nothing: it never writes it down | **an upgrade, or a fresh enrolment. A restart does not help.** |
+
+(From reading the `v0.3.3` client, not from a test of it.)
 
 ### A planned replacement
 
@@ -346,8 +395,9 @@ certificate), `superseded` (was issuing, still trusted, still has its key) or
        bin/sixnet eval 'Sixnet.Release.ca_stage()'
 
 2. **Wait until every node holds it.** Run `ca_status` until the staged root
-   is held by every node. Nodes that are running take a minute or two. The
-   rest are named, each with when it was last heard from, and take as long as
+   is held by every node: each has been rendered a document that carries it,
+   and has said it verifies with it. Nodes that are running take a minute or
+   two. The rest are named, each with when it was last heard from, and take as long as
    they are switched off. Allow thirty days unless you know the fleet better:
    that is how long a laptop is reasonably away. Some are never going to
    arrive, and `ca_status` says which:
@@ -360,7 +410,10 @@ certificate), `superseded` (was issuing, still trusted, still has its key) or
      document it had.
    - a node whose networks are all closed is refused when it polls.
    - if a node's newest document does not carry the root and nothing explains
-     it, its render was lost: `Sixnet.Release.ca_rerender()` queues it again.
+     it, its render was lost. The service queues it again within a minute, and
+     every minute until it has run; a render that goes on failing is tried
+     once an hour. `Sixnet.Release.ca_rerender()` queues the fleet by hand.
+     Such a node is not counted as holding the root, whatever it says.
 
    Revoke the ones that are not coming back, or accept that they will have to
    join again.
@@ -382,6 +435,11 @@ certificate), `superseded` (was issuing, still trusted, still has its key) or
    rather than read as no. **Keep the list of nodes it prints.** Each is a
    device somebody has to bring back by hand, and nothing else records which
    they were once issuance has moved.
+
+   **Forced inside the fifteen minutes, it can also strand a device that is
+   in the middle of joining**, which is on no list: its join fails once the
+   gateway changes certificate, and has to be begun again with a new
+   enrolment.
 
 4. **Restart each gateway.** It asks for a certificate as it starts and is
    given one under the new root. Nodes reconnect; they hold both roots, so
@@ -432,12 +490,26 @@ certificate), `superseded` (was issuing, still trusted, still has its key) or
 
    After this there is no way back to the old root.
 
-8. **Run `ca_status` until it says `no node still trusts a retired root`.**
-   Until then it lists each node that last said it trusts the old root, which
-   is a node that has not polled since, and each node whose newest document
-   still carries it, which is a render that was lost: `ca_rerender` queues
-   those again. A node that is away still holds both roots and is served when
-   it comes back. The replacement is finished when the list is empty.
+8. **Run `ca_status` until it says the retirement is `finished`.** Until then
+   it says `NOT finished`, and puts each node that is not done in one of two
+   lists:
+
+   - **still trusted by.** A node that last said it trusts the old root, which
+     is one that has not polled since, or a node whose newest document still
+     carries it, which is a render that is owed and is queued again within a
+     minute. A node that is away still holds both roots, is served when it
+     comes back, and drops the old one then.
+   - **not known.** A node that does not say what it trusts. Its document no
+     longer carries the old root, and that is all that is known: a client from
+     before clients said what they trust may have kept it. **This is never
+     counted as done.** Settle each one by name: upgrade its client, after
+     which it says; remove the node; or record why it need not be waited for:
+
+         bin/sixnet eval 'Sixnet.Release.ca_accept("SHA256-OF-THE-OLD-ROOT", "NODE-ID", "why")'
+
+   The replacement is finished when both lists are empty. The nodes you
+   accepted stay listed with the reason you gave. If one of them later says
+   what it trusts, that is what counts.
 
 To abandon a replacement before step 3, run `ca_retire` with the staged
 root's `sha256`.
@@ -458,32 +530,44 @@ today every node whose client does not say what it trusts.
 2. `ca_stage()`.
 3. `ca_status()` until the nodes that are running hold the new root, which is
    a minute or two. A node on a client that does not say what it trusts stays
-   on the list however long you wait. `6net serve` on such a client takes new
-   roots on as it runs; the egress relay, the proxy, a headless `join` and an
-   embedded node keep the roots they started with, and are stranded by the
-   next step unless they are restarted after they have fetched the new
-   document and before the gateway changes certificate. (This is from reading
-   the `v0.3.3` client, not from a test of it.)
+   on the list however long you wait, and the table under "Before you start"
+   says what each mode of such a client needs before the next step: `6net
+   serve` nothing; `join`, the egress relay and an embedded node a restart
+   once they have fetched the new document; **the preflight proxy an upgrade
+   or a fresh enrolment, because a restart brings it back with the root it
+   enrolled with.** Anything not dealt with is stranded by the next step.
+   Go through the two kinds of program `ca_status` cannot see as well.
 4. `ca_activate("SHA256-OF-THE-STAGED-ROOT", force: true)`. Fifteen minutes
    have not passed, so this needs forcing whatever the nodes say. **Keep the
    list it prints, with each node's name and id.**
 5. Restart each gateway, and check the certificate each serves against the new
    root alone, as in step 5 above.
 6. Check again, then `ca_retire("SHA256-OF-THE-OLD-ROOT")`.
-7. `ca_status()` until no node still trusts the retired root. Work through the
-   two lists, the one from step 4 and the one this prints, until each node on
-   them is recovered or removed:
+7. `ca_status()` until it says the retirement is finished. Work through the
+   list from step 4 and the two this prints, until each node on them is
+   recovered, removed or accepted by name:
 
-   - a node this lists is away and still trusts the compromised root. It stops
-     when it next polls. If it is not coming back, revoke it.
+   - a node listed as **still trusted by** is away and still trusts the
+     compromised root. It stops when it next polls. If it is not coming back,
+     revoke it.
+   - a node listed as **not known** does not say what it trusts, so nothing
+     here can tell whether it still accepts a certificate the compromised root
+     signed. Its document having been rendered without the root is not
+     evidence that it dropped it. Upgrade its client and it says. Otherwise
+     remove it. Accept one with `ca_accept` only when you can say how you know
+     it no longer holds the root, and give that as the reason.
    - a node from step 4 that never took the new root on cannot check the
      gateway. It joins again as a new device, and the old one is revoked.
 
 What this does and does not buy:
 
 - The old root is trusted until step 6, and a node goes on trusting it after
-  that until it next polls. Until step 7 reports none, some node still accepts
-  a certificate the compromised root signed.
+  that until it next polls. Until step 7 says finished, some node still
+  accepts a certificate the compromised root signed, or may: a node you
+  accepted is one you vouched for, not one that said so.
+- A program on a device that makes its own client is not in any of these
+  lists ("Before you start"). It trusts the compromised root until it is
+  rebuilt or restarted.
 - Nothing shorter is safe. Dropping the old root before nodes hold the new one
   strands every node, which is the outage this procedure exists to avoid.
 - This is also the remedy for a gateway certificate in the wrong hands: no
@@ -501,7 +585,12 @@ What this does and does not buy:
   with when it uses the key. That is the reason for the fifteen minutes in
   step 3. Forced inside them, a join begun before `ca_stage` fails once the
   gateway changes certificate, and is begun again.
-- A device joining while `ca_activate` runs waits for it, for a moment.
+- A device joining while `ca_activate` runs waits for it, and so does a node
+  whose poll changes what it says it trusts. `ca_activate` reads every node
+  once while they wait: 4 ms at a hundred nodes, 12 ms at a thousand and a
+  third of a second at ten thousand, measured on a development machine.
+- A render that was queued by `ca_stage` or `ca_retire` and lost is queued
+  again by the service within a minute.
 - A retired root's key is erased from the table. A backup taken before then
   still holds it, encrypted.
 - A root lives ten years, and `ca_status` shows when each expires. Replace one

@@ -15,7 +15,9 @@ defmodule Sixnet.Overlay.CARotationConcurrencyTest do
       another operator did while this one waited, and two moves at once are
       one move;
     * a device that is joining while issuance moves is either counted by the
-      move or made after it.
+      move or made after it;
+    * a node that changes what it says it trusts while issuance moves has
+      either done so before the move asks, or does so after it.
 
   A sandboxed test shares one connection, so writers serialise for free and
   none of these faults can appear. This runs unsandboxed, the way
@@ -41,6 +43,7 @@ defmodule Sixnet.Overlay.CARotationConcurrencyTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.TrustReport
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
   alias Sixnet.Tenants
@@ -355,5 +358,59 @@ defmodule Sixnet.Overlay.CARotationConcurrencyTest do
 
     assert {:ok, %{node_id: _node_id}} = Task.await(joining, 20_000)
     assert states() == [:superseded, :issuing]
+  end
+
+  # A node that exists, committed, and what it would say of each root.
+  defp joined!(roots) do
+    callback = joining!(tenant!())
+    {:ok, %{node_id: node_id}} = unboxed(fn -> EnrollmentFlow.register(callback) end)
+
+    %{
+      node: %Node{id: node_id},
+      says: Map.new(roots, fn {name, root} -> {name, [root.fingerprint]} end)
+    }
+  end
+
+  test "a node that changes what it says while issuance is moving waits until it has moved" do
+    %{second: second} = roots = staged!()
+    %{node: node, says: says} = joined!(roots)
+
+    # The move has asked its question and has not committed.
+    {moving, {:ok, %{stranded: [_behind]}}} =
+      held_open(fn -> CARotation.activate(second.fingerprint, force: true) end)
+
+    saying = Task.async(fn -> unboxed(fn -> TrustReport.record(node, says.second) end) end)
+
+    assert Task.yield(saying, 300) == nil,
+           "what a node says changed between the question and the move"
+
+    commit(moving)
+
+    assert Task.await(saying, 20_000) == :ok
+    assert states() == [:superseded, :issuing]
+  end
+
+  test "a move asks after a node that was changing what it says has finished" do
+    %{second: second} = roots = staged!()
+    %{node: node, says: says} = joined!(roots)
+
+    # The node's poll is taking back what it said, and has not committed.
+    unboxed(fn -> TrustReport.record(node, says.second) end)
+    {unsaying, :ok} = held_open(fn -> TrustReport.record(node, says.first) end)
+
+    move =
+      Task.async(fn ->
+        unboxed(fn -> CARotation.activate(second.fingerprint, force: true) end)
+      end)
+
+    assert Task.yield(move, 300) == nil, "issuance moved while a node was changing what it says"
+
+    commit(unsaying)
+
+    # Forced, so that what the question found can be read: it found what the
+    # node said last, not what it had said when the move began to wait.
+    assert {:ok, %{stranded: [found]}} = Task.await(move, 20_000)
+    assert found.node_id == node.id
+    assert found.reported == says.first
   end
 end

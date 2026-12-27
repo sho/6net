@@ -84,8 +84,11 @@ defmodule Sixnet.Overlay.CA do
   while issuance moves. `activate/3` takes it exclusively, ahead of
   `overlay:ca`, and holds both while it asks whether every node holds the root.
   Whatever makes a node takes it shared (`lock_fleet/1`;
-  `Sixnet.Overlay.Nodes.enroll/2` does). So a node is either committed before
-  the question is asked, and counted, or made after issuance has moved. It
+  `Sixnet.Overlay.Nodes.enroll/2` does), and so does whatever changes what a
+  node says it trusts (`Sixnet.Overlay.TrustReport.record/2`). So a node is
+  either committed before the question is asked, and counted, or made after
+  issuance has moved, and what a node says is either changed before the
+  question or after the move. It
   cannot be half of a cycle either: the transaction that holds it exclusively
   waits for `overlay:ca` and for rows of this table and for nothing else, and
   nothing that holds either of those waits for a node to be made.

@@ -53,6 +53,15 @@ defmodule Sixnet.Overlay.Renders do
       column of that row moving re-renders the tenant's nodes. That is
       accepted. The cheap direction is a render that reports `:unchanged`.
 
+  And one more that no ledger records: **the certificate authority's roots.**
+  Every node's config document carries them, so a root being staged beside
+  another (`overlay_ca_keys.inserted_at`) or retired (`retired_at`) moves
+  every node's document at once. `Sixnet.Overlay.CARotation` queues the fleet
+  in the transaction that changes them, and this is what finds a render that
+  was queued there and came to nothing. An installation's first root is not a
+  signal: a render mints it, and no document is older than it. The table
+  holds a handful of rows.
+
   A node with **no mark at all** is owed one unconditionally. That is the
   ordinary state of a node whose first render has not run yet, and it is also
   what makes the reconciler self-starting on an installation that had no marks
@@ -183,6 +192,16 @@ defmodule Sixnet.Overlay.Renders do
            WHERE np.parsed_policy IS NOT NULL
              AND g.node_id = n.id
              AND g.status = 'active'
+          UNION ALL
+          SELECT k.inserted_at
+            FROM overlay_ca_keys k
+           WHERE EXISTS (
+                   SELECT 1 FROM overlay_ca_keys older WHERE older.inserted_at < k.inserted_at
+                 )
+          UNION ALL
+          SELECT k.retired_at
+            FROM overlay_ca_keys k
+           WHERE k.retired_at IS NOT NULL
           UNION ALL
           SELECT r.expires_at
             FROM reach_grants r

@@ -320,13 +320,14 @@ defmodule Sixnet.Release do
   Says where the certificate authority's roots stand, and writes nothing: each
   root with its state and the `sha256` it is named by; under each root nodes
   are told to trust, the nodes that do not hold it and why; and under each
-  retired root, the nodes that still trust it.
+  retired root, whether its retirement is finished, with the nodes that still
+  trust it, the ones that do not say, and the ones accepted with `ca_accept/3`.
 
       bin/sixnet eval 'Sixnet.Release.ca_status()'
 
   A node holds a root when its client's last poll said the root is in the
-  pool it verifies the gateway with. `README.md` has the procedure this is
-  read during.
+  pool it verifies the gateway with, and its newest document carries the
+  root. `README.md` has the procedure this is read during.
   """
   def ca_status do
     status = with_services(fn -> CARotation.status() end)
@@ -468,8 +469,9 @@ defmodule Sixnet.Release do
   certificate each gateway is serving first, as `README.md` says: this cannot.
   Before `ca_activate/2` it is the staged root, and this abandons the rotation.
 
-  It is not finished when this returns. Run `ca_status/0` until it says no
-  node still trusts the retired root.
+  It is not finished when this returns. Run `ca_status/0` until it says the
+  retirement is finished: every node has said it no longer trusts the root,
+  or has been removed, or has been accepted by name with `ca_accept/3`.
   """
   def ca_retire(fingerprint) do
     case with_services(fn -> CARotation.retire(ca_fingerprint(fingerprint)) end) do
@@ -477,7 +479,7 @@ defmodule Sixnet.Release do
         IO.puts("""
         retired #{ca_name(root)}, sha256 #{root.fingerprint}; its key is erased
         queued a render of #{queued} active nodes, so that each stops being told to trust it
-        Run ca_status until it says no node still trusts it.
+        Run ca_status until it says the retirement is finished.
         """)
 
       {:error, :gateway_not_reissued} ->
@@ -495,6 +497,54 @@ defmodule Sixnet.Release do
       {:error, {:root_is, :retired}} ->
         raise "That root is already retired. Nothing was changed."
     end
+  end
+
+  @doc """
+  Records that a node will not say whether it dropped a retired root, and why
+  it is safe to stop waiting for it. For a node `ca_status/0` lists under
+  "not known" and for no other: one that says what it trusts is counted on
+  what it says.
+
+      bin/sixnet eval 'Sixnet.Release.ca_accept("SHA256", "NODE-ID", "why")'
+
+  The reason is printed by `ca_status/0` from then on. Removing the node is
+  the other way to settle it.
+  """
+  def ca_accept(fingerprint, node_id, reason) when is_binary(node_id) and is_binary(reason) do
+    case with_services(fn -> CARotation.accept(ca_fingerprint(fingerprint), node_id, reason) end) do
+      {:ok, node} ->
+        IO.puts(
+          "accepted node #{node.node_id} (#{node.name || "unnamed"}) without its saying " <>
+            "whether it dropped that root: #{inspect(node.reason)}"
+        )
+
+      {:error, :unknown_root} ->
+        raise "No root has that sha256. Run ca_status and copy it from there. " <>
+                "Nothing was changed."
+
+      {:error, {:root_is, state}} ->
+        raise "That root is #{state}, not retired. Nothing was changed."
+
+      {:error, :unknown_node} ->
+        raise "No node with that id is asked about that root: it does not exist, was " <>
+                "removed, is a gateway, or joined after the root was retired. Copy the id " <>
+                "from ca_status. Nothing was changed."
+
+      {:error, {:node_is, :done}} ->
+        raise "That node says it does not trust that root. There is nothing to accept."
+
+      {:error, {:node_is, :trusting}} ->
+        raise "That node still trusts that root, or is still told to. It cannot be " <>
+                "accepted: it has to drop the root, or be removed. Nothing was changed."
+
+      {:error, :reason_required} ->
+        raise "Give the reason, in words. Nothing was changed."
+    end
+  end
+
+  def ca_accept(_fingerprint, _node_id, _reason) do
+    raise "ca_accept takes the root's sha256, the node's id and a reason, each in quotes. " <>
+            "Nothing was changed."
   end
 
   @doc """
@@ -588,20 +638,51 @@ defmodule Sixnet.Release do
     ]
   end
 
-  defp ca_retired(retired) do
-    case Enum.reject(retired, &(&1.trusted_by == [])) do
-      [] when retired == [] ->
-        []
+  defp ca_retired(retired), do: Enum.flat_map(retired, &ca_retirement/1)
 
-      [] ->
-        ["no node still trusts a retired root"]
+  defp ca_retirement(%{root: root, trusted_by: [], unknown: [], accepted: []}) do
+    ["#{ca_name(root)} (retired): finished. Every node says it no longer trusts it."]
+  end
 
-      trusted ->
-        Enum.flat_map(trusted, fn %{root: root, trusted_by: nodes} ->
-          ["#{ca_name(root)} (retired): still trusted by #{length(nodes)}"] ++
-            Enum.map(nodes, &ca_trusting/1)
-        end)
-    end
+  defp ca_retirement(%{root: root, trusted_by: [], unknown: [], accepted: accepted}) do
+    [
+      "#{ca_name(root)} (retired): finished. Every node says it no longer trusts it, but " <>
+        "for #{length(accepted)} accepted without saying:"
+    ] ++ Enum.map(accepted, &ca_accepted/1)
+  end
+
+  defp ca_retirement(%{root: root} = retirement) do
+    ["#{ca_name(root)} (retired): NOT finished"] ++
+      ca_listed(
+        "still trusted by #{length(retirement.trusted_by)}:",
+        retirement.trusted_by,
+        &ca_trusting/1
+      ) ++
+      ca_listed(
+        "not known, #{length(retirement.unknown)}: each has to be upgraded to a client that " <>
+          "says what it trusts, removed, or accepted by name with ca_accept:",
+        retirement.unknown,
+        &ca_unknown/1
+      ) ++
+      ca_listed(
+        "accepted without saying, #{length(retirement.accepted)}:",
+        retirement.accepted,
+        &ca_accepted/1
+      )
+  end
+
+  defp ca_listed(_heading, [], _line), do: []
+  defp ca_listed(heading, nodes, line), do: ["  " <> heading] ++ Enum.map(nodes, line)
+
+  defp ca_unknown(node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}) does not say what it trusts: its " <>
+      "client is #{node.version || "of a version it has not said"}; last heard " <>
+      ca_heard(node.last_seen_at)
+  end
+
+  defp ca_accepted(node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}): #{inspect(node.reason)}, recorded " <>
+      "#{ca_time(node.at)}; last heard #{ca_heard(node.last_seen_at)}"
   end
 
   defp ca_trusting(%{reason: :reports_it} = node) do

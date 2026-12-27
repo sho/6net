@@ -59,6 +59,19 @@ defmodule Sixnet.Repo.Migrations.RotateOverlayCaRoots do
       add :roots, {:array, :string}, null: false
       add :at, :utc_datetime_usec, null: false
     end
+
+    # The nodes an operator has accepted as never going to say whether they
+    # dropped a retired root, and why (`Sixnet.Overlay.CAAcceptance`). `root`
+    # is the SHA-256 of the root's certificate, which is how a root is named.
+    create table(:overlay_ca_acceptances, primary_key: false) do
+      add :root, :string, primary_key: true
+
+      add :node_id, references(:nodes, type: :binary_id, on_delete: :delete_all),
+        primary_key: true
+
+      add :reason, :text, null: false
+      add :at, :utc_datetime_usec, null: false
+    end
   end
 
   # The schema before this one holds one live root, and a key on every row.
@@ -81,6 +94,7 @@ defmodule Sixnet.Repo.Migrations.RotateOverlayCaRoots do
     # one and nothing reads one, so only the record that it existed goes.
     execute "DELETE FROM overlay_ca_keys WHERE state = 'retired'"
 
+    drop table(:overlay_ca_acceptances)
     drop table(:node_trust_reports)
 
     execute "DROP INDEX overlay_ca_keys_label_index"

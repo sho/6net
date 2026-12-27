@@ -39,6 +39,8 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.ReconcileWorker
+  alias Sixnet.Overlay.Renders
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.TrustReport
   alias Sixnet.Release
@@ -300,6 +302,36 @@ defmodule Sixnet.Overlay.CARotationTest do
     %{retired: retired} = CARotation.status()
     %{trusted_by: nodes} = Enum.find(retired, &(&1.root.id == root.id))
     Map.new(nodes, &{&1.node_id, &1.reason})
+  end
+
+  # Where each node stands with a retired root: the ones that still trust it,
+  # the ones that do not say, and the ones an operator accepted.
+  defp retirement(root) do
+    %{retired: retired} = CARotation.status()
+    found = Enum.find(retired, &(&1.root.id == root.id))
+
+    %{
+      trusting: Map.new(found.trusted_by, &{&1.node_id, &1.reason}),
+      unknown: Enum.map(found.unknown, & &1.node_id),
+      accepted: Map.new(found.accepted, &{&1.node_id, &1.reason})
+    }
+  end
+
+  # A rotation as far as the retirement, with the server on a client from
+  # before clients said what they trust: it was handed both roots, holds both,
+  # and says nothing. Every render has run and both nodes have polled.
+  defp retired_with_a_silent_server(ctx) do
+    second = staged_and_held(ctx)
+    {:ok, _moved} = CARotation.activate(second.fingerprint)
+    issue()
+
+    :unchanged = poll_keeping_its_pool(ctx.server)
+    {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+    run_queued()
+    poll(ctx.laptop)
+    poll_keeping_its_pool(ctx.server)
+
+    second
   end
 
   # ── The whole sequence ────────────────────────────────────────────────────
@@ -612,6 +644,9 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       second = staged_and_held(ctx)
 
+      # It names both roots: it joined on material made since the stage.
+      TrustReport.record(placeless, TrustReport.parse(fingerprints(CA.trust_pem())))
+
       # The gateway's node polls as the gateway does, saying nothing: it
       # reaches this service beside the overlay and verifies with no root.
       assert %{nodes: 3} = CARotation.status()
@@ -620,6 +655,35 @@ defmodule Sixnet.Overlay.CARotationTest do
       assert only.node_id == placeless.id
       assert only.reason == :no_document
       assert only.render == :ungranted
+      assert second.fingerprint in only.reported
+    end
+
+    test "does not count a node that names the root while its newest document lacks it", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
+
+      # The laptop is rendered and polls. The server's render is still owed,
+      # and its client has started again on material that carries both roots.
+      render(ctx.gateway)
+      render(ctx.laptop)
+      Repo.delete_all(Oban.Job)
+      poll(ctx.laptop)
+
+      Process.put({:client, ctx.server.id}, %{client(ctx.server) | pool: CA.trust_pem()})
+      assert poll(ctx.server) == :unchanged
+
+      # It names the root. The document it would install next does not carry
+      # it, and a client installs what its document carries.
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
+      assert only.node_id == ctx.server.id
+      assert only.reason == :not_rendered
+      assert second.fingerprint in only.reported
+      assert states() == [:issuing, :staged]
+
+      render(ctx.server)
+      poll(ctx.server)
+
+      assert {:ok, %{stranded: []}} = CARotation.activate(second.fingerprint)
     end
   end
 
@@ -785,21 +849,196 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       # The server's client says nothing, so all there is to go on is what it
       # was last rendered.
-      :unchanged = Overlay.await_node_config(ctx.server, client(ctx.server).revision, 0)
+      :unchanged = poll_keeping_its_pool(ctx.server)
 
       {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
       Repo.delete_all(Oban.Job)
 
-      assert still_trusting(ctx.first) == %{
-               ctx.laptop.id => :reports_it,
-               ctx.server.id => :rendered_with_it
+      assert retirement(ctx.first) == %{
+               trusting: %{ctx.laptop.id => :reports_it, ctx.server.id => :rendered_with_it},
+               unknown: [],
+               accepted: %{}
              }
 
       {:ok, %{queued: 3}} = CARotation.rerender()
       run_queued()
       poll(ctx.laptop)
 
-      assert still_trusting(ctx.first) == %{}
+      assert retirement(ctx.first).trusting == %{}
+    end
+
+    test "a node that says nothing is not known to have dropped it, though its render succeeded",
+         ctx do
+      retired_with_a_silent_server(ctx)
+
+      # The server took a document without the root, and verifies with the
+      # pool it started with. Nothing it sent says which.
+      assert trusted(ctx.server) =~ ctx.first.certificate_pem
+
+      newest =
+        Repo.one(
+          from(r in NodeConfigRevision,
+            where: r.node_id == ^ctx.server.id,
+            order_by: [desc: r.revision],
+            limit: 1
+          )
+        )
+
+      refute newest.rendered["gateway"]["ca_pem"] =~ ctx.first.certificate_pem
+      assert client(ctx.server).revision == newest.revision
+
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [ctx.server.id], accepted: %{}}
+    end
+
+    test "a node that joined after the last material carrying the root is not asked", ctx do
+      retired_with_a_silent_server(ctx)
+
+      retired_ago = fn minutes ->
+        Repo.update_all(from(k in CAKey, where: k.id == ^ctx.first.id),
+          set: [retired_at: DateTime.add(DateTime.utc_now(), -minutes, :minute)]
+        )
+      end
+
+      {late, _grant} = user_node_fixture(ctx.scope)
+      render(late)
+
+      # Ten minutes after: material made before the retirement could still
+      # have been redeemed, so it may have been handed the root.
+      retired_ago.(10)
+      assert retirement(ctx.first).unknown == Enum.sort([ctx.server.id, late.id])
+
+      # Sixteen: it could not.
+      retired_ago.(16)
+      assert retirement(ctx.first).unknown == []
+
+      assert {:error, :unknown_node} =
+               CARotation.accept(ctx.first.fingerprint, late.id, "joined later")
+    end
+  end
+
+  describe "accept/3" do
+    test "settles a node that says nothing, by name and with a reason", ctx do
+      retired_with_a_silent_server(ctx)
+      root = ctx.first.fingerprint
+
+      assert {:error, :reason_required} = CARotation.accept(root, ctx.server.id, " \n ")
+      assert retirement(ctx.first).unknown == [ctx.server.id]
+
+      assert {:ok, accepted} = CARotation.accept(root, ctx.server.id, " reimaged on Tuesday ")
+      assert accepted.node_id == ctx.server.id
+      assert accepted.reason == "reimaged on Tuesday"
+
+      assert retirement(ctx.first) == %{
+               trusting: %{},
+               unknown: [],
+               accepted: %{ctx.server.id => "reimaged on Tuesday"}
+             }
+
+      # Given again, the reason is replaced.
+      assert {:ok, _again} = CARotation.accept(root, ctx.server.id, "decommissioned")
+      assert retirement(ctx.first).accepted == %{ctx.server.id => "decommissioned"}
+    end
+
+    test "settles silence and nothing else: what a node says is what counts", ctx do
+      second = retired_with_a_silent_server(ctx)
+      root = ctx.first.fingerprint
+      revision = client(ctx.server).revision
+
+      # The laptop says it does not trust the root. There is nothing to accept.
+      assert {:error, {:node_is, :done}} = CARotation.accept(root, ctx.laptop.id, "why not")
+
+      {:ok, _accepted} = CARotation.accept(root, ctx.server.id, "reimaged on Tuesday")
+
+      # The server's client is replaced with one that says what it trusts, and
+      # it still holds both.
+      both = fingerprints(ctx.first.certificate_pem <> second.certificate_pem)
+      :unchanged = Overlay.await_node_config(ctx.server, revision, 0, both)
+
+      assert retirement(ctx.first) == %{
+               trusting: %{ctx.server.id => :reports_it},
+               unknown: [],
+               accepted: %{}
+             }
+
+      assert {:error, {:node_is, :trusting}} = CARotation.accept(root, ctx.server.id, "again")
+
+      # And once it has dropped the root, it is done on its own word.
+      :unchanged =
+        Overlay.await_node_config(ctx.server, revision, 0, fingerprints(second.certificate_pem))
+
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
+    end
+
+    test "is for a retired root, and a node that is asked about it", ctx do
+      second = retired_with_a_silent_server(ctx)
+
+      assert {:error, {:root_is, :issuing}} =
+               CARotation.accept(second.fingerprint, ctx.server.id, "reason")
+
+      assert {:error, :unknown_root} =
+               CARotation.accept(String.duplicate("0", 64), ctx.server.id, "reason")
+
+      # The gateway's own node verifies nothing with these roots.
+      assert {:error, :unknown_node} =
+               CARotation.accept(ctx.first.fingerprint, ctx.gateway.id, "reason")
+
+      assert {:error, :unknown_node} =
+               CARotation.accept(ctx.first.fingerprint, Ecto.UUID.generate(), "reason")
+
+      {:ok, _revoked} = Nodes.revoke(ctx.scope, ctx.server, "gone")
+      assert retirement(ctx.first).unknown == []
+    end
+  end
+
+  describe "a render that was queued and came to nothing" do
+    # Displaced by a job whose transaction rolled back, or discarded after
+    # five failures: either way no job is left, and no ledger moved.
+    test "is found by the reconciler after a root is staged, and shows until then", ctx do
+      everyone = ctx.nodes |> Enum.map(& &1.id) |> Enum.sort()
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+
+      {:ok, %{queued: 3}} = CARotation.stage()
+      Repo.delete_all(Oban.Job)
+
+      assert behind(:staged) == %{
+               ctx.laptop.id => :not_rendered,
+               ctx.server.id => :not_rendered
+             }
+
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == everyone
+
+      assert :ok = perform_job(ReconcileWorker, %{})
+      assert queued() == everyone
+
+      run_queued()
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+
+      assert behind(:staged) == %{
+               ctx.laptop.id => :not_installed,
+               ctx.server.id => :not_installed
+             }
+    end
+
+    test "is found by the reconciler after a root is retired", ctx do
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      issue()
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+
+      {:ok, %{queued: 3}} = CARotation.retire(ctx.first.fingerprint)
+      Repo.delete_all(Oban.Job)
+
+      everyone = ctx.nodes |> Enum.map(& &1.id) |> Enum.sort()
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == everyone
+
+      assert :ok = perform_job(ReconcileWorker, %{})
+      assert queued() == everyone
+
+      run_queued()
+      Enum.each(ctx.fleet, &poll/1)
+
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
     end
   end
 
@@ -1014,14 +1253,58 @@ defmodule Sixnet.Overlay.CARotationTest do
       printed = capture_io(fn -> Release.ca_status() end)
       assert printed =~ ~s|retired     "#{first.name}"|
       assert printed =~ ~s|issuing     "#{second.name}"|
-      assert printed =~ ~s|"#{first.name}" (retired): still trusted by 2|
+      assert printed =~ ~s|"#{first.name}" (retired): NOT finished|
+      assert printed =~ "still trusted by 2:"
       assert printed =~ "node #{ctx.server.id} (#{ctx.server.name}) said it trusts it"
       refute printed =~ "PRIVATE KEY"
 
       run_queued()
       Enum.each(ctx.fleet, &poll/1)
 
-      assert capture_io(fn -> Release.ca_status() end) =~ "no node still trusts a retired root"
+      assert capture_io(fn -> Release.ca_status() end) =~
+               ~s|"#{first.name}" (retired): finished. Every node says it no longer trusts it.\n|
+    end
+
+    test "do not call a retirement finished while a node has not said, until it is accepted",
+         ctx do
+      retired_with_a_silent_server(ctx)
+      root = ctx.first.fingerprint
+
+      printed = capture_io(fn -> Release.ca_status() end)
+      assert printed =~ ~s|"#{ctx.first.name}" (retired): NOT finished|
+      assert printed =~ "not known, 1:"
+      assert printed =~ "ca_accept"
+
+      assert printed =~
+               "node #{ctx.server.id} (#{ctx.server.name}) does not say what it trusts"
+
+      refute printed =~ "finished. Every node"
+
+      assert_raise RuntimeError, ~r/Give the reason/, fn ->
+        Release.ca_accept(root, ctx.server.id, "")
+      end
+
+      assert_raise RuntimeError, ~r/says it does not trust that root/, fn ->
+        Release.ca_accept(root, ctx.laptop.id, "why not")
+      end
+
+      assert_raise RuntimeError, ~r/No node with that id is asked/, fn ->
+        Release.ca_accept(root, ctx.gateway.id, "why not")
+      end
+
+      printed =
+        capture_io(fn -> Release.ca_accept(root, ctx.server.id, "reimaged on Tuesday") end)
+
+      assert printed =~ "accepted node #{ctx.server.id} (#{ctx.server.name})"
+      assert printed =~ ~s|"reimaged on Tuesday"|
+
+      printed = capture_io(fn -> Release.ca_status() end)
+
+      assert printed =~
+               ~s|"#{ctx.first.name}" (retired): finished. Every node says it no longer | <>
+                 "trusts it, but for 1 accepted without saying:"
+
+      assert printed =~ ~s|node #{ctx.server.id} (#{ctx.server.name}): "reimaged on Tuesday"|
     end
 
     test "forced, say which nodes were left behind", ctx do

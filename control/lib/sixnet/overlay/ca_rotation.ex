@@ -8,7 +8,8 @@ defmodule Sixnet.Overlay.CARotation do
   owed a render when what nodes are told to trust changes, and which nodes
   verify the gateway against a given root. `Sixnet.Release` is the front
   door (`ca_status/0`, `ca_stage/0`, `ca_activate/2`, `ca_reverse/2`,
-  `ca_retire/1`, `ca_rerender/0`), and `README.md` has the procedure.
+  `ca_retire/1`, `ca_accept/3`, `ca_rerender/0`), and `README.md` has the
+  procedure.
 
   ## Why the order is stage, wait, activate, retire
 
@@ -32,7 +33,7 @@ defmodule Sixnet.Overlay.CARotation do
   cannot be given the document that would fix that, and it has to join again.
   That is what `activate/2` refuses to do to a node without being told to.
 
-  ## Holding a root is what the node's client says it verifies with
+  ## Holding a root takes the node's word and its document
 
   A document that has been rendered is not a document a node has, and a
   document a node has is not a pool its client is using: a client can take a
@@ -40,6 +41,12 @@ defmodule Sixnet.Overlay.CARotation do
   started with. So a node holds a root only when its own poll says so — the
   fingerprints of the certificates in the pool that poll was made with
   (`Sixnet.Overlay.TrustReport`).
+
+  And only when its newest document carries the root too. A client installs
+  the roots in each document it is given, so a node that names the root while
+  its newest document lacks it loses the root the moment it takes that
+  document on. That is a node which started with both roots and whose render
+  is still owed, and a node with no document at all.
 
   A node whose client says nothing does not hold it. That is every client
   from before clients said this, and it stays so until the client is replaced
@@ -49,7 +56,10 @@ defmodule Sixnet.Overlay.CARotation do
   overlay and verifies nothing against these roots.
 
   **This rests on clients telling the truth.** Nothing here can check what a
-  client verifies with.
+  client verifies with, so a client that names a root it does not hold is
+  believed. And it is the client's word as of its last poll: a node whose
+  client is replaced with an older one after issuance has moved has gone back
+  on it, and nothing here can stop that.
 
   ## The question is asked while nothing can change the answer
 
@@ -58,7 +68,11 @@ defmodule Sixnet.Overlay.CARotation do
   here between finding it and moving to it. A second move, or the root being
   abandoned, cannot fall between. Neither can a node: whatever makes one holds
   the fleet lock shared, so it has either committed and is counted, or waits
-  until issuance has moved.
+  until issuance has moved. Neither can a node's word: a poll that changes
+  what a node says holds the fleet lock shared while it writes
+  (`Sixnet.Overlay.TrustReport.record/2`), so a node that takes back what it
+  said has done so before the question is asked, or does so after issuance
+  has moved.
 
   One thing is outside what a lock can hold. Join material carries the roots
   as they were when it was made, and a node verifies the gateway with it when
@@ -76,21 +90,50 @@ defmodule Sixnet.Overlay.CARotation do
   not at all, and `overlay:ca` stays a lock under which nothing else is taken
   (`Sixnet.Overlay.CA`, "The locks").
 
-  **And once more after it commits.** A render already waiting for a node
-  takes the place of the one queued here — that is what the queue's unique key
-  is for — and it may start before this transaction commits, read the roots as
-  they were, and finish. For a fact in a ledger the reconciler would notice;
-  for this, nothing would. Queued again after the commit, the node either has a
-  job that has not started, which will read the new roots, or is given one.
-  What that leaves is a crash between the commit and the second pass, and a
-  render discarded after five failures: `status/0` shows either as a node
-  whose newest document does not match the roots, and `rerender/0` queues it
-  again.
+  **And the reconciler finds the ones that were lost.** A job queued here can
+  still come to nothing. A render already waiting for the node takes its
+  place — that is what the queue's unique key is for — and may start before
+  this transaction commits and read the roots as they were. A job another
+  transaction was queueing for the same node takes its place too, and is gone
+  if that transaction rolls back. And a render is discarded after five
+  failures. So the moment the roots last changed is one of the signals
+  `Sixnet.Overlay.Renders.stale_node_ids/1` compares against a node's render
+  watermark: a node not rendered since then is queued again within a minute,
+  and every minute until it has been, under the ceiling the reconciler keeps
+  for a render that goes on failing.
+
+  Until it is, `status/0` shows the node: under a live root as one whose
+  newest document does not carry it, which also keeps it from passing the
+  question `activate/2` asks, and under a retired root as one still told to
+  trust it. `rerender/0` queues the fleet by hand.
+
+  ## A retirement is finished when every node has said so
+
+  After `retire/1`, each node is in one of three places as far as the retired
+  root goes, and `status/0` lists the last two:
+
+    * it says what it trusts, and the root is not in it. Done.
+    * it says it trusts the root, or its newest document still carries it.
+      It still trusts it.
+    * it says nothing. **Unknown.** Its render having succeeded says the node
+      was offered a document without the root, not that its client took it:
+      a client from before clients said what they trust keeps the pool it
+      started with.
+
+  An unknown node is settled by name and in no other way: it is removed, or
+  `accept/3` records why it is safe to stop waiting for it
+  (`Sixnet.Overlay.CAAcceptance`). If it later says what it trusts, that is
+  what counts.
+
+  A node that joined more than fifteen minutes after the root was retired is
+  not asked. It was never handed the root: its join material was made after
+  the retirement, and so was every document rendered for it.
   """
 
   import Ecto.Query
 
   alias Sixnet.Overlay.CA
+  alias Sixnet.Overlay.CAAcceptance
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeConfigRevision
@@ -113,6 +156,8 @@ defmodule Sixnet.Overlay.CARotation do
     * `:not_rendered` — its newest document does not carry the root. A render
       is queued, or its renders end without writing (`render` says how:
       `:closed` and `:awaiting_gateway` keep the document a node had).
+
+  Those two are so whatever the node says: `reported` may name the root.
     * `:not_reported` — its last poll did not say what it trusts, or it has
       not polled. `version` is the client it last said it runs.
     * `:not_installed` — it says it trusts `reported`, and the root is not
@@ -133,7 +178,7 @@ defmodule Sixnet.Overlay.CARotation do
   A node that still trusts a retired root, or is still told to.
 
   `:reports_it` — its last poll named the root. `:rendered_with_it` — its
-  newest document carries it, so its render was lost.
+  newest document carries it, so a render is owed.
   """
   @type trusting :: %{
           node_id: Ecto.UUID.t(),
@@ -142,19 +187,48 @@ defmodule Sixnet.Overlay.CARotation do
           last_seen_at: DateTime.t() | nil
         }
 
+  @typedoc """
+  A node that does not say what it trusts, so whether it dropped a retired
+  root is not known. `version` is the client it last said it runs.
+  """
+  @type unknown :: %{
+          node_id: Ecto.UUID.t(),
+          name: String.t() | nil,
+          version: String.t() | nil,
+          last_seen_at: DateTime.t() | nil
+        }
+
+  @typedoc "An unknown node an operator accepted, and the reason they gave."
+  @type accepted :: %{
+          node_id: Ecto.UUID.t(),
+          name: String.t() | nil,
+          reason: String.t(),
+          at: DateTime.t(),
+          last_seen_at: DateTime.t() | nil
+        }
+
   @doc """
   The roots; for each live one the nodes that do not hold it; and for each
-  retired one the nodes that still trust it or are still told to.
+  retired one the nodes that still trust it, the ones that do not say, and the
+  ones an operator accepted.
 
   Writes nothing. `nodes` is how many active nodes verify the gateway, which
   is all of them but the gateway's own. `live` is in the order nodes are given
-  the certificates.
+  the certificates. A retirement is finished when `trusted_by` and `unknown`
+  are both empty.
   """
   @spec status() :: %{
           roots: [CA.root()],
           nodes: non_neg_integer(),
           live: [%{root: CA.root(), behind: [behind()]}],
-          retired: [%{root: CA.root(), trusted_by: [trusting()]}]
+          retired: [
+            %{
+              root: CA.root(),
+              trusted_by: [trusting()],
+              unknown: [unknown()],
+              accepted: [accepted()]
+            }
+          ]
         }
   def status do
     roots = CA.roots()
@@ -163,8 +237,7 @@ defmodule Sixnet.Overlay.CARotation do
       roots: roots,
       nodes: Repo.aggregate(fleet(), :count),
       live: for(root <- roots, root.state != :retired, do: %{root: root, behind: behind(root)}),
-      retired:
-        for(root <- roots, root.state == :retired, do: %{root: root, trusted_by: trusting(root)})
+      retired: for(root <- roots, root.state == :retired, do: retirement(root))
     }
   end
 
@@ -183,14 +256,14 @@ defmodule Sixnet.Overlay.CARotation do
 
       with {:ok, root} <- CA.stage(), do: {:ok, %{root: root, queued: queued}}
     end)
-    |> requeued()
   end
 
   @doc """
   Moves issuance to the staged root whose certificate has `fingerprint`, if
   every node holds it and it was staged long enough ago.
 
-  `{:error, {:not_converged, behind}}` names the nodes that do not hold it,
+  A node holds it when its last poll named it and its newest document carries
+  it. `{:error, {:not_converged, behind}}` names the nodes that do not,
   and `{:error, {:staged_recently, until}}` says when join material made
   before it was staged stops being redeemable. `force: true` moves issuance
   past both, and the answer carries them: `stranded` is the nodes, each of
@@ -282,7 +355,8 @@ defmodule Sixnet.Overlay.CARotation do
 
   See `Sixnet.Overlay.CA.retire/1` for the refusals. A retirement is not
   finished when this answers: `status/0` lists the nodes that still trust the
-  root or are still told to, and it is finished when there are none.
+  root and the ones that do not say, and it is finished when both lists are
+  empty.
   """
   @spec retire(String.t()) ::
           {:ok, %{root: CA.root(), queued: non_neg_integer()}}
@@ -293,7 +367,65 @@ defmodule Sixnet.Overlay.CARotation do
 
       with {:ok, root} <- CA.retire(fingerprint), do: {:ok, %{root: root, queued: queued}}
     end)
-    |> requeued()
+  end
+
+  @doc """
+  Records that `node_id` will not say whether it dropped the retired root
+  whose certificate has `fingerprint`, and why it is safe to stop waiting.
+
+  Only for a node that is unknown: `{:error, {:node_is, :done}}` for one that
+  says it does not trust the root, `{:error, {:node_is, :trusting}}` for one
+  that still does or is still told to, and `{:error, :unknown_node}` for one
+  that is not asked — no such node, a removed one, the gateway's own, or one
+  that joined after the root was retired. `reason` is what a person reading
+  `status/0` later is told, and may not be blank. Given again for the same
+  node, it replaces the reason.
+  """
+  @spec accept(String.t(), Ecto.UUID.t(), String.t()) ::
+          {:ok, accepted()}
+          | {:error,
+             :unknown_root
+             | {:root_is, atom()}
+             | :unknown_node
+             | {:node_is, :done | :trusting}
+             | :reason_required}
+  def accept(fingerprint, node_id, reason) when is_binary(node_id) and is_binary(reason) do
+    reason = String.trim(reason)
+
+    with {:ok, root} <- retired(fingerprint),
+         :ok <- if(reason == "", do: {:error, :reason_required}, else: :ok),
+         {:ok, node} <- unknown(root, node_id) do
+      at = DateTime.utc_now()
+
+      Repo.insert!(
+        %CAAcceptance{root: root.fingerprint, node_id: node.node_id, reason: reason, at: at},
+        on_conflict: {:replace, [:reason, :at]},
+        conflict_target: [:root, :node_id]
+      )
+
+      {:ok,
+       node |> Map.take([:node_id, :name, :last_seen_at]) |> Map.merge(%{reason: reason, at: at})}
+    end
+  end
+
+  defp retired(fingerprint) do
+    case Enum.find(CA.roots(), &(&1.fingerprint == fingerprint)) do
+      nil -> {:error, :unknown_root}
+      %{state: :retired} = root -> {:ok, root}
+      %{state: state} -> {:error, {:root_is, state}}
+    end
+  end
+
+  defp unknown(root, node_id) do
+    case Enum.find(standing(root), &(&1.node_id == node_id)) do
+      nil ->
+        {:error, :unknown_node}
+
+      node ->
+        if place(node) in [:unknown, :accepted],
+          do: {:ok, node},
+          else: {:error, {:node_is, place(node)}}
+    end
   end
 
   @doc """
@@ -302,14 +434,6 @@ defmodule Sixnet.Overlay.CARotation do
   """
   @spec rerender() :: {:ok, %{queued: non_neg_integer()}}
   def rerender, do: {:ok, %{queued: enqueue_fleet()}}
-
-  # See "And once more after it commits".
-  defp requeued({:ok, _changed} = changed) do
-    enqueue_fleet()
-    changed
-  end
-
-  defp requeued(refused), do: refused
 
   defp enqueue_fleet do
     {:ok, jobs} =
@@ -337,7 +461,10 @@ defmodule Sixnet.Overlay.CARotation do
   # Each node of the fleet with what it was last rendered and what it last
   # said, as far as `root` goes. A bundle is certificates one after another,
   # so a document carrying a root is one containing its PEM.
-  defp standing(%{certificate_pem: certificate_pem, fingerprint: fingerprint}) do
+  #
+  # Of a retired root, a node that joined after the last join material
+  # carrying it could be redeemed is not asked.
+  defp standing(%{certificate_pem: certificate_pem, fingerprint: fingerprint} = root) do
     newest =
       from(revision in NodeConfigRevision,
         where: revision.node_id == parent_as(:node).id,
@@ -349,7 +476,7 @@ defmodule Sixnet.Overlay.CARotation do
         }
       )
 
-    from(node in fleet(),
+    from(node in asked(root),
       left_lateral_join: newest in subquery(newest),
       on: true,
       left_join: report in TrustReport,
@@ -358,6 +485,8 @@ defmodule Sixnet.Overlay.CARotation do
       on: presence.node_id == node.id,
       left_join: mark in RenderMark,
       on: mark.node_id == node.id,
+      left_join: acceptance in CAAcceptance,
+      on: acceptance.node_id == node.id and acceptance.root == ^fingerprint,
       order_by: node.id,
       select: %{
         node_id: node.id,
@@ -373,16 +502,33 @@ defmodule Sixnet.Overlay.CARotation do
         held: fragment("coalesce(? = ANY(?), false)", type(^fingerprint, :string), report.roots),
         version: presence.version,
         last_seen_at: presence.last_seen_at,
-        render: mark.outcome
+        render: mark.outcome,
+        accepted: acceptance.reason,
+        accepted_at: acceptance.at
       }
     )
     |> Repo.all()
   end
 
+  defp asked(%{state: :retired, retired_at: %DateTime{} = retired_at}) do
+    joined_by =
+      DateTime.add(
+        retired_at,
+        EnrollmentFlow.preauth_ttl_seconds() + @join_material_margin_seconds,
+        :second
+      )
+
+    from(node in fleet(), where: node.inserted_at <= ^joined_by)
+  end
+
+  defp asked(_live), do: fleet()
+
+  # A node holds a live root when it names it and its newest document carries
+  # it. See "Holding a root takes the node's word and its document".
   defp behind(root) do
-    for node <- standing(root), not node.held do
+    for node <- standing(root), not (node.held and node.rendered) do
       node
-      |> Map.drop([:held, :rendered])
+      |> Map.drop([:held, :rendered, :accepted, :accepted_at])
       |> Map.put(:reason, reason(node))
     end
   end
@@ -392,14 +538,36 @@ defmodule Sixnet.Overlay.CARotation do
   defp reason(%{reported: nil}), do: :not_reported
   defp reason(_node), do: :not_installed
 
-  defp trusting(root) do
-    for node <- standing(root), node.held or node.rendered do
-      %{
-        node_id: node.node_id,
-        name: node.name,
-        reason: if(node.held, do: :reports_it, else: :rendered_with_it),
-        last_seen_at: node.last_seen_at
-      }
-    end
+  # See "A retirement is finished when every node has said so".
+  defp retirement(root) do
+    nodes = Enum.group_by(standing(root), &place/1)
+
+    %{
+      root: root,
+      trusted_by:
+        for node <- Map.get(nodes, :trusting, []) do
+          node
+          |> Map.take([:node_id, :name, :last_seen_at])
+          |> Map.put(:reason, if(node.held, do: :reports_it, else: :rendered_with_it))
+        end,
+      unknown:
+        for node <- Map.get(nodes, :unknown, []) do
+          Map.take(node, [:node_id, :name, :version, :last_seen_at])
+        end,
+      accepted:
+        for node <- Map.get(nodes, :accepted, []) do
+          node
+          |> Map.take([:node_id, :name, :last_seen_at])
+          |> Map.merge(%{reason: node.accepted, at: node.accepted_at})
+        end
+    }
   end
+
+  # Where a node stands with a retired root. What it says comes first: an
+  # acceptance settles a node that says nothing, and only that.
+  defp place(%{held: true}), do: :trusting
+  defp place(%{rendered: true}), do: :trusting
+  defp place(%{reported: reported}) when is_list(reported), do: :done
+  defp place(%{accepted: reason}) when is_binary(reason), do: :accepted
+  defp place(_silent), do: :unknown
 end

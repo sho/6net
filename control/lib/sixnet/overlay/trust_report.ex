@@ -35,12 +35,27 @@ defmodule Sixnet.Overlay.TrustReport do
   `record/2` reads the row and writes only when what the node says differs
   from it, so a node that is up to date costs one read by primary key per
   poll, and a node that says nothing and has no row costs the same.
+
+  ## A change waits for a move of issuance
+
+  A write here changes the answer to the question a move of issuance asks.
+  So it is made holding `overlay:ca:fleet` shared, which that move holds
+  exclusive from before it asks until it has moved
+  (`Sixnet.Overlay.CA`, "The locks"). A node that takes back what it said has
+  either done so before the question, and is counted, or does so after
+  issuance has moved. Only a changed report takes the lock, so a steady fleet
+  does not wait on it either.
+
+  What that cannot hold is a client replaced with an older one after issuance
+  has moved: it goes back on its word then, and is where an older client
+  always was.
   """
 
   use Ecto.Schema
 
   import Ecto.Query
 
+  alias Sixnet.Overlay.CA
   alias Sixnet.Overlay.Node
   alias Sixnet.Repo
 
@@ -95,17 +110,28 @@ defmodule Sixnet.Overlay.TrustReport do
         :ok
 
       {_held, nil} ->
-        Repo.delete_all(said)
-        :ok
+        changed(fn -> Repo.delete_all(said) end)
 
       {_held, roots} ->
-        Repo.insert!(
-          %__MODULE__{node_id: node_id, roots: roots, at: DateTime.utc_now()},
-          on_conflict: {:replace, [:roots, :at]},
-          conflict_target: [:node_id]
-        )
-
-        :ok
+        changed(fn ->
+          Repo.insert!(
+            %__MODULE__{node_id: node_id, roots: roots, at: DateTime.utc_now()},
+            on_conflict: {:replace, [:roots, :at]},
+            conflict_target: [:node_id]
+          )
+        end)
     end
+  end
+
+  # See "A change waits for a move of issuance".
+  defp changed(write) do
+    {:ok, :ok} =
+      Repo.transact(fn ->
+        :ok = CA.lock_fleet(:shared)
+        write.()
+        {:ok, :ok}
+      end)
+
+    :ok
   end
 end
