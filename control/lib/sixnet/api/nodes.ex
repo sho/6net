@@ -18,8 +18,11 @@ defmodule Sixnet.Api.Nodes do
   alias Sixnet.Api.Lookup
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
   alias Sixnet.Tenants.Tenant
@@ -59,7 +62,9 @@ defmodule Sixnet.Api.Nodes do
   @doc """
   A node the tenant has, or had, across all of its networks. `network_ids` is
   the tenant's networks it has an address in, and `control_closed` whether the
-  tenant has closed every one it could be served from.
+  tenant has closed every one it could be served from. `claim_expires_at` is
+  when the tenant's claim on it lapses, or nil, and `claim_lapsed` whether it
+  has: the tenant's own claim and nobody else's.
   """
   @spec get(Tenant.t(), term()) :: {:ok, map()} | error()
   def get(%Tenant{} = tenant, id) do
@@ -68,14 +73,52 @@ defmodule Sixnet.Api.Nodes do
   end
 
   defp identity(%Tenant{id: tenant_id}, %Node{} = node) do
+    Map.merge(
+      %{
+        name: node.name,
+        status: node.status,
+        owner: Overlay.node_owner(node),
+        network_ids: network_ids(node, tenant_id),
+        control_closed: Overlay.node_control_closed?(node, tenant_id)
+      },
+      claim_expiry(NodeClaims.live_for(node.id, tenant_id))
+    )
+  end
+
+  defp claim_expiry(nil), do: %{claim_expires_at: nil, claim_lapsed: false}
+
+  defp claim_expiry(%NodeClaim{} = claim) do
     %{
-      name: node.name,
-      status: node.status,
-      owner: Overlay.node_owner(node),
-      network_ids: network_ids(node, tenant_id),
-      control_closed: Overlay.node_control_closed?(node, tenant_id)
+      claim_expires_at: claim.expires_at,
+      claim_lapsed: ClaimExpiry.lapsed?(claim, DateTime.utc_now())
     }
   end
+
+  @doc """
+  Sets when the tenant's claim on a person's device lapses: `"expires_at"`, an
+  RFC 3339 time, or null for never. See `Sixnet.Overlay.ClaimExpiry` for
+  what a lapse does and `Sixnet.Overlay.Nodes.set_claim_expiry/5` for the
+  rules: the expiry only moves later unless `"shorten"` is true, and the
+  expiry it already has changes nothing.
+
+  It finds the tenant's own live claim. A device the tenant does not have, has
+  let go of, or that only another tenant has is `{:error, :not_found}`.
+  """
+  @spec set_claim_expiry(Tenant.t(), Actor.t(), term(), map()) :: {:ok, map()} | error()
+  def set_claim_expiry(%Tenant{id: tenant_id} = tenant, %Actor{} = actor, id, attrs) do
+    with {:ok, node} <- Lookup.node(tenant, id),
+         {:ok, expires_at} <- expires_at(attrs),
+         {:ok, shorten} <- Params.flag(attrs["shorten"]),
+         {:ok, claim} <-
+           Overlay.set_claim_expiry(actor, node, tenant_id, expires_at, shorten: shorten) do
+      {:ok, Map.put(claim_expiry(claim), :id, node.id)}
+    end
+  end
+
+  # The key must be there: a body without one is not a request for never.
+  defp expires_at(%{"expires_at" => nil}), do: {:ok, nil}
+  defp expires_at(%{"expires_at" => at}), do: Params.time(at)
+  defp expires_at(_attrs), do: {:error, :invalid}
 
   defp network_ids(%Node{id: node_id}, tenant_id) do
     Repo.all(

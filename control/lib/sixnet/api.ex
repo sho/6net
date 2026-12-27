@@ -261,7 +261,8 @@ defmodule Sixnet.Api do
   @spec enroll_machine(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | error()
   def enroll_machine(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
-    with {:ok, network} <- get_network(tenant, network_id),
+    with :ok <- no_claim_expiry(attrs),
+         {:ok, network} <- get_network(tenant, network_id),
          {:ok, %Subject{kind: "machine", computer_id: nil, removed_at: nil} = machine} <-
            subject(tenant, network, id),
          {:ok, _gateway} <- Overlay.ensure_gateway(network),
@@ -310,7 +311,8 @@ defmodule Sixnet.Api do
   @spec enroll_computer(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, {:kept, Ecto.UUID.t()} | {:minted, map()}} | error()
   def enroll_computer(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
-    with {:ok, %Network{closed_at: closed_at} = network} <- get_network(tenant, network_id),
+    with :ok <- no_claim_expiry(attrs),
+         {:ok, %Network{closed_at: closed_at} = network} <- get_network(tenant, network_id),
          {:ok, %Subject{removed_at: nil} = computer} <- computer(tenant, network, id),
          computer_id = computer.id,
          {:ok, %Subject{kind: "machine", computer_id: ^computer_id, removed_at: nil} = machine} <-
@@ -394,6 +396,10 @@ defmodule Sixnet.Api do
   @doc """
   Mints the join material for a device of a person who is a member of the
   network. `"label"` names the device.
+
+  `"claim_expires_in"`, whole seconds, gives the tenant's claim on the device
+  an expiry that long after the device joins or is attached with this
+  material (`Sixnet.Overlay.ClaimExpiry`). Without it the claim never lapses.
   """
   @spec enroll_person(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, %{enrollment: map()}} | error()
@@ -401,9 +407,15 @@ defmodule Sixnet.Api do
     with {:ok, network} <- get_network(tenant, network_id),
          {:ok, person} <- Lookup.live_person(tenant, person_id),
          {:ok, label} <- device_label(attrs["label"]),
+         {:ok, expiry} <- claim_expires_in(attrs),
          {:ok, gateway} <- Overlay.ensure_gateway(network),
          {:ok, minted} <-
-           Overlay.create_enrollment_for_user(%{actor | network_id: network.id}, person, label) do
+           Overlay.create_enrollment_for_user(
+             %{actor | network_id: network.id},
+             person,
+             label,
+             expiry
+           ) do
       {:ok, %{enrollment: Overlay.join_material(minted, gateway)}}
     else
       {:error, :subject_not_in_organization} -> {:error, :not_found}
@@ -419,6 +431,25 @@ defmodule Sixnet.Api do
   end
 
   defp device_label(_other), do: {:error, :invalid}
+
+  # A year of seconds fits many times over; the bound is there so the instant
+  # it names can always be written.
+  @max_claim_seconds 100 * 366 * 86_400
+
+  defp claim_expires_in(%{"claim_expires_in" => seconds})
+       when is_integer(seconds) and seconds in 1..@max_claim_seconds//1,
+       do: {:ok, [claim_expires_in: seconds]}
+
+  defp claim_expires_in(%{"claim_expires_in" => nil}), do: {:ok, []}
+  defp claim_expires_in(%{"claim_expires_in" => _other}), do: {:error, :invalid}
+  defp claim_expires_in(_attrs), do: {:ok, []}
+
+  # Only a person's device has a claim that lapses. A machine, a runtime or a
+  # computer is unattended, and nobody is there to sign in again.
+  defp no_claim_expiry(%{"claim_expires_in" => given}) when not is_nil(given),
+    do: {:error, :claim_expiry_not_allowed}
+
+  defp no_claim_expiry(_attrs), do: :ok
 
   @doc """
   Revokes one of the tenant's nodes that the network carries. The node loses

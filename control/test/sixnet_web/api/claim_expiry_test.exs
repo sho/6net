@@ -1,0 +1,853 @@
+defmodule SixnetWeb.Api.ClaimExpiryTest do
+  @moduledoc """
+  A tenant's claim on a person's device with an expiry
+  (`Sixnet.Overlay.ClaimExpiry`): over HTTP as each tenant, as the device
+  and as the head, with the jobs run by hand.
+
+  A lapse is made here by sending a time that has passed, which is what the
+  render's clock, the database's, reads as lapsed. The sweep is tried against
+  that clock once, with a claim one second long.
+  """
+
+  # Not async, for the reason `Sixnet.Overlay.NodeLedgerTest` is not.
+  use SixnetWeb.ConnCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Ecto.Query
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Ledger
+  alias Sixnet.Overlay.ClaimExpirySweeper
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeKey
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Repo
+  alias Sixnet.Tenants
+  alias SixnetWeb.OverlayRouter
+
+  @day 86_400
+  @past "2020-01-01T00:00:00.000000Z"
+
+  setup do
+    %{node: gateway} = platform!()
+    %{one: tenant!("https://one.example"), gateway: gateway.id}
+  end
+
+  ## A tenant, its networks and what is in them
+
+  # Two networks and a person in both, who has a handle a policy can name. A
+  # server in each: the first's listens on 22 and 8080, the second's is the
+  # one the second network's policy lets the person reach.
+  defp tenant!(origin) do
+    {:ok, tenant, credential} =
+      Tenants.create("tenant-#{System.unique_integer([:positive])}", login_origin: origin)
+
+    [first, second] = [network!(credential), network!(credential)]
+    person = UUIDv7.generate()
+    handle = "ada-#{System.unique_integer([:positive])}@example.com"
+    call!(credential, :put, "/people/#{person}", 200, %{label: "Ada", handle: handle})
+    for network <- [first, second], do: call!(credential, :put, members(network, person), 200)
+    server = machine_node!(credential, first)
+
+    %{
+      id: tenant.id,
+      origin: origin,
+      credential: credential,
+      networks: [first, second],
+      person: person,
+      handle: handle,
+      server: server,
+      web: service!(credential, first, server, 8080),
+      ssh: service!(credential, first, server, 22, "ssh"),
+      other_server: machine_node!(credential, second)
+    }
+  end
+
+  defp members(network, person), do: "/networks/#{network}/members/#{person}"
+
+  defp mint!(tenant, body) do
+    path = members(hd(tenant.networks), tenant.person) <> "/enrollments"
+    %{"enrollment" => material} = call!(tenant.credential, :post, path, 201, body)
+    material
+  end
+
+  # A person's device, joined with this enrolment body.
+  defp join!(tenant, body \\ %{label: "laptop"}) do
+    material = mint!(tenant, body)
+    laptop = Map.put(register!(material), :credential, nil)
+    run_jobs()
+    exchange = Map.take(material, ~w(enrollment_id nonce))
+
+    assert {200, %{"node_credential" => credential}} =
+             as_device(laptop, hd(tenant.networks), :post, "/overlay/enroll/exchange", exchange)
+
+    %{laptop | credential: credential}
+  end
+
+  defp attach!(tenant, laptop, from, body \\ %{label: "work laptop"}) do
+    material = Map.take(mint!(tenant, body), ~w(enrollment_id nonce))
+    assert {200, _attached} = as_device(laptop, from, :post, "/overlay/enroll/attach", material)
+    run_jobs()
+  end
+
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+
+  # One call from the device at its address in this network, as the gateway
+  # forwards it.
+  defp as_device(laptop, network, method, path, body \\ %{}) do
+    conn =
+      Plug.Test.conn(method, path, Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("x-overlay-peer", address!(network, laptop.id))
+      |> put_req_header("x-node-capver", "2")
+
+    conn =
+      if laptop.credential,
+        do: put_req_header(conn, "authorization", "Bearer " <> laptop.credential),
+        else: conn
+
+    conn = OverlayRouter.call(conn, OverlayRouter.init([]))
+    {conn.status, if(conn.resp_body != "", do: Jason.decode!(conn.resp_body))}
+  end
+
+  defp config(laptop, network) do
+    assert {200, config} = as_device(laptop, network, :get, "/overlay/self/config")
+    config
+  end
+
+  ## The claim, as its tenant reads and sets it
+
+  defp set(tenant, laptop, body, status \\ 200),
+    do: call!(tenant.credential, :put, "/nodes/#{laptop.id}/claim-expiry", status, body)
+
+  defp lapse!(tenant, laptop) do
+    assert %{"claim_lapsed" => true} = set(tenant, laptop, %{expires_at: @past, shorten: true})
+    run_jobs()
+  end
+
+  defp renew!(tenant, laptop, at \\ in_days(180)) do
+    assert %{"claim_lapsed" => false} = set(tenant, laptop, %{expires_at: at})
+    run_jobs()
+  end
+
+  defp in_days(days),
+    do: DateTime.utc_now() |> DateTime.add(days * @day) |> DateTime.to_iso8601()
+
+  defp node(tenant, laptop, status \\ 200),
+    do: call!(tenant.credential, :get, "/nodes/#{laptop.id}", status)
+
+  # The tenant's claim as its row says it. Every fold writes the row again.
+  defp claim(tenant, laptop) do
+    from(c in NodeClaim, where: c.node_id == ^laptop.id and c.tenant_id == ^tenant.id)
+    |> Repo.one!()
+    |> Map.from_struct()
+    |> Map.drop([:__meta__, :updated_at])
+  end
+
+  defp kinds(laptop) do
+    Repo.all(
+      from(e in NodeEvent, where: e.node_id == ^laptop.id, order_by: e.seq, select: e.kind)
+    )
+  end
+
+  defp said(laptop, kind), do: Enum.count(kinds(laptop), &(&1 == kind))
+
+  defp seconds_from_now(iso) do
+    {:ok, at, 0} = DateTime.from_iso8601(iso)
+    DateTime.diff(at, DateTime.utc_now())
+  end
+
+  ## What the network carries
+
+  defp addresses(tenant, laptop) do
+    for network <- tenant.networks,
+        %{"nodes" => nodes} = call!(tenant.credential, :get, "/networks/#{network}/nodes", 200),
+        %{"node_id" => id, "address" => "fd06:" <> _ = address} <- nodes,
+        id == laptop.id,
+        do: address
+  end
+
+  defp head_world(%{head_node_id: head_node_id}), do: as_head(:get, "/world/#{head_node_id}")
+  defp head_world(node_id), do: head_world(Repo.get!(Node, node_id))
+
+  # A document as it stands, whatever revision it is.
+  defp standing(document), do: Map.delete(document, "revision")
+
+  # Whether a document names one of these addresses anywhere in it.
+  defp names?(document, addresses) do
+    text = Jason.encode!(document)
+    Enum.any?(addresses, &(text =~ ~r/#{Regex.escape(&1)}(?![0-9a-f])/))
+  end
+
+  defp check(tenant, network, from, to, port) do
+    query = URI.encode_query(%{from: from, to: to, port: port})
+    call!(tenant.credential, :get, "/networks/#{network}/check?#{query}", 200)
+  end
+
+  defp allowed?(tenant, network, from, to, port),
+    do: check(tenant, network, from, to, port)["allowed"]
+
+  defp reach!(tenant, body) do
+    path = "/networks/#{hd(tenant.networks)}/reach"
+    %{"id" => id} = call!(tenant.credential, :post, path, 201, body)
+    id
+  end
+
+  # Every way a device is an end of a path, in the tenant's two networks: a
+  # path it was given to a service, one it holds as the operator of a machine,
+  # one to a service of its own, and one a network's policy draws.
+  defp paths!(tenant, laptop) do
+    [first, second] = tenant.networks
+    web = reach!(tenant, %{node_id: laptop.id, service_id: tenant.web, expires_at: in_an_hour()})
+
+    operator =
+      reach!(tenant, %{
+        node_id: laptop.id,
+        service_id: tenant.ssh,
+        basis: "machine_operator",
+        basis_ref: UUIDv7.generate(),
+        expires_at: nil
+      })
+
+    own = service!(tenant.credential, first, laptop.id, 3000)
+    inward = reach!(tenant, %{node_id: tenant.server, service_id: own, expires_at: in_an_hour()})
+
+    %{"address" => box} =
+      call!(tenant.credential, :get, "/networks/#{second}/nodes/#{tenant.other_server}", 200)
+
+    policy = """
+    {
+      "groups": {"group:eng": ["#{tenant.handle}"]},
+      "hosts": {"box": "#{box}"},
+      "acls": [{"action": "accept", "proto": "tcp", "src": ["group:eng"], "dst": ["box:9000"]}]
+    }
+    """
+
+    call!(tenant.credential, :put, "/networks/#{second}/policy", 200, %{policy: policy})
+    run_jobs()
+    %{web: web, operator: operator, inward: inward, own: own}
+  end
+
+  # Each path as `check` answers it: the device's three outward, and the one
+  # to it.
+  defp reach(tenant, laptop) do
+    [first, second] = tenant.networks
+
+    %{
+      web: allowed?(tenant, first, laptop.id, tenant.server, 8080),
+      operator: allowed?(tenant, first, laptop.id, tenant.server, 22),
+      inward: allowed?(tenant, first, tenant.server, laptop.id, 3000),
+      policy: allowed?(tenant, second, laptop.id, tenant.other_server, 9000)
+    }
+  end
+
+  # The rows a lapse must not touch.
+  defp rows(laptop) do
+    drop = &Map.drop(Map.from_struct(&1), [:__meta__, :organization, :node, :updated_at])
+
+    grants = Repo.all(from(g in NodeGrant, where: g.node_id == ^laptop.id, order_by: g.id))
+    services = Repo.all(from(s in NodeService, where: s.node_id == ^laptop.id, order_by: s.id))
+    # A key's row is written again by every fold, so it is told by what it says.
+    keys =
+      Repo.all(
+        from(k in NodeKey,
+          where: k.node_id == ^laptop.id,
+          order_by: k.node_key,
+          select: {k.node_key, k.active_from, k.active_until}
+        )
+      )
+
+    paths =
+      Repo.all(
+        from(r in ReachGrant,
+          left_join: s in NodeService,
+          on: s.id == r.service_id,
+          where: r.grantee_node_id == ^laptop.id or s.node_id == ^laptop.id,
+          order_by: r.id
+        )
+      )
+
+    node = Repo.get!(Node, laptop.id)
+
+    %{
+      grants: Enum.map(grants, drop),
+      services: Enum.map(services, drop),
+      keys: keys,
+      paths: Enum.map(paths, &Map.take(&1, [:id, :status, :expires_at, :basis, :basis_ref])),
+      node: {node.status, node.head_node_id, node.node_credential_hash}
+    }
+  end
+
+  describe "a device joins with an expiry" do
+    test "which is its claim's, and is told to the tenant and to the device", ctx do
+      %{one: one} = ctx
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+
+      assert %{"claim_expires_at" => at, "claim_lapsed" => false} = node(one, laptop)
+      assert_in_delta seconds_from_now(at), 180 * @day, 60
+      assert "claimed" in kinds(laptop)
+      assert said(laptop, "claim_expiry_set") == 0
+
+      for network <- one.networks do
+        %{"nodes" => nodes} = call!(one.credential, :get, "/networks/#{network}/nodes", 200)
+
+        assert %{"claim_expires_at" => ^at, "claim_lapsed" => false} =
+                 Enum.find(nodes, &(&1["node_id"] == laptop.id))
+
+        # A machine's node has no expiry to tell.
+        assert Enum.all?(nodes -- [Enum.find(nodes, &(&1["node_id"] == laptop.id))], fn node ->
+                 {node["claim_expires_at"], node["claim_lapsed"]} == {nil, false}
+               end)
+      end
+
+      config = config(laptop, hd(one.networks))
+      assert [^at, ^at] = Enum.map(config["grants"], & &1["expires_at"])
+      refute Map.has_key?(config, "lapsed")
+    end
+
+    test "and a second tenant's attach carries that tenant's own", ctx do
+      %{one: one} = ctx
+      two = tenant!("https://two.example")
+      laptop = join!(one)
+      attach!(two, laptop, hd(one.networks), %{label: "work", claim_expires_in: 30 * @day})
+
+      assert %{"claim_expires_at" => nil, "claim_lapsed" => false} = node(one, laptop)
+      assert %{"claim_expires_at" => at} = node(two, laptop)
+      assert_in_delta seconds_from_now(at), 30 * @day, 60
+
+      by_network =
+        Map.new(config(laptop, hd(one.networks))["grants"], &{&1["org_id"], &1["expires_at"]})
+
+      assert by_network ==
+               Map.new(
+                 for({tenant, at} <- [{one, nil}, {two, at}], id <- tenant.networks, do: {id, at})
+               )
+    end
+
+    test "only as a person's, and only for a time that could be meant", ctx do
+      %{one: one} = ctx
+      [network, _other] = one.networks
+      enrollments = members(network, one.person) <> "/enrollments"
+
+      for bad <- [0, -1, "180", 1.5, 100 * 366 * @day + 1] do
+        assert %{"error" => "invalid"} =
+                 call!(one.credential, :post, enrollments, 422, %{claim_expires_in: bad})
+      end
+
+      machine = machine!(one.credential, network)
+      computer = site_computer!(one.credential, network)
+
+      for path <- [
+            "/networks/#{network}/subjects/#{machine}/enrollments",
+            "/networks/#{network}/computers/#{computer.computer}/enrollments"
+          ] do
+        assert %{"error" => "claim_expiry_not_allowed"} =
+                 call!(one.credential, :post, path, 422, %{
+                   claim_expires_in: @day,
+                   machine_id: computer.machine
+                 })
+      end
+    end
+  end
+
+  describe "a network nobody gave an expiry" do
+    test "is told nothing new, and is never swept", ctx do
+      %{one: one} = ctx
+      laptop = join!(one)
+      [first, _second] = one.networks
+
+      config = config(laptop, first)
+
+      assert config |> Map.keys() |> Enum.sort() ==
+               ~w(capver_floor egress gateway grants leasable node_id origin renderer_version
+                  revision services update)
+
+      for place <- config["grants"] do
+        assert place |> Map.keys() |> Enum.sort() == ~w(address label org org_id)
+      end
+
+      assert %{"claim_expires_at" => nil, "claim_lapsed" => false} = node(one, laptop)
+      worlds = for node <- [laptop, one.server, ctx.gateway], do: head_world(node)
+      events = kinds(laptop)
+
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep(~U[2999-01-01 00:00:00.000000Z])
+      run_jobs()
+
+      assert kinds(laptop) == events
+      assert config(laptop, first) == config
+      assert for(node <- [laptop, one.server, ctx.gateway], do: head_world(node)) == worlds
+    end
+  end
+
+  describe "a lapsed device" do
+    setup ctx do
+      laptop = join!(ctx.one, %{label: "laptop", claim_expires_in: 180 * @day})
+      paths = paths!(ctx.one, laptop)
+      %{laptop: laptop, paths: paths}
+    end
+
+    test "is an end of no path, has no address to call from, and loses no row", ctx do
+      %{one: one, laptop: laptop} = ctx
+      [first, second] = one.networks
+      mine = addresses(one, laptop)
+      assert length(mine) == 2
+
+      # Every path stands, and every node that is an end of one is told it.
+      assert reach(one, laptop) == %{web: true, operator: true, inward: true, policy: true}
+      others = [one.server, one.other_server, ctx.gateway]
+      for node <- others, do: assert(names?(head_world(node), mine))
+      assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(mine)
+      assert head_world(laptop)["filters"] != []
+      rows = rows(laptop)
+
+      lapse!(one, laptop)
+
+      # The device's own World is empty, and it is still the head's node.
+      world = head_world(laptop)
+
+      assert {world["addresses"], world["names"], world["dns"], world["filters"]} ==
+               {[], [], [], []}
+
+      assert Repo.get!(Node, laptop.id).status == :active
+
+      # No other node is told an address, a name or a path of it: neither the
+      # paths that were granted nor the one the second network's policy drew.
+      for node <- others, do: refute(names?(head_world(node), mine))
+
+      # `check` says why, for each path and in each direction.
+      for {network, from, to, port} <- [
+            {first, laptop.id, one.server, 8080},
+            {first, laptop.id, one.server, 22},
+            {first, one.server, laptop.id, 3000},
+            {second, laptop.id, one.other_server, 9000}
+          ] do
+        assert %{"allowed" => false, "reason" => "claim_expired"} =
+                 check(one, network, from, to, port)
+      end
+
+      # It is refused at the door from each of its addresses, in words a
+      # device retries.
+      for network <- one.networks do
+        assert {401, %{"error" => "claim_expired"}} =
+                 as_device(laptop, network, :get, "/overlay/self/config")
+
+        assert {401, %{"error" => "claim_expired"}} =
+                 as_device(laptop, network, :post, "/overlay/self/presence", %{version: "1.0.0"})
+      end
+
+      # It is not on the map, and the tenant is still told where it was.
+      for network <- one.networks do
+        map = call!(one.credential, :get, "/networks/#{network}/map", 200)
+        refute names?(map, mine)
+      end
+
+      assert addresses(one, laptop) == mine
+      assert %{"claim_lapsed" => true, "status" => "active"} = node(one, laptop)
+
+      # Nothing ended: every grant, service, path and key is the row it was.
+      assert rows(laptop) == rows
+    end
+
+    test "is back as it was once the claim is renewed", ctx do
+      %{one: one, laptop: laptop, paths: paths} = ctx
+      [first, _second] = one.networks
+      nodes = [laptop.id, one.server, one.other_server, ctx.gateway]
+      worlds = for node <- nodes, do: standing(head_world(node))
+      config = config(laptop, first)
+      mine = addresses(one, laptop)
+      rows = rows(laptop)
+      reach = reach(one, laptop)
+
+      lapse!(one, laptop)
+      refute for(node <- nodes, do: standing(head_world(node))) == worlds
+
+      renew!(one, laptop)
+
+      # The same addresses, names and paths, to it and from it, on every node.
+      assert for(node <- nodes, do: standing(head_world(node))) == worlds
+      assert addresses(one, laptop) == mine
+      assert reach(one, laptop) == reach
+
+      # Each path is the row it was, with the expiry of its own it had: the
+      # operator's still has none, and the others still end within the hour.
+      assert rows(laptop) == rows
+      assert %ReachGrant{expires_at: nil, status: :active} = Repo.get!(ReachGrant, paths.operator)
+      assert %ReachGrant{expires_at: %DateTime{}} = Repo.get!(ReachGrant, paths.web)
+
+      # And the device is told the same, but for when its claim now lapses.
+      renewed = config(laptop, first)
+      place = &Map.delete(&1, "expires_at")
+      assert Enum.map(renewed["grants"], place) == Enum.map(config["grants"], place)
+      assert Map.drop(renewed, ["grants", "revision"]) == Map.drop(config, ["grants", "revision"])
+      assert [at, at] = Enum.map(renewed["grants"], & &1["expires_at"])
+      assert at == node(one, laptop)["claim_expires_at"]
+    end
+
+    test "is not let back by a path of its own running out and being granted again", ctx do
+      %{one: one, laptop: laptop} = ctx
+      lapse!(one, laptop)
+
+      # A new path to the device, and from it, while it is lapsed.
+      own = service!(one.credential, hd(one.networks), laptop.id, 4000)
+      reach!(one, %{node_id: one.server, service_id: own, expires_at: in_an_hour()})
+      run_jobs()
+
+      refute names?(head_world(one.server), addresses(one, laptop))
+      assert head_world(laptop)["filters"] == []
+    end
+  end
+
+  describe "the sweep" do
+    test "records a lapse when the clock passes the expiry, once", ctx do
+      %{one: one} = ctx
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 1})
+      mine = addresses(one, laptop)
+      claimed_at = claim(one, laptop).claimed_at
+
+      # Not yet due by the clock it is asked at.
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep(claimed_at)
+      assert said(laptop, "claim_lapsed") == 0
+
+      Process.sleep(1_100)
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      assert %{lapsed_at: %DateTime{}, ended_at: nil} = claim(one, laptop)
+      assert said(laptop, "claim_lapsed") == 1
+
+      # The sweep is what has the documents rendered again.
+      run_jobs()
+      assert head_world(laptop)["addresses"] == []
+      refute names?(head_world(one.server), mine)
+      refute names?(head_world(ctx.gateway), mine)
+
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep()
+      assert said(laptop, "claim_lapsed") == 1
+    end
+
+    test "run as the job it is scheduled as", ctx do
+      laptop = join!(ctx.one, %{label: "laptop", claim_expires_in: 1})
+      Process.sleep(1_100)
+
+      assert :ok = perform_job(ClaimExpirySweeper, %{})
+      assert said(laptop, "claim_lapsed") == 1
+    end
+
+    test "leaves a claim that was renewed, ended or already recorded", ctx do
+      %{one: one} = ctx
+      renewed = join!(one, %{label: "renewed", claim_expires_in: @day})
+      ended = join!(one, %{label: "ended", claim_expires_in: @day})
+      lapsed = join!(one, %{label: "lapsed", claim_expires_in: @day})
+
+      lapse!(one, lapsed)
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      renew!(one, renewed, in_days(400))
+      call!(one.credential, :delete, "/nodes/#{ended.id}", 200, %{reason: "sold"})
+      run_jobs()
+
+      # A year on, the first two are not due and the third is recorded.
+      later = DateTime.add(DateTime.utc_now(), 365 * @day)
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep(later)
+      assert {said(renewed, "claim_lapsed"), said(ended, "claim_lapsed")} == {0, 0}
+      assert said(lapsed, "claim_lapsed") == 1
+    end
+  end
+
+  describe "setting the expiry" do
+    setup ctx do
+      %{laptop: join!(ctx.one, %{label: "laptop", claim_expires_in: 30 * @day})}
+    end
+
+    test "again with the same time changes nothing", ctx do
+      %{one: one, laptop: laptop} = ctx
+      at = in_days(180)
+
+      assert %{"id" => id, "claim_expires_at" => held, "claim_lapsed" => false} =
+               set(one, laptop, %{expires_at: at})
+
+      assert id == laptop.id
+      events = kinds(laptop)
+      assert said(laptop, "claim_expiry_set") == 1
+
+      assert %{"claim_expires_at" => ^held} = set(one, laptop, %{expires_at: at})
+      # However the same instant is written.
+      assert %{"claim_expires_at" => ^held} = set(one, laptop, %{expires_at: held})
+      run_jobs()
+      assert kinds(laptop) == events
+    end
+
+    test "to an earlier time is not taken unless the tenant says it means it", ctx do
+      %{one: one, laptop: laptop} = ctx
+      %{"claim_expires_at" => held} = node(one, laptop)
+      events = kinds(laptop)
+
+      # A late repeat of an old renewal, and a time that has passed.
+      for earlier <- [in_days(7), @past] do
+        assert %{"claim_expires_at" => ^held, "claim_lapsed" => false} =
+                 set(one, laptop, %{expires_at: earlier})
+      end
+
+      assert kinds(laptop) == events
+
+      assert %{"claim_expires_at" => sooner} =
+               set(one, laptop, %{expires_at: in_days(7), shorten: true})
+
+      assert_in_delta seconds_from_now(sooner), 7 * @day, 60
+      assert said(laptop, "claim_expiry_set") == 1
+    end
+
+    test "to never, and back to a time only when meant", ctx do
+      %{one: one, laptop: laptop} = ctx
+
+      assert %{"claim_expires_at" => nil, "claim_lapsed" => false} =
+               set(one, laptop, %{expires_at: nil})
+
+      # Never is the latest there is.
+      assert %{"claim_expires_at" => nil} = set(one, laptop, %{expires_at: in_days(180)})
+      assert said(laptop, "claim_expiry_set") == 1
+
+      assert %{"claim_expires_at" => at} =
+               set(one, laptop, %{expires_at: in_days(180), shorten: true})
+
+      assert_in_delta seconds_from_now(at), 180 * @day, 60
+    end
+
+    test "to a time that has passed lapses it from then, and the sweep records it", ctx do
+      %{one: one, laptop: laptop} = ctx
+      mine = addresses(one, laptop)
+
+      assert %{"claim_lapsed" => true, "claim_expires_at" => @past} =
+               set(one, laptop, %{expires_at: @past, shorten: true})
+
+      # Refused at once, before any job has run or the sweep has come round.
+      assert {401, %{"error" => "claim_expired"}} =
+               as_device(laptop, hd(one.networks), :get, "/overlay/self/config")
+
+      assert %{lapsed_at: nil} = claim(one, laptop)
+      run_jobs()
+      assert head_world(laptop)["addresses"] == []
+      refute names?(head_world(one.server), mine)
+
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      assert %{lapsed_at: %DateTime{}} = claim(one, laptop)
+
+      # Never renews it as a later time does, and the recorded lapse is gone.
+      assert %{"claim_lapsed" => false} = set(one, laptop, %{expires_at: nil})
+      run_jobs()
+      assert %{lapsed_at: nil, expires_at: nil} = claim(one, laptop)
+      assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(mine)
+    end
+
+    test "is refused without a time, and for a device that is not a person's", ctx do
+      %{one: one, laptop: laptop} = ctx
+      events = kinds(laptop)
+
+      for bad <- [%{}, %{expires_at: "soon"}, %{expires_at: 180}, %{shorten: true}] do
+        assert %{"error" => "invalid"} = set(one, laptop, bad, 422)
+      end
+
+      assert %{"error" => "not_a_persons_device"} =
+               set(one, %{id: one.server}, %{expires_at: in_days(1), shorten: true}, 409)
+
+      assert %{"error" => "not_found"} =
+               set(one, %{id: UUIDv7.generate()}, %{expires_at: in_days(1)}, 404)
+
+      assert kinds(laptop) == events
+    end
+  end
+
+  describe "a device two tenants have" do
+    setup ctx do
+      two = tenant!("https://two.example")
+      laptop = join!(ctx.one, %{label: "laptop", claim_expires_in: 180 * @day})
+      attach!(two, laptop, hd(ctx.one.networks), %{label: "work", claim_expires_in: 90 * @day})
+
+      for tenant <- [ctx.one, two] do
+        reach!(tenant, %{node_id: laptop.id, service_id: tenant.web, expires_at: in_an_hour()})
+      end
+
+      run_jobs()
+      %{two: two, laptop: laptop}
+    end
+
+    defp open?(tenant, laptop),
+      do: allowed?(tenant, hd(tenant.networks), laptop.id, tenant.server, 8080)
+
+    for {lapsed, other} <- [{:one, :two}, {:two, :one}] do
+      test "is out of #{lapsed}'s networks when its claim lapses, and not #{other}'s", ctx do
+        lapsed = Map.fetch!(ctx, unquote(lapsed))
+        other = Map.fetch!(ctx, unquote(other))
+        %{laptop: laptop} = ctx
+        [theirs, kept] = [addresses(lapsed, laptop), addresses(other, laptop)]
+        before = standing(head_world(other.server))
+        seen = node(other, laptop)
+        rows = rows(laptop)
+
+        lapse!(lapsed, laptop)
+
+        # The other tenant's side is what it was: its server's World to the
+        # byte, its path, its addresses and what it reads of the device.
+        assert standing(head_world(other.server)) == before
+        assert open?(other, laptop)
+        assert addresses(other, laptop) == kept
+        assert node(other, laptop) == seen
+        assert rows(laptop) == rows
+
+        # The device has the other's addresses and paths, and none of these.
+        world = head_world(laptop)
+        assert Enum.sort(world["addresses"]) == Enum.sort(kept)
+        refute names?(world, theirs)
+        refute names?(head_world(lapsed.server), theirs)
+        refute open?(lapsed, laptop)
+
+        # It is admitted from the other's addresses and refused from these.
+        assert {401, %{"error" => "claim_expired"}} =
+                 as_device(laptop, hd(lapsed.networks), :get, "/overlay/self/config")
+
+        config = config(laptop, hd(other.networks))
+        assert Enum.map(config["grants"], & &1["address"]) |> Enum.sort() == Enum.sort(kept)
+
+        # Its home is a network it is still in, and it is told which it lapsed in.
+        assert config["gateway"]["address"] == address!(hd(other.networks), ctx.gateway)
+
+        assert Enum.map(config["lapsed"], & &1["org_id"]) |> Enum.sort() ==
+                 Enum.sort(lapsed.networks)
+
+        assert Enum.all?(config["lapsed"], &(&1["expired_at"] == @past))
+
+        renew!(lapsed, laptop)
+        assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(theirs ++ kept)
+        assert open?(lapsed, laptop)
+        assert standing(head_world(other.server)) == before
+        refute Map.has_key?(config(laptop, hd(lapsed.networks)), "lapsed")
+      end
+    end
+
+    test "is at home with the first tenant again once that one renews", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      home = config(laptop, hd(one.networks))["gateway"]
+
+      lapse!(one, laptop)
+      moved = config(laptop, hd(two.networks))["gateway"]
+      refute moved == home
+
+      renew!(one, laptop)
+      assert config(laptop, hd(one.networks))["gateway"] == home
+    end
+
+    test "has an expiry each tenant sets for itself, and neither sets the other's", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      held = claim(one, laptop)
+
+      # What two sends moves two's claim and nothing of one's.
+      assert %{"claim_expires_at" => @past, "claim_lapsed" => true} =
+               set(two, laptop, %{expires_at: @past, shorten: true})
+
+      assert %{"claim_expires_at" => nil} = set(two, laptop, %{expires_at: nil})
+      run_jobs()
+
+      assert claim(one, laptop) == held
+      assert node(one, laptop)["claim_expires_at"] == DateTime.to_iso8601(held.expires_at)
+      assert node(two, laptop)["claim_expires_at"] == nil
+    end
+
+    test "cannot be renewed or expired by a tenant that does not have it", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      stranger = tenant!("https://three.example")
+      lapse!(one, laptop)
+      claims = {claim(one, laptop), claim(two, laptop)}
+      events = kinds(laptop)
+
+      for body <- [
+            %{expires_at: in_days(180)},
+            %{expires_at: nil},
+            %{expires_at: @past, shorten: true}
+          ] do
+        assert %{"error" => "not_found"} = set(stranger, laptop, body, 404)
+      end
+
+      # Nor by one that let it go.
+      call!(two.credential, :delete, "/nodes/#{laptop.id}", 200, %{reason: "left"})
+      run_jobs()
+      released = kinds(laptop)
+      assert %{"error" => "not_found"} = set(two, laptop, %{expires_at: in_days(180)}, 404)
+
+      assert kinds(laptop) == released
+      assert released -- events == ["claim_ended"]
+      assert claim(one, laptop) == elem(claims, 0)
+      assert %{"claim_lapsed" => true} = node(one, laptop)
+    end
+  end
+
+  describe "a rebuild from the stream" do
+    defp claims(laptop) do
+      Repo.all(from(c in NodeClaim, where: c.node_id == ^laptop.id, order_by: c.claimed_at))
+      |> Enum.map(&Map.drop(Map.from_struct(&1), [:__meta__, :inserted_at, :updated_at]))
+    end
+
+    defp damage!(laptop) do
+      Repo.update_all(from(c in NodeClaim, where: c.node_id == ^laptop.id),
+        set: [expires_at: ~U[1999-01-01 00:00:00.000000Z], lapsed_at: nil]
+      )
+    end
+
+    test "written since: gives each claim the expiry and the lapse it had", ctx do
+      %{one: one} = ctx
+      two = tenant!("https://two.example")
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      attach!(two, laptop, hd(one.networks))
+
+      # Joined with one, lapsed and recorded, renewed, then lapsed again and
+      # not yet recorded. Two's never had one.
+      lapse!(one, laptop)
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      renew!(one, laptop)
+      lapse!(one, laptop)
+
+      assert ~w(claimed claimed claim_expiry_set claim_lapsed claim_expiry_set claim_expiry_set) ==
+               Enum.filter(kinds(laptop), &String.starts_with?(&1, "claim"))
+
+      before = claims(laptop)
+
+      assert [%{expires_at: %DateTime{}, lapsed_at: nil}, %{expires_at: nil, lapsed_at: nil}] =
+               before
+
+      damage!(laptop)
+      refute claims(laptop) == before
+
+      {:ok, _rebuilt} = Ledger.rebuild(NodeEvent.ledger_spec(), laptop.id)
+      assert claims(laptop) == before
+
+      # And with the lapse recorded.
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      recorded = claims(laptop)
+      assert [%{lapsed_at: %DateTime{}}, %{lapsed_at: nil}] = recorded
+      damage!(laptop)
+      {:ok, _rebuilt} = Ledger.rebuild(NodeEvent.ledger_spec(), laptop.id)
+      assert claims(laptop) == recorded
+    end
+
+    test "written before: gives each claim no expiry, as it had", ctx do
+      %{one: one} = ctx
+      laptop = join!(one)
+
+      # The stream of a device that joined before any of this: no expiry on
+      # its `claimed`, and neither of the two new kinds.
+      [claimed] =
+        Repo.all(from(e in NodeEvent, where: e.node_id == ^laptop.id and e.kind == "claimed"))
+
+      refute Map.has_key?(claimed.payload, "expires_at")
+      assert said(laptop, "claim_expiry_set") + said(laptop, "claim_lapsed") == 0
+
+      before = claims(laptop)
+      assert [%{expires_at: nil, lapsed_at: nil}] = before
+      damage!(laptop)
+
+      {:ok, _rebuilt} = Ledger.rebuild(NodeEvent.ledger_spec(), laptop.id)
+      assert claims(laptop) == before
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep(~U[2999-01-01 00:00:00.000000Z])
+    end
+  end
+end

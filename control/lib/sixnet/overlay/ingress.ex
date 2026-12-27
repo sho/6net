@@ -52,6 +52,7 @@ defmodule Sixnet.Overlay.Ingress do
 
   import Ecto.Query
 
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Ingress.InsecureLoopback
@@ -99,21 +100,37 @@ defmodule Sixnet.Overlay.Ingress do
       same node with the same credential is admitted again after a reopen,
       and its refusal must not read as `:unknown_peer`, which tells a node to
       enrol again.
+    * `:claim_expired` — the address is a device's place in a network whose
+      tenant's claim on it has lapsed (`Sixnet.Overlay.ClaimExpiry`).
+      Refused after resolving for the reason a closed organization is: the
+      lapse ended nothing, and the same device with the same credential is
+      admitted again once the claim is renewed.
   """
   @spec admit(Sixnet.Overlay.Ingress.PeerVerifier.claim()) ::
           {:ok, peer()}
-          | {:error, :invalid_peer | :unknown_peer | :organization_closed | atom()}
+          | {:error,
+             :invalid_peer | :unknown_peer | :organization_closed | :claim_expired | atom()}
   @spec admit(Sixnet.Overlay.Ingress.PeerVerifier.claim(), keyword()) ::
           {:ok, peer()}
-          | {:error, :invalid_peer | :unknown_peer | :organization_closed | atom()}
+          | {:error,
+             :invalid_peer | :unknown_peer | :organization_closed | :claim_expired | atom()}
   def admit(claim, opts \\ [])
 
   def admit(%{address: address} = claim, opts) when is_binary(address) do
     with :ok <- Keyword.get_lazy(opts, :verifier, &verifier/0).verify(claim),
          {:ok, resolved} <- resolve(address),
-         :ok <- open(resolved.organization) do
+         :ok <- open(resolved.organization),
+         :ok <- claimed(resolved) do
       {:ok, Map.put(resolved, :address, address)}
     end
+  end
+
+  # A second query, and only for a peer already resolved in an open
+  # organization: `resolve/1` has callers that are not a device's poll.
+  defp claimed(%{node: %Node{id: node_id}, organization: %Network{} = organization}) do
+    if ClaimExpiry.lapsed_place?(node_id, organization, DateTime.utc_now()),
+      do: {:error, :claim_expired},
+      else: :ok
   end
 
   # Read with the grant, in `granted/2`'s one query, so this is the

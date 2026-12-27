@@ -449,6 +449,18 @@ defmodule Sixnet.Overlay.Render do
   organization id, is given for a node more than one tenant has had: each of its
   `grants` then names its own tenant's. A node one tenant has gets no such key.
 
+  ## What a lapse takes out
+
+  `opts.claim_expiries` is when each tenant's claim on the node lapses, by
+  tenant id, for the claims that have an expiry
+  (`Sixnet.Overlay.ClaimExpiry`). Each of the node's `grants` in such a
+  tenant's network carries `expires_at`. `opts.lapsed` is the node's places a
+  lapse has taken out of `grants`, and `lapsed` names them, each with its
+  `org`, `org_id` and the `expired_at` it lapsed at, so the node can say which
+  network to sign in to again. Both keys are left out where there is nothing
+  to say, so the document of a node no claim on has an expiry is the one it
+  always was.
+
   Every other key is present even where its value is `nil`. The node decodes against
   `renderer_version`, and a missing key is indistinguishable from a renderer
   that broke.
@@ -463,13 +475,15 @@ defmodule Sixnet.Overlay.Render do
         ) :: map()
   def config_for(%Node{} = node, grants, services, reach_grants, org_egress, opts) do
     grants_by_place = by_place(grants)
+    origins = opts[:origins] || %{}
+    expiries = opts[:claim_expiries] || %{}
 
     %{
       "renderer_version" => @renderer_version,
       "revision" => opts.revision,
       "capver_floor" => opts.capver_floor,
       "node_id" => node.id,
-      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, opts[:origins] || %{})),
+      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, origins, expiries)),
       "services" => own_services(services, grants_by_place, node.id),
       "leasable" => leasable(node, services, grants_by_place, reach_grants, opts),
       "egress" =>
@@ -489,9 +503,15 @@ defmodule Sixnet.Overlay.Render do
     |> then(fn config ->
       if opts[:origin], do: Map.put(config, "origin", opts.origin), else: config
     end)
+    |> then(fn config ->
+      case lapsed(opts[:lapsed] || [], expiries) do
+        [] -> config
+        lapsed -> Map.put(config, "lapsed", lapsed)
+      end
+    end)
   end
 
-  defp place(%NodeGrant{} = grant, origins) do
+  defp place(%NodeGrant{} = grant, origins, expiries) do
     place = %{
       "org" => grant.organization.slug,
       "org_id" => grant.organization_id,
@@ -499,10 +519,29 @@ defmodule Sixnet.Overlay.Render do
       "label" => grant.dns_label
     }
 
-    case Map.get(origins, grant.organization_id) do
+    place =
+      case Map.get(origins, grant.organization_id) do
+        nil -> place
+        origin -> Map.put(place, "origin", origin)
+      end
+
+    case Map.get(expiries, grant.organization.tenant_id) do
       nil -> place
-      origin -> Map.put(place, "origin", origin)
+      expires_at -> Map.put(place, "expires_at", DateTime.to_iso8601(expires_at))
     end
+  end
+
+  # The places a lapse took out, in the order `grants` lists the rest.
+  defp lapsed(places, expiries) do
+    places
+    |> Enum.sort_by(&org_index(&1.organization))
+    |> Enum.map(fn %NodeGrant{} = grant ->
+      %{
+        "org" => grant.organization.slug,
+        "org_id" => grant.organization_id,
+        "expired_at" => DateTime.to_iso8601(Map.fetch!(expiries, grant.organization.tenant_id))
+      }
+    end)
   end
 
   @doc """
