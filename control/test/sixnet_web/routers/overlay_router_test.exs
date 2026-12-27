@@ -92,6 +92,18 @@ defmodule SixnetWeb.OverlayRouterTest do
     revision
   end
 
+  # What the node last said it trusts, when, and where the row version is:
+  # `ctid` moves on every write, so an equal one is a row nothing wrote to.
+  defp said(node) do
+    case Repo.query!(
+           "SELECT roots, at, ctid::text FROM node_trust_reports WHERE node_id = $1",
+           [Ecto.UUID.dump!(node.id)]
+         ).rows do
+      [[roots, at, written]] -> {roots, at, written}
+      [] -> nil
+    end
+  end
+
   describe "POST /overlay/enroll/exchange" do
     test "hands over the node's two secrets, and needs no bearer to do it", ctx do
       ready = ready_to_exchange(ctx.scope, %{case_runtime_id: case_runtime_fixture(ctx.scope).id})
@@ -300,6 +312,129 @@ defmodule SixnetWeb.OverlayRouterTest do
 
       assert conn.status == 409
       assert error(conn) == "not_rendered"
+    end
+
+    test "what a node says it trusts is kept, and a steady node writes nothing", ctx do
+      revision = render(ctx.node, %{"renderer_version" => 1})
+      [one, two] = for digit <- ["1", "2"], do: String.duplicate(digit, 64)
+      path = "/overlay/self/config?since=#{revision.revision}&timeout_ms=0"
+      assert said(ctx.node) == nil
+
+      trusting = fn roots -> path <> "&trust=" <> Enum.join(roots, ",") end
+      poll = fn path -> request(:get, path, peer: ctx.address, credential: ctx.credential) end
+
+      assert poll.(trusting.([one])).status == 304
+      assert {[^one], at, written} = said(ctx.node)
+
+      # A node that is up to date asks again and again. Nothing is written.
+      assert poll.(trusting.([one])).status == 304
+      assert said(ctx.node) == {[one], at, written}
+
+      # It takes a second root on, and says so in whatever order.
+      assert poll.(trusting.([two, one])).status == 304
+      assert {[^one, ^two], _at, later} = said(ctx.node)
+      assert later != written
+
+      assert poll.(trusting.([one, two, one])).status == 304
+      assert {[^one, ^two], _at, ^later} = said(ctx.node)
+    end
+
+    test "a revision a node names is not kept, and says nothing of what it trusts", ctx do
+      revision = render(ctx.node, %{"renderer_version" => 1})
+
+      for since <- [revision.revision, revision.revision + 1, String.duplicate("9", 30)] do
+        path = "/overlay/self/config?since=#{since}&timeout_ms=0"
+
+        assert request(:get, path, peer: ctx.address, credential: ctx.credential).status in [
+                 200,
+                 304
+               ]
+
+        assert said(ctx.node) == nil
+      end
+    end
+
+    test "the document a node says its roots are from is kept only if it is one it was rendered",
+         ctx do
+      first = render(ctx.node, %{"renderer_version" => 1})
+      one = String.duplicate("1", 64)
+      path = "/overlay/self/config?since=#{first.revision}&timeout_ms=0&trust=" <> one
+      poll = fn path -> request(:get, path, peer: ctx.address, credential: ctx.credential) end
+
+      from = fn ->
+        Repo.query!("SELECT revision FROM node_trust_reports WHERE node_id = $1", [
+          Ecto.UUID.dump!(ctx.node.id)
+        ]).rows
+      end
+
+      # The client as it first shipped names no document.
+      assert poll.(path).status == 304
+      assert from.() == [[nil]]
+
+      assert poll.(path <> "&trust_from=#{first.revision}").status == 304
+      assert from.() == [[first.revision]]
+
+      # A steady node writes nothing.
+      written = said(ctx.node)
+      assert poll.(path <> "&trust_from=#{first.revision}").status == 304
+      assert said(ctx.node) == written
+
+      # A document that does not exist, or yet, and what is not a revision.
+      for unheld <- [first.revision + 1, -1, "x", "", "1.0", String.duplicate("9", 30)] do
+        assert poll.(path <> "&trust_from=#{first.revision}").status == 304
+        assert from.() == [[first.revision]]
+
+        assert poll.(path <> "&trust_from=#{unheld}").status == 304
+        assert from.() == [[nil]], "kept #{inspect(unheld)}"
+      end
+
+      assert poll.(path <> "&trust_from[]=#{first.revision}").status == 304
+      assert from.() == [[nil]]
+
+      # It is handed the next document, and says its roots are from that.
+      second = render(ctx.node, %{"renderer_version" => 1, "more" => true})
+      assert poll.(path <> "&trust_from=#{first.revision}").status == 200
+
+      now = "/overlay/self/config?since=#{second.revision}&timeout_ms=0&trust=" <> one
+      assert poll.(now <> "&trust_from=#{second.revision}").status == 304
+      assert from.() == [[second.revision]]
+    end
+
+    test "a poll that does not say what the node trusts unsays what it said", ctx do
+      revision = render(ctx.node, %{"renderer_version" => 1})
+      one = String.duplicate("1", 64)
+      path = "/overlay/self/config?since=#{revision.revision}&timeout_ms=0"
+      poll = fn path -> request(:get, path, peer: ctx.address, credential: ctx.credential) end
+
+      # None of these is an error: a poll is how a node is given the document
+      # that could fix it.
+      for unread <- [
+            "",
+            "&trust=",
+            "&trust=lolwhat",
+            "&trust=" <> String.upcase(String.duplicate("a", 64)),
+            "&trust=" <> one <> "," <> String.duplicate("1", 63),
+            "&trust=" <> one <> ",",
+            "&trust[]=" <> one,
+            "&trust=" <> Enum.map_join(1..9, ",", &String.duplicate(to_string(&1), 64))
+          ] do
+        assert poll.(path <> "&trust=" <> one).status == 304
+        assert {[^one], _at, _written} = said(ctx.node)
+
+        assert poll.(path <> unread).status == 304
+        assert said(ctx.node) == nil, "kept a report after #{inspect(unread)}"
+      end
+    end
+
+    test "a refused poll is not the node's word for anything", ctx do
+      first = render(ctx.node, %{"renderer_version" => 1})
+
+      path =
+        "/overlay/self/config?since=#{first.revision}&timeout_ms=0&trust=" <>
+          String.duplicate("1", 64)
+
+      assert request(:get, path, peer: ctx.address, credential: "not-anybody's").status == 401
+      assert said(ctx.node) == nil
     end
 
     test "a credential belonging to another node is refused", ctx do
