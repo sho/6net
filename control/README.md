@@ -692,9 +692,9 @@ What this does and does not buy:
 - A device joining while `ca_activate` runs waits for it, and so does a node
   whose poll changes what it says it trusts. `ca_activate` reads every node
   once while they wait, and each node's documents from the one it last spoke
-  of: 5 ms at a hundred nodes, 10 ms at a thousand and a tenth of a second at
-  ten thousand, measured on a development machine with every node's word
-  about its newest document. `ca_accept` makes them wait in the same way, for
+  of: 9 ms at a hundred nodes, 16 ms at a thousand and a fifth of a second at
+  ten thousand, measured on a busy development machine with every node's
+  word about its newest document. `ca_accept` makes them wait in the same way, for
   the same read, so that a node cannot say it trusts the root between the
   command looking at it and recording your acceptance.
 - A render that was queued by `ca_stage` or `ca_retire` and lost is found by
