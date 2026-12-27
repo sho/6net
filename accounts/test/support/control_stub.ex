@@ -182,6 +182,9 @@ defmodule SixnetAccounts.ControlStub do
       {"DELETE", ["networks", _id, "nodes", node]} ->
         {200, %{id: node, status: "revoked"}}
 
+      {"PUT", ["nodes", node, "claim-expiry"]} ->
+        {200, %{id: node, claim_expires_at: call.body["expires_at"], claim_lapsed: false}}
+
       {"PUT", ["networks", _id, "nodes", node, "services", port]} ->
         {200, %{id: service_id(), node_id: node, port: String.to_integer(port)}}
 

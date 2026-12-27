@@ -282,6 +282,8 @@ defmodule SixnetAccounts.Cli.DeviceAuthTest do
     end
 
     test "a device that has joined before is named, and the token is bound to it" do
+      # Its sign-in is renewed, which is `SixnetAccounts.Cli.DeviceExpiryTest`'s.
+      ControlStub.answer_with(fn _call -> :ok end)
       ada = account!()
       laptop = device!(ada, name: "laptop.ada")
       started = start_login!(%{"node_id" => laptop.node_id})
@@ -309,6 +311,7 @@ defmodule SixnetAccounts.Cli.DeviceAuthTest do
     end
 
     test "logging in again on a joined device ends the token it had" do
+      ControlStub.answer_with(fn _call -> :ok end)
       ada = account!()
       laptop = device!(ada)
       {old_text, old} = cli_login!(ada, %{"node_id" => laptop.node_id})

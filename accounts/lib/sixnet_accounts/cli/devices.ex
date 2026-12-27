@@ -31,6 +31,7 @@ defmodule SixnetAccounts.Cli.Devices do
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Cli.Tokens
@@ -52,6 +53,8 @@ defmodule SixnetAccounts.Cli.Devices do
           node_id: Ecto.UUID.t(),
           name: String.t() | nil,
           first_seen_at: DateTime.t(),
+          sign_in_expires_at: DateTime.t() | nil,
+          expired: boolean(),
           removing: boolean(),
           last_seen_at: String.t() | nil,
           shares: [SixnetAccounts.Cli.Shares.live()],
@@ -64,6 +67,8 @@ defmodule SixnetAccounts.Cli.Devices do
   The account's devices, the first seen first, each with its address in each
   organisation, and, as the control API has them now, when it last saw each
   and the ports each shares. `live: false` leaves out the calls that ask.
+  `sign_in_expires_at` is when its sign-in lapses, and `expired` whether it
+  has (`SixnetAccounts.Cli.DeviceExpiry`).
   """
   @spec list(Account.t(), keyword()) :: [listed()]
   def list(%Account{id: id} = account, opts \\ []) do
@@ -96,11 +101,15 @@ defmodule SixnetAccounts.Cli.Devices do
         do: live(account, ids),
         else: {%{}, %{}}
 
+    now = DateTime.utc_now()
+
     for device <- devices do
       %{
         node_id: device.node_id,
         name: device.name,
         first_seen_at: device.first_seen_at,
+        sign_in_expires_at: device.sign_in_expires_at,
+        expired: DeviceExpiry.lapsed?(device.sign_in_expires_at, now),
         removing: device.node_id in removing,
         last_seen_at: seen[device.node_id],
         shares: Map.get(shares, device.node_id, []),

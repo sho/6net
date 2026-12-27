@@ -10,7 +10,8 @@ personal organisation for each account, shared organisations with their
 members, owners and invitations, deleting an account, the delivery of commands
 to the control API, and the reader of its events. And the command line's side:
 `6net login` (OAuth device authorisation, approved at `/device`), CLI tokens,
-enrolling a device, and the device list with "Remove device" on the home page.
+enrolling a device, the device list with "Remove device" on the home page, and
+a device's sign-in, which lapses after 180 days without `6net login`.
 Sharing a port (`6net share`) is here too, and so is an organisation's access
 policy with its tags and links, written in a subset of Tailscale's policy
 syntax: see [`docs/policy.md`](../docs/policy.md). As of 2026-12-28 the
@@ -94,6 +95,7 @@ Optional settings:
 | `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
+| `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. See [below](#when-a-devices-sign-in-lapses) |
 | `POOL_SIZE` | 10 | Database connections |
 | `ECTO_IPV6` | false | Reach the database over IPv6 |
 
@@ -118,6 +120,39 @@ Optional settings:
 `removal_late` also covers an account that is being deleted: its person is
 removed from the control API last, once every organisation it was in has
 taken its leaving, and its page names those still to finish.
+
+## When a device's sign-in lapses
+
+A device a person joins stays signed in for `DEVICE_SIGN_IN_DAYS` from its
+last `6net login`. After that:
+
+- the CLI token bound to it is refused on every `/cli/v1` call with 401
+  `device_expired`, though the token has not ended. Whoever holds the device's
+  files can no longer read or change the account with them;
+- the control API lets this service's claim on the device lapse
+  (see [`control/README.md`](../control/README.md#a-claim-that-lapses)), so it
+  leaves the networks of its person's organisations here. Its place in another
+  tenant's networks is not this service's, and does not change.
+
+Nothing is removed. `6net login` on the device, approved by its own account,
+renews it for the full period from then: the device keeps its name and
+addresses, and what it shared. The login's token replaces the one the device
+had, as it always has. A login needs no token, so a lapsed device can always
+make one. A token that is bound to no device does not lapse.
+
+The time is kept here, on the device's row, and is in force here at once. The
+control API is told at the login and, if it does not answer, every minute
+until it does. It never moves a claim's expiry backwards for a renewal, so an
+answer that arrives late or twice changes nothing. The home page and
+`GET /cli/v1/devices` say when each device's sign-in lapses, or that it has.
+
+The migration that added this gave every device there was the full period
+from the moment it ran, once, and the minute's job tells the control API of
+each. Changing the setting afterwards changes what later logins and new
+devices are given, and nothing already given. A `control/` without claim
+expiry answers 404 to no route, which is taken as no answer, so the times
+wait here until it is deployed; deploy `control/` first all the same, because
+until then a new device joins with no expiry there.
 
 ## Disabling an account
 

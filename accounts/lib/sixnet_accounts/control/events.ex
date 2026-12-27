@@ -16,8 +16,10 @@ defmodule SixnetAccounts.Control.Events do
   organisations it appeared in. One that registered while its owner's
   enrolling was held, because a CLI token that may have had join material out
   was ended (`SixnetAccounts.Cli.Tokens`), is removed in the same
-  transaction, and the mail says so. One missing from an organisation has only
-  lost that address. It is marked removed when it is in none of its owner's
+  transaction, and the mail says so. It is given the expiry of its sign-in
+  that the node list says, or the full period from now, to be sent, if the
+  list says it has none (`SixnetAccounts.Cli.DeviceExpiry`). One missing from
+  an organisation has only lost that address. It is marked removed when it is in none of its owner's
   organisations, read afresh, or when our own removal of it was delivered
   (`SixnetAccounts.Control.Lanes`).
 
@@ -40,6 +42,7 @@ defmodule SixnetAccounts.Control.Events do
   import SixnetAccounts.Control.Clock
 
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Control.Anchor
   alias SixnetAccounts.Control.Answer
@@ -244,7 +247,8 @@ defmodule SixnetAccounts.Control.Events do
         node_id: node,
         owner: owner,
         name: name(node_map["name"]),
-        address: node_map["address"] && to_string(node_map["address"])
+        address: node_map["address"] && to_string(node_map["address"]),
+        expires_at: time(node_map["claim_expires_at"])
       }
     else
       _not_one -> nil
@@ -252,6 +256,15 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   defp person(_machine_or_other), do: nil
+
+  defp time(text) when is_binary(text) do
+    case DateTime.from_iso8601(text) do
+      {:ok, at, _offset} -> at
+      _unreadable -> nil
+    end
+  end
+
+  defp time(_none), do: nil
 
   # It goes in mails and pages.
   defp name(name) when is_binary(name) do
@@ -397,6 +410,10 @@ defmodule SixnetAccounts.Control.Events do
           account_id: node.owner,
           name: node.name,
           first_seen_at: now,
+          # What the control API gave it as it joined. One that joined with
+          # none is given the full period from now, which is then sent.
+          sign_in_expires_at: node.expires_at || DeviceExpiry.lapses_at(now),
+          sign_in_expiry_send: if(node.expires_at, do: nil, else: :set),
           inserted_at: now,
           updated_at: now
         }

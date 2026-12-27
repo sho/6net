@@ -80,6 +80,8 @@ defmodule SixnetAccountsWeb.CliController do
             name: device.name,
             this_device: device.node_id == token.node_id,
             first_seen_at: device.first_seen_at,
+            sign_in_expires_at: device.sign_in_expires_at,
+            expired: device.expired,
             removing: device.removing,
             shares: device.shares,
             addresses:

@@ -67,6 +67,9 @@
 <%= if device.shares == [] and not device.removing do %>
         <p class="dim small">Sharing is off</p>
 <% end %>
+<%= if not device.removing and sign_in(device) do %>
+        <p class="dim small"><%= sign_in(device) %></p>
+<% end %>
       </div>
 <%= if not device.removing do %>
       <form class="device-action" method="post" action="<%= ~p"/devices/#{device.node_id}/remove" %>">

@@ -60,7 +60,8 @@ defmodule SixnetAccounts.Cli.EnrollingTest do
 
     mint = List.last(calls)
     assert mint.key == "enrol:#{token.id}:1"
-    assert mint.body == %{"label" => "laptop"}
+    # The device's sign-in lapses 180 days after it joins.
+    assert mint.body == %{"label" => "laptop", "claim_expires_in" => 180 * 86_400}
     assert mint.actor.kind == "user" and mint.actor.id == ada.id
 
     # Version 1, the eight fields and nothing else, and the networks.
