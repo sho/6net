@@ -41,6 +41,11 @@ type Credentials struct {
 	Token       string `json:"token"`
 	DeviceLabel string `json:"device_label,omitempty"`
 	NodeID      string `json:"node_id,omitempty"`
+	// RemovedNodeID is the device the accounts service has said it removed
+	// for this login, written down by `6net logout` before it does anything
+	// on this machine. The login ended with that answer and cannot ask again,
+	// so a logout that was stopped part way reads this to finish.
+	RemovedNodeID string `json:"removed_node_id,omitempty"`
 }
 
 // String renders Credentials without the bearer token.

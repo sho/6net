@@ -38,6 +38,12 @@ type accountDeps struct {
 	Hostname         func() (string, error)
 	ServiceInstalled func(sixnet.Service) bool
 	UninstallService func(context.Context, sixnet.Service) error
+	// ServiceSupervises reports whether the installed service is the one that
+	// runs the state directory in hand. Nil reads the machine's own unit
+	// (sixnet.Service.Supervises).
+	ServiceSupervises func(sixnet.Service) (bool, error)
+	// Euid is who is running the command. Nil is os.Geteuid.
+	Euid func() int
 	// Attach gives this machine, which is on 6net already, to the tenant an
 	// enrolment was minted by. Nil is the real network (internal/attach).
 	Attach func(ctx context.Context, opts attach.Options) (attach.Result, error)
@@ -108,6 +114,31 @@ func (d accountDeps) uninstallService(ctx context.Context, svc sixnet.Service) e
 	return svc.Uninstall(ctx)
 }
 
+func (d accountDeps) serviceSupervises(svc sixnet.Service) (bool, error) {
+	if d.ServiceSupervises != nil {
+		return d.ServiceSupervises(svc)
+	}
+	return svc.Supervises()
+}
+
+func (d accountDeps) root() bool {
+	if d.Euid != nil {
+		return d.Euid() == 0
+	}
+	return os.Geteuid() == 0
+}
+
+// installed is the machine's service as these commands reach it, so that a
+// test can stand in for it.
+type installed struct {
+	deps accountDeps
+	svc  sixnet.Service
+}
+
+func (i installed) Installed() bool                     { return i.deps.serviceInstalled(i.svc) }
+func (i installed) Supervises() (bool, error)           { return i.deps.serviceSupervises(i.svc) }
+func (i installed) Uninstall(ctx context.Context) error { return i.deps.uninstallService(ctx, i.svc) }
+
 func defaultAccountDeps(stderr io.Writer) accountDeps {
 	return accountDeps{
 		OpenBrowser: defaultOpenBrowser,
@@ -121,6 +152,8 @@ func defaultAccountDeps(stderr io.Writer) accountDeps {
 		UninstallService: func(ctx context.Context, svc sixnet.Service) error {
 			return svc.Uninstall(ctx)
 		},
+		ServiceSupervises: sixnet.Service.Supervises,
+		Euid:              os.Geteuid,
 	}
 }
 
@@ -1219,11 +1252,69 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return nil
 	}
 
+	// What becomes of the installed service is settled before the account is
+	// asked for anything. The account's answer cannot be taken back, so
+	// whatever would stop this command afterwards is found now: a unit that
+	// cannot be read, and a service to remove without being root. The service
+	// is this machine's and may run another identity's directory, in which
+	// case it is nothing to do with this logout and is left as it is.
+	svc := sixnet.Service{Product: p, Output: stderr}
+	supervised := false
+	if hasLocalNode {
+		if supervised, err = deps.serviceSupervises(svc); err != nil {
+			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
+		}
+		if supervised && nodeStore.OnlyLogin(localNodeID) && !deps.root() {
+			return errors.New("the installed service runs on this state directory, and logging out removes it, which needs root. Nothing was removed, here or from your account. Run `sudo 6net logout`")
+		}
+	}
+
 	// Confirm removal with the accounts service BEFORE uninstalling any system
 	// service or deleting local node keys.
-	resp, err := client.RemoveDevice(ctx)
-	if err != nil {
-		return fmt.Errorf("could not confirm device removal with accounts service; local credentials and device keys were kept: %w", err)
+	var resp accountscli.RemoveDeviceResponse
+	if hasLocalNode && creds.RemovedNodeID == localNodeID {
+		// An earlier logout was told by the account that this device is
+		// removed, and stopped before it had finished here. The login ended
+		// with the device, so the account cannot be asked again, and need not
+		// be.
+		resp = accountscli.RemoveDeviceResponse{Removed: localNodeID, InForce: true}
+		fmt.Fprintln(out, "Your account removed this device when logout was last run. Finishing here.")
+	} else if resp, err = client.RemoveDevice(ctx); err != nil {
+		var refused *accountscli.APIError
+		if !errors.As(err, &refused) || refused.StatusCode != http.StatusUnauthorized {
+			return fmt.Errorf("could not confirm device removal with accounts service; local credentials and device keys were kept: %w", err)
+		}
+		// The saved login is over: the account does not know its token. That
+		// happens when the device was removed, by an earlier logout or on the
+		// account's devices page, and also when the token ended by itself for
+		// want of use, with the device still the account's and still on 6net.
+		// Which it is cannot be asked.
+		switch {
+		case !hasLocalNode:
+			// No device here for the login to be about.
+			if err := authStore.Clear(); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "Logged out. The saved login had already ended, and was deleted.")
+			return nil
+		case !revoked(nodeStore):
+			return fmt.Errorf("the saved login has already ended, so your account cannot be asked to remove this device (%s). Nothing was removed.\n"+
+				"`6net login` signs this machine in again, and `6net logout` then removes it from your account.\n"+
+				"`sudo 6net leave` removes it from 6net everywhere and deletes its key", terminal.Text(localNodeID))
+		}
+		// This machine's own daemon was told the device is revoked, which
+		// leaves nobody holding it: there is nothing left to ask the account.
+		resp = accountscli.RemoveDeviceResponse{Removed: localNodeID, InForce: true}
+		fmt.Fprintln(out, "The saved login had already ended, and this device has been revoked. Finishing here.")
+	}
+
+	// Written down before anything else is done here, so that a logout that
+	// is stopped after this point can be run again and finish.
+	if hasLocalNode && resp.Removed == localNodeID && creds.RemovedNodeID != localNodeID {
+		creds.RemovedNodeID = localNodeID
+		// Unwritten, a logout that is stopped is one with a login that has
+		// ended and nothing written down, which is handled above.
+		_ = authStore.Save(creds)
 	}
 
 	// Only uninstall the system service and clear local node state when the
@@ -1265,13 +1356,14 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return nil
 	}
 
-	svc := sixnet.Service{Product: p, Output: stderr}
 	stopped := false
-	if deps.serviceInstalled(svc) {
+	if supervised {
 		if err := deps.uninstallService(ctx, svc); err != nil {
-			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w", terminal.Text(resp.Removed), err)
+			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w. Run `6net logout` again to finish", terminal.Text(resp.Removed), err)
 		}
 		stopped = true
+	} else if deps.serviceInstalled(svc) {
+		fmt.Fprintln(stderr, "The installed service runs on another state directory, and is left as it is.")
 	}
 
 	keptAfterAll := false
@@ -1309,6 +1401,13 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		fmt.Fprintln(out, "Removal is taking effect.")
 	}
 	return nil
+}
+
+// revoked reports whether this machine's own daemon wrote down that the device
+// was revoked. A revoked device is nobody's.
+func revoked(store *state.Store) bool {
+	last, err := store.LoadStatus()
+	return err == nil && last.State == state.StateRevoked
 }
 
 func formatAccountName(a accountscli.AccountInfo) string {

@@ -27,6 +27,8 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -37,6 +39,7 @@ import (
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/sixnet"
+	"github.com/sho/6net/client/sixnet/supervise"
 )
 
 func main() {
@@ -48,16 +51,22 @@ func main() {
 
 func run(ctx context.Context) int {
 	var dir, socket, origin, file, hostname string
-	var leave bool
+	var leave, writeUnit bool
+	var serviceRoot string
 	flag.StringVar(&dir, "state-dir", "", "device state directory (absolute)")
 	flag.StringVar(&socket, "control", "", "unix socket the harness drives this device through")
 	flag.StringVar(&origin, "origin", "", "trusted control origin, for a first join")
 	flag.StringVar(&file, "file", "", "private enrollment file, for a first join")
 	flag.StringVar(&hostname, "hostname", "", "name to join under")
 	flag.BoolVar(&leave, "leave", false, "withdraw the device in --state-dir, as `6net leave` does, and stop")
+	flag.StringVar(&serviceRoot, "service-root", "", "a directory that stands for / where the machine's installed service is looked for")
+	flag.BoolVar(&writeUnit, "write-unit", false, "write under --service-root the unit `6net install` writes for --state-dir, start nothing, and stop")
 	flag.Parse()
+	if writeUnit && dir != "" && serviceRoot != "" {
+		return fail(writeUnitUnder(serviceRoot, dir))
+	}
 	if leave && dir != "" {
-		return withdraw(ctx, dir)
+		return withdraw(ctx, dir, serviceRoot)
 	}
 	if dir == "" || socket == "" || (file == "") != (origin == "") {
 		fmt.Fprintln(os.Stderr, "stackprobe: need --state-dir and --control, and --origin with --file")
@@ -105,16 +114,79 @@ func run(ctx context.Context) int {
 	return fail(serve.Run(ctx, serve.Options{StateDir: dir, Hostname: hostname, Product: p}, deps))
 }
 
-// withdraw is `6net leave` without its first step. That command uninstalls the
-// machine's own 6net service before it withdraws the device, whichever state
-// directory it was given, so the harness never runs it: the machine a stack
-// runs on may be a 6net device itself. This calls what the command calls next.
-func withdraw(ctx context.Context, dir string) int {
+// withdraw is `6net leave` on a machine whose installed service, if it has
+// one, is the unit under root.
+//
+// The command looks at the machine's own service first, and the harness never
+// runs it: the machine a stack runs on may be a 6net device itself. So the
+// service here is a unit file in a directory of the run's, written by
+// writeUnitUnder, and read by the client's own code (supervise.OwnsState).
+// What is done about it is the client's own decision too (sixnet.Release),
+// and then the device is withdrawn as the command withdraws it
+// (sixnet.Client.Leave). With no root there is no service to look at, and
+// only the last of those is done.
+//
+// Nothing is ever uninstalled. A unit that names the directory being left is
+// one the command would stop and remove, and here that is refused, which is
+// how a scenario sees that the decision was to uninstall.
+func withdraw(ctx context.Context, dir, root string) int {
 	p := sixnet.DefaultProduct()
 	p.StateDir = dir
+	if root != "" {
+		if err := sixnet.Release(ctx, pretended{root: root, product: p}, os.Stdout); err != nil {
+			return fail(err)
+		}
+	}
 	c := sixnet.Client{Product: p}
 	c.Log = log.New(os.Stdout, "", 0).Printf
 	return fail(c.Leave(ctx))
+}
+
+// pretended is a machine's installed service that exists only as a unit file
+// under root.
+type pretended struct {
+	root    string
+	product sixnet.ProductConfig
+}
+
+func (s pretended) Installed() bool {
+	return supervise.UnitInstalled(runtime.GOOS, s.root, s.product.Label)
+}
+
+func (s pretended) Supervises() (bool, error) {
+	if !s.Installed() {
+		return false, nil
+	}
+	return supervise.OwnsState(supervise.Options{Product: s.product, Root: s.root})
+}
+
+func (s pretended) Uninstall(context.Context) error {
+	return errors.New("the installed service runs on this state directory and would be uninstalled: the harness uninstalls nothing")
+}
+
+// writeUnitUnder writes the unit `6net install` writes for a daemon on dir,
+// where this machine's supervisor keeps it, under root. It is rendered by the
+// client, so it is the file the client will later be asked to read.
+func writeUnitUnder(root, dir string) error {
+	p := sixnet.DefaultProduct()
+	unit := supervise.Unit{Product: p, BinaryPath: "/usr/local/bin/6net", StateDir: dir, Label: p.Label, LogDir: p.LogDir, Interface: true}
+	var path, text string
+	var err error
+	switch runtime.GOOS {
+	case "darwin":
+		path = filepath.Join(root, "Library/LaunchDaemons", p.Label+".plist")
+		text, err = supervise.RenderLaunchd(unit)
+	default:
+		path = filepath.Join(root, "etc/systemd/system/6net-connector.service")
+		text, err = supervise.RenderSystemd(unit)
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(text), 0o644)
 }
 
 // fail turns the daemon's error into the exit code `6net` gives for it.

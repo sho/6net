@@ -207,10 +207,11 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if err := confirmLeave(&state.Store{Dir: p.StateDir}, yes, in, stderr, deps); err != nil {
 			return err
 		}
-		if deps.serviceInstalled(svc) {
-			if err := deps.uninstallService(ctx, svc); err != nil {
-				return err
-			}
+		// The installed service goes only when it runs this state directory.
+		// One that runs another identity's is not this device's, and leaving
+		// from a directory of one's own then needs no root.
+		if err := sixnet.Release(ctx, installed{deps: deps, svc: svc}, stderr); err != nil {
+			return err
 		}
 		c.Log = log.New(out, "", 0).Printf
 		return c.Leave(ctx)

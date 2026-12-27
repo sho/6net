@@ -233,6 +233,10 @@ func loginDeps(t *testing.T, spy *attachSpy, terminal bool) accountDeps {
 			t.Error("the service was looked at")
 			return false
 		},
+		ServiceSupervises: func(sixnet.Service) (bool, error) {
+			t.Error("the service was looked at")
+			return false, nil
+		},
 	}
 }
 
@@ -452,6 +456,9 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 			// An installed service is exactly when a device is joined, and it
 			// must not turn the attach away.
 			ServiceInstalled: func(sixnet.Service) bool { return true },
+			// The installed service is this state directory's, and root is asking.
+			ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+			Euid:              func() int { return 0 },
 			UninstallService: func(context.Context, sixnet.Service) error {
 				t.Error("the service was uninstalled")
 				return nil
@@ -863,7 +870,10 @@ func TestLogoutKeepsADeviceAnotherTenantMayHold(t *testing.T) {
 			uninstalled := false
 			deps := accountDeps{
 				ServiceInstalled: func(sixnet.Service) bool { return true },
-				UninstallService: func(context.Context, sixnet.Service) error { uninstalled = true; return nil },
+				// The installed service is this state directory's, and root is asking.
+				ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+				Euid:              func() int { return 0 },
+				UninstallService:  func(context.Context, sixnet.Service) error { uninstalled = true; return nil },
 			}
 			var out, stderr bytes.Buffer
 			code := runWithDeps(t.Context(), []string{"logout", "--state-dir", dir}, nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
@@ -916,6 +926,9 @@ func TestLogoutAsksAgainOnceNothingElseCanWrite(t *testing.T) {
 
 	deps := accountDeps{
 		ServiceInstalled: func(sixnet.Service) bool { return true },
+		// The installed service is this state directory's, and root is asking.
+		ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+		Euid:              func() int { return 0 },
 		// The daemon's last act before it stopped.
 		UninstallService: func(context.Context, sixnet.Service) error {
 			_, err := store.RecordClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
@@ -1078,6 +1091,9 @@ func TestLeaveDeclinedTouchesNothing(t *testing.T) {
 	deps := accountDeps{
 		IsTerminal:       func(io.Reader) bool { return true },
 		ServiceInstalled: func(sixnet.Service) bool { return true },
+		// The installed service is this state directory's, and root is asking.
+		ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+		Euid:              func() int { return 0 },
 		UninstallService: func(context.Context, sixnet.Service) error {
 			t.Error("the service was removed after the person said no")
 			return nil
@@ -1129,7 +1145,10 @@ func TestLeaveFromAScript(t *testing.T) {
 			deps := accountDeps{
 				IsTerminal:       func(io.Reader) bool { return false },
 				ServiceInstalled: func(sixnet.Service) bool { return true },
-				UninstallService: func(context.Context, sixnet.Service) error { uninstalled = true; return nil },
+				// The installed service is this state directory's, and root is asking.
+				ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+				Euid:              func() int { return 0 },
+				UninstallService:  func(context.Context, sixnet.Service) error { uninstalled = true; return nil },
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

@@ -21,6 +21,7 @@ title_g="a person signs in, and their devices join with 6net login and reach eac
 title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login leaves, and its person's other device stays"
+title_k="a device kept in a second state directory leaves, and the machine's installed service stays"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -100,7 +101,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -815,6 +816,54 @@ scenario_j() {
   ok "the person's other device is still listed, still live, and still holds $a"
 }
 
+# leaves_beside DEVICE ROOT: what `6net leave` does on a machine whose
+# installed 6net service is the unit under ROOT, a directory of the run's that
+# stands for /. The client reads the unit and decides what to do about the
+# service, and then withdraws the device. The probe uninstalls nothing: where
+# the client decides to, the probe refuses, and nothing is withdrawn.
+leaves_beside() {
+  "$RUN/bin/stackprobe" --leave --state-dir "$RUN/dev/$1" --service-root "$2" \
+    > "$RUN/log/leave-$1.log" 2>&1
+}
+
+scenario_k() {
+  local net kay root unit
+  net=$(net k-acme)
+  kay=$(person k-kay "$net")
+  device k1 "$net" "$kay"
+  stops k1
+  root=$RUN/root-k
+
+  # The service the machine has installed runs this device's own directory.
+  # Leaving has to stop it first, as it always has.
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir "$RUN/dev/k1" ||
+    fail "the unit 6net install writes could not be written"
+  unit=$(find "$root" -type f)
+  [ "$(echo "$unit" | wc -l)" -eq 1 ] && grep -q -- '--state-dir' "$unit" ||
+    fail "no unit was written under $root"
+  if leaves_beside k1 "$root"; then
+    fail "the service runs the device's own directory, and leave did not go to uninstall it"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-k1.log" ||
+    fail "leave stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-k1.log" | cut -c1-260)"
+  [ -e "$RUN/dev/k1/node.json" ] || fail "the uninstall did not happen, and the identity is gone"
+  node_named "$net" k1 > /dev/null || fail "the uninstall did not happen, and the device was revoked"
+  ok "a service installed on the device's own directory: leave goes to uninstall it, and withdraws nothing until it has"
+
+  # The machine's service runs another directory, as it does on a machine
+  # that is a 6net device itself and also keeps this one.
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir /var/lib/6net ||
+    fail "the unit 6net install writes could not be written"
+  cp "$unit" "$RUN/root-k.before"
+  leaves_beside k1 "$root" || fail "the device could not leave: $(tail -n 1 "$RUN/log/leave-k1.log" | cut -c1-260)"
+  grep -q 'another state directory' "$RUN/log/leave-k1.log" ||
+    fail "leave did not say that it left the installed service alone"
+  [ ! -e "$RUN/dev/k1/node.json" ] || fail "the device left, and its identity is still there"
+  node_named "$net" k1 > /dev/null && fail "the device left, and the control plane still lists it as active"
+  cmp -s "$unit" "$RUN/root-k.before" || fail "the installed service's unit was changed"
+  ok "a service installed on another directory: the device leaves, the control plane lists it no longer, and the service's unit is as it was"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -828,7 +877,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e g h i j"
+ORDER="f a b c d e k g h i j"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=

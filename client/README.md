@@ -529,7 +529,10 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   the local login. That removes the device from the account's organizations
   and from nothing else. The device's key and its service are deleted only
   when the machine's own record says the account is all the device ever
-  belonged to. Otherwise they are kept and logout says so.
+  belonged to. Otherwise they are kept and logout says so. What becomes of
+  the installed service is settled before the account is asked, since its
+  answer cannot be taken back: see
+  [the service and the state directory](#the-service-and-the-state-directory).
 - `6net policy`, `6net tag` and `6net link` read and change an organisation's
   access policy, the tags on its devices and its links to other organisations.
   The policy language is a subset of Tailscale's policy syntax:
@@ -587,6 +590,50 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
   state directory. The service may already be stopped.
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
+
+### The service and the state directory
+
+A machine has one installed service, and it runs one state directory. The
+machine may hold other identities, each in a directory of its own: a second
+device run in the foreground, or one a test made. `6net leave` and
+`6net logout` remove the installed service **only when it runs the state
+directory they were given**, and say so otherwise:
+
+| The installed service | `leave` and `logout` |
+|---|---|
+| There is none | Withdraw the device in the directory. No root is needed for a directory the caller owns |
+| Runs this directory | Stop and remove it, then withdraw the device. Needs root |
+| Runs another directory | Leave it as it is, say so, and withdraw the device in this directory. No root is needed |
+| Its unit cannot be read | Refuse, and remove nothing: which of the two it is cannot be told |
+
+The service's directory is read from its unit: the `--state-dir` in
+`ExecStart` of `/etc/systemd/system/6net-connector.service` on Linux, and in
+`ProgramArguments` of `/Library/LaunchDaemons/io.6net.connector.plist` on
+macOS. It is compared as written, after `..` and doubled or trailing slashes
+are taken out. Another path to the service's directory, through a symbolic
+link, counts as another directory, and the service is left installed. While
+its daemon runs the command then stops at "device state busy" and removes
+nothing. With its daemon stopped the device is withdrawn and the service is
+left with nothing to run: `sudo 6net uninstall` removes it. Give the directory
+as the service was installed with it.
+
+`6net logout` decides all of this before it asks the account to remove the
+device. A unit that cannot be read, or a service on this directory with the
+command not run as root, ends it there with nothing removed anywhere.
+
+The account removes the device and ends the login in one answer, so a logout
+that is stopped after that answer cannot ask again. It writes down that the
+account removed the device before it does anything else, and run again it
+reads that and finishes here without asking. A login the account no longer
+knows, with nothing written down, is one of two things that cannot be told
+apart from here: the device was removed some other way, or the login ended by
+itself for want of use, with the device still the account's. Then:
+
+- with no device in the directory, as after `6net leave`, the login is deleted;
+- with a device the daemon has recorded as revoked, logout finishes as above;
+- otherwise nothing is removed, and it names the two ways on: `6net login`,
+  after which `6net logout` removes the device from the account, or
+  `sudo 6net leave`, which removes it from 6net everywhere.
 
 ### One device, more than one organization
 
