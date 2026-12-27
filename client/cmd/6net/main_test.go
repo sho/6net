@@ -109,10 +109,10 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 	check := func(sixnet.Service) error { return other }
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
 	var out bytes.Buffer
-	if err := command(t.Context(), []string{"serve"}, nil, &out, &out, check); !errors.Is(err, other) {
+	if err := command(t.Context(), []string{"serve"}, nil, &out, &out, check, accountDeps{}); !errors.Is(err, other) {
 		t.Fatalf("interface guard: %v", err)
 	}
-	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check); err == nil || !strings.Contains(err.Error(), "not enrolled") {
+	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check, accountDeps{}); err == nil || !strings.Contains(err.Error(), "not enrolled") {
 		t.Fatalf("userspace did not reach state check: %v", err)
 	}
 }

@@ -152,6 +152,11 @@ func TestCLILoginFreshDeviceInMemoryJoinAndBind(t *testing.T) {
 			if env.PreauthKey != preauthSecret || env.Nonce != nonceSecret || env.Hostname != "my-laptop" || env.Interface {
 				t.Errorf("unexpected join env: preauth=%q nonce=%q host=%q iface=%v", env.PreauthKey, env.Nonce, env.Hostname, env.Interface)
 			}
+			// The join says 6net's own accounts made this identity, which is
+			// what `6net logout` later reads before it deletes the key.
+			if env.Via != state.ViaLogin {
+				t.Errorf("join env via = %q, want %q", env.Via, state.ViaLogin)
+			}
 			// Verify enrollment.json is NOT written to disk.
 			if _, err := os.Stat(filepath.Join(store.Dir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("enrollment.json must never be written to disk during login")
@@ -652,6 +657,10 @@ func TestCLILogoutSafetyContract(t *testing.T) {
 		if err := nodeStore.SaveNode(state.Node{NodeID: "n1", NodeCredential: "node_cred"}); err != nil {
 			t.Fatal(err)
 		}
+		// `6net login` made this identity, which is what lets logout delete it.
+		if err := nodeStore.StartClaims("n1", state.Claim{Via: state.ViaLogin}); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.MkdirAll(filepath.Join(stateDir, state.TSNetDir), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1101,6 +1110,10 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 		defer srv.Close()
 
 		if err := authStore.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_del", NodeID: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+		// `6net login` made this identity, which is what lets logout delete it.
+		if err := nodeStore.StartClaims("n1", state.Claim{Via: state.ViaLogin}); err != nil {
 			t.Fatal(err)
 		}
 

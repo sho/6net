@@ -122,6 +122,8 @@ type Node struct {
 	readyFn   func() bool
 	revFn     func() int64
 	closeFn   func()
+	attachFn  func(context.Context, state.Enrollment) (string, error)
+	attachMu  sync.Mutex
 	closeOnce sync.Once
 	ended     chan error
 
@@ -203,7 +205,7 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 		t1 := time.Now()
 		exchangeCtx, stop := tsNode.UntilRevoked(ctx)
 		defer stop()
-		stored, err = enroll.Exchange(exchangeCtx, client.Client(), base, env, store)
+		stored, err = enroll.Exchange(enroll.WithLog(exchangeCtx, logf), client.Client(), base, env, store)
 		if err != nil {
 			if revoked := enroll.Revoked(exchangeCtx, err); revoked != nil {
 				err = revoked
@@ -247,6 +249,18 @@ func startNode(
 			cancel()
 			client.CloseIdleConnections()
 			tsNode.Close()
+		},
+		attachFn: func(ctx context.Context, e state.Enrollment) (string, error) {
+			// The credential on disk, and the trust root the last document
+			// left there.
+			identity, err := store.LoadNode()
+			if err != nil {
+				return "", err
+			}
+			// The node that is running is the one the caller means. An
+			// identity that has changed on disk under it is not.
+			attached, err := enroll.Spend(ctx, client, base, store, identity, stored.NodeID, e, state.ViaEnrollment, time.Now())
+			return attached.NetworkID, err
 		},
 	}
 
@@ -386,6 +400,23 @@ func (n *Node) Status(ctx context.Context) (Report, error) { return n.statusFn(c
 // address in dst's organization.
 func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 	return n.dialFn(ctx, dst)
+}
+
+// Attach gives this running node to the tenant an enrollment was minted by,
+// and answers the id of the network it joined. The node keeps its key, its
+// credential and every address it has; the new network's addresses arrive
+// with the next config document (Grants).
+//
+// Calling it is the consent, for the node that is running: Join and Rejoin
+// never attach, and an identity that has changed on disk under this node is
+// not added. An enrollment for a different 6net installation, one that does
+// not name its gateway's certificate and port, or one past its expiry, is
+// refused without being presented. Asking again with the same enrollment
+// answers the same.
+func (n *Node) Attach(ctx context.Context, enrollment state.Enrollment) (string, error) {
+	n.attachMu.Lock()
+	defer n.attachMu.Unlock()
+	return n.attachFn(ctx, enrollment)
 }
 
 // Ended receives an error if the node ends unexpectedly while it is running:
