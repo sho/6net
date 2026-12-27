@@ -406,7 +406,8 @@ Obtain an enrollment from a trusted operator. Use either the eight-field
 object or the entire response from a control `/api/v1/…/enrollments` request.
 Supply the control main listener's origin independently. It must serve
 `POST /overlay/self/revoke`. Never derive this address from the head URL.
-An origin advertised in config must agree with the stored trusted origin.
+It must also be the origin control names in this device's config, or the
+device takes no config: see [the origin must match](#the-origin-must-match).
 
 ```sh
 chmod 600 enrollment.json
@@ -555,6 +556,45 @@ second tenant attaches this way holds an address in each and reaches a peer in
 each. [The stack](../stack/README.md) runs one tenant, and that claim waits
 for it to run two.
 
+### The origin must match
+
+A device holds one origin for as long as it has its identity. It is the one
+given to `6net join --origin` (`SIXNET_ORIGIN` in the container). A device
+that joined with `6net login` is given none, and holds the one in the first
+config it receives. `6net leave` sends the device's credential there, so
+nothing a device is told later may change it.
+
+Control names an origin in every config it gives a device: its `LOGIN_ORIGIN`,
+or the `login_origin` of the device's tenant where the tenant has one
+(`control/README.md`, "The origin a device holds"). The two must be the same
+origin: the same scheme, host and port, and no path.
+
+When they differ the device still joins, stays up, and `6net status` goes on
+saying `live`. It refuses every config, and its log says so at each attempt:
+
+```
+error: config: applying revision 2: node <id> origin mismatch: stored "https://control.example", advertised "https://login.example"; operator-reviewed identity recovery required; trying again in 8s
+```
+
+The revision in `6net status` stops where it was, or there is none if the
+device never accepted a config. What a config carries does not reach it: the
+organizations it is in, its approved services, and the gateway's address and
+roots. Paths opened and closed between devices still take effect, because the
+head carries those, so a device in this state can look as if it works.
+
+Which side to put right depends on which one is wrong.
+
+- **Control names the wrong origin**, because `LOGIN_ORIGIN` or a tenant's
+  `login_origin` was changed after devices joined. Put it back. Each device
+  takes the next config at its next attempt, within a minute, and is not
+  restarted.
+- **The device was joined with the wrong origin.** The origin it holds cannot
+  be changed. `6net leave` asks that origin to confirm, so it fails too and
+  removes nothing. Have the device removed in control (`DELETE
+  /api/v1/nodes/<node id>`, or its page in the tenant's own service), stop its
+  daemon, delete its state directory, and join again with a new enrollment
+  and the right origin.
+
 ### When a device is revoked
 
 The daemon stops and exits 3, which the systemd unit does not restart. It
@@ -582,10 +622,21 @@ three things as they run:
 - only then tell 6net which roots they verify with: every config poll carries
   `trust`, the SHA-256 of each certificate in the pool that request is verified
   with, in lowercase hex, sorted, with commas between;
+- and which document those roots are from: `trust_from`, the revision of the
+  config document they were last installed from. A device is started with the
+  roots in `node.json`, which are from no document it can name, so its first
+  poll after a start carries `trust` alone, and every poll after its first
+  document carries both;
 - stop accepting a root once a document no longer carries it.
 
-6net moves its gateway to a new root only when every device has named it. A
-client up to `client/v0.3.3` names nothing and, in every mode but the daemon,
+A poll is made before it is answered, and the answer may replace the roots the
+poll named. So 6net takes what a device says as true of the document it names
+and of no later one. It moves its gateway to a new root only when every device
+has named the root of a document that carries it, and counts a retired root as
+dropped only on a device's word about a document from after the root was taken
+out. A device that sends `trust` and no `trust_from` is counted on neither.
+
+A client up to `client/v0.3.3` names nothing and, in every mode but the daemon,
 goes on verifying with the roots it started with, so 6net counts it as not
 ready. A program that builds its own client with `NewGatewayHTTPClient` is in
 the same position: that client keeps the roots it was built with, and is to be

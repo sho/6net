@@ -227,8 +227,17 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	// that named roots it had been handed and was not yet using would be
 	// counted ready and then lose the gateway. A hop that verifies with none
 	// names none, and 6net counts a node that names none as not ready.
-	if trust := c.http.Trust(); trust != "" {
+	//
+	// And the document they are from, because this is said before the answer
+	// to it: the answer may carry roots that replace these, and what was said
+	// here is then no longer so. 6net counts what a node says only of the
+	// document it says it of. There is none until the first document, when
+	// the roots are the ones this process was started with.
+	if trust, from := c.http.Trust(); trust != "" {
 		query.Set("trust", trust)
+		if from != overlayhttp.NoDocument {
+			query.Set("trust_from", strconv.FormatInt(from, 10))
+		}
 	}
 	request.URL.RawQuery = query.Encode()
 
@@ -462,7 +471,7 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 	// next pull, which is where they are named. In that order a node never
 	// names roots a restart would bring it back without. A failure leaves the
 	// cursor where it was, so the document is offered and tried again.
-	if err := c.http.Install(doc.Gateway.CAPEM); err != nil {
+	if err := c.http.Install(doc.Gateway.CAPEM, doc.Revision); err != nil {
 		return c.backoff(), fmt.Errorf("config: trusting the roots in revision %d: %w", doc.Revision, err)
 	}
 

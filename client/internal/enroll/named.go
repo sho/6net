@@ -31,7 +31,25 @@ var (
 	// gateway that is not behind names the address within a second or two.
 	namedFirst = time.Second
 	namedMost  = 8 * time.Second
+
+	// The clock the wait is counted on. A test puts its own here, and counts
+	// the wait without spending it.
+	namedNow   = time.Now
+	namedPause = pause
 )
+
+// pause waits, and stops waiting when ctx is done, which it then answers.
+func pause(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 type logKey struct{}
 
@@ -51,7 +69,7 @@ func WithLog(ctx context.Context, logf func(format string, args ...any)) context
 // accepted that would not have been.
 func AwaitNamed(ctx context.Context, httpClient *http.Client, call func() error) error {
 	logf, _ := ctx.Value(logKey{}).(func(string, ...any))
-	deadline := time.Now().Add(namedWait)
+	deadline := namedNow().Add(namedWait)
 
 	for wait := namedFirst; ; wait = min(wait*2, namedMost) {
 		err := call()
@@ -63,7 +81,7 @@ func AwaitNamed(ctx context.Context, httpClient *http.Client, call func() error)
 		if !ok {
 			return err
 		}
-		if time.Until(deadline) < wait {
+		if deadline.Sub(namedNow()) < wait {
 			return fmt.Errorf("%w (and it still did not after %s)", err, namedWait)
 		}
 
@@ -71,12 +89,8 @@ func AwaitNamed(ctx context.Context, httpClient *http.Client, call func() error)
 			logf("the gateway's certificate does not name %s yet; trying again in %s", address, wait)
 		}
 
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := namedPause(ctx, wait); err != nil {
+			return err
 		}
 	}
 }

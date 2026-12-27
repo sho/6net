@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # The scenarios stack/run runs against the stack it has stood up. Sourced, not
-# run. Each one drives the control plane as a tenant does, over /api/v1, and
-# then asserts on an HTTP request sent over the overlay between two devices.
+# run. Each one asserts on an HTTP request sent over the overlay between two
+# devices.
+#
+# The control plane has two tenants here. Scenarios a to f drive it as the
+# first, a script with a credential, over /api/v1. Scenarios g to j go through
+# the second, the accounts service: a person signs in there with the link in a
+# mail, and each of their devices joins with `6net login`.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
 # that this file asks to listen and to fetch.
@@ -12,12 +17,28 @@ title_c="a revoked device loses the network and stops"
 title_d="an organisation with an access policy (world version 2)"
 title_e="a pair forced through the relay still passes traffic"
 title_f="an organisation made straight after another can be joined at once"
+title_g="a person signs in, and their devices join with 6net login and reach each other"
+title_h="a device of each tenant: neither reaches the other"
+title_i="a device removed on the accounts home page loses the network and stops"
+title_j="a device that joined with 6net login can leave"
+
+# The scenarios that sign a person in. stack/run builds and starts the
+# accounts service only when one of them is to run.
+WITH_ACCOUNTS="g h i j"
+
+# Scenarios that wait for a pull request to merge are in README.md, under
+# "Planned", with what each needs. One is added by writing its scenario_<letter>
+# and title_<letter> here and putting the letter in ORDER. What they will use
+# is here already: two tenants (`TENANT=accounts api ...` asks the control plane
+# as the second), a person's browser (signs_in, page, submit), a device of
+# theirs (logs_in, account), and the control plane's own commands
+# (control_eval in stack/run).
 
 # A scenario that fails because the product is wrong is named here with the
 # evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
 # is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix. None is known
-# now.
+# the run when it passes, so the line is removed with the fix.
+known_j="6net leave asks the origin the device holds to revoke it, that is the accounts service, and the accounts service has no such route (404): README.md, \"What it found\""
 
 # ---------------------------------------------------------------------------
 
@@ -37,9 +58,10 @@ uuid() { (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr '[:upper
 later() { jq -rn 'now + 3600 | todate'; }
 
 # api METHOD PATH [JSON]: the answer on stdout, its status in $RUN/api.status.
+# As the scripted tenant, or as the one named in $TENANT.
 api() {
   local args=(-sS -o "$RUN/api.body" -w '%{http_code}' --max-time 30 -X "$1"
-    -H "@$RUN/secrets/tenant.header" -H 'content-type: application/json')
+    -H "@$RUN/secrets/tenant-${TENANT:-stack}.header" -H 'content-type: application/json')
   [ $# -ge 3 ] && args+=(-d "$3")
   curl "${args[@]}" "$CONTROL/api/v1$2" > "$RUN/api.status" || echo 000 > "$RUN/api.status"
   cat "$RUN/api.body"
@@ -72,16 +94,18 @@ place_gateway() { # NETWORK
   api_ok DELETE "/people/$nobody" > /dev/null
 }
 
-# The organisations of scenarios a to e are all made here, before the first of
-# them runs. The gateway fetches a certificate for a new organisation at once
-# for the first few and then one a minute, and a device waits for it, so the
-# later ones are named by the time their scenario comes. Scenario f is about
-# the first few, and runs before this.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme"
+# The scripted tenant's organisations are all made here, before the first
+# scenario that has one runs, each named for its scenario's letter. The gateway
+# fetches a certificate for a new organisation at once for the first few and
+# then one a minute, and a device waits for it, so the later ones are named by
+# the time their scenario comes. Scenario f is about the first few, and runs
+# before this. Only those of the scenarios that are to run are made.
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme"
 
-prepare_networks() {
+prepare_networks() { # "a,c" or nothing for all
   local slug id
   for slug in $NETWORKS; do
+    case ",$1," in ",," | *",${slug%%-*},"*) ;; *) continue ;; esac
     id=$(network "$slug")
     echo "$id" > "$RUN/net/$slug"
     place_gateway "$id"
@@ -128,6 +152,14 @@ launch() { # NAME [VAR=VALUE...]: starts the device's daemon
       --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name"
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
   echo $! > "$RUN/pids/dev-$name"
+}
+
+resume() { # NAME: starts the daemon of a device that has joined, on the identity it kept
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1
+    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$1" --control "$RUN/dev/$1.sock"
+  ) >> "$RUN/log/dev-$1.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-$1"
 }
 
 # device NAME NETWORK PERSON [VAR=VALUE...]: enrols a device of the person's
@@ -250,6 +282,143 @@ revoked_status() {
   fi
 }
 
+# stops DEVICE: its daemon is told to stop, and has.
+stops() {
+  kill -TERM "$(cat "$RUN/pids/dev-$1")" 2>/dev/null || true
+  ended "$1" 20
+  [ "$code" != running ] || fail "$1's daemon did not stop when told to"
+}
+
+# leaves DEVICE: what `6net leave` does to withdraw a device, on one whose
+# daemon has stopped. The command itself is never run here: before it
+# withdraws the device it uninstalls the machine's own 6net service, whichever
+# state directory it was given, and the machine may be a 6net device itself.
+# The probe calls what the command calls next (sixnet.Client.Leave).
+leaves() {
+  "$RUN/bin/stackprobe" --leave --state-dir "$RUN/dev/$1" > "$RUN/log/leave-$1.log" 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# The accounts tenant. A person is a browser: a cookie jar, and the page it
+# loaded last. Nothing a person holds is put on a command line: a form's
+# values are read from files.
+
+page() { # WHO PATH: loads the page, and prints its status
+  curl -sS --max-time 30 -c "$RUN/web/$1.jar" -b "$RUN/web/$1.jar" -o "$RUN/web/$1.page" \
+    -w '%{http_code}' "$ACCOUNTS$2"
+}
+
+field() { # WHO NAME: the hidden field of that name in the page, kept in $RUN/web/WHO.NAME
+  sed -n "s/.*name=\"$2\" value=\"\([^\"]*\)\".*/\1/p" "$RUN/web/$1.page" | head -n 1 | tr -d '\n' \
+    > "$RUN/web/$1.$2"
+  [ -s "$RUN/web/$1.$2" ]
+}
+
+# submit WHO PATH [NAME=VALUE | NAME@FILE]...: sends a form of the page the
+# person has open, with the page's own token, and prints the status. The
+# answer becomes the page they have open.
+submit() {
+  local who=$1 path=$2 pair args
+  shift 2
+  field "$who" _csrf_token || fail "the page $who has open holds no form to send"
+  args=(--data-urlencode "_csrf_token@$RUN/web/$who._csrf_token")
+  for pair in "$@"; do args+=(--data-urlencode "$pair"); done
+  curl -sS --max-time 30 -c "$RUN/web/$who.jar" -b "$RUN/web/$who.jar" -o "$RUN/web/$who.page" \
+    -w '%{http_code}' "${args[@]}" "$ACCOUNTS$path"
+}
+
+# signs_in WHO: the person asks for a sign-in link for WHO@stack.test, the
+# accounts service mails it, and they use it. The link in the mail is not
+# opened as it stands: the accounts service writes every link as https on
+# port 443, whatever port it listens on, so the token is taken from the link
+# and sent to the same form the link's page sends it to.
+signs_in() {
+  local who=$1 mail=$RUN/mail/in/$1@stack.test deadline=$((SECONDS + 30)) status
+  rm -f "$mail"
+  [ "$(page "$who" /login)" = 200 ] || fail "the sign-in page did not load"
+  status=$(submit "$who" /login "email=$who@stack.test" "return_to=")
+  [ "$status" = 200 ] || fail "asking for a sign-in link answered $status"
+  until [ -s "$mail" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "no sign-in mail came for $who@stack.test"
+    sleep 0.2
+  done
+  sed -n 's|.*/login/email#t=\([^[:space:]]*\).*|\1|p' "$mail" | head -n 1 | tr -d '\n' > "$RUN/web/$who.token"
+  [ -s "$RUN/web/$who.token" ] || fail "the mail to $who@stack.test holds no sign-in link"
+  [ "$(page "$who" /login/email)" = 200 ] || fail "the page a sign-in link opens did not load"
+  status=$(submit "$who" /login/email "token@$RUN/web/$who.token")
+  [ "$status" = 302 ] || fail "using the sign-in link answered $status"
+  [ "$(page "$who" /)" = 200 ] || fail "signed in, the home page answered otherwise"
+  grep -q 'Your devices' "$RUN/web/$who.page" || fail "signed in, the home page is not the person's"
+}
+
+# account DEVICE COMMAND...: one of 6net's account commands, on that device.
+account() {
+  local name=$1
+  shift
+  case $1 in
+    login | orgs | devices | share | unshare) ;;
+    *) fail "the harness does not run 6net $1: it is not known to leave the machine's own install alone" ;;
+  esac
+  SIXNET_STATE_DIR=$RUN/dev/$name "$RUN/bin/6net" "$@"
+}
+
+# logs_in DEVICE WHO: `6net login` on a new device. It shows a code, the
+# person enters it at /device in the browser they are signed in with and
+# approves, and the command enrols the device and joins. Then the device's
+# daemon is started on the identity that left, as `6net serve` would be, and
+# waited for. $took is then how many seconds it was from the command to that.
+logs_in() {
+  local name=$1 who=$2 log=$RUN/log/login-$1.log pid status code=0 began=$SECONDS deadline=$((SECONDS + 30))
+  mkdir -m 700 "$RUN/dev/$name"
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
+    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name"
+  ) > "$log" 2>&1 &
+  pid=$!
+  echo "$pid" > "$RUN/pids/dev-$name"
+  until grep -q '^Code: ' "$log"; do
+    kill -0 "$pid" 2> /dev/null ||
+      fail "6net login stopped before it showed a code: $(tail -n 1 "$log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "6net login showed no code"
+    sleep 0.2
+  done
+  sed -n 's/^Code: //p' "$log" | head -n 1 | tr -d '\n' > "$RUN/web/$who.user_code"
+
+  [ "$(page "$who" /device)" = 200 ] || fail "the page that asks for the code did not load"
+  status=$(submit "$who" /device "user_code@$RUN/web/$who.user_code")
+  [ "$status" = 200 ] || fail "entering the code answered $status"
+  grep -q "<dd>$name</dd>" "$RUN/web/$who.page" || fail "the page that asks to approve does not name the device"
+  field "$who" id || fail "the page that asks to approve names no login"
+  status=$(submit "$who" /device/approve "id@$RUN/web/$who.id")
+  [ "$status" = 200 ] || fail "approving the login answered $status"
+
+  # Two minutes and more: a device waits that long for the gateway's
+  # certificate to name a new organisation.
+  wait "$pid" || code=$?
+  [ "$code" = 0 ] || fail "6net login ended with exit code $code: $(tail -n 1 "$log" | cut -c1-260)"
+  jq -er .node_id "$RUN/dev/$name/node.json" > "$RUN/dev/$name.node" ||
+    fail "6net login ended well and left no identity"
+
+  resume "$name"
+  deadline=$((SECONDS + 60))
+  until [ "$(probe "$name" http://probe/addresses 2> /dev/null | jq length 2> /dev/null)" = 1 ] &&
+    [ "$(client_state "$name")" = live ]; do
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+      fail "$name's daemon stopped: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "$name logged in, and its daemon did not come up on the identity"
+    sleep 0.3
+  done
+  took=$((SECONDS - began))
+}
+
+held() { # DEVICE: the one address a device of a person with one organisation holds
+  probe "$1" http://probe/addresses | jq -er '.[0]'
+}
+
+personal() { # DEVICE: the slug of its person's own organisation
+  account "$1" orgs --json | jq -er '.orgs[] | select(.personal) | .slug'
+}
+
 # ---------------------------------------------------------------------------
 
 scenario_a() {
@@ -333,16 +502,20 @@ scenario_c() {
   revoked_status c1
 
   # Started again on the identity it kept, as a supervisor would.
-  (
-    export TS_DEBUG_USE_DERP_HTTP=1
-    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/c1" --control "$RUN/dev/c1.sock"
-  ) >> "$RUN/log/dev-c1.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-c1"
+  resume c1
   ended c1 60
   [ "$code" = 3 ] || fail "started again, the revoked device should stop with exit code 3, and it is: $code"
   ok "started again, it is refused and stops again, exit code 3"
   node_named "$net" c1 > /dev/null && fail "the control plane still lists the revoked node as active"
   ok "the control plane no longer lists it"
+
+  # A device that leaves revokes itself. It asks the origin it holds, which
+  # for one that joined with a file is the control plane.
+  stops c2
+  leaves c2 || fail "the device could not leave: $(tail -n 1 "$RUN/log/leave-c2.log" | cut -c1-260)"
+  [ ! -e "$RUN/dev/c2/node.json" ] || fail "the device left, and its identity is still there"
+  node_named "$net" c2 > /dev/null && fail "the device left, and the control plane still lists it as active"
+  ok "the other device leaves: the control plane confirms, lists it no longer, and its identity is gone"
 
   # The same with the 6net command itself, which carries no traffic in
   # userspace mode and so is only joined and revoked.
@@ -472,6 +645,130 @@ scenario_f() {
   ok "organisation $((n + 2)) in a row waits for its certificate: a device enrolled into it waits too, and joins ${took}s later without stopping"
 }
 
+scenario_g() {
+  local a b slug count
+  signs_in g-ada
+  ok "a person signs in with the link in a mail the accounts service sent"
+  logs_in g1 g-ada
+  ok "6net login, approved in the person's browser: the device joined, and is live ${took}s after the command"
+  logs_in g2 g-ada
+  ok "a second device of theirs, the same way (${took}s)"
+
+  a=$(held g1)
+  b=$(held g2)
+  slug=$(personal g1)
+  count=$(account g1 devices --json | jq --arg a "$a" --arg b "$b" \
+    '[.devices[] | select(.removing | not) | .addresses[].address] | map(select(. == $a or . == $b)) | length')
+  [ "$count" = 2 ] && [ "$a" != "$b" ] ||
+    fail "the accounts service does not list the two devices at the addresses they hold ($a, $b)"
+  ok "both are in the person's own organisation, $slug: $a and $b"
+
+  listen g2 "$b" 8080
+  listen g2 "$b" 8081
+  blocked "nothing is reachable between them before a port is shared" g1 "$a" "$b" 8080
+  account g2 share 8080 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  reaches "the port one shares with 6net share answers the other" g1 "$a" g2 "$b" 8080
+  blocked "a port that was not shared does not" g1 "$a" "$b" 8081
+  account g2 unshare 8080 --org "$slug" > /dev/null || fail "6net unshare was refused"
+  blocked "the shared port closes with 6net unshare" g1 "$a" "$b" 8080
+}
+
+scenario_h() {
+  local net ada bob a b c service
+  net=$(net h-acme)
+  ada=$(person h-ada "$net")
+  bob=$(person h-bob "$net")
+  device h1 "$net" "$ada"
+  device h2 "$net" "$bob"
+  a=$(address h1 "$net")
+  b=$(address h2 "$net")
+  listen h2 "$b" 8080
+  share h2 "$net" 8080 h1 > /dev/null
+  reaches "the scripted tenant's device reaches its peer" h1 "$a" h2 "$b" 8080
+
+  signs_in h-eve
+  logs_in h3 h-eve
+  c=$(held h3)
+  listen h3 "$c" 8080
+  account h3 share 8080 --org "$(personal h3)" --kind ssh > /dev/null || fail "6net share was refused"
+  [ "${a%:*}" != "${c%:*}" ] || fail "the two tenants' devices are in one organisation: $a and $c"
+  ok "the accounts tenant's device is in an organisation of its own: $c, and the scripted tenant's are $a and $b"
+
+  # What one tenant can learn or ask of the other's device: nothing.
+  api GET "/nodes/$(node h3)" > /dev/null
+  [ "$(cat "$RUN/api.status")" = 404 ] ||
+    fail "the scripted tenant asked the control plane for the accounts tenant's device and was answered $(cat "$RUN/api.status")"
+  ok "the control plane tells the scripted tenant there is no such device (404)"
+  service=$(api_ok GET "/networks/$net/services?node_id=$(node h2)" | jq -er '(.services // .)[0].id')
+  api POST "/networks/$net/reach" \
+    "$(jq -n --arg n "$(node h3)" --arg s "$service" --arg e "$(later)" '{node_id: $n, service_id: $s, expires_at: $e}')" > /dev/null
+  case $(cat "$RUN/api.status") in
+    2*) fail "the control plane opened a path to the scripted tenant's service from the accounts tenant's device" ;;
+    *) ok "and refuses it a path from that device to its own service ($(cat "$RUN/api.status"))" ;;
+  esac
+  TENANT=accounts api GET "/nodes/$(node h1)" > /dev/null
+  [ "$(cat "$RUN/api.status")" = 404 ] ||
+    fail "the accounts tenant's credential was answered $(cat "$RUN/api.status") for the scripted tenant's device"
+  ok "the same the other way: the accounts tenant's credential finds no such device (404)"
+
+  blocked "the scripted tenant's device cannot reach the accounts tenant's" h1 "$a" "$c" 8080
+  blocked "nor the accounts tenant's the scripted tenant's, on the port its peer reaches" h3 "$c" "$b" 8080
+  reaches "and the scripted tenant's path still answers" h1 "$a" h2 "$b" 8080
+}
+
+scenario_i() {
+  local a b status code
+  signs_in i-ivy
+  logs_in i1 i-ivy
+  logs_in i2 i-ivy
+  a=$(held i1)
+  b=$(held i2)
+  listen i2 "$b" 8080
+  account i2 share 8080 --org "$(personal i2)" --kind ssh > /dev/null || fail "6net share was refused"
+  reaches "before: the person's other device reaches the port it shares" i1 "$a" i2 "$b" 8080
+
+  # The person removes it where they see it: the button on their home page.
+  [ "$(page i-ivy /)" = 200 ] || fail "the home page did not load"
+  grep -q "action=\"/devices/$(node i2)/remove\"" "$RUN/web/i-ivy.page" ||
+    fail "the home page offers no way to remove the device"
+  status=$(submit i-ivy "/devices/$(node i2)/remove")
+  [ "$status" = 302 ] || fail "removing the device answered $status"
+  ok "the person removes the device on their home page"
+
+  ended i2 60
+  [ "$code" = 3 ] || fail "the removed device should have stopped with exit code 3, and it is: $code"
+  ok "its daemon stopped by itself, exit code 3"
+  revoked_status i2
+  blocked "the device that is left gets no answer from it" i1 "$a" "$b" 8080
+
+  resume i2
+  ended i2 60
+  [ "$code" = 3 ] || fail "started again, the removed device should stop with exit code 3, and it is: $code"
+  ok "started again, it is refused and stops again, exit code 3"
+
+  [ "$(page i-ivy /)" = 200 ] || fail "the home page did not load"
+  ! grep -q "action=\"/devices/$(node i2)/remove\"" "$RUN/web/i-ivy.page" ||
+    fail "the home page still offers to remove the device"
+  [ "$(account i1 devices --json | jq --arg n "$(node i2)" '[.devices[] | select(.node_id == $n and (.removing | not))] | length')" = 0 ] ||
+    fail "6net devices still lists the removed device"
+  ok "the home page and 6net devices no longer list it"
+  [ "$(client_state i1)" = live ] || fail "the device that was not removed is no longer live"
+  ok "the person's other device is still live"
+}
+
+scenario_j() {
+  # A device that joined with an enrolment file holds the control plane's
+  # address as its origin, and leaves through it: scenario c. One that joined
+  # with `6net login` holds the accounts service's.
+  signs_in j-joe
+  logs_in j2 j-joe
+  ok "a device joins with 6net login; the origin it holds is $(jq -r .origin "$RUN/dev/j2/node.json")"
+  stops j2
+  leaves j2 || fail "it cannot leave: $(tail -n 1 "$RUN/log/leave-j2.log" | cut -c1-260)"
+  [ ! -e "$RUN/dev/j2/node.json" ] || fail "the device left, and its identity is still there"
+  ok "it leaves, and its identity is gone"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -485,14 +782,14 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e"
+ORDER="f a b c d e g h i j"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
   for id in $ORDER; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
     if [ "$id" != f ] && [ -z "$prepared" ]; then
-      (prepare_networks) || die "the scenarios' organisations could not be made"
+      (prepare_networks "$wanted") || die "the scenarios' organisations could not be made"
       prepared=1
     fi
     eval "title=\$title_$id known=\${known_$id:-}"
