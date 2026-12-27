@@ -2,12 +2,12 @@ package selfupdate
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 
+	"github.com/sho/6net/client/internal/advert"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -32,9 +32,12 @@ type Notice struct {
 
 // Assess compares the running version with what the control plane advertised.
 // It asks nobody and verifies nothing, so the notice is never Verified. A
-// build that is not a release is neither behind nor below anything.
+// build that is not a release is neither behind nor below anything. What was
+// advertised is held to advert.Sound first, so a notice names a version or
+// names nothing.
 func Assess(running string, advertised *state.UpdateStatus) Notice {
 	notice := Notice{Running: running}
+	advertised = advert.Sound(advertised)
 	if advertised == nil {
 		return notice
 	}
@@ -50,7 +53,10 @@ type Checker struct {
 	// Verify decides whether a manifest is a release. Nil is a build with no
 	// release key, which fetches nothing.
 	Verify Verifier
-	// HTTP is the client to fetch with. Nil is one that only follows https.
+	// HTTP is the client to fetch with. Nil is one that connects only to
+	// public addresses and uses no proxy; a test stands in one that reaches
+	// its own server. Its redirect policy is replaced by this package's
+	// whatever it is.
 	HTTP *http.Client
 }
 
@@ -67,7 +73,7 @@ func (c Checker) Manifest(ctx context.Context, manifestURL string) (Manifest, er
 	if c.Verify == nil {
 		return Manifest{}, ErrCannotVerify
 	}
-	signatureURL, err := signatureAddress(manifestURL)
+	signatureURL, err := advert.SignatureAddress(manifestURL)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("the manifest address is %w", err)
 	}
@@ -93,6 +99,7 @@ func (c Checker) Manifest(ctx context.Context, manifestURL string) (Manifest, er
 // the control plane's alone: no manifest carries it.
 func (c Checker) Check(ctx context.Context, running string, advertised *state.UpdateStatus) (Notice, error) {
 	notice := Assess(running, advertised)
+	advertised = advert.Sound(advertised)
 	if c.Verify == nil || advertised == nil || advertised.ManifestURL == "" {
 		return notice, nil
 	}
@@ -106,22 +113,32 @@ func (c Checker) Check(ctx context.Context, running string, advertised *state.Up
 	return notice, nil
 }
 
-func (c Checker) fetch(ctx context.Context, address string, limit int64) ([]byte, error) {
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{CheckRedirect: httpsRedirects}
+// client is what a release is fetched with: the Checker's client or, with
+// none, one over the public transport, and in either case this package's
+// redirect policy.
+func (c Checker) client() *http.Client {
+	client := http.Client{Transport: public}
+	if c.HTTP != nil {
+		client = *c.HTTP
 	}
+	client.CheckRedirect = redirects
+	return &client
+}
+
+func (c Checker) fetch(ctx context.Context, address string, limit int64) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
 	}
-	response, err := client.Do(request)
+	response, err := c.client().Do(request)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s answered %s", request.URL.Host, response.Status)
+		// The code and not the status line: the words after the code are the
+		// server's own.
+		return nil, fmt.Errorf("%s answered %d", request.URL.Host, response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
@@ -131,17 +148,4 @@ func (c Checker) fetch(ctx context.Context, address string, limit int64) ([]byte
 		return nil, fmt.Errorf("more than %d bytes", limit)
 	}
 	return body, nil
-}
-
-// httpsRedirects follows a redirect only to another https address. A release
-// host redirects a download to its storage, and that is the only reason to
-// follow one at all.
-func httpsRedirects(request *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return errors.New("too many redirects")
-	}
-	if request.URL.Scheme != "https" {
-		return errors.New("redirected to an address that is not https")
-	}
-	return nil
 }

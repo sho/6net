@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sho/6net/client/internal/advert"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -246,7 +247,10 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.Organizations = last.Organizations
 	snapshot.Services = last.Services
 	snapshot.Egress = last.Egress
-	snapshot.Update = last.Update
+	// What the file says of an update is believed only as far as it is what
+	// it claims to be: the file is the daemon's account's to write, and an
+	// older daemon wrote down whatever the control plane sent.
+	snapshot.Update = advert.Sound(last.Update)
 
 	return snapshot, nil
 }

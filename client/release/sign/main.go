@@ -4,6 +4,7 @@
 //	sign sign MANIFEST SIGNATURE   write MANIFEST's signature to SIGNATURE
 //	sign verify MANIFEST SIGNATURE check it against the keys the client trusts
 //	sign public                    print the public half, for the client's list
+//	sign check MANIFEST            say whether a client would read MANIFEST at all
 //
 // The private key is read from the environment variable
 // CLIENT_MANIFEST_SIGNING_KEY and from nowhere else: the PEM that
@@ -67,6 +68,16 @@ func run(args []string) error {
 		_, err = selfupdate.ParseManifest(manifest)
 		return err
 
+	case len(args) == 2 && args[0] == "check":
+		// No key and no signature: the client's own reader, on a manifest a
+		// build has just written.
+		manifest, err := os.ReadFile(args[1])
+		if err != nil {
+			return err
+		}
+		_, err = selfupdate.ParseManifest(manifest)
+		return err
+
 	case len(args) == 1 && args[0] == "public":
 		private, err := privateKey(os.Getenv(keyEnv))
 		if err != nil {
@@ -75,7 +86,7 @@ func run(args []string) error {
 		fmt.Println(base64.StdEncoding.EncodeToString(private.Public().(ed25519.PublicKey)))
 		return nil
 	}
-	return errors.New("usage: sign sign MANIFEST SIGNATURE | sign verify MANIFEST SIGNATURE | sign public")
+	return errors.New("usage: sign sign MANIFEST SIGNATURE | sign verify MANIFEST SIGNATURE | sign public | sign check MANIFEST")
 }
 
 // sign returns the signature file for manifest: the standard base64 of the

@@ -1,5 +1,5 @@
 {
-  "about": "Addresses a release manifest may and may not be published at. The control plane refuses to start with a CONNECTOR_MANIFEST_URL that is not accepted here, and the client refuses to fetch one. An accepted address is https://HOST[:PORT]/PATH and nothing else: lower-case https; a host name of letters, digits and inner hyphens in dot-separated labels (which a dotted IPv4 address also is); a port from 1 to 65535 with no leading zero; a path of non-empty segments, none of them . or .., made of unreserved characters, sub-delimiters, : and @, and %XX escapes. No credentials, no query string, no fragment, no bracketed address literal. signature is where the client fetches the manifest's signature: .sig appended to the path. The same file is at control/test/fixtures/connector/manifest_urls.json and client/internal/contracttest/testdata/connector/manifest_urls.json.",
+  "about": "Addresses a release manifest may and may not be published at. The control plane refuses to start with a CONNECTOR_MANIFEST_URL that is not accepted here, and the client refuses to fetch one. An accepted address is https://HOST[:PORT]/PATH and nothing else: lower-case https; a host name of letters, digits and inner hyphens in dot-separated labels, the last of which starts with a letter, so that no way of writing an IP address is a name; a port from 1 to 65535 with no leading zero; a path of non-empty segments, none of them . or .., made of unreserved characters, sub-delimiters, : and @, and %XX escapes. No credentials, no query string, no fragment, no address literal. signature is where the client fetches the manifest's signature: .sig appended to the path. The same file is at control/test/fixtures/connector/manifest_urls.json and client/internal/contracttest/testdata/connector/manifest_urls.json.",
   "accepted": [
     {
       "url": "https://example.com/manifest.json",
@@ -50,10 +50,6 @@
       "signature": "https://localhost/manifest.json.sig"
     },
     {
-      "url": "https://192.0.2.1:8443/manifest.json",
-      "signature": "https://192.0.2.1:8443/manifest.json.sig"
-    },
-    {
       "url": "https://example.com/manifest",
       "signature": "https://example.com/manifest.sig"
     },
@@ -96,6 +92,18 @@
     {
       "url": "https://example.com/.well-known/6net/manifest.json",
       "signature": "https://example.com/.well-known/6net/manifest.json.sig"
+    },
+    {
+      "url": "https://1.example.com/manifest.json",
+      "signature": "https://1.example.com/manifest.json.sig"
+    },
+    {
+      "url": "https://3com.example/manifest.json",
+      "signature": "https://3com.example/manifest.json.sig"
+    },
+    {
+      "url": "https://example.co1/manifest.json",
+      "signature": "https://example.co1/manifest.json.sig"
     }
   ],
   "rejected": [
@@ -394,6 +402,46 @@
     {
       "url": "https://exa_mple.com/manifest.json",
       "why": "an underscore in the host"
+    },
+    {
+      "url": "https://192.0.2.1:8443/manifest.json",
+      "why": "an IPv4 address"
+    },
+    {
+      "url": "https://127.0.0.1:8443/manifest.json",
+      "why": "an IPv4 address"
+    },
+    {
+      "url": "https://169.254.169.254/latest/meta-data",
+      "why": "an IPv4 address"
+    },
+    {
+      "url": "https://127.1/manifest.json",
+      "why": "an IPv4 address written short"
+    },
+    {
+      "url": "https://2130706433/manifest.json",
+      "why": "an IPv4 address written as one number"
+    },
+    {
+      "url": "https://0x7f000001/manifest.json",
+      "why": "an IPv4 address written in hexadecimal"
+    },
+    {
+      "url": "https://0x7f.0.0.1/manifest.json",
+      "why": "an IPv4 address written in hexadecimal"
+    },
+    {
+      "url": "https://017700000001/manifest.json",
+      "why": "an IPv4 address written in octal"
+    },
+    {
+      "url": "https://example.123/manifest.json",
+      "why": "a last label that starts with a digit"
+    },
+    {
+      "url": "https://example.1a/manifest.json",
+      "why": "a last label that starts with a digit"
     }
   ]
 }

@@ -47,4 +47,12 @@ func TestTheLibraryDoesNotImportTheUpdater(t *testing.T) {
 	if !strings.Contains("\n"+string(out), "\n"+updater+"\n") {
 		t.Fatalf("%s/cmd/6net does not import %s, so this test proves nothing", module, updater)
 	}
+
+	// The command a release ships has no way to be pointed at a test server:
+	// the package that does that is compiled into tests alone.
+	for _, testOnly := range []string{updater + "/sitetest", "net/http/httptest"} {
+		if strings.Contains("\n"+string(out), "\n"+testOnly+"\n") {
+			t.Fatalf("%s/cmd/6net links %s", module, testOnly)
+		}
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/sho/6net/client/internal/advert"
 	"github.com/sho/6net/client/internal/selfupdate"
 	"github.com/sho/6net/client/internal/version"
 	"github.com/sho/6net/client/sixnet"
@@ -32,8 +33,8 @@ func updatesOff() bool { return os.Getenv(updateEnv) == "off" }
 var releaseVerifier = selfupdate.Compiled
 
 // releaseHTTP is the client a release is fetched with. Nil is the checker's
-// own, which follows https and nothing else; a test stands in one that trusts
-// its server.
+// own, which connects only to public addresses; a test stands in one that
+// reaches its server. Nothing a person can set changes it.
 var releaseHTTP *http.Client
 
 // updateNotice is the lines `6net status` adds about an update, and empty
@@ -78,7 +79,11 @@ func howToUpdate(notice selfupdate.Notice, canVerify bool) string {
 }
 
 // update is `6net update`. With --check it reports and changes nothing.
-func update(ctx context.Context, out io.Writer, c sixnet.Client, check bool) error {
+//
+// Whatever it fails with is shown escaped: an error can carry a server's
+// words, and a server does not get to move the cursor of whoever reads them.
+func update(ctx context.Context, out io.Writer, c sixnet.Client, check bool) (err error) {
+	defer func() { err = advert.Shown(err) }()
 	verify := releaseVerifier()
 	if !check {
 		if verify == nil {

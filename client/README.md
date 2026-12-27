@@ -145,6 +145,7 @@ with it.
 
 ```json
 {
+  "product": "6net",
   "latest_version": "0.3.4",
   "checksums": { "linux/amd64": "<SHA-256 of the 6net binary>" },
   "archives": {
@@ -158,7 +159,14 @@ block the control plane sends each node (`Sixnet.Overlay.NodeUpdate` in
 `control/`): the checksum is of the binary itself, lower hex, keyed by
 `os/arch`. `archives` says where that binary is downloaded from. The manifest
 has no `min_version`: that is the operator's floor, which the control plane
-adds.
+adds. `product` says whose release this is, so that a manifest signed for
+anything else is never taken for the client's.
+
+A client reads these four fields and nothing looser: a manifest with any
+other field, a field spelled in another case, or a field that appears twice
+is refused, signed or not. The workflow checks its manifests with `jq`, and
+two readers that resolved those differently could take different releases
+from the same signed bytes.
 
 ## Updates
 
@@ -189,9 +197,27 @@ build with an empty list reports what the control plane says, marked
 `unverified`, fetches nothing, and `6net update` answers
 `this build cannot verify updates`.
 
+The control plane is believed about which release is newest and where its
+manifest is, and about nothing else. A version it names that is not a
+version, or an address that is not one, is dropped as if it had never been
+set: by the daemon before it writes it down, and again by `6net status` and
+`6net update` when they read it. Nothing the control plane, a release server
+or a manifest says is printed unless it passed one of those two grammars;
+errors, which can carry a server's words, are printed with every byte
+outside printable ASCII escaped.
+
+A release is fetched only from the public internet. The manifest and each
+archive it names are at `https://HOST[:PORT]/PATH`, where `HOST` is a name
+and never an IP address in any spelling. A redirect is followed only to
+another `https` host name, at most five times. Whatever the name resolves
+to, the client connects only to a public address: not to loopback, a
+link-local, private, unique-local or carrier-shared address, nor to one of
+those through NAT64. It uses no proxy, because a proxy would make that
+connection in its place.
+
 The manifest's address is `https://HOST[:PORT]/PATH` and nothing else: no
-credentials, no query string, no fragment, a host name and not an address in
-brackets, a port from 1 to 65535. The signature is at the same address with
+credentials, no query string, no fragment, a host name and not an address, a
+port from 1 to 65535. The signature is at the same address with
 `.sig` on the end of the path. The client refuses any other address without
 asking it, and the control plane refuses to start with one, so the two cannot
 disagree about where the signature is. Versions are read the same way on both
@@ -246,7 +272,7 @@ A tag prepares a release. Publishing the draft is the release:
 |---|---|
 | Pull request touching `client/` | Builds all four binaries, the packages and the image, installs the `.deb`, the `.rpm` and the formula, and runs each. Publishes nothing. |
 | Tag `client/vX.Y.Z` | The same, then signs `SHA256SUMS` and attaches the files to a **draft** release. It pushes nothing to any registry, and only maintainers can see a draft. |
-| Run workflow, with a version | The same as a tag, for the chosen ref. |
+| Run workflow, with a version | The same as a tag, for the chosen ref, except that `manifest.json` is never signed: a version someone typed is not bound to the code it is built from. |
 | A person publishes the draft | Builds the image for both architectures from the release's tag, checks that the binary inside is the one the published `manifest.json` lists, and pushes `ghcr.io/sho/6net:<version>`. It also moves `:latest`, but only forward: not for a pre-release, and not when a newer release is already published (`0.3.5` published after `0.4.0` leaves `:latest` on `0.4.0`). |
 
 Publishing the draft is the only thing that pushes the image, and only the job
@@ -275,6 +301,10 @@ signature. It is skipped, and a release has no `manifest.json.sig`, until the
 owner has done all of this. None of it has been done, and the job has never
 run.
 
+The order matters. A job that names an environment which does not exist
+creates it, with no rules, so the environment and its reviewer come before
+the variable that lets the job run.
+
 1. Make the key, on a machine you trust, and keep the file out of every
    repository:
 
@@ -285,20 +315,26 @@ run.
 
 2. Add the line that prints to `releaseKeys` in `internal/selfupdate/keys.go`
    and merge it. Only builds made after that trust the key.
-3. Create a GitHub environment named `client-release`. Limit its deployment
-   tags to `client/v*` and require a reviewer, so that only a release tag,
-   approved by a person, can reach the key.
-4. Add the contents of `release-key.pem` to that environment as the secret
+3. Add a tag ruleset to the repository that restricts who may create tags
+   named `client/v*`. Whoever can push such a tag can ask for a signature.
+4. Create a GitHub environment named `client-release`, before anything else
+   below. Limit its deployment tags to `client/v*` and require a reviewer, so
+   that only a release tag, approved by a person, can reach the key. The
+   reviewer should not be the person who pushed the tag: turn on "Prevent
+   self-review".
+5. Add the contents of `release-key.pem` to that environment as the secret
    `CLIENT_MANIFEST_SIGNING_KEY`. Not as a repository secret: an environment
    secret is readable by the one job bound to the environment.
-5. Set the repository variable `SIGN_CLIENT_MANIFEST` to `true`.
+6. Last, set the repository variable `SIGN_CLIENT_MANIFEST` to `true`.
 
-From then on a tag signs `manifest.json`, checks the signature the way a
-client does, and attaches `manifest.json.sig` to the draft. The job refuses
-to sign with a key that is not in `releaseKeys` at the tagged commit. If the
-variable is `true` and the secret is missing, the job fails and no draft is
-made, so a release is never silently unsigned. A pull request never signs:
-the job does not run for one.
+From then on a pushed `client/v*` tag signs `manifest.json`, checks the
+signature the way a client does, and attaches `manifest.json.sig` to the
+draft. The job signs only for a tag push, and only when the tag is the
+version's: "Run workflow" never signs, whatever version is typed. It refuses
+to sign with a key that is not in `releaseKeys` at the tagged commit, and
+refuses a manifest a client would not read. If the variable is `true` and the
+secret is missing, the job fails and no draft is made, so a release is never
+silently unsigned. A pull request never signs: the job does not run for one.
 
 To replace the key, add the next one to `releaseKeys` one release before
 signing with it, so that every client asked to install a release already

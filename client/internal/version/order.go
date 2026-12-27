@@ -27,6 +27,14 @@ func Compare(a, b string) (order int, ok bool) {
 	return comparePre(x.pre, y.pre), true
 }
 
+// Valid reports whether v is a release version by the grammar parse reads.
+// Such a string is made of ASCII letters, digits, ".", "-" and "+" alone, so
+// it is safe to show and to put in a command a person will run.
+func Valid(v string) bool {
+	_, ok := parse(v)
+	return ok
+}
+
 // Below reports whether running is a release older than floor. A build that is
 // not a release, or a floor that is not a version, is never below.
 func Below(running, floor string) bool {

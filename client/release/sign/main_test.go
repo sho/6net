@@ -15,7 +15,7 @@ import (
 	"github.com/sho/6net/client/internal/selfupdate"
 )
 
-const manifest = `{"latest_version":"0.4.0","checksums":{},"archives":{}}` + "\n"
+const manifest = `{"product":"6net","latest_version":"0.4.0","checksums":{},"archives":{}}` + "\n"
 
 // A key made for the test and thrown away, in the PEM openssl writes.
 func newKey(t *testing.T) (ed25519.PublicKey, string) {
@@ -68,7 +68,7 @@ func TestSignRefusesAKeyTheClientDoesNotTrust(t *testing.T) {
 func TestSignRefusesWhatIsNotAManifestOrNotAKey(t *testing.T) {
 	public, keyPEM := newKey(t)
 	trusted := []ed25519.PublicKey{public}
-	if _, err := sign([]byte(`{"latest_version":"v0.4.0"}`), keyPEM, trusted); err == nil {
+	if _, err := sign([]byte(`{"product":"6net","latest_version":"v0.4.0"}`), keyPEM, trusted); err == nil {
 		t.Error("signed a manifest the client would refuse to read")
 	}
 
@@ -125,5 +125,28 @@ func TestTheCommandSignsNothingWhileTheClientTrustsNoKey(t *testing.T) {
 	}
 	if err := run([]string{"sign", in}); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
 		t.Fatalf("a wrong invocation: %v", err)
+	}
+}
+
+// check is the client's reader with no key in sight: what the workflow runs
+// on the manifest a build has just written, on a pull request too.
+func TestCheckSaysWhetherAClientWouldReadTheManifest(t *testing.T) {
+	dir := t.TempDir()
+	for name, tc := range map[string]struct {
+		manifest string
+		read     bool
+	}{
+		"as package.sh writes it": {manifest, true},
+		"a field twice":           {`{"product":"6net","latest_version":"0.4.0","latest_version":"0.4.1"}`, false},
+		"a field in another case": {`{"product":"6net","latest_version":"0.4.0","LATEST_VERSION":"0.4.1"}`, false},
+		"no product":              {`{"latest_version":"0.4.0"}`, false},
+	} {
+		path := filepath.Join(dir, "manifest.json")
+		if err := os.WriteFile(path, []byte(tc.manifest), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"check", path}); (err == nil) != tc.read {
+			t.Errorf("%s: check = %v, want read %v", name, err, tc.read)
+		}
 	}
 }

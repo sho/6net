@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"github.com/sho/6net/client/internal/advert"
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/version"
@@ -11,18 +12,19 @@ import (
 // than the control plane supports. It installs nothing. Installing is the
 // `6net update` command's, which runs as a person and not as this daemon.
 
-// updateFrom is the document's update block, and nil where the control plane
-// set none of it: an operator who has not named a release advertises nothing,
-// and an empty block in the snapshot would read as one that had.
+// updateFrom is what of the document's update block can be believed, and nil
+// where that is nothing. An operator who has not named a release advertises
+// nothing, and an empty block in the snapshot would read as one that had. A
+// field that is not what it claims to be is dropped as if it had not been
+// set: a version that is not a version, or a manifest address no client
+// would fetch. The control plane is believed about which release and where,
+// and is not handed a line of someone's terminal.
 func updateFrom(update config.Update) *state.UpdateStatus {
-	if update == (config.Update{}) {
-		return nil
-	}
-	return &state.UpdateStatus{
+	return advert.Sound(&state.UpdateStatus{
 		LatestVersion: update.LatestVersion,
 		MinVersion:    update.MinVersion,
 		ManifestURL:   update.ManifestURL,
-	}
+	})
 }
 
 // belowFloor is the line the daemon logs when the control plane's oldest
