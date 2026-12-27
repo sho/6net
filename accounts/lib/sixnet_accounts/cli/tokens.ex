@@ -30,7 +30,8 @@ defmodule SixnetAccounts.Cli.Tokens do
   ending a token that has such a key out holds the account's enrolling until
   the key expires (`enrolment_hold_from`, `enrolment_hold_until`), and the
   events reader removes any device that registered in that window
-  (`SixnetAccounts.Control.Events`).
+  (`SixnetAccounts.Control.Events`): one it has not seen yet when it sees it,
+  and one it had seen already when it next polls.
   """
 
   import Ecto.Query
@@ -341,7 +342,10 @@ defmodule SixnetAccounts.Cli.Tokens do
     end
   end
 
-  # A hold that is still on is widened, never narrowed.
+  # A hold that is still on is widened, never narrowed. Either way the devices
+  # the account already has are to be set against the window again
+  # (`SixnetAccounts.Control.Events`): one of them may have registered in it
+  # and been seen before there was a hold.
   defp hold(account_id, from, until) do
     account =
       Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
@@ -358,6 +362,7 @@ defmodule SixnetAccounts.Cli.Tokens do
       set: [
         enrolment_hold_from: from,
         enrolment_hold_until: until,
+        enrolment_hold_assessed_at: nil,
         updated_at: DateTime.utc_now()
       ]
     )

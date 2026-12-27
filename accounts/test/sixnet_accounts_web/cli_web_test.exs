@@ -122,6 +122,7 @@ defmodule SixnetAccountsWeb.CliWebTest do
       # Where it came from, as limits count callers: an IPv6 address by its /64.
       assert confirm =~ "2001:db8::/64"
       refute confirm =~ "already joined"
+      refute confirm =~ "Already on 6net"
 
       done = conn |> post("/device/approve", %{"id" => id_in(confirm)}) |> html_response(200)
       assert done =~ "Approved"
@@ -142,6 +143,27 @@ defmodule SixnetAccountsWeb.CliWebTest do
         conn |> post("/device", %{"user_code" => started["user_code"]}) |> html_response(200)
 
       assert confirm =~ "This is your device <strong>laptop.ada</strong>, already joined"
+    end
+
+    # Approving this lets the CLI add a machine that is on 6net already, so
+    # the page says that is what is being added, and to what.
+    test "a machine on 6net some other way is said to be, and what approving adds" do
+      {conn, _ada} = signed_in()
+      {_other, bob} = signed_in()
+      theirs = device!(bob)
+
+      for node_id <- [theirs.node_id, UUIDv7.generate()] do
+        started = start(build_conn(), %{"node_id" => node_id})
+
+        confirm =
+          conn |> post("/device", %{"user_code" => started["user_code"]}) |> html_response(200)
+
+        assert confirm =~ "Already on 6net"
+        assert confirm =~ "not as a device of this account"
+        assert confirm =~ "Approving adds it to this account as <strong>laptop</strong>"
+        assert confirm =~ "keeps its key and what it already belongs to"
+        refute confirm =~ "This is your device"
+      end
     end
 
     test "denying leaves the CLI denied" do

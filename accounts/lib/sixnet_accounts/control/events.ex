@@ -16,12 +16,52 @@ defmodule SixnetAccounts.Control.Events do
   organisations it appeared in. One that registered while its owner's
   enrolling was held, because a CLI token that may have had join material out
   was ended (`SixnetAccounts.Cli.Tokens`), is removed in the same
-  transaction, and the mail says so. It is given the expiry of its sign-in
-  that the node list says, or the full period from now, to be sent, if the
-  list says it has none (`SixnetAccounts.Cli.DeviceExpiry`). One missing from
-  an organisation has only lost that address. It is marked removed when it is in none of its owner's
-  organisations, read afresh, or when our own removal of it was delivered
-  (`SixnetAccounts.Control.Lanes`).
+  transaction, and the mail says so. One missing from an organisation has only
+  lost that address.
+
+  ## A claim, not a node
+
+  A device is one node however many tenants and people have had it, so what
+  a person has is a claim on it, and the control API says of each node it
+  lists which enrolment made ours and when (`SixnetAccounts.Cli.Devices`).
+  A row of `devices` is one claim. A listed node is the claim its row
+  already is when both name the same enrolment, and is otherwise a claim new
+  to its owner: there is no row, the row is another account's, or it is the
+  same account's by an enrolment since taken back. A new claim is written as
+  its owner's from now, the owner is sent the mail, and a hold is applied to
+  it by the time the control API says it was made, never by the time in the
+  node's id, which is when it first joined anything.
+
+  A new claim is given the expiry of its sign-in that the control API says
+  the claim has, or the full period from now, to be sent, if it says it has
+  none (`SixnetAccounts.Cli.DeviceExpiry`). What the row said before was
+  another claim's.
+
+  A row written before claims were named is taken for the claim listed while
+  it is live. One that is marked removed cannot be told from a listing read
+  a moment before the removal, so the node is read again: there now, it has
+  come back, and gone, the listing was old and says nothing.
+
+  Whenever a node is read again, the later answer is the one believed. A
+  listing that names a node the control API then says is not there, or is
+  somebody else's, is not written for that node.
+
+  A node that goes to another account takes nothing of the last one's with
+  it: its addresses are deleted, in every organisation, in the transaction
+  that changes its owner.
+
+  A row is marked removed when the node is in none of its owner's
+  organisations, read afresh, or when our own removal of that claim was
+  delivered (`SixnetAccounts.Control.Lanes`).
+
+  ## A hold covers what was there already
+
+  A hold can begin after a device it covers was seen: the token that asked
+  for its key was ended later. So before each poll, every account whose hold
+  has begun or widened since its devices were last set against it has its
+  personal network read, and each device of theirs that registered in the
+  window is removed, seen before or not. A device whose time the control API
+  does not give is taken to have registered in it.
 
   ## One reader
 
@@ -44,6 +84,7 @@ defmodule SixnetAccounts.Control.Events do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
+  alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Anchor
   alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.Client
@@ -84,7 +125,7 @@ defmodule SixnetAccounts.Control.Events do
     with :ok <- admitted(),
          :ok <- take(token) do
       try do
-        with :ok <- anchored(), do: read(token, opts[:wait])
+        with :ok <- anchored(), :ok <- reassess(token), do: read(token, opts[:wait])
       after
         give_back(token)
       end
@@ -177,9 +218,11 @@ defmodule SixnetAccounts.Control.Events do
     orgs = named_orgs(events)
 
     with {:ok, lists} <- read_lists(orgs),
-         {:ok, gone} <- gone_everywhere(lists),
-         {:ok, held} <- registered_while_held(lists) do
-      case Repo.transact(fn -> write(events, from, token, lists, gone, held) end) do
+         {:ok, lists, arrived} <- confirm(known_owners(lists)),
+         {:ok, gone} <- gone_everywhere(lists) do
+      held = held(lists, arrived)
+
+      case Repo.transact(fn -> write(events, from, token, lists, gone, arrived, held) end) do
         {:ok, new_devices} ->
           {removed, joined} = Enum.split_with(new_devices, &(&1.node_id in held))
           tell_owners(joined, &Mailer.send_device_joined/2)
@@ -243,13 +286,13 @@ defmodule SixnetAccounts.Control.Events do
   defp person(%{"node_id" => node, "owner" => %{"kind" => "user", "id" => owner}} = node_map) do
     with {:ok, node} <- Ecto.UUID.cast(node),
          {:ok, owner} <- Ecto.UUID.cast(owner) do
-      %{
+      Map.merge(Devices.claim(node_map), %{
         node_id: node,
         owner: owner,
         name: name(node_map["name"]),
         address: node_map["address"] && to_string(node_map["address"]),
         expires_at: time(node_map["claim_expires_at"])
-      }
+      })
     else
       _not_one -> nil
     end
@@ -265,6 +308,172 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   defp time(_none), do: nil
+
+  ## Which claims are new
+
+  # What a listed node is to the row there is for it: the claim the row
+  # already is (`:same`), one new to its owner (`:new`), or one the row
+  # cannot tell from it. A live row that names no claim is taken for the one
+  # listed (`:taken`). A removed one may be this claim going, or the node come
+  # back, which only reading the node again can tell (`:ask`).
+  defp standing(nil, _node), do: :new
+  defp standing(%Device{account_id: owner}, %{owner: other}) when owner != other, do: :new
+
+  defp standing(%Device{} = row, node) do
+    case same_claim?(row, node) do
+      true -> :same
+      false -> :new
+      :unknown -> if row.removed_at, do: :ask, else: :taken
+    end
+  end
+
+  # By the enrolment that made each. Where one side does not name it, by the
+  # control API's own time for each, which is one clock and needs no
+  # allowance. Otherwise it cannot be said.
+  defp same_claim?(%Device{enrollment_id: row}, %{enrollment_id: listed})
+       when is_binary(row) and is_binary(listed),
+       do: row == listed
+
+  defp same_claim?(%Device{registered_at: %DateTime{} = row}, %{registered_at: %DateTime{} = at}),
+    do: DateTime.compare(row, at) == :eq
+
+  defp same_claim?(_row, _node), do: :unknown
+
+  defp rows(nodes) do
+    ids = Enum.map(nodes, & &1.node_id)
+    Map.new(Repo.all(from(d in Device, where: d.node_id in ^ids, select: {d.node_id, d})))
+  end
+
+  defp listed(lists) do
+    for({_org, nodes} <- lists, node <- Map.values(nodes), do: node)
+    |> Enum.uniq_by(& &1.node_id)
+  end
+
+  # The lists as they are to be written, and the nodes in them that are
+  # claims new to their owner.
+  #
+  # A node is read again when the row cannot say whether it is new, and when
+  # its owner's enrolling is held, since a device is about to be removed on
+  # what the answer says. The later answer is the one believed: gone, or not
+  # this owner's any more, the node is taken out of every list read; there,
+  # its claim is the one that answer names.
+  #
+  # A live row that names no claim is not taken for a listed one that was
+  # made in its owner's hold. Every claim made in a hold is removed when the
+  # hold is set against the account's devices, so one that is listed still is
+  # either on its way out or has taken the place of the row's.
+  defp confirm(lists) do
+    nodes = listed(lists)
+    rows = rows(nodes)
+    holds = holds(nodes)
+    org_of = for {org_id, in_org} <- lists, id <- Map.keys(in_org), into: %{}, do: {id, org_id}
+
+    Enum.reduce_while(nodes, {:ok, lists, MapSet.new()}, fn node, {:ok, lists, arrived} ->
+      row = rows[node.node_id]
+      standing = standing(row, node)
+
+      cond do
+        standing == :same or (standing == :taken and not in_hold?(node, holds)) ->
+          {:cont, {:ok, lists, arrived}}
+
+        standing in [:ask, :taken] or Map.has_key?(holds, node.owner) ->
+          case again(org_of[node.node_id], node) do
+            {:ok, fresh} ->
+              arrived =
+                if arrived?(row, fresh, holds),
+                  do: MapSet.put(arrived, node.node_id),
+                  else: arrived
+
+              {:cont, {:ok, replace_claim(lists, fresh), arrived}}
+
+            :gone ->
+              {:cont, {:ok, drop(lists, node.node_id), arrived}}
+
+            :unknown ->
+              {:halt, :unknown}
+          end
+
+        true ->
+          {:cont, {:ok, lists, MapSet.put(arrived, node.node_id)}}
+      end
+    end)
+  end
+
+  defp arrived?(row, fresh, holds) do
+    case standing(row, fresh) do
+      :same -> false
+      :taken -> in_hold?(fresh, holds)
+      _new_or_back -> true
+    end
+  end
+
+  defp in_hold?(node, holds) do
+    case holds[node.owner] do
+      nil -> false
+      hold -> within?(node.registered_at, hold)
+    end
+  end
+
+  defp again(org_id, node) do
+    case Devices.read_node(org_id, node.node_id) do
+      {:ok, read} ->
+        case person(read) do
+          %{owner: owner} = fresh when owner == node.owner -> {:ok, fresh}
+          _another_owner_or_none -> :gone
+        end
+
+      {:error, :not_found} ->
+        :gone
+
+      {:error, :unknown} ->
+        :unknown
+    end
+  end
+
+  defp replace_claim(lists, fresh) do
+    claim = Map.take(fresh, [:enrollment_id, :registered_at, :expires_at])
+
+    Map.new(lists, fn {org_id, nodes} ->
+      if Map.has_key?(nodes, fresh.node_id),
+        do: {org_id, Map.update!(nodes, fresh.node_id, &Map.merge(&1, claim))},
+        else: {org_id, nodes}
+    end)
+  end
+
+  defp drop(lists, node_id),
+    do: Map.new(lists, fn {org_id, nodes} -> {org_id, Map.delete(nodes, node_id)} end)
+
+  # The holds of the nodes' owners, by account.
+  defp holds(nodes) do
+    Repo.all(
+      from(a in Account,
+        where: a.id in ^Enum.map(nodes, & &1.owner),
+        where: not is_nil(a.enrolment_hold_from) and not is_nil(a.enrolment_hold_until),
+        select: {a.id, {a.enrolment_hold_from, a.enrolment_hold_until}}
+      )
+    )
+    |> Map.new()
+  end
+
+  # The new claims that were made while their owner's enrolling was held: a
+  # CLI token had ended, and join material it asked for may have been what
+  # made them.
+  defp held(lists, arrived) do
+    nodes = Enum.filter(listed(lists), &(&1.node_id in arrived))
+    holds = holds(nodes)
+
+    for node <- nodes,
+        hold = holds[node.owner],
+        within?(node.registered_at, hold),
+        into: MapSet.new(),
+        do: node.node_id
+  end
+
+  # The claim's time is the control API's; the hold's is this host's
+  # (`Devices.registered_within?/3`). A claim whose time the control API did
+  # not give is taken to have been made in the window.
+  defp within?(nil, _hold), do: true
+  defp within?(%DateTime{} = at, {from, until}), do: Devices.registered_within?(at, from, until)
 
   # It goes in mails and pages.
   defp name(name) when is_binary(name) do
@@ -318,58 +527,7 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
-  # Devices not seen before whose owner's enrolling was held when they
-  # registered: a CLI token had ended, and join material it asked for may have
-  # been what they joined with. When a device registered is read from the
-  # control API's node itself (`SixnetAccounts.Cli.Devices.registered_at/1`),
-  # never from when an event about it happened, which can be after the hold.
-  defp registered_while_held(lists) do
-    nodes =
-      for {org_id, nodes} <- lists, node <- Map.values(nodes), uniq: true, do: {org_id, node}
-
-    ids = Enum.map(nodes, fn {_org, node} -> node.node_id end)
-    seen = Repo.all(from(d in Device, where: d.node_id in ^ids, select: d.node_id))
-
-    holds =
-      Repo.all(
-        from(a in Account,
-          where: a.id in ^Enum.map(nodes, fn {_org, node} -> node.owner end),
-          where: not is_nil(a.enrolment_hold_from) and not is_nil(a.enrolment_hold_until),
-          select: {a.id, {a.enrolment_hold_from, a.enrolment_hold_until}}
-        )
-      )
-      |> Map.new()
-
-    nodes
-    |> Enum.uniq_by(fn {_org, node} -> node.node_id end)
-    |> Enum.filter(fn {_org, node} ->
-      node.node_id not in seen and Map.has_key?(holds, node.owner)
-    end)
-    |> Enum.reduce_while({:ok, []}, fn {org_id, node}, {:ok, held} ->
-      case Devices.read_node(org_id, node.node_id) do
-        {:ok, read} ->
-          if within?(Devices.registered_at(read), holds[node.owner]),
-            do: {:cont, {:ok, [node.node_id | held]}},
-            else: {:cont, {:ok, held}}
-
-        # Gone already: there is nothing to remove.
-        {:error, :not_found} ->
-          {:cont, {:ok, held}}
-
-        {:error, :unknown} ->
-          {:halt, :unknown}
-      end
-    end)
-  end
-
-  # The node's time is the control API's, to the millisecond; the hold's is
-  # this host's, to the microsecond (`Devices.registered_within?/3`).
-  defp within?({:ok, at}, {from, until}), do: Devices.registered_within?(at, from, until)
-
-  # A node whose time cannot be read is treated as registered in the window.
-  defp within?(:error, _hold), do: true
-
-  defp write(events, from, token, lists, gone, held) do
+  defp write(events, from, token, lists, gone, arrived, held) do
     ours =
       from(s in State,
         where: s.id == 1 and s.cursor == ^from and s.consumer_token == ^token,
@@ -378,15 +536,16 @@ defmodule SixnetAccounts.Control.Events do
 
     if Repo.exists?(ours) do
       now = DateTime.utc_now()
+      {new, seen} = Enum.split_with(listed(lists), &(&1.node_id in arrived))
 
-      new =
-        Enum.flat_map(lists, fn {org_id, nodes} -> replace(org_id, Map.values(nodes), now) end)
+      new = claim(new, now)
+      keep(seen, now)
+      for {org_id, nodes} <- lists, do: addresses(org_id, Map.values(nodes), now)
 
       Repo.update_all(from(d in Device, where: d.node_id in ^gone and is_nil(d.removed_at)),
         set: [removed_at: now, updated_at: now]
       )
 
-      new = Enum.uniq_by(new, & &1.node_id)
       for device <- new, device.node_id in held, do: remove_held(device)
 
       if events != [], do: Anchor.keep(List.last(events))
@@ -396,21 +555,41 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
-  # The organisation's rows as the control API listed them. Returns the
-  # devices first seen now.
-  defp replace(org_id, nodes, now) do
-    nodes = known_owners(nodes)
-    ids = Enum.map(nodes, & &1.node_id)
-    seen = Repo.all(from(d in Device, where: d.node_id in ^ids, select: d.node_id))
+  # Writes each node as its owner's claim from now, and returns the rows.
+  #
+  # A row there already is another account's, or this one's by an enrolment
+  # since taken back. A node that changes account takes nothing of the last
+  # one's with it: its addresses go, in every organisation, before the
+  # organisations read now are written again.
+  defp claim([], _now), do: []
 
-    new =
-      for node <- nodes, node.node_id not in seen do
+  defp claim(nodes, now) do
+    owners = Map.new(nodes, &{&1.node_id, &1.owner})
+
+    moved =
+      for {node_id, owner} <-
+            Repo.all(
+              from(d in Device,
+                where: d.node_id in ^Map.keys(owners),
+                select: {d.node_id, d.account_id}
+              )
+            ),
+          owner != owners[node_id],
+          do: node_id
+
+    Repo.delete_all(from(a in DeviceAddress, where: a.node_id in ^moved))
+
+    rows =
+      for node <- nodes do
         %{
           node_id: node.node_id,
           account_id: node.owner,
           name: node.name,
+          enrollment_id: node.enrollment_id,
+          registered_at: node.registered_at,
           first_seen_at: now,
-          # What the control API gave it as it joined. One that joined with
+          removed_at: nil,
+          # What the control API gave the claim as it was made. One made with
           # none is given the full period from now, which is then sent.
           sign_in_expires_at: node.expires_at || DeviceExpiry.lapses_at(now),
           sign_in_expiry_send: if(node.expires_at, do: nil, else: :set),
@@ -419,23 +598,61 @@ defmodule SixnetAccounts.Control.Events do
         }
       end
 
-    {_count, inserted} =
-      Repo.insert_all(Device, new,
-        on_conflict: :nothing,
+    {_count, written} =
+      Repo.insert_all(Device, rows,
+        on_conflict:
+          {:replace,
+           [
+             :account_id,
+             :name,
+             :enrollment_id,
+             :registered_at,
+             :first_seen_at,
+             :removed_at,
+             :sign_in_expires_at,
+             :sign_in_expiry_send,
+             :updated_at
+           ]},
         conflict_target: :node_id,
-        returning: [:node_id, :account_id, :name]
+        returning: [:node_id, :account_id, :name, :enrollment_id]
       )
 
-    for node <- nodes, node.node_id in seen, node.name != nil do
-      renamed =
+    written
+  end
+
+  # The claims that were here already: a new name is kept, and a live row
+  # that does not say which claim it is learns it.
+  defp keep(nodes, now) do
+    for node <- nodes do
+      live =
         from(d in Device,
-          where: d.node_id == ^node.node_id,
-          where: is_nil(d.name) or d.name != ^node.name
+          where: d.node_id == ^node.node_id and d.account_id == ^node.owner,
+          where: is_nil(d.removed_at)
         )
 
-      Repo.update_all(renamed, set: [name: node.name, updated_at: now])
+      if node.name do
+        renamed = from(d in live, where: is_nil(d.name) or d.name != ^node.name)
+        Repo.update_all(renamed, set: [name: node.name, updated_at: now])
+      end
+
+      if node.enrollment_id do
+        Repo.update_all(from(d in live, where: is_nil(d.enrollment_id)),
+          set: [enrollment_id: node.enrollment_id, updated_at: now]
+        )
+      end
+
+      if node.registered_at do
+        Repo.update_all(from(d in live, where: is_nil(d.registered_at)),
+          set: [registered_at: node.registered_at, updated_at: now]
+        )
+      end
     end
 
+    :ok
+  end
+
+  # The organisation's rows as the control API listed them.
+  defp addresses(org_id, nodes, now) do
     Repo.delete_all(from(a in DeviceAddress, where: a.org_id == ^org_id))
 
     rows =
@@ -450,22 +667,146 @@ defmodule SixnetAccounts.Control.Events do
       end
 
     Repo.insert_all(DeviceAddress, rows)
-    inserted
   end
 
   # A node whose owner is not an account here is reported to an operator by
   # the reconciliation's report, and left alone.
-  defp known_owners(nodes) do
-    owners = nodes |> Enum.map(& &1.owner) |> Enum.uniq()
-    known = Repo.all(from(a in Account, where: a.id in ^owners, select: a.id))
-    Enum.filter(nodes, &(&1.owner in known))
+  defp known_owners(lists) do
+    owners =
+      for({_org, nodes} <- lists, node <- Map.values(nodes), do: node.owner) |> Enum.uniq()
+
+    known = MapSet.new(Repo.all(from(a in Account, where: a.id in ^owners, select: a.id)))
+
+    Map.new(lists, fn {org_id, nodes} ->
+      {org_id, Map.filter(nodes, fn {_id, node} -> node.owner in known end)}
+    end)
   end
 
-  # Revoked in every network, from the owner's personal organisation's lane.
-  defp remove_held(%{node_id: node_id, account_id: owner}) do
+  # That claim is let go of, from the owner's personal organisation's lane,
+  # unless a removal of it is on its way already.
+  defp remove_held(%{node_id: node_id, account_id: owner, enrollment_id: claim}) do
     personal = Orgs.personal(%Account{id: owner})
-    device = %Device{node_id: node_id, account_id: owner}
-    Commands.remove_device(personal, device, nil)
+    device = %Device{node_id: node_id, account_id: owner, enrollment_id: claim}
+
+    if Commands.removing_device?(personal, device) do
+      false
+    else
+      Commands.remove_device(personal, device, nil)
+      true
+    end
+  end
+
+  ## A hold, and the devices that were there before it
+
+  # Every account whose hold has begun or widened since its devices were last
+  # set against it. See the module's documentation.
+  defp reassess(token) do
+    due =
+      Repo.all(
+        from(a in Account,
+          where: a.state == :active and is_nil(a.enrolment_hold_assessed_at),
+          where: not is_nil(a.enrolment_hold_from) and not is_nil(a.enrolment_hold_until),
+          order_by: a.id,
+          limit: @limit
+        )
+      )
+
+    Enum.reduce_while(due, :ok, fn account, :ok ->
+      case reassess(account, token) do
+        :ok -> {:cont, :ok}
+        other -> {:halt, other}
+      end
+    end)
+  end
+
+  # Every device of a person's is in their personal network, so its list is
+  # all of them. A network that is not in force yet has none.
+  defp reassess(%Account{} = account, token) do
+    personal = Orgs.personal(account)
+    hold = {account.enrolment_hold_from, account.enrolment_hold_until}
+
+    with {:ok, nodes} <- if(personal.prefix, do: nodes_of(personal), else: {:ok, %{}}),
+         {:ok, covered} <- covered(personal, account, hold, Map.values(nodes)) do
+      case Repo.transact(fn -> assess(account, hold, covered, token) end) do
+        {:ok, removed} -> tell_owners(removed, &Mailer.send_device_removed_while_held/2)
+        {:error, :moved} -> :ok
+      end
+    end
+  end
+
+  # The account's claims that were made in the hold and are still there. One
+  # the row says was let go of already is done with. Each of the others is
+  # read again before it is removed on what the list said, and the later
+  # answer is the one believed, as for a page (`confirm/1`).
+  defp covered(personal, account, hold, nodes) do
+    nodes = Enum.filter(nodes, &(&1.owner == account.id and within?(&1.registered_at, hold)))
+    rows = rows(nodes)
+
+    Enum.reduce_while(nodes, {:ok, []}, fn node, {:ok, covered} ->
+      row = rows[node.node_id]
+
+      if row && row.removed_at && standing(row, node) == :same do
+        {:cont, {:ok, covered}}
+      else
+        case again(personal.id, node) do
+          {:ok, fresh} ->
+            if within?(fresh.registered_at, hold),
+              do: {:cont, {:ok, [Map.merge(node, fresh) | covered]}},
+              else: {:cont, {:ok, covered}}
+
+          :gone ->
+            {:cont, {:ok, covered}}
+
+          :unknown ->
+            {:halt, :unknown}
+        end
+      end
+    end)
+  end
+
+  # Under the account's row, as ending a token takes it, so that a hold that
+  # widens meanwhile is either read here or marks the account again after.
+  defp assess(account, {from, until}, covered, token) do
+    ours = from(s in State, where: s.id == 1 and s.consumer_token == ^token, lock: "FOR UPDATE")
+
+    if Repo.exists?(ours) do
+      :ok = Tokens.lock_account(account.id)
+      now = DateTime.utc_now()
+
+      same_hold =
+        from(a in Account,
+          where: a.id == ^account.id and is_nil(a.enrolment_hold_assessed_at),
+          where: a.enrolment_hold_from == ^from and a.enrolment_hold_until == ^until
+        )
+
+      case Repo.update_all(same_hold, set: [enrolment_hold_assessed_at: now]) do
+        {1, _rows} ->
+          rows = rows(covered)
+          claim(Enum.reject(covered, &(standing(rows[&1.node_id], &1) in [:same, :taken])), now)
+          # A row that named no claim is this one, and says so from now, so
+          # that the same claim listed again while it is on its way out is
+          # not taken for another.
+          keep(Enum.filter(covered, &(standing(rows[&1.node_id], &1) == :taken)), now)
+
+          devices =
+            for node <- covered do
+              %{
+                node_id: node.node_id,
+                account_id: node.owner,
+                name: node.name,
+                enrollment_id: node.enrollment_id
+              }
+            end
+
+          {:ok, Enum.filter(devices, &remove_held/1)}
+
+        # The hold changed while the network was read: it is done next time.
+        {0, _rows} ->
+          {:ok, []}
+      end
+    else
+      {:error, :moved}
+    end
   end
 
   defp tell_owners([], _mail), do: :ok

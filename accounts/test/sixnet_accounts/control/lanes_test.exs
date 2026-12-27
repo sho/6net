@@ -340,12 +340,13 @@ defmodule SixnetAccounts.Control.LanesTest do
     end
 
     test "pauses for a device an event named", %{account: account, org: org} do
-      device = device!(account, removed_at: DateTime.utc_now())
+      claim = Ecto.UUID.generate()
+      device = device!(account, removed_at: DateTime.utc_now(), enrollment_id: claim)
       command!(fn -> Commands.remove_device(org, device, nil) end)
       ControlStub.answer_in_turn([error(404, "not_found")])
       {result, _log} = quietly(fn -> Lanes.deliver(org.id) end)
       assert result == :paused
-      assert ControlStub.calls() == [{"DELETE", "/networks/#{org.id}/nodes/#{device.node_id}"}]
+      assert ControlStub.calls() == [{"DELETE", "/enrollments/#{claim}"}]
     end
 
     test "that a proxy answered is not taken for gone", %{account: account, org: org} do
@@ -354,6 +355,176 @@ defmodule SixnetAccounts.Control.LanesTest do
       {result, _log} = quietly(fn -> Lanes.deliver(org.id) end)
       assert result == :paused
       refute List.last(commands(org)).state == :delivered
+    end
+  end
+
+  describe "removing a device" do
+    setup %{org: org} do
+      delivered!(org)
+      :ok
+    end
+
+    # The personal network lists `nodes`, and finds each.
+    defp network_with(nodes) do
+      ControlStub.answer_with(fn
+        %{method: "GET", path: "/networks/" <> rest} = call ->
+          case String.split(rest, "/") do
+            [_network, "nodes", id] ->
+              case Enum.find(nodes, &(&1["node_id"] == id)) do
+                nil -> {404, %{error: "not_found"}}
+                node -> {200, node}
+              end
+
+            _other ->
+              ControlStub.success(call)
+          end
+
+        %{method: "DELETE", path: "/enrollments/" <> claim} ->
+          node = Enum.find(nodes, &(&1["enrollment_id"] == claim))
+          {200, %{id: claim, status: "revoked", node_id: node && node["node_id"]}}
+
+        call ->
+          ControlStub.success(call)
+      end)
+    end
+
+    defp deliver!(org) do
+      ControlStub.full_calls()
+      assert Lanes.deliver(org.id) == :done
+      ControlStub.calls()
+    end
+
+    test "takes back the enrolment that made the claim, and marks that claim removed", %{
+      account: account,
+      org: org
+    } do
+      claim = Ecto.UUID.generate()
+      device = device!(account, enrollment_id: claim)
+      command = command!(fn -> Commands.remove_device(org, device, nil) end)
+      assert command.body == %{"node_id" => device.node_id, "enrollment_id" => claim}
+
+      network_with([])
+      assert deliver!(org) == [{"DELETE", "/enrollments/#{claim}"}]
+      assert Repo.reload!(device).removed_at
+    end
+
+    # The removal waited: the lane was busy, or the service was paused. By the
+    # time it is delivered the machine has been given to somebody else, by
+    # an enrolment of theirs. A device is one node whoever has it.
+    test "queued for a claim that is over leaves the node's next owner alone", %{
+      account: account,
+      org: org
+    } do
+      device = device!(account)
+      command!(fn -> Commands.remove_device(org, device, nil) end)
+
+      other = account!()
+
+      Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^device.node_id),
+        set: [account_id: other.id, name: "theirs"]
+      )
+
+      # The account's own network has no such node any more.
+      network_with([])
+      calls = deliver!(org)
+
+      # Nothing was taken away, and above all not by the node's id.
+      refute {"DELETE", "/networks/#{org.id}/nodes/#{device.node_id}"} in calls
+      assert calls == [{"GET", "/networks/#{org.id}/nodes/#{device.node_id}"}]
+
+      assert %{account_id: owner, removed_at: nil} = Repo.reload!(device)
+      assert owner == other.id
+    end
+
+    test "that names its claim leaves the next owner alone without reading anything", %{
+      account: account,
+      org: org
+    } do
+      claim = Ecto.UUID.generate()
+      device = device!(account, enrollment_id: claim)
+      command!(fn -> Commands.remove_device(org, device, nil) end)
+
+      other = account!()
+      theirs = Ecto.UUID.generate()
+
+      Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^device.node_id),
+        set: [account_id: other.id, enrollment_id: theirs]
+      )
+
+      network_with([])
+      assert deliver!(org) == [{"DELETE", "/enrollments/#{claim}"}]
+
+      assert %{account_id: owner, enrollment_id: ^theirs, removed_at: nil} = Repo.reload!(device)
+      assert owner == other.id
+    end
+
+    test "leaves the account's own later claim on the same node alone", %{
+      account: account,
+      org: org
+    } do
+      claim = Ecto.UUID.generate()
+      device = device!(account, enrollment_id: claim)
+      command!(fn -> Commands.remove_device(org, device, nil) end)
+
+      # Let go of some other way and given to the account again since.
+      again = Ecto.UUID.generate()
+
+      Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^device.node_id),
+        set: [enrollment_id: again]
+      )
+
+      network_with([])
+      assert deliver!(org) == [{"DELETE", "/enrollments/#{claim}"}]
+      assert %{enrollment_id: ^again, removed_at: nil} = Repo.reload!(device)
+    end
+
+    test "of a row that names no claim reads the account's claim, and takes that back", %{
+      account: account,
+      org: org
+    } do
+      device = device!(account)
+      command!(fn -> Commands.remove_device(org, device, nil) end)
+      claim = ControlStub.claim_of(device.node_id)
+
+      network_with([ControlStub.node(device.node_id, account.id, "fd06::1")])
+
+      assert deliver!(org) == [
+               {"GET", "/networks/#{org.id}/nodes/#{device.node_id}"},
+               {"DELETE", "/enrollments/#{claim}"}
+             ]
+
+      assert Repo.reload!(device).removed_at
+    end
+
+    # A control API from before it named the enrolment of a claim. A claim is
+    # let go of by its enrolment and in no other way: deleting the node would
+    # take it from whoever has it when the call lands.
+    test "removes nothing where the control API names no enrolment, and tells an operator", %{
+      account: account,
+      org: org
+    } do
+      device = device!(account)
+      command = command!(fn -> Commands.remove_device(org, device, nil) end)
+
+      listed =
+        device.node_id
+        |> ControlStub.node(account.id, "fd06::1")
+        |> Map.delete("enrollment_id")
+
+      network_with([listed])
+
+      log =
+        capture_log(fn ->
+          assert deliver!(org) == [{"GET", "/networks/#{org.id}/nodes/#{device.node_id}"}]
+        end)
+
+      assert log =~ "ALARM device_removal_needs_attention"
+      assert log =~ command.id
+      refute log =~ account.email
+
+      assert Repo.reload!(command).state == :refused
+      refute Repo.reload!(device).removed_at
+      refute Commands.removing_device?(org, device)
     end
   end
 

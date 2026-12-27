@@ -1,8 +1,14 @@
 package state
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,6 +237,26 @@ func TestLoadNodeWithoutRevisionIsNoRevision(t *testing.T) {
 	}
 }
 
+// root is a certificate authority's certificate, which is what a config
+// document carries and the only thing RecordGateway writes down as one.
+func root(t *testing.T) string {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
 // The CA the gateway's certificate chains to arrives in a config document and
 // is read back on the next start — a node that failed to write it down would
 // come back reaching for the plaintext hop its first join was allowed.
@@ -241,7 +267,8 @@ func TestRecordGatewayPersistsTheCAAndKeepsTheSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.RecordGateway("fd06:6e7:0:1::1", 443, "-----BEGIN CERTIFICATE-----"); err != nil {
+	ca := root(t)
+	if err := s.RecordGateway("fd06:6e7:0:1::1", 443, ca); err != nil {
 		t.Fatalf("RecordGateway: %v", err)
 	}
 
@@ -249,7 +276,7 @@ func TestRecordGatewayPersistsTheCAAndKeepsTheSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.CAPEM != "-----BEGIN CERTIFICATE-----" {
+	if got.CAPEM != ca {
 		t.Fatalf("CAPEM = %q", got.CAPEM)
 	}
 	if got.GatewayAddr != "fd06:6e7:0:1::1" || got.GatewayPort != 443 {
@@ -257,6 +284,67 @@ func TestRecordGatewayPersistsTheCAAndKeepsTheSecrets(t *testing.T) {
 	}
 	if got.NodeCredential != node.NodeCredential {
 		t.Fatal("RecordGateway lost the credential")
+	}
+}
+
+// The roots on disk are what a restart verifies the gateway with. Roots this
+// connector cannot read would be a restart with nothing to verify it with, so
+// they are never written over ones it can: the document is refused and the
+// file is the file it was, address and all.
+func TestRecordGatewayRefusesRootsItCouldNotRead(t *testing.T) {
+	s := &Store{Dir: filepath.Join(t.TempDir(), "gentility")}
+	node := enrolled()
+	node.CAPEM = root(t)
+	if err := s.SaveNode(node); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(s.Dir, nodeFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, unreadable := range []string{
+		"not a certificate",
+		"-----BEGIN CERTIFICATE-----",
+		"-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n",
+	} {
+		if err := s.RecordGateway("fd06:6e7:0:2::1", 8443, unreadable); err == nil {
+			t.Fatalf("roots that cannot be read were written down: %q", unreadable)
+		}
+		after, err := os.ReadFile(filepath.Join(s.Dir, nodeFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatalf("a refused gateway changed the node's state:\n%s", after)
+		}
+	}
+}
+
+// A document that names no roots says nothing about them. The gateway it
+// names is recorded and the roots stay: taking them away would leave a node
+// that verified the gateway until it was restarted, and could not after.
+func TestRecordGatewayKeepsItsRootsWhenADocumentNamesNone(t *testing.T) {
+	s := &Store{Dir: filepath.Join(t.TempDir(), "gentility")}
+	node := enrolled()
+	node.CAPEM = root(t)
+	if err := s.SaveNode(node); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RecordGateway("fd06:6e7:0:2::1", 8443, ""); err != nil {
+		t.Fatalf("RecordGateway: %v", err)
+	}
+
+	got, err := s.LoadNode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CAPEM != node.CAPEM {
+		t.Fatalf("a document that named no roots left the node with %q", got.CAPEM)
+	}
+	if got.GatewayAddr != "fd06:6e7:0:2::1" || got.GatewayPort != 8443 {
+		t.Fatalf("gateway = [%s]:%d", got.GatewayAddr, got.GatewayPort)
 	}
 }
 

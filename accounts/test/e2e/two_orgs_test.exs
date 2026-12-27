@@ -389,8 +389,9 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     {response.status, response.body}
   end
 
-  # `6net login`, approved in the person's browser: the CLI's token.
-  # `node` is the device it is made on, once that has joined.
+  # `6net login`, approved in the person's browser: the CLI's token. On a
+  # machine that has joined already the CLI says which node it is. What the
+  # page then says is `cli_web_test.exs`'s to check, not a step here.
   defp cli_login!(%{accounts: url}, browser, label, node \\ nil) do
     {200, started} =
       http(url, :post, "/oauth/device_authorization",
@@ -535,10 +536,10 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
   # Ada as tenant `one` knows her: a person of its own, with an enrolment for
   # whatever device she brings.
-  defp enrolment_of_one!(one) do
+  defp enrolment_of_one!(one, label \\ "Ada") do
     ada = UUIDv7.generate()
     member = "/networks/#{one.network}/members/#{ada}"
-    api!(one, :put, "/people/#{ada}", 200, %{label: "Ada"})
+    api!(one, :put, "/people/#{ada}", 200, %{label: label})
     api!(one, :put, member, 200)
 
     %{"enrollment" => material} =
@@ -560,6 +561,80 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     # The key that came with it will never be used, so the head forgets it.
     eventually(fn -> ("pak-" <> n) in Head.withdrawn() end)
     addressed!(one, one.network, laptop.node)
+  end
+
+  # A network of tenant `one`'s with nothing in it yet.
+  defp network_of_one!(one) do
+    network = UUIDv7.generate()
+    slug = "one-#{System.unique_integer([:positive])}"
+    api!(one, :put, "/networks/#{network}", 201, %{name: "One", slug: slug})
+    Map.put(one, :network, network)
+  end
+
+  # Where a tenant `one` network is, once it has a prefix: its first
+  # enrolment places its gateway.
+  defp place_of_one(one) do
+    %{"prefix" => prefix, "slug" => slug} = api!(one, :get, "/networks/#{one.network}", 200)
+    %{id: one.network, slug: slug, prefix: prefix}
+  end
+
+  # A device a person of tenant `one`'s joined with, there and nowhere else:
+  # registered, addressed, and holding the credential the exchange gave it.
+  defp device_of_one!(one, label) do
+    material = enrolment_of_one!(one, label)
+    node = addressed!(one, one.network, register!(material))
+    joined!(one, one.network, node, material)
+  end
+
+  # The device once it has joined a network: its address there, the credential
+  # it traded its nonce for, and the node the head knows it as.
+  defp joined!(tenant, network, node, material) do
+    %{"address" => address} = api!(tenant, :get, "/networks/#{network}/nodes/#{node}", 200)
+
+    assert {200, %{"node_id" => ^node, "node_credential" => credential}} =
+             as_device(
+               address,
+               nil,
+               :post,
+               "/overlay/enroll/exchange",
+               Map.take(material, ~w(enrollment_id nonce))
+             )
+
+    head_node = documents(tenant, network, node).world["head_node_id"]
+    %{node: node, head_node: head_node, address: address, credential: credential}
+  end
+
+  # The device says it is there, from its address in one place.
+  defp present(device, place) do
+    address = address_in(whole_world(device), place)
+    assert address, "no address in #{place.slug}"
+    {status, _body} = as_device(address, device.credential, :post, "/overlay/self/presence", %{})
+    status
+  end
+
+  # The events consumer, until it has read what makes `fun` true.
+  defp read_events_until(fun) do
+    eventually(fn ->
+      assert Events.poll(wait: 0) == :ok
+      fun.()
+    end)
+  end
+
+  # The removals of a node that one account's lane was given.
+  defp removals_of(node, %Account{id: account}) do
+    Repo.all(
+      from(c in Command,
+        where:
+          c.kind == :remove_device and c.account_id == ^account and
+            fragment("?->>'node_id'", c.body) == ^node,
+        select: c.state
+      )
+    )
+  end
+
+  defp lists?(ctx, token, node) do
+    {200, %{"devices" => listed}} = cli(ctx, token, :get, "/devices")
+    Enum.any?(listed, &(&1["node_id"] == node))
   end
 
   # All of it, as the head is given it. A tenant is shown only its part.
@@ -1135,6 +1210,357 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     deliver_all()
     assert {401, %{"error" => "unauthorized"}} = cli(ctx, renewed, :get, "/me")
     assert %{"status" => "revoked"} = api!(native, :get, "/nodes/#{laptop}", 200)
+  end
+
+  ## One device, either tenant first
+
+  # What both orders must leave: one node and one key, an address in each
+  # tenant's network and no other, each address answered from, and each
+  # tenant shown its own part alone.
+  defp in_both!(ctx, device, personal, there) do
+    eventually_in!(device, [personal, there])
+    assert whole_world(device)["head_node_id"] == device.head_node
+    assert present(device, personal) == 204
+    assert present(device, there) == 204
+
+    for {tenant, network, other} <- [
+          {ctx.native, personal.id, there},
+          {ctx.one, there.id, Map.take(personal, [:id, :slug, :prefix])}
+        ] do
+      seen = documents(tenant, network, device.node, &(length(&1["addresses"]) == 1))
+      refute_names(seen, [other])
+
+      assert {200, %{"status" => "active", "registered_at" => at}} =
+               api(tenant, :get, "/networks/#{network}/nodes/#{device.node}")
+
+      assert is_binary(at)
+    end
+  end
+
+  # A device nobody has is answered by nobody: its credential is refused,
+  # from an address that is no longer anybody's, and the head is given
+  # nothing for it.
+  defp gone!(device, last_address) do
+    assert {status, _refused} =
+             as_device(last_address, device.credential, :post, "/overlay/self/presence", %{})
+
+    assert status in [401, 403], "a device nobody has was answered #{status}"
+
+    case as_head(:get, "/world/#{device.head_node}", nil) do
+      {200, world} -> assert world["addresses"] == []
+      {status, _gone} -> assert status in [404, 410]
+    end
+  end
+
+  ## Join material of a token that has been ended
+
+  # A token of a new account's with join material out, never bound to a device.
+  defp spare!(ctx) do
+    {browser, account} = signed_up(unique_email())
+    spare = cli_login!(ctx, browser, "spare")
+    request = Map.take(enrol!(ctx, spare, "spare")["enrollment"], ~w(enrollment_id nonce))
+
+    %{
+      browser: browser,
+      account: account,
+      token: spare,
+      request: request,
+      personal: Repo.reload!(Orgs.personal(account))
+    }
+  end
+
+  # The token is ended while its material may still work, so enrolling is held.
+  defp end_spare!(ctx, spare) do
+    assert {204, _} = cli(ctx, spare.token, :delete, "/token")
+    assert %{enrolment_hold_until: %DateTime{}} = Repo.reload!(spare.account)
+  end
+
+  # The device brings the material itself, from the address it has in `from`.
+  defp bring!(ctx, device, from, spare) do
+    node = device.node
+    address = address_in(whole_world(device), from)
+
+    assert {200, %{"node_id" => ^node, "network_id" => network}} =
+             as_device(address, device.credential, :post, @attach, spare.request)
+
+    assert network == spare.personal.id
+    addressed!(ctx.native, network, node)
+  end
+
+  # The mail whose subject `fun` is true of, past any sent before it.
+  defp mailed!(fun) do
+    receive do
+      {:email, %{subject: subject}} -> if fun.(subject), do: subject, else: mailed!(fun)
+    after
+      5_000 -> flunk("no such mail")
+    end
+  end
+
+  # What a hold must do to a device that came inside it: the account's lane is
+  # told to remove it and its owner is told, it is in the account's network no
+  # longer, and it is where it was before, untouched.
+  defp removed_by_hold!(ctx, device, spare, elsewhere) do
+    node = device.node
+
+    read_events_until(fn -> removals_of(node, spare.account) != [] end)
+    mailed!(&(String.starts_with?(&1, "spare") and &1 =~ "is being removed"))
+    deliver_all()
+
+    eventually_in!(device, [elsewhere])
+
+    case api(ctx.native, :get, "/networks/#{spare.personal.id}/nodes/#{node}") do
+      {404, _} -> :ok
+      {200, %{"status" => status}} -> assert status == "revoked"
+    end
+
+    assert {200, %{"status" => "active"}} =
+             api(ctx.one, :get, "/networks/#{elsewhere.id}/nodes/#{node}")
+
+    assert present(device, elsewhere) == 204
+  end
+
+  # Somebody's ended token, whose material this device brings: it is removed
+  # from that account, whenever it first joined and whoever had it before.
+  defp held_out!(ctx, device, elsewhere) do
+    spare = spare!(ctx)
+    end_spare!(ctx, spare)
+    bring!(ctx, device, elsewhere, spare)
+    removed_by_hold!(ctx, device, spare, elsewhere)
+  end
+
+  # A device of tenant `one`'s that brings an ended token's material. It did
+  # not register with it. It was on 6net already and joined long before the
+  # hold, so nothing about the node itself says it came inside it. The token
+  # is ended before the device comes, after it, or after the account has seen
+  # the device: the hold reaches back to when the material was asked for.
+  defp brings_ended!(ctx, order) do
+    one = network_of_one!(ctx.one)
+    device = device_of_one!(one, "Mallory")
+    there = place_of_one(one)
+    node = device.node
+
+    # Past what is allowed between the two hosts' clocks.
+    Process.sleep((Devices.skew_seconds() + 1) * 1_000)
+
+    spare = spare!(ctx)
+    watching = cli_login!(ctx, spare.browser, "phone")
+
+    case order do
+      :ended_first ->
+        end_spare!(ctx, spare)
+        bring!(ctx, device, there, spare)
+
+      :brought_first ->
+        bring!(ctx, device, there, spare)
+        end_spare!(ctx, spare)
+
+      :seen_first ->
+        bring!(ctx, device, there, spare)
+        read_events_until(fn -> lists?(ctx, watching, node) end)
+        assert removals_of(node, spare.account) == []
+        end_spare!(ctx, spare)
+    end
+
+    removed_by_hold!(ctx, device, spare, there)
+    read_events_until(fn -> not lists?(ctx, watching, node) end)
+    refute State.paused?()
+  end
+
+  # Tenant `one` first. The machine is on 6net already when its person runs
+  # `6net login`: the CLI enrols as it would a new device, and the device
+  # brings that enrolment itself instead of registering again.
+  test "a device of tenant one's joins a native account from the CLI, and each lets go alone",
+       ctx do
+    native = ctx.native
+    one = network_of_one!(ctx.one)
+    device = device_of_one!(one, "Ada")
+    there = place_of_one(one)
+    node = device.node
+
+    # Past what is allowed between the two hosts' clocks, so that nothing here
+    # passes because the device joined a moment ago.
+    Process.sleep((Devices.skew_seconds() + 1) * 1_000)
+
+    # Nobody approved this: the material is an ended token's, another
+    # account's. The device is removed from that account and is `one`'s alone.
+    # Then the same from a third account, which meets the row the second left:
+    # a node this service has written down before is held to the same rule.
+    held_out!(ctx, device, there)
+    held_out!(ctx, device, there)
+
+    {ada_browser, ada} = signed_up(unique_email())
+    token = cli_login!(ctx, ada_browser, "laptop", node)
+
+    # The node is not hers yet, so the token has no device and may enrol.
+    assert {200, %{"token" => %{"node_id" => nil}}} = cli(ctx, token, :get, "/me")
+    material = enrol!(ctx, token, "laptop")["enrollment"]
+    personal = Repo.reload!(Orgs.personal(ada))
+    request = Map.take(material, ~w(enrollment_id nonce))
+
+    # Before the device has brought it, the token cannot be bound to it.
+    assert {404, _} = cli(ctx, token, :put, "/device", json: %{node_id: node})
+
+    # The nonce without the device's credential is no use, nor with another's.
+    assert {401, _} = as_device(device.address, nil, :post, @attach, request)
+    assert {401, _} = as_device(device.address, "wrong", :post, @attach, request)
+
+    assert {200, %{"node_id" => ^node, "network_id" => network}} =
+             as_device(device.address, device.credential, :post, @attach, request)
+
+    assert network == personal.id
+    addressed!(native, personal.id, node)
+
+    # It joined long before this token enrolled anything. The token is bound
+    # to it all the same, because the account came to have it since.
+    assert {200, %{"node_id" => ^node}} = cli(ctx, token, :put, "/device", json: %{node_id: node})
+    assert {200, %{"token" => %{"node_id" => ^node}}} = cli(ctx, token, :get, "/me")
+
+    in_both!(ctx, device, personal, there)
+
+    listed =
+      read_events_until(fn ->
+        {200, %{"devices" => listed}} = cli(ctx, token, :get, "/devices")
+        Enum.find(listed, &(&1["node_id"] == node))
+      end)
+
+    assert %{"this_device" => true, "removing" => false} = listed
+    assert Enum.map(listed["addresses"], & &1["org_id"]) == [personal.id]
+
+    # `one`, which enrolled it, lets go. Hers is as it was.
+    native_address = address_in(whole_world(device), personal)
+
+    assert %{"status" => "revoked"} =
+             api!(one, :delete, "/networks/#{one.network}/nodes/#{node}", 200)
+
+    eventually_in!(device, [personal])
+    assert {404, _} = api(one, :get, "/networks/#{one.network}/nodes/#{node}")
+    assert address_in(whole_world(device), personal) == native_address
+    assert present(device, personal) == 204
+    assert whole_world(device)["head_node_id"] == device.head_node
+
+    assert {200, %{"status" => "active"}} =
+             api(native, :get, "/networks/#{personal.id}/nodes/#{node}")
+
+    # `6net logout`: the last to have it lets go, and it is nobody's.
+    assert {200, %{"removed" => ^node}} = cli(ctx, token, :delete, "/device")
+    deliver_all()
+    assert {401, _} = cli(ctx, token, :get, "/me")
+    gone!(device, native_address)
+    refute State.paused?()
+  end
+
+  # The native account first. The machine joined with `6net login`, and is then
+  # handed an enrolment of tenant `one`'s, which it brings itself.
+  test "a device of a native account takes tenant one's enrolment, and each lets go alone",
+       ctx do
+    native = ctx.native
+    one = network_of_one!(ctx.one)
+
+    {ada_browser, ada} = signed_up(unique_email())
+    token = cli_login!(ctx, ada_browser, "laptop")
+    material = enrol!(ctx, token, "laptop")["enrollment"]
+    personal = Repo.reload!(Orgs.personal(ada))
+    node = addressed!(native, personal.id, register!(material))
+    device = joined!(native, personal.id, node, material)
+    assert {200, %{"node_id" => ^node}} = cli(ctx, token, :put, "/device", json: %{node_id: node})
+
+    attach!(one, device)
+    there = place_of_one(one)
+    in_both!(ctx, device, personal, there)
+
+    # The account has seen it, so what follows meets the row it leaves behind.
+    read_events_until(fn -> lists?(ctx, token, node) end)
+
+    # Time passes: the key she joined with has expired, so ending her token
+    # leaves nothing that could still join, and holds nothing.
+    assert {200, %{"token" => %{"id" => token_id}}} = cli(ctx, token, :get, "/me")
+
+    Repo.update_all(from(e in Enrolment, where: e.cli_token_id == ^token_id),
+      set: [expires_at: DateTime.add(DateTime.utc_now(), -1)]
+    )
+
+    watching = cli_login!(ctx, ada_browser, "phone")
+
+    # `6net logout`: the account that enrolled it lets go. `one` has it still,
+    # with its address there and the key it always had, and is told nothing.
+    one_address = address_in(whole_world(device), there)
+    assert {200, %{"removed" => ^node}} = cli(ctx, token, :delete, "/device")
+    deliver_all()
+    assert {401, _} = cli(ctx, token, :get, "/me")
+
+    eventually_in!(device, [there])
+    assert address_in(whole_world(device), there) == one_address
+    assert present(device, there) == 204
+    assert whole_world(device)["head_node_id"] == device.head_node
+
+    assert {200, %{"status" => "active"}} =
+             api(one, :get, "/networks/#{one.network}/nodes/#{node}")
+
+    case api(native, :get, "/networks/#{personal.id}/nodes/#{node}") do
+      {404, _} -> :ok
+      {200, %{"status" => status}} -> assert status == "revoked"
+    end
+
+    # The account is told it is gone, and does not list it.
+    assert Repo.reload!(ada).enrolment_hold_until == nil
+
+    read_events_until(fn -> not lists?(ctx, watching, node) end)
+
+    # Nobody approved this: the material is an ended token's, another
+    # account's. The device her account had and let go is removed from that
+    # one, and she is not shown it.
+    held_out!(ctx, device, there)
+    refute lists?(ctx, watching, node)
+
+    # She logs in on it again, and it comes back to her without joining again.
+    again = cli_login!(ctx, ada_browser, "laptop", node)
+    assert {200, %{"token" => %{"node_id" => nil}}} = cli(ctx, again, :get, "/me")
+    request = Map.take(enrol!(ctx, again, "laptop")["enrollment"], ~w(enrollment_id nonce))
+
+    assert {200, %{"node_id" => ^node}} =
+             as_device(one_address, device.credential, :post, @attach, request)
+
+    addressed!(native, personal.id, node)
+    assert {200, %{"node_id" => ^node}} = cli(ctx, again, :put, "/device", json: %{node_id: node})
+    in_both!(ctx, device, personal, there)
+
+    listed =
+      read_events_until(fn ->
+        {200, %{"devices" => listed}} = cli(ctx, again, :get, "/devices")
+        Enum.find(listed, &(&1["node_id"] == node and &1["this_device"]))
+      end)
+
+    # Hers again, with her address and not the one the other account's had.
+    assert %{"removing" => false} = listed
+    assert Enum.map(listed["addresses"], & &1["org_id"]) == [personal.id]
+
+    # `one` lets go, then she does, and it is nobody's.
+    native_address = address_in(whole_world(device), personal)
+
+    assert %{"status" => "revoked"} =
+             api!(one, :delete, "/networks/#{one.network}/nodes/#{node}", 200)
+
+    eventually_in!(device, [personal])
+    assert present(device, personal) == 204
+    assert {200, %{"removed" => ^node}} = cli(ctx, again, :delete, "/device")
+    deliver_all()
+    gone!(device, native_address)
+    refute State.paused?()
+  end
+
+  # A CLI token that had join material out is ended, so enrolling is held: a
+  # device that comes to the account before the material expires is removed.
+  test "a device that brings an ended token's material is removed, whenever it first joined",
+       ctx do
+    brings_ended!(ctx, :ended_first)
+  end
+
+  test "a device that brought a token's material is removed when the token is ended", ctx do
+    brings_ended!(ctx, :brought_first)
+  end
+
+  test "a device the account has seen is removed when the token it came by is ended", ctx do
+    brings_ended!(ctx, :seen_first)
   end
 
   # The design's check that the test does not pass for the wrong reason.

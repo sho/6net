@@ -467,7 +467,8 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
           "priv/repo/migrations/#{@version}_add_device_sign_in_expiry.exs"
         )
 
-      [{module, _beam} | _rest] = Code.compile_file(file)
+      module = SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry
+      if not Code.ensure_loaded?(module), do: Code.compile_file(file)
       module
     end
 
@@ -624,6 +625,36 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert [{^id, %{body: %{"if_none" => true, "expires_at" => sent}}}] = expiry_calls()
       assert sent == DateTime.to_iso8601(at)
       assert %Device{sign_in_expiry_send: nil} = Repo.get!(Device, id)
+    end
+
+    # A row is one claim. The node come to another account, or back to the
+    # same one by another enrolment, is a claim with an expiry of its own.
+    for {whose, how} <- [other: "another account's", same: "let go of and joined again"] do
+      test "that was #{how} has the new claim's expiry, not the one the row had", %{
+        ada: ada,
+        personal: personal
+      } do
+        before = if unquote(whose) == :other, do: account!(), else: ada
+
+        row =
+          device!(before,
+            enrollment_id: UUIDv7.generate(),
+            sign_in_expires_at: DateTime.add(DateTime.utc_now(), -5 * @day),
+            sign_in_expiry_send: :extend,
+            removed_at: if(unquote(whose) == :same, do: DateTime.utc_now())
+          )
+
+        id = row.node_id
+        at = DateTime.add(DateTime.utc_now(), @period)
+        listed = %{"claim_expires_at" => DateTime.to_iso8601(at), "claim_lapsed" => false}
+        seen!(personal, ControlStub.node(id, ada.id, "fd06::1", listed))
+
+        assert %Device{account_id: owner, removed_at: nil} = device = Repo.get!(Device, id)
+        assert owner == ada.id
+        assert {device.sign_in_expires_at, device.sign_in_expiry_send} == {at, nil}
+        ControlStub.expect_silence()
+        assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
+      end
     end
 
     test "again keeps the expiry it has here", %{ada: ada, personal: personal} do

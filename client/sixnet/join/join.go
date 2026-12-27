@@ -5,7 +5,6 @@ package join
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/netip"
 	"os"
 	"sync"
@@ -62,6 +61,14 @@ func EnvFromNode(n state.Node, opts EnrollmentOptions) (Env, error) {
 	return enroll.EnvFromNode(n, opts)
 }
 
+// The two things a mode has before it has a config loop: the overlay, and the
+// way to 6net over it. They are variables so that a test can run the whole of
+// a mode over an overlay and a gateway of its own; nothing else assigns them.
+var (
+	joinOverlay = enroll.Join
+	reach       = resolveIdentity
+)
+
 // Options configures a foreground headless join session.
 type Options struct {
 	// Env is the join environment. When zero, Run reads OVERLAY_* variables
@@ -116,7 +123,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	store := &state.Store{Dir: env.StateDir}
-	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
+	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
@@ -131,7 +138,7 @@ func Run(ctx context.Context, opts Options) error {
 	runCtx, cancel := node.UntilRevoked(ctx)
 	defer cancel()
 
-	stored, base, client, err := resolveIdentity(runCtx, env, store, node, addresses)
+	stored, base, client, err := reach(runCtx, env, store, node, addresses)
 	if err != nil {
 		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
 			return revoked
@@ -214,7 +221,7 @@ func Run(ctx context.Context, opts Options) error {
 	return err
 }
 
-func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, node *tsnode.Node, addresses []netip.Addr) (state.Node, string, *http.Client, error) {
+func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, node *tsnode.Node, addresses []netip.Addr) (state.Node, string, *enroll.Hop, error) {
 	stored, err := store.LoadNode()
 	enrolled := err == nil
 	if err != nil && !state.IsNotEnrolled(err) {
@@ -229,7 +236,7 @@ func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, no
 		return stored, base, client, nil
 	}
 
-	stored, err = enroll.Exchange(ctx, client, base, env, store)
+	stored, err = enroll.Exchange(ctx, client.Client(), base, env, store)
 	if err != nil {
 		client.CloseIdleConnections()
 		return state.Node{}, "", nil, err

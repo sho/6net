@@ -185,6 +185,9 @@ defmodule SixnetAccounts.ControlStub do
       {"PUT", ["nodes", node, "claim-expiry"]} ->
         {200, %{id: node, claim_expires_at: call.body["expires_at"], claim_lapsed: false}}
 
+      {"DELETE", ["enrollments", id]} ->
+        {200, %{id: id, status: "revoked", node_id: nil}}
+
       {"PUT", ["networks", _id, "nodes", node, "services", port]} ->
         {200, %{id: service_id(), node_id: node, port: String.to_integer(port)}}
 
@@ -227,13 +230,21 @@ defmodule SixnetAccounts.ControlStub do
     Ecto.UUID.load!(<<DateTime.to_unix(at, :millisecond)::48, rest::bits>>)
   end
 
-  @doc "A node of a person's, as `GET /networks/N/nodes` lists it."
+  @doc """
+  A node of a person's, as `GET /networks/N/nodes` lists it: ours by the
+  enrolment `claim_of/1` names, since the time in its id, as a device that
+  joined through us and has been nobody else's is. `fields` says otherwise.
+  """
   def node(node_id, owner, address, fields \\ %{}) do
+    {:ok, <<ms::48, _rest::bits>>} = Ecto.UUID.dump(node_id)
+
     Map.merge(
       %{
         "node_id" => node_id,
         "name" => "laptop.ada",
         "owner" => %{"kind" => "user", "id" => owner, "name" => "ada"},
+        "registered_at" => ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+        "enrollment_id" => claim_of(node_id),
         "address" => address,
         "tags" => [],
         "status" => "active",
@@ -242,6 +253,10 @@ defmodule SixnetAccounts.ControlStub do
       fields
     )
   end
+
+  @doc "The enrolment that `node/4` says made our claim on a node: one for each node."
+  def claim_of(node_id),
+    do: Ecto.UUID.load!(:crypto.hash(:md5, "the enrolment that claimed " <> node_id))
 
   def service_id, do: "0193a000-0000-7000-8000-00000000005e"
   def prefix(_network), do: "fd06:6e7:0:3::/80"

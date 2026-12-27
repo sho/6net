@@ -186,20 +186,33 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
 
       share = share!(acme, bob, node_id: node)
       if unquote(lapsed?), do: lapse!(laptop)
+      personal = SixnetAccounts.Orgs.personal(ada)
+
+      # Her network has no such node any more.
+      ControlStub.answer_with(fn
+        %{method: "GET"} -> {404, %{error: "not_found"}}
+        _other -> :ok
+      end)
+
       ControlStub.full_calls()
-      ControlStub.expect_silence()
 
       assert text |> cli() |> delete("/cli/v1/device") |> json_response(200) ==
-               %{"removed" => nil, "in_force" => true}
+               %{"removed" => node, "in_force" => true}
 
-      # Her token has ended. Nothing of his has been touched, and nothing is
-      # on its way to the control API.
+      # Her token has ended, and what she let go of was her own: the removal
+      # names nothing of his, and the control API was asked only what she had.
       assert %CliToken{revoked_at: %DateTime{}} = Repo.get!(CliToken, token.id)
+
+      assert [%Command{account_id: whose, lane: lane, body: body}] =
+               Repo.all(from(c in Command, where: c.kind == :remove_device))
+
+      assert {whose, lane, body} == {ada.id, personal.id, %{"node_id" => node}}
+      assert ControlStub.calls() == [{"GET", "/networks/#{personal.id}/nodes/#{node}"}]
+
+      # Nothing of his has been touched: the device, and what he shares of it.
       assert %Device{removed_at: nil, account_id: owner} = Repo.get!(Device, node)
       assert owner == bob.id
       assert %{removed_at: nil} = Repo.reload!(share)
-      assert Repo.aggregate(from(c in Command, where: c.kind == :remove_device), :count) == 0
-      assert ada.id != bob.id
 
       # And he can sign in on it as before.
       ControlStub.answer_with(fn _call -> :ok end)

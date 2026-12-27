@@ -8,6 +8,13 @@ defmodule SixnetAccounts.Orgs.Device do
   organisations any more. An operator's reconciliation reads the ones marked
   removed.
 
+  A row is one claim on the node: the account's, made by one enrolment
+  (`enrollment_id`) at one time (`registered_at`), both as the control API
+  says them. The same node given to the account again is another claim, and
+  so is the node given to another account. A removal names the claim it
+  means, and ends no other. Both are nil on a row written before they were
+  kept, until its organisation is next read.
+
   `sign_in_expires_at` is when its sign-in lapses, and `sign_in_expiry_send`
   that the control API has yet to be told (`SixnetAccounts.Cli.DeviceExpiry`).
   """
@@ -19,6 +26,8 @@ defmodule SixnetAccounts.Orgs.Device do
   schema "devices" do
     field :account_id, :binary_id
     field :name, :string
+    field :enrollment_id, :binary_id
+    field :registered_at, :utc_datetime_usec
     field :first_seen_at, :utc_datetime_usec
     field :removed_at, :utc_datetime_usec
     field :sign_in_expires_at, :utc_datetime_usec

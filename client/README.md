@@ -328,13 +328,46 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
 
 The daemon stops and exits 3, which the systemd unit does not restart. It
 learns of a revocation in two ways, and either is enough: the config channel
-answers `401 node_revoked`, or the head answers a poll with `404 node not
+answers `401 node_revoked`, or `403 unknown_peer` from every gateway the
+device could reach it through; or the head answers a poll with `404 node not
 found`. An outage or a restart of the head or the gateway is neither, and is
 waited out.
 
 `6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
 The identity is kept. Run `sudo 6net leave` to remove it, then join again with
 a new enrollment.
+
+### When 6net replaces its gateway's root
+
+A device verifies the gateway with the roots of 6net's own certificate
+authority, and 6net replaces those roots from time to time
+(`control/README.md`, "Replacing the certificate authority's root"). Nothing has
+to be done on the device, and nothing is restarted. The daemon, `6net join`,
+the egress relay, the preflight proxy and an embedded node each do the same
+three things as they run:
+
+- take the roots in a config document on, so that the next request is verified
+  with them, and write them to `node.json`;
+- only then tell 6net which roots they verify with: every config poll carries
+  `trust`, the SHA-256 of each certificate in the pool that request is verified
+  with, in lowercase hex, sorted, with commas between;
+- stop accepting a root once a document no longer carries it.
+
+6net moves its gateway to a new root only when every device has named it. A
+client up to `client/v0.3.3` names nothing and, in every mode but the daemon,
+goes on verifying with the roots it started with, so 6net counts it as not
+ready. A program that builds its own client with `NewGatewayHTTPClient` is in
+the same position: that client keeps the roots it was built with, and is to be
+built again from the `Binding` each `Lifecycle.Update` hands over.
+
+`node.json` only ever holds roots the device could read, and a document never
+takes them away. A document whose `ca_pem` holds no certificate the device can
+read is refused whole and offered again; nothing of it is written down. A
+document with no `ca_pem` is applied and the roots the device has stay, in use
+and in `node.json`. The daemon refuses that one as well, because it takes the
+gateway's address from the same document and will not move to an address
+without the roots that go with it. Either way a device that is stopped and
+started again verifies the gateway with the roots it was using.
 
 ## Platform gateway
 
