@@ -1,0 +1,510 @@
+#!/usr/bin/env bash
+# Stands the whole of 6net up on this machine, sends traffic through it, and
+# takes it down again. README.md says what that proves and what it does not.
+#
+#   stack/run [--client-ref REF] [--head-ref REF] [--head-repo URL|DIR]
+#             [--only a,c] [--keep]
+#
+# Everything is a plain process: PostgreSQL, the control plane as a production
+# release, the head and the relay built from stack.lock, the gateway, and the
+# devices. Nothing needs root, a TUN device or Docker.
+set -euo pipefail
+umask 077
+
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+ROOT=$(cd "$HERE/.." && pwd -P)
+CACHE=${STACK_CACHE:-$HERE/.cache}
+TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+
+# shellcheck source=stack.lock
+. "$HERE/stack.lock"
+
+CLIENT_REF= HEAD_REF= ONLY= KEEP=${STACK_KEEP:-}
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    --client-ref) CLIENT_REF=$2; shift 2 ;;
+    --head-ref) HEAD_REF=$2; shift 2 ;;
+    --head-repo) HEAD_REPO=$2; shift 2 ;;
+    --only) ONLY=$2; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'stack: %s\n' "$*" >&2; exit 1; }
+
+for tool in git go mix curl jq openssl; do
+  command -v "$tool" >/dev/null || die "$tool is needed and is not on PATH"
+done
+
+# ---------------------------------------------------------------------------
+# The run directory: every secret, state directory, socket and log of this
+# run. /tmp and not $TMPDIR, because a unix socket's path is at most 104 bytes
+# on macOS. It is removed on the way out, whatever happened.
+
+RUN=$(cd "$(mktemp -d /tmp/6net-stack.XXXXXX)" && pwd -P)
+mkdir -p "$RUN"/{bin,log,pids,secrets,dev,net} "$CACHE"
+CACHE=$(cd "$CACHE" && pwd -P)
+PG_STARTED=
+
+# A secret this run made, as it would appear in a log.
+redact() {
+  local script= f
+  for f in "$RUN"/secrets/*; do
+    [ -s "$f" ] || continue
+    script="$script s|$(head -n 1 "$f" | sed 's/[][\\.*^$|/]/\\&/g')|<redacted>|g;"
+  done
+  sed -e "$script" -e 's/\(hskey-[a-z]*-\)[A-Za-z0-9_-]*/\1<redacted>/g'
+}
+
+teardown() {
+  local code=$? pid f waited
+  trap - EXIT INT TERM
+  set +e
+  if [ "$code" -ne 0 ] && [ -d "$RUN/log" ]; then
+    say
+    say "The last lines of each log:"
+    for f in "$RUN"/log/*.log; do
+      [ -s "$f" ] || continue
+      say "--- ${f##*/}"
+      tail -n "${STACK_LOG_LINES:-15}" "$f" | cut -c1-400 | redact
+    done
+  fi
+  if [ -n "$KEEP" ]; then
+    say
+    say "Kept, as asked: $RUN"
+    say "Its processes are still running. Stop them and remove it with:"
+    say "  pkill -f '${RUN}'; rm -rf '${RUN}'"
+    exit "$code"
+  fi
+
+  # Devices, gateway, head and relay first: the control plane stops sooner
+  # once nothing holds a long poll open on it.
+  for f in "$RUN"/pids/*; do
+    [ -e "$f" ] || continue
+    case ${f##*/} in control) ;; *) kill -TERM "$(cat "$f")" 2>/dev/null ;; esac
+  done
+  sleep 1
+  [ -e "$RUN/pids/control" ] && kill -TERM "$(cat "$RUN/pids/control")" 2>/dev/null
+  waited=0
+  while [ "$waited" -lt 20 ]; do
+    pid=
+    for f in "$RUN"/pids/*; do
+      [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && pid=1
+    done
+    [ -z "$pid" ] && break
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  for f in "$RUN"/pids/*; do
+    [ -e "$f" ] && kill -KILL "$(cat "$f")" 2>/dev/null
+  done
+  sleep 0.2
+  for f in "$RUN"/pids/*; do
+    if [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; then
+      say "stack: ${f##*/} (process $(cat "$f")) would not stop"
+      [ "$code" -eq 0 ] && code=1
+    fi
+  done
+  if [ -n "$PG_STARTED" ]; then
+    "$PG_BIN/pg_ctl" -D "$RUN/pg" -m immediate -w stop >/dev/null 2>&1
+  fi
+  # Anything a process of this run left behind names the run directory.
+  pkill -KILL -f "$RUN/" 2>/dev/null
+  sleep 0.2
+  if pgrep -f "$RUN/" >/dev/null 2>&1; then
+    say "stack: processes of this run are still alive:"
+    pgrep -fl "$RUN/" | cut -c1-200
+    [ "$code" -eq 0 ] && code=1
+  fi
+  rm -rf "$RUN"
+  exit "$code"
+}
+trap teardown EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+secret() { # NAME BYTES: a new secret in a file, never on a command line
+  openssl rand -base64 "$2" | tr -d '\n' > "$RUN/secrets/$1"
+}
+
+wait_until() { # SECONDS WHAT COMMAND...
+  local deadline=$((SECONDS + $1)) what=$2
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || die "gave up waiting for $what"
+    sleep 0.3
+  done
+}
+
+http_ok() { [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1")" = 200 ]; }
+
+# Runs a build step quietly, and shows its output only if it fails.
+quietly() { # LOG COMMAND...
+  local log=$RUN/log/$1
+  shift
+  "$@" > "$log" 2>&1 || { tail -n 40 "$log" >&2; die "that step failed: $*"; }
+}
+
+# ---------------------------------------------------------------------------
+# Build. The head and the relay are built once for each revision and kept in
+# .cache. The control plane and the client are built every time, from this
+# checkout; the compilers' own caches make that quick.
+
+fetch_revision() { # DIR REPO REF: checks REF out there and prints its commit
+  local dir=$1
+  [ -d "$dir/.git" ] || git init -q "$dir"
+  git -C "$dir" fetch -q --depth 1 "$2" "$3" 2>/dev/null || git -C "$dir" fetch -q "$2" "$3"
+  git -C "$dir" rev-parse 'FETCH_HEAD^{commit}'
+}
+
+build_head() {
+  local src=$CACHE/head/src commit
+  commit=$(fetch_revision "$src" "$HEAD_REPO" "${HEAD_REF:-$HEAD_COMMIT}")
+  if [ -z "$HEAD_REF" ] && [ "$commit" != "$HEAD_COMMIT" ]; then
+    die "the head fetched as $commit, and stack.lock names $HEAD_COMMIT"
+  fi
+  HEAD_BUILT=$commit
+  HEAD_BIN=$CACHE/head/$commit/headscale
+  [ -x "$HEAD_BIN" ] && return
+  say "building the head at ${commit:0:12}"
+  git -C "$src" checkout -q --force --detach "$commit"
+  mkdir -p "${HEAD_BIN%/*}"
+  (cd "$src" && CGO_ENABLED=0 quietly build-head.log go build -o "$HEAD_BIN" ./cmd/headscale)
+}
+
+build_relay() {
+  local src=$CACHE/relay/src commit
+  commit=$(fetch_revision "$src" "$RELAY_REPO" "refs/tags/$RELAY_TAG")
+  [ "$commit" = "$RELAY_COMMIT" ] ||
+    die "the relay's tag $RELAY_TAG is now $commit, and stack.lock names $RELAY_COMMIT"
+  RELAY_REL=$CACHE/relay/$commit/rel
+  [ -x "$RELAY_REL/bin/derpex" ] && return
+  say "building the relay at $RELAY_TAG"
+  git -C "$src" checkout -q --force --detach "$commit"
+  (cd "$src" && export MIX_ENV=prod &&
+    quietly build-relay.log mix "do" deps.get --only prod + release derpex --overwrite --path "$RELAY_REL")
+}
+
+build_control() {
+  say "building the control plane"
+  CONTROL_REL=$CACHE/control/rel
+  (cd "$ROOT/control" &&
+    export MIX_ENV=prod MIX_BUILD_ROOT="$CACHE/control/_build" MIX_DEPS_PATH="$CACHE/control/deps" &&
+    quietly build-control.log mix "do" deps.get --only prod + release --overwrite --path "$CONTROL_REL")
+}
+
+# The client, the gateway and the probe. The probe is stack/probe/main.go
+# compiled as a command of the client module, by overlay, so that it uses the
+# client's own packages and the engine client/go.mod pins.
+build_client() {
+  local src=$ROOT/client
+  if [ -n "$CLIENT_REF" ]; then
+    mkdir "$RUN/client-src"
+    git -C "$ROOT" archive "$CLIENT_REF" client | tar -x -C "$RUN/client-src" ||
+      die "no client/ at $CLIENT_REF in this repository"
+    src=$RUN/client-src/client
+  fi
+  say "building the client${CLIENT_REF:+ at $CLIENT_REF}"
+  jq -n --arg to "$src/cmd/6net-stackprobe/main.go" --arg from "$HERE/probe/main.go" \
+    '{Replace: {($to): $from}}' > "$RUN/overlay.json"
+  (cd "$src" && export CGO_ENABLED=0 &&
+    quietly build-client.log go build -tags "$TAGS" -o "$RUN/bin/6net" ./cmd/6net &&
+    quietly build-gateway.log go build -tags "$TAGS" -o "$RUN/bin/6net-gateway" ./cmd/6net-gateway &&
+    quietly build-probe.log go build -overlay "$RUN/overlay.json" -tags "$TAGS" \
+      -o "$RUN/bin/stackprobe" ./cmd/6net-stackprobe)
+}
+
+# ---------------------------------------------------------------------------
+# Ports. Nine in a row, below both macOS's and Linux's ephemeral ranges, on a
+# base nothing answers on.
+
+port_free() { ! (exec 3<> "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+pick_ports() {
+  local try=0 base i ok
+  while [ "$try" -lt 100 ]; do
+    base=$((20000 + (RANDOM % 900) * 10))
+    ok=1
+    for i in 0 1 2 3 4 5 6 7 8; do port_free $((base + i)) || ok=; done
+    if [ -n "$ok" ]; then
+      PG_PORT=$base CONTROL_PORT=$((base + 1)) NODE_PORT=$((base + 2))
+      HEAD_PORT=$((base + 3)) HEAD_METRICS_PORT=$((base + 4)) HEAD_GRPC_PORT=$((base + 5))
+      LEASE_PORT=$((base + 6)) RELAY_PORT=$((base + 7)) STUN_PORT=$((base + 8))
+      return
+    fi
+    try=$((try + 1))
+  done
+  die "found no nine free ports in a row"
+}
+
+# ---------------------------------------------------------------------------
+# The pieces.
+
+start_postgres() {
+  if [ -n "${STACK_DATABASE_URL:-}" ]; then
+    printf '%s' "$STACK_DATABASE_URL" > "$RUN/secrets/database-url"
+    return
+  fi
+  PG_BIN=
+  local dir
+  for dir in "$(command -v initdb 2>/dev/null | xargs dirname 2>/dev/null)" \
+    "$(pg_config --bindir 2>/dev/null)" \
+    /Applications/Postgres.app/Contents/Versions/latest/bin \
+    /opt/homebrew/opt/postgresql@18/bin /usr/lib/postgresql/18/bin; do
+    if [ -n "$dir" ] && [ -x "$dir/initdb" ]; then PG_BIN=$dir; break; fi
+  done
+  [ -n "$PG_BIN" ] || die "no PostgreSQL here: put initdb on PATH, or set STACK_DATABASE_URL"
+  case $("$PG_BIN/postgres" --version) in
+    *" 18."*) ;;
+    *) say "note: control/ wants PostgreSQL 18, and this is $("$PG_BIN/postgres" --version)" ;;
+  esac
+  openssl rand -hex 24 > "$RUN/secrets/postgres"
+  quietly initdb.log "$PG_BIN/initdb" -D "$RUN/pg" -U sixnet --pwfile="$RUN/secrets/postgres" \
+    --auth=scram-sha-256 --locale=C -E UTF8
+  PG_STARTED=1
+  quietly pg_ctl.log "$PG_BIN/pg_ctl" -D "$RUN/pg" -l "$RUN/log/postgres.log" -w start \
+    -o "-p $PG_PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
+  printf 'ecto://sixnet:%s@127.0.0.1:%s/postgres' "$(cat "$RUN/secrets/postgres")" "$PG_PORT" \
+    > "$RUN/secrets/database-url"
+}
+
+head_cli() { "$HEAD_BIN" -c "$RUN/head/config.yaml" "$@"; }
+
+# The head, taking its world from the control plane (registry.url), with the
+# one relay region the control plane also advertises as its own fallback map.
+start_head() {
+  mkdir "$RUN/head"
+  cat > "$RUN/head/derp.yaml" <<EOF
+regions:
+  900:
+    regionid: 900
+    regioncode: stack
+    regionname: Stack
+    nodes:
+      - name: 900a
+        regionid: 900
+        hostname: 127.0.0.1
+        derpport: $RELAY_PORT
+        stunport: $STUN_PORT
+EOF
+  cat > "$RUN/head/config.yaml" <<EOF
+server_url: $HEAD
+listen_addr: 127.0.0.1:$HEAD_PORT
+metrics_listen_addr: 127.0.0.1:$HEAD_METRICS_PORT
+grpc_listen_addr: 127.0.0.1:$HEAD_GRPC_PORT
+grpc_allow_insecure: true
+noise:
+  private_key_path: $RUN/head/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: false
+  urls: []
+  paths:
+    - $RUN/head/derp.yaml
+  auto_update_enabled: false
+disable_check_updates: true
+database:
+  type: sqlite
+  sqlite:
+    path: $RUN/head/db.sqlite
+    write_ahead_log: true
+log:
+  level: info
+  format: text
+policy:
+  mode: file
+  path: ""
+dns:
+  magic_dns: true
+  base_domain: $BASE_DOMAIN
+  override_local_dns: false
+  nameservers:
+    global: []
+    split: {}
+  search_domains: []
+  extra_records: []
+unix_socket: $RUN/head/headscale.sock
+unix_socket_permission: "0700"
+logtail:
+  enabled: false
+registry:
+  url: $CONTROL
+  cache_path: $RUN/head/registry-cache.json
+EOF
+  (
+    REGISTRY_BEARER=$(cat "$RUN/secrets/head-shared")
+    export REGISTRY_BEARER
+    exec "$HEAD_BIN" serve -c "$RUN/head/config.yaml"
+  ) > "$RUN/log/head.log" 2>&1 &
+  echo $! > "$RUN/pids/head"
+  disown
+  wait_until 30 "the head" http_ok "$HEAD/health"
+
+  # What the control plane calls the head with: a user to mint keys for, and
+  # an API key.
+  quietly head-user.log head_cli users create sixnet
+  HEAD_USER_ID=$(head_cli users list -o json 2>/dev/null | jq -r '.[0].id')
+  head_cli apikeys create --expiration 24h 2>/dev/null | tail -n 1 | tr -d '\n' > "$RUN/secrets/head-api-key"
+  [ -s "$RUN/secrets/head-api-key" ] || die "the head minted no API key"
+}
+
+# The control plane, as the release a deployment runs, with the settings
+# control/README.md lists.
+start_control() {
+  cat > "$RUN/secrets/control.env" <<EOF
+DATABASE_URL='$(cat "$RUN/secrets/database-url")'
+SECRET_KEY_BASE='$(cat "$RUN/secrets/secret-key-base")'
+SIXNET_ENCRYPTION_KEY='$(cat "$RUN/secrets/encryption-key")'
+OVERLAY_INGRESS_SECRET='$(cat "$RUN/secrets/ingress")'
+OVERLAY_HEAD_SHARED_SECRET='$(cat "$RUN/secrets/head-shared")'
+OVERLAY_HEAD_API_KEY='$(cat "$RUN/secrets/head-api-key")'
+OVERLAY_HEAD_USER_ID=$HEAD_USER_ID
+OVERLAY_HEAD_URL=$HEAD
+OVERLAY_HEAD_PUBLIC_URL=$HEAD
+PHX_HOST=localhost
+PORT=$CONTROL_PORT
+BASE_URL=$CONTROL
+LOGIN_ORIGIN=$CONTROL
+OVERLAY_ENABLED=true
+OVERLAY_PORT=$NODE_PORT
+OVERLAY_BIND_IP=127.0.0.1
+OVERLAY_BASE_DOMAIN=$BASE_DOMAIN
+OVERLAY_GATEWAY_LEASE_URL=http://127.0.0.1:$LEASE_PORT
+OVERLAY_DERP_HOST=127.0.0.1
+OVERLAY_DERP_PORT=$RELAY_PORT
+OVERLAY_DERP_STUN_PORT=$STUN_PORT
+OVERLAY_DERP_REGION_ID=900
+OVERLAY_DERP_REGION_CODE=stack
+OVERLAY_DERP_REGION_NAME=Stack
+DEPLOY_DESTINATION=staging
+RELEASE_DISTRIBUTION=none
+RELEASE_TMP=$RUN/control-tmp
+EOF
+  quietly migrate.log control_run bin/migrate
+  (
+    set -a
+    # shellcheck disable=SC1091
+    . "$RUN/secrets/control.env"
+    exec "$CONTROL_REL/bin/server"
+  ) > "$RUN/log/control.log" 2>&1 &
+  echo $! > "$RUN/pids/control"
+  disown
+  wait_until 60 "the control plane" http_ok "$CONTROL/healthz"
+}
+
+control_run() { # a command of the release, with the service's settings
+  (
+    set -a
+    # shellcheck disable=SC1091
+    . "$RUN/secrets/control.env"
+    exec "$CONTROL_REL/$1" "${@:2}"
+  )
+}
+
+control_eval() { control_run bin/sixnet eval "$1"; }
+
+# The relay, unmodified, in its baseline profile. It answers DERP over plain
+# HTTP here (DERPEX_CLEAR_HTTP), because the relay map the control plane
+# renders names a host and a port and no certificate, so a TLS relay would
+# need a certificate this machine trusts. Every node is started with
+# TS_DEBUG_USE_DERP_HTTP=1 to match.
+start_relay() {
+  mkdir "$RUN/relay"
+  (
+    export DERPEX_LISTEN_PORT=$RELAY_PORT DERPEX_STUN_PORT=$STUN_PORT DERPEX_CLEAR_HTTP=1 \
+      DERPEX_IDENTITY_PATH=$RUN/relay/derpex.key \
+      RELEASE_DISTRIBUTION=none RELEASE_TMP=$RUN/relay/tmp
+    exec "$RELAY_REL/bin/derpex" start
+  ) > "$RUN/log/relay.log" 2>&1 &
+  echo $! > "$RUN/pids/relay"
+  disown
+  wait_until 30 "the relay" http_ok "http://127.0.0.1:$RELAY_PORT/derp/probe"
+}
+
+# The gateway, the way control/README.md's "The gateway" says: mint its key,
+# start it with that file as its environment, and run the command again once
+# it has joined.
+start_gateway() {
+  local file=$RUN/secrets/gateway.env out
+  mkdir -m 700 "$RUN/gateway"
+  control_eval "Sixnet.Release.bootstrap_gateway(\"$file\")" > "$RUN/log/bootstrap.log" 2>&1 ||
+    die "the gateway's key was not minted: $(tail -n 3 "$RUN/log/bootstrap.log" | redact)"
+  (
+    while IFS= read -r line; do
+      case $line in OVERLAY_*=*) export "$line" ;; esac
+    done < "$file"
+    set -a
+    OVERLAY_HEAD_URL=$HEAD OVERLAY_HOSTNAME=gateway OVERLAY_STATE_DIR=$RUN/gateway
+    OVERLAY_UPSTREAM=http://127.0.0.1:$NODE_PORT OVERLAY_LEASE_ADDR=127.0.0.1:$LEASE_PORT
+    OVERLAY_INGRESS_SECRET=$(cat "$RUN/secrets/ingress")
+    TS_DEBUG_USE_DERP_HTTP=1
+    exec "$RUN/bin/6net-gateway"
+  ) > "$RUN/log/gateway.log" 2>&1 &
+  echo $! > "$RUN/pids/gateway"
+  disown
+
+  # The second run refuses until the gateway has joined the head.
+  local deadline=$((SECONDS + 60))
+  until out=$(control_eval "Sixnet.Release.bootstrap_gateway(\"$file\")" 2>&1) &&
+    case $out in *"gateway placed"* | *"already in place"*) true ;; *) false ;; esac; do
+    kill -0 "$(cat "$RUN/pids/gateway")" 2>/dev/null || die "the gateway stopped"
+    [ "$SECONDS" -lt "$deadline" ] || die "the gateway was not placed"
+    sleep 1
+  done
+  rm -f "$file"
+  wait_until 60 "the gateway to serve" grep -q 'gateway: serving' "$RUN/log/gateway.log"
+}
+
+# A tenant, as control/README.md's "The control API" says. Its credential is
+# kept as a header file, so it is never on a command line.
+make_tenant() {
+  control_eval 'Sixnet.Release.create_tenant("stack")' 2>/dev/null |
+    awk '/^credential /{printf "Authorization: Bearer %s", $2}' > "$RUN/secrets/tenant.header"
+  [ -s "$RUN/secrets/tenant.header" ] || die "no tenant was made"
+  awk '{printf "%s", $3}' "$RUN/secrets/tenant.header" > "$RUN/secrets/tenant"
+}
+
+# ---------------------------------------------------------------------------
+
+pick_ports
+BASE_DOMAIN=stack.6net.test
+CONTROL=http://127.0.0.1:$CONTROL_PORT
+HEAD=http://127.0.0.1:$HEAD_PORT
+
+build_head
+build_relay
+build_control
+build_client
+
+say
+say "client   $("$RUN/bin/6net" version) at ${CLIENT_REF:-$(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- client || echo ' with local changes')}"
+say "control  $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- control || echo ' with local changes')"
+say "head     $HEAD_BUILT${HEAD_REF:+ (asked for $HEAD_REF, not the lock)}"
+say "relay    $RELAY_TAG ($RELAY_COMMIT)"
+say
+
+secret secret-key-base 64
+secret encryption-key 32
+secret ingress 48
+secret head-shared 48
+
+start_postgres
+start_head
+start_control
+start_relay
+start_gateway
+make_tenant
+say "the stack is up: PostgreSQL, control, head, relay, gateway"
+say
+
+# shellcheck source=scenarios.sh
+. "$HERE/scenarios.sh"
+run_scenarios "$ONLY"

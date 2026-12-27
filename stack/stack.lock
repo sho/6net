@@ -1,0 +1,18 @@
+# One set of revisions that stack/run has proven to work together.
+#
+# The client and the control plane are this repository at the commit being
+# tested, and the client's engine is whatever client/go.mod pins. The head and
+# the relay are other repositories, so they are named here, and stack/run
+# builds them from exactly these.
+#
+# To bump one: change it, run stack/run, and commit the change if it passes.
+
+# The head: 6net-dev/headscale, branch registry-v2.
+HEAD_REPO=https://github.com/6net-dev/headscale.git
+HEAD_COMMIT=79cb2529481d932f9fd9feb23a8ee9bc62a8a8f0
+
+# The relay: gentility-ai/derpex. The commit is what the tag pointed at when
+# this was written. stack/run refuses a tag that has moved.
+RELAY_REPO=https://github.com/gentility-ai/derpex.git
+RELAY_TAG=v0.2.0
+RELAY_COMMIT=8ac9cff9d972aff73b8cb6fbdbbebc6c53f98692
