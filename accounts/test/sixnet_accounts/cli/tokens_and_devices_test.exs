@@ -77,12 +77,41 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       refute live?(text)
     end
 
-    test "one with a device ends after 90 days unused", %{text: text, token: token} do
+    test "one bound to a node its account has no device for ends after 90 days unused", %{
+      text: text,
+      token: token
+    } do
       assert live?(text)
       token |> Ecto.Changeset.change(node_id: UUIDv7.generate()) |> Repo.update!()
       age(token, [:inserted_at, :last_used_at], 89 * 86_400)
       assert Tokens.live?(token.id)
       age(token, [:last_used_at], 2 * 86_400)
+      refute live?(text)
+    end
+
+    test "one bound to a device its account has does not end by going unused", %{ada: ada} do
+      laptop = device!(ada)
+      {text, token} = cli_login!(ada, %{"node_id" => laptop.node_id})
+      age(token, [:inserted_at, :last_used_at], 400 * 86_400)
+      assert Tokens.live?(token.id)
+      assert live?(text)
+
+      # It is the device that keeps it: removed, the token has gone unused.
+      age(token, [:last_used_at], 400 * 86_400)
+
+      Repo.update_all(from(d in Device, where: d.node_id == ^laptop.node_id),
+        set: [removed_at: DateTime.utc_now()]
+      )
+
+      refute Tokens.live?(token.id)
+      refute live?(text)
+    end
+
+    test "one bound to no device ends an hour after its issue, whatever devices its account has",
+         %{ada: ada, text: text, token: token} do
+      device!(ada)
+      assert live?(text)
+      age(token, [:inserted_at, :last_used_at], 61 * 60)
       refute live?(text)
     end
 

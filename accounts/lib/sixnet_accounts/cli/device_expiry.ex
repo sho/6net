@@ -25,6 +25,12 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   renews nothing. The login needs no token of its own, so a lapsed device can
   always ask for one.
 
+  A renewal never moves the time earlier. Where the period has been made
+  shorter since the device last signed in, and the time it has is later than
+  a full period from now, the login leaves that time as it is: nobody is cut
+  off before a date they were shown. The shorter period is the device's from
+  the first login at which it gives the later time.
+
   ## Where the time is kept
 
   Here, in `devices.sign_in_expires_at`, which is what a token is checked
@@ -54,13 +60,28 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
       expiry later, so a late repeat of an old one changes nothing.
 
   The time is sent until the control API answers that the claim holds **that
-  time, or a later one**. Nothing else clears `sign_in_expiry_send`: an answer
-  that the claim has no expiry is a failure, and the time is sent again as a
-  first expiry. The time kept here never changes because of an answer.
+  time**. Nothing else clears `sign_in_expiry_send`: an answer that the claim
+  has no expiry is a failure, and the time is sent again as a first expiry.
+  The time kept here never changes because of an answer.
 
-  One delivery makes two calls at most: the kind the row says, and the other
+  One delivery makes two calls at most: the kind the row says, and another
   kind once if the answer calls for it. What is not confirmed by then waits
   for the next pass.
+
+  ## A later time there than here
+
+  The time kept here is the one a sign-in goes by. Nothing this service does
+  leaves the control API holding a later one: a renewal never moves a time
+  earlier. So a later time there was put there by something else, and the
+  claim is brought down to ours: the same call with `shorten`, which is the
+  control API's word for a time that is meant to be earlier. It is logged with
+  the device's node id.
+
+  If the control API then keeps the later time, refuses, or cannot be asked,
+  the alarm `device_expiry_not_shortened` sounds with the node id, once: the
+  row is marked (`sign_in_shorten_refused_at`), and the mark is cleared when
+  the control API next confirms the device's expiry. The call is made again
+  each minute meanwhile, as for anything unconfirmed.
 
   The control API answers an idempotency key it has seen from its record of
   that call, which is of the claim as it was then. So a call that got no
@@ -125,20 +146,25 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   def lapsed?(%DateTime{} = expires_at, now), do: DateTime.compare(expires_at, now) != :gt
 
   @doc """
-  Renews the device's sign-in from `now`, to be sent. Call it in the
+  Renews the device's sign-in from `now`, to be sent, unless it already runs
+  to a later time: then nothing is changed and nothing is sent. Call it in the
   transaction that issues the login's token, for a device of the account's.
   """
   @spec renew(Ecto.UUID.t(), DateTime.t()) :: :ok
   def renew(node_id, %DateTime{} = now) do
     true = Repo.in_transaction?()
 
-    # A first expiry not yet confirmed stays a first expiry: the claim may have none.
+    lapses_at = lapses_at(now)
+
+    # Only to a later time. A first expiry not yet confirmed stays a first
+    # expiry: the claim may have none.
     Repo.update_all(
       from(d in Device,
         where: d.node_id == ^node_id and is_nil(d.removed_at),
+        where: d.sign_in_expires_at < ^lapses_at,
         update: [
           set: [
-            sign_in_expires_at: ^lapses_at(now),
+            sign_in_expires_at: ^lapses_at,
             sign_in_expiry_send:
               fragment("CASE WHEN ? = 'set' THEN 'set' ELSE 'extend' END", d.sign_in_expiry_send),
             updated_at: ^now
@@ -246,11 +272,19 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   # round, whatever it is answered, and a login that waits on one waits for
   # two calls at most.
   defp send_expiry(%Device{} = device) do
-    Enum.reduce_while(1..@tries, device, fn try, device ->
-      case send_once(device) do
-        {:again, %Device{} = changed} when try < @tries -> {:cont, changed}
-        {:again, %Device{}} -> {:halt, not_taken(device, "the control API's answers disagree")}
-        result -> {:halt, result}
+    Enum.reduce_while(1..@tries, {device, device.sign_in_expiry_send}, fn try, {device, as} ->
+      case send_once(device, as) do
+        {:again, %Device{} = changed} when try < @tries ->
+          {:cont, {changed, changed.sign_in_expiry_send}}
+
+        {:shorten, %Device{} = counted} when try < @tries ->
+          {:cont, {counted, :shorten}}
+
+        {again, %Device{}} when again in [:again, :shorten] ->
+          {:halt, not_taken(device, "the control API's answers disagree")}
+
+        result ->
+          {:halt, result}
       end
     end)
   end
@@ -262,38 +296,55 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   # its key, so the control API knows it for the same call. The call needs no
   # key to be safe to repeat. A renewal only moves an expiry later, and a
   # first expiry is taken only where there is none.
-  defp send_once(%Device{node_id: node_id, sign_in_expires_at: expires_at} = device) do
+  #
+  # `as` is the kind of call: the row's own, or `:shorten` for a claim that
+  # was found to hold a later time than ours.
+  defp send_once(%Device{node_id: node_id, sign_in_expires_at: expires_at} = device, as) do
     at = DateTime.to_iso8601(expires_at)
-    first? = device.sign_in_expiry_send == :set
 
     call = %{
       method: :put,
       path: "/nodes/#{node_id}/claim-expiry",
-      body: if(first?, do: %{"expires_at" => at, "if_none" => true}, else: %{"expires_at" => at}),
-      key: "sign-in:#{node_id}:#{device.sign_in_expiry_send}:#{at}:#{device.sign_in_expiry_call}"
+      body: Map.merge(%{"expires_at" => at}, flag(as)),
+      key: "sign-in:#{node_id}:#{as}:#{at}:#{device.sign_in_expiry_call}"
     }
 
-    case Client.call(call, timeout_ms: @read_ms) do
-      {:ok, %Answer{status: 200, body: %{"claim_expires_at" => held}}} ->
+    case {Client.call(call, timeout_ms: @read_ms), as} do
+      {{:ok, %Answer{status: 200, body: %{"claim_expires_at" => held}}}, :shorten} ->
+        shortened(device, held(held))
+
+      {{:ok, %Answer{status: 200, body: %{"claim_expires_at" => held}}}, _kind} ->
         confirmed(device, held(held))
 
-      {:ok, %Answer{status: 404, error: "not_found"}} ->
+      {{:ok, %Answer{status: 404, error: "not_found"}}, _kind} ->
         clear(device)
         :gone
 
-      {:ok, %Answer{status: 409, error: "not_a_persons_device"}} ->
+      {{:ok, %Answer{status: 409, error: "not_a_persons_device"}}, _kind} ->
         clear(device)
         :gone
 
-      {:ok, %Answer{}} = answered ->
+      {{:ok, %Answer{}} = answered, :shorten} ->
+        not_shortened(device)
         not_confirmed(device, describe(answered))
 
-      no_answer ->
+      {{:ok, %Answer{}} = answered, _kind} ->
+        not_confirmed(device, describe(answered))
+
+      {no_answer, :shorten} ->
+        not_shortened(device)
+        not_taken(device, describe(no_answer))
+
+      {no_answer, _kind} ->
         not_taken(device, describe(no_answer))
     end
   end
 
-  # The control API holds this time or a later one: sent.
+  defp flag(:set), do: %{"if_none" => true}
+  defp flag(:extend), do: %{}
+  defp flag(:shorten), do: %{"shorten" => true}
+
+  # The control API holds this time: sent.
   defp confirmed(%Device{sign_in_expires_at: ours} = device, %DateTime{} = held) do
     case {DateTime.compare(held, ours), device.sign_in_expiry_send} do
       {:lt, :set} ->
@@ -303,12 +354,11 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
       {:lt, :extend} ->
         not_confirmed(device, "the control API kept an earlier expiry")
 
-      {later_or_same, _send} ->
-        if later_or_same == :gt,
-          do:
-            Logger.warning("the control API holds a later sign-in expiry for a device than here")
-
+      {:eq, _send} ->
         clear(device)
+
+      {:gt, _send} ->
+        later(device, held)
     end
   end
 
@@ -318,6 +368,61 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
 
   defp confirmed(%Device{} = device, _none_or_unreadable),
     do: not_confirmed(device, "the control API answered no expiry")
+
+  # It holds a later one, which is not ours: see "A later time there than
+  # here". The answer has shown the claim to be other than the call supposed,
+  # so it is counted, and the call that follows has a key of its own.
+  defp later(%Device{node_id: node_id, sign_in_expires_at: ours} = device, %DateTime{} = held) do
+    case Repo.update_all(same(device), inc: [sign_in_expiry_call: 1]) do
+      {1, _rows} ->
+        Logger.warning(
+          "the control API holds a later sign-in expiry for device #{node_id} than here " <>
+            "(#{DateTime.to_iso8601(held)} there, #{DateTime.to_iso8601(ours)} here): " <>
+            "asking it to shorten"
+        )
+
+        {:shorten, %{device | sign_in_expiry_call: device.sign_in_expiry_call + 1}}
+
+      # A login has given the device another time to send meanwhile.
+      {0, _rows} ->
+        :ok
+    end
+  end
+
+  # What the control API holds once asked to shorten.
+  defp shortened(%Device{node_id: node_id, sign_in_expires_at: ours} = device, held) do
+    case held do
+      %DateTime{} ->
+        case DateTime.compare(held, ours) do
+          :eq ->
+            Logger.warning("the control API shortened the sign-in expiry of device #{node_id}")
+            clear(device)
+
+          :gt ->
+            not_shortened(device)
+            not_confirmed(device, "the control API kept a later expiry")
+
+          :lt ->
+            not_confirmed(device, "the control API kept an earlier expiry")
+        end
+
+      _none_or_unreadable ->
+        not_shortened(device)
+        not_confirmed(device, "the control API answered no expiry")
+    end
+  end
+
+  # Tells an operator, the first time for this device since its expiry was
+  # last confirmed.
+  defp not_shortened(%Device{node_id: node_id}) do
+    unmarked =
+      from(d in Device, where: d.node_id == ^node_id and is_nil(d.sign_in_shorten_refused_at))
+
+    case Repo.update_all(unmarked, set: [sign_in_shorten_refused_at: DateTime.utc_now()]) do
+      {1, _rows} -> Alarm.sound(:device_expiry_not_shortened, node_id: node_id)
+      {0, _rows} -> :ok
+    end
+  end
 
   defp held(text) when is_binary(text) do
     case DateTime.from_iso8601(text) do
@@ -339,7 +444,14 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   end
 
   defp clear(%Device{} = device) do
-    Repo.update_all(same(device), set: [sign_in_expiry_send: nil, updated_at: DateTime.utc_now()])
+    Repo.update_all(same(device),
+      set: [
+        sign_in_expiry_send: nil,
+        sign_in_shorten_refused_at: nil,
+        updated_at: DateTime.utc_now()
+      ]
+    )
+
     :ok
   end
 

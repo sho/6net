@@ -97,6 +97,63 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert expiry_calls() == []
     end
 
+    # The period was made shorter after the device last signed in. A login
+    # never moves a time earlier, here or in the control API: nobody is cut
+    # off before a date this service showed them.
+    test "leaves a sign-in that already runs later than a full period from now, and sends nothing",
+         %{ada: ada} do
+      at = in_days(170)
+      laptop = device!(ada, sign_in_expires_at: at)
+      before = row(laptop)
+
+      Application.put_env(:sixnet_accounts, DeviceExpiry, days: 30)
+      on_exit(fn -> Application.delete_env(:sixnet_accounts, DeviceExpiry) end)
+      ControlStub.expect_silence()
+
+      {text, token} = cli_login!(ada, %{"node_id" => laptop.node_id})
+      assert token.node_id == laptop.node_id
+      assert expiry_calls() == []
+
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil, sign_in_expiry_call: call} =
+               row(laptop)
+
+      assert call == before.sign_in_expiry_call
+      refute DeviceExpiry.expired?(laptop.node_id)
+
+      assert {:ok, _token, _account} =
+               SixnetAccounts.Cli.Tokens.authenticate("Bearer " <> text)
+    end
+
+    test "gives the shorter period once the time the device has is nearer than that", %{ada: ada} do
+      laptop = device!(ada, sign_in_expires_at: in_days(20))
+      Application.put_env(:sixnet_accounts, DeviceExpiry, days: 30)
+      on_exit(fn -> Application.delete_env(:sixnet_accounts, DeviceExpiry) end)
+
+      cli_login!(ada, %{"node_id" => laptop.node_id})
+
+      assert [{_node, %{body: %{"expires_at" => sent} = body}}] = expiry_calls()
+      assert Map.keys(body) == ["expires_at"]
+      {:ok, sent, 0} = DateTime.from_iso8601(sent)
+      assert_in_delta from_now(sent), 30 * @day, 60
+      assert %Device{sign_in_expires_at: ^sent, sign_in_expiry_send: nil} = row(laptop)
+    end
+
+    test "leaves a first expiry that waits to be sent as it is, where that is the later time", %{
+      ada: ada
+    } do
+      at = in_days(170)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :set)
+      Application.put_env(:sixnet_accounts, DeviceExpiry, days: 30)
+      on_exit(fn -> Application.delete_env(:sixnet_accounts, DeviceExpiry) end)
+
+      cli_login!(ada, %{"node_id" => laptop.node_id})
+
+      # It is still to be sent, as the first expiry it is, and the login sends it.
+      assert [{_node, %{body: body}}] = expiry_calls()
+      assert body == %{"expires_at" => DateTime.to_iso8601(at), "if_none" => true}
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+    end
+
     test "on a device that is not the account's renews nothing", %{ada: ada} do
       ControlStub.expect_silence()
       bobs = device!(account!(), sign_in_expires_at: in_days(-3))
@@ -134,18 +191,16 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
     defp bodies, do: for({_node, call} <- expiry_calls(), do: call.body)
 
-    test "is the control API holding this time or a later one, and never changes the time here",
-         %{ada: ada} do
+    test "is the control API holding this time, and never changes the time here", %{ada: ada} do
       at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+      answer(at)
 
-      for held <- [at, DateTime.add(at, 30 * @day)] do
-        laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
-        answer(held)
-
-        {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
-        assert result == :ok
-        assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
-      end
+      {result, log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+      assert result == :ok
+      assert log == ""
+      assert [%{"expires_at" => _only}] = bodies()
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
     end
 
     test "an answer of no expiry is not: a renewal is sent again as a first expiry", %{ada: ada} do
@@ -354,6 +409,215 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
       assert DeviceExpiry.deliver(laptop.node_id) == :ok
       assert %Device{sign_in_expires_at: ^newer, sign_in_expiry_send: :extend} = row(laptop)
+    end
+  end
+
+  # Nothing this service does leaves the control API holding a later time than
+  # the one kept here. Something else moved the claim: it is brought down.
+  describe "a later time in the control API than here" do
+    # The control API as it treats a claim that has an expiry: a later time
+    # moves it, an earlier one only with `shorten`, and `refusing` says what
+    # it answers to a call that asks to shorten, if not that.
+    defp holding(held, refusing \\ nil) do
+      {:ok, control} = Agent.start_link(fn -> %{held: held, refusing: refusing} end)
+
+      ControlStub.answer_with(fn %{body: body} ->
+        Agent.get_and_update(control, fn %{held: held, refusing: refusing} = was ->
+          {:ok, wanted, 0} = DateTime.from_iso8601(body["expires_at"])
+
+          cond do
+            body["shorten"] && refusing == :keeps ->
+              {{200, %{id: "node", claim_expires_at: DateTime.to_iso8601(held)}}, was}
+
+            body["shorten"] && refusing ->
+              {refusing, was}
+
+            body["if_none"] ->
+              {{200, %{id: "node", claim_expires_at: DateTime.to_iso8601(held)}}, was}
+
+            body["shorten"] || DateTime.compare(wanted, held) == :gt ->
+              {{200, %{id: "node", claim_expires_at: body["expires_at"]}}, %{was | held: wanted}}
+
+            true ->
+              {{200, %{id: "node", claim_expires_at: DateTime.to_iso8601(held)}}, was}
+          end
+        end)
+      end)
+
+      control
+    end
+
+    defp held(control), do: Agent.get(control, & &1.held)
+    defp refuse(control, refusing), do: Agent.update(control, &%{&1 | refusing: refusing})
+    defp move(control, held), do: Agent.update(control, &%{&1 | held: held})
+
+    for {kind, flag} <- [extend: %{}, set: %{"if_none" => true}] do
+      test "is shortened to ours, by a call of its own, and logged with the device (#{kind})", %{
+        ada: ada
+      } do
+        at = in_days(10)
+        iso = DateTime.to_iso8601(at)
+        laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: unquote(kind))
+        node = laptop.node_id
+        control = holding(DateTime.add(at, 30 * @day))
+
+        {result, log} = with_log(fn -> DeviceExpiry.deliver(node) end)
+        assert result == :ok
+
+        assert bodies() == [
+                 Map.merge(%{"expires_at" => iso}, unquote(Macro.escape(flag))),
+                 %{"expires_at" => iso, "shorten" => true}
+               ]
+
+        assert held(control) == at
+
+        assert %Device{
+                 sign_in_expires_at: ^at,
+                 sign_in_expiry_send: nil,
+                 sign_in_shorten_refused_at: nil
+               } = row(laptop)
+
+        # It names the device, twice: found later, and shortened.
+        assert log =~ "holds a later sign-in expiry for device #{node}"
+        assert log =~ "shortened the sign-in expiry of device #{node}"
+        refute log =~ "ALARM"
+      end
+    end
+
+    test "is asked for under a key the control API has not seen", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+      holding(DateTime.add(at, 30 * @day), :keeps)
+
+      keys =
+        for _delivery <- 1..2 do
+          {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+          assert result == :unknown
+          assert [{_node, plain}, {_same, shorten}] = expiry_calls()
+          assert shorten.body["shorten"] == true
+          [plain.key, shorten.key]
+        end
+
+      iso = DateTime.to_iso8601(at)
+      node = laptop.node_id
+
+      assert keys == [
+               ["sign-in:#{node}:extend:#{iso}:0", "sign-in:#{node}:shorten:#{iso}:1"],
+               ["sign-in:#{node}:extend:#{iso}:2", "sign-in:#{node}:shorten:#{iso}:3"]
+             ]
+    end
+
+    for {how, refusing} <- [
+          {"keeps the later time", :keeps},
+          {"refuses", {422, %{error: "invalid"}}},
+          {"does not answer", :no_answer}
+        ] do
+      test "sounds an alarm that names the device, once, when the control API #{how}", %{
+        ada: ada
+      } do
+        at = in_days(10)
+        later = DateTime.add(at, 30 * @day)
+        laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+        node = laptop.node_id
+        control = holding(later, unquote(Macro.escape(refusing)))
+
+        # It is asked each time, and an operator is told the first.
+        logs =
+          for _delivery <- 1..3 do
+            {result, log} = with_log(fn -> DeviceExpiry.deliver(node) end)
+            assert result == :unknown
+            assert [_plain, {^node, %{body: %{"shorten" => true}}}] = expiry_calls()
+            log
+          end
+
+        assert [first, second, third] = logs
+        assert first =~ ~s(ALARM device_expiry_not_shortened [node_id: "#{node}"])
+        refute second =~ "ALARM"
+        refute third =~ "ALARM"
+        assert held(control) == later
+
+        assert %Device{
+                 sign_in_expires_at: ^at,
+                 sign_in_expiry_send: :extend,
+                 sign_in_shorten_refused_at: %DateTime{}
+               } = row(laptop)
+
+        # A restart forgets nothing: the mark is the row's.
+        assert %{unsent: 1} = DeviceExpiry.waiting()
+
+        # Once the control API takes it, the mark goes with the delivery.
+        refuse(control, nil)
+        {result, log} = with_log(fn -> DeviceExpiry.deliver(node) end)
+        assert result == :ok
+        refute log =~ "ALARM"
+        assert held(control) == at
+
+        assert %Device{sign_in_expiry_send: nil, sign_in_shorten_refused_at: nil} =
+                 row(laptop)
+
+        # So the next time it happens to this device is told again, once.
+        move(control, later)
+        refuse(control, unquote(Macro.escape(refusing)))
+
+        Repo.update_all(from(d in Device, where: d.node_id == ^node),
+          set: [sign_in_expiry_send: :extend]
+        )
+
+        again =
+          for _delivery <- 1..2 do
+            {:unknown, log} = with_log(fn -> DeviceExpiry.deliver(node) end)
+            log
+          end
+
+        assert [told, quiet] = again
+        assert told =~ ~s(ALARM device_expiry_not_shortened [node_id: "#{node}"])
+        refute quiet =~ "ALARM"
+      end
+    end
+
+    test "is one device's: the alarm of one does not keep another's from sounding", %{ada: ada} do
+      at = in_days(10)
+      holding(DateTime.add(at, 30 * @day), :keeps)
+
+      nodes =
+        for _device <- 1..2 do
+          device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend).node_id
+        end
+
+      {_results, log} = with_log(fn -> Enum.map(nodes, &DeviceExpiry.deliver/1) end)
+
+      for node <- nodes do
+        assert log =~ ~s(ALARM device_expiry_not_shortened [node_id: "#{node}"])
+      end
+    end
+
+    test "that a login renewed past meanwhile is left alone", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+      node = laptop.node_id
+      newer = in_days(180)
+
+      # The claim holds a later time than the one sent, and a login gives the
+      # device that time or a later one while the answer is on its way.
+      ControlStub.answer_with(fn _call ->
+        Repo.update_all(from(d in Device, where: d.node_id == ^node),
+          set: [sign_in_expires_at: newer]
+        )
+
+        {200, %{id: node, claim_expires_at: DateTime.to_iso8601(in_days(40))}}
+      end)
+
+      {result, log} = with_log(fn -> DeviceExpiry.deliver(node) end)
+      assert result == :ok
+      assert [{^node, %{body: body}}] = expiry_calls()
+      refute Map.has_key?(body, "shorten")
+      assert log == ""
+
+      assert %Device{
+               sign_in_expires_at: ^newer,
+               sign_in_expiry_send: :extend,
+               sign_in_shorten_refused_at: nil
+             } = row(laptop)
     end
   end
 

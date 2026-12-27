@@ -95,7 +95,7 @@ Optional settings:
 | `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
-| `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. See [below](#when-a-devices-sign-in-lapses) |
+| `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. Lowering it does not shorten a sign-in already given: a device keeps the later time it has until that is nearer than the new period, and there is no command yet to cut every device down. See [below](#when-a-devices-sign-in-lapses) |
 | `POOL_SIZE` | 10 | Database connections |
 | `ECTO_IPV6` | false | Reach the database over IPv6 |
 
@@ -116,6 +116,7 @@ Optional settings:
 |---|---|
 | `control_paused` | Nothing is sent to the control API. See below |
 | `device_expiry_undelivered` | The control API has not confirmed when some devices' sign-in lapses: `failed` were tried this minute and not confirmed, `waiting` are still to confirm, `lapsed` of those have lapsed here and are still in their networks there. See [When a device's sign-in lapses](#when-a-devices-sign-in-lapses) |
+| `device_expiry_not_shortened` | The control API holds a later expiry for the device `node_id` than this service does, and did not bring it down when asked: it kept the later time, refused, or did not answer. Nothing this service does leaves it so, so something else moved the claim. The device's token is refused here at the time kept here, and it stays in its networks there until the later one. It sounds once for a device, and again only after the control API has confirmed that device's expiry since. It is asked again each minute meanwhile. See [Telling the control API](#telling-the-control-api) |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
 | `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it |
@@ -149,15 +150,24 @@ addresses, and what it shared. The login's token replaces the one the device
 had, as it always has. A login needs no token, so a lapsed device can always
 make one. A token that is bound to no device does not lapse.
 
-A token still ends by itself after 90 days unused, as it did before
-(`SixnetAccounts.Cli.Tokens`), and only the `6net` account commands use it:
-a device that is joined and running uses none. So a device left running, with
-no `6net` command run on it for 90 days, stays in its networks until its
-sign-in lapses, while its token has ended: every account command answers 401
-`unauthorized`, and says to run `6net login`. That includes `6net logout`. The
-exception above is for a token that is otherwise live; an ended token is
-nobody's credentials, lapsed device or not. `6net login` gives the device a
-new token and the full period again.
+A login never moves the time earlier. Where the period has been lowered since
+the device last signed in, and the time it has is later than a full period
+from now, the login leaves that time as it is and tells the control API
+nothing. The device is given the shorter period at the first login at which
+that is the later time.
+
+The device's token has that one deadline too. A token bound to a device its
+account has does not end by going unused (`SixnetAccounts.Cli.Tokens`), so a
+device left running, with no `6net` command run on it for months, can still
+run them, `6net logout` among them, until its sign-in lapses. The token is
+ended by a login on the device, by the device's removal, and with its
+account.
+
+A token bound to a node its account has no device for still ends after 90
+days unused: the device was removed where its tokens were not ended, has
+become another account's, or has not been seen yet. Such a token has no
+sign-in to go by. Once ended it is nobody's credentials, and every account
+command answers 401 `unauthorized`, `6net logout` too, lapsed device or not.
 
 The time is kept here, on the device's row, and is in force here at once. The
 home page and `GET /cli/v1/devices` say when each device's sign-in lapses, or
@@ -168,12 +178,22 @@ that it has.
 What is sent is the instant itself, never a length of time, so one that
 arrives late lapses the claim when it was always going to, and one that has
 already passed lapses it at once. It is sent at the login and then every
-minute until the control API **answers with a time at or after it**. Any
-other answer, or none, leaves it to be sent again: an answer of no expiry is
-not a confirmation. A renewal only ever moves a claim's expiry later, so one
+minute until the control API **answers with that time**. Any other answer,
+or none, leaves it to be sent again: an answer of no expiry is not a
+confirmation. A renewal only ever moves a claim's expiry later, so one
 that arrives late or twice changes nothing. A first expiry, for a device that
 has never had one confirmed, is sent to take effect only if the claim has
 none, so it cannot replace a renewal made since.
+
+An answer with a later time means something other than this service moved
+the claim, since a login here never moves a time earlier. The claim is then
+brought down to the time kept here: the same call with `shorten`, logged with
+the device's node id. If the control API keeps the later time, refuses or
+does not answer, `ALARM device_expiry_not_shortened` is logged with the node
+id, once for that device (`devices.sign_in_shorten_refused_at`), until the
+control API has confirmed its expiry. This is looked for only when there is a
+time to send, which is at a login that moves the time and for a first expiry:
+a claim moved later between two logins is not found until then.
 
 One delivery is two calls at most. A call that got no answer is made again
 under the same idempotency key, so the control API knows it for the same
