@@ -10,10 +10,15 @@ defmodule SixnetAccounts.Control.Client do
   Before each call `SixnetAccounts.Control.State` says whether one may be made
   at all, so nothing is sent while the service is paused or with a credential
   that names another tenant.
+
+  One request is not a call of this service's, and none of that holds for it:
+  a node's own withdrawal, passed on as it came (`withdraw_node/2`).
   """
 
   alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.State
+
+  require Logger
 
   @type call :: %{
           required(:method) => :get | :put | :post | :delete,
@@ -73,6 +78,76 @@ defmodule SixnetAccounts.Control.Client do
       Ecto.UUID.cast(id)
     else
       _malformed -> :error
+    end
+  end
+
+  # A device waits five seconds for the answer to its withdrawal. Ours is
+  # given up before that, so the device hears from us that there was none.
+  @withdrawal_ms 4_000
+  # Every answer the control plane gives to a withdrawal is a line of JSON.
+  @withdrawal_answer_bytes 4_096
+
+  @doc """
+  Passes a node's own withdrawal on to the control plane, at the route a node
+  would call itself, and returns the status, the body and the content type it
+  answered with, as they came.
+
+  This is not a call of ours. It is sent without this service's credential and
+  outside `/api/v1`, it is not held back while the service is paused, and
+  nothing here changes because of it: the node proves itself to the control
+  plane with its own credential, which this service has no way to check. The
+  credential is given to nothing but the request.
+
+  `{:error, :no_answer}` is anything that is not an answer to the node: no
+  reply within four seconds, a failed connection, a redirect, which is not
+  followed, or a body longer than any answer is.
+  """
+  @spec withdraw_node(String.t(), String.t()) ::
+          {:ok, {status :: 200..599, body :: binary(), content_type :: String.t()}}
+          | {:error, :no_answer}
+  def withdraw_node(node_id, credential) when is_binary(node_id) and is_binary(credential) do
+    config = config()
+
+    options =
+      [
+        method: :post,
+        url: String.trim_trailing(config[:base_url], "/") <> "/overlay/self/revoke",
+        headers: [{"accept", "application/json"}],
+        json: %{node_id: node_id, credential: credential},
+        retry: false,
+        redirect: false,
+        decode_body: false,
+        receive_timeout: @withdrawal_ms,
+        connect_options: [timeout: @withdrawal_ms]
+      ] ++ if(plug = config[:plug], do: [plug: plug], else: [])
+
+    # Whatever goes wrong in the request is caught where it happens and
+    # reduced to its name. A failure reported with what it was given would
+    # put the node's credential in a log.
+    task =
+      Task.async(fn ->
+        try do
+          Req.request(options)
+        rescue
+          error -> {:raised, error.__struct__}
+        catch
+          kind, _reason -> {:raised, kind}
+        end
+      end)
+
+    case Task.yield(task, @withdrawal_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, %Req.Response{status: status, body: body} = response}}
+      when (status in 200..299 or status in 400..599) and is_binary(body) and
+             byte_size(body) <= @withdrawal_answer_bytes ->
+        type = response |> Req.Response.get_header("content-type") |> List.first()
+        {:ok, {status, body, type || "application/json"}}
+
+      {:ok, {:raised, what}} ->
+        Logger.warning("a node's withdrawal could not be passed on: #{inspect(what)}")
+        {:error, :no_answer}
+
+      _no_answer ->
+        {:error, :no_answer}
     end
   end
 

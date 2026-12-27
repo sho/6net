@@ -18,8 +18,10 @@ syntax: see [`docs/policy.md`](../docs/policy.md). As of 2026-12-28 the
 service is deployed, and answers at <https://login.6net.io>.
 
 It is an application of its own. It shares no code and no database with
-`control/`, and reaches it only over `/api/v1`, as one tenant. A test
-(`test/architecture/boundary_test.exs`) fails if that changes.
+`control/`, and reaches it only over `/api/v1`, as one tenant. The one
+exception is [a device's own leaving](#a-device-that-leaves), which it passes
+on as it came. A test (`test/architecture/boundary_test.exs`) fails if any of
+that changes.
 
 ## Development
 
@@ -125,6 +127,50 @@ Optional settings:
 `removal_late` also covers an account that is being deleted: its person is
 removed from the control API last, once every organisation it was in has
 taken its leaving, and its page names those still to finish.
+
+## A device that leaves
+
+`6net leave` asks the origin a device holds to revoke it, with the node's id
+and the node's own credential, at `POST /overlay/self/revoke`. A device that
+joined with `6net login` holds this service's address, because that is where
+its tenant's people sign in (`control/README.md`, "The origin a device
+holds"). So this service serves that route, and passes the request on to the
+control plane's route of the same name at `CONTROL_URL`.
+
+- **What comes back is the control plane's answer**, its status and body
+  unchanged: `200 {"status":"revoked"}`, also for a device that was revoked
+  already, such as one removed on the home page; `401` for a credential that
+  is not that node's. The device removes its identity only on the first.
+- **When the control plane does not answer** within four seconds, or answers
+  with a redirect, which is not followed, this service answers `503
+  revocation_unavailable`. The device removes nothing, and `leave` can be run
+  again.
+- **It is the node's request, not this service's.** It is sent without
+  `CONTROL_CREDENTIAL`, it is passed on while the service is paused, and it
+  writes nothing here. The device goes from its owner's home page and from
+  `6net devices` when the control API's events say so, as after any other
+  change. The login the device had is not ended by this, here or on the
+  device: `6net logout` ends it, before `leave` or after.
+- **Nobody is signed in, and nothing is checked here.** This service cannot
+  check a node credential: only the control plane holds what it is checked
+  against. A node of another tenant that calls this route gains nothing it
+  would not have by calling the control plane itself, so there is no check of
+  whose the node is, and one added here would be a check of a node id, which
+  is not a secret.
+- **The credential is not kept.** It is in no log: the route logs nothing,
+  the parameter is filtered, and a failed request is logged by its kind
+  alone.
+- **One caller is passed on ten times in ten minutes**, then answered `429`
+  with `Retry-After`. The control plane counts these by the address they come
+  from, thirty a minute, and every one passed on comes from this service's
+  address. So all the devices leaving through this service share that
+  thirty, and more than that in a minute are answered `429` by the control
+  plane and can leave a minute later. `TRUSTED_PROXY` must be set for callers
+  to be told apart.
+
+`6net logout` is the other way a signed-in device goes, and is this service's
+own: it takes the device out of the account with the CLI token
+(`DELETE /cli/v1/device`), and leaves it on 6net for anybody else who has it.
 
 ## When a device's sign-in lapses
 
