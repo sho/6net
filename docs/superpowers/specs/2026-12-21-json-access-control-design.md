@@ -20,7 +20,9 @@ gateway connectivity, egress relays, or explicit `reach_grants`.
 **In scope (Phase 1 — Core L3/L4 HuJSON ACLs):**
 - One versioned HuJSON policy document per `Network` (organisation), stored and
   audited in `control/` via a `Sixnet.Ledger` event stream.
-- Tailscale-compatible top-level blocks: `groups`, `hosts`, `acls`, and `tests`.
+- Top-level blocks from a subset of Tailscale's policy syntax (what is
+  accepted today is in [`docs/policy.md`](../../policy.md)): `groups`,
+  `hosts`, `acls`, and `tests`.
 - Selectors: `*`, `autogroup:member`, `autogroup:self`, `group:<name>`,
   `host:<name>` (plus org `dns_label` aliases), user identifiers, and IPv6
   addresses/CIDRs inside the network's `/64`.

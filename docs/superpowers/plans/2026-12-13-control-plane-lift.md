@@ -3,6 +3,11 @@
 Plan for step 2 of [the drivable 6net design](../specs/2026-12-11-drivable-6net-design.md).
 Written 2026-12-13. Phase A is under way; see "Progress" at the end.
 
+2026-12-28: this plan is kept as it was written. Since then the service has
+been deployed to staging and to production, and Gentility's network runs on it
+in production. Read what follows as the plan and its progress to
+2026-12-15, not as the present.
+
 ## What is being moved
 
 Measured from gentility's code on 2026-12-13:
@@ -282,6 +287,10 @@ Work for phase C, found while cutting:
   timeline and the change stream, whose counters and actors are not one
   tenant's. Reach without an expiry cannot be granted over HTTP, so operator
   reach still has no call. Events are kept for good; nothing prunes them yet.
+- 2026-12-28: the service runs in staging and in production, and Gentility's
+  network runs on it in production (phase D). The import and its check are in
+  [`docs/phase-d-cutover.md`](../../phase-d-cutover.md). The calls are listed
+  in `control/README.md`, operator reach among them.
 
 ## Known gaps after the copy
 

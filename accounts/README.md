@@ -11,7 +11,10 @@ members, owners and invitations, deleting an account, the delivery of commands
 to the control API, and the reader of its events. And the command line's side:
 `6net login` (OAuth device authorisation, approved at `/device`), CLI tokens,
 enrolling a device, and the device list with "Remove device" on the home page.
-Sharing a port comes after it. It has not been deployed.
+Sharing a port (`6net share`) is here too, and so is an organisation's access
+policy with its tags and links, written in a subset of Tailscale's policy
+syntax: see [`docs/policy.md`](../docs/policy.md). As of 2026-12-28 the
+service is deployed, and answers at <https://login.6net.io>.
 
 It is an application of its own. It shares no code and no database with
 `control/`, and reaches it only over `/api/v1`, as one tenant. A test
@@ -177,4 +180,6 @@ and reconcile.
 
 ## Licence
 
-As the rest of this repository: see [`LICENSE`](../LICENSE).
+MIT, as the rest of this repository: see [`LICENSE`](../LICENSE). The forks
+6net is built on keep their own: see
+[the licences](../README.md#licences).

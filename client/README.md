@@ -49,6 +49,10 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
 - `6net logout` confirms device removal (`DELETE /cli/v1/device`) or token
   revocation (`DELETE /cli/v1/token`) with the accounts service before deleting
   local credentials and node state.
+- `6net policy`, `6net tag` and `6net link` read and change an organisation's
+  access policy, the tags on its devices and its links to other organisations.
+  The policy language is a subset of Tailscale's policy syntax:
+  see [`docs/policy.md`](../docs/policy.md).
 
 ## Join and reconnect
 
@@ -264,3 +268,14 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 
 Platform gateways should run the standalone `6net-gateway` binary / image
 (`cmd/6net-gateway`) rather than embedding a gateway subcommand.
+
+## Licence
+
+The source in this directory is MIT: see [`LICENSE`](../LICENSE). A binary
+built from it is not MIT alone. `go.mod` replaces `tailscale.com` with
+genscale, a fork of Tailscale that keeps its BSD-3-Clause licence, and that
+code is compiled into `6net`, into `6net-gateway` and into any program that
+embeds the library. So a built binary carries both licences, and a copy of it
+must come with the fork's copyright notice and licence text
+([genscale's `LICENSE`](https://github.com/gentility-ai/genscale/blob/main/LICENSE)).
+The other Go dependencies keep their own licences.
