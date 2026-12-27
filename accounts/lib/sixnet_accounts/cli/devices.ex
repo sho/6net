@@ -71,6 +71,7 @@ defmodule SixnetAccounts.Cli.Devices do
           sign_in_expires_at: DateTime.t() | nil,
           expired: boolean(),
           removing: boolean(),
+          needs_attention: boolean(),
           last_seen_at: String.t() | nil,
           shares: [SixnetAccounts.Cli.Shares.live()],
           addresses: [
@@ -84,6 +85,10 @@ defmodule SixnetAccounts.Cli.Devices do
   and the ports each shares. `live: false` leaves out the calls that ask.
   `sign_in_expires_at` is when its sign-in lapses, and `expired` whether it
   has (`SixnetAccounts.Cli.DeviceExpiry`).
+
+  `needs_attention` is a device that was to be removed and could not be
+  (`SixnetAccounts.Orgs.Device`): it is still on 6net, and an operator has
+  been told.
   """
   @spec list(Account.t(), keyword()) :: [listed()]
   def list(%Account{id: id} = account, opts \\ []) do
@@ -123,13 +128,16 @@ defmodule SixnetAccounts.Cli.Devices do
     now = DateTime.utc_now()
 
     for device <- devices do
+      removing = removing?(removing, device)
+
       %{
         node_id: device.node_id,
         name: device.name,
         first_seen_at: device.first_seen_at,
         sign_in_expires_at: device.sign_in_expires_at,
         expired: DeviceExpiry.lapsed?(device.sign_in_expires_at, now),
-        removing: removing?(removing, device),
+        removing: removing,
+        needs_attention: not removing and not is_nil(device.removal_refused_at),
         last_seen_at: seen[device.node_id],
         shares: Map.get(shares, device.node_id, []),
         addresses: Map.get(addresses, device.node_id, [])
@@ -413,8 +421,9 @@ defmodule SixnetAccounts.Cli.Devices do
   Removes the token's own device, and ends the token: `6net logout`. A token
   bound to no device is only ended.
 
-  The device's row is read under a lock, and it is removed, its shares
-  withdrawn and its other tokens ended only if this account is its owner. A
+  The device's row is read under a lock, taken after the account's row and
+  its personal organisation's, and it is removed, its shares withdrawn and
+  its other tokens ended only if this account is its owner. A
   token still bound to a node that is another account's now lets go of what
   this account has on it, which is nothing unless the control API says
   otherwise, and ends itself.
@@ -431,6 +440,12 @@ defmodule SixnetAccounts.Cli.Devices do
             {:ok, nil}
 
           node_id ->
+            # The organisation before the device's row, as a lane's worker
+            # and the events reader take them. The removal is written in
+            # this organisation's lane whoever the row's owner turns out
+            # to be.
+            Orgs.lock(Orgs.personal(account).id)
+
             case Repo.one(from(d in Device, where: d.node_id == ^node_id, lock: "FOR UPDATE")) do
               %Device{account_id: owner} when owner != account_id ->
                 let_go(account, token, node_id)

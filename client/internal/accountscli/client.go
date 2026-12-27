@@ -699,6 +699,10 @@ type Device struct {
 	Removing    bool            `json:"removing"`
 	Addresses   []DeviceAddress `json:"addresses"`
 	Shares      []DeviceShare   `json:"shares,omitempty"`
+
+	// NeedsAttention is a device 6net tried to remove and could not. It is
+	// still on 6net. An accounts service from before it said so leaves it false.
+	NeedsAttention bool `json:"needs_attention"`
 }
 
 // Devices calls GET /cli/v1/devices.

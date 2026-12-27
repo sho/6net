@@ -83,6 +83,7 @@ defmodule SixnetAccountsWeb.CliController do
             sign_in_expires_at: device.sign_in_expires_at,
             expired: device.expired,
             removing: device.removing,
+            needs_attention: device.needs_attention,
             shares: device.shares,
             addresses:
               for address <- device.addresses do

@@ -702,4 +702,96 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert %Device{sign_in_expires_at: ^renewed} = Repo.get!(Device, id)
     end
   end
+
+  describe "a device in another organisation before it is in its owner's own" do
+    setup %{ada: ada} do
+      ControlStub.answer_with(fn _call -> :ok end)
+      personal = request_network!(ada)
+      assert Lanes.deliver(personal.id) == :done
+      {:ok, acme} = SixnetAccounts.Orgs.create(ada, "Acme")
+      assert Lanes.deliver(acme.id) == :done
+      ControlStub.full_calls()
+      %{personal: Repo.reload!(personal), acme: Repo.reload!(acme)}
+    end
+
+    test "has, seen there first, the expiry the control API gave it as it joined", %{
+      ada: ada,
+      acme: acme
+    } do
+      id = UUIDv7.generate()
+      at = DateTime.add(DateTime.utc_now(), @period)
+      listed = %{"claim_expires_at" => DateTime.to_iso8601(at), "claim_lapsed" => false}
+      seen!(acme, ControlStub.node(id, ada.id, "fd06:1::1", listed))
+
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = Repo.get!(Device, id)
+    end
+
+    # A hold is set against her own rows as well as her own network's list
+    # (`elsewhere` in `SixnetAccounts.Control.Events`), and such a row has no
+    # expiry of the claim's with it: that comes from reading the node where it
+    # has an address. Read there, this one is a claim made since the row was
+    # written, so the row is written again as that claim.
+    for {given, what} <- [
+          {true, "the expiry the control API gives that claim"},
+          {false, "the full period, to be sent, where the control API gives none"}
+        ] do
+      test "found only there by a hold, and a new claim by then, has #{what}", %{
+        ada: ada,
+        personal: personal,
+        acme: acme
+      } do
+        now = DateTime.utc_now()
+        id = ControlStub.node_id_at(DateTime.add(now, -20))
+
+        # The row is of an earlier claim of hers, whose sign-in had lapsed.
+        device!(ada,
+          node_id: id,
+          enrollment_id: UUIDv7.generate(),
+          registered_at: DateTime.add(now, -30),
+          sign_in_expires_at: DateTime.add(now, -5 * @day),
+          sign_in_expiry_send: :extend
+        )
+
+        Repo.insert!(%SixnetAccounts.Orgs.DeviceAddress{
+          node_id: id,
+          org_id: acme.id,
+          address: "fd06:1::1"
+        })
+
+        ada
+        |> Ecto.Changeset.change(
+          enrolment_hold_from: DateTime.add(now, -120),
+          enrolment_hold_until: DateTime.add(now, 480),
+          enrolment_hold_assessed_at: nil
+        )
+        |> Repo.update!()
+
+        at = DateTime.add(now, @period)
+        expiry = if unquote(given), do: DateTime.to_iso8601(at)
+        found = %{"claim_expires_at" => expiry, "claim_lapsed" => false}
+        node = ControlStub.node(id, ada.id, "fd06:1::1", found)
+        own = "/networks/#{personal.id}/nodes"
+        there = "/networks/#{acme.id}/nodes/#{id}"
+
+        ControlStub.answer_with(fn
+          %{method: "GET", path: "/events"} -> {200, %{events: [], cursor: 0}}
+          %{method: "GET", path: ^own} -> {200, %{nodes: []}}
+          %{method: "GET", path: ^there} -> {200, node}
+        end)
+
+        assert Events.poll(wait: 0) == :ok
+        assert Repo.reload!(ada).enrolment_hold_assessed_at
+
+        device = Repo.get!(Device, id)
+        assert device.enrollment_id == ControlStub.claim_of(id)
+
+        if unquote(given) do
+          assert {device.sign_in_expires_at, device.sign_in_expiry_send} == {at, nil}
+        else
+          assert device.sign_in_expiry_send == :set
+          assert_in_delta from_now(device.sign_in_expires_at), @period, 60
+        end
+      end
+    end
+  end
 end

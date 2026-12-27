@@ -707,7 +707,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert {200, %{"node_id" => ^laptop}} =
              cli(ctx, laptop_token, :put, "/device", json: %{node_id: laptop})
 
-    assert beta.prefix < acme.prefix and acme.prefix < personal.prefix
+    assert net80(beta.prefix) < net80(acme.prefix) and net80(acme.prefix) < net80(personal.prefix)
 
     assert networks |> Enum.map(& &1["id"]) |> Enum.sort() == Enum.sort([personal.id, acme.id])
     assert Enum.all?(networks, &(&1["pending"] == false))

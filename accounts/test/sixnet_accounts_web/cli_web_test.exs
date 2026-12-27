@@ -368,6 +368,26 @@ defmodule SixnetAccountsWeb.CliWebTest do
       refute Repo.reload!(bobs).removed_at
     end
 
+    test "a device that could not be removed is shown as needing attention, in both" do
+      {conn, ada} = signed_in()
+      {text, _token} = cli_login!(ada)
+      device!(ada, name: "laptop.ada")
+      stuck = device!(ada, name: "phone.ada", removal_refused_at: DateTime.utc_now())
+
+      home = conn |> get("/") |> html_response(200)
+      assert home =~ "needs attention"
+      assert home =~ "We tried to remove this device and could not"
+      assert length(String.split(home, "needs attention")) == 2
+
+      assert %{"devices" => devices} =
+               text |> cli() |> get("/cli/v1/devices") |> json_response(200)
+
+      assert for(device <- devices, device["needs_attention"], do: device["node_id"]) ==
+               [stuck.node_id]
+
+      assert Enum.all?(devices, &is_boolean(&1["needs_attention"]))
+    end
+
     test "the account page lists CLI logins, and ends one" do
       {conn, ada} = signed_in()
       {text, token} = cli_login!(ada, %{"device_label" => "work-laptop"})
