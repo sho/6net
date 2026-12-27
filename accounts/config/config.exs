@@ -26,6 +26,7 @@ config :phoenix, :filter_parameters, [
   "secret",
   "device_code",
   "preauth_key",
+  "credential",
   "nonce",
   "code",
   "state",
