@@ -1,9 +1,10 @@
 # The whole stack, on one machine
 
 `stack/run` builds every part of 6net, starts them together on this machine,
-sends traffic between devices through them, and stops them again. It answers
-two questions that nothing else here does: which revisions of the four
-repositories work together, and whether a change to one of them still does.
+signs people in, sends traffic between their devices, and stops everything
+again. It answers two questions that nothing else here does: which revisions
+of the four repositories work together, and whether a change to one of them
+still does.
 
     stack/run
 
@@ -11,13 +12,16 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about six.
+and the relay and takes some minutes. Later runs take about nine minutes on a
+Mac: about six for scenarios a to f (`--no-accounts`) and about five for g to
+j (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
-[`scenarios.sh`](scenarios.sh) as expected to fail (none is now), then a
-`SEEN` line for anything it met that is [wrong](#what-it-found) but fails no
-scenario. It exits 0 only if nothing failed.
+[`scenarios.sh`](scenarios.sh) as expected to fail because the product is
+[wrong](#what-it-found) (scenario j is now). It exits 0 only if nothing
+failed, and an `XFAIL` scenario that passes is a failure: its mark is removed
+with the fix.
 
 ## What is in the stack
 
@@ -32,10 +36,50 @@ told to.
 | Relay | [`stack.lock`](stack.lock) | The `derpex` release in its baseline profile, unmodified |
 | Gateway | `client/` in this checkout | `6net-gateway`, joined the way `control/README.md` says, by `Sixnet.Release.bootstrap_gateway` |
 | Devices | `client/` in this checkout | [The probe](#the-probe), in userspace mode, each with its own state directory |
+| Accounts | `accounts/` in this checkout | The production release, with `bin/migrate` and `bin/server`, and a database of its own on the same PostgreSQL |
+| Mail | [`mail/main.go`](mail/main.go) | A server that keeps what the accounts service sends: [signing in](#signing-in) |
 
-The control plane is driven as a tenant drives it: a tenant made with
-`Sixnet.Release.create_tenant`, then `/api/v1` with its credential for
-networks, people, enrolments, services, paths and policies.
+The control plane has two tenants, each made with
+`Sixnet.Release.create_tenant`:
+
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f drive
+  `/api/v1` with it for networks, people, enrolments, services, paths and
+  policies, and its devices join with an enrolment file. Its devices hold the
+  control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
+  set to.
+- **The accounts tenant** is the accounts service, which is given the second
+  credential as its `CONTROL_CREDENTIAL`. The tenant's `login_origin` is the
+  accounts service's address. Scenarios g to j never use that credential to
+  change anything: a person signs in, and their devices join with
+  `6net login`.
+
+The accounts service and the mail server are built and started only when a
+scenario from g to j is to run.
+
+## Signing in
+
+A person here is a cookie jar and `curl`, and signs in the way a person does:
+they ask for a link at `/login`, the accounts service mails it, and they use
+it. `6net login` is the command itself, run with `--no-browser`: it prints a
+code, and the person enters it at `/device` and approves, each a form sent
+with the page's own token.
+
+The accounts service sends mail only over TLS, to a server whose certificate
+it can verify, and has no setting to do otherwise. So the mail server makes a
+certificate authority for the run, and the accounts service is started with
+`ERL_FLAGS=-public_key cacerts_path ...`, which names that authority's
+certificate as the only one this one process trusts. It is Erlang's own
+setting. No trust store of the machine is touched, and nothing in `accounts/`
+is changed or configured in a way a deployment could not be.
+
+Two things are not as a person would do them:
+
+- **The link in the mail is not opened as it stands.** The accounts service
+  writes every link as `https://PHX_HOST` on port 443, whatever port it
+  listens on. The harness takes the token from the link and sends it to
+  `/login/email`, the form the link's page sends it to.
+- **No page's JavaScript runs.** The link's page reads the token from the
+  link with a script, and the harness does that part itself.
 
 ## What it proves
 
@@ -50,6 +94,24 @@ to another, and on the control plane's own view only where that is the point.
 | d | An organisation with an [access policy](../docs/policy.md). With no service and no path, the rule's port answers, another port does not, and the destination cannot open a connection back. The device's World is version 2 while the policy is there. Clearing the policy closes the port |
 | e | A pair forced through the relay. Both are started with `TS_DEBUG_ALWAYS_USE_DERP=1`, which stops the engine sending to a peer's own endpoint. The request is answered, and each reports its path to the other as the relay |
 | f | Organisations made one straight after another. A device joins each of the first two within seconds of being enrolled. Then organisations are made until the gateway says it is making one wait for its certificate: a device enrolled into that one waits for it, and joins without its daemon stopping. This scenario runs first |
+| g | A person signs in with a mailed link. `6net login` on two devices, each approved in the person's browser, joins them to the person's own organisation, and each daemon comes up live on the identity the command left. Nothing is reachable between them. After `6net share` on one, that port answers the other and another port does not. `6net unshare` closes it |
+| h | A device of each tenant. The scripted tenant's device reaches its own peer. The control plane tells each tenant that the other's device does not exist, and refuses the scripted tenant a path from it. Neither device reaches the other, on a port each has shared with its own |
+| i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live |
+| j | A device that joined with `6net login` leaves. **Expected to fail**: see [what it found](#what-it-found) |
+
+Scenario c ends with a device of the scripted tenant leaving, which works.
+
+### Planned
+
+These wait for a pull request, and are not built: the branches are still
+changing. The two tenants, a person's browser and `6net login` are what they
+need, and are here.
+
+| Scenario | Waits for |
+|---|---|
+| Attach in both orders: a device that joined through one tenant is added to an organisation of the other, first a scripted device to the accounts tenant and then the reverse. It holds an address in each and reaches a peer in each. Then each tenant removes it in turn, and the other's address and traffic stay | #82 (#75 has merged) |
+| A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it | #79, #81, #84 |
+| The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | #80 |
 
 Without the relay two devices on one machine still connect, directly: scenario
 a reports its path as `direct`. The relay is there because a relayed path is
@@ -70,11 +132,16 @@ ten without.
   `TS_DEBUG_USE_DERP_HTTP=1`.
 - **No relay admission.** The relay runs its baseline profile. The control
   plane's calls for a relay (`authorize`, revocations, metrics) are not made.
-- **No sign-in service.** `accounts/` is not started, so `6net login`,
-  `share`, `policy` and the rest of the account commands are not run. The
-  control API they end at is.
-- **One tenant.** A device shared by two tenants (`/overlay/enroll/attach`) is
-  not covered.
+- **Little of the accounts service.** One way of signing in, a person's own
+  organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
+  removing a device. Not GitHub or passkeys, invitations, shared
+  organisations, `6net policy`, `tag` or `link`, or closing an account.
+- **No `6net leave` or `6net logout` command.** Both uninstall the machine's
+  own 6net service, whichever state directory they are given, and the machine
+  a stack runs on may be a 6net device. The probe calls what `6net leave`
+  calls after that step. `6net logout` is not run at all.
+- **No device in two tenants.** A device shared by two tenants
+  (`/overlay/enroll/attach`) is [planned](#planned).
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
 
 ## The probe
@@ -97,22 +164,34 @@ engine `client/go.mod` pins. Nothing in `client/` is changed, and the file is
 in no build but this one. Scenario c also joins and revokes the `6net` command
 itself.
 
+A device of the accounts tenant joins with the `6net login` command, which
+leaves its identity in the state directory and stops. The probe is then
+started on that directory, as `6net serve` would be.
+
+With `--leave` the probe withdraws the device in a state directory and stops:
+`sixnet.Client.Leave`, which is `6net leave` without the step that uninstalls
+the machine's service.
+
 ## Testing another revision
 
     stack/run --client-ref REF      # client/ as it is at REF in this repository
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
+    stack/run --no-accounts         # a to f: no accounts service is built or started
+    stack/run --accounts            # g to j: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
 `--client-ref` is for a change to the client or its engine: a branch that
 moves the `replace` in `client/go.mod` is built with the engine it names, and
 tested against the locked head. The gateway is built from the same ref. The
-control plane is always this checkout's.
+control plane and the accounts service are always this checkout's.
 
 In CI, [`.github/workflows/stack.yml`](../.github/workflows/stack.yml) runs it
-on each pull request that touches `client/`, `control/` or `stack/`, and by
-hand, where a head revision can be given.
+on each pull request that touches `client/`, `control/`, `accounts/` or
+`stack/`, and by hand, where a head revision can be given. It runs as two jobs
+side by side, `--no-accounts` and `--accounts`, each with a PostgreSQL of its
+own.
 
 ## Bumping the lock
 
@@ -133,23 +212,46 @@ every process of the run has been stopped. If a scenario fails, the last lines
 of each log are printed first, with the run's own secrets taken out.
 
 What is kept is the build cache, `stack/.cache`: the head's and the relay's
-source and builds, one for each revision, and the control plane's compiled
-dependencies. Remove it with `rm -rf stack/.cache`. The Go and Hex caches in
-your home directory are used as any build uses them.
+source and builds, one for each revision, and the control plane's and the
+accounts service's compiled dependencies. Remove it with `rm -rf stack/.cache`.
+The Go and Hex caches in your home directory are used as any build uses them.
 
-While it runs, the control plane's main listener and the relay accept
-connections on every interface, because that is how each release binds. Both
-are behind secrets made for the run. The ports are nine in a row between 20000
-and 29000, chosen where nothing is listening.
+With `STACK_DATABASE_URL`, the accounts service's database is
+`sixnet_stack_accounts` on the same server, made if it is not there, or the one
+named in `STACK_ACCOUNTS_DATABASE_URL`. Both databases must be empty at the
+start: the accounts service stops talking to a control plane that is not the
+one it began with.
+
+While it runs, the control plane's main listener, the accounts service and the
+relay accept connections on every interface, because that is how each release
+binds. The control plane and the relay are
+behind secrets made for the run. The accounts service is a sign-in page: it
+will mail a link to anyone who asks, and the mail goes nowhere but the run's
+directory. The mail server listens on this machine only. The ports are eleven
+in a row between 20000 and 29000, chosen where nothing is listening.
 
 ## What it found
 
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
 
-**A device refuses its config unless the control plane's `LOGIN_ORIGIN` is the
-origin it joined with.** `6net join --origin` stores the origin, the config
-document carries `LOGIN_ORIGIN`, and the client refuses a document whose
-origin differs from the stored one. The stack sets `LOGIN_ORIGIN` to the
-control plane's own address, which is what `client/README.md` says to pass to
-`--origin`.
+**A device that joined with `6net login` cannot leave** (scenario j). `6net
+leave` asks the origin the device holds to revoke it, at
+`/overlay/self/revoke`. A device that joined with `6net login` holds its
+tenant's sign-in address, which is the accounts service, and the accounts
+service has no such route: it answers 404. The command says "the control
+service did not confirm that this machine left the network ... Check the
+connection and run leave again", and removes nothing. It is the same whether
+the device is live or was removed on the home page, and `client/README.md` and
+the daemon's last line both tell a revoked device to run `leave`. A device of
+the scripted tenant, whose origin is the control plane, leaves (scenario c).
+Whether the production sign-in address passes that path on to the control
+plane cannot be seen from here; nothing in `accounts/` or its README does.
+
+**`6net leave` and `6net logout` uninstall the machine's 6net service
+whichever state directory they are given.** Read in the code, and for that
+reason not run: `leave` uninstalls an installed service before it looks at the
+state directory (`client/cmd/6net/main.go`), and `logout` after the accounts
+service confirms (`client/cmd/6net/account.go`). A second identity kept in
+another directory, as every device of a stack is, cannot be withdrawn with
+the command on a machine that is itself a 6net device.
