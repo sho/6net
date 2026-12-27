@@ -94,7 +94,7 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
 
       assert certificate_pem =~ "BEGIN CERTIFICATE"
       assert private_key_pem =~ "BEGIN EC PRIVATE KEY"
-      assert ca_pem == CA.root_pem()
+      assert ca_pem == CA.trust_pem()
       assert {:ok, _, _} = DateTime.from_iso8601(not_before)
       assert {:ok, _, _} = DateTime.from_iso8601(not_after)
     end

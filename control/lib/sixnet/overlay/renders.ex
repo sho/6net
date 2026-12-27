@@ -53,6 +53,15 @@ defmodule Sixnet.Overlay.Renders do
       column of that row moving re-renders the tenant's nodes. That is
       accepted. The cheap direction is a render that reports `:unchanged`.
 
+  And one more that no ledger records: **the certificate authority's roots.**
+  Every node's config document carries them, so a root being staged beside
+  another (`overlay_ca_keys.inserted_at`) or retired (`retired_at`) moves
+  every node's document at once. `Sixnet.Overlay.CARotation` queues the fleet
+  in the transaction that changes them, and this is what finds a render that
+  was queued there and came to nothing. An installation's first root is not a
+  signal: a render mints it, and no document is older than it. The table
+  holds a handful of rows.
+
   A node with **no mark at all** is owed one unconditionally. That is the
   ordinary state of a node whose first render has not run yet, and it is also
   what makes the reconciler self-starting on an installation that had no marks
@@ -86,11 +95,25 @@ defmodule Sixnet.Overlay.Renders do
   the cost is bounded at one render per node per minute for five minutes after
   its last event.
 
+  ## A render that is certainly owed comes before one the slack suspects
+
+  A batch is bounded, and the slack makes a node look owed for five minutes
+  after every render that followed a signal. When one signal moves more nodes
+  than a batch holds — a root staged or retired moves every one — the nodes
+  that were rendered in answer to it would fill each batch for those five
+  minutes, and a node whose render was lost would wait behind them.
+
+  So a pass asks twice. First for the nodes owed a render on the raw
+  comparison, with no slack: no mark, or a signal later than the mark. Those
+  are owed whatever the skews are. Then, with whatever room the batch has
+  left, for the nodes only the slack suspects. Each list is in `n.id` order.
+
   ## The shape, and the shape it would take next
 
-  This is one query per pass — a scan of the active nodes with a correlated
-  `EXISTS` per node — bounded by `:reconcile_batch` and ordered by `n.id`, so a
-  pass does a fixed amount of work whatever the fleet has been doing. The
+  This is two queries per pass, the same one at two slacks — a scan of the
+  active nodes with a correlated `EXISTS` per node — each bounded by
+  `:reconcile_batch` and ordered by `n.id`, so a pass does a bounded amount of
+  work whatever the fleet has been doing. The
   ledgers' `inserted_at` indexes
   (`20260829032157_index_overlay_reconcile_scan.exs`) are what keep each arm to
   the tail of its stream.
@@ -184,6 +207,16 @@ defmodule Sixnet.Overlay.Renders do
              AND g.node_id = n.id
              AND g.status = 'active'
           UNION ALL
+          SELECT k.inserted_at
+            FROM overlay_ca_keys k
+           WHERE EXISTS (
+                   SELECT 1 FROM overlay_ca_keys older WHERE older.inserted_at < k.inserted_at
+                 )
+          UNION ALL
+          SELECT k.retired_at
+            FROM overlay_ca_keys k
+           WHERE k.retired_at IS NOT NULL
+          UNION ALL
           SELECT r.expires_at
             FROM reach_grants r
             LEFT JOIN node_services s ON s.id = r.service_id
@@ -205,20 +238,22 @@ defmodule Sixnet.Overlay.Renders do
   """
 
   @doc """
-  Every active node whose newest signal outruns its render watermark, oldest
-  node id first, at most `:limit` of them.
+  The active nodes whose newest signal outruns their render watermark, at most
+  `:limit` of them: first the ones owed a render with no slack at all, oldest
+  node id first, and then, in the room that leaves, the ones owed one only
+  within the slack, oldest node id first.
 
   `:slack_seconds` overrides the configured cushion described in the
   moduledoc, and exists so a test can ask the comparison itself rather than the
   comparison plus a cushion wide enough to swallow the test. `:limit` overrides
   `:reconcile_batch`.
 
-  The order is `n.id` and not "most stale first", deliberately. A UUIDv7 id
-  sorts by the instant the node was enrolled, so a batch is a stable prefix of
-  the fleet rather than a sample that reshuffles every minute: the same nodes
-  are queued until they are rendered, and only then does the pass reach the
-  next ones. A pass ordered by staleness would starve nothing but would make
-  "which nodes is the reconciler working through?" unanswerable.
+  Within each of the two the order is `n.id` and not "most stale first",
+  deliberately. A UUIDv7 id sorts by the instant the node was enrolled, so a
+  batch is a stable prefix of the fleet rather than a sample that reshuffles
+  every minute: the same nodes are queued until they are rendered, and only
+  then does the pass reach the next ones. See "A render that is certainly owed
+  comes before one the slack suspects" for why there are two.
 
   Active nodes only. A revoked node has no document in any tenant and never
   will — its removal reaches the head as a `DELETE`, not as a render — so it is
@@ -229,6 +264,18 @@ defmodule Sixnet.Overlay.Renders do
     slack = Keyword.get(opts, :slack_seconds, slack_seconds())
     limit = Keyword.get(opts, :limit, batch())
 
+    owed = stale(0, limit)
+
+    if slack == 0 or length(owed) >= limit do
+      owed
+    else
+      # The suspected list holds the owed ones too, so asking it for `limit`
+      # leaves enough to fill the room once they are taken out.
+      owed ++ Enum.take(stale(slack, limit) -- owed, limit - length(owed))
+    end
+  end
+
+  defp stale(slack, limit) do
     %Postgrex.Result{rows: rows} =
       Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])
 

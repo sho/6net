@@ -198,6 +198,14 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   # one decision rather than two that can drift.
   @preauth_ttl_seconds 600
 
+  @doc """
+  How long a pre-auth key lives, in seconds. Join material is handed out with
+  the key and is no use after it, so this is also how long material made
+  before a change can still be redeemed.
+  """
+  @spec preauth_ttl_seconds() :: pos_integer()
+  def preauth_ttl_seconds, do: @preauth_ttl_seconds
+
   # A withdrawal is cleanup on somebody's critical path — a caller waiting on a
   # mint, or a sweep with hundreds of rows behind this one — and the key it is
   # withdrawing dies at its own ten-minute expiry regardless. Five seconds, so a

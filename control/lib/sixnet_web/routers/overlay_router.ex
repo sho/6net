@@ -12,7 +12,7 @@ defmodule SixnetWeb.OverlayRouter do
   |---|---|---|
   | `POST /overlay/enroll/exchange` | the nonce | the node's two secrets, once |
   | `POST /overlay/enroll/attach` | the node credential and the nonce | the network joined: a device already on 6net, given to a second tenant |
-  | `GET /overlay/self/config` | the node credential | the config document, long-polled |
+  | `GET /overlay/self/config` | the node credential | the config document, long-polled; `trust` is the roots the node verifies the gateway with, and `trust_from` the revision it installed them from |
   | `POST /overlay/self/presence` | the node credential | 204 |
   | `POST /overlay/self/refusals` | the node credential | 204, refused attempts (≤256 edges, ≤1/min) |
   | `POST /overlay/self/traffic` | the node credential | 200 `{"next_interval_ms"}`, per-peer bytes (≤1024 peers, ≤512 KB decompressed, gzip, ≤1/900 ms) |
@@ -145,7 +145,13 @@ defmodule SixnetWeb.OverlayRouter do
     authenticated(conn, fn conn ->
       node = conn.assigns.overlay_node
 
-      case Overlay.await_node_config(node, since(conn.params), poll_timeout_ms(conn.params)) do
+      case Overlay.await_node_config(
+             node,
+             since(conn.params),
+             poll_timeout_ms(conn.params),
+             conn.params["trust"],
+             conn.params["trust_from"]
+           ) do
         {:ok, document} ->
           json(conn, 200, document)
 
