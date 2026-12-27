@@ -18,6 +18,7 @@ import (
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/serve"
+	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
 	"golang.org/x/sys/unix"
@@ -143,7 +144,16 @@ type Client struct {
 	// Unix socket. Mutually exclusive with Interface; a forwarding node stays
 	// in userspace and advertises no egress relay.
 	Forward ForwardSpec
-	Log     func(string, ...any)
+	// Socks5 is where programs on this machine reach the overlay through a
+	// userspace node: a loopback address and port, or `unix:` and an absolute
+	// socket path. Empty is no proxy. Socks5PasswordFile, if set, holds the
+	// password a client must present. Mutually exclusive with Interface.
+	Socks5, Socks5PasswordFile string
+	// ForwardShares carries each port a userspace node shares to the same
+	// port on this machine. Mutually exclusive with Interface, Forward and
+	// EgressPort.
+	ForwardShares bool
+	Log           func(string, ...any)
 }
 
 func (c Client) store() *state.Store {
@@ -214,6 +224,18 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 	if c.Forward != (ForwardSpec{}) && c.Interface {
 		return exitcodes.Wrap(exitcodes.Usage, errors.New("--forward cannot be used with --interface: a forwarding node stays in userspace"))
 	}
+	proxy, err := socks.Parse(c.Socks5, c.Socks5PasswordFile)
+	if err != nil {
+		return err
+	}
+	if (c.Socks5 != "" || c.ForwardShares) && c.Interface {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New(
+			"--socks5 and --forward-shares are for --userspace: with an interface, programs on this machine use the overlay directly"))
+	}
+	if c.ForwardShares && (c.Forward != (ForwardSpec{}) || c.EgressPort != 0) {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New(
+			"--forward-shares cannot be used on a node that forwards a service or offers an egress relay"))
+	}
 	if c.Interface {
 		if err := (Service{Product: c.Product}).CheckOwner(); err != nil {
 			return err
@@ -246,13 +268,15 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 			}
 		}
 		opts := serve.Options{
-			StateDir:   store.Dir,
-			Hostname:   c.Hostname,
-			Interface:  c.Interface,
-			Product:    c.Product,
-			Lifecycle:  c.Lifecycle,
-			EgressPort: c.EgressPort,
-			Forward:    c.Forward,
+			StateDir:      store.Dir,
+			Hostname:      c.Hostname,
+			Interface:     c.Interface,
+			Product:       c.Product,
+			Lifecycle:     c.Lifecycle,
+			EgressPort:    c.EgressPort,
+			Forward:       c.Forward,
+			Socks5:        proxy,
+			ForwardShares: c.ForwardShares,
 		}
 		return serve.Run(ctx, opts, deps)
 	})

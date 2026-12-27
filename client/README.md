@@ -84,7 +84,11 @@ a root daemon from a binary another account could replace. Pass
 The image runs one node in userspace, as `nobody` (uid and gid 65534), with no
 TUN device and no added capability. As under
 [Join and reconnect](#join-and-reconnect), userspace mode sets up no routes
-for other applications.
+for other applications. [Userspace mode](#userspace-mode) says how a program
+in the same container, or one that shares a unix socket with it, uses the
+device all the same. The image does not turn that on: once the node has
+joined, start the container with the arguments yourself, as
+`serve --userspace --socks5 unix:/var/lib/6net/socks --forward-shares`.
 
 ```sh
 docker run -d --name 6net --restart on-failure:5 \
@@ -550,7 +554,8 @@ Ctrl-C. Resume with `sudo ./6net serve` using the saved key. Keep the source
 file private and remove it after exchange. The client clears its own staged
 copy. For unprivileged userspace operation, set `SIXNET_STATE_DIR` to an
 absolute, dedicated directory and pass `--userspace` to join and serve.
-This mode does not configure routes for other applications.
+This mode does not configure routes for other applications; see
+[Userspace mode](#userspace-mode) for how they use the device then.
 
 For a persistent service, stage before starting the daemon. Use a trusted
 root-owned binary and directories, or specify where install should copy it.
@@ -581,6 +586,65 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
   state directory. The service may already be stopped.
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
+
+### Userspace mode
+
+`--userspace` keeps the device inside the `6net` process: no TUN device, no
+routes, no DNS and no root. It is for containers, and for hosts where the
+client may not have a TUN device or root. The device is on 6net and its
+organisations see it, but the machine's other programs are not: its addresses
+exist only inside that one process. Two settings of `6net serve --userspace`
+join the two up. Both are off unless given, and both are refused without
+`--userspace`.
+
+**Out: `--socks5 ADDR`.** A SOCKS5 proxy. A program that connects through it
+gets a TCP connection that leaves from this device.
+
+```sh
+6net serve --userspace --socks5 127.0.0.1:1080
+curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
+```
+
+- `ADDR` is `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/socket`. Any
+  other address is refused, and so is a name, `localhost` included. The socket
+  is made with mode 0600; put it in a directory only you can write to.
+- The destination is an address in `fd06:6e7::/48`, written as an address.
+  Everything else is refused: the proxy does not reach the internet or this
+  machine, looks up no names (so not `socks5h://` with a name), and carries
+  TCP only.
+- Whoever can connect to the proxy is this device, to every peer it may
+  reach. On a loopback port that is every user and process on the machine,
+  and `serve` says so when it starts. A unix socket narrows it to the user
+  the client runs as. So does `--socks5-password-file PATH`: a file only its
+  owner can read (`chmod 600`), holding one line. A program then signs in as
+  user `6net` with that password, for example with
+  `proxy-user = "6net:..."` in a private `curl --config` file.
+
+**In: `--forward-shares`.** Each port this device shares (`6net share PORT`,
+or an `api`, `ssh` or `desk` service its organisation approved) is carried
+from the device's 6net address to the same port on `127.0.0.1`, or on `::1`
+when nothing answers there. Without it a share on a userspace device reaches
+nothing, because no program on the machine can listen on the device's
+address. The share ending closes the port and its open connections.
+
+```sh
+6net serve --userspace --forward-shares
+6net share 8080
+```
+
+The program on the port sees every such connection come from this machine,
+not from the peer. One that trusts a local connection more than a remote one
+should not be shared this way. The proxy's own port is never carried.
+
+What userspace mode is not:
+
+- **Not an exit.** Nothing here carries a program's traffic to the internet,
+  to this machine, or to another network, and a peer cannot route through
+  this device.
+- **Not a way round the rules.** A connection through the proxy is this
+  device's own: it reaches the ports that are shared with this device and no
+  others. A connection in through `--forward-shares` has passed the same
+  rules as on a device with an interface.
 
 ### The origin must match
 

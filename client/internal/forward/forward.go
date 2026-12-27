@@ -207,7 +207,7 @@ func (f *Forwarder) Apply(ctx context.Context, document *config.Document) {
 		f.wait(fmt.Sprintf("could not bind [%s]:%d: %v", want.address, want.port, err))
 		return
 	}
-	f.current = f.serve(ctx, want, ln)
+	f.current = serve(ctx, want, ln, f.carry)
 	f.reason = ""
 	f.logf("forward %s: serving [%s]:%d", f.Spec, want.address, want.port)
 }
@@ -332,7 +332,9 @@ type binding struct {
 	wg     sync.WaitGroup
 }
 
-func (f *Forwarder) serve(ctx context.Context, t target, ln net.Listener) *binding {
+// serve accepts on ln until ctx ends or the binding is stopped, and hands each
+// connection to carry.
+func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Context, *binding, net.Conn)) *binding {
 	ctx, cancel := context.WithCancel(ctx)
 	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]struct{}{}}
 
@@ -358,7 +360,7 @@ func (f *Forwarder) serve(ctx context.Context, t target, ln net.Listener) *bindi
 			b.wg.Add(1)
 			go func() {
 				defer b.wg.Done()
-				f.carry(ctx, b, peer)
+				carry(ctx, b, peer)
 			}()
 		}
 	}()
@@ -390,7 +392,12 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 	defer b.untrack(local)
 	defer local.Close()
 
-	// Either side ending ends both, as the egress relay's tunnel does.
+	both(local, peer)
+}
+
+// both copies each way until either side ends, which ends both, as the egress
+// relay's tunnel does.
+func both(local, peer net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(local, peer); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(peer, local); done <- struct{}{} }()

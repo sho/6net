@@ -236,8 +236,9 @@ build_client() {
 }
 
 # ---------------------------------------------------------------------------
-# Ports. Eleven in a row, below both macOS's and Linux's ephemeral ranges, on
-# a base nothing answers on.
+# Ports. Thirteen in a row, below both macOS's and Linux's ephemeral ranges,
+# on a base nothing answers on. The last two are a scenario's: a device's
+# proxy, and a program behind a port a device shares.
 
 port_free() { ! (exec 3<> "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -246,17 +247,18 @@ pick_ports() {
   while [ "$try" -lt 100 ]; do
     base=$((20000 + (RANDOM % 900) * 10))
     ok=1
-    for i in 0 1 2 3 4 5 6 7 8 9 10; do port_free $((base + i)) || ok=; done
+    for i in 0 1 2 3 4 5 6 7 8 9 10 11 12; do port_free $((base + i)) || ok=; done
     if [ -n "$ok" ]; then
       PG_PORT=$base CONTROL_PORT=$((base + 1)) NODE_PORT=$((base + 2))
       HEAD_PORT=$((base + 3)) HEAD_METRICS_PORT=$((base + 4)) HEAD_GRPC_PORT=$((base + 5))
       LEASE_PORT=$((base + 6)) RELAY_PORT=$((base + 7)) STUN_PORT=$((base + 8))
       ACCOUNTS_PORT=$((base + 9)) MAIL_PORT=$((base + 10))
+      SOCKS_PORT=$((base + 11)) LOCAL_PORT=$((base + 12))
       return
     fi
     try=$((try + 1))
   done
-  die "found no eleven free ports in a row"
+  die "found no thirteen free ports in a row"
 }
 
 # ---------------------------------------------------------------------------

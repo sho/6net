@@ -14,6 +14,7 @@ import (
 	"github.com/sho/6net/client/internal/gateway"
 	"github.com/sho/6net/client/internal/refusal"
 	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/traffic"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -162,11 +163,34 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		defer forwarder.Stop()
 	}
 
+	// Both are what a node in userspace does for the machine it runs on, and
+	// neither is said to the server: no heartbeat names them.
+	shares := &forward.Shares{}
+	if opts.Socks5 != (socks.Spec{}) {
+		proxy, err := socks.Start(opts.Socks5, a.Session.Node.DialInOrg, logf)
+		if err != nil {
+			return err
+		}
+		defer proxy.Close()
+		shares.Except, shares.Why = proxy.Port(), "it is this node's own SOCKS5 port"
+	}
+	if opts.ForwardShares {
+		shares.Listen = a.Session.Node.Listen
+		shares.Attribute = gateway.Attributor(a.Session.Node.WhoIs)
+		shares.Log = logf
+		defer shares.Stop()
+	}
+
 	refreshHook := func(document *config.Document) {
 		if opts.Lifecycle != nil {
 			if err := g.update(ctx, opts.Lifecycle, a, document); err != nil {
 				logf("lifecycle update: %v", err)
 			}
+		}
+		// On every document and on every unchanged poll, so a bind that failed
+		// is tried again, as a forward's is.
+		if opts.ForwardShares {
+			shares.Apply(ctx, document)
 		}
 	}
 	var floor floorNotice

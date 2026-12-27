@@ -13,8 +13,8 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: about six for scenarios a to f (`--no-accounts`) and about four for g to
-j (`--accounts`).
+Mac: about six for scenarios a to f, k and l (`--no-accounts`) and about four
+for g to j (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -42,7 +42,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k and l drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -85,6 +85,8 @@ Two things are not as a person would do them:
 
 Each scenario asserts on an HTTP request sent over the overlay from one device
 to another, and on the control plane's own view only where that is the point.
+In k and l one end of the request is a program on this machine that is no
+device: `curl`, or a listener.
 
 | | Scenario |
 |---|---|
@@ -98,6 +100,8 @@ to another, and on the control plane's own view only where that is the point.
 | h | A device of each tenant. The scripted tenant's device reaches its own peer. The control plane tells each tenant that the other's device does not exist, and refuses the scripted tenant a path from it. Neither device reaches the other, on a port each has shared with its own |
 | i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live |
 | j | A device that joined with `6net login` leaves. **Expected to fail**: see [what it found](#what-it-found) |
+| k | A device with no interface, run as `6net serve --userspace --socks5` itself, and a program on its machine: `curl` through the proxy. It says at start that any user or process on the machine can use a loopback port with no password. Nothing answers through the proxy until a port is shared with the device; then that port answers and another does not. An address on this machine, a name, and an IPv4 address written as IPv6 are each refused, though the control plane they name answers directly. Started again on a unix socket with a password file, the socket has mode 0600, `curl` without the password is refused, and with it reaches the shared port |
+| l | A device with no interface, run as `6net serve --userspace --forward-shares` itself, and a listener on `127.0.0.1` that knows nothing of 6net. Nothing reaches it until the device's port is shared; then a peer's request to the device's address is answered by the listener. Removing the service closes the port, and the device says that it stopped carrying it. Shared again, it answers again. The same device started without `--forward-shares` answers nothing, with the service and the path still there |
 
 Scenario c ends with a device of the scripted tenant leaving, which works.
 
@@ -124,7 +128,9 @@ ten without.
   firewall, no packet loss and no second address family to choose between, so
   it says nothing about whether two devices in two places find each other.
 - **No system interface.** Devices run in userspace mode. The TUN device,
-  routes and DNS that `6net join` sets up as root are not exercised.
+  routes and DNS that `6net join` sets up as root are not exercised. What a
+  program on the machine gets from a device in userspace mode is: scenarios k
+  and l.
 - **No TLS at the relay.** The relay map the control plane renders names a
   host and a port and no certificate, so a TLS relay needs a certificate the
   machine trusts. Here the relay answers DERP over plain HTTP
@@ -146,12 +152,15 @@ ten without.
 
 ## The probe
 
-`6net serve --userspace` joins the overlay and then offers a test nothing to
-hold: it listens on no port a service was shared on, and gives no other
-program a way to dial out. A device that carries traffic for another program
-needs the system interface, which needs root.
+`6net serve --userspace` joins the overlay and, as it is started by default,
+offers a test nothing to hold: it listens on no port a service was shared on,
+and gives no other program a way to dial out. With `--socks5` and
+`--forward-shares` it does both, and scenarios k and l run it that way, as the
+command itself, with `curl` and a listener beside it. The other scenarios are
+about what the overlay carries between two devices, and ask each device
+directly.
 
-So a device here is [`probe/main.go`](probe/main.go). It runs the same daemon
+So a device there is [`probe/main.go`](probe/main.go). It runs the same daemon
 as `6net serve --userspace` (`serve.Run` with `serve.Default`), and adds a
 unix socket through which the scenarios ask the node that daemon joined with
 to listen on an overlay address or to fetch from one. Joining, the exchange,
@@ -168,6 +177,9 @@ A device of the accounts tenant joins with the `6net login` command, which
 leaves its identity in the state directory and stops. The probe is then
 started on that directory, as `6net serve` would be.
 
+With `--answer ADDRESS --say TEXT` the probe is no device at all: it is the
+listener of scenario l, a program on this machine that answers `TEXT`.
+
 With `--leave` the probe withdraws the device in a state directory and stops:
 `sixnet.Client.Leave`, which is `6net leave` without the step that uninstalls
 the machine's service.
@@ -178,7 +190,7 @@ the machine's service.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f: no accounts service is built or started
+    stack/run --no-accounts         # a to f, k and l: no accounts service is built or started
     stack/run --accounts            # g to j: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -228,7 +240,7 @@ relay accept connections on every interface, because that is how each release
 binds. The control plane and the relay are
 behind secrets made for the run. The accounts service is a sign-in page: it
 will mail a link to anyone who asks, and the mail goes nowhere but the run's
-directory. The mail server listens on this machine only. The ports are eleven
+directory. The mail server listens on this machine only. The ports are thirteen
 in a row between 20000 and 29000, chosen where nothing is listening.
 
 ## What it found
