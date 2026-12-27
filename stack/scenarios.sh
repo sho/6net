@@ -20,7 +20,7 @@ title_f="an organisation made straight after another can be joined at once"
 title_g="a person signs in, and their devices join with 6net login and reach each other"
 title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
-title_j="a device that joined with 6net login can leave"
+title_j="a device that joined with 6net login leaves, and its person's other device stays"
 title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
 
 # The scenarios that sign a person in. stack/run builds and starts the
@@ -38,8 +38,8 @@ WITH_ACCOUNTS="g h i j"
 # A scenario that fails because the product is wrong is named here with the
 # evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
 # is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix.
-known_j="6net leave asks the origin the device holds to revoke it, that is the accounts service, and the accounts service has no such route (404): README.md, \"What it found\""
+# the run when it passes, so the line is removed with the fix. There is none
+# now.
 
 # ---------------------------------------------------------------------------
 
@@ -291,12 +291,26 @@ stops() {
 }
 
 # leaves DEVICE: what `6net leave` does to withdraw a device, on one whose
-# daemon has stopped. The command itself is never run here: before it
-# withdraws the device it uninstalls the machine's own 6net service, whichever
-# state directory it was given, and the machine may be a 6net device itself.
-# The probe calls what the command calls next (sixnet.Client.Leave).
+# daemon has stopped. The command itself is never run here: it begins with the
+# machine's installed 6net service, and the machine may be a 6net device
+# itself. The probe calls what the command calls next (sixnet.Client.Leave).
 leaves() {
   "$RUN/bin/stackprobe" --leave --state-dir "$RUN/dev/$1" > "$RUN/log/leave-$1.log" 2>&1
+}
+
+# unlisted WHO DEVICE BY: the person's home page stops offering to remove the
+# device, and the device BY's `6net devices` stops listing it. Nothing told
+# the accounts service but the control plane's events, so it is waited for.
+unlisted() {
+  local who=$1 gone=$2 by=$3 deadline=$((SECONDS + 60))
+  until [ "$(page "$who" /)" = 200 ] &&
+    ! grep -q "action=\"/devices/$(node "$gone")/remove\"" "$RUN/web/$who.page" &&
+    [ "$(account "$by" devices --json | jq --arg n "$(node "$gone")" \
+      '[.devices[] | select(.node_id == $n and (.removing | not))] | length')" = 0 ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "the home page or 6net devices still lists $gone a minute after it left"
+    sleep 1
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -755,19 +769,51 @@ scenario_i() {
   ok "the home page and 6net devices no longer list it"
   [ "$(client_state i1)" = live ] || fail "the device that was not removed is no longer live"
   ok "the person's other device is still live"
+
+  # What the daemon's last line and `6net status` tell a revoked device to
+  # do. Its login ended with it, so the node's own credential is all it has.
+  leaves i2 || fail "the removed device cannot leave: $(tail -n 1 "$RUN/log/leave-i2.log" | cut -c1-260)"
+  [ ! -e "$RUN/dev/i2/node.json" ] || fail "the removed device left, and its identity is still there"
+  ok "the removed device leaves, and its identity is gone"
+  [ "$(client_state i1)" = live ] || fail "the other device is no longer live after the removed one left"
 }
 
 scenario_j() {
+  local a b
   # A device that joined with an enrolment file holds the control plane's
   # address as its origin, and leaves through it: scenario c. One that joined
-  # with `6net login` holds the accounts service's.
+  # with `6net login` holds the accounts service's, which passes its
+  # withdrawal on to the control plane.
   signs_in j-joe
+  logs_in j1 j-joe
   logs_in j2 j-joe
-  ok "a device joins with 6net login; the origin it holds is $(jq -r .origin "$RUN/dev/j2/node.json")"
+  [ "$(jq -r .origin "$RUN/dev/j2/node.json")" = "$ACCOUNTS" ] ||
+    fail "the device that logged in holds $(jq -r .origin "$RUN/dev/j2/node.json") as its origin, not the accounts service"
+  ok "two devices join with 6net login; the origin each holds is the accounts service, $ACCOUNTS"
+  a=$(held j1)
+  b=$(held j2)
+  listen j1 "$a" 8080
+  account j1 share 8080 --org "$(personal j1)" --kind ssh > /dev/null || fail "6net share was refused"
+  reaches "before: the one that will leave reaches the port the other shares" j2 "$b" j1 "$a" 8080
+
   stops j2
   leaves j2 || fail "it cannot leave: $(tail -n 1 "$RUN/log/leave-j2.log" | cut -c1-260)"
   [ ! -e "$RUN/dev/j2/node.json" ] || fail "the device left, and its identity is still there"
-  ok "it leaves, and its identity is gone"
+  [ ! -d "$RUN/dev/j2/tailscale" ] || fail "the device left, and its node key is still there"
+  ok "one leaves: the control plane confirms through the accounts service, and its identity is gone"
+
+  # The device told the accounts service nothing about itself: no login was
+  # used. What the person sees follows from the control plane's events.
+  unlisted j-joe j2 j1
+  ok "the home page and 6net devices no longer list it"
+  grep -q "action=\"/devices/$(node j1)/remove\"" "$RUN/web/j-joe.page" ||
+    fail "the home page no longer lists the device that did not leave"
+  [ "$(account j1 devices --json | jq --arg n "$(node j1)" \
+    '[.devices[] | select(.node_id == $n and .this_device and (.removing | not))] | length')" = 1 ] ||
+    fail "6net devices no longer lists the device that did not leave"
+  [ "$(client_state j1)" = live ] || fail "the device that did not leave is no longer live"
+  [ "$(held j1)" = "$a" ] || fail "the device that did not leave no longer holds $a"
+  ok "the person's other device is still listed, still live, and still holds $a"
 }
 
 # claim NODE: the tenant's claim on the device as the control plane has it,
