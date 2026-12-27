@@ -16,13 +16,15 @@ sign-in expired
   acme       since 2026-09-06 11:00 UTC
   northwind  since 2026-09-01 08:15 UTC
 
-this device is out of the organizations above until somebody signs in on it
-again. Nothing was removed, and it comes back as it was:
+this device is out of each organization above until its sign-in there is
+renewed. Nothing was removed, and it comes back to each as it was. Signing in
+on this device renews the organizations of the account that signs in:
 
   6net login
 
 services
-  egress  :8443  approved  acme
+  egress  :8443  sign-in expired  acme
+  ssh     :22    approved         widgets
 
 egress
-  acme  via [fd06:6e7:0:1::a]:8443
+  acme  via [fd06:6e7:0:1::a]:8443  sign-in expired

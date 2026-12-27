@@ -381,6 +381,11 @@ func needsLogin(notify ipn.Notify) bool {
 	return notify.BrowseToURL != nil && *notify.BrowseToURL != ""
 }
 
+// ErrNoAddress is a netmap that gives this node no overlay address: it is in
+// no organization. The head says nothing of why. A caller that knows, from the
+// last document, says it.
+var ErrNoAddress = errors.New("the netmap gave this node no overlay address")
+
 // AdoptAddresses records this node's netmap addresses as its grants, and
 // returns them.
 //
@@ -401,8 +406,8 @@ func (n *Node) AdoptAddresses(ctx context.Context) ([]netip.Addr, error) {
 	}
 	if len(addresses) == 0 {
 		return nil, fmt.Errorf(
-			"tsnode: the netmap gave this node no overlay address, so it holds no grant " +
-				"anywhere and has nothing to dial from",
+			"tsnode: %w, so it holds no grant anywhere and has nothing to dial from",
+			ErrNoAddress,
 		)
 	}
 

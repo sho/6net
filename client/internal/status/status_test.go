@@ -301,6 +301,9 @@ func expiredSignIns() Snapshot {
 		{Org: "acme", Since: at},
 		{Org: "northwind", Since: time.Date(2026, 9, 1, 8, 15, 0, 0, time.UTC)},
 	}
+	// What the last document said of each organization: only the one the
+	// device is still in has a service anybody can reach.
+	s.Services = append(s.Services, state.ServiceStatus{Kind: "ssh", Org: "widgets", Port: 22, State: "approved"})
 	return s
 }
 

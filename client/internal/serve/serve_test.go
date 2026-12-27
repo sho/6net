@@ -219,6 +219,70 @@ func TestRunMarksARevokedDeviceAndKeepsItsState(t *testing.T) {
 	}
 }
 
+// A device in one organization whose sign-in lapsed is given no address by the
+// head. Started again, it says so and what to do, where it used to say only
+// that the netmap was empty. It is still retryable, so the supervisor brings
+// it back once somebody has signed in, and nothing it holds is touched.
+func TestRunSaysASignInLapsedWhenTheHeadGivesItNoAddress(t *testing.T) {
+	empty := fmt.Errorf("tsnode: %w, so it holds no grant anywhere", tsnode.ErrNoAddress)
+	past, ahead := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+
+	for name, c := range map[string]struct {
+		status *state.Status
+		lapsed []string
+	}{
+		"its one organization's sign-in has passed": {
+			status: &state.Status{Organizations: []state.OrgStatus{
+				{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: past},
+			}},
+			lapsed: []string{"acme"},
+		},
+		"the last document listed the lapse": {
+			status: &state.Status{SignInExpired: []state.ExpiredSignIn{{Org: "acme", Since: past}, {Org: "widgets", Since: past}}},
+			lapsed: []string{"acme", "widgets"},
+		},
+		"another organization's sign-in still stands": {
+			status: &state.Status{Organizations: []state.OrgStatus{
+				{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: past},
+				{Org: "widgets", Address: "fd06:6e7:0:2::a", SignInExpiresAt: ahead},
+			}},
+		},
+		"no sign-in of its expires": {
+			status: &state.Status{Organizations: []state.OrgStatus{{Org: "acme", Address: "fd06:6e7:0:1::a"}}},
+		},
+		"it has written no status": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := enrolledStore(t)
+			if c.status != nil {
+				c.status.WrittenAt, c.status.Revision = past, 7
+				if err := store.SaveStatus(*c.status); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := Run(context.Background(), Options{StateDir: store.Dir}, (&spy{join: empty}).deps())
+
+			if !errors.Is(err, tsnode.ErrNoAddress) {
+				t.Fatalf("Run = %v, want ErrNoAddress kept", err)
+			}
+			if code, fatal := exitcodes.Of(err); fatal {
+				t.Fatalf("Run = %v is fatal with %d, want it retryable", err, code)
+			}
+			said := strings.Contains(err.Error(), "sign-in to "+strings.Join(c.lapsed, ", ")+" has expired") &&
+				strings.Contains(err.Error(), "login` on it to sign in again")
+			if said != (len(c.lapsed) > 0) {
+				t.Fatalf("Run = %q, lapsed %v", err, c.lapsed)
+			}
+			if c.status != nil {
+				if got, err := store.LoadStatus(); err != nil || got.State == state.StateRevoked || got.Revision != 7 {
+					t.Fatalf("status.json = %+v, %v; want it untouched", got, err)
+				}
+			}
+		})
+	}
+}
+
 // Every other refusal ends Run too, and says nothing about a revocation.
 func TestRunDoesNotMarkAnotherRefusal(t *testing.T) {
 	for _, attend := range []error{

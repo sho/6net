@@ -246,29 +246,9 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.Organizations = last.Organizations
 	snapshot.Services = last.Services
 	snapshot.Egress = last.Egress
-	snapshot.SignInExpired = signInExpired(last, now)
+	snapshot.SignInExpired = last.ExpiredSignIns(now)
 
 	return snapshot, nil
-}
-
-// signInExpired is every organization the sign-in has lapsed in, each once:
-// those whose expiry has passed, then those the document listed.
-func signInExpired(last state.Status, now time.Time) []state.ExpiredSignIn {
-	var expired []state.ExpiredSignIn
-	seen := map[string]bool{}
-	for _, org := range last.Organizations {
-		if at := org.SignInExpiresAt; !at.IsZero() && !now.Before(at) && !seen[org.Org] {
-			seen[org.Org] = true
-			expired = append(expired, state.ExpiredSignIn{Org: org.Org, Since: at})
-		}
-	}
-	for _, lapsed := range last.SignInExpired {
-		if !seen[lapsed.Org] {
-			seen[lapsed.Org] = true
-			expired = append(expired, lapsed)
-		}
-	}
-	return expired
 }
 
 // loadNode and loadEnrollment are the Store's readers, held in variables so a
@@ -387,8 +367,9 @@ the daemon has not written a status yet. On a server, start it:
 		if len(snapshot.SignInExpired) > 0 {
 			section(&b, "sign-in expired", signIns(snapshot), "")
 			fmt.Fprintf(&b, `
-this device is out of the organizations above until somebody signs in on it
-again. Nothing was removed, and it comes back as it was:
+this device is out of each organization above until its sign-in there is
+renewed. Nothing was removed, and it comes back to each as it was. Signing in
+on this device renews the organizations of the account that signs in:
 
   %s login
 `, name)
@@ -515,11 +496,19 @@ func peerPath(peer state.PeerPath) string {
 	}
 }
 
-func organizations(snapshot Snapshot) [][]string {
+// expiredOrgs is the organizations this device is out of for a lapsed sign-in.
+// What the last document said of one, its services and its relay, is not in
+// force while it is.
+func expiredOrgs(snapshot Snapshot) map[string]bool {
 	expired := map[string]bool{}
 	for _, lapsed := range snapshot.SignInExpired {
 		expired[lapsed.Org] = true
 	}
+	return expired
+}
+
+func organizations(snapshot Snapshot) [][]string {
+	expired := expiredOrgs(snapshot)
 	rows := make([][]string, 0, len(snapshot.Organizations))
 	for _, org := range snapshot.Organizations {
 		row := []string{org.Org, org.Address + "/80", org.Label}
@@ -551,10 +540,16 @@ func signIns(snapshot Snapshot) [][]string {
 func instant(at time.Time) string { return at.UTC().Format("2006-01-02 15:04 UTC") }
 
 func services(snapshot Snapshot) [][]string {
+	expired := expiredOrgs(snapshot)
 	rows := make([][]string, 0, len(snapshot.Services))
 	for _, service := range snapshot.Services {
+		// Approved is what the last document said. Nobody reaches it now.
+		state := service.State
+		if expired[service.Org] {
+			state = "sign-in expired"
+		}
 		rows = append(rows, []string{
-			service.Kind, ":" + strconv.Itoa(service.Port), service.State, service.Org,
+			service.Kind, ":" + strconv.Itoa(service.Port), state, service.Org,
 		})
 	}
 	return rows
@@ -567,7 +562,11 @@ func egress(snapshot Snapshot) [][]string {
 	// JoinHostPort rather than a colon, so an IPv6 relay does not read as an
 	// address with one more group than it has.
 	via := net.JoinHostPort(snapshot.Egress.Via, strconv.Itoa(snapshot.Egress.Port))
-	return [][]string{{snapshot.Egress.Org, "via " + via}}
+	row := []string{snapshot.Egress.Org, "via " + via}
+	if expiredOrgs(snapshot)[snapshot.Egress.Org] {
+		row = append(row, "sign-in expired")
+	}
+	return [][]string{row}
 }
 
 // fieldWidth is the label column of the header lines. It is one wider than the

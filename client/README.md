@@ -345,14 +345,24 @@ that passes the device is out of its organizations, and nothing is removed:
 the daemon keeps running, and the device keeps its identity, names and
 addresses. `6net login` on the device brings it back as it was.
 
-- Account commands (`6net devices`, `6net share`, `6net logout` and the rest)
-  are refused with `401 device_expired`, and say to sign in again with
-  `6net login`. `6net login` itself needs no saved token.
+- Account commands (`6net devices`, `6net share` and the rest) are refused
+  with `401 device_expired`, and say to sign in again with `6net login`.
+  `6net login` itself needs no saved token.
+- `6net logout` still works: the accounts service lets a lapsed device's token
+  remove that device and end itself, so the credentials can always be taken
+  off the machine.
 - The config channel answers `401 claim_expired` from that organization. The
   daemon waits it out, and asks another organization's gateway if the device
   is in one.
-- `6net status` lists the organizations under `sign-in expired`, and before
-  that shows `signed in until …` beside each. `status.json` carries
+- A daemon started again while the device is in no organization stops with
+  ``this device's sign-in to <organization> has expired … Run `6net login` on
+  it to sign in again``. It exits as for any failure a restart may cure, so
+  a supervisor brings it back once somebody has signed in.
+- `6net status` lists each organization by name under `sign-in expired`, and
+  before that shows `signed in until …` beside each. A service or relay of an
+  organization in that list reads `sign-in expired` in place of the state the
+  last document gave it. Signing in renews the organizations of the account
+  that signs in, and no other's. `status.json` carries
   `sign_in_expires_at` on an organization and a `sign_in_expired` list, as the
   last config document gave them; `6net status --json` adds the organizations
   whose time has passed on this machine's clock.

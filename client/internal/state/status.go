@@ -152,6 +152,26 @@ type ExpiredSignIn struct {
 	Since time.Time `json:"since"`
 }
 
+// ExpiredSignIns is every organization the sign-in has lapsed in at now, each
+// once: those whose expiry has passed, then those the document listed.
+func (s Status) ExpiredSignIns(now time.Time) []ExpiredSignIn {
+	var expired []ExpiredSignIn
+	seen := map[string]bool{}
+	for _, org := range s.Organizations {
+		if at := org.SignInExpiresAt; !at.IsZero() && !now.Before(at) && !seen[org.Org] {
+			seen[org.Org] = true
+			expired = append(expired, ExpiredSignIn{Org: org.Org, Since: at})
+		}
+	}
+	for _, lapsed := range s.SignInExpired {
+		if !seen[lapsed.Org] {
+			seen[lapsed.Org] = true
+			expired = append(expired, lapsed)
+		}
+	}
+	return expired
+}
+
 // ServiceStatus is one listener the mothership has recorded for this node.
 // State is the mothership's word and never the node's: `declared` is a request
 // nobody has answered yet, and only `approved` is a permission.
