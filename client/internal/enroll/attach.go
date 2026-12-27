@@ -42,6 +42,9 @@ type AttachError struct {
 }
 
 func (e *AttachError) Error() string {
+	if e.Unsupported() {
+		return fmt.Sprintf("this 6net cannot add a machine that is on it already to another organisation: it has nowhere to be asked (it answered %d); nothing was added and the enrolment was not used", e.StatusCode)
+	}
 	switch e.Reason {
 	case "refused":
 		return "6net refused this enrolment: it does not exist, is spent, expired or ended, or is not one a device can be added with"
@@ -66,6 +69,20 @@ func (e *AttachError) Error() string {
 func (e *AttachError) Definite() bool {
 	switch e.StatusCode {
 	case http.StatusForbidden, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest, http.StatusUpgradeRequired:
+		return true
+	default:
+		return e.Unsupported()
+	}
+}
+
+// Unsupported reports a control plane with no attach at all: one from before
+// AttachPath existed answers that there is no such place, or no such way to
+// ask. Nothing was presented to anything that could act on it, so the
+// enrolment is unspent and the claim that was written down for it was never
+// made.
+func (e *AttachError) Unsupported() bool {
+	switch e.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		return true
 	default:
 		return false
@@ -123,6 +140,14 @@ var ErrOtherIdentity = errors.New("this machine's 6net identity is not the one t
 // 6net. It is refused before it is presented.
 var ErrUncheckedInstallation = errors.New("this enrolment cannot be shown to be for the 6net this machine is on: one of them names no gateway certificate or port")
 
+// ErrOtherCertificates reports an enrolment that names a gateway certificate
+// this node does not hold. 6net replaces its gateway's root now and then, and
+// a node holds the old and the new one while it does; an enrolment made at
+// any point of that names ones the node has. One that names another is for
+// another 6net, or this node has not been told of a replacement yet. It is
+// refused before it is presented.
+var ErrOtherCertificates = errors.New("this enrolment names different gateway certificates than this machine holds; if 6net's were replaced, run `6net serve` once or get a new enrolment; it was not used")
+
 // ErrClaimNotRecorded reports that the machine's record of who holds it could
 // not be written, so the enrolment was not presented.
 var ErrClaimNotRecorded = errors.New("enroll: could not write down the claim before making it, so the enrolment was not presented")
@@ -132,14 +157,16 @@ var ErrClaimNotRecorded = errors.New("enroll: could not write down the claim bef
 var ErrAttachExpired = errors.New("this enrolment has expired")
 
 // SameInstallation checks that an enrolment is for the 6net this node is on:
-// the same head, the same revocation origin where both name one, and the same
-// gateway trust roots and port. Both must name the gateway's certificates and
-// port. An enrolment that leaves them out is not taken to match.
+// the same head, the same revocation origin where both name one, and gateway
+// certificates this node holds. Both must name the gateway's certificates and
+// a port. An enrolment that leaves them out is not taken to match.
 //
 // The certificates are compared as the sets of certificates the two PEM texts
-// hold, not as text. The gateway's address is not compared: it is the
-// gateway's address in the enrolment's own network, which is by design not one
-// this node has yet.
+// hold, not as text, and every one the enrolment names must be one the node
+// holds: the node may hold more, which it does while 6net is replacing its
+// root. The gateway's address and port are not compared. They are the
+// gateway's in the enrolment's own network, which is by design not one this
+// node has yet.
 func SameInstallation(node state.Node, e state.Enrollment) error {
 	if canonical(node.HeadURL) == "" || canonical(node.HeadURL) != canonical(e.HeadURL) {
 		return ErrOtherInstallation
@@ -151,12 +178,9 @@ func SameInstallation(node state.Node, e state.Enrollment) error {
 	if len(ours) == 0 || len(theirs) == 0 || node.GatewayPort == 0 || e.GatewayPort == 0 {
 		return ErrUncheckedInstallation
 	}
-	if node.GatewayPort != e.GatewayPort || len(ours) != len(theirs) {
-		return ErrOtherInstallation
-	}
 	for sum := range theirs {
 		if !ours[sum] {
-			return ErrOtherInstallation
+			return ErrOtherCertificates
 		}
 	}
 	return nil
@@ -266,6 +290,11 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 
 	case http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest:
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, attachRefusal(response))
+
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		// No attach here at all. Whatever the body says is not a reason this
+		// connector knows, so none of it is kept.
+		return Attached{}, exitcodes.Wrap(exitcodes.Usage, &AttachError{StatusCode: response.StatusCode})
 
 	default:
 		return Attached{}, attachRefusal(response)

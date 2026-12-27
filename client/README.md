@@ -350,13 +350,19 @@ enrollment for a different 6net installation, or one past its expiry, is
 refused without being used.
 
 - **It asks first, and says what for.** `6net login` names the device and the
-  account it would be added to. `6net join` asks 6net itself which
-  organization the enrollment is for, with the device's own credential, and
-  prints that name and what the organization gets: an address for this machine
-  in its network, sight of the machine there, and its administrators' say over
-  what reaches it. The name comes from 6net and not from the enrollment file.
-  A 6net too old to answer is said to be so, and the question is still asked.
-  Only a real terminal is asked: `/dev/null` and a pipe are not one. Off a
+  account it would be added to. `6net join` asks 6net itself what the
+  enrollment is for, with the device's own credential, and prints all of it.
+  A machine's enrollment is for one organization, and that is said. A
+  person's enrollment gives the machine to the person: it gets an address in
+  every organization they belong to, each of which is listed by name and
+  network, and it then follows the person, so an organization they join later
+  reaches the machine too and nothing asks again. That is said before the
+  question. Each organization sees the machine in its network, and its
+  administrators decide what reaches it. The names come from 6net and not
+  from the enrollment file. An answer that leaves any of this out is not taken
+  for an answer, and the enrollment is not used. A 6net too old to answer is
+  said to be so, the question says what a person's enrollment would do, and it
+  is still asked. Only a real terminal is asked: `/dev/null` and a pipe are not one. Off a
   terminal pass `--yes`, which prints the same and does not ask. An enrollment
   piped on standard input always needs `--yes`. Declining changes nothing. A
   declined `6net login` ends the login that was just approved and keeps the
@@ -364,12 +370,25 @@ refused without being used.
 - **What was agreed to is what is added.** The agreement is for one device.
   If the identity in the state directory is another one by the time the
   enrollment would be used, it is not used. An enrollment that does not name
-  its gateway's certificate and port cannot be shown to be for this 6net, and
-  is refused.
+  its gateway's certificates and a port cannot be shown to be for this 6net,
+  and is refused. The certificates it names must all be ones this machine
+  holds. The machine may hold more, as it does while 6net replaces its
+  gateway's root; an enrollment that names one it does not hold is refused
+  unused, and says to run `6net serve` once or get a new enrollment. The port
+  is not compared: it is the gateway's in the enrollment's own network.
+- **A 6net that cannot do it says so.** A control plane from before this
+  feature has nowhere to present the enrollment. The command says that this
+  6net cannot add a machine that is on it already, the enrollment is unspent,
+  and no claim is left on record for it.
 - **With the daemon running** the command leaves the enrollment for the daemon
   in a private file in the state directory (`attach.json`, mode `0600`), and
-  waits up to a minute for its answer. The daemon reads the file once and
-  deletes it before using it. If the wait runs out the command says which of
+  waits up to a minute for its answer. The file holds the enrollment's id,
+  nonce and expiry and what shows it to be for this 6net, and not its pre-auth
+  key. It also says when the command stops waiting. The daemon reads the file
+  once and deletes it before using it, and does nothing with one it reads
+  after that time. A daemon that starts and finds one waiting discards it
+  unused, and a command still waiting is told to try again. If the wait runs
+  out the command says which of
   two things happened: nothing took the enrollment, so it is unspent, or the
   daemon took it and has not answered, so it may be spent. One command at a
   time does this on a state directory, and a second is told to wait. A daemon
@@ -377,6 +396,12 @@ refused without being used.
   upgrading.
 - **With no daemon running** the command brings the node up in userspace for
   the length of the call.
+- **Run it as the account the state directory belongs to.** On Linux the
+  userspace service runs as `6net` and owns `/var/lib/6net`, so `sudo 6net
+  join` there is root in another account's directory. The command writes
+  nothing, and says which account to run it as: `sudo -u 6net 6net join
+  --origin ... --yes -`, with the enrollment on standard input when that
+  account cannot read the file.
 - **Leaving one.** An organization removes the device from itself, and
   `6net logout` removes it from the account. The other keeps it, with its
   address and its traffic. When the last one lets go the device is revoked.
@@ -384,7 +409,10 @@ refused without being used.
   records how the device came to be held (`claims.json`, no secret in it).
   The record is written to disk before an enrollment is used, as a claim not
   yet confirmed, and if it cannot be written the enrollment is not used. A
-  device joined before that record existed has none, and is treated as one
+  first join is different: its enrollment is spent by the time the record is
+  written, so a record that cannot be written is logged and the join stands,
+  as a device with no record. A device joined before that record existed has
+  none either, and is treated as one
   another organization may hold. A `6net` older than this release knows none
   of this: its `logout` still deletes the key of a device another
   organization holds. Upgrade every `6net` on a machine before adding it to a
@@ -526,7 +554,10 @@ Attach is the only call that adds an organization. Calling it is the consent,
 and `nodeID` is what is consented to: the node the caller means to add, as
 Status reports it. The enrollment is used only while the state directory
 holds that node. An embedded node does the same with
-`(*embedded.Node).Attach`, for the node that is running.
+`(*embedded.Node).Attach`, for the node that is running. Attach asks 6net
+nothing about the enrollment first, so the caller must know what it is: one
+that is a person's puts the node in every organization that person belongs
+to, and in any they join later.
 
 Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
 status is then `sixnet.StateRevoked`. The state directory is kept:

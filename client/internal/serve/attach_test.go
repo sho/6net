@@ -105,11 +105,12 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 	default:
 	}
 
-	request := state.AttachRequest{ID: "8b3e4f5a-6c7d-4e8f-8a9b-c3d4e5f6a7b8", NodeID: device, Via: state.ViaEnrollment, Enrollment: state.Enrollment{
-		EnrollmentID: second, PreauthKey: preauth, Nonce: nonce, HeadURL: "https://head.example",
-		ExpiresAt:   time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339),
-		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: gateway.CAPEM,
-	}}
+	request := state.AttachRequest{ID: "8b3e4f5a-6c7d-4e8f-8a9b-c3d4e5f6a7b8", NodeID: device, Via: state.ViaEnrollment,
+		NotAfter: time.Now().Add(time.Minute).UTC().Format(time.RFC3339), Enrollment: state.Enrollment{
+			EnrollmentID: second, PreauthKey: preauth, Nonce: nonce, HeadURL: "https://head.example",
+			ExpiresAt:   time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339),
+			GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: gateway.CAPEM,
+		}}
 	if err := store.OfferAttach(request); err != nil {
 		t.Fatal(err)
 	}

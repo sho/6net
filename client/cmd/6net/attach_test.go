@@ -372,12 +372,28 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		return nil
 	}
 
-	acme := attach.Description{Known: true, NetworkID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", NetworkName: "Acme Robotics", NetworkSlug: "acme"}
-	// What a person is told before they agree: which organization, in 6net's
-	// words and not the enrolment's, and what it gets.
+	const betaNetwork, unnamedNetwork = "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e", "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f"
+	// A person's enrolment: the machine goes wherever the person belongs.
+	acme := attach.Description{
+		Known: true, NetworkID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", NetworkName: "Acme Robotics", NetworkSlug: "acme",
+		Person: true,
+		Networks: []attach.Network{
+			{ID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", Name: "Acme Robotics", Slug: "acme"},
+			{ID: betaNetwork, Name: "Beta Works", Slug: "beta"},
+			{ID: unnamedNetwork},
+		},
+	}
+	// What a person is told before they agree, in 6net's words and not the
+	// enrolment's: every organization the machine would be in, that it goes
+	// on to follow the person, and what each organization gets.
 	told := func(t *testing.T, text string) {
 		t.Helper()
-		for _, want := range []string{joinedNode, "6net says", "Acme Robotics", "acme", acme.NetworkID, "sees the machine", "administrators", "keeps its key"} {
+		for _, want := range []string{
+			joinedNode, "6net says", "a person's", "Acme Robotics", "acme", acme.NetworkID,
+			"Beta Works", "beta", betaNetwork, "gives no name for", unnamedNetwork,
+			"every\norganization they belong to", "follows that person's memberships", "join later", "nothing asks here again",
+			"sees it there", "administrators", "keeps its key",
+		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("what was said before agreeing leaves out %q: %s", want, text)
 			}
@@ -426,6 +442,32 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		untouched(t, store, was)
 	})
 
+	// A machine's enrolment is for its one network, and it is said to be.
+	t.Run("a machine's enrolment is said to be for one organization and no other", func(t *testing.T) {
+		dir, store, was := onSixnet(t)
+		spy := &attachSpy{says: attach.Description{
+			Known: true, NetworkID: acme.NetworkID, NetworkName: "Acme Robotics", NetworkSlug: "acme",
+			Networks: []attach.Network{{ID: acme.NetworkID, Name: "Acme Robotics", Slug: "acme"}},
+		}}
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t)},
+			strings.NewReader("yes\n"), &out, &stderr, owner, deps(t, spy, true))
+		if code != 0 || spy.count() != 1 {
+			t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
+		}
+		for _, want := range []string{"a machine's", "Acme Robotics", acme.NetworkID, "and in no other", "sees it there", "[y/N]"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("the question leaves out %q: %s", want, stderr.String())
+			}
+		}
+		for _, absent := range []string{"follows", "join later", "a person's"} {
+			if strings.Contains(stderr.String(), absent) {
+				t.Fatalf("a machine's enrolment was said to be a person's (%q): %s", absent, stderr.String())
+			}
+		}
+		untouched(t, store, was)
+	})
+
 	t.Run("a 6net that cannot say which organization says that it cannot", func(t *testing.T) {
 		dir, store, was := onSixnet(t)
 		spy := &attachSpy{}
@@ -435,7 +477,7 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		if code == 0 || spy.count() != 0 {
 			t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
 		}
-		for _, want := range []string{"too old to say", "Whoever gave you the enrollment", "sees the machine", "[y/N]"} {
+		for _, want := range []string{"too old to say", "Whoever gave you the enrollment", "If the enrollment is a\nperson's", "any they join later", "sees it there", "[y/N]"} {
 			if !strings.Contains(stderr.String(), want) {
 				t.Fatalf("the question leaves out %q: %s", want, stderr.String())
 			}
@@ -445,7 +487,10 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 
 	t.Run("a name 6net gives cannot write on the terminal", func(t *testing.T) {
 		dir, _, _ := onSixnet(t)
-		spy := &attachSpy{says: attach.Description{Known: true, NetworkID: acme.NetworkID, NetworkName: "Acme\x1b[2J\rYours", NetworkSlug: "acme"}}
+		spy := &attachSpy{says: attach.Description{
+			Known: true, NetworkID: acme.NetworkID, NetworkName: "Acme\x1b[2J\rYours", NetworkSlug: "acme", Person: true,
+			Networks: []attach.Network{{ID: acme.NetworkID, Name: "Acme\x1b[2J\rYours"}, {ID: "beta\x1b[1A", Name: "Beta", Slug: "beta\rYours"}},
+		}}
 		var out, stderr bytes.Buffer
 		runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t)},
 			strings.NewReader("n\n"), &out, &stderr, owner, deps(t, spy, true))

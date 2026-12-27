@@ -58,6 +58,10 @@ func (w Watcher) Run(ctx context.Context) {
 	if err := w.Store.DiscardStaleAttach(); err != nil {
 		w.logf("attach: %v", err)
 	}
+	// And what was waiting before this daemon was: it was left for another
+	// daemon, or by a command that has gone. It is taken, so that it is not
+	// there for anything else, and not presented.
+	w.discardWaiting()
 
 	ticks := w.Ticks
 	if ticks == nil {
@@ -82,6 +86,31 @@ func (w Watcher) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// discardWaiting takes the handoff a starting daemon finds and presents
+// nothing. A command that is still waiting is told so.
+func (w Watcher) discardWaiting() {
+	request, found, err := w.Store.TakeAttach()
+	if err != nil {
+		w.logf("attach: %v", err)
+		return
+	}
+	if !found {
+		return
+	}
+	nonce := request.Enrollment.Nonce
+	outcome := state.AttachOutcome{
+		ID:           enroll.Plain(request.ID, nonce),
+		EnrollmentID: enroll.Plain(request.Enrollment.EnrollmentID, nonce),
+		Result:       state.AttachDiscarded,
+		Reason:       reasonDaemonStarted,
+		At:           w.now().UTC().Format(time.RFC3339),
+	}
+	if err := w.Store.SaveAttachOutcome(outcome); err != nil {
+		w.logf("attach: could not write down what happened to enrolment %s: %v", outcome.EnrollmentID, err)
+	}
+	w.logf("attach: enrolment %s: %s %s", outcome.EnrollmentID, outcome.Result, outcome.Reason)
 }
 
 // sweepEvery is how often a running daemon looks for what a stopped command
@@ -131,6 +160,11 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 	if err != nil {
 		return discard(reasonNoIdentity)
 	}
+	// A handoff is acted on while the command that left it is waiting, and
+	// not after. One that does not say how long that is has nobody waiting.
+	if notAfter, err := time.Parse(time.RFC3339, request.NotAfter); err != nil || now.After(notAfter) {
+		return discard(reasonLate)
+	}
 	// The handoff is for the node a person was shown. It is not for whichever
 	// node this directory holds by the time a daemon reads it.
 	if identity.NodeID != request.NodeID {
@@ -143,6 +177,8 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 	switch err := enroll.SameInstallation(identity, request.Enrollment); {
 	case errors.Is(err, enroll.ErrUncheckedInstallation):
 		return discard(reasonUnchecked)
+	case errors.Is(err, enroll.ErrOtherCertificates):
+		return discard(reasonOtherCertificates)
 	case err != nil:
 		return discard(reasonOtherInstallation)
 	}
@@ -154,9 +190,19 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 			outcome.Result = state.AttachDescribed
 			outcome.NetworkID = enroll.Plain(described.NetworkID, nonce)
 			outcome.NetworkName, outcome.NetworkSlug = described.NetworkName, described.NetworkSlug
+			outcome.Person = described.Person
+			for _, network := range described.Networks {
+				// Describe cleaned each of these against the nonce already.
+				outcome.Networks = append(outcome.Networks, state.AttachNetwork{ID: network.ID, Name: network.Name, Slug: network.Slug})
+			}
 			return outcome
 		case errors.Is(err, enroll.ErrNoDescription):
 			outcome.Result, outcome.Reason = state.AttachUndescribed, reasonNoDescription
+			return outcome
+		case errors.Is(err, enroll.ErrDescription):
+			// An answer that left something out. It is not passed on as a
+			// description of less.
+			outcome.Result, outcome.Reason = state.AttachFailed, reasonBadDescription
 			return outcome
 		}
 		return w.unsuccessful(outcome, err)
@@ -184,6 +230,8 @@ func (w Watcher) unsuccessful(outcome state.AttachOutcome, err error) state.Atta
 	switch {
 	case errors.Is(err, enroll.ErrAttachAnswer):
 		outcome.Result, outcome.Reason = state.AttachFailed, reasonUnanswered
+	case errors.As(err, &refused) && refused.Unsupported():
+		outcome.Result, outcome.Reason, outcome.Status = state.AttachRefused, reasonUnsupported, refused.StatusCode
 	case errors.As(err, &refused) && refused.Definite():
 		outcome.Result, outcome.Reason, outcome.Status = state.AttachRefused, known(refused.Reason), refused.StatusCode
 	case errors.As(err, &refused):

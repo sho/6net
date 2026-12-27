@@ -72,8 +72,30 @@ type AttachRequest struct {
 	// to add. The daemon acts only while that is still the node it is.
 	NodeID string `json:"node_id"`
 	// Via is how the claim is to be recorded: ViaLogin or ViaEnrollment.
-	Via        string     `json:"via"`
+	Via string `json:"via"`
+	// NotAfter is when the command that left this stops waiting for it, RFC
+	// 3339. A daemon that reads it later than that, or that cannot read the
+	// time, does nothing with it: nobody is there to be told.
+	NotAfter string `json:"not_after"`
+	// Enrollment is what the daemon needs of the enrolment and no more
+	// (ForAttach).
 	Enrollment Enrollment `json:"enrollment"`
+}
+
+// ForAttach is the part of an enrolment that adds a node that has its
+// identity: which enrolment it is, the nonce, when it ends, and what shows it
+// to be for the 6net the node is on. The pre-auth key and the gateway's
+// address are for a first join, which this is not, and are left out.
+func (e Enrollment) ForAttach() Enrollment {
+	return Enrollment{
+		Origin:       e.Origin,
+		EnrollmentID: e.EnrollmentID,
+		Nonce:        e.Nonce,
+		HeadURL:      e.HeadURL,
+		ExpiresAt:    e.ExpiresAt,
+		GatewayPort:  e.GatewayPort,
+		GatewayCA:    e.GatewayCA,
+	}
 }
 
 // String renders the request without the enrolment's secrets.
@@ -137,7 +159,19 @@ type AttachOutcome struct {
 	// and are cleaned before they are written here.
 	NetworkName string `json:"network_name,omitempty"`
 	NetworkSlug string `json:"network_slug,omitempty"`
-	At          string `json:"at"`
+	// Person and Networks are the rest of a description: whether the enrolment
+	// is a person's, and every network it would put the node in.
+	Person   bool            `json:"person,omitempty"`
+	Networks []AttachNetwork `json:"networks,omitempty"`
+	At       string          `json:"at"`
+}
+
+// AttachNetwork is one network a description names. The name and slug are
+// cleaned as an outcome's own are.
+type AttachNetwork struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+	Slug string `json:"slug,omitempty"`
 }
 
 // OfferAttach leaves an enrolment for the running daemon. It refuses when one
@@ -146,6 +180,7 @@ func (s *Store) OfferAttach(request AttachRequest) error {
 	// The whole file under a name nothing reads, then a link to the name the
 	// daemon takes: a link fails where a rename would replace, so the file
 	// appears complete, with its mode, and only where there was none.
+	request.Enrollment = request.Enrollment.ForAttach()
 	data, err := json.Marshal(request)
 	if err != nil {
 		return errors.New("encoding the enrolment for the daemon")

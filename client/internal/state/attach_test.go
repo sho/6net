@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +15,39 @@ import (
 const testNonce = "nonce-that-must-not-travel"
 
 func testRequest() AttachRequest {
-	return AttachRequest{ID: "0123456789abcdef0123456789abcdef", NodeID: "n1", Via: ViaEnrollment, Enrollment: Enrollment{
-		EnrollmentID: "e1", PreauthKey: "preauth-secret", Nonce: testNonce, HeadURL: "https://head.example", ExpiresAt: "2999-01-01T00:00:00Z",
+	return AttachRequest{ID: "0123456789abcdef0123456789abcdef", NodeID: "n1", Via: ViaEnrollment, NotAfter: "2999-01-01T00:01:05Z", Enrollment: Enrollment{
+		Origin: "https://control.example", EnrollmentID: "e1", PreauthKey: "preauth-secret", Nonce: testNonce,
+		HeadURL: "https://head.example", ExpiresAt: "2999-01-01T00:00:00Z",
+		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: "the gateway's certificates",
 	}}
+}
+
+// A handoff carries what a daemon needs to add a node that has its identity,
+// and not the rest of the enrolment: the pre-auth key is for a first join.
+func TestHandoffLeavesOutWhatAnAttachDoesNotUse(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	must(t, s.OfferAttach(testRequest()))
+
+	raw, err := os.ReadFile(filepath.Join(s.Dir, attachFile))
+	must(t, err)
+	for _, absent := range []string{"preauth-secret", "fd06:6e7:0:2::1"} {
+		if strings.Contains(string(raw), absent) {
+			t.Fatalf("the handoff holds %q, which an attach does not use", absent)
+		}
+	}
+	for _, present := range []string{testNonce, `"e1"`, "2999-01-01T00:00:00Z", "2999-01-01T00:01:05Z", "https://head.example", "https://control.example", "the gateway's certificates", "443"} {
+		if !strings.Contains(string(raw), present) {
+			t.Fatalf("the handoff does not hold %q", present)
+		}
+	}
+
+	got, found, err := s.TakeAttach()
+	if err != nil || !found {
+		t.Fatalf("take = %t, %v", found, err)
+	}
+	if got.Enrollment.PreauthKey != "" || got.Enrollment.GatewayAddr != "" {
+		t.Fatalf("taken = %+v", got)
+	}
 }
 
 func TestHandoffIsPrivateWholeAndTakenOnce(t *testing.T) {
@@ -38,8 +69,10 @@ func TestHandoffIsPrivateWholeAndTakenOnce(t *testing.T) {
 		t.Fatalf("second offer = %v, want %v", err, ErrAttachPending)
 	}
 
+	want := testRequest()
+	want.Enrollment = want.Enrollment.ForAttach()
 	got, found, err := s.TakeAttach()
-	if err != nil || !found || got != testRequest() {
+	if err != nil || !found || got != want {
 		t.Fatalf("take = %+v, %t, %v", got, found, err)
 	}
 	// Deleted by the time it is returned, so it cannot be presented twice.
@@ -204,10 +237,13 @@ func TestAttachOutcomeRoundTrip(t *testing.T) {
 	if _, err := s.LoadAttachOutcome(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("no outcome = %v", err)
 	}
-	want := AttachOutcome{ID: "a", EnrollmentID: "e1", Result: AttachAttached, NodeID: "n1", NetworkID: "net", At: "2026-12-28T00:00:00Z"}
+	want := AttachOutcome{
+		ID: "a", EnrollmentID: "e1", Result: AttachDescribed, NodeID: "n1", NetworkID: "net", At: "2026-12-28T00:00:00Z",
+		Person: true, Networks: []AttachNetwork{{ID: "net", Name: "Acme", Slug: "acme"}, {ID: "net2"}},
+	}
 	must(t, s.SaveAttachOutcome(want))
 	got, err := s.LoadAttachOutcome()
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("outcome = %+v, %v", got, err)
 	}
 	must(t, s.ClearAttachOutcome())

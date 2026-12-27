@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,7 +94,9 @@ type control struct {
 func newControl(t *testing.T) *control {
 	c := &control{
 		status: 200, body: `{"node_id":"00000000-0000-4000-8000-0000000000a1","network_id":"00000000-0000-4000-8000-0000000000b2"}`,
-		describeStatus: 200, describeBody: `{"network_id":"00000000-0000-4000-8000-0000000000b2","network_name":"Acme Robotics","network_slug":"acme"}`,
+		describeStatus: 200, describeBody: `{"network_id":"00000000-0000-4000-8000-0000000000b2","network_name":"Acme Robotics","network_slug":"acme",` +
+			`"person":true,"networks":[{"id":"00000000-0000-4000-8000-0000000000b2","name":"Acme Robotics","slug":"acme"},` +
+			`{"id":"00000000-0000-4000-8000-0000000000b3","name":"Beta Works","slug":"beta"}]}`,
 	}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == enroll.DescribePath {
@@ -422,9 +425,41 @@ func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
 			},
 			result: state.AttachDiscarded, reason: reasonOtherInstallation,
 		},
-		"another installation's gateway": {
+		"gateway certificates the node does not hold": {
 			request: func() state.AttachRequest { r := request(); r.Enrollment.GatewayCA = otherCA; return r },
-			result:  state.AttachDiscarded, reason: reasonOtherInstallation,
+			result:  state.AttachDiscarded, reason: reasonOtherCertificates,
+		},
+		"the node's gateway certificates and one more": {
+			request: func() state.AttachRequest { r := request(); r.Enrollment.GatewayCA = testCA + otherCA; return r },
+			result:  state.AttachDiscarded, reason: reasonOtherCertificates,
+		},
+		"another gateway port, which is not compared": {
+			request: func() state.AttachRequest { r := request(); r.Enrollment.GatewayPort = 8443; return r },
+			status:  200, body: `{"node_id":"00000000-0000-4000-8000-0000000000a1","network_id":"00000000-0000-4000-8000-0000000000b2"}`,
+			result: state.AttachAttached, calls: 1,
+		},
+		// A handoff is acted on while its command waits, and not after.
+		"taken after its command stopped waiting": {
+			request: func() state.AttachRequest {
+				r := request()
+				r.NotAfter = time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
+				return r
+			},
+			result: state.AttachDiscarded, reason: reasonLate,
+		},
+		"no word on how long its command waits": {
+			request: func() state.AttachRequest { r := request(); r.NotAfter = ""; return r },
+			result:  state.AttachDiscarded, reason: reasonLate,
+		},
+		"a wait that cannot be read": {
+			request: func() state.AttachRequest { r := request(); r.NotAfter = "later"; return r },
+			result:  state.AttachDiscarded, reason: reasonLate,
+		},
+		// A control plane with no attach: said as that, and settled.
+		"a 6net with no attach": {
+			request: func() state.AttachRequest { return request() },
+			status:  404, body: `{"error":"` + nonce + `"}`,
+			result: state.AttachRefused, reason: reasonUnsupported, calls: 1,
 		},
 		"no gateway named, so nothing to compare": {
 			request: func() state.AttachRequest { r := request(); r.Enrollment.GatewayCA = ""; return r },
@@ -514,7 +549,244 @@ func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
 }
 
 func request() state.AttachRequest {
-	return state.AttachRequest{ID: "00000000-0000-4000-8000-00000000d001", NodeID: nodeID, Via: state.ViaEnrollment, Enrollment: enrollment()}
+	return state.AttachRequest{
+		ID: "00000000-0000-4000-8000-00000000d001", NodeID: nodeID, Via: state.ViaEnrollment,
+		NotAfter: time.Now().Add(time.Minute).UTC().Format(time.RFC3339), Enrollment: enrollment(),
+	}
+}
+
+// The handoff says how long its command waits, and holds no more of the
+// enrolment than an attach uses.
+func TestDaemon_TheHandoffHasADeadlineAndNoKey(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+
+	type seen struct {
+		raw     []byte
+		request state.AttachRequest
+		at      time.Time
+	}
+	taken := make(chan seen, 1)
+	go func() {
+		for t.Context().Err() == nil {
+			raw, err := os.ReadFile(filepath.Join(store.Dir, "attach.json"))
+			if err != nil {
+				time.Sleep(2 * time.Millisecond)
+				continue
+			}
+			if request, found, _ := store.TakeAttach(); found {
+				taken <- seen{raw, request, time.Now()}
+				return
+			}
+		}
+	}()
+
+	const wait = 300 * time.Millisecond
+	started := time.Now()
+	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: wait}, Deps{Poll: 10 * time.Millisecond})
+	if !errors.Is(err, ErrUnsettled) {
+		t.Fatalf("run = %v, want %v", err, ErrUnsettled)
+	}
+	got := <-taken
+
+	if bytes.Contains(got.raw, []byte(preauth)) || bytes.Contains(got.raw, []byte("fd06:6e7:0:2::1")) {
+		t.Fatal("the handoff holds the pre-auth key or the gateway's address, which an attach does not use")
+	}
+	want := enrollment().ForAttach()
+	if got.request.Enrollment != want || got.request.Enrollment.Nonce != nonce {
+		t.Fatalf("the handoff's enrolment = %+v, want %+v", got.request.Enrollment, want)
+	}
+	notAfter, err := time.Parse(time.RFC3339, got.request.NotAfter)
+	if err != nil {
+		t.Fatalf("not after = %q: %v", got.request.NotAfter, err)
+	}
+	// The command's own wait and a margin, to the second it is written in.
+	earliest, latest := started.Add(wait+handoffMargin).Truncate(time.Second), got.at.Add(wait+handoffMargin)
+	if notAfter.Before(earliest) || notAfter.After(latest) {
+		t.Fatalf("not after = %s, want between %s and %s", notAfter, earliest, latest)
+	}
+}
+
+// A daemon that starts and finds a handoff waiting was not the one it was left
+// for. It takes it, presents nothing, and says so to a command that may still
+// be waiting.
+func TestDaemon_AStartingDaemonDiscardsAHandoffItFindsWaiting(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	hold(t, store.Dir)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second},
+			Deps{Poll: 5 * time.Millisecond})
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Lstat(filepath.Join(store.Dir, "attach.json")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the command left nothing for the daemon")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// A daemon starts, and then looks as it always does.
+	ticks, logs := daemon(t, store, c)
+	looking(t, ticks)
+
+	err := <-done
+	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Temporary || !strings.Contains(err.Error(), "was starting") || !strings.Contains(err.Error(), "not spent") {
+		t.Fatalf("run = %v (exit %d), want it said that a starting daemon did not take it up", err, code)
+	}
+	if c.calls.Load() != 0 || c.asked.Load() != 0 {
+		t.Fatal("a daemon presented a handoff that was waiting before it started")
+	}
+	if claims := mustClaims(t, store); len(claims) != 1 {
+		t.Fatalf("claims = %+v, want nothing recorded", claims)
+	}
+	if !strings.Contains(logs.String(), reasonDaemonStarted) || strings.Contains(logs.String(), nonce) {
+		t.Fatalf("the daemon logged %q", logs.String())
+	}
+	noSecretOnDisk(t, store.Dir)
+}
+
+// A state directory that is another account's: the daemon's own, where it runs
+// as a service user and the command was run as root. The command says whose it
+// is and what to run, and has written nothing there.
+func TestAStateDirectoryThatIsAnotherAccountsIsLeftAlone(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	before, err := os.ReadDir(store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened atomic.Int32
+	owner := func(dir string) error { return &state.OtherOwnerError{Dir: dir, UID: 4294967000} }
+
+	_, err = Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment,
+		Confirm: func(Description) error { t.Error("asked about an attach that cannot be made from here"); return nil }},
+		Deps{Session: sessionAt(c, &opened), Owner: owner})
+	var other *state.OtherOwnerError
+	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || errors.As(err, &other) {
+		t.Fatalf("run = %v (exit %d), want what to run instead", err, code)
+	}
+	for _, said := range []string{store.Dir, "sudo -u '#4294967000' 6net", "Nothing was added"} {
+		if !strings.Contains(err.Error(), said) {
+			t.Fatalf("run = %q, want it to say %q", err, said)
+		}
+	}
+	after, err := os.ReadDir(store.Dir)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("the directory holds %d file(s), had %d: something was written to another account's directory", len(after), len(before))
+	}
+	if c.calls.Load() != 0 || c.asked.Load() != 0 || opened.Load() != 0 {
+		t.Fatal("6net was asked something")
+	}
+}
+
+// A 6net that has no attach says so once it is asked, by either path, and the
+// claim written down for the asking is taken back.
+func TestA6netWithNoAttachIsSaidSoAndNothingIsClaimed(t *testing.T) {
+	for name, withDaemon := range map[string]bool{"no daemon": false, "a daemon": true} {
+		t.Run(name, func(t *testing.T) {
+			c := newControl(t)
+			c.describeStatus, c.describeBody = 404, ``
+			c.status, c.body = 404, ``
+			store := joined(t)
+			var opened atomic.Int32
+			if withDaemon {
+				hold(t, store.Dir)
+				ticks, _ := daemon(t, store, c)
+				looking(t, ticks)
+			}
+			opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second,
+				Confirm: func(Description) error { return nil }}
+			_, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)})
+			var refused *enroll.AttachError
+			if code, _ := exitcodes.Of(err); code != exitcodes.Usage || !errors.As(err, &refused) || !refused.Unsupported() ||
+				!strings.Contains(err.Error(), "this 6net cannot add a machine") {
+				t.Fatalf("run = %v (exit %d), want it said that this 6net cannot", err, code)
+			}
+			if c.calls.Load() != 1 {
+				t.Fatalf("asked %d time(s)", c.calls.Load())
+			}
+			if claims := mustClaims(t, store); len(claims) != 1 {
+				t.Fatalf("claims = %+v, want the claim nothing took to be gone", claims)
+			}
+			noSecretOnDisk(t, store.Dir)
+		})
+	}
+}
+
+// An answer from 6net that leaves out part of what would be agreed to is not
+// put to anybody as a description of less, by either path, and nothing is
+// presented.
+func TestAnAnswerThatLeavesSomethingOutIsNotAskedAbout(t *testing.T) {
+	for name, withDaemon := range map[string]bool{"no daemon": false, "a daemon": true} {
+		t.Run(name, func(t *testing.T) {
+			c := newControl(t)
+			// The enrolment's own organisation, and no word on the rest.
+			c.describeBody = `{"network_id":"00000000-0000-4000-8000-0000000000b2","network_name":"Acme Robotics","network_slug":"acme"}`
+			store := joined(t)
+			var opened atomic.Int32
+			if withDaemon {
+				hold(t, store.Dir)
+				ticks, _ := daemon(t, store, c)
+				looking(t, ticks)
+			}
+			opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second,
+				Confirm: func(d Description) error { t.Errorf("asked about %+v", d); return nil }}
+			_, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)})
+			if err == nil || c.calls.Load() != 0 {
+				t.Fatalf("run = %v after %d attach(es), want a failure and none", err, c.calls.Load())
+			}
+			if withDaemon {
+				if code, _ := exitcodes.Of(err); code != exitcodes.Temporary || !strings.Contains(err.Error(), reasonBadDescription) || !strings.Contains(err.Error(), "not spent") {
+					t.Fatalf("run = %v (exit %d)", err, code)
+				}
+			} else if !errors.Is(err, enroll.ErrDescription) {
+				t.Fatalf("run = %v, want %v", err, enroll.ErrDescription)
+			}
+			if claims := mustClaims(t, store); len(claims) != 1 {
+				t.Fatalf("claims = %+v, want nothing recorded", claims)
+			}
+			noSecretOnDisk(t, store.Dir)
+		})
+	}
+}
+
+// What a daemon wrote down as a description is held to what 6net's own answer
+// must be: everything, or it is not one.
+func TestDaemon_ADescriptionThatLeavesSomethingOutIsNotOne(t *testing.T) {
+	const home, other = "00000000-0000-4000-8000-0000000000b2", "00000000-0000-4000-8000-0000000000b3"
+	whole := state.AttachOutcome{
+		Result: state.AttachDescribed, NetworkID: home, NetworkName: "Acme " + nonce, Person: true,
+		Networks: []state.AttachNetwork{{ID: home, Name: "Acme"}, {ID: other, Name: "Beta\x1b[2J", Slug: "beta"}},
+	}
+	got, err := descriptionOf(whole, nonce)
+	want := Description{Known: true, NetworkID: home, Person: true, Networks: []Network{{ID: home, Name: "Acme"}, {ID: other, Slug: "beta"}}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("description = %+v, %v, want %+v", got, err, want)
+	}
+	for name, change := range map[string]func(*state.AttachOutcome){
+		"no networks":                      func(o *state.AttachOutcome) { o.Networks = nil },
+		"networks without the enrolment's": func(o *state.AttachOutcome) { o.Networks = o.Networks[1:] },
+		"a network that is no identifier":  func(o *state.AttachOutcome) { o.Networks[1].ID = nonce },
+		"a machine's in more than its own": func(o *state.AttachOutcome) { o.Person = false },
+		"an enrolment's own no identifier": func(o *state.AttachOutcome) { o.NetworkID = "acme" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			outcome := whole
+			outcome.Networks = append([]state.AttachNetwork(nil), whole.Networks...)
+			change(&outcome)
+			_, err := descriptionOf(outcome, nonce)
+			if code, _ := exitcodes.Of(err); !errors.Is(err, enroll.ErrDescription) || code != exitcodes.Temporary {
+				t.Fatalf("description = %v (exit %d), want %v", err, code, enroll.ErrDescription)
+			}
+		})
+	}
 }
 
 // A daemon that never looks, or one too old to know how, leaves the enrolment
@@ -780,8 +1052,17 @@ func TestTheEnrolmentIsDescribedBeforeAnybodyIsAsked(t *testing.T) {
 					}}
 				result, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)})
 
-				want := Description{Known: true, NetworkID: "00000000-0000-4000-8000-0000000000b2", NetworkName: "Acme Robotics", NetworkSlug: "acme"}
-				if len(asked) != 1 || asked[0] != want || c.asked.Load() != 1 {
+				// Everything the enrolment would do, by either path: it is a
+				// person's, and these are the networks it reaches today.
+				want := Description{
+					Known: true, NetworkID: "00000000-0000-4000-8000-0000000000b2", NetworkName: "Acme Robotics", NetworkSlug: "acme",
+					Person: true,
+					Networks: []Network{
+						{ID: "00000000-0000-4000-8000-0000000000b2", Name: "Acme Robotics", Slug: "acme"},
+						{ID: "00000000-0000-4000-8000-0000000000b3", Name: "Beta Works", Slug: "beta"},
+					},
+				}
+				if len(asked) != 1 || !reflect.DeepEqual(asked[0], want) || c.asked.Load() != 1 {
 					t.Fatalf("asked %+v after %d question(s) to 6net, want once, about %+v (run = %v)", asked, c.asked.Load(), want, err)
 				}
 				if agree {
@@ -822,7 +1103,7 @@ func TestAControlPlaneThatCannotSayIsSaidSo(t *testing.T) {
 			if _, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)}); err != nil {
 				t.Fatal(err)
 			}
-			if len(asked) != 1 || asked[0] != (Description{}) {
+			if len(asked) != 1 || !reflect.DeepEqual(asked[0], Description{}) {
 				t.Fatalf("asked %+v, want once, with nothing known", asked)
 			}
 		})
@@ -905,6 +1186,10 @@ func TestSettledAnswers(t *testing.T) {
 		"capver":                {state.AttachOutcome{Result: state.AttachRefused, Reason: reasonCapver, Status: 426}, exitcodes.CapverTooOld, nil},
 		"expired":               {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonExpired}, exitcodes.MaterialExpired, enroll.ErrAttachExpired},
 		"another installation":  {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonOtherInstallation}, exitcodes.Usage, enroll.ErrOtherInstallation},
+		"other certificates":    {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonOtherCertificates}, exitcodes.Usage, enroll.ErrOtherCertificates},
+		"taken too late":        {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonLate}, exitcodes.Temporary, nil},
+		"a daemon that started": {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonDaemonStarted}, exitcodes.Temporary, nil},
+		"a 6net with no attach": {state.AttachOutcome{Result: state.AttachRefused, Reason: reasonUnsupported, Status: 404}, exitcodes.Usage, nil},
 		"unsettled":             {state.AttachOutcome{Result: state.AttachFailed, Reason: reasonUnreachable}, exitcodes.Temporary, nil},
 		"a result nobody knows": {state.AttachOutcome{Result: "celebrated", Reason: nonce}, exitcodes.Temporary, nil},
 	} {

@@ -264,9 +264,20 @@ func exchange(ctx context.Context, httpClient *http.Client, base string, env Env
 	if err := store.PurgeAttach(); err != nil {
 		return state.Node{}, fmt.Errorf("enroll: writing down the exchange: %w", err)
 	}
+	// The enrolment is spent by now, so a record that cannot be written does
+	// not undo the join. What an earlier identity left is taken away, so that
+	// it cannot be read as this one's, and the identity is then one with no
+	// record: `6net logout` keeps its key, and adding it to something else
+	// writes the record first or does not happen.
 	first := state.Claim{Via: via, EnrollmentID: env.EnrollmentID, At: time.Now().UTC().Format(time.RFC3339)}
 	if err := store.StartClaims(node.NodeID, first); err != nil {
-		return state.Node{}, fmt.Errorf("enroll: writing down the exchange: %w", err)
+		logf, _ := ctx.Value(logKey{}).(func(string, ...any))
+		if logf != nil {
+			logf("could not write down what this machine joined (%v); it is on 6net, and `6net logout` will keep its key", err)
+		}
+		if err := store.ClearClaims(); err != nil && logf != nil {
+			logf("could not remove an earlier record of what this machine joined: %v", err)
+		}
 	}
 
 	if err := store.SaveNode(node); err != nil {

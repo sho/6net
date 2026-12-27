@@ -205,7 +205,7 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 		t1 := time.Now()
 		exchangeCtx, stop := tsNode.UntilRevoked(ctx)
 		defer stop()
-		stored, err = enroll.Exchange(exchangeCtx, client.Client(), base, env, store)
+		stored, err = enroll.Exchange(enroll.WithLog(exchangeCtx, logf), client.Client(), base, env, store)
 		if err != nil {
 			if revoked := enroll.Revoked(exchangeCtx, err); revoked != nil {
 				err = revoked

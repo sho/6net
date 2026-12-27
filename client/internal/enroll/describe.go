@@ -23,14 +23,39 @@ import (
 // enrolment is for, before deciding to present it. Asking spends nothing.
 const DescribePath = "/overlay/enroll/describe"
 
-// Description is what the control plane says an enrolment is for: the
-// organisation's network. The name and slug are text for a person, cleaned
-// here, and either may be empty.
+// Description is what the control plane says an enrolment is for, which is
+// everything a person agrees to by presenting it.
+//
+// NetworkID, NetworkName and NetworkSlug are the organisation the enrolment was
+// made in. Networks is every network the device would be put in now, that one
+// among them. An enrolment that is a person's puts the device in every
+// organisation the person belongs to, and the device then follows the person:
+// one they join later has it too. Names and slugs are text for a person,
+// cleaned here, and either may be empty.
 type Description struct {
 	NetworkID   string
 	NetworkName string
 	NetworkSlug string
+	// Person reports an enrolment that is a person's and not a machine's.
+	Person   bool
+	Networks []DescribedNetwork
 }
+
+// DescribedNetwork is one network a description names.
+type DescribedNetwork struct {
+	ID   string
+	Name string
+	Slug string
+}
+
+const (
+	// maxDescription bounds the answer read. A person in many organisations has
+	// a long one, and it is still a list of names.
+	maxDescription = 256 << 10
+	// maxDescribedNetworks is the longest list taken for a description. A longer
+	// one is not read as one: nothing is agreed to on a list cut short.
+	maxDescribedNetworks = 512
+)
 
 // ErrNoDescription reports a control plane that has no way to say what an
 // enrolment is for: one from before DescribePath existed. Nothing was spent,
@@ -68,6 +93,60 @@ func sharesWith(value, nonce string) bool {
 		}
 	}
 	return false
+}
+
+// ErrDescription is an answer that does not say, whole, what would be agreed
+// to. It is not taken for a control plane that cannot be asked: that one is
+// said to a person as such, and this one may have left something out.
+var ErrDescription = errors.New("6net's answer about the enrolment could not be read, so what it would add this machine to is not known; the enrolment was not used")
+
+// description reads the control plane's answer. It is an answer only when it
+// says everything: whether the enrolment is a person's, and every network,
+// with the enrolment's own among them.
+func description(body io.Reader, nonce string) (Description, error) {
+	var answer struct {
+		NetworkID   string `json:"network_id"`
+		NetworkName string `json:"network_name"`
+		NetworkSlug string `json:"network_slug"`
+		Person      *bool  `json:"person"`
+		Networks    []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Slug string `json:"slug"`
+		} `json:"networks"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxDescription+1))
+	if err != nil || len(raw) > maxDescription || json.Unmarshal(raw, &answer) != nil {
+		return Description{}, ErrDescription
+	}
+	if Plain(answer.NetworkID, nonce) == "" || answer.Person == nil ||
+		len(answer.Networks) == 0 || len(answer.Networks) > maxDescribedNetworks {
+		return Description{}, ErrDescription
+	}
+
+	described := Description{
+		NetworkID:   answer.NetworkID,
+		NetworkName: Label(answer.NetworkName, nonce),
+		NetworkSlug: Label(answer.NetworkSlug, nonce),
+		Person:      *answer.Person,
+	}
+	home, seen := false, map[string]bool{}
+	for _, network := range answer.Networks {
+		if Plain(network.ID, nonce) == "" || seen[network.ID] {
+			return Description{}, ErrDescription
+		}
+		seen[network.ID] = true
+		home = home || network.ID == answer.NetworkID
+		described.Networks = append(described.Networks, DescribedNetwork{
+			ID: network.ID, Name: Label(network.Name, nonce), Slug: Label(network.Slug, nonce),
+		})
+	}
+	// A machine's enrolment is for its one network, and any enrolment is for
+	// its own.
+	if !home || (!described.Person && len(described.Networks) != 1) {
+		return Description{}, ErrDescription
+	}
+	return described, nil
 }
 
 // Describe asks the control plane what an enrolment is for, as the node that
@@ -110,20 +189,7 @@ func Describe(ctx context.Context, client overlayhttp.Client, base string, ident
 
 	switch response.StatusCode {
 	case http.StatusOK:
-		var answer struct {
-			NetworkID   string `json:"network_id"`
-			NetworkName string `json:"network_name"`
-			NetworkSlug string `json:"network_slug"`
-		}
-		raw, err := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
-		if err != nil || json.Unmarshal(raw, &answer) != nil || Plain(answer.NetworkID, e.Nonce) == "" {
-			return Description{}, errors.New("enroll: the answer about the enrolment could not be read")
-		}
-		return Description{
-			NetworkID:   answer.NetworkID,
-			NetworkName: Label(answer.NetworkName, e.Nonce),
-			NetworkSlug: Label(answer.NetworkSlug, e.Nonce),
-		}, nil
+		return description(response.Body, e.Nonce)
 
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		return Description{}, ErrNoDescription

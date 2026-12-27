@@ -25,6 +25,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os/user"
+	"strconv"
 	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
@@ -38,6 +40,11 @@ import (
 // say what happened. The daemon looks once a second and its one attempt is
 // bounded at thirty, so this covers an attempt that used all of its time.
 const DefaultWait = 60 * time.Second
+
+// handoffMargin is how long past a command's own wait its handoff may still
+// be taken: the moment between a wait ending and the handoff being taken back.
+// A daemon that finds it later than that finds nobody waiting.
+const handoffMargin = 5 * time.Second
 
 // Options are one attach.
 type Options struct {
@@ -62,14 +69,30 @@ type Options struct {
 	Log func(format string, args ...any)
 }
 
-// Description is what the control plane says an enrolment is for.
+// Description is what the control plane says an enrolment is for: everything
+// a person agrees to by adding the machine with it.
 type Description struct {
 	// Known is false when the control plane could not be asked: it is older
 	// than the question. The other fields are then empty.
-	Known       bool
+	Known bool
+	// NetworkID, NetworkName and NetworkSlug are the organisation the
+	// enrolment was made in.
 	NetworkID   string
 	NetworkName string
 	NetworkSlug string
+	// Person reports an enrolment that is a person's. The machine then goes
+	// wherever that person belongs, now and later.
+	Person bool
+	// Networks is every network the machine would be put in now, the
+	// enrolment's own among them.
+	Networks []Network
+}
+
+// Network is one network a description names.
+type Network struct {
+	ID   string
+	Name string
+	Slug string
 }
 
 // Result is a device given to a second tenant.
@@ -89,6 +112,9 @@ type Deps struct {
 	Now func() time.Time
 	// Poll is how often the daemon's answer is looked for. Zero is 250ms.
 	Poll time.Duration
+	// Owner reports a state directory that is another account's. Nil is
+	// state.OwnedByAnother.
+	Owner func(dir string) error
 }
 
 // Default is the real network.
@@ -156,6 +182,16 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 		return Result{}, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
 	}
+	// Before anything is written: a file this account left in another's
+	// directory is not one a daemon there acts on, and a lock this account
+	// made there is one its owner could not open.
+	owner := deps.Owner
+	if owner == nil {
+		owner = state.OwnedByAnother
+	}
+	if err := owner(opts.Dir); err != nil {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
+	}
 	release, err := store.LockAttach()
 	if errors.Is(err, state.ErrAttachBusy) {
 		return Result{}, exitcodes.Wrap(exitcodes.Temporary, err)
@@ -214,7 +250,13 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (R
 
 	if opts.Confirm != nil {
 		described, err := enroll.Describe(ctx, client, base, identity, opts.Enrollment)
-		description := Description{Known: true, NetworkID: described.NetworkID, NetworkName: described.NetworkName, NetworkSlug: described.NetworkSlug}
+		description := Description{
+			Known: true, NetworkID: described.NetworkID, NetworkName: described.NetworkName, NetworkSlug: described.NetworkSlug,
+			Person: described.Person,
+		}
+		for _, network := range described.Networks {
+			description.Networks = append(description.Networks, Network(network))
+		}
 		switch {
 		case errors.Is(err, enroll.ErrNoDescription):
 			description = Description{}
@@ -258,11 +300,9 @@ func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (
 		var description Description
 		switch outcome.Result {
 		case state.AttachDescribed:
-			description = Description{
-				Known:       true,
-				NetworkID:   outcome.NetworkID,
-				NetworkName: enroll.Label(outcome.NetworkName, opts.Enrollment.Nonce),
-				NetworkSlug: enroll.Label(outcome.NetworkSlug, opts.Enrollment.Nonce),
+			description, err = descriptionOf(outcome, opts.Enrollment.Nonce)
+			if err != nil {
+				return Result{}, err
 			}
 		case state.AttachUndescribed:
 		case state.AttachFailed:
@@ -289,6 +329,52 @@ func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (
 	return settled(outcome)
 }
 
+// descriptionOf reads a description out of the daemon's answer. The answer is a
+// file, so it is held to what the control plane's own must be: it says whether
+// the enrolment is a person's and names every network, the enrolment's own
+// among them, or it is not a description.
+func descriptionOf(outcome state.AttachOutcome, nonce string) (Description, error) {
+	description := Description{
+		Known:       true,
+		NetworkID:   enroll.Plain(outcome.NetworkID, nonce),
+		NetworkName: enroll.Label(outcome.NetworkName, nonce),
+		NetworkSlug: enroll.Label(outcome.NetworkSlug, nonce),
+		Person:      outcome.Person,
+	}
+	home := false
+	for _, network := range outcome.Networks {
+		id := enroll.Plain(network.ID, nonce)
+		if id == "" {
+			return Description{}, exitcodes.Wrap(exitcodes.Temporary, enroll.ErrDescription)
+		}
+		home = home || id == description.NetworkID
+		description.Networks = append(description.Networks, Network{
+			ID: id, Name: enroll.Label(network.Name, nonce), Slug: enroll.Label(network.Slug, nonce),
+		})
+	}
+	if description.NetworkID == "" || !home || (!description.Person && len(description.Networks) != 1) {
+		return Description{}, exitcodes.Wrap(exitcodes.Temporary, enroll.ErrDescription)
+	}
+	return description, nil
+}
+
+// otherAccount says what to do about a state directory that is another
+// account's: the daemon's own, where it runs as a service user.
+func otherAccount(err error) error {
+	var other *state.OtherOwnerError
+	if !errors.As(err, &other) {
+		return err
+	}
+	account := "#" + strconv.Itoa(other.UID)
+	if found, err := user.LookupId(strconv.Itoa(other.UID)); err == nil && found.Username != "" {
+		account = found.Username
+	}
+	return fmt.Errorf("this machine's 6net state (%s) belongs to the account %s, which is not the one this command is running as, "+
+		"so nothing can be left there for 6net to act on. Run the same command as that account: `sudo -u '%s' 6net ...`, "+
+		"with an enrollment file given on standard input (`-`, and --yes) if that account cannot read it. "+
+		"Nothing was added and nothing was used", other.Dir, account, account)
+}
+
 // exchange leaves one request for the daemon and waits for its answer.
 func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, kind string) (state.AttachOutcome, error) {
 	id, err := requestID()
@@ -299,7 +385,15 @@ func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, 
 	if err := store.ClearAttachOutcome(); err != nil {
 		return state.AttachOutcome{}, err
 	}
-	request := state.AttachRequest{ID: id, Kind: kind, NodeID: opts.NodeID, Via: opts.Via, Enrollment: opts.Enrollment}
+	wait := opts.Wait
+	if wait <= 0 {
+		wait = DefaultWait
+	}
+	request := state.AttachRequest{
+		ID: id, Kind: kind, NodeID: opts.NodeID, Via: opts.Via,
+		NotAfter:   deps.now().Add(wait + handoffMargin).UTC().Format(time.RFC3339),
+		Enrollment: opts.Enrollment.ForAttach(),
+	}
 	if err := store.OfferAttach(request); err != nil {
 		if errors.Is(err, state.ErrAttachPending) {
 			return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, state.ErrAttachBusy)
@@ -307,10 +401,6 @@ func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, 
 		return state.AttachOutcome{}, err
 	}
 
-	wait := opts.Wait
-	if wait <= 0 {
-		wait = DefaultWait
-	}
 	poll := deps.Poll
 	if poll <= 0 {
 		poll = 250 * time.Millisecond
@@ -391,8 +481,14 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherInstallation)
 		case reasonUnchecked:
 			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrUncheckedInstallation)
+		case reasonOtherCertificates:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherCertificates)
 		case reasonOtherIdentity:
 			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
+		case reasonLate:
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the running 6net daemon came to the enrolment after this command had stopped waiting for it, and did not present it; it was not spent, try again"))
+		case reasonDaemonStarted:
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the 6net daemon was starting and did not take up the enrolment that was waiting for it; it was not spent, try again"))
 		default:
 			return Result{}, fmt.Errorf("the running 6net daemon would not present the enrolment (%s); it was not spent", known(outcome.Reason))
 		}
@@ -411,6 +507,11 @@ const (
 	reasonExpired           = "expired"
 	reasonOtherInstallation = "other_installation"
 	reasonUnchecked         = "installation_unchecked"
+	reasonOtherCertificates = "other_certificates"
+	reasonLate              = "handoff_late"
+	reasonDaemonStarted     = "daemon_started"
+	reasonUnsupported       = "attach_unsupported"
+	reasonBadDescription    = "description_unreadable"
 	reasonOtherIdentity     = "identity_changed"
 	reasonNoDescription     = "no_description"
 	reasonInvalid           = "invalid_request"
@@ -425,7 +526,8 @@ const (
 // outcome is a file, and a file can say anything.
 func known(reason string) string {
 	switch reason {
-	case reasonExpired, reasonOtherInstallation, reasonUnchecked, reasonOtherIdentity, reasonNoDescription,
+	case reasonExpired, reasonOtherInstallation, reasonUnchecked, reasonOtherCertificates, reasonOtherIdentity, reasonNoDescription,
+		reasonLate, reasonDaemonStarted, reasonUnsupported, reasonBadDescription,
 		reasonInvalid, reasonNoIdentity, reasonState,
 		reasonCapver, reasonUnreachable, reasonUnanswered,
 		"refused", "compromised", "already_claimed", "organization_closed",

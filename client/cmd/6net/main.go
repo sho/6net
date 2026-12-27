@@ -290,8 +290,8 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 	// Asked once 6net itself has said what the enrollment is for, and before
 	// the enrollment is used. With --yes the same is said and not asked.
 	confirm := func(description attach.Description) error {
-		what := fmt.Sprintf("This machine is on 6net already, as device %s.\n%s\n%s",
-			terminal.Text(node.NodeID), describeEnrollment(description), attachGains)
+		what := fmt.Sprintf("This machine is on 6net already, as device %s.\n%s",
+			terminal.Text(node.NodeID), describeEnrollment(description))
 		if yes {
 			fmt.Fprintln(stderr, what)
 			return nil
@@ -333,31 +333,57 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 
 // attachGains is what an organization gets when a machine is added to it, said
 // before a person agrees.
-const attachGains = "Adding it gives this machine an address in that organization's network. The organization\n" +
-	"sees the machine there (its name, its address and when it is online), and its administrators\n" +
-	"decide which of its members can reach this machine and what this machine can reach in their\n" +
-	"network. They can remove it from their organization. The machine keeps its key and everything\n" +
-	"it already belongs to."
+const attachGains = "Each organization the machine is in sees it there (its name, its address and when it is online),\n" +
+	"and its administrators decide which of its members can reach this machine and what this machine\n" +
+	"can reach in their network. They can remove it from their organization. The machine keeps its key\n" +
+	"and everything it already belongs to."
 
-// describeEnrollment says which organization an enrollment is for, in 6net's
-// own words where it gave them.
+// describeEnrollment says what adding the machine with an enrollment agrees
+// to, in 6net's own words where it gave them: every network the machine would
+// be put in, and, for a person's enrollment, that the machine goes on to follow
+// that person.
 func describeEnrollment(d attach.Description) string {
 	if !d.Known {
-		return "This 6net is too old to say which organization this enrollment is for, so that is not known here.\n" +
-			"Whoever gave you the enrollment is who would be given this machine."
+		return "This 6net is too old to say what this enrollment is for, so that is not known here.\n" +
+			"Whoever gave you the enrollment is who would be given this machine. If the enrollment is a\n" +
+			"person's, the machine gets an address in every organization that person belongs to, and in\n" +
+			"any they join later.\n" + attachGains
 	}
-	name := d.NetworkName
+	home := attach.Network{ID: d.NetworkID, Name: d.NetworkName, Slug: d.NetworkSlug}
+	if !d.Person {
+		return fmt.Sprintf("6net says this enrollment is a machine's, for %s.\n"+
+			"Adding it gives this machine an address in that organization's network, and in no other.\n%s",
+			networkLabel(home), attachGains)
+	}
+
+	var text strings.Builder
+	fmt.Fprintf(&text, "6net says this enrollment is a person's, made in %s.\n", networkLabel(home))
+	text.WriteString("Adding it gives this machine to that person. It gets an address in the network of every\n" +
+		"organization they belong to, which today is:\n")
+	for _, network := range d.Networks {
+		fmt.Fprintf(&text, "  %s\n", networkLabel(network))
+	}
+	text.WriteString("From then on the machine follows that person's memberships: an organization they join later\n" +
+		"reaches this machine too, and nothing asks here again.\n")
+	text.WriteString(attachGains)
+	return text.String()
+}
+
+// networkLabel names one network for a person: by what 6net calls its
+// organization where it said, and always by its id.
+func networkLabel(n attach.Network) string {
+	name := n.Name
 	if name == "" {
-		name = d.NetworkSlug
+		name = n.Slug
 	}
-	if name == "" {
-		return fmt.Sprintf("6net says this enrollment is for an organization it gives no name for (network %s).", terminal.Text(d.NetworkID))
+	switch {
+	case name == "":
+		return fmt.Sprintf("an organization 6net gives no name for (network %s)", terminal.Text(n.ID))
+	case n.Slug != "" && n.Slug != name:
+		return fmt.Sprintf("the organization %q (%s, network %s)", terminal.Text(name), terminal.Text(n.Slug), terminal.Text(n.ID))
+	default:
+		return fmt.Sprintf("the organization %q (network %s)", terminal.Text(name), terminal.Text(n.ID))
 	}
-	if d.NetworkSlug != "" && d.NetworkSlug != name {
-		return fmt.Sprintf("6net says this enrollment is for the organization %q (%s, network %s).",
-			terminal.Text(name), terminal.Text(d.NetworkSlug), terminal.Text(d.NetworkID))
-	}
-	return fmt.Sprintf("6net says this enrollment is for the organization %q (network %s).", terminal.Text(name), terminal.Text(d.NetworkID))
 }
 
 // confirmLeave stands between `6net leave` and a device that more than one

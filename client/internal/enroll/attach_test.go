@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -147,6 +148,11 @@ func TestAttachRefusals(t *testing.T) {
 		"gateway down":        {502, `<html>` + attachNonce + `</html>`, "", 0, false, false},
 		// A response that echoes what was sent is not repeated to anyone.
 		"an echo of the request": {403, `{"error":"` + attachNonce + `"}`, "", exitcodes.EnrollRefused, true, true},
+		// A control plane with no attach at all: nothing took the enrolment.
+		"no such place":          {404, `{"error":"` + attachNonce + `"}`, "", exitcodes.Usage, true, true},
+		"no such way of asking":  {405, ``, "", exitcodes.Usage, true, true},
+		"not implemented":        {501, `{"error":"refused"}`, "", exitcodes.Usage, true, true},
+		"a server that is wrong": {500, ``, "", 0, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -170,6 +176,10 @@ func TestAttachRefusals(t *testing.T) {
 				if strings.Contains(err.Error(), secret) {
 					t.Fatalf("the refusal prints a secret: %v", err)
 				}
+			}
+			unsupported := tc.status == 404 || tc.status == 405 || tc.status == 501
+			if refused.Unsupported() != unsupported || strings.Contains(err.Error(), "this 6net cannot add a machine") != unsupported {
+				t.Fatalf("unsupported = %t, said %q", refused.Unsupported(), err)
 			}
 		})
 	}
@@ -211,12 +221,8 @@ func TestSameInstallation(t *testing.T) {
 		t.Fatalf("the same installation, by another network's gateway address, was refused: %v", err)
 	}
 	for name, change := range map[string]func(*state.Enrollment){
-		"another head":   func(e *state.Enrollment) { e.HeadURL = "https://head.elsewhere.example" },
-		"another origin": func(e *state.Enrollment) { e.Origin = "https://control.elsewhere.example" },
-		"another gateway CA": func(e *state.Enrollment) {
-			e.GatewayCA = testCA(2)
-		},
-		"another gateway port":   func(e *state.Enrollment) { e.GatewayPort = 8443 },
+		"another head":           func(e *state.Enrollment) { e.HeadURL = "https://head.elsewhere.example" },
+		"another origin":         func(e *state.Enrollment) { e.Origin = "https://control.elsewhere.example" },
 		"no head named":          func(e *state.Enrollment) { e.HeadURL = "" },
 		"a head that only looks": func(e *state.Enrollment) { e.HeadURL = "https://head.example.evil.example" },
 	} {
@@ -247,20 +253,36 @@ func TestSameInstallation(t *testing.T) {
 			}
 		})
 	}
-	// The certificates are compared as sets: the same ones in another order
-	// match, and one more or one fewer does not.
-	t.Run("the same certificates in another order", func(t *testing.T) {
-		identity, e := attachIdentity(), attachEnrollment()
-		identity.CAPEM, e.GatewayCA = testCA(1)+testCA(2), testCA(2)+"\n\n"+testCA(1)
-		if err := SameInstallation(identity, e); err != nil {
+	// The certificates are compared as sets, and the enrolment's must all be
+	// ones the node holds. The node may hold more: it holds the old root and
+	// the new one while 6net replaces its gateway's.
+	for name, tc := range map[string]struct {
+		ours, theirs string
+		want         error
+	}{
+		"the same certificates in another order": {testCA(1) + testCA(2), testCA(2) + "\n\n" + testCA(1), nil},
+		"some of the node's (a subset)":          {testCA(1) + testCA(2), testCA(2), nil},
+		"the node's and one more (a superset)":   {testCA(1), testCA(1) + testCA(2), ErrOtherCertificates},
+		"none of the node's (disjoint)":          {testCA(1), testCA(2), ErrOtherCertificates},
+		"some of the node's and one that is not": {testCA(1) + testCA(2), testCA(2) + testCA(3), ErrOtherCertificates},
+		"none at all (empty)":                    {testCA(1), "", ErrUncheckedInstallation},
+		"nothing but space (empty)":              {testCA(1), " \n", ErrUncheckedInstallation},
+	} {
+		t.Run(name, func(t *testing.T) {
+			identity, e := attachIdentity(), attachEnrollment()
+			identity.CAPEM, e.GatewayCA = tc.ours, tc.theirs
+			if err := SameInstallation(identity, e); !errors.Is(err, tc.want) {
+				t.Fatalf("= %v, want %v", err, tc.want)
+			}
+		})
+	}
+	// The port is the gateway's in the enrolment's own network. It must be
+	// named, and it is not compared.
+	t.Run("another gateway port", func(t *testing.T) {
+		e := attachEnrollment()
+		e.GatewayPort = 8443
+		if err := SameInstallation(attachIdentity(), e); err != nil {
 			t.Fatalf("= %v, want a match", err)
-		}
-	})
-	t.Run("one certificate more", func(t *testing.T) {
-		identity, e := attachIdentity(), attachEnrollment()
-		e.GatewayCA = testCA(1) + testCA(2)
-		if err := SameInstallation(identity, e); !errors.Is(err, ErrOtherInstallation) {
-			t.Fatalf("= %v, want %v", err, ErrOtherInstallation)
 		}
 	})
 	t.Run("a node with no head on record", func(t *testing.T) {
@@ -334,6 +356,22 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 			t.Fatal("a refused attach left a claim nobody holds")
 		}
 	})
+
+	// A control plane with no attach took nothing, so nothing is claimed.
+	for _, status := range []int{404, 405, 501} {
+		t.Run(fmt.Sprintf("no attach here (%d): the claim is taken back", status), func(t *testing.T) {
+			server, _ := answer(status, "")
+			store := started(t)
+			_, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow)
+			var refused *AttachError
+			if !errors.As(err, &refused) || !refused.Unsupported() {
+				t.Fatalf("spend = %v, want it said that this 6net cannot", err)
+			}
+			if !store.OnlyLogin("node-1") {
+				t.Fatal("an attach nothing could take left a claim nobody holds")
+			}
+		})
+	}
 
 	t.Run("already claimed: the tenant does hold it, so the claim stays", func(t *testing.T) {
 		server, _ := answer(409, `{"error":"already_claimed"}`)
@@ -432,6 +470,7 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 		"unreadable expiry":    {func(e *state.Enrollment) { e.ExpiresAt = "soon" }, ErrAttachExpired},
 		"another installation": {func(e *state.Enrollment) { e.HeadURL = "https://head.elsewhere.example" }, ErrOtherInstallation},
 		"no gateway named":     {func(e *state.Enrollment) { e.GatewayCA, e.GatewayPort = "", 0 }, ErrUncheckedInstallation},
+		"other certificates":   {func(e *state.Enrollment) { e.GatewayCA = testCA(2) }, ErrOtherCertificates},
 	} {
 		t.Run(name+": not presented, and not recorded", func(t *testing.T) {
 			server, calls := answer(200, ok)
@@ -466,6 +505,72 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 			t.Fatalf("spend = %v after %d call(s)", err, *calls)
 		}
 	})
+}
+
+// A first join is not undone by a record that cannot be written: the
+// enrolment is spent by then. The identity is one with no record, which is
+// read as "another tenant may hold it", and nothing is added to it without
+// one.
+func TestExchangeSucceedsWhenTheClaimsRecordCannotBeWritten(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"node_id":"node-1","node_credential":"cred","runtime_token":""}`)
+	}))
+	defer server.Close()
+	store := &state.Store{Dir: t.TempDir()}
+	// Something in the record's place that can be neither replaced nor removed.
+	if err := os.MkdirAll(filepath.Join(store.Dir, "claims.json", "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var said []string
+	ctx := WithLog(t.Context(), func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) })
+	env := Env{HeadURL: "https://head.example", EnrollmentID: "enrollment-1", Nonce: "n", Hostname: "box", StateDir: store.Dir, Via: state.ViaLogin}
+
+	node, err := Exchange(ctx, server.Client(), server.URL, env, store)
+	if err != nil || node.NodeID != "node-1" {
+		t.Fatalf("exchange = %+v, %v, want the join to stand", node, err)
+	}
+	if stored, err := store.LoadNode(); err != nil || stored.NodeID != "node-1" {
+		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+	if len(said) == 0 || !strings.Contains(said[0], "could not write down") {
+		t.Fatalf("said %q, want it said that the record was not written", said)
+	}
+	if store.OnlyLogin("node-1") {
+		t.Fatal("an identity with no record reads as held by login alone")
+	}
+	// An attach still wants the record first.
+	attach := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("an enrolment was presented with no record of the claim")
+	}))
+	defer attach.Close()
+	if _, err := Spend(t.Context(), attach.Client(), attach.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow); !errors.Is(err, ErrClaimNotRecorded) {
+		t.Fatalf("spend = %v, want %v", err, ErrClaimNotRecorded)
+	}
+}
+
+// What is in the record's place and can be taken away is taken away, so that
+// nothing an earlier identity left is read as this one's.
+func TestExchangeRemovesWhatItCannotReplace(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"node_id":"node-1","node_credential":"cred","runtime_token":""}`)
+	}))
+	defer server.Close()
+	store := &state.Store{Dir: t.TempDir()}
+	// In the record's place, not replaceable by a file, and removable.
+	inTheWay := filepath.Join(store.Dir, "claims.json")
+	if err := os.Mkdir(inTheWay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := Env{HeadURL: "https://head.example", EnrollmentID: "enrollment-1", Nonce: "n", Hostname: "box", StateDir: store.Dir}
+	if _, err := Exchange(t.Context(), server.Client(), server.URL, env, store); err != nil {
+		t.Fatalf("exchange = %v, want the join to stand", err)
+	}
+	if _, err := os.Lstat(inTheWay); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("what was in the record's place is still there: %v", err)
+	}
+	if _, err := store.LoadClaims("node-1"); !errors.Is(err, state.ErrNoClaims) {
+		t.Fatalf("claims = %v, want %v", err, state.ErrNoClaims)
+	}
 }
 
 // The exchange is where an identity's record begins.

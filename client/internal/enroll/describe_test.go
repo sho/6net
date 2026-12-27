@@ -3,16 +3,27 @@ package enroll
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 )
 
-const describedNetwork = "00000000-0000-4000-8000-0000000000b2"
+const (
+	describedNetwork = "00000000-0000-4000-8000-0000000000b2"
+	describedOther   = "00000000-0000-4000-8000-0000000000b3"
+)
+
+// machines is an answer about a machine's enrolment, with the rest of the
+// body as given.
+func machines(rest string) string {
+	return `{"network_id":"` + describedNetwork + `","person":false,"networks":[{"id":"` + describedNetwork + `"}]` + rest + `}`
+}
 
 // Asking what an enrolment is for is made as an attach is: the nonce and the
 // node's own credential, together.
@@ -24,16 +35,86 @@ func TestDescribeAsksWithTheNonceAndTheNodesCredential(t *testing.T) {
 			body["enrollment_id"] != attachEnrollmentID || body["nonce"] != attachNonce {
 			t.Errorf("asked %s %s as %q with %v", r.Method, r.URL.Path, r.Header.Get("Authorization"), body)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"network_id": describedNetwork, "network_name": "  Acme Robotics ", "network_slug": "acme",
+			"person": true,
+			"networks": []map[string]string{
+				{"id": describedNetwork, "name": "  Acme Robotics ", "slug": "acme"},
+				{"id": describedOther, "name": "Beta " + attachNonce, "slug": "beta"},
+			},
 		})
 	}))
 	defer server.Close()
 
 	got, err := Describe(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment())
-	if err != nil || got != (Description{NetworkID: describedNetwork, NetworkName: "Acme Robotics", NetworkSlug: "acme"}) {
+	want := Description{
+		NetworkID: describedNetwork, NetworkName: "Acme Robotics", NetworkSlug: "acme",
+		Person: true,
+		Networks: []DescribedNetwork{
+			{ID: describedNetwork, Name: "Acme Robotics", Slug: "acme"},
+			// Cleaned as the enrolment's own name is.
+			{ID: describedOther, Slug: "beta"},
+		},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("describe = %+v, %v", got, err)
 	}
+}
+
+// A description is everything that would be agreed to, or it is not one. An
+// answer that leaves any of it out is not read as "only this network".
+func TestADescriptionThatLeavesSomethingOutIsNotOne(t *testing.T) {
+	home := `{"id":"` + describedNetwork + `"}`
+	other := `{"id":"` + describedOther + `"}`
+	head := `{"network_id":"` + describedNetwork + `"`
+	var long strings.Builder
+	for i := 0; i <= maxDescribedNetworks; i++ {
+		fmt.Fprintf(&long, `,{"id":"00000000-0000-4000-8000-%012d"}`, i)
+	}
+	for name, body := range map[string]string{
+		"no list of networks":                  head + `,"person":true}`,
+		"an empty list":                        head + `,"person":true,"networks":[]}`,
+		"no word on whose it is":               head + `,"networks":[` + home + `]}`,
+		"a list without the enrolment's own":   head + `,"person":true,"networks":[` + other + `]}`,
+		"a network that is not an identifier":  head + `,"person":true,"networks":[` + home + `,{"id":"beta"}]}`,
+		"a network that is the nonce":          head + `,"person":true,"networks":[` + home + `,{"id":"` + attachNonce + `"}]}`,
+		"a network named twice":                head + `,"person":true,"networks":[` + home + `,` + home + `]}`,
+		"a machine's, in more than its own":    head + `,"person":false,"networks":[` + home + `,` + other + `]}`,
+		"a list longer than is taken":          head + `,"person":true,"networks":[` + home + long.String() + `]}`,
+		"an answer longer than is read":        head + `,"person":true,"networks":[` + home + `],"pad":"` + strings.Repeat("a", maxDescription) + `"}`,
+		"an answer that is not an answer":      `<html>` + attachNonce + `</html>`,
+		"the enrolment's own is no identifier": `{"network_id":"acme","person":false,"networks":[{"id":"acme"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			got, err := Describe(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment())
+			if !errors.Is(err, ErrDescription) || errors.Is(err, ErrNoDescription) {
+				t.Fatalf("= %+v, %v, want %v", got, err, ErrDescription)
+			}
+			if strings.Contains(err.Error(), attachNonce) {
+				t.Fatalf("the error carries the nonce: %v", err)
+			}
+		})
+	}
+
+	// The longest list that is taken, and a person in one organisation.
+	t.Run("as many networks as are taken", func(t *testing.T) {
+		var most strings.Builder
+		for i := 1; i < maxDescribedNetworks; i++ {
+			fmt.Fprintf(&most, `,{"id":"00000000-0000-4000-8000-%012d","name":"Organisation %d"}`, i, i)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, head+`,"person":true,"networks":[`+home+most.String()+`]}`)
+		}))
+		defer server.Close()
+		got, err := Describe(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment())
+		if err != nil || len(got.Networks) != maxDescribedNetworks || !got.Person {
+			t.Fatalf("= %d network(s), %v", len(got.Networks), err)
+		}
+	})
 }
 
 func TestDescribeAnswers(t *testing.T) {
@@ -58,17 +139,17 @@ func TestDescribeAnswers(t *testing.T) {
 				t.Fatalf("= %v, want a failure that is not \"cannot be asked\"", err)
 			}
 		}},
-		"a network that is not an identifier": {200, `{"network_id":"acme","network_name":"Acme"}`, func(t *testing.T, _ Description, err error) {
-			if err == nil {
-				t.Fatal("an answer with no usable network was accepted")
+		"a machine's enrolment": {200, machines(`,"network_name":"Acme","network_slug":"acme"`), func(t *testing.T, got Description, err error) {
+			if err != nil || got.Person || len(got.Networks) != 1 || got.Networks[0].ID != describedNetwork || got.NetworkName != "Acme" {
+				t.Fatalf("= %+v, %v", got, err)
 			}
 		}},
-		"a name that carries the nonce": {200, `{"network_id":"` + describedNetwork + `","network_name":"Acme ` + attachNonce + `","network_slug":"acme"}`, func(t *testing.T, got Description, err error) {
+		"a name that carries the nonce": {200, machines(`,"network_name":"Acme ` + attachNonce + `","network_slug":"acme"`), func(t *testing.T, got Description, err error) {
 			if err != nil || got.NetworkName != "" || got.NetworkSlug != "acme" {
 				t.Fatalf("= %+v, %v, want the name dropped", got, err)
 			}
 		}},
-		"a name with a control character": {200, `{"network_id":"` + describedNetwork + `","network_name":"Acme\u001b[2J"}`, func(t *testing.T, got Description, err error) {
+		"a name with a control character": {200, machines(`,"network_name":"Acme\u001b[2J"`), func(t *testing.T, got Description, err error) {
 			if err != nil || got.NetworkName != "" {
 				t.Fatalf("= %+v, %v, want the name dropped", got, err)
 			}
