@@ -8,9 +8,9 @@
     <meta name="theme-color" content="#0c0c0b" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
-      content="6net gives every device, server and agent an IPv6 address in each organisation it belongs to, a readable DNS name, and default-deny service access governed by HuJSON policy."
+      content="6net puts one device, server or agent in many organisations at once, with a separate address and name in each. Nothing is open by default: access is shared or granted by policy."
     />
-    <title>6net · Private IPv6 networks for machines and agents</title>
+    <title>6net · One device in many organisations, nothing open by default</title>
     <link rel="canonical" href="https://6net.io/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
     <link rel="stylesheet" href="/style.css?v=2" />
@@ -40,13 +40,12 @@
     <main id="main">
       <section class="hero wrap" aria-labelledby="hero-title">
         <div class="hero-copy">
-          <h1 id="hero-title">Private IPv6 networks for machines and agents.</h1>
+          <h1 id="hero-title">One device in many organisations at once. Nothing open by default.</h1>
           <p class="lede">
-            Every device, server and agent gets an IPv6 address inside each
-            organisation’s <code>/80</code>, a readable <code>6net.io</code>
-            DNS name, and default-deny service access governed by HuJSON
-            policy. One node can belong to several organisations at once,
-            without switching networks.
+            A device, server or agent joins once and holds a separate address
+            and name in each organisation it belongs to, all at the same time.
+            Joining opens no ports. A service is reachable only when it is
+            shared, or when the organisation’s policy allows it.
           </p>
           <div class="actions">
             <a class="button" href="https://login.6net.io/login">Sign in</a>
@@ -172,12 +171,13 @@
           </div>
           <div class="grid">
             <article>
-              <h3>One node, multiple organisations</h3>
+              <h3>IPv6-only, a prefix per organisation</h3>
               <p>
-                Each organisation gets its own <code>/80</code> inside
-                <code>fd06:6e7::/48</code>. A machine or agent joins every
-                organisation it belongs to at the same time, with no
-                disconnecting from one network to reach another.
+                6net is IPv6-only because that keeps this simple. Each
+                organisation gets its own <code>/80</code> inside
+                <code>fd06:6e7::/48</code>, so a device’s addresses never
+                overlap, and it stays in every organisation at the same time
+                with no switching between networks.
               </p>
             </article>
             <article>
@@ -192,7 +192,8 @@
               <h3>Default-deny services and HuJSON policy</h3>
               <p>
                 Joining a network opens no ports. Share a single service
-                explicitly, or govern traffic with Tailscale-compatible HuJSON:
+                explicitly, or govern traffic with a HuJSON policy in
+                <a href="https://github.com/sho/6net/blob/main/docs/policy.md">a subset of Tailscale’s policy syntax</a>:
                 <code>groups</code>, <code>tagOwners</code>,
                 <code>grants</code>, <code>exports</code> for cross-organisation
                 links, and inline <code>tests</code> that must pass before a
@@ -221,24 +222,27 @@
               The client is a fork of Tailscale, reworked for an IPv6-only
               overlay and for membership in several organisations at once. 6net
               uses its own routing table and DNS namespace, so it runs cleanly
-              alongside a Tailscale install on the same machine.
+              alongside a Tailscale install on the same machine. 6net’s own
+              code is MIT. The two forks keep their BSD-3-Clause licence, so a
+              built <code>6net</code> binary, which compiles the client fork
+              in, carries both.
             </p>
             <ul class="repos">
               <li>
                 <a href="https://github.com/gentility-ai/genscale">gentility-ai/genscale</a>
-                <span>Client, a fork of Tailscale</span>
+                <span>Client engine, a fork of Tailscale · BSD-3-Clause</span>
               </li>
               <li>
                 <a href="https://github.com/6net-dev/headscale">6net-dev/headscale</a>
-                <span>Head server, a fork of headscale</span>
+                <span>Head server, a fork of headscale · BSD-3-Clause</span>
               </li>
               <li>
                 <a href="https://github.com/gentility-ai/derpex">gentility-ai/derpex</a>
-                <span>DERP relay</span>
+                <span>DERP relay · MIT</span>
               </li>
               <li>
                 <a href="https://github.com/sho/6net">sho/6net</a>
-                <span>Control plane, accounts and the <code>6net</code> CLI, MIT licensed</span>
+                <span>Control plane, accounts and the <code>6net</code> CLI source · MIT</span>
               </li>
             </ul>
           </div>
@@ -298,7 +302,7 @@
           <a href="https://github.com/6net-dev">GitHub</a>
           <a href="https://github.com/sho/6net">Source</a>
         </nav>
-        <p class="fine">MIT license · In production at Gentility</p>
+        <p class="fine">MIT, forks BSD-3-Clause · In production at Gentility</p>
       </div>
     </footer>
   </body>
