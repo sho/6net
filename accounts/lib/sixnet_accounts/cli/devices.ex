@@ -68,6 +68,7 @@ defmodule SixnetAccounts.Cli.Devices do
           name: String.t() | nil,
           first_seen_at: DateTime.t(),
           removing: boolean(),
+          needs_attention: boolean(),
           last_seen_at: String.t() | nil,
           shares: [SixnetAccounts.Cli.Shares.live()],
           addresses: [
@@ -79,6 +80,10 @@ defmodule SixnetAccounts.Cli.Devices do
   The account's devices, the first seen first, each with its address in each
   organisation, and, as the control API has them now, when it last saw each
   and the ports each shares. `live: false` leaves out the calls that ask.
+
+  `needs_attention` is a device that was to be removed and could not be
+  (`SixnetAccounts.Orgs.Device`): it is still on 6net, and an operator has
+  been told.
   """
   @spec list(Account.t(), keyword()) :: [listed()]
   def list(%Account{id: id} = account, opts \\ []) do
@@ -116,11 +121,14 @@ defmodule SixnetAccounts.Cli.Devices do
         else: {%{}, %{}}
 
     for device <- devices do
+      removing = removing?(removing, device)
+
       %{
         node_id: device.node_id,
         name: device.name,
         first_seen_at: device.first_seen_at,
-        removing: removing?(removing, device),
+        removing: removing,
+        needs_attention: not removing and not is_nil(device.removal_refused_at),
         last_seen_at: seen[device.node_id],
         shares: Map.get(shares, device.node_id, []),
         addresses: Map.get(addresses, device.node_id, [])

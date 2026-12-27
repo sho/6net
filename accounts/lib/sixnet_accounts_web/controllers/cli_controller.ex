@@ -81,6 +81,7 @@ defmodule SixnetAccountsWeb.CliController do
             this_device: device.node_id == token.node_id,
             first_seen_at: device.first_seen_at,
             removing: device.removing,
+            needs_attention: device.needs_attention,
             shares: device.shares,
             addresses:
               for address <- device.addresses do

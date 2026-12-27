@@ -421,5 +421,29 @@ defmodule SixnetAccounts.Control.Lanes do
     )
   end
 
+  # A removal of a device that was refused leaves the device there, and the
+  # account's row for it says so: it is shown to its owner as needing
+  # attention, and the events reader does not ask for the same removal again
+  # (`SixnetAccounts.Control.Events`). The row is the one the command meant,
+  # as for a removal that took effect.
+  defp refused(%Command{kind: :remove_device} = command) do
+    %Command{account_id: owner, body: %{"node_id" => node} = body} = command
+    now = DateTime.utc_now()
+
+    theirs =
+      from(d in Device,
+        where: d.node_id == ^node and d.account_id == ^owner,
+        where: is_nil(d.removed_at) and is_nil(d.removal_refused_at)
+      )
+
+    theirs =
+      case body["enrollment_id"] do
+        nil -> theirs
+        claim -> where(theirs, [d], is_nil(d.enrollment_id) or d.enrollment_id == ^claim)
+      end
+
+    Repo.update_all(theirs, set: [removal_refused_at: now, updated_at: now])
+  end
+
   defp refused(_command), do: :ok
 end
