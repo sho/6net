@@ -240,13 +240,15 @@ if connector_manifest_url = trimmed.("CONNECTOR_MANIFEST_URL") do
   # the signature at the same address with .sig on the end of the path, so the
   # address is a path and nothing after it: a query string or a fragment would
   # take the suffix instead. The client refuses any address outside the same
-  # pattern (client/internal/selfupdate/address.go), and the cases both must
-  # agree on are in test/fixtures/connector/manifest_urls.json. It is written
-  # out and not left to URI because the two languages' parsers disagree about
-  # spaces, escapes, empty ports and more. The first group is the port, the
-  # second the path.
+  # pattern (client/internal/advert/address.go), and the cases both must agree
+  # on are in test/fixtures/connector/manifest_urls.json. The host is a name
+  # whose last label starts with a letter, which no spelling of an IP address
+  # is: a client fetches a release only from the public internet, by name. It
+  # is written out and not left to URI because the two languages' parsers
+  # disagree about spaces, escapes, empty ports and more. The first group is
+  # the port, the second the path.
   manifest_address =
-    ~r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::([1-9][0-9]{0,4}))?((?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+)+)\z"
+    ~r"\Ahttps://(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?((?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+)+)\z"
 
   with [_address, port, path] <- Regex.run(manifest_address, connector_manifest_url),
        true <- port == "" or String.to_integer(port) in 1..65_535,
@@ -256,8 +258,8 @@ if connector_manifest_url = trimmed.("CONNECTOR_MANIFEST_URL") do
     config :sixnet, :connector_manifest_url, connector_manifest_url
   else
     _invalid ->
-      raise "CONNECTOR_MANIFEST_URL must be https://HOST[:PORT]/PATH, with a port from 1 to 65535 " <>
-              "and no credentials, query string or fragment"
+      raise "CONNECTOR_MANIFEST_URL must be https://HOST[:PORT]/PATH, with a host name and not " <>
+              "an IP address, a port from 1 to 65535, and no credentials, query string or fragment"
   end
 end
 

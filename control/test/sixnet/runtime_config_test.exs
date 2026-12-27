@@ -102,7 +102,7 @@ defmodule Sixnet.RuntimeConfigTest do
     end
   end
 
-  # The client's suite reads the same file (internal/selfupdate), so a version
+  # The client's suite reads the same file (internal/version), so a version
   # is one to both or to neither.
   test "CONNECTOR_LATEST_VERSION is a version by the grammar the client reads" do
     %{"ascending" => groups, "invalid" => invalid} = fixture("versions.json")
@@ -130,7 +130,9 @@ defmodule Sixnet.RuntimeConfigTest do
                   https://releases.example/manifest.json#a
                   https://releases.example/manifest.json?track=stable
                   https://releases.example:0/manifest.json
-                  https://releases.example:65536/manifest.json) do
+                  https://releases.example:65536/manifest.json
+                  https://169.254.169.254/manifest.json
+                  https://127.0.0.1:8443/manifest.json) do
       assert_raise RuntimeError, ~r/CONNECTOR_MANIFEST_URL must be/, fn ->
         read(%{"CONNECTOR_LATEST_VERSION" => "0.1.40", "CONNECTOR_MANIFEST_URL" => url})
       end
@@ -144,7 +146,7 @@ defmodule Sixnet.RuntimeConfigTest do
     end
   end
 
-  # The client's suite reads the same file (internal/selfupdate), so an
+  # The client's suite reads the same file (internal/advert), so an
   # address is a manifest's to both or to neither, and the client's ".sig" is
   # always on the end of a path.
   test "CONNECTOR_MANIFEST_URL is an address by the grammar the client fetches" do
