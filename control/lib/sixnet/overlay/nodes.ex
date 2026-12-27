@@ -36,6 +36,7 @@ defmodule Sixnet.Overlay.Nodes do
   alias Sixnet.Overlay.Connections
   alias Sixnet.Actor
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.DerpRevocations
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
@@ -67,7 +68,9 @@ defmodule Sixnet.Overlay.Nodes do
   is appended (`Sixnet.Overlay.NodeSubject`).
 
   The node is claimed for the owner's tenant in the same append. Pass the
-  `:enrollment_id` that brought it, if one did, for the claim to name.
+  `:enrollment_id` that brought it, if one did, for the claim to name, and a
+  `:claim_expires_at` for a claim that lapses then
+  (`Sixnet.Overlay.ClaimExpiry`).
   """
   @spec enroll(Actor.t(), map()) :: {:ok, Node.t()} | {:error, term()}
   def enroll(%Actor{} = actor, attrs) do
@@ -94,8 +97,9 @@ defmodule Sixnet.Overlay.Nodes do
   @doc """
   Claims a node that is already on the network for a subject of another tenant.
 
-  `attrs` names the subject as `enroll/2`'s do, the `:name` the node has there
-  and the `:enrollment_id` that tenant issued. Whether the tenant agreed is the
+  `attrs` names the subject as `enroll/2`'s do, the `:name` the node has there,
+  the `:enrollment_id` that tenant issued and, for a claim that lapses, its
+  `:claim_expires_at`. Whether the tenant agreed is the
   caller's to have checked (`Sixnet.Overlay.EnrollmentFlow.attach/3`), and the
   caller holds the subject's lock.
 
@@ -150,7 +154,15 @@ defmodule Sixnet.Overlay.Nodes do
     |> Map.take([:name, :machine_id, :user_id, :case_runtime_id, :enrollment_id])
     |> Map.merge(%{claim_id: UUIDv7.generate(), tenant_id: owner_tenant(attrs)})
     |> Map.new(fn {key, value} -> {to_string(key), value} end)
+    |> claim_expiry(attrs[:claim_expires_at])
   end
+
+  # Left out where there is none, so a claim that never lapses is written as
+  # it always was.
+  defp claim_expiry(payload, nil), do: payload
+
+  defp claim_expiry(payload, %DateTime{} = expires_at),
+    do: Map.put(payload, "expires_at", DateTime.to_iso8601(expires_at))
 
   defp owner_tenant(attrs) do
     owner_id = attrs[:machine_id] || attrs[:user_id] || attrs[:case_runtime_id]
@@ -260,6 +272,124 @@ defmodule Sixnet.Overlay.Nodes do
       %{kind: "key_rotated", payload: %{"old_key" => old_key, "new_key" => new_key}}
     ])
   end
+
+  @doc """
+  Sets when a tenant's claim on a person's device lapses, or with `nil` that
+  it never does (`Sixnet.Overlay.ClaimExpiry`).
+
+  Only the tenant's own live claim is found, so a tenant cannot move
+  another's: `{:error, :node_not_claimed}` where it has none, and `{:error,
+  :not_a_persons_device}` for a claim a machine or a runtime made.
+
+  The expiry only moves later. A time earlier than the one the claim has, or
+  any time for a claim that never lapses, is taken with `shorten: true` alone
+  and otherwise changes nothing. The expiry it already has changes nothing
+  either, so the call may be sent again. Either way the claim is answered as
+  it now stands.
+
+  With `if_none: true` the time is taken only by a claim that has no expiry,
+  whatever `shorten` says, and one that has an expiry is left as it is. That
+  is for a tenant giving a first expiry to a claim made before it gave any:
+  sent late, it cannot replace a renewal made since.
+
+  A later time renews a lapsed claim. A time that has passed makes the claim
+  lapsed from this call on, and the next sweep records it.
+  """
+  @spec set_claim_expiry(Actor.t(), Node.t(), NodeClaims.tenant_id(), DateTime.t() | nil) ::
+          {:ok, NodeClaim.t()} | {:error, :node_not_claimed | :not_a_persons_device | term()}
+  @spec set_claim_expiry(
+          Actor.t(),
+          Node.t(),
+          NodeClaims.tenant_id(),
+          DateTime.t() | nil,
+          keyword()
+        ) ::
+          {:ok, NodeClaim.t()} | {:error, :node_not_claimed | :not_a_persons_device | term()}
+  def set_claim_expiry(%Actor{} = actor, %Node{id: node_id}, tenant_id, expires_at, opts \\ []) do
+    AfterCommit.transact(fn ->
+      with {:ok, _locked} <- lock_node(node_id),
+           {:ok, claim} <- a_persons_claim(node_id, tenant_id) do
+        if moves_claim_expiry?(claim, expires_at, opts),
+          do: move_claim_expiry(actor, claim, expires_at),
+          else: {:ok, claim}
+      end
+    end)
+  end
+
+  defp moves_claim_expiry?(%NodeClaim{expires_at: held}, wanted, opts) do
+    if Keyword.get(opts, :if_none, false),
+      do: is_nil(held) and not is_nil(wanted),
+      else: ClaimExpiry.moves?(held, wanted, Keyword.get(opts, :shorten, false))
+  end
+
+  defp a_persons_claim(node_id, tenant_id) do
+    case NodeClaims.live_for(node_id, tenant_id) do
+      nil -> {:error, :node_not_claimed}
+      %NodeClaim{user_id: user_id} = claim when is_binary(user_id) -> {:ok, claim}
+      %NodeClaim{} -> {:error, :not_a_persons_device}
+    end
+  end
+
+  defp move_claim_expiry(actor, %NodeClaim{node_id: node_id} = claim, expires_at) do
+    event = %{
+      kind: "claim_expiry_set",
+      payload: %{
+        "claim_id" => claim.id,
+        "expires_at" => expires_at && DateTime.to_iso8601(expires_at)
+      },
+      # The renderer's clock, which the fold reads a passed expiry by.
+      occurred_at: ClaimExpiry.clock()
+    }
+
+    # The node's own render is `append/4`'s. Its peers are rendered whenever
+    # the expiry moves, and not only when this call found the claim on the
+    # other side of a lapse: a peer that rendered between this call's reading
+    # of the clock and its commit saw the expiry it had before, and may have
+    # dropped the device. Nothing else would render that peer again, since the
+    # sweep finds nothing due and no ledger says the peer is behind.
+    with {:ok, _node} <- append(actor, node_id, [event], claim.tenant_id),
+         :ok <- render_tenant_places(claim),
+         do: {:ok, Repo.get!(NodeClaim, claim.id)}
+  end
+
+  # Every node of the tenant's networks this device has a place in: each of
+  # them may hold a path to it or from it.
+  defp render_tenant_places(%NodeClaim{node_id: node_id, tenant_id: tenant_id}) do
+    for org_id <- tenant_org_ids(node_id, tenant_id) do
+      {:ok, _jobs} = RenderWorker.enqueue_organization(org_id)
+    end
+
+    :ok
+  end
+
+  @doc """
+  Records that a claim has lapsed, for `Sixnet.Overlay.ClaimExpirySweeper`.
+
+  The claim is read again under the node's lock, and one that is no longer due
+  at `now` is `{:error, :moved_on}`: it ended, was renewed, or has had its
+  lapse recorded. Nothing ends. The device and every node of the tenant's
+  networks it has a place in are rendered again.
+  """
+  @spec lapse_claim(Actor.t(), Ecto.UUID.t(), DateTime.t()) ::
+          {:ok, NodeClaim.t()} | {:error, :moved_on | term()}
+  def lapse_claim(%Actor{} = actor, claim_id, %DateTime{} = now) do
+    AfterCommit.transact(fn ->
+      with %NodeClaim{node_id: node_id} <- Repo.get(NodeClaim, claim_id) || {:error, :moved_on},
+           {:ok, _locked} <- lock_node(node_id),
+           {:ok, claim} <- still_due(Repo.get(NodeClaim, claim_id), now),
+           event = %{kind: "claim_lapsed", payload: %{"claim_id" => claim.id}},
+           {:ok, _node} <- append(actor, node_id, [event], claim.tenant_id),
+           :ok <- render_tenant_places(claim) do
+        {:ok, Repo.get!(NodeClaim, claim.id)}
+      end
+    end)
+  end
+
+  defp still_due(%NodeClaim{ended_at: nil, lapsed_at: nil} = claim, now) do
+    if ClaimExpiry.lapsed?(claim, now), do: {:ok, claim}, else: {:error, :moved_on}
+  end
+
+  defp still_due(_gone_or_moved_on, _now), do: {:error, :moved_on}
 
   @doc """
   Revokes a node: the row, every key it holds, every token it holds — and its

@@ -13,6 +13,11 @@ defmodule SixnetWeb.Api.NodeController do
 
   def show(conn, %{"node_id" => id}), do: answer(Nodes.get(conn.assigns.tenant, id), & &1)
 
+  def set_claim_expiry(conn, %{"node_id" => id} = params) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Nodes.set_claim_expiry(tenant, actor, id, params), & &1)
+  end
+
   def release(conn, %{"node_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Nodes.release(tenant, actor, id, params), &Map.take(&1, [:id, :name, :status]))

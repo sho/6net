@@ -54,6 +54,11 @@ defmodule Sixnet.Overlay.Enrollment do
     # reads it. Nil for every other enrollment.
     field :computer_id, Ecto.UUID
 
+    # For a person's enrollment whose tenant wants the claim it makes to
+    # lapse: how many seconds after the claim (`Sixnet.Overlay.ClaimExpiry`).
+    # Nil for a claim that never does.
+    field :claim_expires_in, :integer
+
     field :preauth_key_id, :string
     field :preauth_expires_at, :utc_datetime_usec
 
@@ -81,6 +86,7 @@ defmodule Sixnet.Overlay.Enrollment do
       :case_runtime_id,
       :machine_label,
       :computer_id,
+      :claim_expires_in,
       :nonce_hash,
       :state,
       :reason,
@@ -92,6 +98,7 @@ defmodule Sixnet.Overlay.Enrollment do
       :head_node_id
     ])
     |> validate_required([:organization_id, :nonce_hash, :state])
+    |> check_constraint(:claim_expires_in, name: :enrollments_claim_expiry_positive)
     |> unique_constraint(:preauth_key_id)
     |> unique_constraint(:nonce_hash)
     # At most one LIVE enrollment per case runtime — `minting` or `issued`.

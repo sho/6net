@@ -41,6 +41,7 @@ defmodule Sixnet.Overlay.EnrollmentReducer do
     case_runtime_id: nil,
     machine_label: nil,
     computer_id: nil,
+    claim_expires_in: nil,
     preauth_key_id: nil,
     preauth_expires_at: nil,
     nonce_hash: nil,
@@ -81,7 +82,8 @@ defmodule Sixnet.Overlay.EnrollmentReducer do
         user_id: payload["user_id"],
         case_runtime_id: payload["case_runtime_id"],
         machine_label: payload["machine_label"],
-        computer_id: payload["computer_id"]
+        computer_id: payload["computer_id"],
+        claim_expires_in: payload["claim_expires_in"]
     }
   end
 

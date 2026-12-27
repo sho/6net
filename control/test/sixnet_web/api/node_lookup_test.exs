@@ -79,7 +79,9 @@ defmodule SixnetWeb.Api.NodeLookupTest do
         "control_closed" => false,
         "network_ids" => [network],
         "owner" => %{"kind" => "machine", "id" => machine, "name" => "box"},
-        "presence" => @unheard
+        "presence" => @unheard,
+        "claim_expires_at" => nil,
+        "claim_lapsed" => false
       }
 
       assert call!(ctx.owner, :get, path, 200) == expected
@@ -187,7 +189,9 @@ defmodule SixnetWeb.Api.NodeLookupTest do
                  "name" => Repo.get!(Node, ctx.node).name,
                  "network_ids" => [ctx.network],
                  "owner" => %{"kind" => "machine", "id" => ctx.machine, "name" => "box"},
-                 "control_closed" => closed
+                 "control_closed" => closed,
+                 "claim_expires_at" => nil,
+                 "claim_lapsed" => false
                }
       end
     end
@@ -371,8 +375,8 @@ defmodule SixnetWeb.Api.NodeLookupTest do
       # What was there before the report is as it was.
       for {_id, node} <- nodes do
         assert Enum.sort(Map.keys(node)) ==
-                 ~w(address capver dns_label enrollment_id name node_id owner presence registered_at services
-                 status tags version)
+                 ~w(address capver claim_expires_at claim_lapsed dns_label enrollment_id name node_id
+                    owner presence registered_at services status tags version)
       end
 
       for id <- [ctx.node, quiet, ctx.gateway],
