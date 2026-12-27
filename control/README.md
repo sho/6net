@@ -84,9 +84,11 @@ Settings for the pieces it talks to:
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | Where a node is sent to sign in, unless its tenant has an address of its own |
-| `BASE_URL` | Where this service is served: https, or http on this machine (`http://localhost:4000` if unset). Nodes are told the connector manifest is at `/downloads/connector/manifest` under it. The service does not start with one that is not valid |
-| `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. It is not published, and an error is logged, if it is not semver or is above the version in `NODE_RELEASE_DIR` |
-| `NODE_RELEASE_DIR` | The directory with the built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. With no `VERSION` there, nodes are told no version, floor or manifest |
+| `BASE_URL` | Where this service is served: https, or http on this machine (`http://localhost:4000` if unset). The service does not start with one that is not valid |
+| `CONNECTOR_LATEST_VERSION` | The newest client release nodes are told about, such as `0.4.0`, with no leading `v`. Unset, no update is advertised: nodes are told no version, floor or manifest. The service does not start with one that is not semver |
+| `CONNECTOR_MANIFEST_URL` | Where that release's `manifest.json` is, such as `https://github.com/sho/6net/releases/download/client/v0.4.0/manifest.json`. A node fetches it and `manifest.json.sig` beside it, and believes only a manifest signed by a key it was built with. This service serves no manifest. Set it with `CONNECTOR_LATEST_VERSION`; the service does not start with one that is not an https address, or without the version |
+| `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. Nothing refuses a node below it: the floor is advice, which the node reports. It is not published, and an error is logged, if it is not semver, is above `CONNECTOR_LATEST_VERSION`, or that is unset |
+| `NODE_RELEASE_DIR` | A directory of built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. Their checksums are added to what nodes are told only when `VERSION` there is `CONNECTOR_LATEST_VERSION` |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
 ## Relay regions

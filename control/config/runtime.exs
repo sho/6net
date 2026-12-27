@@ -215,6 +215,37 @@ if connector_min_version = trimmed.("CONNECTOR_MIN_VERSION") do
   config :sixnet, :connector_min_version, connector_min_version
 end
 
+# The newest client release nodes are told about, and where its signed
+# manifest is. An operator sets both for each release; with neither, no update
+# is advertised. They go into every node's config, so a value no node could
+# use stops the start.
+connector_latest_version = trimmed.("CONNECTOR_LATEST_VERSION")
+
+if connector_latest_version do
+  case Version.parse(connector_latest_version) do
+    {:ok, _version} ->
+      config :sixnet, :connector_latest_version, connector_latest_version
+
+    :error ->
+      raise "CONNECTOR_LATEST_VERSION must be a version with no leading v, such as 0.4.0"
+  end
+end
+
+if connector_manifest_url = trimmed.("CONNECTOR_MANIFEST_URL") do
+  if is_nil(connector_latest_version) do
+    raise "CONNECTOR_MANIFEST_URL is the manifest of a release: set CONNECTOR_LATEST_VERSION too"
+  end
+
+  case URI.new(connector_manifest_url) do
+    {:ok, %URI{scheme: "https", host: host, userinfo: nil, fragment: nil}}
+    when is_binary(host) and host != "" ->
+      config :sixnet, :connector_manifest_url, connector_manifest_url
+
+    _invalid ->
+      raise "CONNECTOR_MANIFEST_URL must be an https address with no credentials or fragment"
+  end
+end
+
 # Where the built connectors and their VERSION file are.
 if node_release_dir = trimmed.("NODE_RELEASE_DIR") do
   config :sixnet, :node_release_dir, node_release_dir

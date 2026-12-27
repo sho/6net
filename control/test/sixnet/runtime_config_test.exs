@@ -9,6 +9,8 @@ defmodule Sixnet.RuntimeConfigTest do
   @settings [
     {"BASE_URL", :base_url},
     {"CONNECTOR_MIN_VERSION", :connector_min_version},
+    {"CONNECTOR_LATEST_VERSION", :connector_latest_version},
+    {"CONNECTOR_MANIFEST_URL", :connector_manifest_url},
     {"NODE_RELEASE_DIR", :node_release_dir}
   ]
 
@@ -34,7 +36,7 @@ defmodule Sixnet.RuntimeConfigTest do
     end)
   end
 
-  # What config/runtime.exs sets of the three, given this environment.
+  # What config/runtime.exs sets of these, given this environment.
   defp read(env) do
     System.put_env(env)
 
@@ -52,16 +54,24 @@ defmodule Sixnet.RuntimeConfigTest do
     end
 
     assert Urls.base_url() == "http://localhost:4000"
+
+    # And with nothing set, a node is told of no update.
+    assert NodeUpdate.current() == %{latest_version: nil, min_version: nil, manifest_url: nil}
   end
+
+  @manifest "https://github.com/sho/6net/releases/download/client/v0.1.40/manifest.json"
 
   @tag :tmp_dir
   test "they are what a node is told to run", %{tmp_dir: dir} do
-    File.write!(Path.join(dir, "VERSION"), "0.1.40\n")
+    # What this deployment holds on disk is not what a node is told to run.
+    File.write!(Path.join(dir, "VERSION"), "0.1.39\n")
 
     settings =
       read(%{
         "BASE_URL" => " https://control.example/ \n",
         "CONNECTOR_MIN_VERSION" => " 0.1.30\n",
+        "CONNECTOR_LATEST_VERSION" => " 0.1.40\n",
+        "CONNECTOR_MANIFEST_URL" => " #{@manifest}\n",
         "NODE_RELEASE_DIR" => " #{dir}\n"
       })
 
@@ -72,8 +82,41 @@ defmodule Sixnet.RuntimeConfigTest do
     assert NodeUpdate.current() == %{
              latest_version: "0.1.40",
              min_version: "0.1.30",
-             manifest_url: "https://control.example/downloads/connector/manifest"
+             manifest_url: @manifest
            }
+  end
+
+  test "CONNECTOR_LATEST_VERSION must be a version" do
+    for version <- ~w(0.4.0 1.0.0-rc.1) do
+      assert read(%{"CONNECTOR_LATEST_VERSION" => version}) == [connector_latest_version: version]
+    end
+
+    for version <- ~w(v0.4.0 0.4 latest client/v0.4.0) do
+      assert_raise RuntimeError, ~r/CONNECTOR_LATEST_VERSION must be/, fn ->
+        read(%{"CONNECTOR_LATEST_VERSION" => version})
+      end
+    end
+  end
+
+  test "CONNECTOR_MANIFEST_URL must be an https address, beside a version" do
+    assert read(%{"CONNECTOR_LATEST_VERSION" => "0.1.40", "CONNECTOR_MANIFEST_URL" => @manifest}) ==
+             [connector_latest_version: "0.1.40", connector_manifest_url: @manifest]
+
+    for url <- ~w(http://releases.example/manifest.json releases.example/manifest.json
+                  /downloads/connector/manifest https:// file:///manifest.json
+                  https://user:pass@releases.example/manifest.json
+                  https://releases.example/manifest.json#a) do
+      assert_raise RuntimeError, ~r/CONNECTOR_MANIFEST_URL must be/, fn ->
+        read(%{"CONNECTOR_LATEST_VERSION" => "0.1.40", "CONNECTOR_MANIFEST_URL" => url})
+      end
+    end
+
+    # read/1 adds to the environment, so the version above is taken away first.
+    System.delete_env("CONNECTOR_LATEST_VERSION")
+
+    assert_raise RuntimeError, ~r/set CONNECTOR_LATEST_VERSION too/, fn ->
+      read(%{"CONNECTOR_MANIFEST_URL" => @manifest})
+    end
   end
 
   test "BASE_URL may be http on this machine only" do
