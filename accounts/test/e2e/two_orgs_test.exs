@@ -1282,6 +1282,9 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
     # Nobody approved this: the material is an ended token's, another
     # account's. The device is removed from that account and is `one`'s alone.
+    # Then the same from a third account, which meets the row the second left:
+    # a node this service has written down before is held to the same rule.
+    held_out!(ctx, device, there)
     held_out!(ctx, device, there)
 
     {ada_browser, ada} = signed_up(unique_email())
