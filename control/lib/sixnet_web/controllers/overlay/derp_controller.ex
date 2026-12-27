@@ -19,7 +19,10 @@ defmodule SixnetWeb.Overlay.DerpController do
   - 403 `wrong_region`: the call names a region, as `region_id` in the body or
     the query, that is not the one this instance's credential is bound to
     (`Sixnet.Overlay.DerpRegions`). Any route. A call that names none is
-    answered for the credential's region.
+    answered for the credential's region. It may name it once in the query and
+    once in the body, as a number or its decimal text. Naming it twice in
+    either, as a list or an object, or as two different values, is refused
+    too, whichever value a parser would have kept.
   - 429 `rate_limited`: refusals have emptied the refusals bucket for this TCP
     peer (`retry-after: 60`), or this instance has spent its own bucket
     (`retry-after: 1`).
@@ -76,6 +79,7 @@ defmodule SixnetWeb.Overlay.DerpController do
 
   alias Sixnet.Overlay
   alias SixnetWeb.OverlayDerpRefusalRateLimiter
+  alias SixnetWeb.RateLimiter
 
   plug :own_region
 
@@ -175,37 +179,78 @@ defmodule SixnetWeb.Overlay.DerpController do
   end
 
   # The region is the credential's (`OverlayDerpAuth`). A call may name it too,
-  # and one that names another is a relay asking for what is not its own.
+  # once in the query and once in the body, and every time it does it must
+  # name that region. What is checked is what was sent, not the one value the
+  # parsers keep of several: a call that says two things is refused, whichever
+  # of them the parser kept.
   defp own_region(%{assigns: %{derp_region: region_id}} = conn, _opts) do
     text = Integer.to_string(region_id)
 
-    case Map.fetch(conn.params, "region_id") do
-      :error -> conn
-      {:ok, ^region_id} -> conn
-      {:ok, ^text} -> conn
-      {:ok, named} -> wrong_region(conn, named)
+    with {:ok, in_query} <- sent_once(region_values(conn.query_string)),
+         {:ok, in_body} <- sent_once(body_region_values(conn)),
+         true <- Enum.all?(in_query ++ in_body, &(&1 === region_id or &1 === text)) do
+      conn
+    else
+      _refused -> wrong_region(conn)
     end
   end
 
-  # Logged while the refusals bucket holds, as an unauthorized call is, so a
-  # relay bound to the wrong region cannot fill the log.
-  defp wrong_region(conn, named) do
-    if OverlayDerpRefusalRateLimiter.allow?(peer_address(conn)) == :allow do
+  defp sent_once([]), do: {:ok, []}
+  defp sent_once([{:scalar, value}]), do: {:ok, [value]}
+  defp sent_once(_repeated_or_nested), do: :error
+
+  # Every `region_id` in an urlencoded string. `region_id[]` and
+  # `region_id[x]` are the same parameter as a list or a map.
+  defp region_values(encoded) do
+    for {key, value} <- URI.query_decoder(encoded),
+        key == "region_id" or String.starts_with?(key, "region_id["),
+        do: if(key == "region_id", do: {:scalar, value}, else: :nested)
+  rescue
+    # Not urlencoded at all, so it names nothing this can read.
+    ArgumentError -> []
+  end
+
+  defp body_region_values(conn) do
+    raw = IO.iodata_to_binary(conn.private[:relay_body] || [])
+
+    case Jason.decode(raw, objects: :ordered_objects) do
+      {:ok, %Jason.OrderedObject{values: pairs}} ->
+        for {"region_id", value} <- pairs, do: scalar(value)
+
+      {:ok, _not_an_object} ->
+        unread(conn)
+
+      {:error, _not_json} ->
+        case region_values(raw) do
+          [] -> unread(conn)
+          values -> values
+        end
+    end
+  end
+
+  defp scalar(value) when is_integer(value) or is_binary(value), do: {:scalar, value}
+  defp scalar(_other), do: :nested
+
+  # A body this could not read the region out of, in which a parser found one.
+  defp unread(%{body_params: %{"region_id" => _parsed}}), do: [:nested]
+  defp unread(_conn), do: []
+
+  # Logged while a bucket of the relay's own holds, so a relay bound to the
+  # wrong region cannot fill the log. It is in the refusals limiter and is not
+  # the bucket an unauthorized call spends: a stranger's refusals and a
+  # relay's do not use each other up.
+  defp wrong_region(conn) do
+    instance = conn.assigns.derp_instance
+
+    if RateLimiter.allow?(OverlayDerpRefusalRateLimiter, {:wrong_region, instance}) == :allow do
       Logger.warning(
-        "overlay derp plane refused a call - relay instance #{conn.assigns.derp_instance} " <>
-          "serves region #{conn.assigns.derp_region} and named #{inspect(named, limit: 5, printable_limit: 32)}, " <>
+        "overlay derp plane refused a call - relay instance #{instance} " <>
+          "serves region #{conn.assigns.derp_region} and named another, or named one twice, " <>
           "path: #{conn.request_path}"
       )
     end
 
     conn |> refuse(403, "wrong_region") |> halt()
-  end
-
-  defp peer_address(conn) do
-    case get_peer_data(conn) do
-      %{address: address} -> address
-      _peer_data -> :unknown_peer
-    end
   end
 
   defp refuse(conn, status, word) do

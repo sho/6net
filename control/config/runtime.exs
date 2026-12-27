@@ -105,11 +105,11 @@ if derp_relay_regions = text.("OVERLAY_DERP_RELAY_REGIONS", nil) do
 end
 
 # One bearer per relay instance: `<instance id>=<secret>;<instance id>=<secret>`.
-derp_secrets =
+derp_secret_pairs =
   "OVERLAY_DERP_SECRET"
   |> text.("")
   |> String.split(";", trim: true)
-  |> Map.new(fn pair ->
+  |> Enum.map(fn pair ->
     case String.split(pair, "=", parts: 2) do
       [instance, secret] when instance != "" and secret != "" ->
         {instance, secret}
@@ -118,6 +118,14 @@ derp_secrets =
         raise "OVERLAY_DERP_SECRET must be <instance id>=<secret> pairs separated by ';'"
     end
   end)
+
+# A relay named twice would keep one of its two secrets, and which is not
+# said. `Sixnet.Overlay.DerpRegions` refuses two relays with one secret.
+for {instance, count} <- Enum.frequencies_by(derp_secret_pairs, &elem(&1, 0)), count > 1 do
+  raise "OVERLAY_DERP_SECRET names relay instance #{instance} more than once"
+end
+
+derp_secrets = Map.new(derp_secret_pairs)
 
 if config_env() == :prod do
   for {instance, secret} <- derp_secrets, byte_size(secret) < 32 do

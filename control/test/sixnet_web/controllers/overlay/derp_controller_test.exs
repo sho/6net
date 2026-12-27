@@ -34,6 +34,7 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
     )
 
     OverlayDerpRateLimiter.reset()
+    SixnetWeb.OverlayDerpRefusalRateLimiter.reset()
 
     conn =
       conn
@@ -62,7 +63,12 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
 
   defp tail, do: Repo.one(from(r in DerpRevocation, select: coalesce(max(r.seq), 0)))
 
-  defp authorize(conn, body), do: post(conn, ~p"/overlay/derp/authorize", body)
+  # As the relay sends it: a JSON body, read from its bytes.
+  defp authorize(conn, body, path \\ "/overlay/derp/authorize") do
+    conn
+    |> put_req_header("content-type", "application/json")
+    |> post(path, Jason.encode!(body))
+  end
 
   # The record's payload, once its signature checks out under the relay's key.
   defp verified(signed) do
@@ -336,7 +342,102 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
           assert json_response(answer, 403) == %{"error" => "wrong_region"}
         end)
 
-      assert log =~ "relay instance derp-1 serves region 900 and named 901"
+      assert log =~ "relay instance derp-1 serves region 900 and named another"
+    end
+
+    # What is refused is what was sent. Of two values the parsers keep one,
+    # and a call must not pass by which one that is.
+    test "a call that names its own region and another is 403, in either order", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      key = Base.encode16(bytes)
+      json = put_req_header(ctx.first, "content-type", "application/json")
+
+      capture_log(fn ->
+        conflicting = [
+          get(ctx.first, "/overlay/derp/reconcile?region_id=901&region_id=900"),
+          get(ctx.first, "/overlay/derp/reconcile?region_id=900&region_id=901"),
+          get(ctx.first, "/overlay/derp/revocations?wait_ms=0&region_id=901&region_id=900"),
+          get(ctx.first, "/overlay/derp/revocations?wait_ms=0&region_id=900&region_id=901"),
+          authorize(
+            ctx.first,
+            %{node_key: key},
+            "/overlay/derp/authorize?region_id=901&region_id=900"
+          ),
+          # The query says one region and the body the other.
+          authorize(
+            ctx.first,
+            %{node_key: key, region_id: 900},
+            "/overlay/derp/authorize?region_id=901"
+          ),
+          authorize(
+            ctx.first,
+            %{node_key: key, region_id: 901},
+            "/overlay/derp/authorize?region_id=900"
+          ),
+          # One JSON object with the key twice.
+          post(
+            json,
+            "/overlay/derp/authorize",
+            ~s({"node_key":"#{key}","region_id":901,"region_id":900})
+          ),
+          post(
+            json,
+            "/overlay/derp/authorize",
+            ~s({"node_key":"#{key}","region_id":900,"region_id":901})
+          ),
+          # And a form body with it twice.
+          ctx.first
+          |> put_req_header("content-type", "application/x-www-form-urlencoded")
+          |> post("/overlay/derp/authorize", "node_key=#{key}&region_id=901&region_id=900")
+        ]
+
+        for answer <- conflicting do
+          assert json_response(answer, 403) == %{"error" => "wrong_region"}
+        end
+      end)
+    end
+
+    test "a region named twice, or as a list or an object, is 403 even if it is its own", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      key = Base.encode16(bytes)
+      json = put_req_header(ctx.first, "content-type", "application/json")
+
+      capture_log(fn ->
+        repeated = [
+          get(ctx.first, "/overlay/derp/reconcile?region_id=900&region_id=900"),
+          get(ctx.first, "/overlay/derp/reconcile?region_id[]=900"),
+          get(ctx.first, "/overlay/derp/revocations?wait_ms=0&region_id[a]=900"),
+          post(
+            json,
+            "/overlay/derp/authorize",
+            ~s({"node_key":"#{key}","region_id":900,"region_id":900})
+          ),
+          post(json, "/overlay/derp/authorize", ~s({"node_key":"#{key}","region_id":[900]})),
+          post(json, "/overlay/derp/authorize", ~s({"node_key":"#{key}","region_id":{"id":900}})),
+          post(json, "/overlay/derp/authorize", ~s({"node_key":"#{key}","region_id":900.0})),
+          post(json, "/overlay/derp/authorize", ~s({"node_key":"#{key}","region_id":null}))
+        ]
+
+        for answer <- repeated do
+          assert json_response(answer, 403) == %{"error" => "wrong_region"}
+        end
+      end)
+
+      # A body a parser reads and this cannot is not let through.
+      capture_log(fn ->
+        unreadable = post(ctx.first, "/overlay/derp/authorize", %{node_key: key, region_id: 900})
+        assert json_response(unreadable, 403) == %{"error" => "wrong_region"}
+      end)
+
+      # Once in the query and once in the body, both its own, is answered.
+      once =
+        authorize(
+          ctx.first,
+          %{node_key: key, region_id: 900},
+          "/overlay/derp/authorize?region_id=900"
+        )
+
+      assert lease(once).region == 900
     end
 
     test "one relay's credential under the other's name is 401 on every route", ctx do

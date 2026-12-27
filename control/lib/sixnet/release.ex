@@ -265,7 +265,9 @@ defmodule Sixnet.Release do
   @doc """
   Says how far a change to the relay map has got: how many active nodes'
   newest World names each region, and which nodes do not have the map as it is
-  configured now.
+  configured now, each with why. A node waiting on a render will catch up. One
+  whose network has no gateway, or that has no place in any, is not rendered
+  and keeps the World it had until that changes: do not wait for it.
 
       bin/sixnet eval 'Sixnet.Release.relay_map_report()'
 
@@ -285,7 +287,9 @@ defmodule Sixnet.Release do
           Enum.map(Enum.sort(report.regions), fn {region, count} ->
             "region #{region}: named in #{count} nodes' World"
           end) ++
-          Enum.map(report.behind, &"node #{&1} does not have the configured map") ++
+          Enum.map(report.behind, fn {node_id, reason} ->
+            "node #{node_id} does not have the configured map: #{behind(reason)}"
+          end) ++
           Enum.map(report.without_world, &"node #{&1} has no World") ++
           [
             "#{length(report.behind)} behind, #{length(report.without_world)} with no World, " <>
@@ -295,6 +299,18 @@ defmodule Sixnet.Release do
       )
     )
   end
+
+  defp behind(:queued), do: "a render is queued"
+  defp behind(:retrying), do: "its render failed and will be tried again"
+  defp behind(:failed), do: "its render failed for the last time; see the job's errors"
+
+  defp behind(:awaiting_gateway),
+    do: "a network of its has no gateway, so it is not rendered until one is placed"
+
+  defp behind(:ungranted),
+    do: "it has no place in any network, so it is not rendered until it has one"
+
+  defp behind(:not_queued), do: "no render is queued; run rerender_relay_map"
 
   defp regions([]), do: "no regions"
   defp regions(ids), do: "regions " <> Enum.join(ids, ", ")

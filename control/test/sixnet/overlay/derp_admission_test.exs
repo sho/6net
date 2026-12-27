@@ -87,6 +87,18 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
       assert {:lease, %{region_id: 901} = second} = DerpAdmission.authorize(bytes, 901, at)
       assert Map.delete(first, :region_id) == Map.delete(second, :region_id)
     end
+
+    # A lease carries the region in 32 bits and a node addresses it in 16, so
+    # one outside that is never signed.
+    test "is never signed for a region a node cannot address", %{scope: scope} do
+      {_node, bytes} = enrolled(scope, %{user_id: scope.id})
+
+      for region <- [0, 65_536, 66_436, 4_294_968_197] do
+        assert_raise FunctionClauseError, fn -> DerpAdmission.authorize(bytes, region, now()) end
+      end
+
+      assert {:lease, %{region_id: 65_535}} = DerpAdmission.authorize(bytes, 65_535, now())
+    end
   end
 
   describe "a key nobody holds (P3)" do

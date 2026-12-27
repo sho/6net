@@ -100,24 +100,35 @@ both stops the start.
 
 | Key | What it is |
 |---|---|
-| `id` | The region's number, 1 to 4,294,967,295. Required |
-| `code`, `name` | Its short and long names. Required |
-| `host` | The relay's host name. Required |
-| `derp_port`, `stun_port` | 443 and 3478 unless given |
+| `id` | The region's number, 1 to 65,535. Required |
+| `code`, `name` | Its short and long names, any text, spaces included. Required. No two regions share a code: a node reports its home by code |
+| `host` | The relay's host name: no spaces, no control characters, not a URL. Required |
+| `derp_port`, `stun_port` | 1 to 65,535; 443 and 3478 unless given |
 | `preferred` | True for exactly one region |
 | `draining` | True for a region nodes should leave. Not the preferred one |
 
-The service does not start with two regions that share an id or a host, with
-no preferred region or more than one, or with a key it does not know.
+The service does not start with two regions that share an id, a host or a
+code, with no preferred region or more than one, or with a key it does not
+know. `OVERLAY_DERP_REGION_ID` is held to 1 to 65,535 too, and
+`OVERLAY_DERP_HOST` to the same rule as `host`. The two ports of the six
+settings are not checked, as before: the list cannot say a port of 0 or -1,
+which a node reads as "the default" and "no STUN".
 
 **What the marks do.** A node chooses its own home relay: the region it
 measures as nearest, and it keeps the one it has unless another is clearly
-better. The map cannot name a node's home. It carries a score for each region
-that scales what the node measured: the preferred region wins unless another is
-ten times nearer, and a draining region loses to any region that answers. A
-node whose home is draining moves at its next measurement, which a new map
-causes. It can only move to a region it can measure, so the new relay's STUN
-port must be reachable from the nodes.
+better. The map cannot name a node's home and cannot move one. It carries a
+score for each region that scales what the node measured, so the marks bias
+that choice: towards the preferred region, and strongly away from a draining
+one.
+
+A node moves only when it has measured the preferred region, so the new
+relay's STUN port must be reachable from every node. Even then a node may keep
+a draining home for a while: one that is carrying traffic there, with no
+current measurement of it, keeps it, and a node measures only its nearest few
+regions and its home each time. A move may take several measurements, and no
+time is promised. The report below says the map reached a node's World. It
+does not say the node moved. Confirm that from `home_derp` in each node's
+`presence`, and do not remove a region while any node still reports it.
 
 **Do not change a region nodes are using.** A node closes its connection to a
 region whose `code`, `name`, `host` or ports changed. Give a region the same
@@ -127,7 +138,9 @@ values in `OVERLAY_DERP_REGIONS` that the six settings gave it. Marking it
 **Each relay has its own credential, bound to one region.** `OVERLAY_DERP_SECRET`
 names each relay instance and `OVERLAY_DERP_RELAY_REGIONS` the region it
 serves. Admission is signed for that region. A call that names another is 403
-`wrong_region`. The region need not be in the map: a relay with a credential is
+`wrong_region`, and so is one that names its own region twice. No two instances
+may share a secret, and none may be named twice. The region need not be in the
+map: a relay with a credential is
 served whether or not nodes are told about it, until its credential is removed.
 With `OVERLAY_DERP_REGIONS` set, every instance with a secret must be in
 `OVERLAY_DERP_RELAY_REGIONS`, and no other.
@@ -140,9 +153,17 @@ and then see how far it has got:
     bin/sixnet eval 'Sixnet.Release.relay_map_report()'
 
 The report counts the nodes whose newest World names each region, and lists
-each node that does not have the configured map. Run both in the service's
+each node that does not have the configured map, with why. A node with a
+render queued will catch up. A node whose network has no gateway, or that has
+no place in any network, is not rendered at all, so its stored World keeps the
+map it had until that changes. Nothing is served to such a node meanwhile, and
+the report will go on listing it: do not wait for it. Run both in the service's
 container: they read its settings. The head serves its own relay map to a node
 whose World carries none, so keep the head's map naming the same regions.
+
+**Known gap: one relay's metrics.** The service reads the relay's admission
+metrics, and raises its alerts, for the preferred region's host only. Another
+region's relay is not watched from here.
 
 ### Moving nodes from one relay to another
 
@@ -155,10 +176,11 @@ Each step is a change of settings, a restart, `rerender_relay_map` and a
    told nothing.
 2. Put both regions in `OVERLAY_DERP_REGIONS`, the old one `preferred`. Nodes
    learn of the new region and stay where they are.
-3. Mark the new one `preferred` and the old one `draining`. Nodes move.
+3. Mark the new one `preferred` and the old one `draining`. Nodes that can
+   measure the new region move to it over their next measurements.
    `home_derp` in a node's `presence` says where each one is.
-4. When none is left on the old region, take it out of the list. Leave its
-   credential until the old relay is stopped.
+4. When no node reports the old region as its home, take it out of the list.
+   Leave its credential until the old relay is stopped.
 
 ## The gateway
 

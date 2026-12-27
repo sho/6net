@@ -127,7 +127,7 @@ defmodule Sixnet.Overlay.DerpAdmission do
   @spec authorize(<<_::256>>, pos_integer(), DateTime.t()) ::
           {:lease, lease()} | {:revocation, DerpRevocation.t()} | {:error, :unknown_node}
   def authorize(<<_::256>> = node_key, region_id, %DateTime{} = now)
-      when is_integer(region_id) and region_id > 0 do
+      when is_integer(region_id) and region_id in 1..0xFFFF do
     node_key
     |> answer(region_id, now)
     |> tap(&measure/1)

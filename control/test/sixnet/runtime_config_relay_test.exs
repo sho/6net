@@ -4,6 +4,7 @@ defmodule Sixnet.RuntimeConfigRelayTest do
 
   @runtime Path.expand("../../config/runtime.exs", __DIR__)
   @names ~w(OVERLAY_DERP_REGIONS OVERLAY_DERP_RELAY_REGIONS OVERLAY_DERP_HOST
+            OVERLAY_DERP_SECRET OVERLAY_DERP_SIGNING_KEY OVERLAY_DERP_SIGNING_KEY_ID
             OVERLAY_DERP_PORT OVERLAY_DERP_STUN_PORT OVERLAY_DERP_REGION_ID
             OVERLAY_DERP_REGION_CODE OVERLAY_DERP_REGION_NAME)
   @regions ~s([{"id": 901, "code": "new", "name": "New", "host": "relay.example", "preferred": true}])
@@ -46,8 +47,17 @@ defmodule Sixnet.RuntimeConfigRelayTest do
            }) == [derp_regions: @regions, derp_relay_regions: "derp-1=900;derp-2=901"]
   end
 
+  test "a relay instance named twice in the secrets is refused, and no secret is said" do
+    error =
+      assert_raise RuntimeError, fn ->
+        read(%{"OVERLAY_DERP_SECRET" => "derp-1=first-secret;derp-2=other;derp-1=second-secret"})
+      end
+
+    assert error.message == "OVERLAY_DERP_SECRET names relay instance derp-1 more than once"
+  end
+
   test "the list of regions beside any of the six settings is refused" do
-    for name <- @names -- ~w(OVERLAY_DERP_REGIONS OVERLAY_DERP_RELAY_REGIONS) do
+    for name <- @names, name =~ ~r/HOST|PORT|REGION_ID|REGION_CODE|REGION_NAME/ do
       value = if name =~ ~r/PORT|REGION_ID/, do: "900", else: "x"
 
       assert_raise RuntimeError, ~r/OVERLAY_DERP_REGIONS replaces OVERLAY_DERP_HOST/, fn ->

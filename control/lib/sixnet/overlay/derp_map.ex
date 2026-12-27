@@ -45,9 +45,15 @@ defmodule Sixnet.Overlay.DerpMap do
 
   - the preferred region, 0.1: it wins unless another is ten times
     nearer;
-  - a draining region, 1000: it loses to any region that answers at all, so a
-    node at home there moves at its next measurement;
+  - a draining region, 1000: it loses to any other region the node measured;
   - any other, 1.
+
+  That biases the choice and does not make it. A node moves only once it has
+  a measurement of the better region. One at home in a draining region that
+  has heard from it lately, and has no current measurement of it, keeps it;
+  and a node past its first check measures only its three fastest regions and
+  its home. So a drain may take several measurements, and what shows it is
+  done is each node's reported home, never the map.
 
   Every region gets a score, 1 included, because a node keeps the last scores
   it was sent for as long as a map carries none.

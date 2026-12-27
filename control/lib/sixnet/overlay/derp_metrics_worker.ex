@@ -9,7 +9,8 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
   `[:sixnet, :overlay, :derp, :relay]` telemetry. It stores no address:
   DERPEX labels none.
 
-  It reads one relay: the preferred region's. With no token, or no relay
+  It reads one relay: the preferred region's. A second region's relay is not
+  read, which `README.md` lists as a known gap. With no token, or no relay
   host, it does nothing. Before the relay runs
   the plane it finds no series and does nothing.
 

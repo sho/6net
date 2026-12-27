@@ -41,6 +41,30 @@ defmodule Sixnet.Overlay.DerpRegionsTest do
       assert DerpRegions.load!() == :ok
     end
 
+    test "with a region id a node cannot address are refused" do
+      settings = Application.get_env(:sixnet, Sixnet.Overlay)[:derp]
+
+      for id <- [0, 65_536, 4_294_968_197] do
+        put(derp: Keyword.put(settings, :region_id, id))
+        refused(~r/OVERLAY_DERP_REGION_ID must be a whole number from 1 to 65535/)
+
+        # And with no host, where the id is only what a relay is bound to.
+        put(derp: Keyword.merge(settings, region_id: id, host: nil), derp_secrets: %{"a" => "s"})
+        refused(~r/OVERLAY_DERP_REGION_ID must be a whole number from 1 to 65535/)
+        put(derp_secrets: %{})
+      end
+    end
+
+    test "with a host that is not a host name are refused" do
+      settings = Application.get_env(:sixnet, Sixnet.Overlay)[:derp]
+
+      put(derp: Keyword.put(settings, :host, "https://derp.test"))
+      refused(~r/host must be a host name, not a URL/)
+
+      put(derp: Keyword.put(settings, :host, "derp .test"))
+      refused(~r/host must have no spaces/)
+    end
+
     test "with no host are no regions" do
       put(derp: Keyword.put(Application.get_env(:sixnet, Sixnet.Overlay)[:derp], :host, nil))
 
@@ -94,13 +118,86 @@ defmodule Sixnet.Overlay.DerpRegionsTest do
       refused(~r/relay region 900 is both preferred and draining/)
     end
 
+    # The six settings take any text for a code and a name, and a region that
+    # is renamed on its way into the list disconnects every node using it.
+    test "a region with a spaced name and its own ports renders as the six settings did" do
+      put(
+        derp: [
+          host: "relay-a.example",
+          derp_port: 8443,
+          stun_port: 3479,
+          region_id: 900,
+          region_code: "first one",
+          region_name: " Region One (Old) "
+        ]
+      )
+
+      legacy = DerpRegions.advertised()
+      as_six_settings = Sixnet.Overlay.DerpMap.build(legacy)
+
+      regions([
+        %{
+          id: 900,
+          code: "first one",
+          name: " Region One (Old) ",
+          host: "relay-a.example",
+          derp_port: 8443,
+          stun_port: 3479,
+          preferred: true
+        }
+      ])
+
+      assert DerpRegions.load!() == :ok
+      assert DerpRegions.advertised() == legacy
+      as_list = Sixnet.Overlay.DerpMap.build(DerpRegions.advertised())
+
+      assert as_list == as_six_settings
+      assert Jason.encode!(as_list) == Jason.encode!(as_six_settings)
+      assert as_list["Regions"]["900"]["RegionName"] == " Region One (Old) "
+    end
+
+    test "two regions with one code are refused" do
+      regions([Map.put(@old, :preferred, true), %{@new | code: "old"}])
+      refused(~r/two relay regions have the code old/)
+    end
+
+    test "an id a node cannot address is refused" do
+      for id <- [0, -1, 65_536, 66_436, 4_294_968_197] do
+        regions([Map.merge(@old, %{id: id, preferred: true})])
+        refused(~r/id must be a whole number from 1 to 65535/)
+      end
+
+      regions([Map.merge(@old, %{id: 65_535, preferred: true})])
+      assert DerpRegions.load!() == :ok
+    end
+
+    test "a host that is not a host name is refused" do
+      for {host, pattern} <- [
+            {"relay a.example", ~r/host must have no spaces or control characters/},
+            {" relay-a.example", ~r/host must have no spaces or control characters/},
+            {"relay-a.example\n", ~r/host must have no spaces or control characters/},
+            {"relay-a.example\u0000", ~r/host must have no spaces or control characters/},
+            {"https://relay-a.example", ~r/host must be a host name, not a URL/},
+            {"relay-a.example/derp", ~r/host must be a host name, not a URL/}
+          ] do
+        regions([Map.merge(@old, %{host: host, preferred: true})])
+        refused(pattern)
+      end
+    end
+
+    test "a port outside 1 to 65535 is refused" do
+      for key <- [:derp_port, :stun_port], port <- [0, -1, 65_536] do
+        regions([Map.merge(@old, %{key => port, preferred: true})])
+        refused(~r/#{key} must be a port from 1 to 65535/)
+      end
+    end
+
     test "an entry it cannot read is refused" do
       for {entry, pattern} <- [
             {Map.put(@old, :drain, true), ~r/keys this does not know: drain/},
             {Map.delete(@old, :host), ~r/relay region 900 needs a host/},
             {%{@old | code: ""}, ~r/relay region 900 needs a code/},
-            {%{@old | host: "relay a.example"}, ~r/must have no spaces/},
-            {%{@old | id: 0}, ~r/id must be a whole number from 1 to 4294967295/},
+            {%{@old | id: 0}, ~r/id must be a whole number from 1 to 65535/},
             {%{@old | id: "900"}, ~r/id must be a whole number/},
             {Map.put(@old, :derp_port, 70_000), ~r/derp_port must be a port/},
             {Map.put(@old, :stun_port, "3478"), ~r/stun_port must be a port/},
@@ -148,6 +245,22 @@ defmodule Sixnet.Overlay.DerpRegionsTest do
       refused(~r/OVERLAY_DERP_RELAY_REGIONS must say which region each relay/)
     end
 
+    # One bearer for two relays would let either be answered as the other by
+    # changing the name it calls itself.
+    test "two relays with one secret are refused, and the secret is not said" do
+      secret = String.duplicate("shared-", 6)
+
+      put(
+        derp_secrets: %{"derp-1" => secret, "derp-2" => secret, "derp-3" => "its own"},
+        derp_relay_regions: "derp-1=900;derp-2=901;derp-3=901"
+      )
+
+      error = assert_raise ArgumentError, fn -> DerpRegions.load!() end
+
+      assert error.message =~ "relay instances derp-1, derp-2 have the same secret"
+      refute error.message =~ "shared-"
+    end
+
     test "a list that does not match the secrets is refused" do
       put(derp_secrets: %{"derp-1" => "s", "derp-2" => "t"})
 
@@ -157,6 +270,8 @@ defmodule Sixnet.Overlay.DerpRegionsTest do
             {"derp-1=900;derp-1=901;derp-2=901", ~r/names relay instance derp-1 twice/},
             {"derp-1=900;derp-2", ~r/must be <instance id>=<region id> pairs/},
             {"derp-1=900;derp-2=0", ~r/must be <instance id>=<region id> pairs/},
+            {"derp-1=900;derp-2=66436", ~r/each region id from 1 to 65535/},
+            {"derp-1=900;derp-2=4294968197", ~r/each region id from 1 to 65535/},
             {"derp-1=900;derp-2=nine", ~r/must be <instance id>=<region id> pairs/}
           ] do
         put(derp_relay_regions: text)

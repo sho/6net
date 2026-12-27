@@ -42,22 +42,33 @@ defmodule Sixnet.Overlay.DerpRegions do
   `load!/0` runs at boot (`Sixnet.Application`), so a deployment with a bad
   configuration does not start:
 
-  - two regions with one id, or with one host;
+  - two regions with one id, one host or one code (a node reports its home by
+    code);
   - no preferred region, or more than one, or one that is also draining;
   - an entry that is not an object, a key it does not know, an id outside
-    1 to 4,294,967,295 (a lease carries it in 32 bits), a port outside
+    1 to 65,535 (a node addresses a region in 16 bits), a port outside
     1 to 65,535, or an empty code, name or host;
+  - a host with a space or a control character in it, or a URL where a host
+    name belongs. The six settings' host is held to the same;
+  - `OVERLAY_DERP_REGION_ID` outside 1 to 65,535;
+  - two relay instances with one secret;
   - `OVERLAY_DERP_REGIONS` with relay secrets and no
     `OVERLAY_DERP_RELAY_REGIONS`, since no setting then says what each relay
     serves;
   - `OVERLAY_DERP_RELAY_REGIONS` that names an instance with no secret, misses
-    one that has, names one twice, or is not `instance=region` pairs.
+    one that has, names one twice, or is not `instance=region` pairs with each
+    region from 1 to 65,535.
+
+  A code and a name may be any text, spaces included, as the six settings
+  allow, so a region moves into the list unchanged.
 
   Every reader parses afresh: the lists are a few entries and change only with
   a deploy.
   """
 
-  @max_region_id 0xFFFF_FFFF
+  # A node addresses a region in 16 bits: a larger id reaches it as another
+  # region's (the fork's `magicsock`, which keeps a relay's id as a port).
+  @max_region_id 0xFFFF
   @keys ~w(id code name host derp_port stun_port preferred draining)
 
   @type region :: %{
@@ -104,7 +115,7 @@ defmodule Sixnet.Overlay.DerpRegions do
   def load! do
     _regions = advertised()
     _relays = relay_regions()
-    :ok
+    own_secrets!(setting(:derp_secrets) || %{})
   end
 
   # ── The map's regions ─────────────────────────────────────────────────────
@@ -117,18 +128,32 @@ defmodule Sixnet.Overlay.DerpRegions do
         []
 
       host ->
+        id = legacy_id!()
+
         [
           %{
-            id: Keyword.fetch!(settings, :region_id),
+            id: id,
             code: Keyword.fetch!(settings, :region_code),
             name: Keyword.fetch!(settings, :region_name),
-            host: host,
+            host: host!(host, id),
             derp_port: Keyword.fetch!(settings, :derp_port),
             stun_port: Keyword.fetch!(settings, :stun_port),
             preferred: true,
             draining: false
           }
         ]
+    end
+  end
+
+  # The six settings' region id, which is also the region of a relay no
+  # setting binds to one.
+  defp legacy_id! do
+    case Keyword.fetch!(setting(:derp) || [], :region_id) do
+      id when is_integer(id) and id in 1..@max_region_id ->
+        id
+
+      _other ->
+        refuse!("OVERLAY_DERP_REGION_ID must be a whole number from 1 to #{@max_region_id}")
     end
   end
 
@@ -157,7 +182,7 @@ defmodule Sixnet.Overlay.DerpRegions do
       id: id,
       code: text!(entry, "code", id),
       name: text!(entry, "name", id),
-      host: text!(entry, "host", id),
+      host: entry |> text!("host", id) |> host!(id),
       derp_port: port!(entry, "derp_port", 443, id),
       stun_port: port!(entry, "stun_port", 3478, id),
       preferred: flag!(entry, "preferred", id),
@@ -167,15 +192,30 @@ defmodule Sixnet.Overlay.DerpRegions do
 
   defp region!(_other), do: refuse!("each relay region must be a JSON object")
 
+  # Any text the six settings would take, spaces included: a region moved
+  # into the list must keep its code and name to the byte.
   defp text!(entry, key, id) do
     case entry[key] do
-      value when is_binary(value) and value != "" ->
-        if String.trim(value) == value and not String.contains?(value, " "),
-          do: value,
-          else: refuse!("relay region #{id}'s #{key} must have no spaces around or in it")
+      value when is_binary(value) and value != "" -> value
+      _other -> refuse!("relay region #{id} needs a #{key}")
+    end
+  end
 
-      _other ->
-        refuse!("relay region #{id} needs a #{key}")
+  # A host name or an address, and nothing a node could not resolve: no
+  # space, no control character, and no URL.
+  defp host!(host, id) do
+    cond do
+      not is_binary(host) or not String.valid?(host) ->
+        refuse!("relay region #{id} needs a host")
+
+      host =~ ~r/[\s\p{Cc}]/u ->
+        refuse!("relay region #{id}'s host must have no spaces or control characters in it")
+
+      String.contains?(host, "/") ->
+        refuse!("relay region #{id}'s host must be a host name, not a URL or a path")
+
+      true ->
+        host
     end
   end
 
@@ -196,6 +236,7 @@ defmodule Sixnet.Overlay.DerpRegions do
   defp check_regions!(regions) do
     unique!(regions, & &1.id, "two relay regions have the id")
     unique!(regions, &String.downcase(&1.host), "two relay regions have the host")
+    unique!(regions, & &1.code, "two relay regions have the code")
 
     case Enum.filter(regions, & &1.preferred) do
       [%{draining: true, id: id}] ->
@@ -234,7 +275,7 @@ defmodule Sixnet.Overlay.DerpRegions do
             "region each relay in OVERLAY_DERP_SECRET serves"
         )
 
-    region = Keyword.fetch!(setting(:derp) || [], :region_id)
+    region = legacy_id!()
     Map.new(instances, &{&1, region})
   end
 
@@ -246,7 +287,8 @@ defmodule Sixnet.Overlay.DerpRegions do
       else
         _malformed ->
           refuse!(
-            "OVERLAY_DERP_RELAY_REGIONS must be <instance id>=<region id> pairs separated by ';'"
+            "OVERLAY_DERP_RELAY_REGIONS must be <instance id>=<region id> pairs separated by " <>
+              "';', each region id from 1 to #{@max_region_id}"
           )
       end
     end
@@ -272,6 +314,28 @@ defmodule Sixnet.Overlay.DerpRegions do
         refuse!(
           "relay instance #{missing} has a secret in OVERLAY_DERP_SECRET and no region in " <>
             "OVERLAY_DERP_RELAY_REGIONS"
+        )
+    end
+  end
+
+  # A bearer proves which relay is calling only if no other relay has it. The
+  # message names the instances and never the secret.
+  defp own_secrets!(secrets) do
+    shared =
+      secrets
+      |> Enum.group_by(fn {_instance, secret} -> secret end, fn {instance, _secret} ->
+        instance
+      end)
+      |> Enum.find(fn {_secret, instances} -> length(instances) > 1 end)
+
+    case shared do
+      nil ->
+        :ok
+
+      {_secret, instances} ->
+        refuse!(
+          "relay instances #{instances |> Enum.sort() |> Enum.join(", ")} have the same " <>
+            "secret in OVERLAY_DERP_SECRET: each needs its own"
         )
     end
   end
