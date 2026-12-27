@@ -231,6 +231,13 @@ jobs:
           6net version | grep -F "6net $VERSION "
           grep -q 'Copyright (c) 2026 The 6net authors' /usr/share/doc/6net/copyright
           grep -q 'replaced by github.com/gentility-ai/genscale' /usr/share/doc/6net/copyright
+          # The package owns the binary, so `6net update` replaces nothing and
+          # names the package to install.
+          test "$(cat /usr/lib/6net/installed-by)" = 'deb /usr/bin/6net'
+          status=0; said=$(6net update 2>&1) || status=$?
+          echo "$said"
+          test "$status" = 1
+          echo "$said" | grep -F 'sudo dpkg -i 6net_<version>_linux_amd64.deb' > /dev/null
           sudo dpkg -r 6net
           test ! -e /usr/bin/6net
 
@@ -242,6 +249,11 @@ jobs:
             6net version | grep -F "6net $VERSION "
             test -s /usr/share/licenses/6net/LICENSE
             grep -q "replaced by github.com/gentility-ai/genscale" /usr/share/licenses/6net/THIRD-PARTY-NOTICES.txt
+            test "$(cat /usr/lib/6net/installed-by)" = "rpm /usr/bin/6net"
+            status=0; said=$(6net update 2>&1) || status=$?
+            echo "$said"
+            test "$status" = 1
+            echo "$said" | grep -F "sudo rpm -U 6net_<version>_linux_amd64.rpm" > /dev/null
           '
 
       # The formula as generated, but fetching the tarball from this run's
@@ -323,6 +335,12 @@ jobs:
           # With nothing to join with, it says so and exits 2.
           status=0; docker run --rm 6net:ci || status=$?
           test "$status" = 2
+          # The image owns its binary, so `6net update` replaces nothing and
+          # says to pull a newer image.
+          status=0; said=$(docker run --rm 6net:ci update 2>&1) || status=$?
+          echo "$said"
+          test "$status" = 1
+          echo "$said" | grep -F 'pull ghcr.io/sho/6net:' > /dev/null
 
       - name: Build both architectures
         uses: docker/build-push-action@v6
