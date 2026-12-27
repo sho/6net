@@ -1027,6 +1027,115 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   end
 
   @doc """
+  Says what an enrolment is for, to a device that brings it: every network
+  presenting it would put the device in.
+
+  A device that is on the network already is asked to agree before it is given
+  to a second tenant (`attach/2`), and what it agrees to has to come from here:
+  the enrolment's material names no network, and a name written into the file
+  it came in is whatever the file's author wrote. `node` and the nonce are
+  proved as `attach/2` proves them.
+
+  Answers `{:ok, described}`:
+
+    * `enrollment_id`, and `network_id`, `network_name` and `network_slug` of
+      the enrolment's own network;
+    * `person` - whether the enrolment is a person's. A person's device is in
+      every network the person belongs to, and follows them: it is given an
+      address in one they join later, and loses it in one they leave
+      (`Sixnet.Overlay.UserGrants`). A machine's is in its own network only;
+    * `networks` - each network the device would be in, as `id`, `name` and
+      `slug`, the enrolment's own first. For a person these are the ones they
+      belong to now, the platform's own left out as it is when the device is
+      granted, whether or not a gateway stands there yet: a registration
+      places one where there is none.
+
+  It changes nothing: the enrolment is not spent, nothing is claimed,
+  and a nonce another device has used is not recorded as taken until it is
+  presented to `attach/2`. Each answer is logged, with the device that asked.
+
+  It answers only for an enrolment `attach/2` could still take: issued, not
+  expired, bound to no device, and not a runtime's, a computer's or the
+  platform's. An enrolment's string outlives its use, and is not a lasting
+  key to what its person belongs to.
+
+  `:refused` is the one refusal, and says no more than its name: there is no
+  such enrolment, the nonce is not its nonce, or it is one of those.
+  """
+  @spec describe(Node.t(), exchange_request()) ::
+          {:ok,
+           %{
+             enrollment_id: Ecto.UUID.t(),
+             network_id: Ecto.UUID.t(),
+             network_name: String.t(),
+             network_slug: String.t(),
+             person: boolean(),
+             networks: [%{id: Ecto.UUID.t(), name: String.t(), slug: String.t()}]
+           }}
+          | {:error, :refused}
+  def describe(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
+      when is_binary(nonce) do
+    with %Enrollment{nonce_hash: nonce_hash} = enrollment when is_binary(nonce_hash) <-
+           Repo.get(Enrollment, enrollment_id),
+         true <- Plug.Crypto.secure_compare(hash(nonce), nonce_hash),
+         :ok <- presentable(enrollment),
+         %Network{} = home <- Repo.get(Network, enrollment.organization_id) do
+      networks = [home | Enum.reject(belonged_to(enrollment), &(&1.id == home.id))]
+
+      Logger.info(
+        "overlay describe answered - enrollment_id: #{enrollment.id}, node_id: #{node.id}, " <>
+          "state: #{enrollment.state}, networks: #{length(networks)}"
+      )
+
+      {:ok,
+       %{
+         enrollment_id: enrollment.id,
+         network_id: home.id,
+         network_name: home.name,
+         network_slug: home.slug,
+         person: not is_nil(enrollment.user_id),
+         networks: for(network <- networks, do: Map.take(network, [:id, :name, :slug]))
+       }}
+    else
+      _no ->
+        Logger.warning(
+          "overlay describe named no enrollment, not with its nonce, or one that " <>
+            "cannot be presented any more - " <>
+            "enrollment_id: #{enrollment_id}, node_id: #{node.id}"
+        )
+
+        {:error, :refused}
+    end
+  end
+
+  # Whether `attach/2` could still take the enrolment from a device: the
+  # clause of `attach_bound/2` that claims, without its locks. A spent,
+  # expired or ended one, and one that is never attached, has nothing to say.
+  defp presentable(
+         %Enrollment{state: :issued, node_id: nil, case_runtime_id: nil, computer_id: nil} =
+           enrollment
+       ) do
+    if live?(enrollment), do: admitted(enrollment), else: {:error, :refused}
+  end
+
+  defp presentable(%Enrollment{}), do: {:error, :refused}
+
+  # The networks the enrolment's person belongs to, by name: where their
+  # device comes to be (`grant_organizations/1`, and the reconciliation a
+  # registration queues for the ones with no gateway yet). None for a
+  # machine's.
+  defp belonged_to(%Enrollment{user_id: nil}), do: []
+
+  defp belonged_to(%Enrollment{user_id: user_id}) do
+    platform = Network.platform_id()
+
+    Subject
+    |> Repo.get(user_id)
+    |> Sixnet.Subjects.networks_of()
+    |> Enum.reject(&(&1.id == platform))
+  end
+
+  @doc """
   Gives a device that is already on the network to a second tenant.
 
   An enrolment is a tenant saying "a device may join here as this person". A
