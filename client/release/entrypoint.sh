@@ -4,10 +4,10 @@
 # With arguments it is `6net` itself: `docker run IMAGE version`. With none it
 # asks `6net status` where this state directory stands and runs the command
 # that fits. A node that was never enrolled is joined with `6net join
-# --userspace`, which needs the trusted control origin and an enrolment:
+# --userspace`, which needs the trusted control origin and an enrollment:
 #
 #   SIXNET_ORIGIN            the control plane's origin. Required for the join.
-#   SIXNET_ENROLLMENT        the enrolment document itself, or
+#   SIXNET_ENROLLMENT        the enrollment document itself, or
 #   SIXNET_ENROLLMENT_FILE   a private (chmod 600) file holding it, or
 #   stdin                    the document piped in (`docker run -i`).
 #
@@ -28,7 +28,7 @@ if [ "$state" != not_enrolled ]; then
 fi
 
 if [ -z "${SIXNET_ORIGIN:-}" ]; then
-  echo "6net: not enrolled: set SIXNET_ORIGIN to the control plane's origin, and give an enrolment in SIXNET_ENROLLMENT, in SIXNET_ENROLLMENT_FILE, or on stdin" >&2
+  echo "6net: not enrolled: set SIXNET_ORIGIN to the control plane's origin, and give an enrollment in SIXNET_ENROLLMENT, in SIXNET_ENROLLMENT_FILE, or on stdin" >&2
   exit 2
 fi
 

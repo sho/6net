@@ -29,6 +29,11 @@ on:
 permissions:
   contents: read
 
+# bash with pipefail, so a failure anywhere in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: client-release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

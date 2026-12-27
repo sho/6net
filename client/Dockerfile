@@ -19,7 +19,7 @@
 #                declared, because an anonymous volume would quietly lose the
 #                identity when the container is re-created.
 #   Entrypoint   release/entrypoint.sh. The first start joins from
-#                SIXNET_ORIGIN and an enrolment (SIXNET_ENROLLMENT,
+#                SIXNET_ORIGIN and an enrollment (SIXNET_ENROLLMENT,
 #                SIXNET_ENROLLMENT_FILE or stdin); later starts serve the stored
 #                identity. Any arguments run `6net` with them instead.
 #   Exit codes   The client's own (client/README.md). 2 and 3 are fatal and

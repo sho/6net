@@ -187,7 +187,9 @@ make image VERSION=0.3.4 COMMIT=$(git rev-parse HEAD)      # the container image
 on macOS). It builds with the Go version `go.mod` names, the restricted
 profile, `-trimpath` and no VCS stamp, so the same commit, `VERSION` and
 `COMMIT` give the same binary on any machine. The image builds its binary the
-same way and carries the same bytes.
+same way and carries the same bytes. The `.deb` and `.rpm` come out the same
+too. So does what a tarball holds, though its compressed bytes depend on the
+machine's `gzip`, so a tarball built on macOS differs from the release's.
 
 | Event | What the workflow does |
 |---|---|
