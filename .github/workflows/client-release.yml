@@ -19,6 +19,10 @@ name: client-release
 #                       the release's tag, check that it holds the binary in
 #                       the published files, and push it to ghcr.io/sho/6net.
 #
+# Every action in this file is named by commit, not by a tag that can be
+# moved. manifest.json is made by the jobs that build and package, so a moved
+# tag in any of them would change what the release key signs.
+#
 # A draft release is visible to maintainers only. The same tags are cut for
 # the Go library alone; a draft nobody wants is deleted by hand.
 
@@ -60,9 +64,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       sign-macos: ${{ steps.signing.outputs.macos }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: client/go.mod
           cache-dependency-path: client/go.sum
@@ -104,7 +107,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: make release-binaries VERSION="$VERSION" COMMIT="$GITHUB_SHA"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries
           path: client/dist/bin
@@ -117,9 +120,8 @@ jobs:
     if: needs.binaries.outputs.sign-macos == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: binaries
           path: client/dist/bin
@@ -133,7 +135,7 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: client/release/sign-macos.sh client/dist/bin/darwin_amd64/6net client/dist/bin/darwin_arm64/6net
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-darwin-signed
           path: |
@@ -153,16 +155,15 @@ jobs:
       NFPM_VERSION: 2.49.2
       NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: binaries
           path: client/dist/bin
 
       - name: Take the signed darwin binaries
         if: needs.sign-macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: binaries-darwin-signed
           path: client/dist/bin
@@ -187,7 +188,7 @@ jobs:
 
       # The reader a client has, on the manifest this build wrote. The jq
       # below is a second reader, and the two must take the same from it.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: client/go.mod
           cache-dependency-path: client/go.sum
@@ -269,7 +270,7 @@ jobs:
           find client/dist -maxdepth 1 -type f -exec cp {} "$RUNNER_TEMP/release/" \;
           ls -l "$RUNNER_TEMP/release"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
           path: ${{ runner.temp }}/release
@@ -285,9 +286,8 @@ jobs:
     env:
       VERSION: ${{ needs.binaries.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release
           path: ${{ runner.temp }}/release
@@ -296,14 +296,13 @@ jobs:
         id: meta
         run: echo "go=$(sed -n 's/^go //p' client/go.mod)" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build for this runner
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: client/Dockerfile
@@ -325,7 +324,7 @@ jobs:
           test "$status" = 2
 
       - name: Build both architectures
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: client/Dockerfile
@@ -356,8 +355,7 @@ jobs:
   # and the environment's own rules (which tags, whose approval) decide
   # whether this one may.
   #
-  # Every action here is pinned to a commit: this is the job that builds the
-  # program the key is handed to.
+  # This is the job that builds the program the key is handed to.
   sign-manifest:
     needs: [binaries, package]
     if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/client/v') && vars.SIGN_CLIENT_MANIFEST == 'true' && needs.package.result == 'success' }}
@@ -434,14 +432,14 @@ jobs:
       COSIGN_VERSION: 3.1.7
       COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release
           path: dist
 
       - name: Take the manifest's signature
         if: needs.sign-manifest.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: manifest-signature
           path: dist
@@ -523,7 +521,7 @@ jobs:
       PRERELEASE: ${{ github.event.release.prerelease }}
     steps:
       # The release's tag, which is the commit its files were built from.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ github.event.release.tag_name }}
 
@@ -561,14 +559,13 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build both architectures
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: client/Dockerfile
@@ -584,7 +581,7 @@ jobs:
       - name: Check both hold the published binary
         run: client/release/check-image.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/published/manifest.json"
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -592,7 +589,7 @@ jobs:
 
       # The same build again, from the builder's cache, this time pushed.
       - name: Push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: client/Dockerfile
