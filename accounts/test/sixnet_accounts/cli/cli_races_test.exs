@@ -164,10 +164,10 @@ defmodule SixnetAccounts.Cli.RacesTest do
 
         # The key was minted, so whichever came first, enrolling is held
         # until it expires: material handed out is never without a hold.
-        assert account.enrolment_hold_until,
+        assert [%{held_until: until} | _more] = holds(account),
                "#{elem(enrolled, 0)} with no hold, in try #{n}"
 
-        assert DateTime.compare(account.enrolment_hold_until, DateTime.utc_now()) == :gt
+        assert DateTime.compare(until, DateTime.utc_now()) == :gt
 
         assert [%Enrolment{minted_at: %DateTime{}}] =
                  Repo.all(from(e in Enrolment, where: e.cli_token_id == ^token.id))
@@ -210,7 +210,7 @@ defmodule SixnetAccounts.Cli.RacesTest do
                Repo.all(from(t in CliToken, where: t.node_id == ^node and is_nil(t.revoked_at)))
     end
 
-    assert %Account{enrolment_hold_until: nil} = Repo.reload!(ada)
+    assert holds(ada) == []
   end
 
   test "one binding sent twice at once binds once and answers both", %{ada: ada} do

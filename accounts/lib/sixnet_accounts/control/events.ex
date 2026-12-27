@@ -66,9 +66,33 @@ defmodule SixnetAccounts.Control.Events do
   A device can be in another organisation before it is in its owner's own:
   each address is given by a job of its own. So the account's own rows are
   set against the hold as well, by the time each was written with, and one
-  that is not in the personal network is read where it has an address. And a
-  listed claim that is the row's, made in its owner's hold, still live and
-  with no removal on its way, is removed as a new one would be.
+  that is not in the personal network is read in every organisation it has
+  an address in: it is gone only when all of them say so. And a listed claim
+  that is the row's, made in its owner's hold, still live and with no
+  removal on its way, is removed as a new one would be.
+
+  An account has had more than one hold, and each is a window of its own
+  (`SixnetAccounts.Accounts.EnrolmentHold`). A device is held if it
+  registered in any of them: one that registered in an earlier window is
+  removed however late it is seen, and one the account added between two of
+  them, when it could enrol, is its own.
+
+  A window is set against the account's devices as soon as there is one, so
+  that what is there goes at once, and again once it is over and nothing more
+  can register in it (`SixnetAccounts.Cli.Tokens.settle_seconds/0`), which
+  finds whatever registered late in it. It is deleted a month after it ended,
+  when that second time is done and the reader has read every event there is.
+  Until then it holds whatever is seen to have registered in it.
+
+  One account's devices that the control API answers for with a failure are
+  that account's alone: its hold stays to be done, the reader says which
+  account in the log, and the others are gone on to.
+
+  ## A hold the release before this one wrote
+
+  Holds were once kept on the account's own row, and the release before this
+  one still writes them there while this one is being put out. Before each
+  poll, one that is there and is no window yet is made one.
 
   ## A claim that cannot be let go of
 
@@ -79,6 +103,12 @@ defmodule SixnetAccounts.Control.Events do
   `device_removal_needs_attention`, and the owner is told the device joined,
   not that it is being removed. A marked row is left alone until the control
   API names the claim's enrolment, and is then removed.
+
+  The mark goes when there is nothing left for it to say: the claim is
+  removed, by anyone; the row is written as a new claim; the control API
+  names the claim's enrolment, so that a removal can be asked for again; or
+  the last window the claim was held by is deleted, after which the claim is
+  no longer one a hold removes.
 
   ## Locks
 
@@ -105,7 +135,10 @@ defmodule SixnetAccounts.Control.Events do
   import Ecto.Query
   import SixnetAccounts.Control.Clock
 
+  require Logger
+
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.EnrolmentHold
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceExpiry
@@ -129,6 +162,8 @@ defmodule SixnetAccounts.Control.Events do
   # Longer than a poll can take, the wait and an ordinary call's 15 seconds.
   @lease_seconds 90
   @name_length 64
+  # How long after its end a hold's window is kept.
+  @kept_days 30
 
   @type result :: :ok | :busy | :paused | :unknown
 
@@ -251,6 +286,9 @@ defmodule SixnetAccounts.Control.Events do
       case Repo.transact(fn -> write(events, from, token, lists, gone, arrived, held) end) do
         {:ok, told} ->
           tell(told)
+          # Nothing more to read: no event about a device that registered in
+          # an old window is still on its way to this reader.
+          if events == [], do: prune()
           :ok
 
         # Another reader dealt with this page, or the cursor was set back.
@@ -282,6 +320,15 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   defp nodes_of(org) do
+    case list(org) do
+      {:unknown, _why} -> :unknown
+      other -> other
+    end
+  end
+
+  # As `nodes_of/1`, and saying which kind of not knowing it is: the control
+  # API answered and the answer was a failure, or it did not answer at all.
+  defp list(org) do
     case Client.call(%{method: :get, path: "/networks/#{org.id}/nodes"}) do
       {:ok, %Answer{status: 200, body: %{"nodes" => nodes}}} when is_list(nodes) ->
         {:ok, for(node <- nodes, person = person(node), into: %{}, do: {person.node_id, person})}
@@ -294,13 +341,13 @@ defmodule SixnetAccounts.Control.Events do
         pause("the credential was refused (#{status})")
 
       {:ok, %Answer{status: status}} when status >= 500 ->
-        :unknown
+        {:unknown, :failed}
 
       {:ok, %Answer{}} ->
         unrecognised()
 
       {:error, :no_answer} ->
-        :unknown
+        {:unknown, :no_answer}
 
       {:error, {:paused, _reason}} ->
         :paused
@@ -470,7 +517,7 @@ defmodule SixnetAccounts.Control.Events do
   defp in_hold?(node, holds) do
     case holds[node.owner] do
       nil -> false
-      hold -> within?(node.registered_at, hold)
+      windows -> within?(node.registered_at, windows)
     end
   end
 
@@ -503,16 +550,18 @@ defmodule SixnetAccounts.Control.Events do
   defp drop(lists, node_id),
     do: Map.new(lists, fn {org_id, nodes} -> {org_id, Map.delete(nodes, node_id)} end)
 
-  # The holds of the nodes' owners, by account.
+  # The windows of the nodes' owners' holds, by account. An account with none
+  # is not in the answer.
   defp holds(nodes) do
+    owners = Enum.map(nodes, & &1.owner)
+
     Repo.all(
-      from(a in Account,
-        where: a.id in ^Enum.map(nodes, & &1.owner),
-        where: not is_nil(a.enrolment_hold_from) and not is_nil(a.enrolment_hold_until),
-        select: {a.id, {a.enrolment_hold_from, a.enrolment_hold_until}}
+      from(h in EnrolmentHold,
+        where: h.account_id in ^owners,
+        select: {h.account_id, {h.held_from, h.held_until}}
       )
     )
-    |> Map.new()
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
   end
 
   # The new claims that were made while their owner's enrolling was held: a
@@ -523,17 +572,21 @@ defmodule SixnetAccounts.Control.Events do
     holds = holds(nodes)
 
     for node <- nodes,
-        hold = holds[node.owner],
-        within?(node.registered_at, hold),
+        in_hold?(node, holds),
         into: MapSet.new(),
         do: node.node_id
   end
 
-  # The claim's time is the control API's; the hold's is this host's
+  # Whether a claim was made in a window, or in any of several. The claim's
+  # time is the control API's; the window's is this host's
   # (`Devices.registered_within?/3`). A claim whose time the control API did
   # not give is taken to have been made in the window.
-  defp within?(nil, _hold), do: true
+  defp within?(_at, []), do: false
+  defp within?(nil, _windows), do: true
   defp within?(%DateTime{} = at, {from, until}), do: Devices.registered_within?(at, from, until)
+
+  defp within?(%DateTime{} = at, windows) when is_list(windows),
+    do: Enum.any?(windows, &within?(at, &1))
 
   # It goes in mails and pages.
   defp name(name) when is_binary(name) do
@@ -604,7 +657,7 @@ defmodule SixnetAccounts.Control.Events do
       for {org_id, nodes} <- lists, do: addresses(org_id, Map.values(nodes), now)
 
       Repo.update_all(from(d in Device, where: d.node_id in ^gone and is_nil(d.removed_at)),
-        set: [removed_at: now, updated_at: now]
+        set: [removed_at: now, removal_refused_at: nil, updated_at: now]
       )
 
       told = for node <- new ++ seen, do: {device(node), outcome(node, arrived, held, now)}
@@ -719,7 +772,8 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   # The claims that were here already: a new name is kept, and a live row
-  # that does not say which claim it is learns it.
+  # that does not say which claim it is learns it. A removal of it that was
+  # refused for want of that can be asked for again, so the row's mark goes.
   defp keep(nodes, now) do
     for node <- nodes do
       live =
@@ -735,7 +789,7 @@ defmodule SixnetAccounts.Control.Events do
 
       if node.enrollment_id do
         Repo.update_all(from(d in live, where: is_nil(d.enrollment_id)),
-          set: [enrollment_id: node.enrollment_id, updated_at: now]
+          set: [enrollment_id: node.enrollment_id, removal_refused_at: nil, updated_at: now]
         )
       end
 
@@ -840,25 +894,89 @@ defmodule SixnetAccounts.Control.Events do
 
   ## A hold, and the devices that were there before it
 
-  # Every account whose hold has begun or widened since its devices were last
-  # set against it. See the module's documentation.
+  # Every account with a window its devices are to be set against. See the
+  # module's documentation.
   defp reassess(token) do
+    adopt()
+    now = DateTime.utc_now()
+
     due =
       Repo.all(
         from(a in Account,
-          where: a.state == :active and is_nil(a.enrolment_hold_assessed_at),
-          where: not is_nil(a.enrolment_hold_from) and not is_nil(a.enrolment_hold_until),
+          where: a.state == :active,
+          where: a.id in subquery(from(h in due(now), select: h.account_id)),
           order_by: a.id,
           limit: @limit
         )
       )
 
     Enum.reduce_while(due, :ok, fn account, :ok ->
-      case reassess(account, token) do
-        :ok -> {:cont, :ok}
-        other -> {:halt, other}
+      case reassess(account, now, token) do
+        :ok ->
+          {:cont, :ok}
+
+        # One account's devices that cannot be read are no reason to leave
+        # every other account's hold unjudged. Its windows stay as they are,
+        # and are tried again on the next poll.
+        :skipped ->
+          Logger.warning(
+            "the enrolment hold of account #{account.id} was not set against its devices: " <>
+              "the control API failed to answer for them. It is tried again on the next poll"
+          )
+
+          {:cont, :ok}
+
+        other ->
+          {:halt, other}
       end
     end)
+  end
+
+  # The windows that are to be set against their account's devices: one that
+  # never was, and one that is over, with nothing more able to register in
+  # it, and was last done before that was so.
+  defp due(now) do
+    settle = Tokens.settle_seconds()
+
+    from(h in EnrolmentHold,
+      where:
+        is_nil(h.assessed_at) or
+          (h.assessed_at <= datetime_add(h.held_until, ^settle, "second") and
+             datetime_add(h.held_until, ^settle, "second") < ^now)
+    )
+  end
+
+  # A hold the release before this one wrote on the account's own row, where
+  # holds were kept, and that is no window yet. Not one so old that its
+  # window would have been deleted (`prune/0`), so that each is taken up once.
+  defp adopt do
+    now = DateTime.utc_now()
+    horizon = DateTime.add(now, -@kept_days, :day)
+
+    taken =
+      from(h in EnrolmentHold,
+        where: h.account_id == parent_as(:account).id,
+        where: h.held_from == parent_as(:account).enrolment_hold_from,
+        where: h.held_until == parent_as(:account).enrolment_hold_until
+      )
+
+    written =
+      from(a in Account,
+        as: :account,
+        where: not is_nil(a.enrolment_hold_from) and a.enrolment_hold_until > ^horizon,
+        where: not exists(taken),
+        select: %{
+          id: fragment("gen_random_uuid()"),
+          account_id: a.id,
+          held_from: a.enrolment_hold_from,
+          held_until: a.enrolment_hold_until,
+          assessed_at: a.enrolment_hold_assessed_at,
+          inserted_at: type(^now, :utc_datetime_usec)
+        }
+      )
+
+    Repo.insert_all(EnrolmentHold, written)
+    :ok
   end
 
   # Every device of a person's comes to be in their personal network, so its
@@ -866,24 +984,53 @@ defmodule SixnetAccounts.Control.Events do
   # A device can be in another organisation first, so the account's own live
   # rows that are not in that list are taken as well, each to be read where
   # it has an address.
-  defp reassess(%Account{} = account, token) do
+  #
+  # The control API answering for this account's devices with a failure is
+  # this account's, and the others are gone on to. No answer at all to the
+  # list is the control API's, and stops the poll as it always has.
+  defp reassess(%Account{} = account, now, token) do
     personal = Orgs.personal(account)
-    hold = {account.enrolment_hold_from, account.enrolment_hold_until}
 
-    with {:ok, nodes} <- if(personal.prefix, do: nodes_of(personal), else: {:ok, %{}}),
-         found = for(node <- Map.values(nodes), do: {personal.id, node}),
-         elsewhere = elsewhere(account, Map.keys(nodes)),
-         {:ok, covered} <- covered(account, hold, found ++ elsewhere) do
-      case Repo.transact(fn -> assess(account, hold, covered, token) end) do
-        {:ok, told} -> tell(told)
-        {:error, :moved} -> :ok
-      end
+    case if(personal.prefix, do: list(personal), else: {:ok, %{}}) do
+      {:ok, nodes} ->
+        found = for(node <- Map.values(nodes), do: {[personal.id], node})
+        places = found ++ elsewhere(account, Map.keys(nodes))
+
+        windows =
+          Repo.all(
+            from(h in due(now),
+              where: h.account_id == ^account.id,
+              select: {h.id, {h.held_from, h.held_until}}
+            )
+          )
+
+        case covered(account, Enum.map(windows, &elem(&1, 1)), places) do
+          {:ok, covered} ->
+            ids = Enum.map(windows, &elem(&1, 0))
+
+            case Repo.transact(fn -> assess(account, ids, covered, token) end) do
+              {:ok, told} -> tell(told)
+              {:error, :moved} -> :ok
+            end
+
+          :unknown ->
+            :skipped
+        end
+
+      {:unknown, :failed} ->
+        :skipped
+
+      {:unknown, :no_answer} ->
+        :unknown
+
+      other ->
+        other
     end
   end
 
   # The account's live rows for nodes other than `listed`, each as a node and
-  # with an organisation to read it in: one it has an address in, or the
-  # personal one where we have none for it.
+  # with the organisations to read it in: every one it has an address in, or
+  # the personal one where we have none for it.
   defp elsewhere(account, listed) do
     personal = Orgs.personal(account)
 
@@ -900,14 +1047,14 @@ defmodule SixnetAccounts.Control.Events do
       Repo.all(
         from(a in DeviceAddress,
           where: a.node_id in ^Enum.map(rows, & &1.node_id),
-          order_by: [desc: a.org_id],
+          order_by: a.org_id,
           select: {a.node_id, a.org_id}
         )
       )
-      |> Map.new()
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
     for row <- rows do
-      {Map.get(orgs, row.node_id, personal.id),
+      {Map.get(orgs, row.node_id, [personal.id]),
        %{
          node_id: row.node_id,
          owner: row.account_id,
@@ -919,27 +1066,28 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
-  # The account's claims that were made in the hold and are still there. One
-  # the row says was let go of already is done with. Each of the others is
-  # read again before it is removed on what the list or the row said, and the
-  # later answer is the one believed, as for a page (`confirm/1`).
-  defp covered(account, hold, places) do
+  # The account's claims that were made in one of the windows and are still
+  # there. One the row says was let go of already is done with. Each of the
+  # others is read again before it is removed on what the list or the row
+  # said, and the later answer is the one believed, as for a page
+  # (`confirm/1`).
+  defp covered(account, windows, places) do
     places =
-      Enum.filter(places, fn {_org, node} ->
-        node.owner == account.id and within?(node.registered_at, hold)
+      Enum.filter(places, fn {_orgs, node} ->
+        node.owner == account.id and within?(node.registered_at, windows)
       end)
 
     rows = rows(Enum.map(places, &elem(&1, 1)))
 
-    Enum.reduce_while(places, {:ok, []}, fn {org_id, node}, {:ok, covered} ->
+    Enum.reduce_while(places, {:ok, []}, fn {org_ids, node}, {:ok, covered} ->
       row = rows[node.node_id]
 
       if row && row.removed_at && standing(row, node) == :same do
         {:cont, {:ok, covered}}
       else
-        case again(org_id, node) do
+        case anywhere(org_ids, node) do
           {:ok, fresh} ->
-            if within?(fresh.registered_at, hold),
+            if within?(fresh.registered_at, windows),
               do: {:cont, {:ok, [Map.merge(node, fresh) | covered]}},
               else: {:cont, {:ok, covered}}
 
@@ -953,44 +1101,113 @@ defmodule SixnetAccounts.Control.Events do
     end)
   end
 
-  # Under the account's row, as ending a token takes it, so that a hold that
-  # widens meanwhile is either read here or marks the account again after.
-  defp assess(account, {from, until}, covered, token) do
+  # A node read again in each organisation it may be in, until one has it.
+  # It is gone only when every one of them said so: it may have left one and
+  # still be its owner's in another.
+  defp anywhere(org_ids, node) do
+    Enum.reduce_while(org_ids, :gone, fn org_id, :gone ->
+      case again(org_id, node) do
+        :gone -> {:cont, :gone}
+        answer -> {:halt, answer}
+      end
+    end)
+  end
+
+  # Under the account's row and its personal organisation, taken before any
+  # device's row is written (`lock_owners/1`). A window that began while the
+  # network was read is not among `ids`, and is done on the next poll.
+  defp assess(account, ids, covered, token) do
     ours = from(s in State, where: s.id == 1 and s.consumer_token == ^token, lock: "FOR UPDATE")
 
     if Repo.exists?(ours) do
       lock_owners([%{owner: account.id}])
       now = DateTime.utc_now()
+      Repo.update_all(from(h in EnrolmentHold, where: h.id in ^ids), set: [assessed_at: now])
 
-      same_hold =
-        from(a in Account,
-          where: a.id == ^account.id and is_nil(a.enrolment_hold_assessed_at),
-          where: a.enrolment_hold_from == ^from and a.enrolment_hold_until == ^until
-        )
+      rows = rows(covered)
+      new = Enum.reject(covered, &(standing(rows[&1.node_id], &1) in [:same, :taken]))
+      claim(new, now)
+      # A row that named no claim is this one, and says so from now, so that
+      # the same claim listed again while it is on its way out is not taken
+      # for another.
+      keep(Enum.filter(covered, &(standing(rows[&1.node_id], &1) == :taken)), now)
 
-      case Repo.update_all(same_hold, set: [enrolment_hold_assessed_at: now]) do
-        {1, _rows} ->
-          rows = rows(covered)
-          new = Enum.reject(covered, &(standing(rows[&1.node_id], &1) in [:same, :taken]))
-          claim(new, now)
-          # A row that named no claim is this one, and says so from now, so
-          # that the same claim listed again while it is on its way out is
-          # not taken for another.
-          keep(Enum.filter(covered, &(standing(rows[&1.node_id], &1) == :taken)), now)
+      # A claim written here for the first time has not been announced.
+      arrived = MapSet.new(new, & &1.node_id)
+      held = MapSet.new(covered, & &1.node_id)
 
-          # A claim written here for the first time has not been announced.
-          arrived = MapSet.new(new, & &1.node_id)
-          held = MapSet.new(covered, & &1.node_id)
-
-          {:ok, for(node <- covered, do: {device(node), outcome(node, arrived, held, now)})}
-
-        # The hold changed while the network was read: it is done next time.
-        {0, _rows} ->
-          {:ok, []}
-      end
+      {:ok, for(node <- covered, do: {device(node), outcome(node, arrived, held, now)})}
     else
       {:error, :moved}
     end
+  end
+
+  # Deletes the windows that are done with: over for a month, and set against
+  # their account's devices since nothing more could register in them. The
+  # reader has just read that there is no event left to read, so none about a
+  # device that registered in one of them is still on its way.
+  #
+  # A claim that one of them held, and that no window holds any more, is no
+  # longer one a hold removes. The mark that said its removal was refused
+  # goes with the window.
+  defp prune do
+    now = DateTime.utc_now()
+    horizon = DateTime.add(now, -@kept_days, :day)
+    settle = Tokens.settle_seconds()
+
+    done =
+      from(h in EnrolmentHold,
+        where: h.held_until < ^horizon,
+        where: h.assessed_at > datetime_add(h.held_until, ^settle, "second")
+      )
+
+    if Repo.exists?(done) do
+      {:ok, _count} =
+        Repo.transact(fn ->
+          owners = Repo.all(from(h in done, distinct: true, select: h.account_id))
+          # As ending a token takes it, so that a window is not begun between
+          # reading the ones that are left and deleting these.
+          for owner <- Enum.sort(owners), do: :ok = Tokens.lock_account(owner)
+
+          windows = Repo.all(from(h in done, where: h.account_id in ^owners))
+          ids = Enum.map(windows, & &1.id)
+          going = Enum.group_by(windows, & &1.account_id, &{&1.held_from, &1.held_until})
+
+          left =
+            Repo.all(
+              from(h in EnrolmentHold,
+                where: h.account_id in ^owners and h.id not in ^ids,
+                select: {h.account_id, {h.held_from, h.held_until}}
+              )
+            )
+            |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+          marked =
+            Repo.all(
+              from(d in Device,
+                where: d.account_id in ^owners and is_nil(d.removed_at),
+                where: not is_nil(d.removal_refused_at),
+                select: {d.node_id, d.account_id, d.registered_at}
+              )
+            )
+
+          freed =
+            for {node_id, owner, at} <- marked,
+                within?(at, Map.get(going, owner, [])),
+                not within?(at, Map.get(left, owner, [])),
+                do: node_id
+
+          Repo.update_all(
+            from(d in Device, where: d.node_id in ^freed and not is_nil(d.removal_refused_at)),
+            set: [removal_refused_at: nil, updated_at: now]
+          )
+
+          {count, _rows} = Repo.delete_all(from(h in EnrolmentHold, where: h.id in ^ids))
+          {:ok, count}
+        end)
+    end
+
+    :ok
   end
 
   # Tells owners and an operator what was written, once it is committed.

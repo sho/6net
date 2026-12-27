@@ -120,7 +120,7 @@ Optional settings:
 | `device_expiry_undelivered` | The control API has not confirmed when some devices' sign-in lapses: `failed` were tried this minute and not confirmed, `waiting` are still to confirm, `lapsed` of those have lapsed here and are still in their networks there. See [When a device's sign-in lapses](#when-a-devices-sign-in-lapses) |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
-| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it |
+| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it. The device stops being shown as needing attention when it is removed, when the control API names the enrolment, or when the last hold it joined in is deleted |
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
 | `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
 
@@ -293,12 +293,34 @@ an interim limit, not a bound:
   delivery.
 - There is no hard bound when polling is unhealthy: while the reader is not
   running, or the control API does not answer, nothing is removed.
+- One account whose devices the control API answers for with a failure is
+  passed over, logged by its id, and tried again on the next poll. The other
+  accounts' holds are judged all the same.
 - A removal waits behind anything unfinished in its owner's personal lane.
   Commands in a lane are delivered strictly in order, so one that is waiting
   or being retried ahead of it holds it back, and a stopped lane
   (`lane_stopped`) holds it until an operator has looked.
 
 `removal_late` sounds when a removal has not taken effect for over a minute.
+
+An account can be held more than once, and each hold is a window of its own
+(`enrolment_holds`), written once and never changed. The account may enrol
+again when the last of them is over. A device that registered in any of them
+is removed, whenever it is first seen, and a device the account added between
+two holds, when it could enrol, is left alone.
+
+A window is set against the account's devices as soon as it begins, and once
+more when it is over and nothing more can register in it. It is deleted 30
+days after it ended, by a poll that found no event left to read, once that
+second time is done.
+
+The migration that makes the table copies the hold each account has on its
+own row, where there used to be one. It leaves the columns as they are: the
+release before this one still reads and writes them while this one is put
+out. A hold it writes there after the migration has run is taken up as a
+window by the events reader at its next poll. The columns are to be dropped
+by a later release. Rolling the migration back drops the table, and the holds
+made since with it.
 
 ## Devices that joined in an enrolment hold before holds were enforced
 
