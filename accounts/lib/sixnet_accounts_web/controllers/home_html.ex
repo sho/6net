@@ -22,6 +22,7 @@ defmodule SixnetAccountsWeb.HomeHTML do
 
   @doc "The tone of a device's dot: seen in the last quarter of an hour, or not."
   def seen_tone(%{removing: true}), do: "warn"
+  def seen_tone(%{needs_attention: true}), do: "warn"
 
   def seen_tone(%{last_seen_at: at}) when is_binary(at) do
     case DateTime.from_iso8601(at) do

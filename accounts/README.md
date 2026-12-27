@@ -112,7 +112,7 @@ Optional settings:
 | `control_paused` | Nothing is sent to the control API. See below |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
-| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses. Deploy `control/` first, then have the removal asked for again |
+| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it |
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
 | `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
 
@@ -138,14 +138,31 @@ accounts created before handles were synced (safe to run live without pausing):
     bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles(dry_run: true)'
     bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles()'
 
-## Devices that joined in an enrolment hold before holds were enforced
+## How long a device that joined in an enrolment hold stays
 
 When a CLI token is ended while join material it asked for could still be
 used, the account's enrolling is held until that material expires, and a
-device that joins in the hold is removed. A hold that had already ended when
-the release that names device claims was deployed is not enforced: nothing is
-removed because of it. Run this once after deploying that release, and decide
-by hand about what it lists. It reads the control API and changes nothing:
+device that joins in the hold is removed. It is not removed at once. This is
+an interim limit, not a bound:
+
+- A claim made in the hold and seen after it began is removed within seconds
+  of its event being read.
+- Any other takes about one poll of the control API's events and one
+  delivery.
+- There is no hard bound when polling is unhealthy: while the reader is not
+  running, or the control API does not answer, nothing is removed.
+- A removal waits behind anything unfinished in its owner's personal lane.
+  Commands in a lane are delivered strictly in order, so one that is waiting
+  or being retried ahead of it holds it back, and a stopped lane
+  (`lane_stopped`) holds it until an operator has looked.
+
+`removal_late` sounds when a removal has not taken effect for over a minute.
+
+## Devices that joined in an enrolment hold before holds were enforced
+
+A hold that had already ended when the release that names device claims was
+deployed is not enforced: nothing is removed because of it. Run this once
+after deploying that release, and decide by hand about what it lists. It reads the control API and changes nothing:
 
     bin/sixnet_accounts eval 'SixnetAccounts.Release.historical_hold_report()'
 

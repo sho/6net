@@ -14,6 +14,11 @@ defmodule SixnetAccounts.Orgs.Device do
   so is the node given to another account. A removal names the claim it
   means, and ends no other. Both are nil on a row written before they were
   kept, until its organisation is next read.
+
+  `removal_refused_at` is when a removal of this claim was refused, because
+  the control API did not say which enrolment made it. The device is still
+  there. It is cleared when a removal of the claim is written, and a new claim
+  on the node starts without it.
   """
 
   use SixnetAccounts.Schema
@@ -27,6 +32,7 @@ defmodule SixnetAccounts.Orgs.Device do
     field :registered_at, :utc_datetime_usec
     field :first_seen_at, :utc_datetime_usec
     field :removed_at, :utc_datetime_usec
+    field :removal_refused_at, :utc_datetime_usec
 
     timestamps()
   end
