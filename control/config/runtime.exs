@@ -88,6 +88,22 @@ if derp != [] do
   config :sixnet, Sixnet.Overlay, derp: Keyword.merge(defaults, derp)
 end
 
+# Several relay regions, as a JSON list, in place of the six settings above.
+# `Sixnet.Overlay.DerpRegions` reads it and says what it refuses.
+if derp_regions = text.("OVERLAY_DERP_REGIONS", nil) do
+  if derp != [] do
+    raise "OVERLAY_DERP_REGIONS replaces OVERLAY_DERP_HOST, _DERP_PORT, _STUN_PORT, " <>
+            "_REGION_ID, _REGION_CODE and _REGION_NAME: unset those"
+  end
+
+  config :sixnet, Sixnet.Overlay, derp_regions: derp_regions
+end
+
+# Which region each relay instance serves: `<instance id>=<region id>;...`.
+if derp_relay_regions = text.("OVERLAY_DERP_RELAY_REGIONS", nil) do
+  config :sixnet, Sixnet.Overlay, derp_relay_regions: derp_relay_regions
+end
+
 # One bearer per relay instance: `<instance id>=<secret>;<instance id>=<secret>`.
 derp_secrets =
   "OVERLAY_DERP_SECRET"

@@ -62,7 +62,7 @@ defmodule Sixnet.Overlay.DerpContract do
   @typedoc "A signing key: its id, and the 32-byte Ed25519 seed."
   @type signing_key :: {String.t(), <<_::256>>}
 
-  @doc "Signs the lease `DerpAdmission.authorize/2` answered, with the configured key."
+  @doc "Signs the lease `DerpAdmission.authorize/3` answered, with the configured key."
   @spec lease(DerpAdmission.lease()) :: binary()
   def lease(lease) do
     lease

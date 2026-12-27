@@ -53,7 +53,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
       {node, bytes} = enrolled(scope, %{machine_id: machine.id})
       at = now()
 
-      assert {:lease, lease} = DerpAdmission.authorize(bytes, at)
+      assert {:lease, lease} = DerpAdmission.authorize(bytes, 900, at)
 
       interval = Repo.get_by!(NodeKey, node_key: text(bytes))
 
@@ -76,26 +76,37 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
                organization_byte_burst: 0
              }
     end
+
+    # The region is the asking relay's, and nothing else about the lease
+    # depends on it: not the map nodes are given, which names 900 alone.
+    test "is for whichever region the asking relay serves", %{scope: scope} do
+      {_node, bytes} = enrolled(scope, %{user_id: scope.id})
+      at = now()
+
+      assert {:lease, %{region_id: 900} = first} = DerpAdmission.authorize(bytes, 900, at)
+      assert {:lease, %{region_id: 901} = second} = DerpAdmission.authorize(bytes, 901, at)
+      assert Map.delete(first, :region_id) == Map.delete(second, :region_id)
+    end
   end
 
   describe "a key nobody holds (P3)" do
     test "is unknown, never a revocation" do
-      assert DerpAdmission.authorize(key_bytes(), now()) == {:error, :unknown_node}
+      assert DerpAdmission.authorize(key_bytes(), 900, now()) == {:error, :unknown_node}
     end
   end
 
   describe "a closed key" do
     test "gets its revocation, at or above every lease revision for it (P4)", %{scope: scope} do
       {node, old} = enrolled(scope, %{user_id: scope.id})
-      {:lease, lease} = DerpAdmission.authorize(old, now())
+      {:lease, lease} = DerpAdmission.authorize(old, 900, now())
       new = key_bytes()
 
       {:ok, _node} = Nodes.rotate_key(scope, node, text(old), text(new))
 
-      assert {:revocation, revocation} = DerpAdmission.authorize(old, now())
+      assert {:revocation, revocation} = DerpAdmission.authorize(old, 900, now())
       assert revocation.reason == "key_rotated"
       assert revocation.policy_revision >= lease.policy_revision
-      assert {:lease, %{node_id: node_id}} = DerpAdmission.authorize(new, now())
+      assert {:lease, %{node_id: node_id}} = DerpAdmission.authorize(new, 900, now())
       assert node_id == node.id
     end
 
@@ -106,8 +117,10 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
 
       {:ok, _node} = Nodes.revoke(scope, node, "test")
 
-      assert {:revocation, %{reason: "key_rotated"}} = DerpAdmission.authorize(first, now())
-      assert {:revocation, %{reason: "node_revoked"}} = DerpAdmission.authorize(second, now())
+      assert {:revocation, %{reason: "key_rotated"}} = DerpAdmission.authorize(first, 900, now())
+
+      assert {:revocation, %{reason: "node_revoked"}} =
+               DerpAdmission.authorize(second, 900, now())
     end
   end
 
@@ -120,7 +133,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
       {:ok, _placed} = Overlay.place_gateway(platform_scope, node, network_of(platform_scope))
 
       assert {:lease, %{owner_kind: "platform", organization: organization}} =
-               DerpAdmission.authorize(bytes, now())
+               DerpAdmission.authorize(bytes, 900, now())
 
       assert organization == Network.platform_id()
     end
@@ -134,7 +147,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
         retired: ""
       )
 
-      assert {:lease, %{owner_kind: "platform"}} = DerpAdmission.authorize(bytes, now())
+      assert {:lease, %{owner_kind: "platform"}} = DerpAdmission.authorize(bytes, 900, now())
     end
 
     test "any other machine of the platform organization is machine", %{scope: scope} do
@@ -142,7 +155,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
       {_node, bytes} = enrolled(platform_scope(scope), %{machine_id: machine.id})
 
       assert {:lease, %{owner_kind: "machine", organization: organization}} =
-               DerpAdmission.authorize(bytes, now())
+               DerpAdmission.authorize(bytes, 900, now())
 
       assert organization == Network.platform_id()
     end
@@ -151,7 +164,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
       {_node, bytes} = enrolled(scope, %{user_id: scope.id})
 
       assert {:lease, %{owner_kind: "user", organization: organization}} =
-               DerpAdmission.authorize(bytes, now())
+               DerpAdmission.authorize(bytes, 900, now())
 
       assert organization == "user:" <> scope.id
     end
@@ -161,7 +174,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
       {_node, bytes} = enrolled(scope, %{case_runtime_id: run.id})
 
       assert {:lease, %{owner_kind: "runtime", organization: organization}} =
-               DerpAdmission.authorize(bytes, now())
+               DerpAdmission.authorize(bytes, 900, now())
 
       assert organization == scope.network_id
     end
@@ -190,7 +203,7 @@ defmodule Sixnet.Overlay.DerpAdmissionTest do
         })
 
       assert Repo.all(from(grant in NodeGrant, where: grant.node_id == ^node.id)) == []
-      assert {:lease, %{node_id: node_id}} = DerpAdmission.authorize(bytes, now())
+      assert {:lease, %{node_id: node_id}} = DerpAdmission.authorize(bytes, 900, now())
       assert node_id == node.id
     end
   end

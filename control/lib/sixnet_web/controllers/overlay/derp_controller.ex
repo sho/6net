@@ -16,6 +16,10 @@ defmodule SixnetWeb.Overlay.DerpController do
 
   - 404 `not_found`: the plane is off (no secret configured), for every call.
   - 401 `unauthorized`: no bearer, a wrong one, or another instance's.
+  - 403 `wrong_region`: the call names a region, as `region_id` in the body or
+    the query, that is not the one this instance's credential is bound to
+    (`Sixnet.Overlay.DerpRegions`). Any route. A call that names none is
+    answered for the credential's region.
   - 429 `rate_limited`: refusals have emptied the refusals bucket for this TCP
     peer (`retry-after: 60`), or this instance has spent its own bucket
     (`retry-after: 1`).
@@ -41,9 +45,10 @@ defmodule SixnetWeb.Overlay.DerpController do
       this as "could not answer", never as a denial, so a made-up key cannot
       fill the relay's revocation table.
     - 422 `invalid_request`: a body with no 32-byte key.
-    The adapter also sends `renewal` and `region_id`; neither is read. The
-    answer is the same for a renewal. The lease carries this deployment's
-    region, and DERPEX refuses one that is not its own (`wrong_region`).
+    The adapter also sends `renewal`, which is not read: the answer is the
+    same for a renewal. The lease carries the region the calling instance's
+    credential is bound to, whether or not the map nodes are given names it,
+    and DERPEX refuses a lease that is not for its own region (`wrong_region`).
   - `GET /overlay/derp/revocations?cursor=&wait_ms=`
     - 200: the next live `DXRV` after the cursor, with its `seq` as the next
       cursor.
@@ -67,7 +72,12 @@ defmodule SixnetWeb.Overlay.DerpController do
 
   use SixnetWeb, :controller
 
+  require Logger
+
   alias Sixnet.Overlay
+  alias SixnetWeb.OverlayDerpRefusalRateLimiter
+
+  plug :own_region
 
   @max_wait_ms 25_000
   @cursor_header "x-derp-cursor"
@@ -75,8 +85,11 @@ defmodule SixnetWeb.Overlay.DerpController do
   @doc "Answers one node key with a signed lease or revocation."
   def authorize(conn, %{"node_key" => hex}) when is_binary(hex) do
     case Base.decode16(hex, case: :mixed) do
-      {:ok, <<_::256>> = node_key} -> admitted(conn, Overlay.derp_authorize(node_key))
-      _other -> refuse(conn, 422, "invalid_request")
+      {:ok, <<_::256>> = node_key} ->
+        admitted(conn, Overlay.derp_authorize(node_key, conn.assigns.derp_region))
+
+      _other ->
+        refuse(conn, 422, "invalid_request")
     end
   end
 
@@ -158,6 +171,40 @@ defmodule SixnetWeb.Overlay.DerpController do
     case Integer.parse(text) do
       {value, ""} when value >= 0 and value <= 9_223_372_036_854_775_807 -> {:ok, value}
       _other -> :error
+    end
+  end
+
+  # The region is the credential's (`OverlayDerpAuth`). A call may name it too,
+  # and one that names another is a relay asking for what is not its own.
+  defp own_region(%{assigns: %{derp_region: region_id}} = conn, _opts) do
+    text = Integer.to_string(region_id)
+
+    case Map.fetch(conn.params, "region_id") do
+      :error -> conn
+      {:ok, ^region_id} -> conn
+      {:ok, ^text} -> conn
+      {:ok, named} -> wrong_region(conn, named)
+    end
+  end
+
+  # Logged while the refusals bucket holds, as an unauthorized call is, so a
+  # relay bound to the wrong region cannot fill the log.
+  defp wrong_region(conn, named) do
+    if OverlayDerpRefusalRateLimiter.allow?(peer_address(conn)) == :allow do
+      Logger.warning(
+        "overlay derp plane refused a call - relay instance #{conn.assigns.derp_instance} " <>
+          "serves region #{conn.assigns.derp_region} and named #{inspect(named, limit: 5, printable_limit: 32)}, " <>
+          "path: #{conn.request_path}"
+      )
+    end
+
+    conn |> refuse(403, "wrong_region") |> halt()
+  end
+
+  defp peer_address(conn) do
+    case get_peer_data(conn) do
+      %{address: address} -> address
+      _peer_data -> :unknown_peer
     end
   end
 

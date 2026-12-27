@@ -9,6 +9,7 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
   use SixnetWeb.ConnCase, async: false
 
   import Ecto.Query
+  import ExUnit.CaptureLog
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Overlay
@@ -191,6 +192,237 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
     test "is 409 for a cursor the table does not hold", %{conn: conn} do
       conn = get(conn, ~p"/overlay/derp/reconcile?cursor=#{tail() + 1}")
       assert json_response(conn, 409) == %{"error" => "cursor_not_held"}
+    end
+  end
+
+  describe "two relays, each with its own credential and region" do
+    @other_secret String.duplicate("t", 48)
+
+    # `derp-1` serves 900, the region the map names. `derp-2` serves 901, which
+    # no map names: a relay being rehearsed, or one nodes have been sent away
+    # from.
+    setup %{conn: conn} do
+      overlay = Application.get_env(:sixnet, Sixnet.Overlay)
+
+      Application.put_env(
+        :sixnet,
+        Sixnet.Overlay,
+        Keyword.merge(overlay,
+          derp_secrets: %{"derp-1" => @secret, "derp-2" => @other_secret},
+          derp_relay_regions: "derp-1=900;derp-2=901"
+        )
+      )
+
+      %{first: conn, second: as_relay(conn, "derp-2", @other_secret)}
+    end
+
+    defp as_relay(conn, instance, secret) do
+      conn
+      |> put_req_header("x-derp-instance", instance)
+      |> put_req_header("authorization", "Bearer " <> secret)
+    end
+
+    # The region and expiry a signed lease carries.
+    defp lease(conn) do
+      <<"DXAL", 1::16, 11::16, "sixnet-test", _key::binary-size(32), rest::binary>> =
+        conn |> response(200) |> verified()
+
+      <<region::32, _policy::64, _quota::64, _issued::64, expires::64, _limits::binary>> =
+        Enum.reduce(1..4, rest, fn _field, <<size::16, _text::binary-size(size), rest::binary>> ->
+          rest
+        end)
+
+      %{region: region, expires_at_ms: expires}
+    end
+
+    defp revoked(scope) do
+      {node, bytes} = enrolled(scope)
+      {:ok, _node} = Nodes.rotate_key(scope, node, text(bytes), text(key_bytes()))
+      bytes
+    end
+
+    defp every_route(conn, region) do
+      [
+        authorize(conn, %{node_key: Base.encode16(key_bytes()), region_id: region}),
+        get(conn, ~p"/overlay/derp/revocations?cursor=&wait_ms=0&region_id=#{region}"),
+        get(conn, ~p"/overlay/derp/reconcile?region_id=#{region}")
+      ]
+    end
+
+    test "a lease is for the region of the relay that asked", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      body = %{node_key: Base.encode16(bytes)}
+
+      assert lease(authorize(ctx.first, body)).region == 900
+      assert lease(authorize(ctx.second, body)).region == 901
+    end
+
+    test "a relay the map does not name is served on every route", ctx do
+      refute 901 in Enum.map(Overlay.DerpRegions.advertised(), & &1.id)
+      start = tail()
+      {_node, live} = enrolled(ctx.scope)
+      closed = revoked(ctx.scope)
+
+      assert lease(authorize(ctx.second, %{node_key: Base.encode16(live)})).region == 901
+
+      assert <<"DXRV", _::binary>> =
+               ctx.second
+               |> get(~p"/overlay/derp/revocations?cursor=#{start}&wait_ms=0")
+               |> response(200)
+               |> verified()
+
+      assert [<<"DXRV", 1::16, 11::16, "sixnet-test", ^closed::binary-size(32), _::binary>>] =
+               ctx.second
+               |> get(~p"/overlay/derp/reconcile?cursor=#{start}")
+               |> response(200)
+               |> records()
+               |> Enum.map(&verified/1)
+    end
+
+    test "a relay the map has dropped is served until its credential is removed", ctx do
+      overlay = Application.get_env(:sixnet, Sixnet.Overlay)
+
+      only_901 =
+        Jason.encode!([
+          %{id: 901, code: "new", name: "New", host: "relay-b.example", preferred: true}
+        ])
+
+      Application.put_env(:sixnet, Sixnet.Overlay, Keyword.put(overlay, :derp_regions, only_901))
+      {_node, bytes} = enrolled(ctx.scope)
+      body = %{node_key: Base.encode16(bytes)}
+
+      assert lease(authorize(ctx.first, body)).region == 900
+
+      Application.put_env(
+        :sixnet,
+        Sixnet.Overlay,
+        Keyword.merge(overlay,
+          derp_regions: only_901,
+          derp_secrets: %{"derp-2" => @other_secret},
+          derp_relay_regions: "derp-2=901"
+        )
+      )
+
+      capture_log(fn ->
+        assert json_response(authorize(ctx.first, body), 401) == %{"error" => "unauthorized"}
+      end)
+
+      assert lease(authorize(ctx.second, body)).region == 901
+    end
+
+    test "a call that names the relay's own region is answered", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+
+      for region <- [901, "901"] do
+        body = %{node_key: Base.encode16(bytes), region_id: region}
+        assert lease(authorize(ctx.second, body)).region == 901
+      end
+
+      assert ctx.second |> get(~p"/overlay/derp/reconcile?region_id=901") |> response(200)
+    end
+
+    test "a call that names another region is 403 on every route, and logged", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+
+      log =
+        capture_log(fn ->
+          for {conn, region} <- [{ctx.first, 901}, {ctx.second, 900}, {ctx.second, "nine"}],
+              answer <- every_route(conn, region) do
+            assert json_response(answer, 403) == %{"error" => "wrong_region"}
+          end
+
+          # Its own key, and still no lease for a region that is not its own.
+          answer = authorize(ctx.first, %{node_key: Base.encode16(bytes), region_id: 901})
+          assert json_response(answer, 403) == %{"error" => "wrong_region"}
+        end)
+
+      assert log =~ "relay instance derp-1 serves region 900 and named 901"
+    end
+
+    test "one relay's credential under the other's name is 401 on every route", ctx do
+      capture_log(fn ->
+        for conn <- [
+              as_relay(ctx.first, "derp-2", @secret),
+              as_relay(ctx.first, "derp-1", @other_secret),
+              as_relay(ctx.first, "derp-3", @secret)
+            ],
+            region <- [900, 901],
+            answer <- every_route(conn, region) do
+          assert json_response(answer, 401) == %{"error" => "unauthorized"}
+        end
+      end)
+    end
+
+    test "a revocation reaches both relays, by the stream and by reconcile", ctx do
+      start = tail()
+      closed = revoked(ctx.scope)
+
+      for conn <- [ctx.first, ctx.second] do
+        streamed = get(conn, ~p"/overlay/derp/revocations?cursor=#{start}&wait_ms=0")
+
+        assert <<"DXRV", 1::16, 11::16, "sixnet-test", ^closed::binary-size(32), _::binary>> =
+                 streamed |> response(200) |> verified()
+
+        assert cursor(streamed) == Integer.to_string(tail())
+
+        assert [record] =
+                 conn
+                 |> get(~p"/overlay/derp/reconcile?cursor=#{start}")
+                 |> response(200)
+                 |> records()
+
+        assert <<"DXRV", 1::16, 11::16, "sixnet-test", ^closed::binary-size(32), _::binary>> =
+                 verified(record)
+
+        # And the closed key itself is a revocation at each, never a lease.
+        assert <<"DXRV", _::binary>> =
+                 conn
+                 |> authorize(%{node_key: Base.encode16(closed)})
+                 |> response(200)
+                 |> verified()
+      end
+    end
+
+    test "a renewal is a fresh lease for the same region", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      body = %{node_key: Base.encode16(bytes), region_id: 901}
+
+      first = lease(authorize(ctx.second, Map.put(body, :renewal, false)))
+      Process.sleep(2)
+      renewed = lease(authorize(ctx.second, Map.put(body, :renewal, true)))
+
+      assert renewed.region == 901
+      assert renewed.expires_at_ms > first.expires_at_ms
+    end
+
+    test "a key nobody holds is 404 at both, and a revoked node's is a revocation", ctx do
+      {node, bytes} = enrolled(ctx.scope)
+      {:ok, _revoked} = Nodes.revoke(ctx.scope, node, "gone")
+
+      for conn <- [ctx.first, ctx.second] do
+        unknown = authorize(conn, %{node_key: Base.encode16(key_bytes())})
+        assert json_response(unknown, 404) == %{"error" => "unknown_node"}
+
+        assert <<"DXRV", _::binary>> =
+                 conn
+                 |> authorize(%{node_key: Base.encode16(bytes)})
+                 |> response(200)
+                 |> verified()
+      end
+    end
+
+    # Closing a network takes what it carries, not its nodes' leases
+    # (`DerpAdmission`): the same answer as before, at either relay.
+    test "a node of a closed network is answered as it was with one relay", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      body = %{node_key: Base.encode16(bytes)}
+      before = for conn <- [ctx.first, ctx.second], do: authorize(conn, body).status
+
+      {:ok, _closed} = Overlay.Roster.close_network(network_of(ctx.scope))
+
+      assert before == [200, 200]
+      assert lease(authorize(ctx.first, body)).region == 900
+      assert lease(authorize(ctx.second, body)).region == 901
     end
   end
 

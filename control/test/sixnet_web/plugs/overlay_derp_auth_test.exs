@@ -69,10 +69,31 @@ defmodule SixnetWeb.Plugs.OverlayDerpAuthTest do
     if conn.halted, do: conn, else: OverlayDerpRateLimit.call(conn, [])
   end
 
-  test "the relay's own instance and secret pass, with the instance assigned" do
+  test "the relay's own instance and secret pass, with the instance and its region assigned" do
     conn = call(instance: "derp-1", bearer: @secret)
     refute conn.halted
     assert conn.assigns.derp_instance == "derp-1"
+    assert conn.assigns.derp_region == 900
+  end
+
+  test "each instance is assigned the region its credential is bound to" do
+    other = String.duplicate("t", 48)
+
+    Application.put_env(
+      :sixnet,
+      Sixnet.Overlay,
+      Keyword.merge(Application.get_env(:sixnet, Sixnet.Overlay),
+        derp_secrets: %{"derp-1" => @secret, "derp-2" => other},
+        derp_relay_regions: "derp-1=900;derp-2=901"
+      )
+    )
+
+    assert call(instance: "derp-1", bearer: @secret).assigns.derp_region == 900
+    assert call(instance: "derp-2", bearer: other).assigns.derp_region == 901
+
+    capture_log(fn ->
+      assert call(instance: "derp-2", bearer: @secret).status == 401
+    end)
   end
 
   test "no bearer, a wrong one, or another instance's name is 401 and logged" do
