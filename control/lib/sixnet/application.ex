@@ -9,6 +9,7 @@ defmodule Sixnet.Application do
   def start(_type, _args) do
     :ok = Sixnet.Overlay.ComputerRunners.load!()
     :ok = Sixnet.Overlay.DerpRegions.load!()
+    :ok = Sixnet.Overlay.DerpMetricsWorker.load!()
 
     children = [
       SixnetWeb.Telemetry,

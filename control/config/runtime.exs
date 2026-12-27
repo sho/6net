@@ -162,6 +162,8 @@ if derp_signing_key do
   config :sixnet, Sixnet.Overlay, derp_signing_key: derp_signing_key
 end
 
+# One token per relay, by its region: `<region id>=<token>;...`, or a bare
+# token for the one region. `Sixnet.Overlay.DerpMetricsWorker` reads it.
 if token = text.("OVERLAY_DERP_OPERATIONS_TOKEN", nil) do
   config :sixnet, Sixnet.Overlay.DerpMetricsWorker, token: token
 end
