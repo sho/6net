@@ -4,9 +4,13 @@ defmodule SixnetAccounts.Cli.Devices do
   enrolled, and removing one.
 
   A device belongs to its person. Only they can remove it, from the web or
-  from the device itself, and removing it revokes it in every network at once
-  (`DELETE /networks/N/nodes/D`, in the personal organisation's lane). The
-  CLI token bound to it ends with it.
+  from the device itself, and removing it takes it out of every network of
+  ours at once (`DELETE /networks/N/nodes/D`, in the personal organisation's
+  lane). The CLI token bound to it ends with it.
+
+  A machine may be on 6net for another service as well, with the same key.
+  Removing it here ends only what we gave it: the control API revokes the
+  node itself when nobody else has it, and does not tell us which it was.
 
   When a device was last seen is not kept here: the control API does not say
   in its events, so a copy would go stale. It is read from the personal
@@ -214,7 +218,9 @@ defmodule SixnetAccounts.Cli.Devices do
   @doc """
   Binds the token to the device it enrolled, once. The personal network's
   node must be owned by the account, bound to no other live token, and have
-  registered after this token's first enrolment began.
+  come to the account after this token's first enrolment began: registered
+  with its key, or, for a machine that was on 6net already, attached with its
+  nonce. The control API's `registered_at` says when either happened.
   """
   @spec bind(Account.t(), CliToken.t(), term()) ::
           {:ok, :bound | :already_bound}

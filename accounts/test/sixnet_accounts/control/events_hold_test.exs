@@ -145,6 +145,125 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     refute Repo.get!(Device, before).removed_at
   end
 
+  describe "a device that was on 6net before it came to this account" do
+    # Its id says when it first joined anything, which was long before the
+    # hold. What counts is when the account came to have it.
+    test "is removed if it came while enrolling was held", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      given = node_id_at(DateTime.add(now, -86_400))
+      long_hers = node_id_at(DateTime.add(now, -86_400))
+
+      control(personal, [
+        ControlStub.node(given, ada.id, "fd06::1", %{
+          "registered_at" => now |> DateTime.add(-60) |> DateTime.to_iso8601()
+        }),
+        ControlStub.node(long_hers, ada.id, "fd06::2", %{
+          "name" => "desktop.ada",
+          "registered_at" => now |> DateTime.add(-86_400) |> DateTime.to_iso8601()
+        })
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [given]
+      assert_receive {:email, %{subject: "laptop.ada was removed from 6net"}}
+      assert_receive {:email, %{subject: "desktop.ada joined 6net"}}
+    end
+
+    # The id is known here already: it was hers until she removed it, or it
+    # was another account's. Either way it is new to her now.
+    test "is new to her though its id is known, and is held to the same rule", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      bob = account!("bob@example.com")
+      was_hers = device!(ada, name: "old.ada", removed_at: DateTime.add(now, -1_800))
+      was_bobs = device!(bob, name: "laptop.bob")
+      came = now |> DateTime.add(-60) |> DateTime.to_iso8601()
+
+      control(personal, [
+        ControlStub.node(was_hers.node_id, ada.id, "fd06::1", %{
+          "name" => "again.ada",
+          "registered_at" => came
+        }),
+        ControlStub.node(was_bobs.node_id, ada.id, "fd06::2", %{
+          "name" => "taken.ada",
+          "registered_at" => came
+        })
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert Enum.sort(removed()) == Enum.sort([was_hers.node_id, was_bobs.node_id])
+
+      for name <- ~w(again.ada taken.ada) do
+        subject = name <> " was removed from 6net"
+        assert_receive {:email, %{subject: ^subject, to: [{_name, "ada@example.com"}]}}
+      end
+
+      for device <- [was_hers, was_bobs] do
+        assert %Device{account_id: owner, removed_at: nil} = Repo.get!(Device, device.node_id)
+        assert owner == ada.id
+      end
+    end
+
+    test "with no hold it is hers from now, and she is told", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      ada
+      |> Ecto.Changeset.change(enrolment_hold_from: nil, enrolment_hold_until: nil)
+      |> Repo.update!()
+
+      removed_at = DateTime.add(now, -1_800)
+      was_hers = device!(ada, name: "old.ada", removed_at: removed_at)
+
+      control(personal, [
+        ControlStub.node(was_hers.node_id, ada.id, "fd06::1", %{
+          "name" => "again.ada",
+          "registered_at" => now |> DateTime.add(-60) |> DateTime.to_iso8601()
+        })
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == []
+      assert_receive {:email, %{subject: "again.ada joined 6net"}}
+
+      assert %Device{name: "again.ada", removed_at: nil, first_seen_at: seen} =
+               Repo.get!(Device, was_hers.node_id)
+
+      assert DateTime.compare(seen, removed_at) == :gt
+    end
+
+    # Our own removal marks the device while a list read a moment earlier may
+    # still name it. That is the device going, not one coming.
+    test "one she removed that is still listed, from before, stays removed", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      removed_at = DateTime.add(now, -30)
+      going = device!(ada, name: "going.ada", removed_at: removed_at)
+
+      control(personal, [
+        ControlStub.node(going.node_id, ada.id, "fd06::1", %{
+          "name" => "going.ada",
+          "registered_at" => now |> DateTime.add(-7_200) |> DateTime.to_iso8601()
+        }),
+        # And one the control API gives no time for.
+        ControlStub.node(device!(ada, removed_at: removed_at).node_id, ada.id, "fd06::2")
+      ])
+
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == []
+      refute_receive {:email, _mail}, 50
+      assert Repo.get!(Device, going.node_id).removed_at == removed_at
+    end
+  end
+
   test "with no hold, a device registered at the same time stays", %{
     ada: ada,
     personal: personal,

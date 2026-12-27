@@ -17,7 +17,18 @@ defmodule SixnetAccounts.Control.Events do
   enrolling was held, because a CLI token that may have had join material out
   was ended (`SixnetAccounts.Cli.Tokens`), is removed in the same
   transaction, and the mail says so. One missing from an organisation has only
-  lost that address. It is marked removed when it is in none of its owner's
+  lost that address.
+
+  ## A device that comes to a person
+
+  A device is one node however many tenants and people have had it, so its id
+  may be known here before it is this person's: it was another account's, or
+  this one's until it was removed, and has since been given to the person
+  again without joining again. Such a device is new to its owner. It is
+  written as theirs from now, they are sent the mail, and the hold is applied
+  to it, by the time the control API says the person came to have it
+  (`registered_at`), never by the time in its id, which is when it first
+  joined anything. `new_to_owner/1` decides. It is marked removed when it is in none of its owner's
   organisations, read afresh, or when our own removal of it was delivered
   (`SixnetAccounts.Control.Lanes`).
 
@@ -244,7 +255,8 @@ defmodule SixnetAccounts.Control.Events do
         node_id: node,
         owner: owner,
         name: name(node_map["name"]),
-        address: node_map["address"] && to_string(node_map["address"])
+        address: node_map["address"] && to_string(node_map["address"]),
+        registered_at: registered_at(node_map)
       }
     else
       _not_one -> nil
@@ -252,6 +264,43 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   defp person(_machine_or_other), do: nil
+
+  # When the person came to have it, where the control API says.
+  defp registered_at(%{"registered_at" => at}) when is_binary(at) do
+    case DateTime.from_iso8601(at) do
+      {:ok, at, _offset} -> at
+      _other -> nil
+    end
+  end
+
+  defp registered_at(_node), do: nil
+
+  # The nodes that are new to their owner: not written here at all, written
+  # as another account's, or written as this one's and removed before the
+  # person came to have the node again.
+  #
+  # A removed row with no later `registered_at` is left as it is. Our own
+  # removal marks the row while a list read a moment before may still name
+  # the node, and that is the same device going, not one coming.
+  defp new_to_owner(nodes) do
+    ids = Enum.map(nodes, & &1.node_id)
+
+    rows =
+      Repo.all(from(d in Device, where: d.node_id in ^ids, select: {d.node_id, d}))
+      |> Map.new()
+
+    Enum.filter(nodes, fn node ->
+      case rows[node.node_id] do
+        nil -> true
+        %Device{account_id: owner} when owner != node.owner -> true
+        %Device{removed_at: nil} -> false
+        %Device{removed_at: removed} -> came_after?(node.registered_at, removed)
+      end
+    end)
+  end
+
+  defp came_after?(nil, _removed), do: false
+  defp came_after?(at, removed), do: Devices.registered_since?(at, removed)
 
   # It goes in mails and pages.
   defp name(name) when is_binary(name) do
@@ -314,8 +363,11 @@ defmodule SixnetAccounts.Control.Events do
     nodes =
       for {org_id, nodes} <- lists, node <- Map.values(nodes), uniq: true, do: {org_id, node}
 
-    ids = Enum.map(nodes, fn {_org, node} -> node.node_id end)
-    seen = Repo.all(from(d in Device, where: d.node_id in ^ids, select: d.node_id))
+    new =
+      nodes
+      |> Enum.map(fn {_org, node} -> node end)
+      |> new_to_owner()
+      |> MapSet.new(& &1.node_id)
 
     holds =
       Repo.all(
@@ -330,7 +382,7 @@ defmodule SixnetAccounts.Control.Events do
     nodes
     |> Enum.uniq_by(fn {_org, node} -> node.node_id end)
     |> Enum.filter(fn {_org, node} ->
-      node.node_id not in seen and Map.has_key?(holds, node.owner)
+      node.node_id in new and Map.has_key?(holds, node.owner)
     end)
     |> Enum.reduce_while({:ok, []}, fn {org_id, node}, {:ok, held} ->
       case Devices.read_node(org_id, node.node_id) do
@@ -387,24 +439,27 @@ defmodule SixnetAccounts.Control.Events do
   # devices first seen now.
   defp replace(org_id, nodes, now) do
     nodes = known_owners(nodes)
-    ids = Enum.map(nodes, & &1.node_id)
-    seen = Repo.all(from(d in Device, where: d.node_id in ^ids, select: d.node_id))
+    arrived = new_to_owner(nodes)
+    seen = Enum.map(nodes -- arrived, & &1.node_id)
 
     new =
-      for node <- nodes, node.node_id not in seen do
+      for node <- arrived do
         %{
           node_id: node.node_id,
           account_id: node.owner,
           name: node.name,
           first_seen_at: now,
+          removed_at: nil,
           inserted_at: now,
           updated_at: now
         }
       end
 
+    # A row there already is one that was another account's or was removed:
+    # it is this owner's from now.
     {_count, inserted} =
       Repo.insert_all(Device, new,
-        on_conflict: :nothing,
+        on_conflict: {:replace, [:account_id, :name, :first_seen_at, :removed_at, :updated_at]},
         conflict_target: :node_id,
         returning: [:node_id, :account_id, :name]
       )
