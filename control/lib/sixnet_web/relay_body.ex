@@ -19,9 +19,19 @@ defmodule SixnetWeb.RelayBody do
     end
   end
 
-  defp keep(%Plug.Conn{path_info: ["overlay", "derp" | _route]} = conn, body) do
-    Plug.Conn.put_private(conn, :relay_body, [conn.private[:relay_body] || [], body])
+  defp keep(conn, body) do
+    if relay_route?(conn.path_info),
+      do: Plug.Conn.put_private(conn, :relay_body, [conn.private[:relay_body] || [], body]),
+      else: conn
   end
 
-  defp keep(conn, _body), do: conn
+  # The path as the router will match it. This runs before the router, which
+  # decodes each segment, so `/overlay/%64erp/authorize` is a relay's route
+  # there and must be one here.
+  defp relay_route?(path_info) do
+    match?(["overlay", "derp" | _route], Enum.map(path_info, &URI.decode/1))
+  rescue
+    # A segment that does not decode matches no route.
+    ArgumentError -> false
+  end
 end

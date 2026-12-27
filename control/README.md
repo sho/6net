@@ -138,7 +138,9 @@ values in `OVERLAY_DERP_REGIONS` that the six settings gave it. Marking it
 **Each relay has its own credential, bound to one region.** `OVERLAY_DERP_SECRET`
 names each relay instance and `OVERLAY_DERP_RELAY_REGIONS` the region it
 serves. Admission is signed for that region. A call that names another is 403
-`wrong_region`, and so is one that names its own region twice. No two instances
+`wrong_region`, and so is one that names its own region twice. A body is
+read only as JSON or a form, on `authorize`: any other body, a multipart call,
+or a body on a `GET` is 415 `unsupported_body`. No two instances
 may share a secret, and none may be named twice. The region need not be in the
 map: a relay with a credential is
 served whether or not nodes are told about it, until its credential is removed.

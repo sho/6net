@@ -423,12 +423,6 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
         end
       end)
 
-      # A body a parser reads and this cannot is not let through.
-      capture_log(fn ->
-        unreadable = post(ctx.first, "/overlay/derp/authorize", %{node_key: key, region_id: 900})
-        assert json_response(unreadable, 403) == %{"error" => "wrong_region"}
-      end)
-
       # Once in the query and once in the body, both its own, is answered.
       once =
         authorize(
@@ -438,6 +432,134 @@ defmodule SixnetWeb.Overlay.DerpControllerTest do
         )
 
       assert lease(once).region == 900
+    end
+
+    # What cannot be read cannot be checked for a region, so it is not taken.
+    test "a body that is not JSON or a form is 415, whatever it says", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      key = Base.encode16(bytes)
+      path = "/overlay/derp/authorize?node_key=#{key}"
+
+      for type <- ["text/plain", "text/json", "application/octet-stream"],
+          body <- [~s({"region_id":901}), ~s({"region_id":900}), "x"] do
+        answer = ctx.first |> put_req_header("content-type", type) |> post(path, body)
+        assert json_response(answer, 415) == %{"error" => "unsupported_body"}
+      end
+
+      # With no body at all, the same call is answered.
+      for type <- ["text/plain", "application/json"] do
+        answer = ctx.first |> put_req_header("content-type", type) |> post(path, "")
+        assert lease(answer).region == 900
+      end
+    end
+
+    # Through the real multipart parser: a field with an empty filename is one
+    # it reads into the parameters, and no bytes of it reach the region check.
+    test "a multipart body is 415, whichever region its field names", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      key = Base.encode16(bytes)
+
+      for region <- [901, 900], disposition <- [~s(; filename=""), ""] do
+        body =
+          "--relay\r\n" <>
+            ~s(content-disposition: form-data; name="node_key"\r\n\r\n#{key}\r\n) <>
+            "--relay\r\n" <>
+            ~s(content-disposition: form-data; name="region_id"#{disposition}\r\n\r\n) <>
+            "#{region}\r\n--relay--\r\n"
+
+        answer =
+          ctx.first
+          |> put_req_header("content-type", "multipart/form-data; boundary=relay")
+          |> post("/overlay/derp/authorize", body)
+
+        assert json_response(answer, 415) == %{"error" => "unsupported_body"}
+      end
+    end
+
+    test "a body on a GET is 415 on both, and none is answered as before", ctx do
+      for path <- ["/overlay/derp/reconcile", "/overlay/derp/revocations?wait_ms=0"],
+          type <- ["application/json", "text/plain"],
+          region <- [901, 900] do
+        answer =
+          ctx.first
+          |> put_req_header("content-type", type)
+          |> get(path, ~s({"region_id":#{region}}))
+
+        assert json_response(answer, 415) == %{"error" => "unsupported_body"}
+      end
+
+      json = put_req_header(ctx.first, "content-type", "application/json")
+      assert json |> get("/overlay/derp/reconcile") |> response(200)
+      assert json |> get("/overlay/derp/revocations?wait_ms=0") |> response(204)
+    end
+
+    # The router decodes a path's segments before it matches them, so this is
+    # the authorize route, and its body is read as that route's is.
+    test "a route spelled with an encoded letter is the same route", ctx do
+      {_node, bytes} = enrolled(ctx.scope)
+      key = Base.encode16(bytes)
+
+      own = authorize(ctx.first, %{node_key: key, region_id: 900}, "/overlay/%64erp/authorize")
+      assert lease(own).region == 900
+
+      capture_log(fn ->
+        other =
+          authorize(ctx.first, %{node_key: key, region_id: 901}, "/overlay/%64erp/authorize")
+
+        assert json_response(other, 403) == %{"error" => "wrong_region"}
+      end)
+    end
+
+    # A relay bound to the wrong region is logged from a bucket of its own:
+    # it stops being logged, and a stranger's refusals are neither used up by
+    # it nor use it up.
+    test "wrong-region refusals are logged from each relay's own bucket", ctx do
+      limiter = SixnetWeb.OverlayDerpRefusalRateLimiter
+      previous = Application.get_env(:sixnet, limiter)
+      on_exit(fn -> Application.put_env(:sixnet, limiter, previous) end)
+
+      Application.put_env(:sixnet, limiter,
+        capacity: 2,
+        refill_window_ms: 60_000,
+        clock: fn -> 0 end
+      )
+
+      limiter.reset()
+
+      wrong = fn conn, region -> get(conn, "/overlay/derp/reconcile?region_id=#{region}") end
+      refused = "overlay derp plane refused a call"
+
+      log =
+        capture_log(fn ->
+          for _call <- 1..5 do
+            assert json_response(wrong.(ctx.first, 901), 403) == %{"error" => "wrong_region"}
+          end
+        end)
+
+      assert length(String.split(log, "relay instance derp-1 serves region 900")) - 1 == 2
+
+      # The other relay's bucket is its own.
+      assert capture_log(fn -> wrong.(ctx.second, 900) end) =~
+               "relay instance derp-2 serves region 901"
+
+      # And a stranger is still answered 401, and logged, twice, then 429.
+      stranger = as_relay(ctx.first, "derp-1", "not the secret")
+
+      log =
+        capture_log(fn ->
+          for _call <- 1..2 do
+            assert json_response(wrong.(stranger, 900), 401) == %{"error" => "unauthorized"}
+          end
+
+          assert json_response(wrong.(stranger, 900), 429) == %{"error" => "rate_limited"}
+        end)
+
+      assert length(String.split(log, refused)) - 1 == 2
+
+      # Which leaves the relay's own bucket as it was: still 403, still unlogged.
+      assert capture_log(fn ->
+               assert json_response(wrong.(ctx.first, 901), 403) == %{"error" => "wrong_region"}
+             end) == ""
     end
 
     test "one relay's credential under the other's name is 401 on every route", ctx do

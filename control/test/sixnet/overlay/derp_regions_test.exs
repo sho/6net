@@ -55,6 +55,17 @@ defmodule Sixnet.Overlay.DerpRegionsTest do
       end
     end
 
+    # Unused today is not unused after the next change of settings.
+    test "with a region id out of range are refused though nothing uses it yet" do
+      settings = Application.get_env(:sixnet, Sixnet.Overlay)[:derp]
+      put(derp_secrets: %{}, derp_relay_regions: nil)
+
+      for id <- [0, 65_536] do
+        put(derp: Keyword.merge(settings, region_id: id, host: nil))
+        refused(~r/OVERLAY_DERP_REGION_ID must be a whole number from 1 to 65535/)
+      end
+    end
+
     test "with a host that is not a host name are refused" do
       settings = Application.get_env(:sixnet, Sixnet.Overlay)[:derp]
 

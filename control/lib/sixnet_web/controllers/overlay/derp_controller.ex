@@ -27,6 +27,11 @@ defmodule SixnetWeb.Overlay.DerpController do
     peer (`retry-after: 60`), or this instance has spent its own bucket
     (`retry-after: 1`).
 
+  - 415 `unsupported_body`: a body this cannot read all of, so cannot check
+    for a region. A body is taken only as JSON or an urlencoded form, on
+    `authorize`. Any other content type with a body, any multipart call, and
+    a body on either `GET`, is refused before anything is answered.
+
   On the relay's side, any answer but 200 or 204 means "could not answer",
   never a denial (ADR 0002). After one on the revocation feed, the relay drops
   its cursor and reconciles from the start.
@@ -81,6 +86,7 @@ defmodule SixnetWeb.Overlay.DerpController do
   alias SixnetWeb.OverlayDerpRefusalRateLimiter
   alias SixnetWeb.RateLimiter
 
+  plug :readable_body
   plug :own_region
 
   @max_wait_ms 25_000
@@ -177,6 +183,39 @@ defmodule SixnetWeb.Overlay.DerpController do
       _other -> :error
     end
   end
+
+  # A body is taken only where `own_region` can read all of it: JSON or a form
+  # on a POST, which `SixnetWeb.RelayBody` kept the bytes of. Anything else is
+  # a body no parser read, or one the multipart parser read without it, and
+  # what such a body names cannot be checked. A correct relay sends neither.
+  defp readable_body(conn, _opts) do
+    cond do
+      multipart?(conn) -> unsupported_body(conn)
+      is_list(conn.private[:relay_body]) -> conn
+      true -> no_body(conn)
+    end
+  end
+
+  defp multipart?(conn) do
+    conn
+    |> get_req_header("content-type")
+    |> Enum.any?(
+      &(&1
+        |> String.trim_leading()
+        |> String.downcase()
+        |> String.starts_with?("multipart/"))
+    )
+  end
+
+  # No parser read this call's body, so it is still to be read: it must be empty.
+  defp no_body(conn) do
+    case read_body(conn, length: 1, read_length: 1) do
+      {:ok, "", conn} -> conn
+      _some -> unsupported_body(conn)
+    end
+  end
+
+  defp unsupported_body(conn), do: conn |> refuse(415, "unsupported_body") |> halt()
 
   # The region is the credential's (`OverlayDerpAuth`). A call may name it too,
   # once in the query and once in the body, and every time it does it must

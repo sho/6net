@@ -150,6 +150,42 @@ defmodule Sixnet.Overlay.DerpContractTest do
       assert expires_ms - issued_ms == :timer.minutes(10)
     end
 
+    # The record carries the region in 32 bits, so 4,294,968,197 would be
+    # signed as 901. The signer is the last step, and refuses it itself.
+    test "a lease for a region a node cannot address is not signed" do
+      issued = ~U[2026-11-24 10:00:00.123456Z]
+
+      lease = %{
+        node_key: :binary.copy(<<0x01>>, 32),
+        node_id: "019a0000-0000-7000-8000-000000000001",
+        organization: "019a0000-0000-7000-8000-000000000002",
+        owner_kind: "machine",
+        deployment: "staging",
+        region_id: 901,
+        policy_revision: 1,
+        quota_revision: 1,
+        issued_at: issued,
+        expires_at: DateTime.add(issued, 10, :minute),
+        node_connection_limit: 8,
+        organization_connection_limit: 1_024,
+        node_bytes_per_second: 0,
+        node_byte_burst: 0,
+        organization_bytes_per_second: 0,
+        organization_byte_burst: 0
+      }
+
+      for region <- [0, -1, 65_536, 4_294_968_197, "901", nil] do
+        assert_raise ArgumentError, ~r/a lease is not signed for region/, fn ->
+          DerpContract.lease(%{lease | region_id: region})
+        end
+      end
+
+      for region <- [1, 901, 65_535] do
+        assert {_payload, "sixnet-test"} =
+                 verified(DerpContract.lease(%{lease | region_id: region}))
+      end
+    end
+
     test "a revocation row signs its stored revision and reason" do
       node_key = :binary.copy(<<0x02>>, 32)
 

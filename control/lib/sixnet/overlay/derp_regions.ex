@@ -50,7 +50,8 @@ defmodule Sixnet.Overlay.DerpRegions do
     1 to 65,535, or an empty code, name or host;
   - a host with a space or a control character in it, or a URL where a host
     name belongs. The six settings' host is held to the same;
-  - `OVERLAY_DERP_REGION_ID` outside 1 to 65,535;
+  - `OVERLAY_DERP_REGION_ID` outside 1 to 65,535, whether or not a host or a
+    relay is set;
   - two relay instances with one secret;
   - `OVERLAY_DERP_REGIONS` with relay secrets and no
     `OVERLAY_DERP_RELAY_REGIONS`, since no setting then says what each relay
@@ -113,6 +114,8 @@ defmodule Sixnet.Overlay.DerpRegions do
   @doc "Checks the configuration at boot. Raises on one loading refuses."
   @spec load!() :: :ok
   def load! do
+    # Whether or not anything uses it yet: a host or a relay set later would.
+    _id = legacy_id!()
     _regions = advertised()
     _relays = relay_regions()
     own_secrets!(setting(:derp_secrets) || %{})
