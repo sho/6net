@@ -1,0 +1,380 @@
+name: client-release
+
+# Builds everything a release of the client ships: the binary for four
+# platforms, tarballs, .deb and .rpm, the Homebrew formula, the update
+# manifest, SHA256SUMS and the container image. client/Makefile and
+# client/release/ hold the build, so it runs the same on a laptop.
+#
+#   pull request        builds and checks all of it. Publishes nothing.
+#   client/vX.Y.Z tag   attaches the files to a DRAFT release, signs SHA256SUMS
+#                       with cosign, and pushes the image to ghcr.io/sho/6net.
+#   Run workflow        the same build for a version typed in, attached to a
+#                       draft release. The image is built and not pushed.
+#
+# A draft release is visible to maintainers only. Publishing it is a person's
+# step, and nothing here does it.
+
+on:
+  push:
+    tags: ['client/v*']
+  pull_request:
+    paths: ['client/**', 'LICENSE', '.github/workflows/client-release.yml']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build, without a leading v (0.3.4)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The four binaries, each with the notices of what it compiled in.
+  binaries:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sign-macos: ${{ steps.signing.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+
+      - name: Decide the version
+        id: version
+        env:
+          TYPED: ${{ inputs.version }}
+          PR: ${{ github.event.number }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            push) version=${GITHUB_REF_NAME#client/v} ;;
+            workflow_dispatch) version=$TYPED ;;
+            *) version=0.0.0-pr.$PR ;;
+          esac
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$version' is not a version like 0.3.4"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # macOS signing needs an Apple Developer ID (client/README.md lists the
+      # secrets). Without one the darwin binaries ship unsigned and the
+      # sign-macos job is skipped. A pull request never signs.
+      - name: Is there a Developer ID to sign with?
+        id: signing
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+        run: |
+          if [ -n "$CERTIFICATE" ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        working-directory: client
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: make release-binaries VERSION="$VERSION" COMMIT="$GITHUB_SHA"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: client/dist/bin
+          if-no-files-found: error
+          retention-days: 7
+
+  # Never run yet: see client/release/sign-macos.sh.
+  sign-macos:
+    needs: binaries
+    if: needs.binaries.outputs.sign-macos == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: client/dist/bin
+
+      - name: Sign and notarise
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: client/release/sign-macos.sh client/dist/bin/darwin_amd64/6net client/dist/bin/darwin_arm64/6net
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-darwin-signed
+          path: |
+            client/dist/bin/darwin_amd64/6net
+            client/dist/bin/darwin_arm64/6net
+          if-no-files-found: error
+          retention-days: 7
+
+  # Tarballs, packages, formula, manifest and SHA256SUMS, each one tried.
+  package:
+    needs: [binaries, sign-macos]
+    # Runs when signing was skipped, not when it failed.
+    if: ${{ !cancelled() && needs.binaries.result == 'success' && (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.binaries.outputs.version }}
+      NFPM_VERSION: 2.49.2
+      NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: client/dist/bin
+
+      - name: Take the signed darwin binaries
+        if: needs.sign-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: binaries-darwin-signed
+          path: client/dist/bin
+
+      - name: Install nfpm
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/bin" nfpm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Package
+        working-directory: client
+        run: make release-packages VERSION="$VERSION"
+
+      - name: Check the checksums and the manifest
+        working-directory: client/dist
+        run: |
+          sha256sum -c SHA256SUMS
+          test "$(jq -r .latest_version manifest.json)" = "$VERSION"
+          for platform in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+            os=${platform%/*} arch=${platform#*/}
+            archive=6net_${VERSION}_${os}_${arch}.tar.gz
+            binary=$(sha256sum < "bin/${os}_${arch}/6net" | cut -d' ' -f1)
+            # The manifest names the binary a tarball holds, and the tarball.
+            test "$(jq -r --arg p "$platform" '.checksums[$p]' manifest.json)" = "$binary"
+            test "$(tar -xzOf "$archive" 6net | sha256sum | cut -d' ' -f1)" = "$binary"
+            test "$(jq -r --arg p "$platform" '.archives[$p].sha256' manifest.json)" = "$(sha256sum < "$archive" | cut -d' ' -f1)"
+            # Every tarball carries both licence files, genscale's among them.
+            test "$(tar -tzf "$archive" | sort | tr '\n' ' ')" = "6net LICENSE THIRD-PARTY-NOTICES.txt "
+            tar -xzOf "$archive" THIRD-PARTY-NOTICES.txt | grep -c 'replaced by github.com/gentility-ai/genscale' > /dev/null
+          done
+          ruby -c sixnet.rb
+
+      - name: Install the .deb and run it
+        run: |
+          dpkg-deb --info "client/dist/6net_${VERSION}_linux_amd64.deb"
+          dpkg-deb --contents "client/dist/6net_${VERSION}_linux_amd64.deb"
+          sudo dpkg -i "client/dist/6net_${VERSION}_linux_amd64.deb"
+          test "$(command -v 6net)" = /usr/bin/6net
+          6net version | grep -F "6net $VERSION "
+          grep -q 'Copyright (c) 2026 The 6net authors' /usr/share/doc/6net/copyright
+          grep -q 'replaced by github.com/gentility-ai/genscale' /usr/share/doc/6net/copyright
+          sudo dpkg -r 6net
+          test ! -e /usr/bin/6net
+
+      - name: Install the .rpm and run it
+        run: |
+          docker run --rm -v "$PWD/client/dist:/dist:ro" -e VERSION almalinux:9 sh -euc '
+            rpm -i "/dist/6net_${VERSION}_linux_amd64.rpm"
+            rpm -ql 6net
+            6net version | grep -F "6net $VERSION "
+            test -s /usr/share/licenses/6net/LICENSE
+            grep -q "replaced by github.com/gentility-ai/genscale" /usr/share/licenses/6net/THIRD-PARTY-NOTICES.txt
+          '
+
+      # The formula as generated, but fetching the tarball from this run's
+      # files, since the release it names does not exist yet.
+      - name: Install the Homebrew formula and run it
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap-new --no-git local/6net
+          sed "s|https://github.com/sho/6net/releases/download/client/v${VERSION}|file://$PWD/client/dist|" \
+            client/dist/sixnet.rb > "$(brew --repository local/6net)/Formula/sixnet.rb"
+          brew install local/6net/sixnet
+          brew test local/6net/sixnet
+          "$(brew --prefix)/bin/6net" version | grep -F "6net $VERSION "
+          test -s "$(brew --prefix sixnet)/LICENSE"
+          grep -q 'replaced by github.com/gentility-ai/genscale' "$(brew --prefix sixnet)/THIRD-PARTY-NOTICES.txt"
+
+      # The files a release attaches: everything in dist but the loose binaries.
+      - name: Gather the release files
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          find client/dist -maxdepth 1 -type f -exec cp {} "$RUNNER_TEMP/release/" \;
+          ls -l "$RUNNER_TEMP/release"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  # The client image, for both architectures. Pushed only for a tag.
+  image:
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/sho/6net
+      VERSION: ${{ needs.binaries.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: client/dist/bin
+
+      - name: Read the Go version and name the image
+        id: meta
+        run: |
+          echo "go=$(sed -n 's/^go //p' client/go.mod)" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "$IMAGE:$VERSION"
+            # A pre-release does not move latest.
+            case "$VERSION" in *-*) ;; *) echo "$IMAGE:latest" ;; esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build for this runner
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: client/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: 6net:ci
+          build-args: |
+            GO_VERSION=${{ steps.meta.outputs.go }}
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=client-image
+
+      - name: Run it
+        run: |
+          docker run --rm 6net:ci version | grep -F "6net $VERSION "
+          test "$(docker run --rm --entrypoint id 6net:ci -u)" = 65534
+          # The image carries the binary the release ships, byte for byte.
+          test "$(docker run --rm --entrypoint sha256sum 6net:ci /usr/local/bin/6net | cut -d' ' -f1)" \
+            = "$(sha256sum < client/dist/bin/linux_amd64/6net | cut -d' ' -f1)"
+          docker run --rm --entrypoint sh 6net:ci -c '
+            test -s /usr/share/doc/6net/LICENSE &&
+            grep -q "replaced by github.com/gentility-ai/genscale" /usr/share/doc/6net/THIRD-PARTY-NOTICES.txt'
+          # With nothing to join with, it says so and exits 2.
+          status=0; docker run --rm 6net:ci || status=$?
+          test "$status" = 2
+
+      - name: Sign in to ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The only push in this workflow is a tag's: nothing else reaches the registry.
+      - name: Build both architectures
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: client/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            GO_VERSION=${{ steps.meta.outputs.go }}
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=client-image
+          cache-to: type=gha,scope=client-image,mode=max
+
+  # Signs SHA256SUMS and attaches everything to a draft release. Never on a
+  # pull request.
+  release:
+    needs: [binaries, package, image]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.package.result == 'success' && needs.image.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.binaries.outputs.version }}
+      COSIGN_VERSION: 3.1.7
+      COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      - name: Install cosign
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "$COSIGN_SHA256  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Keyless: the signature is bound to this workflow's GitHub identity,
+      # and no key is stored anywhere.
+      - name: Sign SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+      - name: Attach to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="client/v$VERSION"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "::error::$tag is already published; its files are not replaced"
+              exit 1
+            fi
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --draft --target "$GITHUB_SHA" \
+              --title "6net client $VERSION" \
+              --notes "Built from $GITHUB_SHA. client/README.md says how to install and verify each file."
+          fi
