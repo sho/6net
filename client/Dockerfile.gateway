@@ -28,7 +28,7 @@
 #                75 is retryable. Use a bounded `on-failure` restart policy.
 
 # The Go version is client/go.mod's.
-ARG GO_VERSION=1.26.4
+ARG GO_VERSION=1.27.4
 ARG DEBIAN_VERSION=trixie-slim
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-trixie AS builder

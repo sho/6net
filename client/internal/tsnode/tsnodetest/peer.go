@@ -125,7 +125,7 @@ func snapshotDERP(t *testing.T) *tailcfg.DERPMap {
 	relay := derpserver.New(key.NewNode(), logger.Discard)
 	server := httptest.NewTLSServer(derpserver.Handler(relay))
 	t.Cleanup(func() { relay.Close(); server.Close() })
-	return &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{
+	return &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 		1: {RegionID: 1, RegionCode: "test", Nodes: []*tailcfg.DERPNode{
 			{Name: "test", RegionID: 1, HostName: "127.0.0.1", IPv4: "127.0.0.1", IPv6: "none",
 				STUNPort: stun.Port, STUNTestIP: "127.0.0.1", DERPPort: server.Listener.Addr().(*net.TCPAddr).Port, InsecureForTests: true},

@@ -11,31 +11,36 @@ package tsnode
 //
 // The glue upstream is package main, so it is copied in shape, not imported,
 // and tracking it is ours. It follows, at tailscale.com =>
-// github.com/gentility-ai/genscale v1.101.0-pre.6net.8:
+// github.com/gentility-ai/genscale on upstream v1.106.8 (go.mod has the
+// commit):
 //
 //   - cmd/tailscaled/tailscaled.go run: tsd.NewSystem, then netmon.New, then
-//     dns.CleanUp (~481), which always runs before the engine starts.
-//     tailscaled's router.CleanUp (~482) is left out. Upstream's Linux hook
+//     dns.CleanUp (~564), which always runs before the engine starts.
+//     tailscaled's router.CleanUp (~565) is left out. Upstream's Linux hook
 //     deletes the ts-* chains, which are an installed Tailscale's (we run
-//     NetfilterOff and add none). genscale empties the hook (GENSCALE.md);
-//     not calling it as well is belt and braces, should the pin ever go
-//     back. Policy routing is the running router's. Its Close deletes rules
-//     5110-5170, and the kernel drops table 66's routes with the interface.
-//     Its Up deletes those rules before adding them, so a hard kill's
-//     leftovers go at the next start; after a hard kill and then leave,
-//     nothing starts again and they stay (harmless: table 66 is empty; a debt
-//     in the gendesk-6 design). Up does not flush throw routes in table 66,
-//     but the router adds those only for LocalRoutes, which no 6net config
-//     sets.
+//     NetfilterOff and add none), and since v1.102 every address in
+//     Tailscale's ranges on the interface it is given. genscale empties the
+//     hook (GENSCALE.md); not calling it as well is belt and braces, should
+//     the pin ever go back. Policy routing is the running router's. Its
+//     Close deletes rules 5110-5170, and the kernel drops table 66's routes
+//     with the interface. Its Up deletes those rules before adding them, so
+//     a hard kill's leftovers go at the next start; after a hard kill and
+//     then leave, nothing starts again and they stay (harmless: table 66 is
+//     empty; a debt in the gendesk-6 design). Up does not flush throw routes
+//     in table 66, but the router adds those only for LocalRoutes, which no
+//     6net config sets. A stale address on our own interface is the running
+//     router's too: since v1.102 its Set removes any address in 6net's range
+//     that is not this node's.
 //   - cmd/tailscaled/tailscaled.go getLocalBackend: the tsdial.Dialer, the
 //     engine (below), store.New, Tun.Start, ipnlocal.NewLocalBackend,
-//     SetVarRoot.
+//     SetVarRoot (~777).
 //   - cmd/tailscaled/tailscaled.go tryEngine, for a named TUN: tstun.New,
 //     router.New, dns.NewOSConfigurator(devName), wgengine.NewUserspaceEngine
 //     with Tun, Router and DNS, sys.Set, NetstackRouter false.
-//   - cmd/tailscaled/netstack.go newNetstack and getLocalBackend (~645-650,
-//     ~690): netstack.Create even with a TUN, ProcessLocalIPs and
-//     ProcessSubnets false, sys.Set, and ns.Start(lb) once the backend exists.
+//   - cmd/tailscaled/netstack.go newNetstack (~23-43) and getLocalBackend
+//     (~793): netstack.Create even with a TUN, SetMetricsRegistry,
+//     ProcessLocalIPs and ProcessSubnets false, sys.Set, and ns.Start(lb)
+//     once the backend exists.
 //   - tsnet/tsnet.go Server.start: the state file at Dir/tailscaled.state, the
 //     login flags (LoginDefault or LoginEphemeral, with
 //     LocalBackendStartKeyOSNeutral), lb.Start with the prefs and the auth key,
@@ -60,6 +65,16 @@ package tsnode
 // as tailscaled runs without a log policy), the LocalAPI server and socket
 // (nothing outside this process talks to this backend), and the debug,
 // proxy, web client and BIRD hooks.
+//
+// Also left out, from tryEngine since v1.104:
+// netmon.SetTailscaleInterfaceProps(devName, 0) on Linux. Upstream calls it
+// so the serve, web client and peer API listeners can bind to the tunnel's
+// interface index; this node runs none of them here (its listeners are its
+// own kernel sockets). The call also changes what netmon takes for a tunnel:
+// once a name is set, only that name is one, and an installed Tailscale's
+// tailscale0, which netmon knows today by its name, would be read as an
+// ordinary interface. That is a change for a machine with both, to be made
+// on such a machine and not in passing.
 
 import (
 	"context"
@@ -231,7 +246,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	sys.Set(netMon)
 	undo = append(undo, func() { netMon.Close() })
 
-	// run (~478-481): "Always clean up, even if we're going to run the
+	// run (~561-564): "Always clean up, even if we're going to run the
 	// server." A previous run killed without closing — SIGKILL, OOM, a power
 	// cut — left its resolver configuration behind; on a host using the
 	// direct resolv.conf manager that is /etc/resolv.conf pointing at the
@@ -302,6 +317,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err != nil {
 		return nil, fmt.Errorf("tsnode: netstack: %w", err)
 	}
+	ns.SetMetricsRegistry(sys.UserMetricsRegistry())
 	ns.ProcessLocalIPs = false
 	ns.ProcessSubnets = false
 	sys.Set(ns)
@@ -361,12 +377,12 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		}
 	}
 
-	if err := awaitRunning(ctx, lb, opts.AuthKey == ""); err != nil {
-		if errors.Is(err, ErrRejoinRefused) {
-			return nil, fmt.Errorf("tsnode: rejoining %s from %q: %w", opts.ControlURL, opts.Dir, err)
-		}
+	if err := awaitRunning(ctx, lb, opts.AuthKey == "", revoked.asksForLogin); err != nil {
+		// The head's own "node not found" is read first, as in Up.
 		if revoked.raised() {
 			err = ErrNodeRevoked
+		} else if errors.Is(err, ErrRejoinRefused) {
+			return nil, fmt.Errorf("tsnode: rejoining %s from %q: %w", opts.ControlURL, opts.Dir, err)
 		}
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
@@ -389,14 +405,14 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 // NotifyInitialState makes the current state the first notification, so a
 // backend that is already Running — or already asking for a login — is seen,
 // whatever happened before the watch was attached.
-func awaitRunning(ctx context.Context, lb *ipnlocal.LocalBackend, rejoin bool) error {
+func awaitRunning(ctx context.Context, lb *ipnlocal.LocalBackend, rejoin bool, asksForLogin func(ipn.Notify) bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var verdict error
 	running := false
 	lb.WatchNotifications(ctx, ipn.NotifyInitialState, nil, func(n *ipn.Notify) bool {
-		done, err := runningVerdict(*n, rejoin)
+		done, err := runningVerdict(*n, rejoin, asksForLogin)
 		if done {
 			verdict, running = err, err == nil
 		}
@@ -422,11 +438,11 @@ func awaitRunning(ctx context.Context, lb *ipnlocal.LocalBackend, rejoin bool) e
 // refusal only on a rejoin. A first join passes through NeedsLogin while the
 // key is presented, and reading that as a refusal would refuse every good
 // join.
-func runningVerdict(n ipn.Notify, rejoin bool) (done bool, err error) {
+func runningVerdict(n ipn.Notify, rejoin bool, asksForLogin func(ipn.Notify) bool) (done bool, err error) {
 	if n.ErrMessage != nil {
 		return true, fmt.Errorf("backend: %s", *n.ErrMessage)
 	}
-	if rejoin && needsLogin(n) {
+	if rejoin && asksForLogin(n) {
 		return true, ErrRejoinRefused
 	}
 	if n.State != nil && *n.State == ipn.Running {

@@ -3,6 +3,7 @@ package tsnode_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/netip"
 	"slices"
 	"testing"
@@ -63,6 +64,59 @@ func TestRevokedByTheHeadAndNotByAnOutage(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("no %s after the head's answer", what)
 		}
+	}
+}
+
+// A rejoin whose polls are answered 404 by something that is not the head
+// saying the node is gone. The library goes to NeedsLogin on every 404 (since
+// upstream v1.106.0) and leaves it at the next netmap; a rejoin that read that
+// state as the head asking for a login would tell an operator to throw a good
+// identity away.
+func TestARejoinWaitsOutA404ThatIsNotTheHeads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, dir)
+
+	// Each 404 takes its time, so the wait for Running is watching the
+	// backend's state by the time the first one lands.
+	late := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+		http.NotFound(w, r)
+	}
+	head.Answer(late)
+	type result struct {
+		node *tsnode.Node
+		err  error
+	}
+	up := make(chan result, 1)
+	go func() {
+		node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir})
+		up <- result{node, err}
+	}()
+
+	head.Fails(t, 3, late)
+	select {
+	case got := <-up:
+		if got.err == nil {
+			got.node.Close()
+		}
+		t.Fatalf("Up ended while the polls were answered 404: %v", got.err)
+	default:
+	}
+
+	head.Answer(nil)
+	got := <-up
+	if got.err != nil {
+		t.Fatalf("Up = %v, want the node once the head answers again", got.err)
+	}
+	defer got.node.Close()
+	if held, err := got.node.Addresses(ctx); err != nil || len(held) == 0 {
+		t.Fatalf("Addresses = %v, %v", held, err)
 	}
 }
 

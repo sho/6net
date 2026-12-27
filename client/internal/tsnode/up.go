@@ -243,7 +243,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 	// for a login is the head saying it does not know this node.
 	var refused <-chan struct{}
 	if opts.AuthKey == "" {
-		watched, err := watchForLogin(ctx, srv, cancel)
+		watched, err := watchForLogin(ctx, srv, revoked.asksForLogin, cancel)
 		if err != nil {
 			srv.Close()
 			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
@@ -256,6 +256,11 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 	if _, err := srv.Up(ctx); err != nil {
 		srv.Close()
 
+		// The head's own "node not found" is read first: it is the more exact
+		// answer, and the library follows it with a NeedsLogin of its own.
+		if revoked.raised() {
+			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, ErrNodeRevoked)
+		}
 		// The channel is closed before the context is cancelled, so an Up that
 		// ended because of the watcher always finds it closed here.
 		select {
@@ -264,9 +269,6 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 				"tsnode: rejoining %s from %q: %w", opts.ControlURL, opts.Dir, ErrRejoinRefused,
 			)
 		default:
-		}
-		if revoked.raised() {
-			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, ErrNodeRevoked)
 		}
 
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
@@ -325,7 +327,7 @@ type loginBus interface {
 // when the backend comes up in NeedsLogin (tsnet/tsnet.go:959), and that is
 // before any watcher of ours could exist. NotifyInitialState makes the current
 // state the first notification, so the race has no side to lose on.
-func watchForLogin(ctx context.Context, srv *tsnet.Server, stop context.CancelFunc) (<-chan struct{}, error) {
+func watchForLogin(ctx context.Context, srv *tsnet.Server, asksForLogin func(ipn.Notify) bool, stop context.CancelFunc) (<-chan struct{}, error) {
 	// LocalClient starts the server, which is what puts a bus there to watch.
 	// srv.Up does the same thing a moment later and finds it already started.
 	client, err := srv.LocalClient()
@@ -341,7 +343,7 @@ func watchForLogin(ctx context.Context, srv *tsnet.Server, stop context.CancelFu
 	refused := make(chan struct{})
 	go func() {
 		defer watcher.Close()
-		if awaitLogin(watcher) {
+		if awaitLogin(watcher, asksForLogin) {
 			close(refused)
 			stop()
 		}
@@ -356,13 +358,13 @@ func watchForLogin(ctx context.Context, srv *tsnet.Server, stop context.CancelFu
 // An error ends it too and is not a refusal: it is the context being cancelled
 // — by the caller stopping the node, or by Up having finished — and the node's
 // fate is then whatever Up returned.
-func awaitLogin(bus loginBus) bool {
+func awaitLogin(bus loginBus, asksForLogin func(ipn.Notify) bool) bool {
 	for {
 		notify, err := bus.Next()
 		if err != nil {
 			return false
 		}
-		if needsLogin(notify) {
+		if asksForLogin(notify) {
 			return true
 		}
 	}

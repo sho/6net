@@ -3,12 +3,21 @@ package tsnode
 // How a running node learns that the head has removed it.
 //
 // The head answers a poll for a node it does not hold with 404 "node not
-// found", inside the Noise session. genscale has no typed form of that answer:
-// controlclient.Direct turns every status but 200 into a plain error,
-// controlclient.Auto prefixes it and backs off, and ipnlocal.LocalBackend logs
-// it and returns, with no ipn.Notify (only a vizerror gets one). The log line
-// is the only place it comes out, so this file reads that one line, and
-// nothing outside this package knows it does.
+// found", inside the Noise session. controlclient.Direct turns every status
+// but 200 into a plain error, controlclient.Auto prefixes it and backs off,
+// and ipnlocal.LocalBackend logs it. The log line is the only place the
+// head's own words come out, so this file reads that one line, and nothing
+// outside this package knows it does.
+//
+// Since upstream v1.106.0 the library has a typed form, but of a wider
+// answer: Direct wraps EVERY 404 to a poll in controlclient.ErrNodeRemoved,
+// and LocalBackend then goes to NeedsLogin and unconfigures the engine until
+// the next netmap arrives. A 404 is not always the head saying the node is
+// gone (headscale also answers 404 "node not found in registration cache",
+// and a mux answers "404 page not found"), so the signal here is still the
+// head's exact words. The wider answer is kept too, as answered404: it is
+// how a rejoin tells the library's own NeedsLogin from the head asking for a
+// login (asksForLogin).
 //
 // revoked_test.go holds the pinned genscale to the line, and
 // revoked_engine_test.go gets it from a real engine and a real Noise session.
@@ -17,7 +26,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
+	"tailscale.com/control/controlclient"
+	"tailscale.com/ipn"
 	"tailscale.com/types/logger"
 )
 
@@ -37,7 +49,9 @@ const (
 	// nodeNotFound is that error, whole, when the head holds no such node. It
 	// is compared for equality: a proxy's "404 page not found", another
 	// status, and a transport error that quotes this text are all not it.
-	nodeNotFound = "PollNetMap: initial fetch failed 404: node not found"
+	// "node removed from tailnet" is controlclient.ErrNodeRemoved, which the
+	// library puts in front of every 404.
+	nodeNotFound = "PollNetMap: node removed from tailnet: initial fetch failed 404: node not found"
 )
 
 // revocation is the signal that the head has removed this node. It is raised
@@ -45,6 +59,11 @@ const (
 type revocation struct {
 	once sync.Once
 	ch   chan struct{}
+
+	// answered404 is set once any poll has been answered 404, the head's
+	// "node not found" or not. From then on the library may be in NeedsLogin
+	// on its own account, and only a login URL is the head asking for one.
+	answered404 atomic.Bool
 }
 
 func newRevocation() *revocation { return &revocation{ch: make(chan struct{})} }
@@ -56,6 +75,9 @@ func newRevocation() *revocation { return &revocation{ch: make(chan struct{})} }
 // closing the engine from here would wait for that same mutex.
 func (r *revocation) watch(next logger.Logf) logger.Logf {
 	return func(format string, args ...any) {
+		if pollAnswered404(format, args) {
+			r.answered404.Store(true)
+		}
 		if headHoldsNoSuchNode(format, args) {
 			r.once.Do(func() { close(r.ch) })
 		}
@@ -80,6 +102,31 @@ func headHoldsNoSuchNode(format string, args []any) bool {
 	}
 	err, ok := args[0].(error)
 	return ok && err.Error() == nodeNotFound
+}
+
+// pollAnswered404 reports whether the line is the control client's error for
+// a poll answered 404, whatever the answer said. LocalBackend logs it and
+// then, in the same breath, goes to NeedsLogin.
+func pollAnswered404(format string, args []any) bool {
+	if format != receivedErrorFormat || len(args) != 1 {
+		return false
+	}
+	err, ok := args[0].(error)
+	return ok && errors.Is(err, controlclient.ErrNodeRemoved)
+}
+
+// asksForLogin reports whether notify is the head asking this node to log in,
+// which on a rejoin is the head refusing the identity it came back on.
+//
+// It is needsLogin until a poll has been answered 404. After that the state
+// alone says nothing: the library sits in NeedsLogin because of the 404, and
+// leaves it at the next netmap. A login URL still says it, as only a refused
+// registration produces one.
+func (r *revocation) asksForLogin(notify ipn.Notify) bool {
+	if r.answered404.Load() {
+		return notify.BrowseToURL != nil && *notify.BrowseToURL != ""
+	}
+	return needsLogin(notify)
 }
 
 // Revoked is closed once the head has answered that it no longer holds this

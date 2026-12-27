@@ -6,7 +6,7 @@ move that gateway while the session is running.
 
 ## Build and test
 
-Run these commands from this directory with Go 1.26.4 or later on macOS or Linux.
+Run these commands from this directory with Go 1.27.4 or later on macOS or Linux.
 
 ```sh
 make
@@ -223,7 +223,7 @@ into their own main `go.mod`, because Go ignores `replace` directives in
 dependency modules:
 
 ```go
-replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.8
+replace tailscale.com => github.com/gentility-ai/genscale v1.103.0-pre.0.20261227172451-06ce06975de9
 ```
 
 Build release binaries and Sites guest connectors with the restricted profile

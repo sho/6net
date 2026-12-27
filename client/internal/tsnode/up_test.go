@@ -166,7 +166,7 @@ func TestAwaitLoginStopsAtTheBackendAskingForALogin(t *testing.T) {
 		inState(ipn.Starting),
 	}}
 
-	if !awaitLogin(bus) {
+	if !awaitLogin(bus, needsLogin) {
 		t.Fatal("a backend asking for a login was not read as a refused rejoin")
 	}
 	if bus.read != 2 {
@@ -182,7 +182,7 @@ func TestAwaitLoginSaysNothingAboutAJoinThatComesUp(t *testing.T) {
 		inState(ipn.Running),
 	}}
 
-	if awaitLogin(bus) {
+	if awaitLogin(bus, needsLogin) {
 		t.Fatal("a node that came up was read as a refused rejoin")
 	}
 }
@@ -190,7 +190,7 @@ func TestAwaitLoginSaysNothingAboutAJoinThatComesUp(t *testing.T) {
 // The bus ending is the context being cancelled — Up finished, or the caller
 // stopped the node — and neither is the head refusing anything.
 func TestAwaitLoginTreatsTheBusEndingAsNoAnswer(t *testing.T) {
-	if awaitLogin(&fakeBus{err: context.Canceled}) {
+	if awaitLogin(&fakeBus{err: context.Canceled}, needsLogin) {
 		t.Fatal("a cancelled watch was read as a refused rejoin")
 	}
 }
