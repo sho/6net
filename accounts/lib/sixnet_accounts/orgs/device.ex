@@ -7,6 +7,13 @@ defmodule SixnetAccounts.Orgs.Device do
   removal of it was delivered, or when it is in none of its owner's
   organisations any more. An operator's reconciliation reads the ones marked
   removed.
+
+  A row is one claim on the node: the account's, made by one enrolment
+  (`enrollment_id`) at one time (`registered_at`), both as the control API
+  says them. The same node given to the account again is another claim, and
+  so is the node given to another account. A removal names the claim it
+  means, and ends no other. Both are nil on a row written before they were
+  kept, until its organisation is next read.
   """
 
   use SixnetAccounts.Schema
@@ -16,6 +23,8 @@ defmodule SixnetAccounts.Orgs.Device do
   schema "devices" do
     field :account_id, :binary_id
     field :name, :string
+    field :enrollment_id, :binary_id
+    field :registered_at, :utc_datetime_usec
     field :first_seen_at, :utc_datetime_usec
     field :removed_at, :utc_datetime_usec
 

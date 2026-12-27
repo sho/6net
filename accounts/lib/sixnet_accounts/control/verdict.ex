@@ -17,10 +17,11 @@ defmodule SixnetAccounts.Control.Verdict do
     * `:person` - makes a person or changes their label;
     * `:removal` - takes a member, a person, a node or a service away;
     * `:closure` - closes a network, or looks in one for what to remove;
+    * `:lookup` - reads what a removal would take away, to name it exactly;
     * `:share` - declares or approves a service on a device;
     * `:other` - anything else, such as adding a member.
   """
-  @type role :: :network | :person | :removal | :closure | :share | :other
+  @type role :: :network | :person | :removal | :closure | :lookup | :share | :other
 
   @typedoc """
   What we know ourselves:
@@ -114,6 +115,8 @@ defmodule SixnetAccounts.Control.Verdict do
     do: {:pause, "something we know of was not found"}
 
   defp not_found(:removal, _facts), do: :already_gone
+  # What was to be removed is not there to read, so there is nothing to remove.
+  defp not_found(:lookup, _facts), do: :already_gone
   # The device has no address there yet.
   defp not_found(:share, _facts), do: :refuse
   # After a restore, a network that is not there is as good as closed.

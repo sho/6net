@@ -119,7 +119,7 @@ type Client struct {
 	base       string
 	credential string
 	store      *state.Store
-	http       overlayhttp.Client
+	http       overlayhttp.Hop
 
 	// MinPoll is the floor between two pulls. Exported for the tests, which
 	// would otherwise spend a second per iteration proving the loop iterates.
@@ -137,10 +137,17 @@ type Client struct {
 
 // New builds a client for one node.
 //
-// httpClient is the connector's overlay-dialling client — the transport whose
-// dials are pinned to this node's source address in the gateway's organization
-// (tsnode.DialInOrg). A nil one gets a plain client, which is what the tests
-// and the loopback dev recipe use.
+// hop is the connector's way to 6net — the transport whose dials are pinned to
+// this node's source address in the gateway's organization (tsnode.DialInOrg),
+// and the roots it verifies the gateway with. A nil one gets a plain client
+// that verifies with none, which is what the tests use.
+//
+// It is a Hop and not a bare client because this loop is where a node says
+// which roots it trusts and where it is handed new ones. Every pull names the
+// roots the hop is verifying with (`trust`), and every document's roots are
+// installed in the hop once the document has been applied. A caller with a
+// client that cannot take on new roots has to say so (overlayhttp.Unpinned),
+// and then reports none.
 //
 // **The cursor starts at NoRevision however far the state file says this node
 // once got.** A config document is applied into memory — grants, listeners,
@@ -154,16 +161,16 @@ type Client struct {
 // node.LastRevision stays what it is: the record of what this node did apply,
 // for `6net status` and for whoever is reading an incident. It is not a
 // resume point and nothing here reads it as one.
-func New(baseURL string, node state.Node, store *state.Store, httpClient overlayhttp.Client) *Client {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: pullTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+func New(baseURL string, node state.Node, store *state.Store, hop overlayhttp.Hop) *Client {
+	if hop == nil {
+		hop = overlayhttp.Unpinned(&http.Client{Timeout: pullTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }})
 	}
 
 	return &Client{
 		base:       baseURL,
 		credential: node.NodeCredential,
 		store:      store,
-		http:       httpClient,
+		http:       hop,
 		MinPoll:    defaultMinPoll,
 		revision:   state.NoRevision,
 	}
@@ -206,13 +213,24 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 		return nil, fmt.Errorf("config: building the request: %w", err)
 	}
 
+	query := request.URL.Query()
+
 	// No cursor before the first document: an absent `since` asks for the
 	// whole document, and `since=0` would be a claim to hold revision 0.
 	if revision >= 0 {
-		query := request.URL.Query()
 		query.Set("since", strconv.FormatInt(revision, 10))
-		request.URL.RawQuery = query.Encode()
 	}
+
+	// The roots this request is about to be verified with. 6net replaces its
+	// gateway's root only once every node has named the new one here, so this
+	// is read off the hop and never off a document or the state file: a node
+	// that named roots it had been handed and was not yet using would be
+	// counted ready and then lose the gateway. A hop that verifies with none
+	// names none, and 6net counts a node that names none as not ready.
+	if trust := c.http.Trust(); trust != "" {
+		query.Set("trust", trust)
+	}
+	request.URL.RawQuery = query.Encode()
 
 	request.Header.Set("Authorization", "Bearer "+c.credential)
 	request.Header.Set("X-Node-Capver", strconv.Itoa(version.NodeCapver))
@@ -438,6 +456,14 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 
 	if err := apply(doc); err != nil {
 		return c.backoff(), fmt.Errorf("config: applying revision %d: %w", doc.Revision, err)
+	}
+
+	// After apply, which is where a mode writes the roots down, and before the
+	// next pull, which is where they are named. In that order a node never
+	// names roots a restart would bring it back without. A failure leaves the
+	// cursor where it was, so the document is offered and tried again.
+	if err := c.http.Install(doc.Gateway.CAPEM); err != nil {
+		return c.backoff(), fmt.Errorf("config: trusting the roots in revision %d: %w", doc.Revision, err)
 	}
 
 	c.full = false

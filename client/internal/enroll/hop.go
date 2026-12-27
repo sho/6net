@@ -1,11 +1,15 @@
 package enroll
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
@@ -17,8 +21,8 @@ import (
 // this is the whole of a node's identity before its credential is checked.
 const PeerHeader = "X-Overlay-Peer"
 
-// Mothership is where 6net answers and the client every call to it is
-// made with — the whole of the hop, resolved in one place.
+// Mothership is where 6net answers and the hop every call to it is made
+// over — the whole of the hop, resolved in one place.
 //
 // Every command reaches 6net this way: `join`, `egress` and `proxy`
 // through cmd/connector's identity, and `serve` through internal/serve. A
@@ -35,15 +39,10 @@ const PeerHeader = "X-Overlay-Peer"
 // addresses are the ones the head has just attributed. They are read only on a
 // direct hop, where this node has to name itself because there is no gateway to
 // name it — see Direct.
-func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []netip.Addr) (string, *http.Client, error) {
+func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []netip.Addr) (string, *Hop, error) {
 	caPEM := identity.CAPEM
 	if caPEM == "" {
 		caPEM = env.GatewayCA
-	}
-
-	base, tlsConfig, err := Gateway(env.GatewayAddr, caPEM, env.GatewayInsecure)
-	if err != nil {
-		return "", nil, err
 	}
 
 	dial := Dialer(node)
@@ -54,13 +53,108 @@ func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []net
 	// of a destination that is in no organization's /80.
 	if Direct(env.GatewayAddr) {
 		dial = nil
+		var err error
 		if peer, err = SelfPeer(addresses); err != nil {
 			return "", nil, err
 		}
 	}
 
-	return base, Client(dial, tlsConfig, peer), nil
+	return NewHop(env.GatewayAddr, caPEM, env.GatewayInsecure, dial, peer)
 }
+
+// Hop is the way to 6net for as long as a process runs: the client its calls
+// are made with, and the roots that client verifies the gateway with.
+//
+// The roots change while it runs. 6net replaces the root its gateway's
+// certificate is signed by, and before it does it hands every node both roots
+// in a config document. Install takes them on, and Trust says which ones this
+// hop is verifying with, which is what a node reports and what 6net waits for
+// before it moves the gateway to the new root.
+//
+// One value holds the client and the name of its roots, and one swap replaces
+// both, so Trust cannot name roots a request is not being verified with. A
+// process that built one client at start and kept it would go on refusing the
+// new root however many documents it was handed, and would lose the gateway
+// when the old root went.
+type Hop struct {
+	addr    netip.AddrPort
+	dial    func(context.Context, string, string) (net.Conn, error)
+	peer    netip.Addr
+	current atomic.Pointer[pinned]
+}
+
+type pinned struct {
+	client *http.Client
+	caPEM  string
+	trust  string
+}
+
+var _ overlayhttp.Hop = (*Hop)(nil)
+
+// NewHop resolves addr the way Gateway does, and answers the base URL calls
+// are made to and the hop to make them over. dial and peer are Client's.
+func NewHop(
+	addr netip.AddrPort,
+	caPEM string,
+	insecure bool,
+	dial func(context.Context, string, string) (net.Conn, error),
+	peer netip.Addr,
+) (string, *Hop, error) {
+	base, tlsConfig, trust, err := Pinned(addr, caPEM, insecure)
+	if err != nil {
+		return "", nil, err
+	}
+
+	hop := &Hop{addr: addr, dial: dial, peer: peer}
+	hop.current.Store(&pinned{client: Client(dial, tlsConfig, peer), caPEM: caPEM, trust: trust})
+	return base, hop, nil
+}
+
+// Do makes one call with the roots this hop holds as it is made.
+func (h *Hop) Do(request *http.Request) (*http.Response, error) {
+	return h.current.Load().client.Do(request)
+}
+
+// Client is the client this hop is making calls with now. It is for the one
+// call a process makes before it has a config loop, the exchange; anything
+// that outlives a document calls Do, and so follows the roots.
+func (h *Hop) Client() *http.Client { return h.current.Load().client }
+
+// Trust names the roots this hop is verifying the gateway with, or "" on a
+// plaintext hop, which verifies with none.
+func (h *Hop) Trust() string { return h.current.Load().trust }
+
+// Install takes on the roots a config document carries: calls made after it
+// returns are verified with them and nothing else.
+//
+// A hop that verifies nothing stays one. Plaintext is the dev recipe's choice
+// for the life of a process, the way it always was; such a hop reports no
+// roots, so 6net never counts it as holding one. A document that carries no
+// roots leaves the ones this hop has, because a hop that verified the gateway
+// a moment ago is not made to stop by a document that says nothing.
+//
+// A document whose roots cannot be read is refused and the hop keeps what it
+// has. That is retryable: only startup turns unreadable roots into an exit.
+func (h *Hop) Install(caPEM string) error {
+	held := h.current.Load()
+	if held.trust == "" || caPEM == "" || caPEM == held.caPEM {
+		return nil
+	}
+
+	_, tlsConfig, trust, err := Pinned(h.addr, caPEM, false)
+	if err != nil {
+		return fmt.Errorf("gateway: %v", err)
+	}
+
+	h.current.Store(&pinned{client: Client(h.dial, tlsConfig, h.peer), caPEM: caPEM, trust: trust})
+	// A connection the old roots verified is not one to make the next call on:
+	// what this hop says it verifies with must be true of every call after.
+	held.client.CloseIdleConnections()
+	return nil
+}
+
+// CloseIdleConnections closes the connections this hop is keeping.
+func (h *Hop) CloseIdleConnections() { h.current.Load().client.CloseIdleConnections() }
 
 // Direct reports whether 6net is reached with no gateway in between.
 //

@@ -6,20 +6,18 @@
 # A device is stack/probe: the client's own daemon, with a socket beside it
 # that this file asks to listen and to fetch.
 
-SCENARIOS="a b c d e f"
 title_a="two devices, one organisation: closed until shared, and only the shared port"
 title_b="one device in two organisations: an address and a peer in each, and no way across"
 title_c="a revoked device loses the network and stops"
 title_d="an organisation with an access policy (world version 2)"
 title_e="a pair forced through the relay still passes traffic"
-title_f="an organisation made within a minute of another can be joined at once"
+title_f="an organisation made straight after another can be joined at once"
 
 # A scenario that fails because the product is wrong is named here with the
 # evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
 # is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix.
-
-known_f="the gateway has no certificate for the new address for up to a minute: README.md"
+# the run when it passes, so the line is removed with the fix. None is known
+# now.
 
 # ---------------------------------------------------------------------------
 
@@ -74,11 +72,11 @@ place_gateway() { # NETWORK
   api_ok DELETE "/people/$nobody" > /dev/null
 }
 
-# The scenarios' organisations are all made here, before any of them runs, and
-# given their gateways together. The gateway fetches a certificate at most once
-# a minute, so six organisations made one after another would each wait a
-# minute for theirs; made together they wait once. Scenario f is about that
-# minute.
+# The organisations of scenarios a to e are all made here, before the first of
+# them runs. The gateway fetches a certificate for a new organisation at once
+# for the first few and then one a minute, and a device waits for it, so the
+# later ones are named by the time their scenario comes. Scenario f is about
+# the first few, and runs before this.
 NETWORKS="a-acme b-north b-south c-acme d-acme e-acme"
 
 prepare_networks() {
@@ -134,39 +132,24 @@ launch() { # NAME [VAR=VALUE...]: starts the device's daemon
 
 # device NAME NETWORK PERSON [VAR=VALUE...]: enrols a device of the person's
 # through that network, starts it and waits for it to join. The extra
-# variables go to the device's environment only.
+# variables go to the device's environment only. $took is then how many
+# seconds it was from the enrolment to the device having joined.
 #
-# A daemon that stops because the gateway's certificate does not name its
-# organisation yet is started again, as a supervisor would, and that is said.
-# It is the one failure retried. $restarted is then how long the device took
-# to join, and empty for a device that joined at its first attempt.
+# A daemon that stops before it has joined is a failure, whatever stopped it.
 device() {
-  local name=$1 net=$2 who=$3 began=$SECONDS deadline=$((SECONDS + 150)) refusal
+  local name=$1 net=$2 who=$3 began=$SECONDS deadline=$((SECONDS + 150))
   shift 3
-  restarted=
   mkdir -m 700 "$RUN/dev/$name"
   api_ok POST "/networks/$net/members/$who/enrollments" "$(jq -n --arg l "$name" '{label: $l}')" \
     > "$RUN/dev/$name.enrollment"
   launch "$name" "$@"
   until joined "$name" "$net" > /dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
-    if ! kill -0 "$(cat "$RUN/pids/dev-$name")" 2>/dev/null; then
-      refusal=$(tail -n 1 "$RUN/log/dev-$name.log")
-      case $refusal in
-        *"tls: failed to verify certificate"*)
-          [ -n "$restarted" ] || note "$name stopped: ${refusal:0:60} ... ${refusal##*: tls: }"
-          restarted=1
-          sleep 2
-          launch "$name" "$@"
-          ;;
-        *) fail "$name stopped before it had joined: ${refusal:0:260}" ;;
-      esac
-    fi
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+      fail "$name stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
     sleep 0.3
   done
-  [ -z "$restarted" ] && return
-  restarted=$((SECONDS - began))
-  note "$name was started again until it joined, ${restarted}s after it was enrolled"
+  took=$((SECONDS - began))
 }
 
 node() { cat "$RUN/dev/$1.node"; }
@@ -255,20 +238,16 @@ ended() {
 
 client_state() { "$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -r .state; }
 
-# revoked_status DEVICE: what `6net status` says of a device that was revoked
-# and has stopped. client/README.md says `revoked`.
+# revoked_status DEVICE: `6net status` says a device that was revoked and has
+# stopped is revoked, whether the head or the config channel told it first.
 revoked_status() {
   local state
   state=$(client_state "$1")
-  case $state in
-    revoked) ok "6net status says revoked" ;;
-    live)
-      grep -q 'answered 403 unknown_peer' "$RUN/log/dev-$1.log" ||
-        fail "6net status says live, and the daemon was not stopped by a 403 unknown_peer"
-      seen "$1 stopped on the config channel's 403 unknown_peer, and 6net status still says live, not revoked"
-      ;;
-    *) fail "6net status says $state, not revoked" ;;
-  esac
+  [ "$state" = revoked ] || fail "6net status says $state, not revoked"
+  ok "6net status says revoked"
+  if grep -q 'answered 403 unknown_peer' "$RUN/log/dev-$1.log"; then
+    note "$1 was told by the config channel (403 unknown_peer), before the head"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -456,20 +435,41 @@ scenario_e() {
   ok "in both directions"
 }
 
+# How long a device may take to join an organisation made a moment ago. A
+# device takes some seconds to come up, and the gateway looks for a new
+# address every second. A gateway that made it wait for its next certificate
+# took a minute.
+AT_ONCE=30
+
 scenario_f() {
   local one two ada bob
-  # f1 joining says the gateway's certificate names f-one, and so that the
-  # gateway fetched one in the last few seconds: f-one did not exist before.
   one=$(network f-one)
   ada=$(person f-ada "$one")
   device f1 "$one" "$ada"
-  ok "a device has joined a new organisation, so the gateway has just fetched a certificate"
+  [ "$took" -le "$AT_ONCE" ] || fail "a device joined a new organisation, but only ${took}s after it was enrolled"
+  ok "a device joins a new organisation ${took}s after it is enrolled, so the gateway has just fetched a certificate"
   two=$(network f-two)
   bob=$(person f-bob "$two")
   device f2 "$two" "$bob"
-  ok "a device joins a second organisation, made straight after"
-  [ -z "$restarted" ] || fail "but not at its first attempt: its daemon stopped and was started again until it joined, ${restarted}s later"
-  ok "at its first attempt"
+  [ "$took" -le "$AT_ONCE" ] || fail "a device joined a second organisation, made straight after, but only ${took}s after it was enrolled"
+  ok "a device joins a second organisation, made straight after, ${took}s after it is enrolled"
+
+  # Organisations made faster than the gateway fetches for. It says when it
+  # makes one wait, and a device enrolled into that one waits with it.
+  local n=0 last cyd waits
+  waits=$(grep -c "fetching the next at" "$RUN/log/gateway.log" || true)
+  until [ "$(grep -c "fetching the next at" "$RUN/log/gateway.log")" -gt "$waits" ]; do
+    n=$((n + 1))
+    [ "$n" -le 8 ] || fail "the gateway fetched a certificate at once for each of $((n + 1)) organisations made in a row"
+    last=$(network "f-more-$n")
+    place_gateway "$last"
+    sleep 2
+  done
+  cyd=$(person f-cyd "$last")
+  device f3 "$last" "$cyd"
+  grep -q "does not name" "$RUN/log/dev-f3.log" ||
+    fail "the gateway made organisation $((n + 2)) wait for its certificate, and a device joined it without waiting"
+  ok "organisation $((n + 2)) in a row waits for its certificate: a device enrolled into it waits too, and joins ${took}s later without stopping"
 }
 
 # ---------------------------------------------------------------------------
@@ -483,11 +483,18 @@ stop_devices() {
   done
 }
 
+# Scenario f runs first: it is about a gateway that has not been asked for a
+# certificate lately, and the other scenarios' organisations ask for several.
+ORDER="f a b c d e"
+
 run_scenarios() { # "a,c" or nothing for all
-  local wanted=${1:-} id title known code failed=0 lines=
-  (prepare_networks) || die "the scenarios' organisations could not be made"
-  for id in $SCENARIOS; do
+  local wanted=${1:-} id title known code failed=0 lines= prepared=
+  for id in $ORDER; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
+    if [ "$id" != f ] && [ -z "$prepared" ]; then
+      (prepare_networks) || die "the scenarios' organisations could not be made"
+      prepared=1
+    fi
     eval "title=\$title_$id known=\${known_$id:-}"
     say "$id. $title"
     # In the background and waited for, so that a signal to this script is
@@ -516,7 +523,7 @@ run_scenarios() { # "a,c" or nothing for all
     say
   done
   [ -n "$lines" ] || die "no scenario is named: $wanted"
-  say "${lines#$'\n'}"
+  say "$(echo "${lines#$'\n'}" | sort -k 2,2)"
   if [ -s "$RUN/seen" ]; then
     say
     say "Known defects that showed in this run (README.md, \"What it found\"):"

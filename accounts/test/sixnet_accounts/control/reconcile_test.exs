@@ -253,7 +253,8 @@ defmodule SixnetAccounts.Control.ReconcileTest do
     test "revokes devices that were removed, through their owner's personal network" do
       {ada, personal} = settled!()
       acme = org!(ada)
-      device = device!(ada, removed_at: DateTime.utc_now())
+      claim = Ecto.UUID.generate()
+      device = device!(ada, removed_at: DateTime.utc_now(), enrollment_id: claim)
       device!(ada)
       pause!()
       reconcile!()
@@ -263,8 +264,26 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       ControlStub.full_calls()
       Lanes.deliver(personal.id)
 
+      # The claim that was removed, by its enrolment: the node may be somebody
+      # else's since, and theirs is not ours to take away again.
+      assert hd(ControlStub.calls()) == {"DELETE", "/enrollments/#{claim}"}
+      refute {"DELETE", "/networks/#{personal.id}/nodes/#{device.node_id}"} in ControlStub.calls()
+    end
+
+    test "reads the claim of a removed device whose row does not name it, and finds none" do
+      {ada, personal} = settled!()
+      device = device!(ada, removed_at: DateTime.utc_now())
+      pause!()
+      reconcile!()
+      ControlStub.full_calls()
+      Lanes.deliver(personal.id)
+
+      # The stub's network has no such node: nothing of the account's is left
+      # to let go of, and nothing is deleted.
       assert hd(ControlStub.calls()) ==
-               {"DELETE", "/networks/#{personal.id}/nodes/#{device.node_id}"}
+               {"GET", "/networks/#{personal.id}/nodes/#{device.node_id}"}
+
+      refute Enum.any?(ControlStub.calls(), &match?({"DELETE", _path}, &1))
     end
 
     test "closes a withdrawn share whose command it replaced" do
