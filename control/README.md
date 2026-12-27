@@ -83,7 +83,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
-| `LOGIN_ORIGIN` | Where a node is sent to sign in, unless its tenant has an address of its own |
+| `LOGIN_ORIGIN` | The origin named in every node's config, unless its tenant has one of its own: where its people sign in. It must be the origin a device was joined with. See [the origin a device holds](#the-origin-a-device-holds) |
 | `BASE_URL` | Where this service is served: https, or http on this machine (`http://localhost:4000` if unset). Nodes are told the connector manifest is at `/downloads/connector/manifest` under it. The service does not start with one that is not valid |
 | `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. It is not published, and an error is logged, if it is not semver or is above the version in `NODE_RELEASE_DIR` |
 | `NODE_RELEASE_DIR` | The directory with the built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. With no `VERSION` there, nodes are told no version, floor or manifest |
@@ -313,6 +313,20 @@ make, closed ones included. A tenant made without it has no limit.
 The last one removes the limit. A change counts from the next call. A limit
 below what the tenant has made stops it making more and takes none away.
 
+### The origin a device holds
+
+Every config a node is given names an origin: `LOGIN_ORIGIN`, or its tenant's
+`login_origin` where the tenant has one. It is where the tenant's people sign
+in. A device holds one origin for as long as it has its identity, and refuses
+a config that names another.
+
+- A device joined with `6net join --origin` holds the origin it was given
+  there. So `LOGIN_ORIGIN`, or the tenant's `login_origin`, must be that
+  origin: the same scheme, host and port, and no path. `client/README.md`
+  says to give this service's own address.
+- A device that joined by signing in holds the origin in the first config it
+  is given.
+
 A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
 `login_origin`: https, or http on this machine.
 
@@ -320,10 +334,17 @@ A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
     bin/sixnet eval 'Sixnet.Release.set_login_origin("<tenant id>", "https://login.example")'
     bin/sixnet eval 'Sixnet.Release.set_login_origin("<tenant id>", nil)'
 
-The last one goes back to `LOGIN_ORIGIN`. Set it before the tenant's first
-device enrols. A device keeps the first address it is given and refuses a
-config that names another, so changing it later stops the tenant's devices
-taking updates.
+The last one goes back to `LOGIN_ORIGIN`. Set either before the first device
+joins, and do not change it after.
+
+A device given a config that names another origin stays joined. It refuses
+that config and every one after it, logging `origin mismatch` each time, so
+its revision stops moving and nothing a config carries reaches it.
+
+To recover, put the origin back to what the devices hold. Each takes the next
+config within a minute, without being restarted. A device that was joined with
+the wrong origin cannot be given another: remove it and join it again
+(`client/README.md`, "The origin must match").
 
 Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
