@@ -36,6 +36,7 @@ defmodule Sixnet.Overlay.Nodes do
   alias Sixnet.Overlay.Connections
   alias Sixnet.Actor
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.CA
   alias Sixnet.Overlay.DerpRevocations
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
@@ -68,11 +69,17 @@ defmodule Sixnet.Overlay.Nodes do
 
   The node is claimed for the owner's tenant in the same append. Pass the
   `:enrollment_id` that brought it, if one did, for the claim to name.
+
+  It waits while the certificate authority's issuance is being moved to
+  another root, and holds that move off until this commits
+  (`Sixnet.Overlay.CA`, "The locks"): the move asks whether every node holds
+  the root, and a node made while it asked would be one it never counted.
   """
   @spec enroll(Actor.t(), map()) :: {:ok, Node.t()} | {:error, term()}
   def enroll(%Actor{} = actor, attrs) do
     AfterCommit.transact(fn ->
-      with :ok <- NodeSubject.lock(actor, attrs),
+      with :ok <- CA.lock_fleet(:shared),
+           :ok <- NodeSubject.lock(actor, attrs),
            :ok <- NodeSubject.in_organization(actor, attrs) do
         node_id = UUIDv7.generate()
 

@@ -36,11 +36,17 @@ defmodule Sixnet.Overlay.CA do
 
     * `stage/0` mints a second root that nodes are told to trust and nothing is
       signed with;
-    * `activate/0` moves issuance to the live root that is not issuing, and the
-      one that was becomes `superseded` — still trusted, still holding its key,
-      so `activate/0` again moves issuance back;
-    * `retire/0` takes the live root that is not issuing out of what nodes are
-      told to trust, and erases its key.
+    * `activate/3` moves issuance to the live root it is told to, and the one
+      that was issuing becomes `superseded` — still trusted, still holding its
+      key, so issuance can be moved back to it;
+    * `retire/1` takes the live root it is told to, which is never the one
+      issuing, out of what nodes are told to trust, and erases its key.
+
+  **A move names the root it means**, by the SHA-256 of its certificate, and
+  is decided under the lock: the root is looked up, checked to be the one named
+  and in the state the caller expects, and only then changed. Two operators, or
+  one working from a status that has gone stale, get a refusal and not a move
+  onto a root neither of them looked at.
 
   **What nodes trust and what signs are deliberately two things.** A node
   verifies the gateway against the roots in the document it last fetched, and
@@ -49,29 +55,40 @@ defmodule Sixnet.Overlay.CA do
   an act of its own that nothing here does by itself: not a render, not a
   gateway restart, not a renewal. A gateway that asks for a certificate at any
   moment is given one under a root the fleet was told about before that root
-  could sign. Whether the fleet has actually fetched it is a question about
-  nodes rather than about roots, and `Sixnet.Overlay.CARotation` is what
-  asks it before it calls `activate/0`.
+  could sign. Whether the fleet actually holds it is a question about nodes
+  rather than about roots: `Sixnet.Overlay.CARotation` asks it, and
+  `activate/3` runs that question under the lock, between finding the root and
+  moving to it.
 
   `trust_pem/0` is the live roots' certificates, oldest first, one PEM after
   another. Oldest first and not issuer first, so that moving issuance changes
   no document. With one root it is that root's certificate, byte for byte.
 
-  ## The lock
+  ## The locks
 
   Every write here but one is serialised by
   `pg_advisory_xact_lock(hashtextextended('overlay:ca', 0))` inside the
   transaction that makes it, with a partial unique index on `label` behind it
   for a writer the lock does not know about. `overlay:ca` is a **leaf**:
-  nothing is locked while it is held, so it cannot be half of a cycle, and a
-  caller that already holds another of this context's locks —
+  no other lock is asked for while it is held, so it cannot be half of a
+  cycle, and a caller that already holds another of this context's locks —
   `Sixnet.Overlay.RenderWorker` holds `overlay:render` — can take it
   without joining an order.
 
   The one is issuing, which takes no advisory lock. It stamps `last_issued_at`
   on the issuing row and signs inside that transaction, so the row is held
-  until the leaf is made: an `activate/0` arriving meanwhile waits, and a leaf
+  until the leaf is made: an `activate/3` arriving meanwhile waits, and a leaf
   is never signed with a root that stopped issuing before the leaf existed.
+
+  `overlay:ca:fleet` is the second lock, and is about who is in the fleet
+  while issuance moves. `activate/3` takes it exclusively, ahead of
+  `overlay:ca`, and holds both while it asks whether every node holds the root.
+  Whatever makes a node takes it shared (`lock_fleet/1`;
+  `Sixnet.Overlay.Nodes.enroll/2` does). So a node is either committed before
+  the question is asked, and counted, or made after issuance has moved. It
+  cannot be half of a cycle either: the transaction that holds it exclusively
+  waits for `overlay:ca` and for rows of this table and for nothing else, and
+  nothing that holds either of those waits for a node to be made.
 
   ## What is public and what is not
 
@@ -177,6 +194,7 @@ defmodule Sixnet.Overlay.CA do
   )
 
   @lock_key "overlay:ca"
+  @fleet_lock_key "overlay:ca:fleet"
   @root_label "root"
   @root_common_name "Sixnet Overlay Root CA"
   @root_validity_days 3650
@@ -218,12 +236,16 @@ defmodule Sixnet.Overlay.CA do
 
   `name` is the certificate's common name, which is the issuer every leaf it
   signs carries. `key_id` is its subject key identifier in hex, forty digits.
+  `fingerprint` is the SHA-256 of the certificate in lowercase hex, sixty-four
+  digits: what an operator names a root by, and what a node names it by when
+  it says what it trusts (`Sixnet.Overlay.TrustReport`).
   `certificate_pem` is the certificate, which is public.
   """
   @type root :: %{
           id: Ecto.UUID.t(),
           name: String.t(),
           key_id: String.t(),
+          fingerprint: String.t(),
           certificate_pem: String.t(),
           state: :staged | :issuing | :superseded | :retired,
           not_before: DateTime.t(),
@@ -334,55 +356,59 @@ defmodule Sixnet.Overlay.CA do
   end
 
   @doc """
-  Moves issuance to the live root that is not issuing.
+  Moves issuance to the live root whose certificate has `fingerprint`.
 
-  The root that was issuing becomes `superseded`: nodes go on trusting it and
-  it keeps its key, so calling this again moves issuance back. That is the way
-  out of a rotation that has gone wrong, for as long as neither root has been
-  retired.
+  `from` is the state the caller expects that root to be in: `:staged` for a
+  root that has never issued, `:superseded` to move issuance back to one that
+  has. The root that was issuing becomes `superseded`: nodes go on trusting it
+  and it keeps its key. That is the way out of a rotation that has gone wrong,
+  for as long as neither root has been retired.
 
-  **This does not ask whether nodes hold the root it moves to.** A gateway
-  that fetches a certificate after this is given one under that root, and a
-  node whose document does not carry it can no longer verify the gateway, nor
-  fetch the document that would let it. `Sixnet.Overlay.CARotation.activate/1`
-  asks first and is what an operator runs.
+  Everything is decided under `overlay:ca:fleet` and `overlay:ca`, taken in
+  that order before anything is read: the root is found by its fingerprint,
+  checked against `from` and its expiry, and then `gate` is asked. `gate` is
+  given the root and answers `{:ok, found}`, which comes back as `gate` beside
+  the two roots, or `{:error, reason}`, which is returned and nothing is
+  changed. It is where `Sixnet.Overlay.CARotation` asks whether nodes hold
+  the root: a gateway that fetches a certificate after this is given one under
+  it, and a node that does not hold it can no longer verify the gateway, nor
+  fetch the document that would let it.
 
-  `{:error, :nothing_to_activate}` with one live root, and
-  `{:error, :expired}` when the other root is past its `not_after`.
+  Refusals, each of which changes nothing:
+
+    * `{:error, :unknown_root}` — no root has that fingerprint;
+    * `{:error, {:root_is, state}}` — it is not in `from`: it issues already,
+      it is retired, or it is the other of `:staged` and `:superseded`;
+    * `{:error, :expired}` — it is past its `not_after`.
   """
-  @spec activate() ::
-          {:ok, %{issuing: root(), superseded: root()}}
-          | {:error, :nothing_to_activate | :expired}
-  def activate do
+  @spec activate(String.t(), :staged | :superseded, (root() -> {:ok, term()} | {:error, term()})) ::
+          {:ok, %{issuing: root(), superseded: root(), gate: term()}}
+          | {:error, :unknown_root | {:root_is, atom()} | :expired | term()}
+  def activate(fingerprint, from, gate \\ fn _root -> {:ok, nil} end)
+      when is_binary(fingerprint) and from in [:staged, :superseded] and is_function(gate, 1) do
     Repo.transact(fn ->
+      :ok = lock_fleet(:exclusive)
       :ok = lock()
 
-      case live_roots() do
-        [_first, _second] = live ->
-          {[issuing], [other]} = Enum.split_with(live, &(&1.state == :issuing))
-          now = DateTime.utc_now()
+      with {:ok, target} <- named(fingerprint),
+           :ok <- in_state(target, [from]),
+           :ok <- unexpired(target),
+           {:ok, issuing} <- issuing_view(),
+           {:ok, found} <- gate.(target) do
+        # In this order: the index that allows one issuing root is checked at
+        # each statement.
+        set(issuing, state: :superseded)
+        set(target, state: :issuing, activated_at: DateTime.utc_now())
 
-          if DateTime.after?(now, other.not_after) do
-            {:error, :expired}
-          else
-            # In this order: the index that allows one issuing root is checked
-            # at each statement.
-            set(issuing, state: :superseded)
-            set(other, state: :issuing, activated_at: now)
-
-            {:ok, %{issuing: view(other.id), superseded: view(issuing.id)}}
-          end
-
-        _one ->
-          {:error, :nothing_to_activate}
+        {:ok, %{issuing: view(target.id), superseded: view(issuing.id), gate: found}}
       end
     end)
   end
 
   @doc """
-  Retires the live root that is not issuing, and erases its key.
+  Retires the live root whose certificate has `fingerprint`, and erases its key.
 
-  After a rotation that is the root that used to issue. Before `activate/0` it
+  After a rotation that is the root that used to issue. Before `activate/3` it
   is the staged one, and retiring it abandons the rotation. Either way the
   caller owes every node a render, as with `stage/0`.
 
@@ -392,36 +418,69 @@ defmodule Sixnet.Overlay.CA do
   document would refuse it. `{:error, :gateway_not_reissued}` otherwise. Ever
   issued, and not "has a `last_issued_at`": a root from before that column
   existed has none, and is the one the gateway's certificate chains to. That
-  the issuing root has signed a leaf is not that the gateway is serving it;
-  see the runbook in `README.md`.
+  the issuing root has signed a leaf is not that a gateway received it, or is
+  serving it; see the runbook in `README.md`.
 
-  `{:error, :nothing_to_retire}` with one live root.
+  `{:error, :unknown_root}` when no root has that fingerprint, and
+  `{:error, {:root_is, state}}` for the root that issues and for one already
+  retired.
   """
-  @spec retire() :: {:ok, root()} | {:error, :nothing_to_retire | :gateway_not_reissued}
-  def retire do
+  @spec retire(String.t()) ::
+          {:ok, root()}
+          | {:error, :unknown_root | {:root_is, atom()} | :gateway_not_reissued}
+  def retire(fingerprint) when is_binary(fingerprint) do
     Repo.transact(fn ->
       :ok = lock()
 
-      case live_roots() do
-        [_first, _second] = live ->
-          {[issuing], [other]} = Enum.split_with(live, &(&1.state == :issuing))
+      with {:ok, target} <- named(fingerprint),
+           :ok <- in_state(target, [:staged, :superseded]),
+           {:ok, issuing} <- issuing_view() do
+        if target.state == :staged or reissued?(issuing) do
+          set(target,
+            state: :retired,
+            retired_at: DateTime.utc_now(),
+            encrypted_private_key: nil
+          )
 
-          if other.state == :staged or reissued?(issuing) do
-            set(other,
-              state: :retired,
-              retired_at: DateTime.utc_now(),
-              encrypted_private_key: nil
-            )
-
-            {:ok, view(other.id)}
-          else
-            {:error, :gateway_not_reissued}
-          end
-
-        _one ->
-          {:error, :nothing_to_retire}
+          {:ok, view(target.id)}
+        else
+          {:error, :gateway_not_reissued}
+        end
       end
     end)
+  end
+
+  @doc """
+  Holds `overlay:ca:fleet` until the caller's transaction ends.
+
+  `:shared` is for whatever makes a node: it waits while issuance is being
+  moved, so the node it makes is either seen by that move's question or made
+  after it. `:exclusive` is `activate/3`'s. See "The locks".
+  """
+  @spec lock_fleet(:shared | :exclusive) :: :ok
+  def lock_fleet(:shared), do: advisory("pg_advisory_xact_lock_shared", @fleet_lock_key)
+  def lock_fleet(:exclusive), do: advisory("pg_advisory_xact_lock", @fleet_lock_key)
+
+  defp named(fingerprint) do
+    case Enum.find(roots(), &(&1.fingerprint == fingerprint)) do
+      nil -> {:error, :unknown_root}
+      root -> {:ok, root}
+    end
+  end
+
+  defp in_state(%{state: state}, expected) do
+    if state in expected, do: :ok, else: {:error, {:root_is, state}}
+  end
+
+  defp unexpired(%{not_after: not_after}) do
+    if DateTime.after?(DateTime.utc_now(), not_after), do: {:error, :expired}, else: :ok
+  end
+
+  defp issuing_view do
+    case Enum.find(live_roots(), &(&1.state == :issuing)) do
+      nil -> {:error, :no_issuing_root}
+      root -> {:ok, root}
+    end
   end
 
   # Whether this root has signed a leaf since it last began issuing. A root
@@ -462,7 +521,7 @@ defmodule Sixnet.Overlay.CA do
   of the leaf's life and swaps it in without a listener restart, and this app
   keeps no record of the leaf it would have to expire. What it does keep is
   when the issuing root last signed one, `last_issued_at`, which is how
-  `retire/0` knows the gateway has been given a certificate under it.
+  `retire/1` knows the gateway has been given a certificate under it.
 
   Ninety days rather than a year because the renewal path is the only thing
   that proves the issuing path still works. A certificate nobody has replaced
@@ -498,7 +557,7 @@ defmodule Sixnet.Overlay.CA do
   # lock".
   #
   # Twice, because of the one moment it can miss. A statement that waited on
-  # `activate/0` wakes to find the row it was waiting for no longer issuing,
+  # `activate/3` wakes to find the row it was waiting for no longer issuing,
   # and it cannot see the row that now is: that one was not issuing when the
   # statement began. A second statement begins after the move and finds it.
   defp stamp_issuing(attempts \\ 2) do
@@ -612,12 +671,10 @@ defmodule Sixnet.Overlay.CA do
 
   # ── Storage ───────────────────────────────────────────────────────────────
 
-  defp lock do
-    Ecto.Adapters.SQL.query!(
-      Repo,
-      "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
-      [@lock_key]
-    )
+  defp lock, do: advisory("pg_advisory_xact_lock", @lock_key)
+
+  defp advisory(function, key) do
+    Ecto.Adapters.SQL.query!(Repo, "SELECT #{function}(hashtextextended($1::text, 0))", [key])
 
     :ok
   end
@@ -699,21 +756,20 @@ defmodule Sixnet.Overlay.CA do
   end
 
   # What a person is shown of a root: the name its leaves carry as their
-  # issuer, and the identifier of its key. Both are read off the certificate,
-  # so they are what a verifier sees and not what this app remembers minting.
+  # issuer, the identifier of its key, and the fingerprint it is named by. All
+  # three are read off the certificate, so they are what a verifier sees and
+  # not what this app remembers minting.
   defp described(row) do
-    tbs =
-      row.certificate_pem
-      |> der()
-      |> :public_key.pkix_decode_cert(:otp)
-      |> otp_certificate(:tbsCertificate)
+    der = der(row.certificate_pem)
+    tbs = der |> :public_key.pkix_decode_cert(:otp) |> otp_certificate(:tbsCertificate)
 
     subject_public_key_info(subjectPublicKey: ec_point(point: point)) =
       tbs_certificate(tbs, :subjectPublicKeyInfo)
 
     Map.merge(row, %{
       name: common_name_of(tbs_certificate(tbs, :subject)),
-      key_id: Base.encode16(:crypto.hash(:sha, point), case: :lower)
+      key_id: Base.encode16(:crypto.hash(:sha, point), case: :lower),
+      fingerprint: Base.encode16(:crypto.hash(:sha256, der), case: :lower)
     })
   end
 
@@ -747,7 +803,7 @@ defmodule Sixnet.Overlay.CA do
     if DateTime.after?(DateTime.utc_now(), root.not_after) do
       raise "overlay CA: the issuing root expired at #{DateTime.to_iso8601(root.not_after)} " <>
               "and nothing may be issued under it. Move issuance to a root that has not " <>
-              "expired: Sixnet.Release.ca_stage/0, then ca_activate/1. Nodes that never " <>
+              "expired: Sixnet.Release.ca_stage/0, then ca_activate/2. Nodes that never " <>
               "held the new root have to join again."
     else
       root

@@ -1957,12 +1957,17 @@ defmodule Sixnet.Overlay do
 
   @doc """
   `node_config/2`, waiting up to `timeout_ms` for an answer that is not the one
-  the node already has. See `Sixnet.Overlay.Config.await/3`.
+  the node already has. See `Sixnet.Overlay.Config.await/4`.
 
   What the node-facing `GET /overlay/self/config` calls: the node holds the
   request open and this is the end of it that decides when to answer.
+  `trust` is the poll's `trust` as it arrived: the roots the node says it
+  verifies the gateway against, or `nil` when it said nothing
+  (`Sixnet.Overlay.TrustReport`).
   """
-  defdelegate await_node_config(node, since, timeout_ms), to: Config, as: :await
+  defdelegate await_node_config(node, since, timeout_ms, trust \\ nil),
+    to: Config,
+    as: :await
 
   @doc """
   Mints an enrollment for a case runtime and issues its pre-auth key, in one

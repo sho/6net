@@ -141,7 +141,7 @@ defmodule Sixnet.Overlay.CARotationMigrationTest do
     refute "state" in columns()
     assert index() =~ "WHERE (retired_at IS NULL)"
     assert key_required?()
-    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('node_config_cursors')")
+    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('node_trust_reports')")
     assert old_rows() == before
 
     # Up, with nothing done in between: no operator step.
@@ -197,9 +197,10 @@ defmodule Sixnet.Overlay.CARotationMigrationTest do
   test "down after a finished rotation keeps the root that issues and drops the retired one",
        ctx do
     {:ok, %{root: second}} = CARotation.stage()
-    {:ok, _moved} = CARotation.activate(force: true)
+    [first, _second] = CA.roots()
+    {:ok, _moved} = CARotation.activate(second.fingerprint, force: true)
     {:ok, _leaf} = CA.issue_gateway_cert(hostname: "sixnet.internal", addresses: ["fd06:6e7::1"])
-    {:ok, _retired} = CARotation.retire()
+    {:ok, _retired} = CARotation.retire(first.fingerprint)
     run_queued()
     assert states() == ["retired", "issuing"]
 

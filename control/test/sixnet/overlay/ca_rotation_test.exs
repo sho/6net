@@ -4,14 +4,16 @@ defmodule Sixnet.Overlay.CARotationTest do
 
   The claim under test is the one the procedure in `README.md` rests on: at
   every step, the certificate the gateway could be presenting verifies against
-  what every node that has polled is holding. So each step here is checked
-  three ways — what the rows say, what a node's document says, and a real TLS
+  what every node that has polled verifies with. So each step here is checked
+  three ways — what the rows say, what a node's client holds, and a real TLS
   handshake between a listener holding a leaf this CA signed and a client
-  trusting exactly the certificates a node was given.
+  trusting exactly the certificates in that node's pool.
 
-  A node "polls" the way the connector does: it names the revision it holds,
-  is given the document if there is a newer one, and names that one next time.
-  A node that is switched off simply does not.
+  A node "polls" the way the connector does: it names the revision it holds
+  and the roots in its pool, is given the document if there is a newer one,
+  puts that document's roots in its pool, and names those next time. A node
+  that is switched off simply does not, and a client from before clients said
+  what they trust says nothing and keeps the pool it started with.
   """
 
   # Writes the application env, and locks the CA's table in one test.
@@ -33,12 +35,12 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Overlay.CA
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.CARotation
-  alias Sixnet.Overlay.ConfigCursor
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.TrustReport
   alias Sixnet.Release
   alias SixnetWeb.OverlayRouter
 
@@ -80,11 +82,18 @@ defmodule Sixnet.Overlay.CARotationTest do
     {laptop, _grant} = user_node_fixture(scope)
     {server, _grant} = machine_node_fixture(scope)
     nodes = [gateway.node, laptop, server]
-    Enum.each(nodes, &render/1)
-    Enum.each(nodes, &poll/1)
-    Repo.delete_all(Oban.Job)
+    fleet = [laptop, server]
 
-    {:ok, first} = CA.ensure_root()
+    # The root has been there a while. A root is older than whatever is staged
+    # beside it, which is what orders the two in a bundle.
+    {:ok, %{id: id}} = CA.ensure_root()
+    aged(id, 24 * 60)
+    [first] = CA.roots()
+
+    Enum.each(nodes, &render/1)
+    Enum.each(fleet, &joined(&1, first.certificate_pem))
+    Enum.each(fleet, &poll/1)
+    Repo.delete_all(Oban.Job)
 
     %{
       scope: scope,
@@ -93,6 +102,7 @@ defmodule Sixnet.Overlay.CARotationTest do
       laptop: laptop,
       server: server,
       nodes: nodes,
+      fleet: fleet,
       first: first
     }
   end
@@ -109,17 +119,34 @@ defmodule Sixnet.Overlay.CARotationTest do
     Repo.delete_all(Oban.Job)
   end
 
-  defp held_revision(node) do
-    Repo.one(from(c in ConfigCursor, where: c.node_id == ^node.id, select: c.revision))
+  # A node's client: the certificates in the pool it verifies the gateway with,
+  # and the revision it has applied. It joins holding what it was handed.
+  defp joined(node, pem), do: Process.put({:client, node.id}, %{pool: pem, revision: nil})
+  defp client(node), do: Process.get({:client, node.id})
+
+  # The certificates the node verifies the gateway with.
+  defp trusted(node), do: client(node).pool
+
+  # What a client says it trusts: the SHA-256 of each certificate in its pool.
+  defp fingerprints(pem) do
+    pem
+    |> ders()
+    |> Enum.map(&Base.encode16(:crypto.hash(:sha256, &1), case: :lower))
+    |> Enum.sort()
+    |> Enum.join(",")
   end
 
-  # One turn of the connector's config loop, and a second if the first brought
-  # a document: the node names what it holds, applies what it is given, and
-  # names that.
+  # One turn of the config loop of a client that takes on what it is given,
+  # and a second if the first brought a document: it names the revision it
+  # holds and the roots in its pool, puts the document's roots in its pool, and
+  # names those.
   defp poll(node) do
-    case Overlay.await_node_config(node, held_revision(node), 0) do
-      {:ok, document} ->
-        :unchanged = Overlay.await_node_config(node, document["revision"], 0)
+    %{pool: pool, revision: revision} = client(node)
+
+    case Overlay.await_node_config(node, revision, 0, fingerprints(pool)) do
+      {:ok, %{"revision" => revision, "gateway" => %{"ca_pem" => pem}} = document} ->
+        Process.put({:client, node.id}, %{pool: pem, revision: revision})
+        :unchanged = Overlay.await_node_config(node, revision, 0, fingerprints(pem))
         document
 
       :unchanged ->
@@ -127,15 +154,43 @@ defmodule Sixnet.Overlay.CARotationTest do
     end
   end
 
-  # The certificates the node is holding: `gateway.ca_pem` of the document at
-  # the revision it last named.
-  defp trusted(node) do
-    Repo.one!(
-      from(r in NodeConfigRevision,
-        where: r.node_id == ^node.id and r.revision == ^held_revision(node),
-        select: fragment("?->'gateway'->>'ca_pem'", r.rendered)
+  # The same turn by a client from before clients said what they trust, in a
+  # mode that keeps the pool it started with: it takes the document, names its
+  # revision from then on, and verifies with what it had.
+  defp poll_keeping_its_pool(node) do
+    %{revision: revision} = held = client(node)
+
+    case Overlay.await_node_config(node, revision, 0) do
+      {:ok, %{"revision" => revision} = document} ->
+        Process.put({:client, node.id}, %{held | revision: revision})
+        :unchanged = Overlay.await_node_config(node, revision, 0)
+        document
+
+      :unchanged ->
+        :unchanged
+    end
+  end
+
+  # Makes a root `minutes` old. Issuance is not moved to a root staged in the
+  # last quarter of an hour, and a test cannot wait that long.
+  defp aged(%{id: id}, minutes), do: aged(id, minutes)
+
+  defp aged(id, minutes) when is_binary(id) do
+    {1, _rows} =
+      Repo.update_all(from(k in CAKey, where: k.id == ^id),
+        set: [inserted_at: DateTime.add(DateTime.utc_now(), -minutes, :minute)]
       )
-    )
+
+    :ok
+  end
+
+  # A staged root every node of the fleet holds, staged long enough ago.
+  defp staged_and_held(ctx) do
+    {:ok, %{root: second}} = CARotation.stage()
+    aged(second, 16)
+    run_queued()
+    Enum.each(ctx.fleet, &poll/1)
+    second
   end
 
   defp newest_revision(node) do
@@ -241,15 +296,21 @@ defmodule Sixnet.Overlay.CARotationTest do
     Map.new(behind, &{&1.node_id, &1.reason})
   end
 
+  defp still_trusting(root) do
+    %{retired: retired} = CARotation.status()
+    %{trusted_by: nodes} = Enum.find(retired, &(&1.root.id == root.id))
+    Map.new(nodes, &{&1.node_id, &1.reason})
+  end
+
   # ── The whole sequence ────────────────────────────────────────────────────
 
   test "a root is replaced, and at every step each node's trust covers the gateway", ctx do
-    %{gateway: gateway, laptop: laptop, server: server, nodes: nodes, first: first} = ctx
+    %{laptop: laptop, server: server, nodes: nodes, fleet: fleet, first: first} = ctx
 
-    # Before: one root, every node holds exactly its certificate, and the
-    # gateway is serving a leaf it signed.
+    # Before: one root, every node verifies with exactly its certificate, and
+    # the gateway is serving a leaf it signed.
     assert states() == [:issuing]
-    assert Enum.all?(nodes, &(trusted(&1) == first.certificate_pem))
+    assert Enum.all?(fleet, &(trusted(&1) == first.certificate_pem))
     served = issue()
     assert served.ca_pem == first.certificate_pem
     assert handshake(served, trusted(laptop)) == :ok
@@ -257,7 +318,7 @@ defmodule Sixnet.Overlay.CARotationTest do
     # ── Stage: a second root is trusted and signs nothing ──
     assert {:ok, %{root: second, queued: 3}} = CARotation.stage()
     assert states() == [:issuing, :staged]
-    assert second.name != hd(CA.roots()).name
+    assert second.name != first.name
     assert queued() == nodes |> Enum.map(& &1.id) |> Enum.sort()
 
     bundle = CA.trust_pem()
@@ -265,33 +326,33 @@ defmodule Sixnet.Overlay.CARotationTest do
     assert bundle == first.certificate_pem <> second.certificate_pem
 
     # Nothing has been rendered, so no node holds it, and issuance will not move.
-    assert {:error, {:not_converged, waiting}} = CARotation.activate()
-    assert Enum.map(waiting, & &1.reason) == [:not_rendered, :not_rendered, :not_rendered]
+    assert {:error, {:not_converged, waiting}} = CARotation.activate(second.fingerprint)
+    assert Enum.map(waiting, & &1.reason) == [:not_rendered, :not_rendered]
     assert states() == [:issuing, :staged]
 
-    # Rendered, and still not held: a document on the shelf is not a document
-    # on a node.
+    # Rendered, and still not held: a document on the shelf is not a root in a
+    # node's pool.
     run_queued()
-    assert {:error, {:not_converged, waiting}} = CARotation.activate()
-    assert Enum.map(waiting, & &1.reason) == [:not_fetched, :not_fetched, :not_fetched]
+    assert {:error, {:not_converged, waiting}} = CARotation.activate(second.fingerprint)
+    assert Enum.map(waiting, & &1.reason) == [:not_installed, :not_installed]
 
-    # The gateway and the laptop poll. The server is switched off.
-    assert %{"gateway" => %{"ca_pem" => ^bundle}} = poll(gateway)
+    # The laptop polls. The server is switched off.
     assert %{"gateway" => %{"ca_pem" => ^bundle}} = poll(laptop)
     assert trusted(laptop) == bundle
     assert trusted(server) == first.certificate_pem
 
-    assert {:error, {:not_converged, [stranded]}} = CARotation.activate()
+    assert {:error, {:not_converged, [stranded]}} = CARotation.activate(second.fingerprint)
     assert stranded.node_id == server.id
-    assert stranded.reason == :not_fetched
-    assert behind(:staged) == %{server.id => :not_fetched}
+    assert stranded.reason == :not_installed
+    assert stranded.reported == [first.fingerprint]
+    assert behind(:staged) == %{server.id => :not_installed}
     assert behind(:issuing) == %{}
 
     # A gateway that restarts or renews now is still given a leaf the first
     # root signed: staging moved nothing. Every node accepts it, whichever
-    # document it holds.
+    # roots it holds.
     during_stage = issue()
-    assert issuer_name(during_stage) == hd(CA.roots()).name
+    assert issuer_name(during_stage) == first.name
     assert during_stage.ca_pem == bundle
     assert handshake(during_stage, trusted(laptop)) == :ok
     assert handshake(during_stage, trusted(server)) == :ok
@@ -300,8 +361,13 @@ defmodule Sixnet.Overlay.CARotationTest do
     assert %{"gateway" => %{"ca_pem" => ^bundle}} = poll(server)
     revisions = Enum.map(nodes, &newest_revision/1)
 
+    # Every node holds it, and it was staged a moment ago: a device may still
+    # be joining with material that carries the first root alone.
+    assert {:error, {:staged_recently, %DateTime{}}} = CARotation.activate(second.fingerprint)
+    aged(second, 16)
+
     assert {:ok, %{issuing: issuing, superseded: superseded, stranded: []}} =
-             CARotation.activate()
+             CARotation.activate(second.fingerprint)
 
     assert issuing.id == second.id
     assert superseded.id == first.id
@@ -314,10 +380,10 @@ defmodule Sixnet.Overlay.CARotationTest do
 
     # The gateway has not restarted. It goes on serving the leaf it had, which
     # the superseded root signed, and every node still accepts it.
-    assert Enum.all?(nodes, &(handshake(during_stage, trusted(&1)) == :ok))
+    assert Enum.all?(fleet, &(handshake(during_stage, trusted(&1)) == :ok))
 
     # The first root cannot be retired while that is the leaf being served.
-    assert CARotation.retire() == {:error, :gateway_not_reissued}
+    assert CARotation.retire(first.fingerprint) == {:error, :gateway_not_reissued}
     assert states() == [:superseded, :issuing]
 
     # The gateway restarts, or reaches two thirds of its leaf's life, and asks.
@@ -325,10 +391,15 @@ defmodule Sixnet.Overlay.CARotationTest do
     assert issuer_name(reissued) == second.name
     assert authority_key_id(reissued) == second.key_id
     assert reissued.ca_pem == bundle
-    assert Enum.all?(nodes, &(handshake(reissued, trusted(&1)) == :ok))
+    assert Enum.all?(fleet, &(handshake(reissued, trusted(&1)) == :ok))
+
+    # And it verifies against the second root alone, which is what an operator
+    # checks before retiring the first.
+    assert handshake(reissued, second.certificate_pem) == :ok
+    assert {:error, _unknown_ca} = handshake(during_stage, second.certificate_pem)
 
     # ── Retire: the first root leaves every document, and its key is gone ──
-    assert {:ok, %{root: retired, queued: 3}} = CARotation.retire()
+    assert {:ok, %{root: retired, queued: 3}} = CARotation.retire(first.fingerprint)
     assert retired.id == first.id
     assert retired.state == :retired
     assert %DateTime{} = retired.retired_at
@@ -344,14 +415,21 @@ defmodule Sixnet.Overlay.CARotationTest do
 
     assert CA.trust_pem() == second.certificate_pem
 
+    # It is not finished: every node still trusts the retired root, and says so.
+    assert still_trusting(first) == %{laptop.id => :reports_it, server.id => :reports_it}
+
     # A node that has not polled since holds both and still reaches the gateway.
     assert trusted(server) == bundle
     assert handshake(reissued, trusted(server)) == :ok
 
     run_queued()
-    Enum.each(nodes, &poll/1)
-    assert Enum.all?(nodes, &(trusted(&1) == second.certificate_pem))
-    assert Enum.all?(nodes, &(handshake(reissued, trusted(&1)) == :ok))
+    poll(laptop)
+    assert still_trusting(first) == %{server.id => :reports_it}
+
+    poll(server)
+    assert still_trusting(first) == %{}
+    assert Enum.all?(fleet, &(trusted(&1) == second.certificate_pem))
+    assert Enum.all?(fleet, &(handshake(reissued, trusted(&1)) == :ok))
 
     # And a leaf the retired root signed is now refused by all of them.
     assert {:error, _unknown_ca} = handshake(during_stage, trusted(laptop))
@@ -365,56 +443,145 @@ defmodule Sixnet.Overlay.CARotationTest do
 
   # ── The gate, and forcing it ──────────────────────────────────────────────
 
-  describe "activate/1" do
+  describe "activate/2" do
     test "forced, moves issuance and names the nodes it left behind", ctx do
       {:ok, %{root: second}} = CARotation.stage()
       run_queued()
-      poll(ctx.gateway)
       poll(ctx.laptop)
 
-      assert {:ok, %{issuing: issuing, stranded: [stranded]}} = CARotation.activate(force: true)
+      assert {:ok, %{issuing: issuing, stranded: [stranded], unredeemed_until: until}} =
+               CARotation.activate(second.fingerprint, force: true)
+
       assert issuing.id == second.id
       assert stranded.node_id == ctx.server.id
+
+      # Staged a moment ago, so material made before it can still be redeemed.
+      assert DateTime.after?(until, DateTime.utc_now())
 
       # The server holds only the first root, and the gateway's next leaf is
       # one it cannot verify: it has to join again.
       leaf = issue()
       assert {:error, _unknown_ca} = handshake(leaf, trusted(ctx.server))
       assert handshake(leaf, trusted(ctx.laptop)) == :ok
-      assert behind(:issuing) == %{ctx.server.id => :not_fetched}
+      assert behind(:issuing) == %{ctx.server.id => :not_installed}
     end
 
-    test "run again, moves issuance back, for as long as neither root is retired", ctx do
+    test "does not count a node that took the document and kept the pool it had", ctx do
       {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
       run_queued()
-      Enum.each(ctx.nodes, &poll/1)
+      poll(ctx.laptop)
 
-      assert {:ok, %{issuing: %{id: id}}} = CARotation.activate()
-      assert id == second.id
-      under_second = issue()
+      # The server's client is from before clients said what they trust. It is
+      # given the document that carries the second root, and names that
+      # revision ever after.
+      bundle = CA.trust_pem()
+      assert %{"gateway" => %{"ca_pem" => ^bundle}} = poll_keeping_its_pool(ctx.server)
+      assert client(ctx.server).revision == newest_revision(ctx.server)
 
-      assert {:ok, %{issuing: back, superseded: set_aside}} = CARotation.activate()
-      assert back.id == ctx.first.id
-      assert set_aside.id == second.id
-      assert states() == [:issuing, :superseded]
+      assert {:error, {:not_converged, [waiting]}} = CARotation.activate(second.fingerprint)
+      assert waiting.node_id == ctx.server.id
+      assert waiting.reason == :not_reported
+      assert states() == [:issuing, :staged]
 
-      # The gateway may be serving a leaf the second root signed, so that root
-      # stays until the first has signed one since issuance came back to it.
-      assert CARotation.retire() == {:error, :gateway_not_reissued}
-      under_first = issue()
-      assert issuer_name(under_first) == back.name
-      assert handshake(under_second, trusted(ctx.laptop)) == :ok
-      assert handshake(under_first, trusted(ctx.laptop)) == :ok
-
-      assert {:ok, %{root: %{id: retired}}} = CARotation.retire()
-      assert retired == second.id
-      assert CA.trust_pem() == ctx.first.certificate_pem
+      # Rightly: it cannot verify a leaf the second root signed.
+      {:ok, _forced} = CARotation.activate(second.fingerprint, force: true)
+      assert {:error, _unknown_ca} = handshake(issue(), trusted(ctx.server))
     end
 
-    test "with one live root there is nothing to move to" do
-      assert CARotation.activate() == {:error, :nothing_to_activate}
-      assert CARotation.activate(force: true) == {:error, :nothing_to_activate}
-      assert CA.activate() == {:error, :nothing_to_activate}
+    test "a revision a node names says nothing, whenever that revision appears", ctx do
+      # The server asks after a revision that does not exist yet.
+      next = newest_revision(ctx.server) + 1
+      assert {:ok, _current} = Overlay.await_node_config(ctx.server, next, 0)
+
+      {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
+      run_queued()
+      poll(ctx.laptop)
+
+      # Now it exists, and carries the second root. The server has not polled.
+      assert newest_revision(ctx.server) == next
+
+      assert {:error, {:not_converged, [waiting]}} = CARotation.activate(second.fingerprint)
+      assert waiting.node_id == ctx.server.id
+      assert states() == [:issuing, :staged]
+    end
+
+    test "a node's word is its last poll's: one that goes quiet has unsaid it", ctx do
+      second = staged_and_held(ctx)
+      assert behind(:staged) == %{}
+
+      # The server is put back on a client that says nothing.
+      :unchanged = Overlay.await_node_config(ctx.server, client(ctx.server).revision, 0)
+
+      assert behind(:staged) == %{ctx.server.id => :not_reported}
+      assert {:error, {:not_converged, [_server]}} = CARotation.activate(second.fingerprint)
+    end
+
+    test "moves to the root it is told to, and to no other", ctx do
+      second = staged_and_held(ctx)
+
+      # The operator's status is stale: the root they copied was abandoned and
+      # another staged in its place, which no node holds yet.
+      {:ok, _abandoned} = CARotation.retire(second.fingerprint)
+      {:ok, %{root: third}} = CARotation.stage()
+
+      assert CARotation.activate(second.fingerprint) == {:error, {:root_is, :retired}}
+
+      assert CARotation.activate(second.fingerprint, force: true) ==
+               {:error, {:root_is, :retired}}
+
+      assert states() == [:issuing, :retired, :staged]
+
+      assert CARotation.activate(ctx.first.fingerprint) == {:error, {:root_is, :issuing}}
+      assert CARotation.activate(String.duplicate("0", 64)) == {:error, :unknown_root}
+      assert {:error, {:not_converged, _fleet}} = CARotation.activate(third.fingerprint)
+      assert states() == [:issuing, :retired, :staged]
+    end
+
+    test "a second run finds it done, and moves nothing back", ctx do
+      second = staged_and_held(ctx)
+
+      assert {:ok, _moved} = CARotation.activate(second.fingerprint)
+      assert CARotation.activate(second.fingerprint) == {:error, {:root_is, :issuing}}
+      assert CARotation.activate(ctx.first.fingerprint) == {:error, {:root_is, :superseded}}
+      assert states() == [:superseded, :issuing]
+    end
+
+    test "takes one option, `force: true`, and refuses whatever else it is given", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+
+      for options <- [
+            [force: "false"],
+            [force: "true"],
+            [force: false],
+            [force: nil],
+            [force: 1],
+            [force: true, also: true],
+            [forced: true],
+            [:force],
+            %{force: true},
+            "force",
+            true
+          ] do
+        assert CARotation.activate(second.fingerprint, options) ==
+                 {:error, {:invalid_options, options}}
+
+        assert CARotation.reverse(ctx.first.fingerprint, options) ==
+                 {:error, {:invalid_options, options}}
+
+        assert_raise RuntimeError, ~r/only option is force: true.*Nothing was changed/s, fn ->
+          Release.ca_activate(second.fingerprint, options)
+        end
+      end
+
+      assert states() == [:issuing, :staged]
+    end
+
+    test "with one live root there is nothing to move to", ctx do
+      assert CARotation.activate(ctx.first.fingerprint) == {:error, {:root_is, :issuing}}
+      assert CARotation.reverse(ctx.first.fingerprint) == {:error, {:root_is, :issuing}}
+      assert CA.activate(ctx.first.fingerprint, :staged) == {:error, {:root_is, :issuing}}
     end
 
     test "refuses a root that is past its expiry, forced or not" do
@@ -424,11 +591,11 @@ defmodule Sixnet.Overlay.CARotationTest do
         set: [not_after: DateTime.add(DateTime.utc_now(), -1, :day)]
       )
 
-      assert CARotation.activate(force: true) == {:error, :expired}
+      assert CARotation.activate(second.fingerprint, force: true) == {:error, :expired}
       assert states() == [:issuing, :staged]
     end
 
-    test "does not count a revoked node, and counts one with no document", ctx do
+    test "counts a node with no document, and not a revoked one or the gateway", ctx do
       {gone, _grant} = user_node_fixture(ctx.scope)
       {:ok, _revoked} = Nodes.revoke(ctx.scope, gone, "gone")
 
@@ -443,14 +610,64 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       render(placeless)
 
-      {:ok, _staged} = CARotation.stage()
-      run_queued()
-      Enum.each(ctx.nodes, &poll/1)
+      second = staged_and_held(ctx)
 
-      assert {:error, {:not_converged, [only]}} = CARotation.activate()
+      # The gateway's node polls as the gateway does, saying nothing: it
+      # reaches this service beside the overlay and verifies with no root.
+      assert %{nodes: 3} = CARotation.status()
+
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
       assert only.node_id == placeless.id
       assert only.reason == :no_document
       assert only.render == :ungranted
+    end
+  end
+
+  describe "reverse/2" do
+    test "moves issuance back, for as long as neither root is retired", ctx do
+      second = staged_and_held(ctx)
+      first = ctx.first
+
+      assert {:ok, %{issuing: %{id: id}}} = CARotation.activate(second.fingerprint)
+      assert id == second.id
+      under_second = issue()
+
+      assert {:ok, %{issuing: back, superseded: set_aside, stranded: []}} =
+               CARotation.reverse(first.fingerprint)
+
+      assert back.id == first.id
+      assert set_aside.id == second.id
+      assert states() == [:issuing, :superseded]
+
+      # The gateway may be serving a leaf the second root signed, so that root
+      # stays until the first has signed one since issuance came back to it.
+      assert CARotation.retire(second.fingerprint) == {:error, :gateway_not_reissued}
+      under_first = issue()
+      assert issuer_name(under_first) == back.name
+      assert handshake(under_second, trusted(ctx.laptop)) == :ok
+      assert handshake(under_first, trusted(ctx.laptop)) == :ok
+
+      assert {:ok, %{root: %{id: retired}}} = CARotation.retire(second.fingerprint)
+      assert retired == second.id
+      assert CA.trust_pem() == first.certificate_pem
+    end
+
+    test "is not how issuance first moves, and asks what activate asks", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+
+      assert CARotation.reverse(second.fingerprint, force: true) == {:error, {:root_is, :staged}}
+      assert states() == [:issuing, :staged]
+
+      {:ok, _forced} = CARotation.activate(second.fingerprint, force: true)
+
+      # A node whose client verifies with the second root alone, and says so.
+      {newcomer, _grant} = user_node_fixture(ctx.scope)
+      render(newcomer)
+      assert {:ok, _document} = Overlay.await_node_config(newcomer, nil, 0, second.fingerprint)
+
+      assert {:error, {:not_converged, [waiting]}} = CARotation.reverse(ctx.first.fingerprint)
+      assert waiting.node_id == newcomer.id
+      assert states() == [:superseded, :issuing]
     end
   end
 
@@ -482,6 +699,14 @@ defmodule Sixnet.Overlay.CARotationTest do
       assert issuer_name(issue()) == first.name
     end
 
+    test "names each root by the SHA-256 of its certificate", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+
+      assert ctx.first.fingerprint == fingerprints(ctx.first.certificate_pem)
+      assert second.fingerprint == fingerprints(second.certificate_pem)
+      assert second.fingerprint =~ ~r/\A[0-9a-f]{64}\z/
+    end
+
     test "nothing it answers carries a key" do
       {:ok, staged} = CARotation.stage()
 
@@ -490,24 +715,42 @@ defmodule Sixnet.Overlay.CARotationTest do
     end
   end
 
-  describe "retire/0" do
+  describe "retire/1" do
     test "before activate, abandons the staged root and leaves trust as it was", ctx do
-      {:ok, %{root: second}} = CARotation.stage()
-      run_queued()
-      Enum.each(ctx.nodes, &poll/1)
+      second = staged_and_held(ctx)
 
-      assert {:ok, %{root: retired, queued: 3}} = CARotation.retire()
+      assert {:ok, %{root: retired, queued: 3}} = CARotation.retire(second.fingerprint)
       assert retired.id == second.id
       assert states() == [:issuing, :retired]
       assert CA.trust_pem() == ctx.first.certificate_pem
 
       run_queued()
-      Enum.each(ctx.nodes, &poll/1)
-      assert Enum.all?(ctx.nodes, &(trusted(&1) == ctx.first.certificate_pem))
+      Enum.each(ctx.fleet, &poll/1)
+      assert Enum.all?(ctx.fleet, &(trusted(&1) == ctx.first.certificate_pem))
+      assert still_trusting(second) == %{}
 
       # And another rotation can begin.
       assert {:ok, _third} = CARotation.stage()
       assert states() == [:issuing, :retired, :staged]
+    end
+
+    test "retires the root it is told to, and never the one that issues", ctx do
+      second = staged_and_held(ctx)
+
+      assert CARotation.retire(ctx.first.fingerprint) == {:error, {:root_is, :issuing}}
+      assert CARotation.retire(String.duplicate("f", 64)) == {:error, :unknown_root}
+      assert queued() == []
+      assert states() == [:issuing, :staged]
+
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      assert CARotation.retire(second.fingerprint) == {:error, {:root_is, :issuing}}
+
+      issue()
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      Repo.delete_all(Oban.Job)
+
+      assert CARotation.retire(ctx.first.fingerprint) == {:error, {:root_is, :retired}}
+      assert queued() == []
     end
 
     test "a root from before `last_issued_at` existed is still the one the gateway serves", ctx do
@@ -515,34 +758,48 @@ defmodule Sixnet.Overlay.CARotationTest do
       # `last_issued_at`. That is not a root that never signed anything.
       assert [%{state: :issuing, last_issued_at: nil}] = CA.roots()
 
-      {:ok, _staged} = CARotation.stage()
-      run_queued()
-      Enum.each(ctx.nodes, &poll/1)
-      {:ok, _moved} = CARotation.activate()
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
 
-      assert CARotation.retire() == {:error, :gateway_not_reissued}
+      assert CARotation.retire(ctx.first.fingerprint) == {:error, :gateway_not_reissued}
       assert states() == [:superseded, :issuing]
     end
 
     test "a root issuance was moved to and straight back from waits for the gateway too", ctx do
-      {:ok, %{root: second}} = CARotation.stage()
-      run_queued()
-      Enum.each(ctx.nodes, &poll/1)
-      {:ok, _moved} = CARotation.activate()
-      {:ok, _back} = CARotation.activate()
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      {:ok, _back} = CARotation.reverse(ctx.first.fingerprint)
 
       # Nothing was asked for in between, but nothing here can know that the
       # gateway did not restart in that moment.
-      assert CARotation.retire() == {:error, :gateway_not_reissued}
+      assert CARotation.retire(second.fingerprint) == {:error, :gateway_not_reissued}
       issue()
-      assert {:ok, %{root: %{id: retired}}} = CARotation.retire()
+      assert {:ok, %{root: %{id: retired}}} = CARotation.retire(second.fingerprint)
       assert retired == second.id
     end
 
-    test "with one live root there is nothing to retire, and the issuing root stays" do
-      assert CARotation.retire() == {:error, :nothing_to_retire}
-      assert queued() == []
-      assert states() == [:issuing]
+    test "shows a node still told to trust the root when its render was lost", ctx do
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      issue()
+
+      # The server's client says nothing, so all there is to go on is what it
+      # was last rendered.
+      :unchanged = Overlay.await_node_config(ctx.server, client(ctx.server).revision, 0)
+
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      Repo.delete_all(Oban.Job)
+
+      assert still_trusting(ctx.first) == %{
+               ctx.laptop.id => :reports_it,
+               ctx.server.id => :rendered_with_it
+             }
+
+      {:ok, %{queued: 3}} = CARotation.rerender()
+      run_queued()
+      poll(ctx.laptop)
+
+      assert still_trusting(ctx.first) == %{}
     end
   end
 
@@ -579,32 +836,35 @@ defmodule Sixnet.Overlay.CARotationTest do
     address = grant_address_string(ctx.gateway_grant)
 
     # What the gateway reads and what a node that has polled holds, taken at
-    # the same moment. `client/cmd/6net-gateway/rotation_test.go` replays
-    # these through the gateway and the connector as they are.
+    # the same moment, with what that node then says it trusts.
+    # `client/cmd/6net-gateway/rotation_test.go` replays these through the
+    # gateway and the connector.
     step = fn name ->
       certificate = answer(address)
-      assert Jason.decode!(certificate)["ca_pem"] == trusted(ctx.laptop)
-      %{step: name, trust: trusted(ctx.laptop), certificate: certificate}
+      trust = trusted(ctx.laptop)
+      assert Jason.decode!(certificate)["ca_pem"] == trust
+      %{step: name, trust: trust, says: fingerprints(trust), certificate: certificate}
     end
 
     one = step.("one root")
 
-    {:ok, _staged} = CARotation.stage()
-    run_queued()
-    Enum.each(ctx.nodes, &poll/1)
+    second = staged_and_held(ctx)
     staged = step.("staged")
 
-    {:ok, _moved} = CARotation.activate()
+    {:ok, _moved} = CARotation.activate(second.fingerprint)
     activated = step.("activated")
 
-    {:ok, _retired} = CARotation.retire()
+    {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
     run_queued()
-    Enum.each(ctx.nodes, &poll/1)
+    Enum.each(ctx.fleet, &poll/1)
     retired = step.("retired")
 
     assert Enum.map([one, staged, activated, retired], &length(ders(&1.trust))) == [1, 2, 2, 1]
     assert staged.trust == activated.trust
     assert one.trust <> retired.trust == staged.trust
+    assert one.says == ctx.first.fingerprint
+    assert retired.says == second.fingerprint
+    assert staged.says == Enum.join(Enum.sort([ctx.first.fingerprint, second.fingerprint]), ",")
 
     # Another installation: a root this one has never had.
     Repo.delete_all(CAKey)
@@ -629,20 +889,19 @@ defmodule Sixnet.Overlay.CARotationTest do
 
   # ── Not a ledger ──────────────────────────────────────────────────────────
 
-  test "a rebuild of every ledger leaves the roots, and what nodes hold, as they were", ctx do
-    {:ok, _staged} = CARotation.stage()
-    run_queued()
-    Enum.each(ctx.nodes, &poll/1)
-    {:ok, _moved} = CARotation.activate()
+  test "a rebuild of every ledger leaves the roots, and what nodes said, as they were", ctx do
+    second = staged_and_held(ctx)
+    {:ok, _moved} = CARotation.activate(second.fingerprint)
     issue()
 
     roots = Repo.all(from(k in "overlay_ca_keys", order_by: k.id, select: map(k, ^raw_columns())))
-    cursors = Repo.all(from(c in ConfigCursor, order_by: c.node_id))
+    reports = Repo.all(from(r in TrustReport, order_by: r.node_id))
+    assert length(reports) == 2
     bundle = CA.trust_pem()
 
     tables = for {_key, _owner, spec} <- Ledger.Registry.all(), do: Ledger.Spec.table(spec)
     refute "overlay_ca_keys" in tables
-    refute "node_config_cursors" in tables
+    refute "node_trust_reports" in tables
 
     organization = network_of(ctx.scope)
 
@@ -653,14 +912,14 @@ defmodule Sixnet.Overlay.CARotationTest do
     assert Repo.all(from(k in "overlay_ca_keys", order_by: k.id, select: map(k, ^raw_columns()))) ==
              roots
 
-    assert Repo.all(from(c in ConfigCursor, order_by: c.node_id)) == cursors
+    assert Repo.all(from(r in TrustReport, order_by: r.node_id)) == reports
     assert CA.trust_pem() == bundle
     assert states() == [:superseded, :issuing]
 
     # And what the rebuild leaves stale is rendered with the same roots.
     Enum.each(ctx.nodes, &render/1)
-    Enum.each(ctx.nodes, &poll/1)
-    assert Enum.all?(ctx.nodes, &(trusted(&1) == bundle))
+    Enum.each(ctx.fleet, &poll/1)
+    assert Enum.all?(ctx.fleet, &(trusted(&1) == bundle))
   end
 
   defp raw_columns do
@@ -672,31 +931,31 @@ defmodule Sixnet.Overlay.CARotationTest do
 
   describe "the operator's commands" do
     test "walk the rotation, and say at each step what a person needs to know", ctx do
+      first = ctx.first
       printed = capture_io(fn -> Release.ca_status() end)
-      [first] = CA.roots()
 
-      assert printed =~ ~s|issuing     "#{first.name}"  key #{first.key_id}|
-      assert printed =~ "active nodes: 3"
-      assert printed =~ ~s|"#{first.name}" (issuing): held by 3 of 3 active nodes|
+      assert printed =~ ~s|issuing     "#{first.name}"  sha256 #{first.fingerprint}|
+      assert printed =~ "active nodes that verify the gateway: 2"
+      assert printed =~ ~s|"#{first.name}" (issuing): held by 2 of 2|
 
       printed = capture_io(fn -> Release.ca_stage() end)
       [_first, second] = CA.roots()
-      assert printed =~ ~s|staged "#{second.name}", key #{second.key_id}|
+      assert printed =~ ~s|staged "#{second.name}", sha256 #{second.fingerprint}|
       assert printed =~ "queued a render of 3 active nodes"
 
       run_queued()
-      poll(ctx.gateway)
       poll(ctx.laptop)
 
       # The status names the node that forcing would strand.
       printed = capture_io(fn -> Release.ca_status() end)
-      assert printed =~ ~s|"#{second.name}" (staged): held by 2 of 3 active nodes|
+      assert printed =~ ~s|"#{second.name}" (staged): held by 1 of 2|
 
       assert printed =~
-               "node #{ctx.server.id} (#{ctx.server.name}) does not hold it: it holds revision " <>
-                 "#{held_revision(ctx.server)}, and revision #{newest_revision(ctx.server)} carries it"
+               "node #{ctx.server.id} (#{ctx.server.name}) does not hold it: it says it trusts " <>
+                 "sha256 #{binary_part(first.fingerprint, 0, 8)}…, and revision " <>
+                 "#{newest_revision(ctx.server)} carries this root"
 
-      assert printed =~ "ca_activate(force: true) would strand these 1"
+      assert printed =~ "with force: true would strand these 1"
       refute printed =~ "node #{ctx.laptop.id}"
 
       # Unforced, it refuses, names the node, and changes nothing.
@@ -705,54 +964,115 @@ defmodule Sixnet.Overlay.CARotationTest do
           assert_raise RuntimeError,
                        ~r/1 active node\(s\) do not hold.*Nothing was changed/s,
                        fn ->
-                         Release.ca_activate()
+                         Release.ca_activate(second.fingerprint)
                        end
         end)
 
       assert refused =~ "node #{ctx.server.id}"
       assert states() == [:issuing, :staged]
 
+      # Held by every node, and staged too recently.
       poll(ctx.server)
-      printed = capture_io(fn -> Release.ca_activate() end)
-      assert printed =~ ~s|"#{second.name}" now issues. "#{first.name}" is still trusted.|
-      assert printed =~ "Restart the gateway"
 
-      assert_raise RuntimeError, ~r/Restart the gateway.*Nothing was changed/s, fn ->
-        Release.ca_retire()
+      assert_raise RuntimeError, ~r/less than fifteen minutes ago.*Nothing was changed/s, fn ->
+        Release.ca_activate(second.fingerprint)
       end
 
-      # The name the status prints is the issuer on the certificate the
-      # gateway is given, which is what the runbook has an operator compare.
-      assert issuer_name(issue()) == second.name
+      aged(second, 16)
 
-      printed = capture_io(fn -> Release.ca_retire() end)
-      assert printed =~ ~s|retired "#{first.name}", key #{first.key_id}; its key is erased|
+      # The fingerprint as `openssl x509 -fingerprint -sha256` prints it.
+      as_openssl =
+        second.fingerprint
+        |> String.upcase()
+        |> String.graphemes()
+        |> Enum.chunk_every(2)
+        |> Enum.map_join(":", &Enum.join/1)
+
+      printed = capture_io(fn -> Release.ca_activate(as_openssl) end)
+      assert printed =~ ~s|"#{second.name}" now issues. "#{first.name}" is still trusted.|
+      assert printed =~ "Restart each gateway"
+
+      assert_raise RuntimeError, ~r/Restart the gateway.*Nothing was changed/s, fn ->
+        Release.ca_retire(first.fingerprint)
+      end
+
+      # The certificate it prints is the one a gateway's leaf verifies against
+      # alone, which is what the runbook has an operator check.
+      assert capture_io(fn -> Release.ca_certificate(second.fingerprint) end) ==
+               second.certificate_pem
+
+      assert handshake(issue(), second.certificate_pem) == :ok
+
+      printed = capture_io(fn -> Release.ca_retire(first.fingerprint) end)
+
+      assert printed =~
+               ~s|retired "#{first.name}", sha256 #{first.fingerprint}; its key is erased|
+
       assert printed =~ "queued a render of 3 active nodes"
 
+      # Not finished until nobody trusts it.
       printed = capture_io(fn -> Release.ca_status() end)
       assert printed =~ ~s|retired     "#{first.name}"|
       assert printed =~ ~s|issuing     "#{second.name}"|
+      assert printed =~ ~s|"#{first.name}" (retired): still trusted by 2|
+      assert printed =~ "node #{ctx.server.id} (#{ctx.server.name}) said it trusts it"
       refute printed =~ "PRIVATE KEY"
+
+      run_queued()
+      Enum.each(ctx.fleet, &poll/1)
+
+      assert capture_io(fn -> Release.ca_status() end) =~ "no node still trusts a retired root"
     end
 
     test "forced, say which nodes were left behind", ctx do
       capture_io(fn -> Release.ca_stage() end)
+      [_first, second] = CA.roots()
       run_queued()
-      poll(ctx.gateway)
 
-      printed = capture_io(fn -> Release.ca_activate(force: true) end)
+      printed = capture_io(fn -> Release.ca_activate(second.fingerprint, force: true) end)
 
       assert printed =~ "Forced past 2 node(s) that do not hold it:"
       assert printed =~ "node #{ctx.laptop.id}"
       assert printed =~ "node #{ctx.server.id}"
+      assert printed =~ "The last such material expires at"
     end
 
-    test "refuse a second stage, and a move or a retirement with one root" do
-      assert_raise RuntimeError, ~r/one live root/, fn -> Release.ca_activate() end
-      assert_raise RuntimeError, ~r/one live root/, fn -> Release.ca_retire() end
+    test "move back only when told which root to move back to", ctx do
+      second = staged_and_held(ctx)
+      capture_io(fn -> Release.ca_activate(second.fingerprint) end)
 
+      assert_raise RuntimeError, ~r/has issued before.*ca_reverse/s, fn ->
+        Release.ca_activate(ctx.first.fingerprint)
+      end
+
+      printed = capture_io(fn -> Release.ca_reverse(ctx.first.fingerprint) end)
+      assert printed =~ ~s|"#{ctx.first.name}" now issues. "#{second.name}" is still trusted.|
+      assert states() == [:issuing, :superseded]
+    end
+
+    test "refuse a root that is not named, or not by a sha256", ctx do
       capture_io(fn -> Release.ca_stage() end)
+
+      for unnamed <- [nil, :staged, "", "staged", binary_part(ctx.first.fingerprint, 0, 8)] do
+        assert_raise RuntimeError, ~r/Name the root by its sha256.*Nothing was changed/s, fn ->
+          Release.ca_activate(unnamed)
+        end
+
+        assert_raise RuntimeError, ~r/Name the root by its sha256.*Nothing was changed/s, fn ->
+          Release.ca_retire(unnamed)
+        end
+      end
+
+      assert_raise RuntimeError, ~r/No root has that sha256/, fn ->
+        Release.ca_activate(String.duplicate("a", 64))
+      end
+
+      assert_raise RuntimeError, ~r/root that issues cannot be retired/, fn ->
+        Release.ca_retire(ctx.first.fingerprint)
+      end
+
       assert_raise RuntimeError, ~r/Two roots are already live/, fn -> Release.ca_stage() end
+      assert states() == [:issuing, :staged]
     end
 
     test "queue a render of every node when asked" do

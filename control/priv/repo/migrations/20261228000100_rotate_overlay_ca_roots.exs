@@ -50,12 +50,13 @@ defmodule Sixnet.Repo.Migrations.RotateOverlayCaRoots do
     WHERE state = 'issuing'
     """
 
-    # The revision each node last said it holds (`Sixnet.Overlay.ConfigCursor`).
-    create table(:node_config_cursors, primary_key: false) do
+    # The roots each node last said it verifies the gateway against
+    # (`Sixnet.Overlay.TrustReport`).
+    create table(:node_trust_reports, primary_key: false) do
       add :node_id, references(:nodes, type: :binary_id, on_delete: :delete_all),
         primary_key: true
 
-      add :revision, :bigint, null: false
+      add :roots, {:array, :string}, null: false
       add :at, :utc_datetime_usec, null: false
     end
   end
@@ -70,7 +71,7 @@ defmodule Sixnet.Repo.Migrations.RotateOverlayCaRoots do
 
       IF live > 1 THEN
         RAISE EXCEPTION
-          'cannot roll back: % certificate authority roots are live, and nodes trust each of them; finish the rotation or abandon it with Sixnet.Release.ca_retire() first',
+          'cannot roll back: % certificate authority roots are live, and nodes trust each of them; finish the rotation or abandon it with Sixnet.Release.ca_retire first',
           live;
       END IF;
     END $$
@@ -80,7 +81,7 @@ defmodule Sixnet.Repo.Migrations.RotateOverlayCaRoots do
     # one and nothing reads one, so only the record that it existed goes.
     execute "DELETE FROM overlay_ca_keys WHERE state = 'retired'"
 
-    drop table(:node_config_cursors)
+    drop table(:node_trust_reports)
 
     execute "DROP INDEX overlay_ca_keys_label_index"
 

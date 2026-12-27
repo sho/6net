@@ -31,9 +31,9 @@ import (
 )
 
 // The control service can replace the root its certificate authority signs
-// with (control/README.md, "Replacing the certificate authority's root"). It
-// does that without a change to this gateway or to the connector, so what is
-// proved here is that the two of them, as they are, carry it:
+// with (control/README.md, "Replacing the certificate authority's root"). What
+// is proved here is what certificates and trust pools do through that, with
+// the gateway and the connector's pool as they are:
 //
 //   - the connector's trust pool (enroll.Gateway) takes a `ca_pem` holding two
 //     certificates and trusts both, and nothing else;
@@ -42,6 +42,11 @@ import (
 //   - a gateway that has not restarted goes on serving the leaf it has, and
 //     one that restarts or renews is given a leaf under the root that issues
 //     by then, and swaps it in on the same listener.
+//
+// **A node here builds its pool afresh from the roots it holds at each step.**
+// Whether a connector that is already running takes a new root into the pool
+// it is using is not shown here, and the control service does not assume it:
+// it counts a node as holding a root only when the node's connector says so.
 //
 // The control service is stood in for twice. `minted` signs with a
 // certificate authority made here, shaped as the control service's is, and
@@ -53,7 +58,9 @@ import (
 //	cd client && SIXNET_CA_ROTATION_FIXTURE=/tmp/rotation.json go test ./cmd/6net-gateway -run TestARootIsReplaced
 //
 // It is not kept in the repository: a leaf lives ninety days and the checks
-// here read the clock, so a kept one would start failing by itself.
+// here read the clock, so a kept one would start failing by itself. CI makes
+// it and replays it on every change to either side
+// (.github/workflows/ca-rotation.yml).
 
 const rotationFixture = "SIXNET_CA_ROTATION_FIXTURE"
 
@@ -75,7 +82,7 @@ type control interface {
 	foreign() []byte
 }
 
-func TestARootIsReplacedWithoutAChangeToTheGatewayOrTheConnector(t *testing.T) {
+func TestARootIsReplaced(t *testing.T) {
 	t.Run("minted", func(t *testing.T) { replaceTheRoot(t, newMinted(t)) })
 
 	t.Run("recorded", func(t *testing.T) {
