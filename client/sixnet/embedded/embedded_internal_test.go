@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -12,8 +13,10 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/rotationtest"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
@@ -71,6 +74,7 @@ func TestStartNodeLifecycleAndUnexpectedEnd(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	base, hop := plaintextHop(t, srv)
 
 	endedCallback := make(chan error, 1)
 	var n *Node
@@ -80,8 +84,8 @@ func TestStartNodeLifecycleAndUnexpectedEnd(t *testing.T) {
 		[]netip.Addr{netip.MustParseAddr(ownAddr)},
 		stored,
 		store,
-		srv.URL,
-		srv.Client(),
+		base,
+		hop,
 		time.Now(),
 		10*time.Millisecond,
 		20*time.Millisecond,
@@ -163,6 +167,7 @@ func TestStartNodeDoesNotInvokeOnEndedWhenStartupFails(t *testing.T) {
 		http.Error(w, `{"error":"node_revoked"}`, http.StatusUnauthorized)
 	}))
 	defer srv.Close()
+	base, hop := plaintextHop(t, srv)
 
 	var called atomic.Bool
 	_, _, err := startNode(
@@ -171,8 +176,8 @@ func TestStartNodeDoesNotInvokeOnEndedWhenStartupFails(t *testing.T) {
 		[]netip.Addr{netip.MustParseAddr(ownAddr)},
 		stored,
 		store,
-		srv.URL,
-		srv.Client(),
+		base,
+		hop,
 		time.Now(),
 		0,
 		0,
@@ -230,10 +235,11 @@ func TestNodeEndsOnceWhenTheHeadNoLongerHoldsIt(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
+	base, hop := plaintextHop(t, srv)
 
 	var calls atomic.Int32
 	called := make(chan error, 2)
-	n, _, err := startNode(ctx, tsNode, addresses, stored, store, srv.URL, srv.Client(), time.Now(),
+	n, _, err := startNode(ctx, tsNode, addresses, stored, store, base, hop, time.Now(),
 		0, 0, 10*time.Second, t.Logf, func(err error) { calls.Add(1); called <- err })
 	if err != nil {
 		t.Fatalf("startNode: %v", err)
@@ -279,5 +285,65 @@ func TestNodeEndsOnceWhenTheHeadNoLongerHoldsIt(t *testing.T) {
 	}
 	if len(n.Ended()) != 0 || calls.Load() != 1 {
 		t.Fatalf("the node ended more than once: %d callbacks", calls.Load())
+	}
+}
+
+// plaintextHop is a hop to a test server that verifies nothing, for the tests
+// that are about something other than what a node trusts.
+func plaintextHop(t *testing.T, srv *httptest.Server) (string, *enroll.Hop) {
+	t.Helper()
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	base, hop, err := enroll.NewHop(netip.MustParseAddrPort("[fd06:6e7:0:1::1]:443"), "", true, dial, netip.Addr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base, hop
+}
+
+// An embedded node is started once and lives as long as the program that
+// embeds it. So it has to take a new root on while it runs: one that kept the
+// roots it started with would lose the gateway when 6net retired them, and
+// nothing short of the program restarting would bring it back.
+func TestARootIsReplacedUnderAnEmbeddedNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	const ownAddr = "fd06:6e7:0:1::a"
+	const gwAddr = "fd06:6e7:0:1::1"
+	tsNode := tsnodetest.GatewayNode(t, ctx, []string{ownAddr}, []string{gwAddr})
+	defer tsNode.Close()
+
+	old, next := rotationtest.NewRoot(t, "old"), rotationtest.NewRoot(t, "next")
+	gateway := rotationtest.NewGateway(t, "["+gwAddr+"]:443",
+		[]tsnode.ConfigGrant{{Org: "acme", OrgID: "org-acme", Address: ownAddr, Label: "phone"}}, old)
+
+	store := &state.Store{Dir: t.TempDir()}
+	stored := state.Node{
+		NodeID: "phone-1", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "iphone",
+		LastRevision: state.NoRevision, GatewayAddr: gwAddr, GatewayPort: 443, CAPEM: old.PEM,
+	}
+	if err := store.SaveNode(stored); err != nil {
+		t.Fatal(err)
+	}
+
+	base, hop, err := enroll.NewHop(gateway.Address, stored.CAPEM, false, gateway.Dial, netip.Addr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, _, err := startNode(ctx, tsNode, []netip.Addr{netip.MustParseAddr(ownAddr)}, stored, store, base, hop,
+		time.Now(), 0, 0, 10*time.Second, t.Logf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	gateway.Walk(t, old, next)
+
+	// What a restart of the program would start from.
+	if held, err := store.LoadNode(); err != nil || held.CAPEM != next.PEM {
+		t.Fatalf("the node's state holds %q (%v), want the new root alone", held.CAPEM, err)
 	}
 }

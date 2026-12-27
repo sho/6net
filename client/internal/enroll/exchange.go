@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -80,28 +80,39 @@ type material struct {
 // https is a plaintext hop wearing a padlock, and the one thing worse than a
 // deployment that knows it is insecure is one that thinks it is not.
 func Gateway(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Config, error) {
+	base, tlsConfig, _, err := Pinned(addr, caPEM, insecure)
+	return base, tlsConfig, err
+}
+
+// Pinned is Gateway, and the name of what it pinned: the roots the returned
+// configuration verifies the gateway with, as a node reports them to 6net
+// (overlayhttp.Hop.Trust). It is "" when there is no configuration.
+//
+// The pool and its name are made together, from the same parsed certificates
+// (overlayhttp.Roots).
+func Pinned(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Config, string, error) {
 	if addr.Addr().IsLoopback() {
 		if version.Connector != "dev" {
-			return "", nil, usage(fmt.Errorf("enroll: a loopback gateway requires a dev connector"))
+			return "", nil, "", usage(fmt.Errorf("enroll: a loopback gateway requires a dev connector"))
 		}
-		return "http://" + addr.String(), nil, nil
+		return "http://" + addr.String(), nil, "", nil
 	}
 
 	if caPEM != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(caPEM)) {
-			return "", nil, usage(fmt.Errorf(
+		pool, trust := overlayhttp.Roots(caPEM)
+		if trust == "" {
+			return "", nil, "", usage(fmt.Errorf(
 				"enroll: the gateway's ca_pem holds no certificate this connector could read",
 			))
 		}
-		return "https://" + addr.String(), &tls.Config{RootCAs: pool}, nil
+		return "https://" + addr.String(), &tls.Config{RootCAs: pool}, trust, nil
 	}
 
 	if insecure {
-		return "http://" + addr.String(), nil, nil
+		return "http://" + addr.String(), nil, "", nil
 	}
 
-	return "", nil, usage(fmt.Errorf(
+	return "", nil, "", usage(fmt.Errorf(
 		"enroll: the gateway at %s has no pinned CA and %s is not set, so there is no way to "+
 			"reach it this connector is willing to use — a first join hands the CA over %s, "+
 			"the way it was handed the enrollment",

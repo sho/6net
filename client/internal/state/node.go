@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/tsnode"
 )
 
@@ -173,6 +174,15 @@ func (s *Store) AdvanceRevision(revision int64) error {
 // actually reaches it is the join environment's to say, because it is the
 // Builder that puts a node in front of a gateway.
 //
+// The roots written down are only ever ones this node could read, and they
+// are never taken away. A document whose roots hold no readable certificate
+// is refused whole and the file keeps what it had; a document that names no
+// roots moves the address and leaves the roots. Both are what the running hop
+// does with the same document (enroll.Hop.Install), and they have to be: a
+// hop that went on verifying with its old roots over a file that had lost
+// them is a node that works until it is restarted, and then has nothing to
+// reach the gateway with but a fresh enrollment.
+//
 // Read-modify-write for the same reason AdvanceRevision is, and a no-op when
 // nothing moved: a document arrives whenever anything in the organization
 // changes and the gateway is the part of it that almost never does.
@@ -180,11 +190,17 @@ func (s *Store) RecordGateway(address string, port int, caPEM string) error {
 	if err := ValidateGateway(address, port); err != nil {
 		return err
 	}
+	if err := ValidateRoots(caPEM); err != nil {
+		return err
+	}
 	node, err := s.LoadNode()
 	if err != nil {
 		return err
 	}
 
+	if caPEM == "" {
+		caPEM = node.CAPEM
+	}
 	if node.GatewayAddr == address && node.GatewayPort == port && node.CAPEM == caPEM {
 		return nil
 	}
@@ -194,6 +210,21 @@ func (s *Store) RecordGateway(address string, port int, caPEM string) error {
 	node.CAPEM = caPEM
 
 	return s.SaveNode(node)
+}
+
+// ValidateRoots checks the roots a config document carries before anything of
+// the document is written down or acted on. No roots at all is a document
+// that says nothing about them, and passes. Roots that hold no certificate
+// this connector could read are refused, by the same reader a hop builds its
+// pool with.
+func ValidateRoots(caPEM string) error {
+	if caPEM == "" {
+		return nil
+	}
+	if _, trust := overlayhttp.Roots(caPEM); trust == "" {
+		return fmt.Errorf("config: the gateway's ca_pem holds no certificate this connector could read")
+	}
+	return nil
 }
 
 // ValidateGateway checks configuration before either persisting it or adopting

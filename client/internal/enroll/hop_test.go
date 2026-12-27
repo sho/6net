@@ -97,7 +97,7 @@ func TestMothershipResolvesTheHop(t *testing.T) {
 				t.Errorf("base = %q, want %q", base, c.wantBase)
 			}
 
-			transport, peer := unwrap(t, client)
+			transport, peer := unwrap(t, client.Client())
 			if peer != c.wantPeer {
 				t.Errorf("peer header = %q, want %q", peer, c.wantPeer)
 			}

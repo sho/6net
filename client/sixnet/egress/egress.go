@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"strconv"
@@ -75,6 +74,14 @@ func validateLoopbackListenAddr(addr string) (string, error) {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 }
 
+// The two things a mode has before it has a config loop: the overlay, and the
+// way to 6net over it. They are variables so that a test can run the whole of
+// a mode over an overlay and a gateway of its own; nothing else assigns them.
+var (
+	joinOverlay = enroll.Join
+	reach       = resolveIdentity
+)
+
 // RelayOptions configures a standalone egress relay session.
 type RelayOptions struct {
 	// Env is the join environment. When zero, RunRelay reads OVERLAY_*
@@ -120,7 +127,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	}
 
 	store := &state.Store{Dir: env.StateDir}
-	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
+	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
@@ -135,7 +142,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	runCtx, cancel := node.UntilRevoked(ctx)
 	defer cancel()
 
-	stored, base, client, err := resolveIdentity(runCtx, env, store, node, addresses)
+	stored, base, client, err := reach(runCtx, env, store, node, addresses)
 	if err != nil {
 		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
 			return revoked
@@ -296,7 +303,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	}
 
 	store := &state.Store{Dir: env.StateDir}
-	node, addresses, err := enroll.Join(ctx, env, opts.LibraryLog)
+	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
@@ -311,7 +318,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	runCtx, cancel := node.UntilRevoked(ctx)
 	defer cancel()
 
-	stored, base, client, err := resolveIdentity(runCtx, env, store, node, addresses)
+	stored, base, client, err := reach(runCtx, env, store, node, addresses)
 	if err != nil {
 		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
 			return revoked
@@ -368,7 +375,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 
 	started := false
 	err = configs.Run(runCtx, func(document *config.Document) error {
-		if _, err := document.AdoptGrants(node); err != nil {
+		if err := document.Adopt(node, store); err != nil {
 			if sites != nil {
 				configs.OnUnchanged = nil
 				sites.Stop()
@@ -436,7 +443,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	return err
 }
 
-func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, node *tsnode.Node, addresses []netip.Addr) (state.Node, string, *http.Client, error) {
+func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, node *tsnode.Node, addresses []netip.Addr) (state.Node, string, *enroll.Hop, error) {
 	stored, err := store.LoadNode()
 	enrolled := err == nil
 	if err != nil && !state.IsNotEnrolled(err) {
@@ -451,7 +458,7 @@ func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, no
 		return stored, base, client, nil
 	}
 
-	stored, err = enroll.Exchange(ctx, client, base, env, store)
+	stored, err = enroll.Exchange(ctx, client.Client(), base, env, store)
 	if err != nil {
 		client.CloseIdleConnections()
 		return state.Node{}, "", nil, err
