@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -46,6 +47,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/tsnode"
 )
 
@@ -153,8 +155,10 @@ func Says(roots ...*Root) string {
 
 // Poll is one request a node made for its config document.
 type Poll struct {
-	// Since and Trust are what the node sent.
-	Since, Trust string
+	// Since, Trust and From are what the node sent: the revision it holds,
+	// the roots it verifies with, and the revision it says those roots are
+	// from (`trust_from`), each "" when it sent none.
+	Since, Trust, From string
 	// Shown is the name of the root whose certificate the gateway showed on
 	// the connection this request came over.
 	Shown string
@@ -164,7 +168,7 @@ type Poll struct {
 }
 
 func (p Poll) String() string {
-	return fmt.Sprintf("{since %q, trust %s, shown %s, answered %d}", p.Since, short(p.Trust), short(p.Shown), p.Answered)
+	return fmt.Sprintf("{since %q, trust %s from %q, shown %s, answered %d}", p.Since, short(p.Trust), p.From, short(p.Shown), p.Answered)
 }
 
 // short keeps a failure readable: eight characters of each name.
@@ -198,6 +202,7 @@ type Gateway struct {
 	mu       sync.Mutex
 	revision int64
 	caPEM    string
+	carried  map[int64]string // a revision → the roots its document carried
 	rendered chan struct{}
 	polls    []Poll
 	shownTo  map[string]string // a connection's remote address → the root shown on it
@@ -229,6 +234,7 @@ func NewGateway(t testing.TB, address string, grants []tsnode.ConfigGrant, root 
 		listener: listener,
 		revision: 1,
 		caPEM:    root.PEM,
+		carried:  map[int64]string{1: root.PEM},
 		rendered: make(chan struct{}),
 		shownTo:  map[string]string{},
 	}
@@ -298,6 +304,7 @@ func (g *Gateway) RenderPEM(caPEM string) int64 {
 
 	g.revision++
 	g.caPEM = caPEM
+	g.carried[g.revision] = caPEM
 	close(g.rendered)
 	g.rendered = make(chan struct{})
 	return g.revision
@@ -327,7 +334,10 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	poll := Poll{Since: r.URL.Query().Get("since"), Trust: r.URL.Query().Get("trust"), Shown: shownRoot}
+	poll := Poll{
+		Since: r.URL.Query().Get("since"), Trust: r.URL.Query().Get("trust"),
+		From: r.URL.Query().Get("trust_from"), Shown: shownRoot,
+	}
 
 	g.mu.Lock()
 	// Before the poll is held, because this is the moment 6net learns what
@@ -395,7 +405,7 @@ func (g *Gateway) Walk(t testing.TB, old, next *Root) {
 	g.mu.Unlock()
 	g.await(t, "to hold the first document and name the root it enrolled with", func(polls []Poll) bool {
 		last := polls[len(polls)-1]
-		return last.Since == first && last.Trust == Says(old)
+		return last.Since == first && last.Trust == Says(old) && last.From == first
 	})
 
 	// 2. Staged. 6net may move issuance the moment the last node names the
@@ -414,7 +424,8 @@ func (g *Gateway) Walk(t testing.TB, old, next *Root) {
 	staged := g.Render(old, next)
 	g.await(t, "to name both roots once it held the document that carries both", func(polls []Poll) bool {
 		last := polls[len(polls)-1]
-		return last.Since == strconv.FormatInt(staged, 10) && last.Trust == Says(old, next)
+		return last.Since == strconv.FormatInt(staged, 10) && last.Trust == Says(old, next) &&
+			last.From == last.Since
 	})
 	for _, poll := range g.Polls() {
 		if strings.Contains(poll.Trust, next.Name) && poll.Since != strconv.FormatInt(staged, 10) {
@@ -432,6 +443,13 @@ func (g *Gateway) Walk(t testing.TB, old, next *Root) {
 		last := polls[len(polls)-1]
 		return last.Since == strconv.FormatInt(moved, 10) && last.Shown == next.Name
 	})
+	// That document carries the roots the node already had, and the node's
+	// word has to move to it all the same: 6net believes a root is dropped
+	// only on a word about a document from after it was taken out.
+	g.await(t, "to say its roots are from the newest document, which carries the same ones", func(polls []Poll) bool {
+		last := polls[len(polls)-1]
+		return last.From == strconv.FormatInt(moved, 10) && last.Trust == Says(old, next)
+	})
 	if refused := g.Refused(); refused != 0 {
 		t.Fatalf("the node named the new root and then refused its certificate %d time(s):\n%s", refused, g.told())
 	}
@@ -440,7 +458,8 @@ func (g *Gateway) Walk(t testing.TB, old, next *Root) {
 	retired := g.Render(next)
 	g.await(t, "to name the new root alone once the old one was retired", func(polls []Poll) bool {
 		last := polls[len(polls)-1]
-		return last.Since == strconv.FormatInt(retired, 10) && last.Trust == Says(next)
+		return last.Since == strconv.FormatInt(retired, 10) && last.Trust == Says(next) &&
+			last.From == last.Since
 	})
 
 	// 5. And the old root is gone from what it verifies with, not only from
@@ -469,8 +488,51 @@ func (g *Gateway) Walk(t testing.TB, old, next *Root) {
 	g.Show(t, next)
 	g.await(t, "to come back once the gateway showed the new root's certificate again", func(polls []Poll) bool {
 		last := polls[len(polls)-1]
-		return last.Since == strconv.FormatInt(after, 10) && last.Shown == next.Name && last.Trust == Says(next)
+		return last.Since == strconv.FormatInt(after, 10) && last.Shown == next.Name && last.Trust == Says(next) &&
+			last.From == last.Since
 	})
+
+	g.Spoken(t)
+}
+
+// Spoken fails t unless everything the node said, it said of a document it
+// could have had the roots from.
+//
+// 6net takes what a node says it trusts as being about the document the node
+// names with it, and about no other. So a node must name only a document it
+// had been sent before it spoke, and the roots it names must be the ones that
+// document carried. A node that names roots and no document is one that has
+// not installed any yet: that is its first poll and no later one.
+func (g *Gateway) Spoken(t testing.TB) {
+	t.Helper()
+
+	g.mu.Lock()
+	carried := maps.Clone(g.carried)
+	g.mu.Unlock()
+
+	sent := map[string]bool{}
+	for _, poll := range g.Polls() {
+		switch {
+		case poll.Trust == "" && poll.From != "":
+			t.Fatalf("the node named a document and no roots in %v:\n%s", poll, g.told())
+		case poll.Trust == "":
+		case poll.From == "":
+			if len(sent) != 0 {
+				t.Fatalf("the node named roots and not the document they are from in %v, after it had been sent one:\n%s", poll, g.told())
+			}
+		default:
+			revision, err := strconv.ParseInt(poll.From, 10, 64)
+			if err != nil || !sent[poll.From] {
+				t.Fatalf("the node said its roots are from a document it had not been sent in %v:\n%s", poll, g.told())
+			}
+			if _, names := overlayhttp.Roots(carried[revision]); names != poll.Trust {
+				t.Fatalf("the node said its roots are from revision %d, which carried %s, in %v:\n%s", revision, short(names), poll, g.told())
+			}
+		}
+		if poll.Answered != 0 {
+			sent[strconv.FormatInt(poll.Answered, 10)] = true
+		}
+	}
 }
 
 func (g *Gateway) await(t testing.TB, what string, ok func([]Poll) bool) {
