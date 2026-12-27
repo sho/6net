@@ -37,6 +37,8 @@ func Default(log func(format string, args ...any)) Deps {
 		},
 
 		Exchange: func(ctx context.Context, env enroll.Env, store *state.Store, session Session) (state.Node, error) {
+			ctx = enroll.WithLog(ctx, logf)
+
 			// state.Node{} rather than the identity: there is none yet, so the
 			// CA this first exchange pins is the one the enrollment carried.
 			base, client, err := enroll.Mothership(env, state.Node{}, session.Node, session.Addresses)

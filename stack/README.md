@@ -14,9 +14,10 @@ It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about six.
 
 It prints one line for each check as it goes, and at the end one line for each
-scenario: `PASS`, `FAIL`, or `XFAIL` for one that is
-[expected to fail](#what-it-found), then a `SEEN` line for anything it met
-that is wrong but fails no scenario. It exits 0 only if nothing failed.
+scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
+[`scenarios.sh`](scenarios.sh) as expected to fail (none is now), then a
+`SEEN` line for anything it met that is [wrong](#what-it-found) but fails no
+scenario. It exits 0 only if nothing failed.
 
 ## What is in the stack
 
@@ -48,7 +49,7 @@ to another, and on the control plane's own view only where that is the point.
 | c | A revoked device. Its daemon stops by itself with exit code 3, and started again it is refused and stops again. Then the `6net` command itself is joined and revoked, and stops the same way. What `6net status` says afterwards is checked: see [what it found](#what-it-found) |
 | d | An organisation with an [access policy](../docs/policy.md). With no service and no path, the rule's port answers, another port does not, and the destination cannot open a connection back. The device's World is version 2 while the policy is there. Clearing the policy closes the port |
 | e | A pair forced through the relay. Both are started with `TS_DEBUG_ALWAYS_USE_DERP=1`, which stops the engine sending to a peer's own endpoint. The request is answered, and each reports its path to the other as the relay |
-| f | An organisation made straight after another: a device joins it at its first attempt. It does not. See [what it found](#what-it-found) |
+| f | Organisations made one straight after another. A device joins each of the first two within seconds of being enrolled. Then organisations are made until the gateway says it is making one wait for its certificate: a device enrolled into that one waits for it, and joins without its daemon stopping. This scenario runs first |
 
 Without the relay two devices on one machine still connect, directly: scenario
 a reports its path as `direct`. The relay is there because a relayed path is
@@ -142,32 +143,6 @@ are behind secrets made for the run. The ports are nine in a row between 20000
 and 29000, chosen where nothing is listening.
 
 ## What it found
-
-**A new organisation cannot be joined for up to a minute.** The gateway is
-given an address in an organisation with its first enrolment, and answers on
-it within a second. Its certificate names the new address only after its next
-fetch. It looks for a new address every five seconds, and fetches at most once
-a minute (`checkEvery` and `renewFloor` in `client/internal/gateway/certs.go`),
-so an organisation made within a minute of another waits out the rest of that
-minute. A device that joins before then fails its exchange, and its daemon
-stops with exit code 1:
-
-    6net: enroll: exchanging at https://[fd06:6e7:0:1:8::1]:443/overlay/enroll/exchange: ...
-    tls: failed to verify certificate: x509: certificate is valid for fd06:6e7:0:1::1, ..., not fd06:6e7:0:1:8::1
-
-The enrolment is not spent by that, and the same daemon started again after
-the fetch joins. Scenario f joins a device to a new organisation, which says
-the gateway has just fetched, then makes a second organisation and joins a
-device to it. That device joins only when started again, about a minute
-later. The scenario is marked as known in [`scenarios.sh`](scenarios.sh)
-(`known_f`), so it is reported as `XFAIL` while it fails, and fails the run
-when it passes, which is when to remove the mark.
-
-Every scenario's devices are started again in the same way, as a supervisor
-would, and each time it is said in the output. It is the one failure the
-scenarios retry. The other scenarios' organisations are all made before the
-first of them runs, so that they wait for one fetch between them and not one
-each.
 
 **A revoked device can go on saying `live`.** A device learns it was revoked
 from the head, or from the control plane's config channel answering

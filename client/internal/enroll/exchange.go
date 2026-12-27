@@ -143,14 +143,27 @@ func Client(dial func(context.Context, string, string) (net.Conn, error), tlsCon
 
 // Exchange trades the nonce for this node's two secrets and writes them down.
 //
-// It is one attempt. Retrying is the caller's, and it is safe: the mothership
-// is idempotent on (enrollment_id, node_id, nonce) for one hour, which is
-// exactly how long the material it hands back lives. Past that hour a retry is
-// a 410 and the node must enrol again.
+// It is one attempt, with one exception: a gateway whose certificate does not
+// name this organization's address yet is waited for (AwaitNamed), because a
+// device may be enrolled into an organization seconds after it is made. Any
+// other retrying is the caller's, and it is safe: the mothership is
+// idempotent on (enrollment_id, node_id, nonce) for one hour, which is exactly
+// how long the material it hands back lives. Past that hour a retry is a 410
+// and the node must enrol again.
 //
 // httpClient is the overlay-dialling client from Client; a nil one is a plain
 // client, which is what the tests and the loopback dev recipe use.
 func Exchange(ctx context.Context, httpClient *http.Client, base string, env Env, store *state.Store) (state.Node, error) {
+	var node state.Node
+	err := AwaitNamed(ctx, httpClient, func() (err error) {
+		node, err = exchange(ctx, httpClient, base, env, store)
+		return err
+	})
+
+	return node, err
+}
+
+func exchange(ctx context.Context, httpClient *http.Client, base string, env Env, store *state.Store) (state.Node, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: exchangeTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
