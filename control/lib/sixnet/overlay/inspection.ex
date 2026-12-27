@@ -83,7 +83,7 @@ defmodule Sixnet.Overlay.Inspection do
     presences = presences_by_node(node_ids)
     services = services_by_node(org.id, node_ids)
     owners = owners_by_node(Enum.map(grants, & &1.node))
-    claimed = NodeClaims.claimed_in(node_ids, org.id)
+    claimed = NodeClaims.claims_in(node_ids, org.id)
 
     grants
     |> Enum.map(&machine_entry(&1, presences, services, owners, claimed))
@@ -297,7 +297,10 @@ defmodule Sixnet.Overlay.Inspection do
       owner: Map.fetch!(owners, node.id),
       # When the network's tenant came to have it, which for a device another
       # tenant enrolled is later than the time in its id.
-      registered_at: Map.get(claimed, node.id),
+      registered_at: get_in(claimed, [node.id, :at]),
+      # The enrollment that made that claim: what names this claim, and what
+      # the tenant takes back to end it and no later one.
+      enrollment_id: get_in(claimed, [node.id, :enrollment_id]),
       address: Render.address(grant),
       dns_label: grant.dns_label,
       tags: grant.tags || [],
