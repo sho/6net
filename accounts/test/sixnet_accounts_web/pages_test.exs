@@ -96,7 +96,9 @@ defmodule SixnetAccountsWeb.PagesTest do
       assert conn |> get("/readyz") |> json_response(200) == %{
                "status" => "ok",
                "oldest_removal_seconds" => nil,
-               "stopped_lanes" => 0
+               "stopped_lanes" => 0,
+               "unconfirmed_device_expiries" => 0,
+               "lapsed_unconfirmed_device_expiries" => 0
              }
 
       capture_log(fn -> State.pause("a private reason") end)

@@ -159,3 +159,31 @@ func TestForwardableIsReadOnlyWhereTheServerWroteIt(t *testing.T) {
 		t.Fatalf("an unmarked service encodes as %s, want no forwardable key", encoded)
 	}
 }
+
+// The two keys a lapsing sign-in adds are read where they are, and a document
+// without them reads as it always has.
+func TestDocumentReadsASignInsExpiry(t *testing.T) {
+	var with Document
+	if err := json.Unmarshal([]byte(`{"renderer_version":1,"revision":7,
+		"grants":[{"org":"acme","address":"fd06:6e7:0:1::a","label":"n1","expires_at":"2027-06-26T10:00:00.000000Z"}],
+		"lapsed":[{"org":"widgets","org_id":"o2","expired_at":"2026-12-28T10:00:00.000000Z"}]}`), &with); err != nil {
+		t.Fatal(err)
+	}
+	if got := with.Grants[0].ExpiresAt; got != "2027-06-26T10:00:00.000000Z" {
+		t.Fatalf("ExpiresAt = %q", got)
+	}
+	if len(with.Lapsed) != 1 || with.Lapsed[0] != (Lapsed{OrgID: "o2", Org: "widgets", ExpiredAt: "2026-12-28T10:00:00.000000Z"}) {
+		t.Fatalf("Lapsed = %+v", with.Lapsed)
+	}
+	if _, err := tsnode.ParseGrants(with.Grants); err != nil {
+		t.Fatalf("a grant with an expiry did not parse: %v", err)
+	}
+
+	var without Document
+	if err := json.Unmarshal([]byte(`{"renderer_version":1,"grants":[{"org":"acme","address":"fd06:6e7:0:1::a","label":"n1"}]}`), &without); err != nil {
+		t.Fatal(err)
+	}
+	if without.Grants[0].ExpiresAt != "" || without.Lapsed != nil {
+		t.Fatalf("a document with no expiry read one: %+v", without)
+	}
+}

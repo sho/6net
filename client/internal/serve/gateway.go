@@ -198,7 +198,7 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 	current := g.current.Load().gateway
 	currentAddr := netip.MustParseAddr(current.Address)
 	var retry, refused error
-	if config.OrganizationClosed(cause) {
+	if config.OrganizationClosed(cause) || config.ClaimExpired(cause) {
 		retry = cause
 	}
 	for _, addr := range candidates {

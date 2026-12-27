@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,9 @@ import (
 // answer to testcontrol over a session of its own.
 type Head struct {
 	URL string
+
+	control   *testcontrol.Server
+	noAddress atomic.Bool
 
 	mu      sync.Mutex
 	answer  http.HandlerFunc
@@ -71,7 +75,7 @@ func NewHead(t *testing.T) *Head {
 	control.HTTPTestServer = httptest.NewServer(control)
 	t.Cleanup(control.HTTPTestServer.Close)
 
-	h := &Head{polls: make(chan struct{}, 1024)}
+	h := &Head{control: control, polls: make(chan struct{}, 1024)}
 	h.changed, h.change = context.WithCancel(context.Background())
 	private := key.NewMachine()
 	pass := passTo(t, control.HTTPTestServer.URL)
@@ -80,6 +84,9 @@ func NewHead(t *testing.T) *Head {
 		if r.URL.Path != "/machine/map" {
 			pass.ServeHTTP(w, r)
 			return
+		}
+		if h.noAddress.Load() {
+			h.queueNoAddress()
 		}
 		h.mu.Lock()
 		answer, changed := h.answer, h.changed
@@ -161,6 +168,25 @@ func (h *Head) Answer(fn http.HandlerFunc) {
 	h.answer = fn
 	h.change()
 	h.changed, h.change = context.WithCancel(context.Background())
+}
+
+// NoAddress makes every netmap the head sends its node from now on give the
+// node no address, which is what the real head sends a node that is in no
+// organization. The node is still the head's, and its poll is answered.
+func (h *Head) NoAddress() { h.noAddress.Store(true) }
+
+// queueNoAddress has testcontrol make the netmap it would send and sends it
+// without the addresses. Once it has been given a netmap to send, testcontrol
+// sends that node no other of its own, so none with an address follows.
+func (h *Head) queueNoAddress() {
+	for _, node := range h.control.AllNodes() {
+		netmap, err := h.control.MapResponse(&tailcfg.MapRequest{NodeKey: node.Key})
+		if err != nil || netmap == nil {
+			continue
+		}
+		netmap.Node.Addresses, netmap.Node.AllowedIPs = nil, nil
+		h.control.AddRawMapResponse(node.Key, netmap)
+	}
 }
 
 // Fails makes the head answer every poll with fn until the node has polled

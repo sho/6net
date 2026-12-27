@@ -94,6 +94,10 @@ type Status struct {
 	Organizations []OrgStatus     `json:"organizations,omitempty"`
 	Services      []ServiceStatus `json:"services,omitempty"`
 
+	// SignInExpired is the organizations the document says a lapsed sign-in
+	// has taken this node out of. They are not in Organizations.
+	SignInExpired []ExpiredSignIn `json:"sign_in_expired,omitempty"`
+
 	// Egress is the relay this node's organization selected, and nil where it
 	// selected none. A node with no egress does not fall back to anything, so
 	// the absence is a fact worth keeping distinct from a zero one.
@@ -148,6 +152,38 @@ type OrgStatus struct {
 	// Name is this node's 6net name in the organization, <label>.<org>.<base>
 	// with no trailing dot, and empty where the daemon could not tell the base.
 	Name string `json:"name,omitempty"`
+
+	// SignInExpiresAt is when the sign-in that holds this grant lapses, and
+	// zero where it never does. Once it passes the daemon is sent no further
+	// document from this organization, so a reader compares it with the clock.
+	SignInExpiresAt time.Time `json:"sign_in_expires_at,omitzero"`
+}
+
+// ExpiredSignIn is one organization this node's sign-in has lapsed in, and
+// since when.
+type ExpiredSignIn struct {
+	Org   string    `json:"org"`
+	Since time.Time `json:"since"`
+}
+
+// ExpiredSignIns is every organization the sign-in has lapsed in at now, each
+// once: those whose expiry has passed, then those the document listed.
+func (s Status) ExpiredSignIns(now time.Time) []ExpiredSignIn {
+	var expired []ExpiredSignIn
+	seen := map[string]bool{}
+	for _, org := range s.Organizations {
+		if at := org.SignInExpiresAt; !at.IsZero() && !now.Before(at) && !seen[org.Org] {
+			seen[org.Org] = true
+			expired = append(expired, ExpiredSignIn{Org: org.Org, Since: at})
+		}
+	}
+	for _, lapsed := range s.SignInExpired {
+		if !seen[lapsed.Org] {
+			seen[lapsed.Org] = true
+			expired = append(expired, lapsed)
+		}
+	}
+	return expired
 }
 
 // ServiceStatus is one listener the mothership has recorded for this node.

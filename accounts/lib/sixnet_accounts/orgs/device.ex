@@ -19,6 +19,10 @@ defmodule SixnetAccounts.Orgs.Device do
   the control API did not say which enrolment made it. The device is still
   there. It is cleared when a removal of the claim is written, and a new claim
   on the node starts without it.
+
+  `sign_in_expires_at` is when its sign-in lapses, `sign_in_expiry_send` that
+  the control API has yet to be told, and `sign_in_expiry_call` how many of
+  its answers have not confirmed it (`SixnetAccounts.Cli.DeviceExpiry`).
   """
 
   use SixnetAccounts.Schema
@@ -33,6 +37,9 @@ defmodule SixnetAccounts.Orgs.Device do
     field :first_seen_at, :utc_datetime_usec
     field :removed_at, :utc_datetime_usec
     field :removal_refused_at, :utc_datetime_usec
+    field :sign_in_expires_at, :utc_datetime_usec
+    field :sign_in_expiry_send, Ecto.Enum, values: [:set, :extend]
+    field :sign_in_expiry_call, :integer, default: 0
 
     timestamps()
   end
