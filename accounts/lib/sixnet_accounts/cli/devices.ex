@@ -45,6 +45,7 @@ defmodule SixnetAccounts.Cli.Devices do
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Cli.Tokens
@@ -67,6 +68,8 @@ defmodule SixnetAccounts.Cli.Devices do
           node_id: Ecto.UUID.t(),
           name: String.t() | nil,
           first_seen_at: DateTime.t(),
+          sign_in_expires_at: DateTime.t() | nil,
+          expired: boolean(),
           removing: boolean(),
           needs_attention: boolean(),
           last_seen_at: String.t() | nil,
@@ -80,6 +83,8 @@ defmodule SixnetAccounts.Cli.Devices do
   The account's devices, the first seen first, each with its address in each
   organisation, and, as the control API has them now, when it last saw each
   and the ports each shares. `live: false` leaves out the calls that ask.
+  `sign_in_expires_at` is when its sign-in lapses, and `expired` whether it
+  has (`SixnetAccounts.Cli.DeviceExpiry`).
 
   `needs_attention` is a device that was to be removed and could not be
   (`SixnetAccounts.Orgs.Device`): it is still on 6net, and an operator has
@@ -120,6 +125,8 @@ defmodule SixnetAccounts.Cli.Devices do
         do: live(account, ids),
         else: {%{}, %{}}
 
+    now = DateTime.utc_now()
+
     for device <- devices do
       removing = removing?(removing, device)
 
@@ -127,6 +134,8 @@ defmodule SixnetAccounts.Cli.Devices do
         node_id: device.node_id,
         name: device.name,
         first_seen_at: device.first_seen_at,
+        sign_in_expires_at: device.sign_in_expires_at,
+        expired: DeviceExpiry.lapsed?(device.sign_in_expires_at, now),
         removing: removing,
         needs_attention: not removing and not is_nil(device.removal_refused_at),
         last_seen_at: seen[device.node_id],
@@ -411,6 +420,13 @@ defmodule SixnetAccounts.Cli.Devices do
   @doc """
   Removes the token's own device, and ends the token: `6net logout`. A token
   bound to no device is only ended.
+
+  The device's row is read under a lock, taken after the account's row and
+  its personal organisation's, and it is removed, its shares withdrawn and
+  its other tokens ended only if this account is its owner. A
+  token still bound to a node that is another account's now lets go of what
+  this account has on it, which is nothing unless the control API says
+  otherwise, and ends itself.
   """
   @spec remove_own(Account.t(), CliToken.t()) ::
           {:ok, Ecto.UUID.t() | nil} | {:error, :token_ended | :account_closed}
@@ -423,15 +439,20 @@ defmodule SixnetAccounts.Cli.Devices do
             Tokens.end_token(token, DateTime.utc_now())
             {:ok, nil}
 
-          # Only the account's own row. The node may be another account's by
-          # now, and that row says nothing of what this account had.
           node_id ->
-            device =
-              Repo.one(
-                from(d in Device, where: d.node_id == ^node_id and d.account_id == ^account_id)
-              ) || %Device{node_id: node_id, account_id: account_id}
+            # The organisation before the device's row, as a lane's worker
+            # and the events reader take them. The removal is written in
+            # this organisation's lane whoever the row's owner turns out
+            # to be.
+            Orgs.lock(Orgs.personal(account).id)
 
-            revoke(account, device)
+            case Repo.one(from(d in Device, where: d.node_id == ^node_id, lock: "FOR UPDATE")) do
+              %Device{account_id: owner} when owner != account_id ->
+                let_go(account, token, node_id)
+
+              device ->
+                revoke(account, device || %Device{node_id: node_id, account_id: account_id})
+            end
         end
       end
     end)
@@ -445,6 +466,22 @@ defmodule SixnetAccounts.Cli.Devices do
       %Account{state: :active} = account -> {:ok, account}
       _closing -> {:error, :account_closed}
     end
+  end
+
+  # For a binding left from before the node was another account's. The
+  # removal is of this account's claim and names nothing of the owner's: the
+  # control API finds no such claim, unless the node has come back to this
+  # account since the row was written. The row, the shares on the node and
+  # any other token bound to it are the owner's, and are left.
+  defp let_go(account, token, node_id) do
+    personal = Orgs.personal(account)
+    mine = %Device{node_id: node_id, account_id: account.id}
+
+    if not Commands.removing_device?(personal, mine),
+      do: Commands.remove_device(personal, mine, Commands.actor(account))
+
+    Tokens.end_token(token, DateTime.utc_now())
+    {:ok, personal.id}
   end
 
   defp revoke(account, device) do

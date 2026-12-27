@@ -32,6 +32,11 @@ defmodule SixnetAccounts.Control.Events do
   it by the time the control API says it was made, never by the time in the
   node's id, which is when it first joined anything.
 
+  A new claim is given the expiry of its sign-in that the control API says
+  the claim has, or the full period from now, to be sent, if it says it has
+  none (`SixnetAccounts.Cli.DeviceExpiry`). What the row said before was
+  another claim's.
+
   A row written before claims were named is taken for the claim listed while
   it is live. One that is marked removed cannot be told from a listing read
   a moment before the removal, so the node is read again: there now, it has
@@ -103,6 +108,7 @@ defmodule SixnetAccounts.Control.Events do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Cli.CliToken
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Anchor
@@ -308,7 +314,8 @@ defmodule SixnetAccounts.Control.Events do
         node_id: node,
         owner: owner,
         name: name(node_map["name"]),
-        address: node_map["address"] && to_string(node_map["address"])
+        address: node_map["address"] && to_string(node_map["address"]),
+        expires_at: time(node_map["claim_expires_at"])
       })
     else
       _not_one -> nil
@@ -316,6 +323,15 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   defp person(_machine_or_other), do: nil
+
+  defp time(text) when is_binary(text) do
+    case DateTime.from_iso8601(text) do
+      {:ok, at, _offset} -> at
+      _unreadable -> nil
+    end
+  end
+
+  defp time(_none), do: nil
 
   ## Which claims are new
 
@@ -475,7 +491,7 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   defp replace_claim(lists, fresh) do
-    claim = Map.take(fresh, [:enrollment_id, :registered_at])
+    claim = Map.take(fresh, [:enrollment_id, :registered_at, :expires_at])
 
     Map.new(lists, fn {org_id, nodes} ->
       if Map.has_key?(nodes, fresh.node_id),
@@ -669,6 +685,10 @@ defmodule SixnetAccounts.Control.Events do
           registered_at: node.registered_at,
           first_seen_at: now,
           removed_at: nil,
+          # What the control API gave the claim as it was made. One made with
+          # none is given the full period from now, which is then sent.
+          sign_in_expires_at: node.expires_at || DeviceExpiry.lapses_at(now),
+          sign_in_expiry_send: if(node.expires_at, do: nil, else: :set),
           removal_refused_at: nil,
           inserted_at: now,
           updated_at: now
@@ -686,6 +706,8 @@ defmodule SixnetAccounts.Control.Events do
              :registered_at,
              :first_seen_at,
              :removed_at,
+             :sign_in_expires_at,
+             :sign_in_expiry_send,
              :removal_refused_at,
              :updated_at
            ]},

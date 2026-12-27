@@ -1,6 +1,7 @@
 defmodule SixnetAccounts.Fixtures do
   @moduledoc "Records that tests start from, made through the same doors as in use."
 
+  import Ecto.Query, only: [from: 2]
   import ExUnit.Assertions
 
   alias SixnetAccounts.Accounts
@@ -115,18 +116,33 @@ defmodule SixnetAccounts.Fixtures do
     {text, token}
   end
 
+  @doc """
+  A device of the account's. Its sign-in lapses in 180 days and the control
+  API has confirmed that, unless `fields` say otherwise.
+  """
   def device!(account, fields \\ []) do
-    Repo.insert!(
-      struct!(
-        %Device{
-          node_id: UUIDv7.generate(),
-          account_id: account.id,
-          name: "laptop",
-          first_seen_at: DateTime.utc_now()
-        },
-        fields
+    device =
+      Repo.insert!(
+        struct!(
+          %Device{
+            node_id: UUIDv7.generate(),
+            account_id: account.id,
+            name: "laptop",
+            first_seen_at: DateTime.utc_now(),
+            sign_in_expires_at: DateTime.add(DateTime.utc_now(), 180, :day)
+          },
+          fields
+        )
       )
+
+    # A null is not written by an insert, and the column's default is `set`.
+    send = fields[:sign_in_expiry_send]
+
+    Repo.update_all(from(d in Device, where: d.node_id == ^device.node_id),
+      set: [sign_in_expiry_send: send]
     )
+
+    %{device | sign_in_expiry_send: send}
   end
 
   def share!(org, account, fields \\ []) do

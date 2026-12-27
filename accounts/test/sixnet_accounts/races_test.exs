@@ -392,4 +392,67 @@ defmodule SixnetAccounts.RacesTest do
     assert [%{kind: :remove_device}] =
              Repo.all(from(c in Command, where: c.kind == :remove_device))
   end
+
+  # `6net logout` writes a removal too, and reads the device's row under a
+  # lock to see whose it is. The worker's half is played by hand as above: a
+  # logout that had locked the row first would be holding it.
+  test "a logout takes the device's organisation before its row, as a lane's worker does" do
+    ControlStub.answer_with(fn _call -> :ok end)
+    ada = account!("ada@example.com")
+    personal = request_network!(ada)
+    assert Lanes.deliver(personal.id) == :done
+
+    laptop = UUIDv7.generate()
+    {_text, token} = cli_login!(ada)
+    token |> Ecto.Changeset.change(node_id: laptop) |> Repo.update!()
+    device!(ada, node_id: laptop, enrollment_id: UUIDv7.generate())
+
+    test = self()
+
+    worker =
+      Task.async(fn ->
+        Repo.transact(fn ->
+          Orgs.lock(personal.id)
+          send(test, :organisation_held)
+          receive do: (:go -> :ok)
+          Repo.query!("SET LOCAL lock_timeout = '3s'")
+
+          {rows, _none} =
+            Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^laptop),
+              set: [updated_at: DateTime.utc_now()]
+            )
+
+          {:ok, rows}
+        end)
+      end)
+
+    assert_receive :organisation_held, 5_000
+
+    logout =
+      Task.async(fn -> SixnetAccounts.Cli.Devices.remove_own(ada, Repo.reload!(token)) end)
+
+    # Until the logout is waiting for a lock: the organisation's.
+    assert Enum.any?(1..200, fn _try -> waiting_here?() or (Process.sleep(25) && false) end)
+
+    send(worker.pid, :go)
+    assert Task.await(worker, 10_000) == {:ok, 1}
+    assert Task.await(logout, 10_000) == {:ok, personal.id}
+
+    assert [%{kind: :remove_device}] =
+             Repo.all(from(c in Command, where: c.kind == :remove_device))
+  end
+
+  # Whether anything in this database is waiting for a lock. Other databases
+  # on the server have waits of their own, which are nothing to do with us.
+  defp waiting_here? do
+    %{rows: [[count]]} =
+      Repo.query!("""
+      SELECT count(*)
+      FROM pg_locks AS lock
+      JOIN pg_stat_activity AS activity ON activity.pid = lock.pid
+      WHERE NOT lock.granted AND activity.datname = current_database()
+      """)
+
+    count > 0
+  end
 end
