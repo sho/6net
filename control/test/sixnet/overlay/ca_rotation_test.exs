@@ -862,6 +862,33 @@ defmodule Sixnet.Overlay.CARotationTest do
       assert retirement(second) == %{trusting: %{}, unknown: [], accepted: %{}}
     end
 
+    # A document that carried the root was rendered and never reached the
+    # node: the answer was lost, or the node was away. It names only documents
+    # it was sent, so it is not known until it speaks of one from after.
+    test "a node never handed the document that carried the root is done once it has one since",
+         ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      run_queued()
+      poll(ctx.laptop)
+      before = client(ctx.server).from
+      assert newest(ctx.server).revision == before + 1
+
+      {:ok, _abandoned} = CARotation.retire(second.fingerprint)
+      run_queued()
+      poll(ctx.laptop)
+      assert newest(ctx.server).revision == before + 2
+
+      %{retired: [%{unknown: [unknown]}]} = CARotation.status()
+      assert %{reason: :handed_since, spoken_revision: ^before} = unknown
+
+      # It is answered with its newest document, and never sees the one between.
+      assert %{"revision" => handed} = poll(ctx.server)
+      assert handed == before + 2
+      refute trusted(ctx.server) =~ second.certificate_pem
+      assert Repo.get_by!(TrustReport, node_id: ctx.server.id).revision == handed
+      assert retirement(second) == %{trusting: %{}, unknown: [], accepted: %{}}
+    end
+
     test "a node never rendered a document with the root is done on any document it has",
          _ctx do
       {:ok, %{root: second}} = CARotation.stage()

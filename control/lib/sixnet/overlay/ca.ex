@@ -88,7 +88,9 @@ defmodule Sixnet.Overlay.CA do
   node says it trusts (`Sixnet.Overlay.TrustReport.record/2`). So a node is
   either committed before the question is asked, and counted, or made after
   issuance has moved, and what a node says is either changed before the
-  question or after the move. It
+  question or after the move. `Sixnet.Overlay.CARotation.accept/3` takes it
+  exclusively too, alone, for the same reason: it asks what a node says and
+  then writes on the answer. It
   cannot be half of a cycle either: the transaction that holds it exclusively
   waits for `overlay:ca` and for rows of this table and for nothing else, and
   nothing that holds either of those waits for a node to be made.

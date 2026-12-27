@@ -164,6 +164,24 @@ defmodule Sixnet.Overlay.CARotation do
   does not come back when the node goes quiet
   (`Sixnet.Overlay.TrustReport`, "Naming a root takes back an acceptance").
 
+  ## An acceptance is decided while no node can change what it says
+
+  `accept/3` asks where a node stands and then writes, and a node can say
+  that it trusts the root between the two. So it does both holding
+  `overlay:ca:fleet` exclusively, which is the lock a poll that changes what
+  a node says holds shared while it writes, and removes the acceptance under
+  (`Sixnet.Overlay.TrustReport.record/3`). A report that names the root has
+  then either committed before `accept/3` asks, and the node is refused as
+  one that trusts the root, or it writes after the acceptance is committed,
+  and removes it. There is no order in which a node has named the root and
+  an acceptance from before that is still kept.
+
+  That lock and no narrower one, because it is the one both sides already
+  take: nothing new is ordered against anything. It is held for one read of
+  the fleet, as a move of issuance holds it, and no other lock is asked for
+  while it is: `accept/3` reads the roots and does not take `overlay:ca`.
+  Enrolments and changed reports wait for those milliseconds.
+
   A node that joined more than fifteen minutes after the root was retired is
   asked only if it names the root. Its join material was made after the
   retirement and so was every document rendered for it, so its silence means
@@ -462,20 +480,27 @@ defmodule Sixnet.Overlay.CARotation do
   def accept(fingerprint, node_id, reason) when is_binary(node_id) and is_binary(reason) do
     reason = String.trim(reason)
 
-    with {:ok, root} <- retired(fingerprint),
-         :ok <- if(reason == "", do: {:error, :reason_required}, else: :ok),
-         {:ok, node} <- unknown(root, node_id) do
-      at = DateTime.utc_now()
+    # See "An acceptance is decided while no node can change what it says".
+    Repo.transact(fn ->
+      :ok = CA.lock_fleet(:exclusive)
 
-      Repo.insert!(
-        %CAAcceptance{root: root.fingerprint, node_id: node.node_id, reason: reason, at: at},
-        on_conflict: {:replace, [:reason, :at]},
-        conflict_target: [:root, :node_id]
-      )
+      with {:ok, root} <- retired(fingerprint),
+           :ok <- if(reason == "", do: {:error, :reason_required}, else: :ok),
+           {:ok, node} <- unknown(root, node_id) do
+        at = DateTime.utc_now()
 
-      {:ok,
-       node |> Map.take([:node_id, :name, :last_seen_at]) |> Map.merge(%{reason: reason, at: at})}
-    end
+        Repo.insert!(
+          %CAAcceptance{root: root.fingerprint, node_id: node.node_id, reason: reason, at: at},
+          on_conflict: {:replace, [:reason, :at]},
+          conflict_target: [:root, :node_id]
+        )
+
+        {:ok,
+         node
+         |> Map.take([:node_id, :name, :last_seen_at])
+         |> Map.merge(%{reason: reason, at: at})}
+      end
+    end)
   end
 
   defp retired(fingerprint) do

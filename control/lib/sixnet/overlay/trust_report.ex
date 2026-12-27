@@ -70,6 +70,12 @@ defmodule Sixnet.Overlay.TrustReport do
   acceptance, for good: the node going quiet again afterwards does not bring
   it back, and the operator has to accept it again knowing what it said.
 
+  The write holds the fleet lock shared, and an acceptance is decided and
+  written holding it exclusively (`Sixnet.Overlay.CARotation.accept/3`). So
+  no acceptance is being written while this one removes it: one written
+  before is committed and is removed, and one asked for after finds a node
+  that names the root and is refused.
+
   ## A change waits for a move of issuance
 
   A write here changes the answer to the question a move of issuance asks.

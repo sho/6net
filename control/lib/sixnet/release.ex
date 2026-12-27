@@ -687,7 +687,9 @@ defmodule Sixnet.Release do
 
   defp ca_unsettled(%{reason: :no_document_named}) do
     "says it does not trust it, but not which document its roots are from, so it may " <>
-      "have been handed the root since"
+      "have been handed the root since (a client that has just started names no " <>
+      "document until its first poll is answered, and says which on its next; one from " <>
+      "before clients said which never does)"
   end
 
   defp ca_unsettled(%{reason: :handed_since, spoken_revision: revision}) do
@@ -771,8 +773,9 @@ defmodule Sixnet.Release do
 
   defp ca_reason(%{reason: :not_confirmed, spoken_revision: nil}) do
     "it names this root, but not which document its roots are from, so whether it kept " <>
-      "the root through what it was handed since is not known; a client that says which " <>
-      "document says so on its next poll"
+      "the root through what it was handed since is not known (a client that has just " <>
+      "started names no document until its first poll is answered, and says which on " <>
+      "its next; one from before clients said which never does)"
   end
 
   defp ca_reason(%{reason: :not_confirmed, spoken_revision: spoken}) do

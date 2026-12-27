@@ -17,7 +17,10 @@ defmodule Sixnet.Overlay.CARotationConcurrencyTest do
     * a device that is joining while issuance moves is either counted by the
       move or made after it;
     * a node that changes what it says it trusts while issuance moves has
-      either done so before the move asks, or does so after it.
+      either done so before the move asks, or does so after it;
+    * a node that names a retired root while an operator is accepting it has
+      either said so before the operator's command asks, and is not accepted,
+      or says so after, and takes the acceptance back.
 
   A sandboxed test shares one connection, so writers serialise for free and
   none of these faults can appear. This runs unsandboxed, the way
@@ -36,6 +39,7 @@ defmodule Sixnet.Overlay.CARotationConcurrencyTest do
   alias Sixnet.AfterCommit
   alias Sixnet.Overlay
   alias Sixnet.Overlay.CA
+  alias Sixnet.Overlay.CAAcceptance
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.Credentials
@@ -412,5 +416,108 @@ defmodule Sixnet.Overlay.CARotationConcurrencyTest do
     assert {:ok, %{stranded: [found]}} = Task.await(move, 20_000)
     assert found.node_id == node.id
     assert found.reported == says.first
+  end
+
+  # A node that joined while the first root was trusted, the first root
+  # retired since, and the node silent: it is not known to have dropped it.
+  defp retired_and_silent! do
+    %{first: first, second: second} = roots = staged!()
+    %{node: node} = joined!(roots)
+
+    unboxed(fn ->
+      {:ok, _moved} = CARotation.activate(second.fingerprint, force: true)
+      {:ok, _leaf} = issue()
+      {:ok, _retired} = CARotation.retire(first.fingerprint)
+    end)
+
+    %{node: node, retired: first, both: Enum.sort([first.fingerprint, second.fingerprint])}
+  end
+
+  # Where the node stands with the retired root, and whether an acceptance of
+  # it is kept.
+  defp standing(node, root) do
+    unboxed(fn ->
+      %{retired: [retired]} = CARotation.status()
+
+      place =
+        Enum.find_value([:trusted_by, :unknown, :accepted], fn list ->
+          if Enum.any?(Map.fetch!(retired, list), &(&1.node_id == node.id)), do: list
+        end)
+
+      {place,
+       Repo.exists?(
+         from(a in CAAcceptance, where: a.node_id == ^node.id and a.root == ^root.fingerprint)
+       )}
+    end)
+  end
+
+  describe "a node names a retired root while an operator is accepting it" do
+    test "its word, not yet committed when the operator asks, is waited for and refuses it" do
+      %{node: node, retired: retired, both: both} = retired_and_silent!()
+
+      # The node's poll names the retired root, and has not committed.
+      {naming, :ok} = held_open(fn -> TrustReport.record(node, both) end)
+
+      accepting =
+        Task.async(fn ->
+          unboxed(fn -> CARotation.accept(retired.fingerprint, node.id, "it was reimaged") end)
+        end)
+
+      assert Task.yield(accepting, 300) == nil,
+             "a node was accepted while it was saying that it trusts the root"
+
+      commit(naming)
+
+      assert Task.await(accepting, 20_000) == {:error, {:node_is, :trusting}}
+      assert standing(node, retired) == {:trusted_by, false}
+
+      # It goes quiet. Nothing was accepted, so nothing comes back.
+      unboxed(fn -> TrustReport.record(node, nil) end)
+      assert standing(node, retired) == {:unknown, false}
+    end
+
+    test "its word, given after the operator asked and before the acceptance is kept, takes it back" do
+      %{node: node, retired: retired, both: both} = retired_and_silent!()
+
+      # The operator's command has asked, found the node silent, and written
+      # the acceptance. It has not committed.
+      {accepting, {:ok, _accepted}} =
+        held_open(fn -> CARotation.accept(retired.fingerprint, node.id, "it was reimaged") end)
+
+      naming = Task.async(fn -> unboxed(fn -> TrustReport.record(node, both) end) end)
+
+      assert Task.yield(naming, 300) == nil,
+             "a node said it trusts the root between an acceptance being decided and being kept"
+
+      commit(accepting)
+
+      assert Task.await(naming, 20_000) == :ok
+      assert standing(node, retired) == {:trusted_by, false}
+
+      # It goes quiet, on another connection. The acceptance does not come back.
+      unboxed(fn -> TrustReport.record(node, nil) end)
+      assert standing(node, retired) == {:unknown, false}
+    end
+
+    test "a poll that says nothing, racing the one that names the root, does not keep the acceptance" do
+      %{node: node, retired: retired, both: both} = retired_and_silent!()
+
+      {:ok, _accepted} =
+        unboxed(fn -> CARotation.accept(retired.fingerprint, node.id, "it was reimaged") end)
+
+      assert standing(node, retired) == {:accepted, true}
+
+      # One poll names the root and has not committed. Another, from the same
+      # node on another connection, says nothing.
+      {naming, :ok} = held_open(fn -> TrustReport.record(node, both) end)
+      silent = Task.async(fn -> unboxed(fn -> TrustReport.record(node, nil) end) end)
+      assert Task.await(silent, 20_000) == :ok
+      commit(naming)
+
+      assert standing(node, retired) == {:trusted_by, false}
+
+      unboxed(fn -> TrustReport.record(node, nil) end)
+      assert standing(node, retired) == {:unknown, false}
+    end
   end
 end

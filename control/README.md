@@ -664,7 +664,9 @@ What this does and does not buy:
   once while they wait, and each node's documents from the one it last spoke
   of: 5 ms at a hundred nodes, 10 ms at a thousand and a tenth of a second at
   ten thousand, measured on a development machine with every node's word
-  about its newest document.
+  about its newest document. `ca_accept` makes them wait in the same way, for
+  the same read, so that a node cannot say it trusts the root between the
+  command looking at it and recording your acceptance.
 - A render that was queued by `ca_stage` or `ca_retire` and lost is found by
   the service, which looks once a minute and queues at most 500 nodes a
   pass. Step 2 says how long each kind of lost render takes: a minute as a
