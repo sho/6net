@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/sho/6net/client/internal/product"
@@ -155,6 +156,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, logf)
 		}
+		if errors.Is(err, tsnode.ErrNoAddress) {
+			return signInLapsed(store, opts, time.Now(), err)
+		}
 		return err
 	}
 	defer session.close()
@@ -199,6 +203,40 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		return nil
 	}
 	return err
+}
+
+// signInLapsed says why a start found this node in no organization, where the
+// last status it wrote does: its sign-in has lapsed in every one it was in.
+// The head only gives it no address. The error is still retryable, so the
+// supervisor's next start brings the node back once somebody has signed in.
+//
+// With no status, or an organization in it whose sign-in stands, the lapse
+// does not explain the empty map, and the cause is returned as it came.
+func signInLapsed(store *state.Store, opts Options, now time.Time, cause error) error {
+	last, err := store.LoadStatus()
+	if err != nil {
+		return cause
+	}
+	expired := last.ExpiredSignIns(now)
+	if len(expired) == 0 {
+		return cause
+	}
+	lapsed := map[string]bool{}
+	names := make([]string, 0, len(expired))
+	for _, e := range expired {
+		lapsed[e.Org] = true
+		names = append(names, e.Org)
+	}
+	for _, org := range last.Organizations {
+		if !lapsed[org.Org] {
+			return cause
+		}
+	}
+	return fmt.Errorf(
+		"this device's sign-in to %s has expired, so it is in no organization. "+
+			"Nothing was removed. Run `%s login` on it to sign in again: %w",
+		strings.Join(names, ", "), opts.Product.Resolve().Name, cause,
+	)
 }
 
 // door decides how this start gets onto the overlay: on the identity it already

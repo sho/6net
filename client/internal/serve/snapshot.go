@@ -87,6 +87,14 @@ func fromDocument(document *config.Document) state.Status {
 	for _, grant := range document.Grants {
 		organizations = append(organizations, state.OrgStatus{
 			Org: grant.Org, Address: grant.Address, Label: grant.Label,
+			SignInExpiresAt: instant(grant.ExpiresAt),
+		})
+	}
+
+	var expired []state.ExpiredSignIn
+	for _, lapsed := range document.Lapsed {
+		expired = append(expired, state.ExpiredSignIn{
+			Org: lapsed.Org, Since: instant(lapsed.ExpiredAt),
 		})
 	}
 
@@ -110,9 +118,20 @@ func fromDocument(document *config.Document) state.Status {
 		Revision:      document.Revision,
 		Organizations: organizations,
 		Services:      services,
+		SignInExpired: expired,
 		Egress:        egress,
 		Update:        updateFrom(document.Update),
 	}
+}
+
+// instant reads a time the document carries for a person to be told, and is
+// zero for one it cannot read: nothing is decided on it.
+func instant(text string) time.Time {
+	at, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}
+	}
+	return at.UTC()
 }
 
 // record completes the document half with the path this node currently holds,
