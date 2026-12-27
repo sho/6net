@@ -103,7 +103,7 @@ both stops the start.
 |---|---|
 | `id` | The region's number, 1 to 65,535. Required |
 | `code`, `name` | Its short and long names, any text, spaces included. Required. No two regions share a code: a node reports its home by code |
-| `host` | The relay's DNS name (letters, digits, hyphens and dots), or its IPv4 or IPv6 address, the latter bare or in square brackets. Nothing else: no port, no URL. Required |
+| `host` | The relay's DNS name (letters, digits, hyphens and dots), or its IPv4 or IPv6 address, the latter bare or in square brackets. Nothing else: no port, no URL. Earlier builds took more: see the note below. Required |
 | `derp_port`, `stun_port` | 1 to 65,535; 443 and 3478 unless given |
 | `preferred` | True for exactly one region |
 | `draining` | True for a region nodes should leave. Not the preferred one |
@@ -164,6 +164,14 @@ the report will go on listing it: do not wait for it. Run both in the service's
 container: they read its settings. The head serves its own relay map to a node
 whose World carries none, so keep the head's map naming the same regions.
 
+**Hosts refused since this build.** A relay region's host, in the list or in
+`OVERLAY_DERP_HOST`, is now a DNS name or an IP address and nothing else.
+Earlier builds started with these, and this one does not: an underscore, a
+character outside ASCII written raw (write the `xn--` form), an IPv6 zone id
+(`fe80::1%eth0`), `host:port` (the port goes in `derp_port`), and a name over
+254 bytes. So do anything with `@`, `?`, `#`, `%` or `\` in it. Check the host
+before upgrading: the service does not start with one of these.
+
 **Each relay's metrics are read with its own token.** A relay answers
 `/metrics` on the port nodes connect to, for its own operations token only.
 Two settings carry the tokens, and only one of them may be set:
@@ -195,12 +203,26 @@ says so at the start and once a minute, without the token. When a relay cannot b
 log gives its region and one of `timeout`, `refused`, `tls`, `http <status>`,
 `invalid response` or `other`, and nothing the HTTP client said.
 
-**Rolling back.** The build before these settings knows only
-`OVERLAY_DERP_OPERATIONS_TOKEN`, and sends whatever is in it to port 443 of
-the preferred region's host. It ignores `OVERLAY_DERP_OPERATIONS_TOKENS`, so
-with only that set it reads no metrics and sends no token anywhere. Before
-rolling back to it with more than one region listed, or across a change of
-which region is preferred, make sure `OVERLAY_DERP_OPERATIONS_TOKEN` is unset.
+**Rolling back.** Builds before this one read metrics only on port 443: they
+know only `OVERLAY_DERP_OPERATIONS_TOKEN`, and send whatever is in it to port
+443 of the preferred region's host, whatever the region's `derp_port`. They
+ignore `OVERLAY_DERP_OPERATIONS_TOKENS`, so with only that set they read no
+metrics and send no token anywhere. Before rolling back to such a build, unset
+`OVERLAY_DERP_OPERATIONS_TOKEN` whenever:
+
+- more than one region is, or has been, advertised;
+- the preferred region has changed; or
+- the region's DERP port is not 443 (or the six settings' 0). This build reads
+  that relay at its own port, and the earlier one would send the same token to
+  port 443 of the host, which is another listener.
+
+**Known limits.**
+
+- A relay's metrics body is trusted. The label values it returns are kept with
+  the reading and appear in telemetry, so a relay that put its own token into
+  a label would have it recorded.
+- The HTTP client's own telemetry events carry the request's headers, token
+  included, inside the service. Do not attach an exporter to them.
 
 ### Moving nodes from one relay to another
 
