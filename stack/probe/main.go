@@ -48,12 +48,17 @@ func main() {
 
 func run(ctx context.Context) int {
 	var dir, socket, origin, file, hostname string
+	var leave bool
 	flag.StringVar(&dir, "state-dir", "", "device state directory (absolute)")
 	flag.StringVar(&socket, "control", "", "unix socket the harness drives this device through")
 	flag.StringVar(&origin, "origin", "", "trusted control origin, for a first join")
 	flag.StringVar(&file, "file", "", "private enrollment file, for a first join")
 	flag.StringVar(&hostname, "hostname", "", "name to join under")
+	flag.BoolVar(&leave, "leave", false, "withdraw the device in --state-dir, as `6net leave` does, and stop")
 	flag.Parse()
+	if leave && dir != "" {
+		return withdraw(ctx, dir)
+	}
 	if dir == "" || socket == "" || (file == "") != (origin == "") {
 		fmt.Fprintln(os.Stderr, "stackprobe: need --state-dir and --control, and --origin with --file")
 		return exitcodes.Usage
@@ -98,6 +103,18 @@ func run(ctx context.Context) int {
 	defer control.Close()
 
 	return fail(serve.Run(ctx, serve.Options{StateDir: dir, Hostname: hostname, Product: p}, deps))
+}
+
+// withdraw is `6net leave` without its first step. That command uninstalls the
+// machine's own 6net service before it withdraws the device, whichever state
+// directory it was given, so the harness never runs it: the machine a stack
+// runs on may be a 6net device itself. This calls what the command calls next.
+func withdraw(ctx context.Context, dir string) int {
+	p := sixnet.DefaultProduct()
+	p.StateDir = dir
+	c := sixnet.Client{Product: p}
+	c.Log = log.New(os.Stdout, "", 0).Printf
+	return fail(c.Leave(ctx))
 }
 
 // fail turns the daemon's error into the exit code `6net` gives for it.
