@@ -692,6 +692,11 @@ claim now stands.
 | 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
 | 422 | `invalid` | `expires_at` is absent, or not a time or null |
 
+Deploy this service before a tenant's that sets expiries, `accounts/` among
+them. One that is deployed first is answered 404 to no route, which changes
+nothing here: its times wait there, and it alarms each minute until this
+service has the route (`accounts/README.md`, "Deploying it").
+
 The device's config says what it holds. Each entry in `grants` in a network
 whose claim has an expiry carries `expires_at`. `lapsed` lists the networks a
 lapse has taken it out of, each with `org`, `org_id` and `expired_at`. Neither
