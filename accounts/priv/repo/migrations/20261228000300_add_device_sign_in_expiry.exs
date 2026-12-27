@@ -21,6 +21,15 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
   The period is `DEVICE_SIGN_IN_DAYS` as the release reads it when it
   migrates. This service writes both columns itself from then on, so a later
   change to the setting does not need the default changed.
+
+  ## What it locks
+
+  Adding a column locks the table against every reader and writer until this
+  migration's transaction ends, so nothing here may take long. The check is
+  therefore added `NOT VALID`, which reads no row: it holds for every row
+  written from now on. Checking the rows there already were, and building the
+  index the worker reads, are the next migration's
+  (`FinishDeviceSignInExpiry`), which does both without that lock.
   """
 
   use Ecto.Migration
@@ -35,18 +44,12 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
     end
 
     create constraint(:devices, :sign_in_expiry_send_is_known,
-             check: "sign_in_expiry_send IS NULL OR sign_in_expiry_send IN ('set', 'extend')"
-           )
-
-    # What the worker reads each minute: the ones it has not tried longest.
-    create index(:devices, [:updated_at],
-             where: "sign_in_expiry_send IS NOT NULL AND removed_at IS NULL",
-             name: :devices_sign_in_expiry_unsent_index
+             check: "sign_in_expiry_send IS NULL OR sign_in_expiry_send IN ('set', 'extend')",
+             validate: false
            )
   end
 
   def down do
-    drop index(:devices, [:updated_at], name: :devices_sign_in_expiry_unsent_index)
     drop constraint(:devices, :sign_in_expiry_send_is_known)
 
     alter table(:devices) do

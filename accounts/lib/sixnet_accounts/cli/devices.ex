@@ -357,7 +357,9 @@ defmodule SixnetAccounts.Cli.Devices do
 
   @doc """
   Removes the token's own device, and ends the token: `6net logout`. A token
-  bound to no device is only ended.
+  bound to no device is only ended, and so is one bound to a device that is
+  another account's now: the device's row is read under a lock, and nothing
+  of it is removed, withdrawn or ended unless this account is its owner.
   """
   @spec remove_own(Account.t(), CliToken.t()) ::
           {:ok, Ecto.UUID.t() | nil} | {:error, :token_ended | :account_closed}
@@ -371,10 +373,17 @@ defmodule SixnetAccounts.Cli.Devices do
             {:ok, nil}
 
           node_id ->
-            device =
-              Repo.get(Device, node_id) || %Device{node_id: node_id, account_id: account_id}
+            case Repo.one(from(d in Device, where: d.node_id == ^node_id, lock: "FOR UPDATE")) do
+              # The node is another account's by now, and the binding is what
+              # is left of when it was this one's. It removes nothing of
+              # theirs: the token ends, and that is all.
+              %Device{account_id: owner} when owner != account_id ->
+                Tokens.end_token(token, DateTime.utc_now())
+                {:ok, nil}
 
-            revoke(account, device)
+              device ->
+                revoke(account, device || %Device{node_id: node_id, account_id: account_id})
+            end
         end
       end
     end)

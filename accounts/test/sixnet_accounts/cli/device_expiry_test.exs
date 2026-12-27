@@ -61,7 +61,9 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert Map.keys(call.body) == ["expires_at"]
       {:ok, sent, 0} = DateTime.from_iso8601(sent)
       assert_in_delta from_now(sent), @period, 60
-      assert call.key == "sign-in:#{laptop.node_id}:extend:#{DateTime.to_iso8601(sent)}"
+
+      assert call.key =~
+               ~r/^sign-in:#{laptop.node_id}:extend:#{Regex.escape(DateTime.to_iso8601(sent))}:\d+$/
 
       assert %Device{sign_in_expires_at: ^sent, sign_in_expiry_send: nil} = row(laptop)
       refute DeviceExpiry.expired?(laptop.node_id)
@@ -82,11 +84,13 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       refute DeviceExpiry.expired?(laptop.node_id)
       assert [{_node, first}] = expiry_calls()
 
-      # The minute's worker sends the same time under the same key.
+      # The minute's worker sends the same time, under a key of its own: the
+      # control API would answer the first key from its record of that call.
       ControlStub.answer_with(fn _call -> :ok end)
       assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
       assert [{_node, again}] = expiry_calls()
-      assert {again.key, again.body} == {first.key, first.body}
+      assert again.body == first.body
+      assert again.key != first.key
       assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
 
       # And nothing once it is confirmed.
@@ -204,6 +208,96 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
       assert result == :unknown
       assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: :set} = row(laptop)
+    end
+
+    # The control API as it answers a key it has seen: from its record of that
+    # call, whatever the claim holds by now. `held` is what the claim holds,
+    # and `meanwhile` what somebody else does to it just before a new call.
+    defp remembering(held, meanwhile) do
+      {:ok, state} = Agent.start_link(fn -> %{held: held, answers: %{}} end)
+
+      ControlStub.answer_with(fn %{key: key, body: body} ->
+        Agent.get_and_update(state, fn %{held: held, answers: answers} = was ->
+          case answers do
+            %{^key => answer} ->
+              {answer, was}
+
+            _new ->
+              {:ok, wanted, 0} = DateTime.from_iso8601(body["expires_at"])
+              held = meanwhile.(body, held)
+
+              held =
+                cond do
+                  body["if_none"] -> held || wanted
+                  held && DateTime.compare(wanted, held) == :gt -> wanted
+                  true -> held
+                end
+
+              answer =
+                {200,
+                 %{
+                   id: "node",
+                   claim_expires_at: held && DateTime.to_iso8601(held),
+                   claim_lapsed: false
+                 }}
+
+              {answer, %{held: held, answers: Map.put(answers, key, answer)}}
+          end
+        end)
+      end)
+
+      state
+    end
+
+    test "is two calls at most for one delivery, whatever the control API answers", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+
+      # Answers that never agree: none to a renewal, an earlier one to a first
+      # expiry. Each asks for the other kind of call.
+      answer(fn call -> if call.body["if_none"], do: DateTime.add(at, -@day), else: nil end)
+
+      keys =
+        for _delivery <- 1..3 do
+          {result, log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+          assert result == :unknown
+          assert log =~ "answers disagree"
+          assert [{_node, one}, {_same, other}] = expiry_calls()
+          assert Map.has_key?(one.body, "if_none") != Map.has_key?(other.body, "if_none")
+          [one.key, other.key]
+        end
+
+      # It still waits, with the time it had, and no key was used twice.
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: send} = row(laptop)
+      assert send in [:set, :extend]
+      assert keys |> List.flatten() |> Enum.uniq() |> length() == 6
+    end
+
+    test "is reached though the claim changed between two calls, since no key is sent twice",
+         %{ada: ada} do
+      at = in_days(10)
+      earlier = DateTime.add(at, -@day)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+
+      # The claim has no expiry. Just before our first expiry reaches it,
+      # somebody gives it an earlier one.
+      control =
+        remembering(nil, fn body, held -> if body["if_none"], do: held || earlier, else: held end)
+
+      # The renewal is answered none, and the first expiry the earlier time.
+      {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+      assert result == :unknown
+      assert [{_node, %{body: renewal}}, {_same, %{body: %{"if_none" => true}}}] = expiry_calls()
+      refute Map.has_key?(renewal, "if_none")
+      assert %Device{sign_in_expiry_send: :extend} = row(laptop)
+
+      # The next delivery is a renewal again. Under the key of the first it
+      # would be answered none, as that one was, for ever. Under its own it
+      # is taken.
+      assert DeviceExpiry.deliver(laptop.node_id) == :ok
+      assert [{_node, %{body: ^renewal}}] = expiry_calls()
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+      assert Agent.get(control, & &1.held) == at
     end
 
     test "stops for a device the control API does not have, or that is not a person's",
@@ -364,7 +458,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
   end
 
   describe "when expiry began" do
-    @version 20_261_228_000_200
+    @version 20_261_228_000_300
 
     defp migration do
       file =

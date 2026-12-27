@@ -130,6 +130,84 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
            }
   end
 
+  # A token unused for 90 days has ended, whatever the device's sign-in says,
+  # and an ended token is nobody's credentials: logging out then takes a login.
+  test "a token that has ended by going unused logs nothing out, lapsed device or not", ctx do
+    %{ada: ada, laptop: laptop, text: text, token: token} = ctx
+    node = laptop.node_id
+
+    Repo.update_all(from(t in CliToken, where: t.id == ^token.id),
+      set: [last_used_at: in_days(-91)]
+    )
+
+    ControlStub.expect_silence()
+
+    for lapsed? <- [false, true] do
+      if lapsed?, do: lapse!(laptop)
+
+      for call <- [
+            &get(&1, "/cli/v1/me"),
+            &delete(&1, "/cli/v1/device"),
+            &delete(&1, "/cli/v1/token")
+          ] do
+        assert text |> cli() |> call.() |> json_response(401) == %{"error" => "unauthorized"}
+      end
+    end
+
+    assert %Device{removed_at: nil} = Repo.get!(Device, node)
+
+    # Signing in again renews the sign-in, and that login's token logs out.
+    ControlStub.answer_with(fn _call -> :ok end)
+    fresh = login!(ada, laptop)
+
+    assert_in_delta DateTime.diff(Repo.get!(Device, node).sign_in_expires_at, DateTime.utc_now()),
+                    180 * @day,
+                    60
+
+    assert %{"removed" => ^node} =
+             fresh |> cli() |> delete("/cli/v1/device") |> json_response(200)
+  end
+
+  for lapsed? <- [false, true] do
+    test "a logout by a binding left from before the device was another account's ends only its own token#{if lapsed?, do: ", lapsed or not"}",
+         ctx do
+      %{ada: ada, laptop: laptop, text: text, token: token} = ctx
+      node = laptop.node_id
+
+      # The machine is Bob's now, as the control API's events said, and he
+      # shares a port of it. He has not signed in on it: that would have
+      # ended her token, since a device has one.
+      bob = account!()
+      {:ok, acme} = SixnetAccounts.Orgs.create(bob, "Acme")
+
+      Repo.update_all(from(d in Device, where: d.node_id == ^node),
+        set: [account_id: bob.id, sign_in_expires_at: in_days(30)]
+      )
+
+      share = share!(acme, bob, node_id: node)
+      if unquote(lapsed?), do: lapse!(laptop)
+      ControlStub.full_calls()
+      ControlStub.expect_silence()
+
+      assert text |> cli() |> delete("/cli/v1/device") |> json_response(200) ==
+               %{"removed" => nil, "in_force" => true}
+
+      # Her token has ended. Nothing of his has been touched, and nothing is
+      # on its way to the control API.
+      assert %CliToken{revoked_at: %DateTime{}} = Repo.get!(CliToken, token.id)
+      assert %Device{removed_at: nil, account_id: owner} = Repo.get!(Device, node)
+      assert owner == bob.id
+      assert %{removed_at: nil} = Repo.reload!(share)
+      assert Repo.aggregate(from(c in Command, where: c.kind == :remove_device), :count) == 0
+      assert ada.id != bob.id
+
+      # And he can sign in on it as before.
+      ControlStub.answer_with(fn _call -> :ok end)
+      {_text, bobs} = cli_login!(bob, %{"node_id" => node})
+      assert bobs.node_id == node
+    end
+  end
+
   test "a token of the same account on another device, or on none, still works", ctx do
     %{ada: ada, laptop: laptop} = ctx
     desktop = device!(ada, name: "desktop.ada", sign_in_expires_at: in_days(30))

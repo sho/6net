@@ -148,6 +148,16 @@ addresses, and what it shared. The login's token replaces the one the device
 had, as it always has. A login needs no token, so a lapsed device can always
 make one. A token that is bound to no device does not lapse.
 
+A token still ends by itself after 90 days unused, as it did before
+(`SixnetAccounts.Cli.Tokens`), and only the `6net` account commands use it:
+a device that is joined and running uses none. So a device left running, with
+no `6net` command run on it for 90 days, stays in its networks until its
+sign-in lapses, while its token has ended: every account command answers 401
+`unauthorized`, and says to run `6net login`. That includes `6net logout`. The
+exception above is for a token that is otherwise live; an ended token is
+nobody's credentials, lapsed device or not. `6net login` gives the device a
+new token and the full period again.
+
 The time is kept here, on the device's row, and is in force here at once. The
 home page and `GET /cli/v1/devices` say when each device's sign-in lapses, or
 that it has.
@@ -185,6 +195,13 @@ any row an instance of the release before writes while the two run side by
 side. No device can be without one. The minute's job then tells the control
 API of each. Changing `DEVICE_SIGN_IN_DAYS` afterwards changes what later
 logins and new devices are given, and nothing already given.
+
+It is two migrations, so that devices can be read and written while it runs.
+The first adds the columns and a check that is not yet validated, and holds
+the table only for as long as that takes. The second validates the check and
+builds the worker's index concurrently, outside a transaction and without the
+migration lock: run `bin/migrate` from one place at a time, as always. If the
+second fails part way, run it again.
 
 Rolling the migration back drops the times here and leaves the claims'
 expiries in the control API as they were: devices then lapse there with
