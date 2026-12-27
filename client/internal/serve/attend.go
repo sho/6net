@@ -44,7 +44,7 @@ func Default(log func(format string, args ...any)) Deps {
 				return state.Node{}, err
 			}
 			defer client.CloseIdleConnections()
-			return enroll.Exchange(ctx, client, base, env, store)
+			return enroll.Exchange(ctx, client.Client(), base, env, store)
 		},
 
 		Attend: func(ctx context.Context, opts Options, a Attendance) error {

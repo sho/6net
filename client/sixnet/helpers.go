@@ -78,6 +78,11 @@ func GatewayTLS(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.
 // NewGatewayHTTPClient builds an HTTP client that disables ambient proxies,
 // refuses HTTP redirects (http.ErrUseLastResponse), pins tlsConfig, and dials
 // through dial (or the default dialer when dial is nil).
+//
+// The client keeps the roots in tlsConfig for as long as it is used. 6net
+// replaces its gateway's roots while nodes run, so a program that outlives a
+// config document builds this again from the Binding each Lifecycle.Update
+// hands it, or uses Binding.HTTP, which is already pinned to that document.
 func NewGatewayHTTPClient(dial func(context.Context, string, string) (net.Conn, error), tlsConfig *tls.Config) *http.Client {
 	return enroll.Client(dial, tlsConfig, netip.Addr{})
 }
