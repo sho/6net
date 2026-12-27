@@ -12,7 +12,7 @@ defmodule SixnetWeb.OverlayRouter do
   |---|---|---|
   | `POST /overlay/enroll/exchange` | the nonce | the node's two secrets, once |
   | `POST /overlay/enroll/attach` | the node credential and the nonce | the network joined: a device already on 6net, given to a second tenant |
-  | `POST /overlay/enroll/describe` | the node credential and the nonce | the network an enrolment is for, which uses nothing |
+  | `POST /overlay/enroll/describe` | the node credential and the nonce | every network an enrolment would put the device in, which uses nothing |
   | `GET /overlay/self/config` | the node credential | the config document, long-polled |
   | `POST /overlay/self/presence` | the node credential | 204 |
   | `POST /overlay/self/refusals` | the node credential | 204, refused attempts (≤256 edges, ≤1/min) |
@@ -142,9 +142,9 @@ defmodule SixnetWeb.OverlayRouter do
     end)
   end
 
-  # What a device is told before its person agrees to `attach`: which network
-  # the enrolment is for, in this control plane's words. The same two proofs as
-  # the attach, and nothing is spent or written.
+  # What a device is told before its person agrees to `attach`: every network
+  # the enrolment would put it in, in this control plane's words. The same two
+  # proofs as the attach, and nothing is spent or written.
   post "/overlay/enroll/describe" do
     authenticated(conn, fn conn ->
       case exchange_request(conn.body_params) do

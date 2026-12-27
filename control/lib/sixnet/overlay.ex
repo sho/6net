@@ -1872,8 +1872,9 @@ defmodule Sixnet.Overlay do
   defdelegate node_exchange(node, request), to: EnrollmentFlow, as: :exchange
 
   @doc """
-  Says which network an enrolment is for, to a device that brings it and has
-  not used it. See `Sixnet.Overlay.EnrollmentFlow.describe/2`.
+  Says what an enrolment is for, to a device that brings it: every network
+  presenting it would put the device in. See
+  `Sixnet.Overlay.EnrollmentFlow.describe/2`.
 
   Authorized as `attach_node/2` is. It changes nothing.
   """

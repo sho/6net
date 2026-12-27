@@ -1000,7 +1000,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   end
 
   @doc """
-  Says which network an enrolment is for, to a device that brings it.
+  Says what an enrolment is for, to a device that brings it: every network
+  presenting it would put the device in.
 
   A device that is on the network already is asked to agree before it is given
   to a second tenant (`attach/2`), and what it agrees to has to come from here:
@@ -1008,12 +1009,25 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   it came in is whatever the file's author wrote. `node` and the nonce are
   proved as `attach/2` proves them.
 
-  Answers `{:ok, %{enrollment_id:, network_id:, network_name:, network_slug:}}`.
+  Answers `{:ok, described}`:
+
+    * `enrollment_id`, and `network_id`, `network_name` and `network_slug` of
+      the enrolment's own network;
+    * `person` - whether the enrolment is a person's. A person's device is in
+      every network the person belongs to, and follows them: it is given an
+      address in one they join later, and loses it in one they leave
+      (`Sixnet.Overlay.UserGrants`). A machine's is in its own network only;
+    * `networks` - each network the device would be in, as `id`, `name` and
+      `slug`, the enrolment's own first. For a person these are the ones they
+      belong to now, the platform's own left out as it is when the device is
+      granted, whether or not a gateway stands there yet: a registration
+      places one where there is none.
+
   It changes nothing: the enrolment is not spent, nothing is claimed,
   and a nonce another device has used is not recorded as taken until it is
   presented to `attach/2`. So it answers for any enrolment whose nonce this is,
   spent or expired included, and whether `attach/2` would go on to accept it is
-  `attach/2`'s to say.
+  `attach/2`'s to say. Each answer is logged, with the device that asked.
 
   `:refused` is the one refusal: there is no such enrolment, or the nonce is
   not its nonce.
@@ -1024,7 +1038,9 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
              enrollment_id: Ecto.UUID.t(),
              network_id: Ecto.UUID.t(),
              network_name: String.t(),
-             network_slug: String.t()
+             network_slug: String.t(),
+             person: boolean(),
+             networks: [%{id: Ecto.UUID.t(), name: String.t(), slug: String.t()}]
            }}
           | {:error, :refused}
   def describe(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
@@ -1032,13 +1048,22 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     with %Enrollment{nonce_hash: nonce_hash} = enrollment when is_binary(nonce_hash) <-
            Repo.get(Enrollment, enrollment_id),
          true <- Plug.Crypto.secure_compare(hash(nonce), nonce_hash),
-         %Network{} = network <- Repo.get(Network, enrollment.organization_id) do
+         %Network{} = home <- Repo.get(Network, enrollment.organization_id) do
+      networks = [home | Enum.reject(belonged_to(enrollment), &(&1.id == home.id))]
+
+      Logger.info(
+        "overlay describe answered - enrollment_id: #{enrollment.id}, node_id: #{node.id}, " <>
+          "state: #{enrollment.state}, networks: #{length(networks)}"
+      )
+
       {:ok,
        %{
          enrollment_id: enrollment.id,
-         network_id: network.id,
-         network_name: network.name,
-         network_slug: network.slug
+         network_id: home.id,
+         network_name: home.name,
+         network_slug: home.slug,
+         person: not is_nil(enrollment.user_id),
+         networks: for(network <- networks, do: Map.take(network, [:id, :name, :slug]))
        }}
     else
       _no ->
@@ -1049,6 +1074,21 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
         {:error, :refused}
     end
+  end
+
+  # The networks the enrolment's person belongs to, by name: where their
+  # device comes to be (`grant_organizations/1`, and the reconciliation a
+  # registration queues for the ones with no gateway yet). None for a
+  # machine's.
+  defp belonged_to(%Enrollment{user_id: nil}), do: []
+
+  defp belonged_to(%Enrollment{user_id: user_id}) do
+    platform = Network.platform_id()
+
+    Subject
+    |> Repo.get(user_id)
+    |> Sixnet.Subjects.networks_of()
+    |> Enum.reject(&(&1.id == platform))
   end
 
   @doc """

@@ -615,15 +615,38 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       recorded = Repo.aggregate(EnrollmentEvent, :count)
       _ = head_calls()
 
+      # Her own network first, then the other she belongs to, by name.
+      [home, other] = for id <- ctx.two.networks, do: Repo.get!(Network, id)
+
       answer = %{
         "enrollment_id" => material["enrollment_id"],
         "network_id" => network.id,
         "network_name" => network.name,
-        "network_slug" => network.slug
+        "network_slug" => network.slug,
+        "person" => true,
+        "networks" => [
+          %{"id" => home.id, "name" => home.name, "slug" => home.slug},
+          %{"id" => other.id, "name" => other.name, "slug" => other.slug}
+        ]
       }
 
-      assert {200, ^answer} = describe_it(ctx.laptop, material)
-      assert {200, ^answer} = describe_it(ctx.laptop, material)
+      # Tests log from `warning` up, and this is written at `info`.
+      Logger.put_module_level(Sixnet.Overlay.EnrollmentFlow, :info)
+      on_exit(fn -> Logger.delete_module_level(Sixnet.Overlay.EnrollmentFlow) end)
+
+      log =
+        capture_log([level: :info], fn ->
+          assert {200, ^answer} = describe_it(ctx.laptop, material)
+          assert {200, ^answer} = describe_it(ctx.laptop, material)
+        end)
+
+      Logger.delete_module_level(Sixnet.Overlay.EnrollmentFlow)
+
+      # Each answer is on record, with who asked, and nothing secret.
+      assert log =~ "overlay describe answered"
+      assert log =~ material["enrollment_id"]
+      assert log =~ ctx.laptop.id
+      refute log =~ material["nonce"]
       run_jobs()
 
       # Nothing came of asking, twice.
@@ -638,6 +661,43 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       # And the enrolment is as good as it was.
       assert {200, %{"network_id" => joined}} = attach(ctx.laptop, material)
       assert joined == network.id
+    end
+
+    # What it is told is what presenting the enrolment then does: an address
+    # in each network named, and in no other.
+    test "and is told every network the enrolment would put it in", ctx do
+      material = mint!(ctx.two)
+      assert {200, %{"networks" => named, "person" => true}} = describe_it(ctx.laptop, material)
+
+      assert {200, _attached} = attach(ctx.laptop, material)
+      run_jobs()
+
+      granted =
+        for network <- ctx.two.networks,
+            %{"nodes" => nodes} =
+              call!(ctx.two.credential, :get, "/networks/#{network}/nodes", 200),
+            Enum.any?(nodes, &(&1["node_id"] == ctx.laptop.id and is_binary(&1["address"]))),
+            do: network
+
+      assert length(granted) == 2
+      assert Enum.sort(Enum.map(named, & &1["id"])) == Enum.sort(granted)
+      assert hd(named)["id"] == hd(ctx.two.networks)
+
+      # Nothing of the tenant it is in already, nor the platform's own.
+      refute Enum.any?(named, &(&1["id"] in ctx.one.networks))
+      refute Enum.any?(named, &(&1["id"] == Network.platform_id()))
+    end
+
+    # One she joins later reaches the device too, which is why the answer
+    # says the enrolment is a person's.
+    test "and a network its person joins before it is presented is named as well", ctx do
+      material = mint!(ctx.two)
+      third = network!(ctx.two.credential)
+      call!(ctx.two.credential, :put, "/networks/#{third}/members/#{ctx.two.person}", 200)
+
+      assert {200, %{"networks" => named}} = describe_it(ctx.laptop, material)
+      assert third in Enum.map(named, & &1["id"])
+      assert length(named) == 3
     end
 
     test "and is told nothing without the nonce, or about no enrolment", ctx do

@@ -551,14 +551,22 @@ lost, send the same call again. Otherwise the answer is an `error`:
 | 409 | `organization_closed` | The network is closed |
 | 422 | `invalid_request` | The body is not an `enrollment_id` and a `nonce` |
 
-Before it sends that, the device may ask which network the enrolment is for,
-so that its person can be told before agreeing: `POST /overlay/enroll/describe`
-with the same body and the same credential. The answer is 200 with the
-`enrollment_id` and the `network_id`, `network_name` and `network_slug` of its
-network. It uses nothing and records nothing, and it answers for any enrolment
-whose nonce this is, so only the attach says whether the enrolment is still
-good. It is 401 as above, 403 `refused` for a wrong nonce or no such
-enrolment, and 422 `invalid_request`.
+Before it sends that, the device may ask what the enrolment is for, so that
+its person can be told before agreeing: `POST /overlay/enroll/describe` with
+the same body and the same credential. The answer is 200 with:
+
+| Field | What it is |
+|---|---|
+| `enrollment_id` | The enrolment asked about |
+| `network_id`, `network_name`, `network_slug` | The enrolment's own network |
+| `person` | Whether the enrolment is a person's. A person's device is in every network the person belongs to and follows them: one they join later reaches it too |
+| `networks` | Every network presenting the enrolment would put the device in, each as `id`, `name` and `slug`, the enrolment's own first |
+
+It uses nothing and records nothing but a log line for each answer, and it
+answers for any enrolment whose nonce this is, so only the attach says
+whether the enrolment is still good. It is 401 as above, 403 `refused` for a
+wrong nonce or no such enrolment, and 422 `invalid_request`. Like the
+exchange and the attach, it is not rate limited.
 
 Each tenant sees the device as its own, with its own owner and name for it, and
 nothing that says another has it. That covers every call above, `world`
