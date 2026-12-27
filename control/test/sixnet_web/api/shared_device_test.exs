@@ -285,6 +285,57 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       end
     end
 
+    # A tenant that judges a device by when it joined must not take one it was
+    # given today for one that joined when the other tenant enrolled it.
+    test "and each tenant is told when it came to have it, not when the other did", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      when_one = registered_at(one, laptop)
+      assert when_one == claimed_at(one, laptop)
+
+      # The node's id says when it first registered, and only the tenant that
+      # enrolled it then may read its own time as that.
+      {:ok, <<ms::48, _rest::bits>>} = Ecto.UUID.dump(laptop.id)
+      first = DateTime.from_unix!(ms, :millisecond)
+      assert DateTime.diff(when_one, first, :millisecond) in 0..5_000
+
+      Process.sleep(5)
+      attach!(ctx)
+      when_two = registered_at(two, laptop)
+      assert when_two == claimed_at(two, laptop)
+      assert DateTime.compare(when_two, when_one) == :gt
+      assert registered_at(one, laptop) == when_one
+
+      for tenant <- [one, two],
+          %{"nodes" => nodes} = read(tenant, "/nodes"),
+          %{"node_id" => id} = node <- nodes do
+        assert Map.has_key?(node, "registered_at")
+        # The gateway is in the network, and is nobody's there to date.
+        assert is_nil(node["registered_at"]) == (id == ctx.gateway)
+      end
+
+      # Let go of and given again, it is as new as the giving.
+      revoke!(two, laptop)
+      Process.sleep(5)
+      attach!(ctx)
+      assert DateTime.compare(registered_at(two, laptop), when_two) == :gt
+      assert registered_at(one, laptop) == when_one
+    end
+
+    defp registered_at(tenant, laptop) do
+      %{"registered_at" => at} = read(tenant, "/nodes/#{laptop.id}")
+      {:ok, at, 0} = DateTime.from_iso8601(at)
+      at
+    end
+
+    defp claimed_at(tenant, laptop) do
+      Repo.one!(
+        from(c in NodeClaim,
+          where: c.node_id == ^laptop.id and c.tenant_id == ^tenant.id and is_nil(c.ended_at),
+          select: c.claimed_at
+        )
+      )
+    end
+
     test "again after a lost answer, with the same answer and no change", ctx do
       material = mint!(ctx.two)
       assert {200, answer} = attach(ctx.laptop, material)

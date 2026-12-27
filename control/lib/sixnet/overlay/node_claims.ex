@@ -85,6 +85,28 @@ defmodule Sixnet.Overlay.NodeClaims do
     Enum.zip_with(records, nodes, &%{&1 | node: &2})
   end
 
+  @doc """
+  When a network's tenant came to have each of these nodes, by id: the time of
+  its own live claim. That is when the node registered for the tenant that
+  enrolled it, and when it was attached for one that was given it later.
+
+  Only a claim of the tenant's own answers. The platform's gateway is in
+  every network and was claimed by nobody there, and a node the tenant has let
+  go of is no longer its to date, so neither is in the map.
+  """
+  @spec claimed_in([Ecto.UUID.t()], Ecto.UUID.t()) :: %{Ecto.UUID.t() => DateTime.t()}
+  def claimed_in([], _network_id), do: %{}
+
+  def claimed_in(node_ids, network_id) do
+    Repo.all(
+      from(claim in subquery(live_in(network_id)),
+        where: claim.node_id in ^Enum.uniq(node_ids),
+        select: {claim.node_id, claim.claimed_at}
+      )
+    )
+    |> Map.new()
+  end
+
   @doc "The node as one claim has it. See `seen_in/2`."
   @spec view(Node.t(), NodeClaim.t() | nil) :: Node.t()
   def view(%Node{} = node, nil) do
