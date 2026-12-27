@@ -13,7 +13,7 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: about six for scenarios a to f (`--no-accounts`) and about five for g to
+Mac: about six for scenarios a to f (`--no-accounts`) and about four for g to
 j (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
@@ -191,7 +191,7 @@ In CI, [`.github/workflows/stack.yml`](../.github/workflows/stack.yml) runs it
 on each pull request that touches `client/`, `control/`, `accounts/` or
 `stack/`, and by hand, where a head revision can be given. It runs as two jobs
 side by side, `--no-accounts` and `--accounts`, each with a PostgreSQL of its
-own.
+own. Each takes about eight minutes.
 
 ## Bumping the lock
 
