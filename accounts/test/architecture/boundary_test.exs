@@ -122,14 +122,38 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
     assert calls_out?(":httpc.request(url)")
   end
 
-  test "the node-facing routes are never called" do
-    assert offenders(&(&1 =~ "/overlay/"), service_files()) == []
+  # A device that signed in leaves at this service's address, so the one
+  # node-facing route there is here is its own withdrawal, passed on as it
+  # came (`SixnetAccountsWeb.NodeWithdrawalController`). It is named where it
+  # is served, where it is sent, and where both are tested.
+  @withdrawal [
+    @client,
+    "lib/sixnet_accounts_web/controllers/node_withdrawal_controller.ex",
+    "lib/sixnet_accounts_web/router.ex",
+    "test/sixnet_accounts_web/node_withdrawal_test.exs"
+  ]
+
+  defp node_routes(text),
+    do: Regex.scan(~r{/overlay(?:/[\w/]*)?}, text) |> List.flatten() |> Enum.uniq()
+
+  test "the node-facing routes are never called, but for a node's own withdrawal, passed on" do
+    named = offenders(&(&1 =~ "/overlay"), service_files())
+    assert Enum.sort(named) == Enum.sort(@withdrawal)
+
+    for path <- named do
+      assert node_routes(files()[path]) -- ["/overlay/self/revoke", "/overlay/self"] == [], path
+    end
+
+    # The one call that is sent there is the client's, and has no credential
+    # of this service's in it.
+    assert node_routes(files()[@client]) == ["/overlay/self/revoke"]
+    assert node_routes("post \"/overlay/enroll/attach\"") == ["/overlay/enroll/attach"]
 
     # Only the integration test, as the head and as a device, and only the
     # routes those two have.
     played = ["/overlay/enroll", "/overlay/head", "/overlay/self"]
 
-    for path <- offenders(&(&1 =~ "/overlay/")) do
+    for path <- offenders(&(&1 =~ "/overlay/")) -- @withdrawal do
       assert String.starts_with?(path, @e2e), path
       named = Regex.scan(~r{/overlay/\w*}, files()[path]) |> List.flatten() |> Enum.uniq()
       assert named -- played == [], path
