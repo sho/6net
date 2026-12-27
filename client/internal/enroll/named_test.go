@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,12 +156,33 @@ func (g *gateway) start(t *testing.T, pinned string) (*http.Client, string) {
 	return client, base
 }
 
-func quickly(t *testing.T, wait time.Duration) {
+// clock counts the wait instead of spending it: a pause returns at once and
+// moves the time on by what it was asked to wait. So how many times a call is
+// made, and when the wait is over, depend on nothing but the waits themselves,
+// however slow the machine is.
+type clock struct {
+	now    time.Time
+	paused []time.Duration
+}
+
+func counted(t *testing.T) *clock {
 	t.Helper()
 
-	first, most, whole := namedFirst, namedMost, namedWait
-	namedFirst, namedMost, namedWait = time.Millisecond, 4*time.Millisecond, wait
-	t.Cleanup(func() { namedFirst, namedMost, namedWait = first, most, whole })
+	c := &clock{now: time.Unix(1_800_000_000, 0)}
+
+	now, wait := namedNow, namedPause
+	namedNow = func() time.Time { return c.now }
+	namedPause = func(ctx context.Context, wait time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.paused = append(c.paused, wait)
+		c.now = c.now.Add(wait)
+		return nil
+	}
+	t.Cleanup(func() { namedNow, namedPause = now, wait })
+
+	return c
 }
 
 func joining(t *testing.T) (Env, *state.Store) {
@@ -180,7 +202,7 @@ func joining(t *testing.T) (Env, *state.Store) {
 // gateway whose certificate names its other organizations and not this one
 // yet. The exchange waits, says so, and succeeds when the certificate does.
 func TestExchangeWaitsForACertificateThatDoesNotNameTheAddressYet(t *testing.T) {
-	quickly(t, 5*time.Second)
+	waits := counted(t)
 	ca := newAuthority(t)
 
 	behind := ca.leaf(t, []netip.Addr{otherOrganization}, nil)
@@ -212,13 +234,17 @@ func TestExchangeWaitsForACertificateThatDoesNotNameTheAddressYet(t *testing.T) 
 	if len(said) != 3 || !strings.Contains(said[0], "does not name") {
 		t.Errorf("the wait was said %d times (%q), want once for each refused handshake", len(said), said)
 	}
+	if want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}; !slices.Equal(waits.paused, want) {
+		t.Errorf("it waited %s, want %s", waits.paused, want)
+	}
 }
 
 // A gateway that never comes to name the address is a failure, after the wait
 // and not before, and it is the verification's own error: nothing was
 // accepted in the meantime.
 func TestTheWaitForACertificateEnds(t *testing.T) {
-	quickly(t, 50*time.Millisecond)
+	waits := counted(t)
+	began := waits.now
 	ca := newAuthority(t)
 
 	g := &gateway{}
@@ -238,8 +264,21 @@ func TestTheWaitForACertificateEnds(t *testing.T) {
 	if _, fatal := exitcodes.Of(err); fatal {
 		t.Errorf("the error carries an exit code, want the plain failure it always was: %v", err)
 	}
-	if got := g.handshakes.Load(); got < 3 {
-		t.Errorf("the gateway saw %d handshakes in the wait, want several", got)
+
+	// One, two and four seconds, then every eight for as long as another
+	// eight fits in the two minutes: fourteen of those, which ends a second
+	// short of them.
+	if got := len(waits.paused); got != 17 {
+		t.Errorf("it waited %d times (%s), want 17", got, waits.paused)
+	}
+	if most := slices.Max(waits.paused); most != namedMost {
+		t.Errorf("the longest wait was %s, want %s", most, namedMost)
+	}
+	if waited := waits.now.Sub(began); waited > namedWait || waited < namedWait-namedMost {
+		t.Errorf("it gave up after %s, want within %s of %s and not past it", waited, namedMost, namedWait)
+	}
+	if got := g.handshakes.Load(); got != 18 {
+		t.Errorf("the gateway saw %d handshakes, want one before each wait and the last", got)
 	}
 	if _, err := store.LoadNode(); err == nil {
 		t.Error("an identity was written down by an exchange that never happened")
@@ -292,7 +331,7 @@ func TestOnlyAMissingAddressIsWaitedFor(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			quickly(t, 5*time.Second)
+			waits := counted(t)
 
 			g := &gateway{}
 			g.certificate.Store(c.certificate)
@@ -308,14 +347,20 @@ func TestOnlyAMissingAddressIsWaitedFor(t *testing.T) {
 			if got := g.handshakes.Load(); got != 1 {
 				t.Errorf("the gateway saw %d handshakes, want the one that was refused", got)
 			}
+			if len(waits.paused) != 0 {
+				t.Errorf("it waited %s, want no wait at all", waits.paused)
+			}
 		})
 	}
 }
 
-// A daemon told to stop while it waits stops, and says it was told to.
+// A daemon told to stop while it waits stops, and says it was told to. It is
+// told here as the wait begins, which is the real one and an hour long: the
+// test ends because the wait was left, and not because it ran out.
 func TestTheWaitForACertificateStopsWhenToldTo(t *testing.T) {
-	quickly(t, time.Hour)
-	namedFirst, namedMost = time.Minute, time.Minute
+	first, most, whole := namedFirst, namedMost, namedWait
+	namedFirst, namedMost, namedWait = time.Hour, time.Hour, 3*time.Hour
+	t.Cleanup(func() { namedFirst, namedMost, namedWait = first, most, whole })
 
 	ca := newAuthority(t)
 
@@ -324,17 +369,16 @@ func TestTheWaitForACertificateStopsWhenToldTo(t *testing.T) {
 	client, base := g.start(t, ca.pem)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	g.after = func(int64) { time.AfterFunc(10*time.Millisecond, cancel) }
+	ctx = WithLog(ctx, func(string, ...any) { cancel() })
 
 	env, store := joining(t)
-	began := time.Now()
 	_, err := Exchange(ctx, client, base, env, store)
 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Exchange = %v, want the cancellation", err)
 	}
-	if waited := time.Since(began); waited > 10*time.Second {
-		t.Errorf("stopping took %s", waited)
+	if got := g.handshakes.Load(); got != 1 {
+		t.Errorf("the gateway saw %d handshakes, want the one it was waiting after", got)
 	}
 }
 
