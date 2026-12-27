@@ -176,6 +176,11 @@ jobs:
         working-directory: client
         run: make release-packages VERSION="$VERSION"
 
+      # publish-image asks this script whether to move :latest, and runs only
+      # for a published release, so its cases are tried here.
+      - name: Test when latest moves
+        run: client/release/moves-latest_test.sh
+
       - name: Check the checksums and the manifest
         working-directory: client/dist
         run: |
@@ -428,15 +433,24 @@ jobs:
           gh release download "$TAG" --pattern manifest.json --pattern SHA256SUMS --dir "$RUNNER_TEMP/published"
           (cd "$RUNNER_TEMP/published" && sha256sum --check --ignore-missing SHA256SUMS)
           test "$(jq -r .latest_version "$RUNNER_TEMP/published/manifest.json")" = "$version"
+          # latest only ever moves forward: not for a pre-release, and not
+          # when a newer release is already published.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+            .[] | select((.draft or .prerelease) | not) | .tag_name
+            | select(startswith("client/v")) | ltrimstr("client/v")' > "$RUNNER_TEMP/published/versions"
+          latest=$(client/release/moves-latest.sh "$version" "$PRERELEASE" < "$RUNNER_TEMP/published/versions")
+          if [ "$latest" = yes ]; then
+            echo "::notice::Pushing $IMAGE:$version and moving $IMAGE:latest to it."
+          else
+            echo "::notice::Pushing $IMAGE:$version only. latest stays where it is (${latest#no: })."
+          fi
           {
             echo "version=$version"
             echo "go=$(sed -n 's/^go //p' client/go.mod)"
             echo "commit=$(git rev-parse HEAD)"
             echo "tags<<EOF"
             echo "$IMAGE:$version"
-            # latest moves only for a release that is not a pre-release, by
-            # its own flag and by its version.
-            if [ "$PRERELEASE" = false ] && [[ $version != *-* ]]; then echo "$IMAGE:latest"; fi
+            if [ "$latest" = yes ]; then echo "$IMAGE:latest"; fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
