@@ -1044,12 +1044,15 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   It changes nothing: the enrolment is not spent, nothing is claimed,
   and a nonce another device has used is not recorded as taken until it is
-  presented to `attach/2`. So it answers for any enrolment whose nonce this is,
-  spent or expired included, and whether `attach/2` would go on to accept it is
-  `attach/2`'s to say. Each answer is logged, with the device that asked.
+  presented to `attach/2`. Each answer is logged, with the device that asked.
 
-  `:refused` is the one refusal: there is no such enrolment, or the nonce is
-  not its nonce.
+  It answers only for an enrolment `attach/2` could still take: issued, not
+  expired, bound to no device, and not a runtime's, a computer's or the
+  platform's. An enrolment's string outlives its use, and is not a lasting
+  key to what its person belongs to.
+
+  `:refused` is the one refusal, and says no more than its name: there is no
+  such enrolment, the nonce is not its nonce, or it is one of those.
   """
   @spec describe(Node.t(), exchange_request()) ::
           {:ok,
@@ -1067,6 +1070,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     with %Enrollment{nonce_hash: nonce_hash} = enrollment when is_binary(nonce_hash) <-
            Repo.get(Enrollment, enrollment_id),
          true <- Plug.Crypto.secure_compare(hash(nonce), nonce_hash),
+         :ok <- presentable(enrollment),
          %Network{} = home <- Repo.get(Network, enrollment.organization_id) do
       networks = [home | Enum.reject(belonged_to(enrollment), &(&1.id == home.id))]
 
@@ -1087,13 +1091,26 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     else
       _no ->
         Logger.warning(
-          "overlay describe named no enrollment, or not with its nonce - " <>
+          "overlay describe named no enrollment, not with its nonce, or one that " <>
+            "cannot be presented any more - " <>
             "enrollment_id: #{enrollment_id}, node_id: #{node.id}"
         )
 
         {:error, :refused}
     end
   end
+
+  # Whether `attach/2` could still take the enrolment from a device: the
+  # clause of `attach_bound/2` that claims, without its locks. A spent,
+  # expired or ended one, and one that is never attached, has nothing to say.
+  defp presentable(
+         %Enrollment{state: :issued, node_id: nil, case_runtime_id: nil, computer_id: nil} =
+           enrollment
+       ) do
+    if live?(enrollment), do: admitted(enrollment), else: {:error, :refused}
+  end
+
+  defp presentable(%Enrollment{}), do: {:error, :refused}
 
   # The networks the enrolment's person belongs to, by name: where their
   # device comes to be (`grant_organizations/1`, and the reconciliation a

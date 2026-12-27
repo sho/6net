@@ -737,19 +737,79 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       end)
     end
 
-    test "and asking does not tell on a nonce another device has used", ctx do
+    # An enrolment's string outlives its use. It is not a lasting key to what
+    # its person belongs to: once the attach could not take it, asking about
+    # it is answered as asking about nothing is, and writes nothing.
+    defp refuse_described(laptop, material) do
+      unknown = %{material | "enrollment_id" => UUIDv7.generate()}
+      events = Repo.aggregate(EnrollmentEvent, :count)
+      state = Repo.get!(Enrollment, material["enrollment_id"]).state
+
+      capture_log(fn ->
+        assert {403, refusal} = describe_it(laptop, material)
+        assert {403, ^refusal} = describe_it(laptop, unknown)
+        assert refusal == %{"error" => "refused"}
+      end)
+
+      assert Repo.aggregate(EnrollmentEvent, :count) == events
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == state
+    end
+
+    test "and is told nothing of one another device has used, which is not told on", ctx do
       material = attach!(ctx)
       other = join_laptop!(ctx.one)
-      events = Repo.aggregate(EnrollmentEvent, :count)
+
+      # Her person has joined another network since it was used.
+      third = network!(ctx.two.credential)
+      call!(ctx.two.credential, :put, "/networks/#{third}/members/#{ctx.two.person}", 200)
 
       # Asking is not presenting: the enrolment stands until it is presented.
-      assert {200, %{"network_id" => _}} = describe_it(other, material)
-      assert Repo.aggregate(EnrollmentEvent, :count) == events
+      refuse_described(other, material)
       refute Repo.get!(Enrollment, material["enrollment_id"]).state == :compromised
 
       capture_log(fn ->
         assert {403, %{"error" => "compromised"}} = attach(other, material)
       end)
+    end
+
+    test "nor of one it used itself, or one a device joined with", ctx do
+      refuse_described(ctx.laptop, attach!(ctx))
+
+      registered = mint!(ctx.two)
+      register!(registered)
+      run_jobs()
+      refuse_described(ctx.laptop, registered)
+    end
+
+    test "nor of one that has expired", ctx do
+      material = mint!(ctx.two)
+      assert {200, _described} = describe_it(ctx.laptop, material)
+
+      Repo.update_all(
+        from(e in Enrollment, where: e.id == ^material["enrollment_id"]),
+        set: [preauth_expires_at: DateTime.add(DateTime.utc_now(), -1)]
+      )
+
+      refuse_described(ctx.laptop, material)
+    end
+
+    test "nor of the platform's, or of a computer's machine's", ctx do
+      computer = machine!(ctx.two.credential, hd(ctx.two.networks))
+      Repo.update_all(from(s in Subject, where: s.id == ^computer), set: [computer_id: computer])
+      gateway = Repo.get!(Node, ctx.gateway).machine_id
+
+      for {network, machine} <- [
+            {Network.platform_id(), gateway},
+            {hd(ctx.two.networks), computer}
+          ] do
+        actor = Actor.system(:test, network_id: network)
+        owner = %{machine_id: machine, nonce_hash: Credentials.hash(machine)}
+        {:ok, minted} = Overlay.mint_enrollment(actor, owner)
+        until = DateTime.add(DateTime.utc_now(), 600)
+        {:ok, _issued} = Overlay.issue_enrollment(actor, minted, "pak-#{minted.id}", until)
+
+        refuse_described(ctx.laptop, %{"enrollment_id" => minted.id, "nonce" => machine})
+      end
     end
   end
 
