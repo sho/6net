@@ -102,6 +102,21 @@ defmodule Sixnet.Overlay.RenderWorker do
       is where they read it — `overlay_render_marks.outcome` says
       `awaiting_gateway` for exactly these nodes, on every pass, for as long as
       it lasts.
+
+      **What the node has lost is still taken away.** Waiting for one
+      organization's gateway must not keep a node in another it is out of: a
+      laptop two tenants have, whose claim in the first lapses while the
+      second is between gateways, would otherwise keep the first's addresses
+      for as long as the swap took. So when the World the node holds names an
+      address it has no live place for any more — the claim lapsed or was
+      released, the organization closed, the grant ended — that World is
+      written again without it (`Sixnet.Overlay.Render.without/3`): the
+      address, its name, its organization's records and every filter rule it
+      is an end of. Everything else stays as it was, the waiting
+      organization's part included, and the outcome is still
+      `awaiting_gateway`. The config is not written: it names a gateway, and
+      it is rendered whole when there is one. The same holds for a node left
+      with only places it holds through a link, which is `:ungranted`.
     * `:closed` — every live grant the node holds is in a closed
       organization, or in one whose tenant's claim on the node has lapsed.
       This one may write: an empty World over the one the node held, once.
@@ -364,6 +379,7 @@ defmodule Sixnet.Overlay.RenderWorker do
     case inputs(node, now) do
       {:ok, inputs} -> write(node, inputs)
       :closed -> withdraw(node, now)
+      {:narrow, reason, places} -> narrow(node, places, reason)
       {:skip, reason} -> {:ok, reason}
     end
   end
@@ -382,8 +398,8 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp inputs(%Node{} = node, now) do
     with {:ok, places, lapsed} <- live_places(node.id, now),
          direct_places = Enum.filter(places, &is_nil(&1.link_id)),
-         true <- direct_places != [] || {:skip, :ungranted},
-         {:ok, gateways} <- gateways(direct_places) do
+         true <- direct_places != [] || {:narrow, :ungranted, places},
+         {:ok, gateways} <- gateways(direct_places, places) do
       home = hd(direct_places)
       org_ids = Enum.map(places, & &1.organization_id)
       policies = Policies.parsed_by_org(org_ids)
@@ -472,13 +488,14 @@ defmodule Sixnet.Overlay.RenderWorker do
     end)
   end
 
-  # One gateway per organization the node is live in, or nothing to render.
-  defp gateways(places) do
+  # One gateway per organization the node is live in, or nothing to render:
+  # only what the node has lost is taken out of the World it holds.
+  defp gateways(direct_places, places) do
     gateways =
-      Map.new(places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
+      Map.new(direct_places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
 
     if Enum.any?(gateways, fn {_org_id, service} -> is_nil(service) end) do
-      {:skip, :awaiting_gateway}
+      {:narrow, :awaiting_gateway, places}
     else
       {:ok, gateways}
     end
@@ -570,6 +587,28 @@ defmodule Sixnet.Overlay.RenderWorker do
         else
           {:ok, :closed}
         end
+    end
+  end
+
+  # ── What cannot be rendered, less what was lost ───────────────────────────
+  #
+  # `places` are the node's live ones. The World it holds is written again
+  # without any address that is not among them, and is otherwise left as it
+  # is: see `:awaiting_gateway` in the moduledoc. A node that has lost nothing
+  # writes nothing, as before.
+  defp narrow(%Node{} = node, places, reason) do
+    kept = Enum.map(places, &Render.address/1)
+
+    with %{rendered: %{"addresses" => held_addresses} = held} = latest <-
+           Store.latest_world(node.id),
+         [_ | _] = gone <- held_addresses -- kept do
+      world = held |> Render.without(gone, kept) |> Map.put("revision", next_revision(latest))
+
+      with {:ok, {_revision, _change}} <-
+             Store.put_world(Repo, node.id, world["renderer_version"], world),
+           do: {:ok, {reason, true}}
+    else
+      _nothing_lost -> {:ok, reason}
     end
   end
 
@@ -762,11 +801,15 @@ defmodule Sixnet.Overlay.RenderWorker do
   # What the render came to, from what it wrote. The mark records it inside the
   # transaction and the telemetry event reports it outside, and they are the
   # same answer because they are the same function.
-  defp outcome({:closed, _world}), do: :closed
+  # The outcomes that may write a World and never a config: one taken away
+  # whole, or less what the node lost.
+  @withdrawals [:closed, :awaiting_gateway, :ungranted]
+
+  defp outcome({reason, _world}) when reason in @withdrawals, do: reason
   defp outcome({world, config}), do: if(world or config, do: :rendered, else: :unchanged)
   defp outcome(reason) when is_atom(reason), do: reason
 
-  defp report({:ok, {:closed, world} = written}) do
+  defp report({:ok, {reason, world} = written}) when reason in @withdrawals do
     {%{world_revisions: count(world), config_revisions: 0}, outcome(written)}
   end
 

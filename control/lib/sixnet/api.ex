@@ -432,9 +432,8 @@ defmodule Sixnet.Api do
 
   defp device_label(_other), do: {:error, :invalid}
 
-  # A year of seconds fits many times over; the bound is there so the instant
-  # it names can always be written.
-  @max_claim_seconds 100 * 366 * 86_400
+  # Ten years. The column is a 32-bit integer, and nobody means longer.
+  @max_claim_seconds 10 * 365 * 86_400
 
   defp claim_expires_in(%{"claim_expires_in" => seconds})
        when is_integer(seconds) and seconds in 1..@max_claim_seconds//1,

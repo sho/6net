@@ -341,6 +341,61 @@ defmodule Sixnet.Overlay.Render do
     |> computer(opts.computer)
   end
 
+  @doc """
+  A World as it was rendered, less the node's places at the addresses `gone`.
+  `kept` are the addresses it still has a place at.
+
+  For `Sixnet.Overlay.RenderWorker` when it cannot render the node whole and
+  the World it holds names a place the node has lost. Out go the addresses,
+  the names they answered to, every filter rule one of them is an end of, and
+  the records of an organization the node is in no more, which are the ones
+  that resolve into its `/80`. Nothing else is touched.
+
+  It reads the sections `world_for/6` writes. One it does not know would be
+  left as it is, so a section that can name an address belongs here too.
+  """
+  @spec without(map(), [String.t()], [String.t()]) :: map()
+  def without(world, gone, kept) do
+    gone = MapSet.new(gone)
+    left = MapSet.difference(MapSet.new(gone, &net80/1), MapSet.new(kept, &net80/1))
+    addresses = Map.get(world, "addresses", [])
+    names = Map.get(world, "names", [])
+
+    # A name per address, in the same order. A World that is not so is one
+    # this cannot pair, and keeps no name.
+    names =
+      if length(names) == length(addresses),
+        do: for({address, name} <- Enum.zip(addresses, names), address not in gone, do: name),
+        else: []
+
+    Map.merge(world, %{
+      "addresses" => Enum.reject(addresses, &(&1 in gone)),
+      "names" => names,
+      "dns" =>
+        Enum.reject(
+          Map.get(world, "dns", []),
+          &(&1["addr"] in gone or net80(&1["addr"]) in left)
+        ),
+      "filters" => Enum.reject(Map.get(world, "filters", []), &end_of?(&1, gone))
+    })
+  end
+
+  defp end_of?(rule, gone) do
+    (List.wrap(rule["src"]) ++ List.wrap(rule["dst"]))
+    |> Enum.any?(&(is_binary(&1) and hd(String.split(&1, "/")) in gone))
+  end
+
+  # The `/80` an overlay address is in, and the text itself for anything
+  # else, which is then in no organization's.
+  defp net80(text) when is_binary(text) do
+    case text |> String.split("/") |> hd() |> String.to_charlist() |> :inet.parse_address() do
+      {:ok, {a, b, c, d, e, _f, _g, _h}} -> {a, b, c, d, e}
+      _other -> text
+    end
+  end
+
+  defp net80(other), do: other
+
   # Canonical provider FQDN aliases (`<source_label>.<provider_slug>.<base>`)
   # pointing at the consumer-org guest `/128` for every linked target this node
   # has a filter edge to, omitted when this node already holds a direct grant in

@@ -345,7 +345,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `POST /api/v1/networks/:id/computers/:computer_id/enrollments` | Lets a computer's machine join: see [a computer's node](#a-computers-node) |
 | `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
 | `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
-| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label`. With `claim_expires_in`, a number of seconds, the tenant's claim on the device lapses that long after it joins: see [a claim that lapses](#a-claim-that-lapses). Without it the claim never lapses. The machine and computer calls refuse it, 422 `claim_expiry_not_allowed` |
+| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label`. With `claim_expires_in`, a number of seconds up to ten years (315360000), the tenant's claim on the device lapses that long after it joins: see [a claim that lapses](#a-claim-that-lapses). Without it the claim never lapses. The machine and computer calls refuse it, 422 `claim_expiry_not_allowed` |
 | `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network. `presence` is [what the node last reported](#a-node-by-itself), and for the gateway only `last_seen_at`. `registered_at` is when the tenant came to have the node: when it registered, or for a device another tenant enrolled, when it was [attached](#one-device-two-tenants). It is null for the gateway. `enrollment_id` is the enrolment that made that claim, which is the one to [take back](#taking-back-an-enrolment) to let go of the node as the tenant has it now and of no later claim. It is null where no enrolment made the claim, as for the gateway. `claim_expires_at` and `claim_lapsed` are as for [a node by itself](#a-node-by-itself): a device whose claim has lapsed is still listed, with the address it keeps |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
@@ -594,8 +594,18 @@ nothing has ended:
   path with the expiry of its own it had. It is still in `GET /nodes`, with
   `claim_lapsed` true.
 
+The lapse is taken from the device's World within a minute or so of the
+time: a job every minute records the claims that have come due, by the
+database's clock, and has the device and every node of those networks
+rendered again. A recorded lapse stays one until the claim is renewed,
+whatever a machine's clock says. It does not wait for anything in another
+tenant's networks: a device that cannot be rendered whole, because another
+network it is in has no gateway for the moment, is still written without
+what it lost. That is so too for a closed network and a removed device.
+
 Renewing the claim puts the device back as it was, with the same addresses,
-names, services and paths. The expiry is the claim's and the claim is one
+names, services and paths. The tenant has had the device since it first did:
+`registered_at` does not move. The expiry is the claim's and the claim is one
 tenant's: a device another tenant has too keeps its place in that one's
 networks, and neither can read or set the other's. A tenant with no claim on
 the device is answered 404.

@@ -44,6 +44,11 @@ defmodule Sixnet.Overlay.ClaimExpiry do
   takes a `now` and compares, as `Sixnet.Overlay.ReachGrants` does for a
   path. `Sixnet.Overlay.ClaimExpirySweeper` records the lapse and has the
   documents rendered again, which is when the head and the peers are told.
+
+  The sweep reads the database's clock (`clock/0`), as the renderer does, and
+  a recorded lapse is a lapse to every reader until a renewal clears it. So a
+  render that follows a recorded lapse always leaves the device out, however
+  the clocks of the machines differ.
   """
 
   import Ecto.Query
@@ -53,8 +58,28 @@ defmodule Sixnet.Overlay.ClaimExpiry do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
-  @doc "Whether a claim has lapsed at `now`. One that has ended has not: it is over."
+  @doc """
+  The database's clock, which is the one a render is judged by
+  (`Sixnet.Overlay.Render.Store.clock/1`). The sweep and the writers that
+  decide whether a claim crossed into a lapse read this one too: a lapse
+  recorded by a clock that runs ahead of the renderer's would be rendered as
+  no lapse, and never looked at again.
+  """
+  @spec clock() :: DateTime.t()
+  def clock do
+    %Postgrex.Result{rows: [[%DateTime{} = at]]} = Repo.query!("SELECT clock_timestamp()", [])
+    at
+  end
+
+  @doc """
+  Whether a claim has lapsed at `now`. One that has ended has not: it is over.
+  One whose lapse is recorded has, whatever the clock says, until a renewal
+  clears the record.
+  """
   @spec lapsed?(NodeClaim.t(), DateTime.t()) :: boolean()
+  def lapsed?(%NodeClaim{ended_at: nil, expires_at: %DateTime{}, lapsed_at: %DateTime{}}, _now),
+    do: true
+
   def lapsed?(%NodeClaim{ended_at: nil, expires_at: %DateTime{} = expires_at}, now),
     do: DateTime.compare(expires_at, now) != :gt
 
@@ -110,7 +135,8 @@ defmodule Sixnet.Overlay.ClaimExpiry do
   defp lapsed_claims(node_ids, now) do
     from(claim in NodeClaim,
       where: claim.node_id in ^node_ids and is_nil(claim.ended_at),
-      where: not is_nil(claim.expires_at) and claim.expires_at <= ^now,
+      where: not is_nil(claim.expires_at),
+      where: claim.expires_at <= ^now or not is_nil(claim.lapsed_at),
       select: {claim.node_id, claim.tenant_id}
     )
     |> Repo.all()

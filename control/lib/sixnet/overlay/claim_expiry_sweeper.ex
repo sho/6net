@@ -22,8 +22,14 @@ defmodule Sixnet.Overlay.ClaimExpirySweeper do
 
   ## A pass is bounded
 
-  At most 500 claims, oldest id first. What a pass does not reach is still due
-  on the next one, a minute later.
+  500 claims at a time, oldest id first, and another 500 while every one of
+  the last was recorded, twenty times at most: 10,000 in a minute. What that
+  does not reach is still due on the next pass, a minute later.
+
+  ## The clock
+
+  The database's (`Sixnet.Overlay.ClaimExpiry.clock/0`), which is the one a
+  render is judged by.
   """
 
   use Oban.Worker,
@@ -38,8 +44,9 @@ defmodule Sixnet.Overlay.ClaimExpirySweeper do
 
   require Logger
 
-  # The most one pass will record. See the moduledoc.
+  # How many are read at a time, and how many times. See the moduledoc.
   @batch 500
+  @rounds 20
 
   @doc """
   Sweeps at `now`, and reports how many lapses it recorded:
@@ -50,9 +57,16 @@ defmodule Sixnet.Overlay.ClaimExpirySweeper do
   """
   @spec sweep() :: {:ok, %{lapsed: non_neg_integer()}}
   @spec sweep(DateTime.t()) :: {:ok, %{lapsed: non_neg_integer()}}
-  def sweep(now \\ DateTime.utc_now()) do
-    lapsed = now |> ClaimExpiry.due(@batch) |> Enum.count(&lapse(&1, now))
-    {:ok, %{lapsed: lapsed}}
+  @spec sweep(DateTime.t(), pos_integer()) :: {:ok, %{lapsed: non_neg_integer()}}
+  def sweep(now \\ ClaimExpiry.clock(), batch \\ @batch), do: sweep(now, batch, @rounds, 0)
+
+  defp sweep(now, batch, rounds, total) do
+    lapsed = now |> ClaimExpiry.due(batch) |> Enum.count(&lapse(&1, now))
+
+    # A round that could not record all it read would read the same again.
+    if lapsed == batch and rounds > 1,
+      do: sweep(now, batch, rounds - 1, total + lapsed),
+      else: {:ok, %{lapsed: total + lapsed}}
   end
 
   @impl Oban.Worker

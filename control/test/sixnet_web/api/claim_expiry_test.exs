@@ -17,6 +17,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.ClaimExpirySweeper
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
@@ -25,6 +26,8 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.RenderMark
+  alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias SixnetWeb.OverlayRouter
@@ -146,6 +149,22 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
     |> Repo.one!()
     |> Map.from_struct()
     |> Map.drop([:__meta__, :updated_at])
+  end
+
+  # When the tenant came to have the device, as the network's list says.
+  defp registered_at(tenant, network, laptop) do
+    %{"nodes" => nodes} = call!(tenant.credential, :get, "/networks/#{network}/nodes", 200)
+    Enum.find(nodes, &(&1["node_id"] == laptop.id))["registered_at"]
+  end
+
+  # A device whose claim is due in a second. It joins with a long one, which
+  # is then cut short: a join takes several calls, and a second may pass
+  # before the last of them on a busy machine.
+  defp soon_due!(tenant) do
+    laptop = join!(tenant, %{label: "laptop", claim_expires_in: 180 * @day})
+    soon = DateTime.utc_now() |> DateTime.add(1, :second) |> DateTime.to_iso8601()
+    assert %{"claim_lapsed" => false} = set(tenant, laptop, %{expires_at: soon, shorten: true})
+    laptop
   end
 
   defp kinds(laptop) do
@@ -333,10 +352,21 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       [network, _other] = one.networks
       enrollments = members(network, one.person) <> "/enrollments"
 
-      for bad <- [0, -1, "180", 1.5, 100 * 366 * @day + 1] do
+      # Ten years is the most, and what a 32-bit column cannot hold is refused
+      # as any other: it used to reach the database.
+      for bad <- [0, -1, "180", 1.5, 10 * 365 * @day + 1, 3_162_240_000] do
         assert %{"error" => "invalid"} =
-                 call!(one.credential, :post, enrollments, 422, %{claim_expires_in: bad})
+                 call!(one.credential, :post, enrollments, 422, %{
+                   label: "laptop",
+                   claim_expires_in: bad
+                 })
       end
+
+      assert %{"enrollment" => %{"enrollment_id" => _minted}} =
+               call!(one.credential, :post, enrollments, 201, %{
+                 label: "ten years",
+                 claim_expires_in: 10 * 365 * @day
+               })
 
       machine = machine!(one.credential, network)
       computer = site_computer!(one.credential, network)
@@ -461,11 +491,17 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       mine = addresses(one, laptop)
       rows = rows(laptop)
       reach = reach(one, laptop)
+      registered = registered_at(one, first, laptop)
+      assert is_binary(registered)
 
       lapse!(one, laptop)
       refute for(node <- nodes, do: standing(head_world(node))) == worlds
+      assert registered_at(one, first, laptop) == registered
 
       renew!(one, laptop)
+
+      # A renewal is not a new claim: the tenant has had the device since then.
+      assert registered_at(one, first, laptop) == registered
 
       # The same addresses, names and paths, to it and from it, on every node.
       assert for(node <- nodes, do: standing(head_world(node))) == worlds
@@ -504,7 +540,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   describe "the sweep" do
     test "records a lapse when the clock passes the expiry, once", ctx do
       %{one: one} = ctx
-      laptop = join!(one, %{label: "laptop", claim_expires_in: 1})
+      laptop = soon_due!(one)
       mine = addresses(one, laptop)
       claimed_at = claim(one, laptop).claimed_at
 
@@ -527,8 +563,55 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert said(laptop, "claim_lapsed") == 1
     end
 
+    # The app's clock may run ahead of the database's, which is the one a
+    # render is judged by. The lapse it records must still be one to the
+    # render that follows, because no later sweep looks at the claim again.
+    test "by a clock ahead of the renderer's still takes the device out", ctx do
+      %{one: one} = ctx
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      run_jobs()
+      mine = addresses(one, laptop)
+
+      later = DateTime.add(DateTime.utc_now(), 300, :second)
+      set(one, laptop, %{expires_at: DateTime.to_iso8601(later), shorten: true})
+      run_jobs()
+      assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(mine)
+
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep(DateTime.add(later, 1, :second))
+      run_jobs()
+
+      assert head_world(laptop)["addresses"] == []
+      refute names?(head_world(one.server), mine)
+      assert %{"claim_lapsed" => true} = node(one, laptop)
+
+      assert {401, %{"error" => "claim_expired"}} =
+               as_device(laptop, hd(one.networks), :get, "/overlay/self/config")
+
+      # And nothing is left for a later sweep to find.
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep(DateTime.add(later, 600, :second))
+
+      # A renewal clears the record, and the device is back.
+      renew!(one, laptop)
+      assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(mine)
+    end
+
+    test "goes on past the first batch while there is more due", ctx do
+      %{one: one} = ctx
+      laptops = for _n <- 1..3, do: join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      for laptop <- laptops, do: set(one, laptop, %{expires_at: @past, shorten: true})
+
+      assert {:ok, %{lapsed: 3}} = ClaimExpirySweeper.sweep(DateTime.utc_now(), 1)
+      for laptop <- laptops, do: assert(said(laptop, "claim_lapsed") == 1)
+    end
+
+    test "reads the database's clock when it is not given one" do
+      at = ClaimExpiry.clock()
+      assert %DateTime{} = at
+      assert abs(DateTime.diff(at, DateTime.utc_now())) < 60
+    end
+
     test "run as the job it is scheduled as", ctx do
-      laptop = join!(ctx.one, %{label: "laptop", claim_expires_in: 1})
+      laptop = soon_due!(ctx.one)
       Process.sleep(1_100)
 
       assert :ok = perform_job(ClaimExpirySweeper, %{})
@@ -722,6 +805,107 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
         assert open?(lapsed, laptop)
         assert standing(head_world(other.server)) == before
         refute Map.has_key?(config(laptop, hd(lapsed.networks)), "lapsed")
+      end
+    end
+
+    # The second tenant is between gateways, so the device cannot be rendered
+    # whole. What it has lost in the first is taken away all the same.
+    defp gateway!(tenant, status) do
+      Repo.update_all(
+        from(service in NodeService,
+          where: service.organization_id in ^tenant.networks and service.kind == :gateway
+        ),
+        set: [status: status]
+      )
+
+      for network <- tenant.networks,
+          do: {:ok, _jobs} = RenderWorker.enqueue_organization(network)
+
+      run_jobs()
+    end
+
+    defp outcome(laptop), do: Repo.get!(RenderMark, laptop.id).outcome
+
+    for {how, leave} <- [
+          {"its claim lapses", :lapse},
+          {"its networks close", :close},
+          {"its tenant removes the device", :remove}
+        ] do
+      test "leaves the first tenant's networks when #{how}, though the second's wait for a gateway",
+           ctx do
+        %{one: one, two: two, laptop: laptop} = ctx
+        [theirs, kept] = [addresses(one, laptop), addresses(two, laptop)]
+        whole = head_world(laptop)
+        assert Enum.sort(whole["addresses"]) == Enum.sort(theirs ++ kept)
+
+        # Nothing is lost yet, so nothing is written while it waits.
+        gateway!(two, :declared)
+        assert outcome(laptop) == :awaiting_gateway
+        assert head_world(laptop) == whole
+
+        case unquote(leave) do
+          :lapse ->
+            lapse!(one, laptop)
+
+          :close ->
+            for network <- one.networks,
+                do: call!(one.credential, :put, "/networks/#{network}/closure", 200)
+
+            run_jobs()
+
+          :remove ->
+            call!(
+              one.credential,
+              :delete,
+              "/networks/#{hd(one.networks)}/nodes/#{laptop.id}",
+              200
+            )
+
+            run_jobs()
+        end
+
+        assert outcome(laptop) == :awaiting_gateway
+        world = head_world(laptop)
+        assert world["revision"] > whole["revision"]
+
+        # None of the first tenant's: no address, name, record or rule.
+        assert Enum.sort(world["addresses"]) == Enum.sort(kept)
+        refute names?(world, theirs)
+        gone = for network <- one.networks, do: address!(network, ctx.gateway)
+        refute names?(world, gone)
+
+        # All of the second's, as it was: the name each of its addresses
+        # answers to, its gateway's record and every rule they are an end of.
+        assert world["names"] ==
+                 for(
+                   {address, name} <- Enum.zip(whole["addresses"], whole["names"]),
+                   address in kept,
+                   do: name
+                 )
+
+        assert length(world["names"]) == length(kept)
+        stays = kept ++ [address!(hd(two.networks), ctx.gateway)]
+
+        for section <- ~w(dns filters) do
+          assert world[section] == Enum.reject(whole[section], &names?(&1, theirs ++ gone)),
+                 section
+
+          assert Enum.any?(world[section], &names?(&1, stays)), section
+        end
+
+        assert Map.drop(world, ~w(revision addresses names dns filters)) ==
+                 Map.drop(whole, ~w(revision addresses names dns filters))
+
+        # Rendered again, the same World is not written twice.
+        {:ok, _jobs} = RenderWorker.enqueue([laptop.id])
+        run_jobs()
+        assert head_world(laptop) == world
+
+        # With its gateway back the second tenant's part is rendered whole.
+        gateway!(two, :approved)
+        assert outcome(laptop) == :rendered
+        assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(kept)
+        refute names?(head_world(laptop), theirs)
       end
     end
 

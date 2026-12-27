@@ -320,7 +320,9 @@ defmodule Sixnet.Overlay.Nodes do
   end
 
   defp move_claim_expiry(actor, %NodeClaim{node_id: node_id} = claim, expires_at) do
-    now = DateTime.utc_now()
+    # The renderer's clock: whether the claim crossed into a lapse is judged
+    # by the one the render that follows is.
+    now = ClaimExpiry.clock()
 
     event = %{
       kind: "claim_expiry_set",
