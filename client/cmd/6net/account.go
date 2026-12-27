@@ -41,6 +41,20 @@ type accountDeps struct {
 	// Attach gives this machine, which is on 6net already, to the tenant an
 	// enrolment was minted by. Nil is the real network (internal/attach).
 	Attach func(ctx context.Context, opts attach.Options) (attach.Result, error)
+	// OpenTTY opens the terminal this command was typed at, to ask a person on
+	// when standard input is taken up by something else. Nil, or an error, is
+	// no terminal.
+	OpenTTY func() (io.ReadWriteCloser, error)
+	// Owned reports a state directory that is not this account's to write in.
+	// Nil is attach.Owned.
+	Owned func(dir string) error
+}
+
+func (d accountDeps) owned(dir string) error {
+	if d.Owned != nil {
+		return d.Owned(dir)
+	}
+	return attach.Owned(dir)
 }
 
 func (d accountDeps) attach(ctx context.Context, opts attach.Options) (attach.Result, error) {
@@ -101,6 +115,7 @@ func defaultAccountDeps(stderr io.Writer) accountDeps {
 			return defaultJoinAndExchange(ctx, env, store, stderr)
 		},
 		IsTerminal:       isTerminalReader,
+		OpenTTY:          func() (io.ReadWriteCloser, error) { return os.OpenFile("/dev/tty", os.O_RDWR, 0) },
 		Hostname:         os.Hostname,
 		ServiceInstalled: sixnet.Service.Installed,
 		UninstallService: func(ctx context.Context, svc sixnet.Service) error {
@@ -423,13 +438,26 @@ func loginAttach(
 	deps accountDeps,
 ) error {
 	account := formatAccountName(me.Account)
-	question := fmt.Sprintf(
-		"This machine is on 6net already, as device %s, and not as a device of %s.\n"+
-			"Add it to that account as %q? It keeps its key and everything it already belongs to,\n"+
-			"and gets an address in each of the account's organisations.",
-		terminal.Text(nodeID), account, terminal.Text(creds.DeviceLabel),
-	)
-	if err := deps.consent(in, stderr, yes, question); err != nil {
+
+	// Before anything is asked, written or made: the login is not written into
+	// a directory that is another account's, and no enrolment is made for a
+	// machine this command cannot add.
+	if err := deps.owned(p.StateDir); err != nil {
+		undone := "the new login was ended"
+		if endErr := client.EndToken(ctx); endErr != nil {
+			undone = "the new login could not be ended at the accounts service; end it from the account's page, or it expires on its own"
+		}
+		return fmt.Errorf("%w; %s", err, undone)
+	}
+
+	// What is agreed to is said first: every organization the machine would be
+	// put in, and that it goes on to follow the account. With --yes the same
+	// is said and not asked.
+	what := describeAccount(nodeID, account, creds.DeviceLabel, me.Orgs)
+	if yes {
+		fmt.Fprintln(stderr, what)
+	}
+	if err := deps.consent(in, stderr, yes, what+"\nAdd this machine to that account?"); err != nil {
 		// Nothing was agreed to, so the new login is ended: left behind it
 		// would be a token nobody is using. It was never written here, so the
 		// login this machine had before, if it had one, is untouched.
@@ -486,6 +514,39 @@ func loginAttach(
 		account, terminal.Text(result.NodeID), terminal.Text(creds.DeviceLabel))
 	renderEnrolledNetworks(out, enrolResp.Networks)
 	return nil
+}
+
+// describeAccount says what adding the machine to an account agrees to: the
+// organizations the account belongs to today, by name, and that the machine
+// goes on to follow the account.
+func describeAccount(nodeID, account, label string, orgs []accountscli.OrgSummary) string {
+	var text strings.Builder
+	fmt.Fprintf(&text, "This machine is on 6net already, as device %s, and not as a device of %s.\n",
+		terminal.Text(nodeID), account)
+	fmt.Fprintf(&text, "Adding it gives this machine to that account, as %q. It gets an address in the network of every\n"+
+		"organization the account belongs to that is open. The account's organizations today are:\n", terminal.Text(label))
+	if len(orgs) == 0 {
+		text.WriteString("  (none that the accounts service names)\n")
+	}
+	for _, org := range orgs {
+		name := terminal.Text(org.Name)
+		if name == "" {
+			name = "an organization with no name"
+		}
+		if org.Personal {
+			name += " (personal)"
+		}
+		status := "pending"
+		if org.InForce {
+			status = "active"
+		} else if org.Status != "" {
+			status = terminal.Text(org.Status)
+		}
+		fmt.Fprintf(&text, "  %s (%s)  [%s]\n", name, terminal.Text(org.Slug), status)
+	}
+	text.WriteString(attachFollows)
+	text.WriteString(attachGains)
+	return text.String()
 }
 
 func renderEnrolledNetworks(out io.Writer, networks []accountscli.EnrolledNetwork) {

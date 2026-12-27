@@ -33,6 +33,18 @@ import (
 // taken its handoff back. So a handoff that is waiting, and an outcome that has
 // been written, are always that one command's, and a second command changes
 // neither.
+//
+// A handoff can outlive its command. A command that is told to stop takes its
+// handoff back, but one that is killed outright cannot, and if no daemon is
+// running by then (it stopped after the command saw it), attachFile stays
+// where it is, nonce and all, until the next command here withdraws it, a
+// daemon starts and discards it, or the identity is removed (PurgeAttach).
+// Nothing can be made to run at the moment a process is killed, so that is
+// left as it is, for these reasons: the file is 0600 in a directory only its
+// owner can list, and that owner already holds the node's credential, without
+// which the nonce adds no machine; the nonce stops being worth anything when
+// the enrolment expires or is used; and no daemon presents a handoff it finds
+// waiting when it starts, or one whose command has stopped waiting (NotAfter).
 const (
 	attachFile        = "attach.json"
 	attachOfferPrefix = ".attach.offer."
@@ -106,12 +118,23 @@ func (r AttachRequest) String() string {
 // LockAttach takes the one place in the queue for the running daemon, and
 // answers ErrAttachBusy when another command has it. The caller keeps it until
 // its handoff is settled or withdrawn, then calls release.
+//
+// The lock is a file this makes, so it is made only in a directory that is
+// this account's: the directory is opened without following a link, its owner
+// is read from what was opened, and the file is made inside that. A directory
+// that is another account's (OtherOwnerError), or that a link stands in for
+// (ErrLinkedDir), gets nothing.
 func (s *Store) LockAttach() (release func(), err error) {
-	path := filepath.Join(s.Dir, attachLockFile)
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, filePerm)
+	dir, err := openOwned(s.Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	fd, err := unix.Openat(int(dir.Fd()), attachLockFile, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", attachLockFile, err)
 	}
+	f := os.NewFile(uintptr(fd), filepath.Join(s.Dir, attachLockFile))
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {

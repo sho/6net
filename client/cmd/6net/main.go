@@ -276,8 +276,11 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 		return errors.New("join requires --origin and a private file or - for stdin")
 	}
 	// Standard input that carries the enrollment cannot also carry a person's
-	// answer, so there the agreement is --yes or nothing.
+	// answer. There the person is asked on the terminal this command was typed
+	// at, when it has one, so that what the enrollment is for is read before it
+	// is agreed to; with none, the agreement is --yes or nothing.
 	var asked io.Reader
+	prompt := stderr
 	if path != "-" {
 		file, err := openPrivate(path)
 		if err != nil {
@@ -285,6 +288,11 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 		}
 		defer file.Close()
 		asked, in = in, file
+	} else if !yes && deps.OpenTTY != nil {
+		if tty, err := deps.OpenTTY(); err == nil {
+			defer tty.Close()
+			asked, prompt = tty, tty
+		}
 	}
 	e, err := sixnet.DecodeEnrollment(in, origin)
 	if err != nil {
@@ -307,7 +315,7 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 			fmt.Fprintln(stderr, what)
 			return nil
 		}
-		return deps.consent(asked, stderr, false, what+"\nAdd this machine to it?")
+		return deps.consent(asked, prompt, false, what+"\nAdd this machine to it?")
 	}
 
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
@@ -349,17 +357,18 @@ const attachGains = "Each organization the machine is in sees it there (its name
 	"can reach in their network. They can remove it from their organization. The machine keeps its key\n" +
 	"and everything it already belongs to."
 
+// attachFollows is what a machine that is given to a person, or to an account,
+// goes on to get without anything asking again. The list a person is shown is
+// of today: it grows by a membership made later, and by an organization that is
+// closed today, and so not on the list, and is reopened.
+const attachFollows = "From then on the machine follows those memberships, and nothing asks here again: an organization\n" +
+	"joined later reaches this machine too, and so does one that is closed today and is reopened.\n"
+
 // describeEnrollment says what adding the machine with an enrollment agrees
 // to, in 6net's own words where it gave them: every network the machine would
 // be put in, and, for a person's enrollment, that the machine goes on to follow
 // that person.
 func describeEnrollment(d attach.Description) string {
-	if !d.Known {
-		return "This 6net is too old to say what this enrollment is for, so that is not known here.\n" +
-			"Whoever gave you the enrollment is who would be given this machine. If the enrollment is a\n" +
-			"person's, the machine gets an address in every organization that person belongs to, and in\n" +
-			"any they join later.\n" + attachGains
-	}
 	home := attach.Network{ID: d.NetworkID, Name: d.NetworkName, Slug: d.NetworkSlug}
 	if !d.Person {
 		return fmt.Sprintf("6net says this enrollment is a machine's, for %s.\n"+
@@ -370,12 +379,11 @@ func describeEnrollment(d attach.Description) string {
 	var text strings.Builder
 	fmt.Fprintf(&text, "6net says this enrollment is a person's, made in %s.\n", networkLabel(home))
 	text.WriteString("Adding it gives this machine to that person. It gets an address in the network of every\n" +
-		"organization they belong to, which today is:\n")
+		"organization they belong to that is open, which today is:\n")
 	for _, network := range d.Networks {
 		fmt.Fprintf(&text, "  %s\n", networkLabel(network))
 	}
-	text.WriteString("From then on the machine follows that person's memberships: an organization they join later\n" +
-		"reaches this machine too, and nothing asks here again.\n")
+	text.WriteString(attachFollows)
 	text.WriteString(attachGains)
 	return text.String()
 }

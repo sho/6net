@@ -133,6 +133,13 @@ func TestDescribeAnswers(t *testing.T) {
 			if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused || !errors.As(err, &refused) || refused.Reason != "refused" {
 				t.Fatalf("= %v, want a refusal", err)
 			}
+			// One answer for an enrolment that never was, one that is used
+			// up or over, and one that is for something else.
+			for _, want := range []string{"cannot be used here", "already have been used", "have expired", "for something else"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("the refusal leaves out %q: %v", want, err)
+				}
+			}
 		}},
 		"no answer": {502, "", func(t *testing.T, _ Description, err error) {
 			if err == nil || errors.Is(err, ErrNoDescription) {

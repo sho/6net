@@ -45,9 +45,23 @@ func (e *AttachError) Error() string {
 	if e.Unsupported() {
 		return fmt.Sprintf("this 6net cannot add a machine that is on it already to another organisation: it has nowhere to be asked (it answered %d); nothing was added and the enrolment was not used", e.StatusCode)
 	}
+	if e.StatusCode == http.StatusUnauthorized {
+		// Answered before the enrolment was looked at, whatever the reason.
+		const unused = "; nothing was added and the enrolment was not used"
+		switch e.Reason {
+		case "node_revoked":
+			return "this machine has been removed from 6net, so there is nothing to add an organisation to" + unused
+		case "no_credential", "bad_credential":
+			return "6net did not accept this machine's credential, so it did not look at the enrolment" + unused
+		case "":
+			return "6net could not tell which machine was asking (it answered 401), so it did not look at the enrolment" + unused
+		default:
+			return fmt.Sprintf("6net could not tell which machine was asking (%s), so it did not look at the enrolment%s", e.Reason, unused)
+		}
+	}
 	switch e.Reason {
 	case "refused":
-		return "6net refused this enrolment: it does not exist, is spent, expired or ended, or is not one a device can be added with"
+		return "this enrolment cannot be used here: it may already have been used, have expired, or be for something else. Nothing was added"
 	case "compromised":
 		return "6net refused this enrolment: another device has used it"
 	case "already_claimed":
@@ -64,11 +78,14 @@ func (e *AttachError) Error() string {
 }
 
 // Definite reports whether the control plane said no in a way that settles it:
-// the enrolment gave this device to nobody, and asking again will not change
-// that. A transport failure, a gateway's 401 or a 5xx settle nothing.
+// the enrolment gave this device to nobody. A 401 and a 426 are among them:
+// both are answered before the attach is reached, by whatever stands in front
+// of it, so nothing was presented to anything that could spend it. A transport
+// failure or a 5xx settles nothing.
 func (e *AttachError) Definite() bool {
 	switch e.StatusCode {
-	case http.StatusForbidden, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest, http.StatusUpgradeRequired:
+	case http.StatusForbidden, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest,
+		http.StatusUnauthorized, http.StatusUpgradeRequired:
 		return true
 	default:
 		return e.Unsupported()
@@ -286,7 +303,7 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 		return Attached{}, exitcodes.Wrap(exitcodes.EnrollRefused, attachRefusal(response))
 
 	case http.StatusUpgradeRequired:
-		return Attached{}, exitcodes.Wrap(exitcodes.CapverTooOld, capverTooOld(response))
+		return Attached{}, exitcodes.Wrap(exitcodes.CapverTooOld, tooOld(response))
 
 	case http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest:
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, attachRefusal(response))
@@ -299,6 +316,23 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 	default:
 		return Attached{}, attachRefusal(response)
 	}
+}
+
+// tooOld is a 426: this connector is older than the control plane takes. The
+// version is checked before the attach is reached, so the enrolment is unspent.
+func tooOld(response *http.Response) error {
+	return fmt.Errorf("%w; nothing was added and the enrolment was not used", capverTooOld(response))
+}
+
+// Unspent reports an answer that settles that the enrolment was not used: a
+// refusal the control plane gave (AttachError.Definite), or its 426.
+func Unspent(err error) bool {
+	var refused *AttachError
+	if errors.As(err, &refused) {
+		return refused.Definite()
+	}
+	code, _ := exitcodes.Of(err)
+	return code == exitcodes.CapverTooOld
 }
 
 // attachRefusal keeps the control plane's one-word reason when it is a word
@@ -367,7 +401,8 @@ func Spend(ctx context.Context, client overlayhttp.Client, base string, store *s
 	attached, err := Attach(ctx, client, base, identity, e)
 	if err != nil {
 		var refused *AttachError
-		if inserted && errors.As(err, &refused) && refused.Definite() && refused.Reason != "already_claimed" {
+		standing := errors.As(err, &refused) && refused.Reason == "already_claimed"
+		if inserted && Unspent(err) && !standing {
 			_ = store.DropClaim(identity.NodeID, e.EnrollmentID)
 		}
 		return Attached{}, err

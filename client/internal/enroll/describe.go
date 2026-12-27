@@ -59,8 +59,9 @@ const (
 
 // ErrNoDescription reports a control plane that has no way to say what an
 // enrolment is for: one from before DescribePath existed. Nothing was spent,
-// and nothing is known about the enrolment's organisation.
-var ErrNoDescription = errors.New("this 6net does not say which organisation an enrolment is for")
+// and nothing is known about what the enrolment grants, so nobody is asked to
+// agree to it.
+var ErrNoDescription = errors.New("this 6net cannot say what the enrolment grants, so this machine was not added with it; nothing was added and the enrolment was not used")
 
 const labelLength = 80
 
@@ -154,8 +155,10 @@ func description(body io.Reader, nonce string) (Description, error) {
 // the node's credential, over the node's own hop to the gateway, with the
 // nonce to show the enrolment was handed to this device. Nothing is spent.
 //
-// A refusal is the control plane saying the enrolment would not be accepted
-// either. ErrNoDescription is a control plane that cannot be asked.
+// A refusal is the control plane saying the enrolment cannot be used here: it
+// says the same of one that was never made, one that has been used or has
+// expired, and one that is for something else. ErrNoDescription is a control
+// plane that cannot be asked.
 func Describe(ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment) (Description, error) {
 	if !UUID(e.EnrollmentID) || e.Nonce == "" {
 		return Description{}, exitcodes.Wrap(exitcodes.Usage, errors.New("incomplete enrolment"))
@@ -198,7 +201,7 @@ func Describe(ctx context.Context, client overlayhttp.Client, base string, ident
 		return Description{}, exitcodes.Wrap(exitcodes.EnrollRefused, attachRefusal(response))
 
 	case http.StatusUpgradeRequired:
-		return Description{}, exitcodes.Wrap(exitcodes.CapverTooOld, capverTooOld(response))
+		return Description{}, exitcodes.Wrap(exitcodes.CapverTooOld, tooOld(response))
 
 	case http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest:
 		return Description{}, exitcodes.Wrap(exitcodes.Usage, attachRefusal(response))

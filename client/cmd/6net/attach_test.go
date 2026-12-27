@@ -68,6 +68,11 @@ func newAccounts(t *testing.T) *accounts {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"account": map[string]string{"id": "a1", "email": "ada@example.com"},
 				"token":   map[string]string{"id": "t1", "device_label": "macbook", "node_id": a.bound},
+				"orgs": []map[string]any{
+					{"id": "o1", "slug": "ada-m3x8p", "name": "Ada", "personal": true, "role": "owner", "status": "in_force", "in_force": true},
+					{"id": "o2", "slug": "acme", "name": "Acme Robotics", "role": "member", "status": "in_force", "in_force": true},
+					{"id": "o3", "slug": "old\rco", "name": "Old\x1b[2JCo", "role": "member", "status": "closed", "in_force": false},
+				},
 			})
 		case "POST /cli/v1/devices":
 			w.WriteHeader(http.StatusCreated)
@@ -154,9 +159,20 @@ type attachSpy struct {
 	spent int
 	err   error
 	// says is what the control plane answers when it is asked what the
-	// enrolment is for.
-	says attach.Description
+	// enrolment is for, and undescribed is one that cannot say.
+	says        attach.Description
+	undescribed bool
 }
+
+// terminalSpy stands in for the terminal a command was typed at.
+type terminalSpy struct {
+	io.Reader
+	wrote  bytes.Buffer
+	closed bool
+}
+
+func (t *terminalSpy) Write(p []byte) (int, error) { return t.wrote.Write(p) }
+func (t *terminalSpy) Close() error                { t.closed = true; return nil }
 
 // run is attach.Run as the command sees it: where the command wants to be
 // asked, it is asked before the enrolment is used, and not at all when the
@@ -166,6 +182,9 @@ func (s *attachSpy) run(_ context.Context, opts attach.Options) (attach.Result, 
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, opts)
 	if opts.Confirm != nil {
+		if s.undescribed {
+			return attach.Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrNoDescription)
+		}
 		if err := opts.Confirm(s.says); err != nil {
 			return attach.Result{}, err
 		}
@@ -249,6 +268,11 @@ func TestLoginAddsADeviceThatIsOnSixnetAlready(t *testing.T) {
 	if !strings.Contains(out.String(), "keeps what it already belonged to") || !strings.Contains(out.String(), "ada-m3x8p") {
 		t.Fatalf("output: %s", out.String())
 	}
+	// With --yes what was agreed to is said all the same, and not asked.
+	accountTold(t, stderr.String())
+	if strings.Contains(stderr.String(), "[y/N]") {
+		t.Fatalf("--yes was asked a question: %s", stderr.String())
+	}
 	for _, text := range []string{out.String(), stderr.String()} {
 		if strings.Contains(text, attachNonce) || strings.Contains(text, "preauth_unused") || strings.Contains(text, "6nc_tok") {
 			t.Fatalf("a secret was printed: %s", text)
@@ -312,8 +336,75 @@ func TestLoginAsksAndAPersonAgrees(t *testing.T) {
 			t.Fatalf("the question does not say %q: %s", want, stderr.String())
 		}
 	}
+	// And, before it asks, which organizations the machine would be put in
+	// and that it goes on to follow the account.
+	question, _, asked := strings.Cut(stderr.String(), "[y/N]")
+	if !asked {
+		t.Fatalf("nothing was asked: %s", stderr.String())
+	}
+	accountTold(t, question)
 	if spy.count() != 1 || a.bound != joinedNode {
 		t.Fatalf("attached %d time(s), bound to %q", spy.count(), a.bound)
+	}
+	untouched(t, store, was)
+}
+
+// accountTold is what a person is told before a machine is added to an
+// account: each of the account's organizations by name, that only open ones
+// get the machine now, and that it goes on to follow the account.
+func accountTold(t *testing.T, text string) {
+	t.Helper()
+	for _, want := range []string{
+		joinedNode, "ada@example.com", `"macbook"`,
+		"every\norganization the account belongs to that is open",
+		"Ada (personal) (ada-m3x8p)  [active]", "Acme Robotics (acme)  [active]", "[closed]",
+		"follows those memberships", "nothing asks here again", "joined later", "closed today and is reopened",
+		"sees it there", "administrators", "keeps its key",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("what was said before agreeing leaves out %q: %s", want, text)
+		}
+	}
+	if strings.ContainsAny(text, "\x1b\r") {
+		t.Fatalf("a control character reached the terminal: %q", text)
+	}
+}
+
+// A state directory that is another account's, as when the command is run as
+// root where 6net runs as a service user: the login is not written there, no
+// enrolment is made, nobody is asked, and the login that was just approved is
+// ended.
+func TestLoginInAnotherAccountsStateDirectoryWritesNothing(t *testing.T) {
+	a := newAccounts(t)
+	dir, store, was := onSixnet(t)
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &attachSpy{}
+	deps := loginDeps(t, spy, true)
+	deps.Owned = func(dir string) error {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("this machine's 6net state belongs to another account. Nothing was added and nothing was used"))
+	}
+
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL},
+		strings.NewReader("y\n"), &out, &stderr, sixnet.Service.CheckOwner, deps)
+	if code != exitcodes.Usage || !strings.Contains(stderr.String(), "belongs to another account") || !strings.Contains(stderr.String(), "the new login was ended") {
+		t.Fatalf("login = %d, want %d saying whose the directory is: %s", code, exitcodes.Usage, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "[y/N]") {
+		t.Fatalf("a question was asked about a machine this command cannot add: %s", stderr.String())
+	}
+	if spy.asked() != 0 || a.called("POST /cli/v1/devices") || a.called("PUT /cli/v1/device") {
+		t.Fatalf("something was attached or enrolled: %v", a.calls)
+	}
+	if !a.called("DELETE /cli/v1/token") {
+		t.Fatalf("the login was left behind: %v", a.calls)
+	}
+	after, err := os.ReadDir(dir)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("the directory holds %d file(s), had %d: something was written to another account's directory", len(after), len(before))
 	}
 	untouched(t, store, was)
 }
@@ -375,7 +466,7 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 	const betaNetwork, unnamedNetwork = "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e", "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f"
 	// A person's enrolment: the machine goes wherever the person belongs.
 	acme := attach.Description{
-		Known: true, NetworkID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", NetworkName: "Acme Robotics", NetworkSlug: "acme",
+		NetworkID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", NetworkName: "Acme Robotics", NetworkSlug: "acme",
 		Person: true,
 		Networks: []attach.Network{
 			{ID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", Name: "Acme Robotics", Slug: "acme"},
@@ -391,7 +482,8 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		for _, want := range []string{
 			joinedNode, "6net says", "a person's", "Acme Robotics", "acme", acme.NetworkID,
 			"Beta Works", "beta", betaNetwork, "gives no name for", unnamedNetwork,
-			"every\norganization they belong to", "follows that person's memberships", "join later", "nothing asks here again",
+			"every\norganization they belong to that is open", "follows those memberships", "nothing asks here again",
+			"joined later", "closed today and is reopened",
 			"sees it there", "administrators", "keeps its key",
 		} {
 			if !strings.Contains(text, want) {
@@ -446,7 +538,7 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 	t.Run("a machine's enrolment is said to be for one organization and no other", func(t *testing.T) {
 		dir, store, was := onSixnet(t)
 		spy := &attachSpy{says: attach.Description{
-			Known: true, NetworkID: acme.NetworkID, NetworkName: "Acme Robotics", NetworkSlug: "acme",
+			NetworkID: acme.NetworkID, NetworkName: "Acme Robotics", NetworkSlug: "acme",
 			Networks: []attach.Network{{ID: acme.NetworkID, Name: "Acme Robotics", Slug: "acme"}},
 		}}
 		var out, stderr bytes.Buffer
@@ -460,7 +552,7 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 				t.Fatalf("the question leaves out %q: %s", want, stderr.String())
 			}
 		}
-		for _, absent := range []string{"follows", "join later", "a person's"} {
+		for _, absent := range []string{"follows", "joined later", "reopened", "a person's"} {
 			if strings.Contains(stderr.String(), absent) {
 				t.Fatalf("a machine's enrolment was said to be a person's (%q): %s", absent, stderr.String())
 			}
@@ -468,27 +560,94 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		untouched(t, store, was)
 	})
 
-	t.Run("a 6net that cannot say which organization says that it cannot", func(t *testing.T) {
+	// A 6net that cannot say what the enrolment grants: the command stops
+	// there, and nobody is asked a question they could not answer.
+	t.Run("a 6net that cannot say what the enrolment grants is not asked about", func(t *testing.T) {
 		dir, store, was := onSixnet(t)
-		spy := &attachSpy{}
+		spy := &attachSpy{undescribed: true}
 		var out, stderr bytes.Buffer
 		code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t)},
-			strings.NewReader("n\n"), &out, &stderr, owner, deps(t, spy, true))
-		if code == 0 || spy.count() != 0 {
-			t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
+			strings.NewReader("y\n"), &out, &stderr, owner, deps(t, spy, true))
+		if code != exitcodes.Usage || spy.count() != 0 {
+			t.Fatalf("join = %d after %d attach(es), want %d and none: %s", code, spy.count(), exitcodes.Usage, stderr.String())
 		}
-		for _, want := range []string{"too old to say", "Whoever gave you the enrollment", "If the enrollment is a\nperson's", "any they join later", "sees it there", "[y/N]"} {
+		for _, want := range []string{"cannot say what the enrolment grants", "was not used"} {
 			if !strings.Contains(stderr.String(), want) {
-				t.Fatalf("the question leaves out %q: %s", want, stderr.String())
+				t.Fatalf("the refusal leaves out %q: %s", want, stderr.String())
 			}
 		}
+		if strings.Contains(stderr.String(), "[y/N]") {
+			t.Fatalf("a question was asked with nothing known of the enrolment: %s", stderr.String())
+		}
 		untouched(t, store, was)
+	})
+
+	// The enrolment on standard input, as a service account is given one it
+	// cannot read from a file: the person is asked on the terminal the command
+	// was typed at, so what the enrolment is for is read before it is agreed to.
+	for name, tc := range map[string]struct {
+		typed string
+		adds  bool
+	}{
+		"and agrees":  {"yes\n", true},
+		"and says no": {"n\n", false},
+	} {
+		t.Run("the enrolment on standard input, and a person at the terminal is asked there "+name, func(t *testing.T) {
+			dir, store, was := onSixnet(t)
+			spy := &attachSpy{says: acme}
+			raw, err := os.ReadFile(enrollmentFile(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tty := &terminalSpy{Reader: strings.NewReader(tc.typed)}
+			d := deps(t, spy, false)
+			d.IsTerminal = func(r io.Reader) bool { return r == io.Reader(tty) }
+			d.OpenTTY = func() (io.ReadWriteCloser, error) { return tty, nil }
+
+			var out, stderr bytes.Buffer
+			code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, "-"},
+				bytes.NewReader(raw), &out, &stderr, owner, d)
+			if (code == 0) != tc.adds || (spy.count() == 1) != tc.adds {
+				t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
+			}
+			// The whole of it on the terminal, and the question after it.
+			question, _, asked := strings.Cut(tty.wrote.String(), "[y/N]")
+			if !asked {
+				t.Fatalf("nothing was asked on the terminal: %q / %s", tty.wrote.String(), stderr.String())
+			}
+			told(t, question)
+			if !tty.closed {
+				t.Fatal("the terminal was left open")
+			}
+			untouched(t, store, was)
+		})
+	}
+
+	t.Run("the enrolment on standard input, --yes, and the terminal is not opened", func(t *testing.T) {
+		dir, _, _ := onSixnet(t)
+		spy := &attachSpy{says: acme}
+		raw, err := os.ReadFile(enrollmentFile(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := deps(t, spy, false)
+		d.OpenTTY = func() (io.ReadWriteCloser, error) {
+			t.Error("the terminal was opened for a command that said --yes")
+			return nil, errors.New("no")
+		}
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--yes", "--state-dir", dir, "-"},
+			bytes.NewReader(raw), &out, &stderr, owner, d)
+		if code != 0 || spy.count() != 1 {
+			t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
+		}
+		told(t, stderr.String())
 	})
 
 	t.Run("a name 6net gives cannot write on the terminal", func(t *testing.T) {
 		dir, _, _ := onSixnet(t)
 		spy := &attachSpy{says: attach.Description{
-			Known: true, NetworkID: acme.NetworkID, NetworkName: "Acme\x1b[2J\rYours", NetworkSlug: "acme", Person: true,
+			NetworkID: acme.NetworkID, NetworkName: "Acme\x1b[2J\rYours", NetworkSlug: "acme", Person: true,
 			Networks: []attach.Network{{ID: acme.NetworkID, Name: "Acme\x1b[2J\rYours"}, {ID: "beta\x1b[1A", Name: "Beta", Slug: "beta\rYours"}},
 		}}
 		var out, stderr bytes.Buffer

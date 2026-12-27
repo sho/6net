@@ -143,9 +143,13 @@ func TestAttachRefusals(t *testing.T) {
 		"already claimed":     {409, `{"error":"already_claimed"}`, "already_claimed", exitcodes.Usage, true, true},
 		"organization closed": {409, `{"error":"organization_closed"}`, "organization_closed", exitcodes.Usage, true, true},
 		"invalid request":     {422, `{"error":"invalid_request"}`, "invalid_request", exitcodes.Usage, true, true},
-		"bad credential":      {401, `{"error":"bad_credential"}`, "bad_credential", 0, false, false},
-		"revoked":             {401, `{"error":"node_revoked"}`, "node_revoked", 0, false, false},
-		"gateway down":        {502, `<html>` + attachNonce + `</html>`, "", 0, false, false},
+		// Answered before the attach is reached: nothing was spent, and that is
+		// settled, though it is no refusal of the enrolment.
+		"bad credential":     {401, `{"error":"bad_credential"}`, "bad_credential", 0, false, true},
+		"revoked":            {401, `{"error":"node_revoked"}`, "node_revoked", 0, false, true},
+		"an unverified peer": {401, `{"error":"peer_unverified"}`, "peer_unverified", 0, false, true},
+		"a 401 with no word": {401, `<html>` + attachNonce + `</html>`, "", 0, false, true},
+		"gateway down":       {502, `<html>` + attachNonce + `</html>`, "", 0, false, false},
 		// A response that echoes what was sent is not repeated to anyone.
 		"an echo of the request": {403, `{"error":"` + attachNonce + `"}`, "", exitcodes.EnrollRefused, true, true},
 		// A control plane with no attach at all: nothing took the enrolment.
@@ -356,6 +360,37 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 			t.Fatal("a refused attach left a claim nobody holds")
 		}
 	})
+
+	// Both are answered before the attach is reached, so nothing was spent and
+	// the claim written down for it was never made.
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		code   int
+	}{
+		"a credential 6net does not accept (401)": {401, `{"error":"bad_credential"}`, 0},
+		"a peer 6net cannot tell (401)":           {401, `{"error":"peer_unverified"}`, 0},
+		"a 401 that says nothing":                 {401, ``, 0},
+		"a connector that is too old (426)":       {426, `{"floor":99}`, exitcodes.CapverTooOld},
+	} {
+		t.Run(name+": the claim is taken back, and it is said that nothing was used", func(t *testing.T) {
+			server, _ := answer(tc.status, tc.body)
+			store := started(t)
+			_, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow)
+			if err == nil || !Unspent(err) {
+				t.Fatalf("spend = %v, want an answer that settles that nothing was spent", err)
+			}
+			if code, _ := exitcodes.Of(err); code != tc.code {
+				t.Fatalf("exit = %d, want %d: %v", code, tc.code, err)
+			}
+			if !strings.Contains(err.Error(), "nothing was added and the enrolment was not used") {
+				t.Fatalf("it is not said that the enrolment was not used: %v", err)
+			}
+			if !store.OnlyLogin("node-1") {
+				t.Fatal("an attach that never reached 6net left a claim nobody holds")
+			}
+		})
+	}
 
 	// A control plane with no attach took nothing, so nothing is claimed.
 	for _, status := range []int{404, 405, 501} {

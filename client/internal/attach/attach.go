@@ -41,6 +41,11 @@ import (
 // bounded at thirty, so this covers an attempt that used all of its time.
 const DefaultWait = 60 * time.Second
 
+// MaxWait is the longest a command waits for a daemon, whatever it was asked
+// for. A daemon holds a handoff to it: one that says its command waits longer
+// was not left by a command, and is not presented.
+const MaxWait = 5 * time.Minute
+
 // handoffMargin is how long past a command's own wait its handoff may still
 // be taken: the moment between a wait ending and the handoff being taken back.
 // A daemon that finds it later than that finds nobody waiting.
@@ -60,10 +65,13 @@ type Options struct {
 	Via string
 	// Confirm is asked once the control plane has said what the enrolment is
 	// for, and before the enrolment is spent. An error ends the attach with
-	// nothing spent. Nil asks the control plane nothing and goes straight on:
-	// the caller already knows what it is adding the node to.
+	// nothing spent, and so does a control plane that cannot say: Confirm is
+	// never asked about an enrolment nothing is known of. Nil asks the control
+	// plane nothing and goes straight on: the caller already knows what it is
+	// adding the node to.
 	Confirm func(Description) error
-	// Wait bounds each wait for a running daemon. Zero is DefaultWait.
+	// Wait bounds each wait for a running daemon. Zero is DefaultWait, and
+	// MaxWait is the most.
 	Wait time.Duration
 	// Log is where the session narrates itself. Nil is silence.
 	Log func(format string, args ...any)
@@ -72,9 +80,6 @@ type Options struct {
 // Description is what the control plane says an enrolment is for: everything
 // a person agrees to by adding the machine with it.
 type Description struct {
-	// Known is false when the control plane could not be asked: it is older
-	// than the question. The other fields are then empty.
-	Known bool
 	// NetworkID, NetworkName and NetworkSlug are the organisation the
 	// enrolment was made in.
 	NetworkID   string
@@ -192,11 +197,16 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	if err := owner(opts.Dir); err != nil {
 		return Result{}, exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
 	}
+	// The lock is the first thing written, and it is made inside the directory
+	// it checked, so the answer above cannot have changed under it.
 	release, err := store.LockAttach()
-	if errors.Is(err, state.ErrAttachBusy) {
+	var other *state.OtherOwnerError
+	switch {
+	case errors.Is(err, state.ErrAttachBusy):
 		return Result{}, exitcodes.Wrap(exitcodes.Temporary, err)
-	}
-	if err != nil {
+	case errors.As(err, &other), errors.Is(err, state.ErrLinkedDir):
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
+	case err != nil:
 		return Result{}, err
 	}
 	defer release()
@@ -250,18 +260,19 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (R
 
 	if opts.Confirm != nil {
 		described, err := enroll.Describe(ctx, client, base, identity, opts.Enrollment)
+		switch {
+		case errors.Is(err, enroll.ErrNoDescription):
+			// Nothing to put to a person, so nothing is put to them.
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, err)
+		case err != nil:
+			return Result{}, err
+		}
 		description := Description{
-			Known: true, NetworkID: described.NetworkID, NetworkName: described.NetworkName, NetworkSlug: described.NetworkSlug,
+			NetworkID: described.NetworkID, NetworkName: described.NetworkName, NetworkSlug: described.NetworkSlug,
 			Person: described.Person,
 		}
 		for _, network := range described.Networks {
 			description.Networks = append(description.Networks, Network(network))
-		}
-		switch {
-		case errors.Is(err, enroll.ErrNoDescription):
-			description = Description{}
-		case err != nil:
-			return Result{}, err
 		}
 		if err := opts.Confirm(description); err != nil {
 			return Result{}, err
@@ -305,6 +316,7 @@ func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (
 				return Result{}, err
 			}
 		case state.AttachUndescribed:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrNoDescription)
 		case state.AttachFailed:
 			return Result{}, exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf(
 				"the running 6net daemon could not ask 6net what the enrolment is for (%s); the enrolment was not spent",
@@ -335,7 +347,6 @@ func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (
 // among them, or it is not a description.
 func descriptionOf(outcome state.AttachOutcome, nonce string) (Description, error) {
 	description := Description{
-		Known:       true,
 		NetworkID:   enroll.Plain(outcome.NetworkID, nonce),
 		NetworkName: enroll.Label(outcome.NetworkName, nonce),
 		NetworkSlug: enroll.Label(outcome.NetworkSlug, nonce),
@@ -358,11 +369,25 @@ func descriptionOf(outcome state.AttachOutcome, nonce string) (Description, erro
 	return description, nil
 }
 
+// Owned reports, as an error that says what to do about it, a state directory
+// this account must not write in: one that is another account's, or that a
+// symbolic link stands in for. A caller that is about to write something of
+// its own there, before Run would, asks first.
+func Owned(dir string) error {
+	if err := state.OwnedByAnother(dir); err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
+	}
+	return nil
+}
+
 // otherAccount says what to do about a state directory that is another
 // account's: the daemon's own, where it runs as a service user.
 func otherAccount(err error) error {
 	var other *state.OtherOwnerError
 	if !errors.As(err, &other) {
+		if errors.Is(err, state.ErrLinkedDir) {
+			return fmt.Errorf("%w. Nothing was added and nothing was used", err)
+		}
 		return err
 	}
 	account := "#" + strconv.Itoa(other.UID)
@@ -371,7 +396,8 @@ func otherAccount(err error) error {
 	}
 	return fmt.Errorf("this machine's 6net state (%s) belongs to the account %s, which is not the one this command is running as, "+
 		"so nothing can be left there for 6net to act on. Run the same command as that account: `sudo -u '%s' 6net ...`, "+
-		"with an enrollment file given on standard input (`-`, and --yes) if that account cannot read it. "+
+		"with an enrollment file given on standard input (`-`) if that account cannot read it: "+
+		"it asks on the terminal, and where there is none it needs --yes. "+
 		"Nothing was added and nothing was used", other.Dir, account, account)
 }
 
@@ -388,6 +414,9 @@ func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, 
 	wait := opts.Wait
 	if wait <= 0 {
 		wait = DefaultWait
+	}
+	if wait > MaxWait {
+		wait = MaxWait
 	}
 	request := state.AttachRequest{
 		ID: id, Kind: kind, NodeID: opts.NodeID, Via: opts.Via,
@@ -466,7 +495,11 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 		refused := &enroll.AttachError{StatusCode: outcome.Status, Reason: outcome.Reason}
 		switch {
 		case outcome.Reason == reasonCapver:
-			return Result{}, exitcodes.Wrap(exitcodes.CapverTooOld, errors.New("the running 6net daemon is too old for this 6net; upgrade it"))
+			return Result{}, exitcodes.Wrap(exitcodes.CapverTooOld, errors.New("the running 6net daemon is too old for this 6net; upgrade it. Nothing was added and the enrolment was not used"))
+		case outcome.Status == 401:
+			// As the path with no daemon answers it: not a refusal of the
+			// enrolment, which nothing looked at.
+			return Result{}, refused
 		case outcome.Status == 403:
 			return Result{}, exitcodes.Wrap(exitcodes.EnrollRefused, refused)
 		default:

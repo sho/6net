@@ -162,8 +162,15 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 	}
 	// A handoff is acted on while the command that left it is waiting, and
 	// not after. One that does not say how long that is has nobody waiting.
-	if notAfter, err := time.Parse(time.RFC3339, request.NotAfter); err != nil || now.After(notAfter) {
+	notAfter, err := time.Parse(time.RFC3339, request.NotAfter)
+	if err != nil || now.After(notAfter) {
 		return discard(reasonLate)
+	}
+	// And no command waits longer than MaxWait. The time is the command's
+	// word, so it is held to what a command can mean by it: a handoff that
+	// claims a longer wait is not presented on the strength of that.
+	if notAfter.After(now.Add(MaxWait + handoffMargin)) {
+		return discard(reasonInvalid)
 	}
 	// The handoff is for the node a person was shown. It is not for whichever
 	// node this directory holds by the time a daemon reads it.

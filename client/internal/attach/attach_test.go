@@ -462,6 +462,41 @@ func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
 			request: func() state.AttachRequest { r := request(); r.NotAfter = "later"; return r },
 			result:  state.AttachDiscarded, reason: reasonLate,
 		},
+		// And for no longer than any command waits, whatever the handoff says.
+		"a wait longer than any command's": {
+			request: func() state.AttachRequest {
+				r := request()
+				r.NotAfter = time.Now().Add(MaxWait + handoffMargin + time.Minute).UTC().Format(time.RFC3339)
+				return r
+			},
+			result: state.AttachDiscarded, reason: reasonInvalid,
+		},
+		"the longest wait a command has": {
+			request: func() state.AttachRequest {
+				r := request()
+				r.NotAfter = time.Now().Add(MaxWait).UTC().Format(time.RFC3339)
+				return r
+			},
+			status: 200, body: `{"node_id":"00000000-0000-4000-8000-0000000000a1","network_id":"00000000-0000-4000-8000-0000000000b2"}`,
+			result: state.AttachAttached, calls: 1,
+		},
+		// Answered before the attach is reached: nothing was spent, and the
+		// outcome says a refusal and not that it may have been.
+		"a credential 6net does not accept": {
+			request: func() state.AttachRequest { return request() },
+			status:  401, body: `{"error":"bad_credential"}`,
+			result: state.AttachRefused, reason: "bad_credential", calls: 1,
+		},
+		"a 401 that echoes the nonce": {
+			request: func() state.AttachRequest { return request() },
+			status:  401, body: `{"error":"` + nonce + `"}`,
+			result: state.AttachRefused, reason: "no reason given", calls: 1,
+		},
+		"a daemon that is too old for this 6net": {
+			request: func() state.AttachRequest { return request() },
+			status:  426, body: `{"error":"capver_too_old","floor":99}`,
+			result: state.AttachRefused, reason: reasonCapver, calls: 1,
+		},
 		// A control plane with no attach: said as that, and settled.
 		"a 6net with no attach": {
 			request: func() state.AttachRequest { return request() },
@@ -693,13 +728,43 @@ func TestAStateDirectoryThatIsAnotherAccountsIsLeftAlone(t *testing.T) {
 	}
 }
 
+// A state directory named by a symbolic link: the link is whoever made it's,
+// and says nothing about whose the directory is. Nothing is written through
+// it, and nothing is asked of 6net.
+func TestAStateDirectoryNamedByALinkIsLeftAlone(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	link := filepath.Join(t.TempDir(), "state")
+	if err := os.Symlink(store.Dir, link); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadDir(store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened atomic.Int32
+
+	_, err = Run(t.Context(), Options{Dir: link, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment,
+		Confirm: func(Description) error { t.Error("asked about an attach that cannot be made from here"); return nil }},
+		Deps{Session: sessionAt(c, &opened)})
+	if code, _ := exitcodes.Of(err); code != exitcodes.Usage || !errors.Is(err, state.ErrLinkedDir) || !strings.Contains(err.Error(), "Nothing was added") {
+		t.Fatalf("run = %v (exit %d), want %v and exit %d", err, code, state.ErrLinkedDir, exitcodes.Usage)
+	}
+	after, err := os.ReadDir(store.Dir)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("the directory holds %d file(s), had %d: something was written through the link", len(after), len(before))
+	}
+	if c.calls.Load() != 0 || c.asked.Load() != 0 || opened.Load() != 0 {
+		t.Fatal("6net was asked something")
+	}
+}
+
 // A 6net that has no attach says so once it is asked, by either path, and the
 // claim written down for the asking is taken back.
 func TestA6netWithNoAttachIsSaidSoAndNothingIsClaimed(t *testing.T) {
 	for name, withDaemon := range map[string]bool{"no daemon": false, "a daemon": true} {
 		t.Run(name, func(t *testing.T) {
 			c := newControl(t)
-			c.describeStatus, c.describeBody = 404, ``
 			c.status, c.body = 404, ``
 			store := joined(t)
 			var opened atomic.Int32
@@ -708,8 +773,9 @@ func TestA6netWithNoAttachIsSaidSoAndNothingIsClaimed(t *testing.T) {
 				ticks, _ := daemon(t, store, c)
 				looking(t, ticks)
 			}
-			opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second,
-				Confirm: func(Description) error { return nil }}
+			// As a login adds a machine: its caller knows what it is adding
+			// it to, and 6net is not asked first.
+			opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaLogin, Wait: 10 * time.Second}
 			_, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)})
 			var refused *enroll.AttachError
 			if code, _ := exitcodes.Of(err); code != exitcodes.Usage || !errors.As(err, &refused) || !refused.Unsupported() ||
@@ -773,7 +839,7 @@ func TestDaemon_ADescriptionThatLeavesSomethingOutIsNotOne(t *testing.T) {
 		Networks: []state.AttachNetwork{{ID: home, Name: "Acme"}, {ID: other, Name: "Beta\x1b[2J", Slug: "beta"}},
 	}
 	got, err := descriptionOf(whole, nonce)
-	want := Description{Known: true, NetworkID: home, Person: true, Networks: []Network{{ID: home, Name: "Acme"}, {ID: other, Slug: "beta"}}}
+	want := Description{NetworkID: home, Person: true, Networks: []Network{{ID: home, Name: "Acme"}, {ID: other, Slug: "beta"}}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("description = %+v, %v, want %+v", got, err, want)
 	}
@@ -1062,7 +1128,7 @@ func TestTheEnrolmentIsDescribedBeforeAnybodyIsAsked(t *testing.T) {
 				// Everything the enrolment would do, by either path: it is a
 				// person's, and these are the networks it reaches today.
 				want := Description{
-					Known: true, NetworkID: "00000000-0000-4000-8000-0000000000b2", NetworkName: "Acme Robotics", NetworkSlug: "acme",
+					NetworkID: "00000000-0000-4000-8000-0000000000b2", NetworkName: "Acme Robotics", NetworkSlug: "acme",
 					Person: true,
 					Networks: []Network{
 						{ID: "00000000-0000-4000-8000-0000000000b2", Name: "Acme Robotics", Slug: "acme"},
@@ -1090,30 +1156,120 @@ func TestTheEnrolmentIsDescribedBeforeAnybodyIsAsked(t *testing.T) {
 	}
 }
 
-// A control plane from before the question cannot be asked. The person is
-// told that much, and still decides.
-func TestAControlPlaneThatCannotSayIsSaidSo(t *testing.T) {
-	for name, withDaemon := range map[string]bool{"no daemon": false, "a daemon": true} {
-		t.Run(name, func(t *testing.T) {
-			c := newControl(t)
-			c.describeStatus, c.describeBody = 404, `{"error":"not_found"}`
-			store := joined(t)
-			var opened atomic.Int32
-			if withDaemon {
-				hold(t, store.Dir)
-				ticks, _ := daemon(t, store, c)
-				looking(t, ticks)
+// A control plane from before the question cannot be asked. Nobody is asked
+// to agree to something nothing is known of: the command stops, and the
+// enrolment is not presented.
+func TestAControlPlaneThatCannotSayIsNotAskedAbout(t *testing.T) {
+	for _, status := range []int{404, 405, 501} {
+		for name, withDaemon := range map[string]bool{"no daemon": false, "a daemon": true} {
+			t.Run(fmt.Sprintf("%d, %s", status, name), func(t *testing.T) {
+				c := newControl(t)
+				c.describeStatus, c.describeBody = status, `{"error":"not_found"}`
+				store := joined(t)
+				var opened atomic.Int32
+				if withDaemon {
+					hold(t, store.Dir)
+					ticks, _ := daemon(t, store, c)
+					looking(t, ticks)
+				}
+				opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second,
+					Confirm: func(Description) error { t.Error("asked a question with nothing known of the enrolment"); return nil }}
+				_, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)})
+				if code, _ := exitcodes.Of(err); code != exitcodes.Usage || !errors.Is(err, enroll.ErrNoDescription) {
+					t.Fatalf("run = %v (exit %d), want %v and exit %d", err, code, enroll.ErrNoDescription, exitcodes.Usage)
+				}
+				for _, want := range []string{"cannot say what the enrolment grants", "was not used"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("run = %q, want it to say %q", err, want)
+					}
+				}
+				if c.asked.Load() != 1 || c.calls.Load() != 0 {
+					t.Fatalf("6net was asked %d time(s) and the enrolment presented %d time(s), want once and never", c.asked.Load(), c.calls.Load())
+				}
+				if claims := mustClaims(t, store); len(claims) != 1 {
+					t.Fatalf("claims = %+v, want nothing recorded for an enrolment that was not presented", claims)
+				}
+				noSecretOnDisk(t, store.Dir)
+			})
+		}
+	}
+}
+
+// A 401 and a 426 are answered before the attach is reached. By either path
+// the command says that nothing was used, and the claim written down for the
+// asking is taken back.
+func TestAnAnswerFromBeforeTheAttachSettlesThatNothingWasSpent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		code   int
+	}{
+		"a credential 6net does not accept": {401, `{"error":"bad_credential"}`, 0},
+		"a connector that is too old":       {426, `{"error":"capver_too_old","floor":99}`, exitcodes.CapverTooOld},
+	} {
+		for path, withDaemon := range map[string]bool{"no daemon": false, "a daemon": true} {
+			t.Run(name+", "+path, func(t *testing.T) {
+				c := newControl(t)
+				c.status, c.body = tc.status, tc.body
+				store := joined(t)
+				var opened atomic.Int32
+				if withDaemon {
+					hold(t, store.Dir)
+					ticks, _ := daemon(t, store, c)
+					looking(t, ticks)
+				}
+				opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaLogin, Wait: 10 * time.Second}
+				_, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)})
+				if code, _ := exitcodes.Of(err); err == nil || code != tc.code {
+					t.Fatalf("run = %v (exit %d), want exit %d", err, code, tc.code)
+				}
+				if strings.Contains(err.Error(), "may have been spent") || !strings.Contains(strings.ToLower(err.Error()), "nothing was added and the enrolment was not used") {
+					t.Fatalf("run = %q, want it said that the enrolment was not used", err)
+				}
+				if c.calls.Load() != 1 {
+					t.Fatalf("presented %d time(s)", c.calls.Load())
+				}
+				if claims := mustClaims(t, store); len(claims) != 1 {
+					t.Fatalf("claims = %+v, want the claim nothing took to be gone", claims)
+				}
+				noSecretOnDisk(t, store.Dir)
+			})
+		}
+	}
+}
+
+// The longest a command waits is MaxWait, whatever it was asked for, so a
+// daemon can hold a handoff to that.
+func TestDaemon_ACommandWaitsNoLongerThanTheMost(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+
+	taken := make(chan state.AttachRequest, 1)
+	go func() {
+		for t.Context().Err() == nil {
+			if request, found, _ := store.TakeAttach(); found {
+				taken <- request
+				return
 			}
-			var asked []Description
-			opts := Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second,
-				Confirm: func(d Description) error { asked = append(asked, d); return nil }}
-			if _, err := Run(t.Context(), opts, Deps{Poll: 5 * time.Millisecond, Session: sessionAt(c, &opened)}); err != nil {
-				t.Fatal(err)
-			}
-			if len(asked) != 1 || !reflect.DeepEqual(asked[0], Description{}) {
-				t.Fatalf("asked %+v, want once, with nothing known", asked)
-			}
-		})
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = Run(ctx, Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaLogin, Wait: 24 * time.Hour}, Deps{Poll: 5 * time.Millisecond})
+	}()
+	request := <-taken
+	cancel()
+	<-done
+
+	notAfter, err := time.Parse(time.RFC3339, request.NotAfter)
+	if err != nil {
+		t.Fatalf("not after = %q: %v", request.NotAfter, err)
+	}
+	if latest := time.Now().Add(MaxWait + handoffMargin); notAfter.After(latest) {
+		t.Fatalf("not after = %s, want no later than %s", notAfter, latest)
 	}
 }
 
@@ -1191,6 +1347,7 @@ func TestSettledAnswers(t *testing.T) {
 		"refused by control":    {state.AttachOutcome{Result: state.AttachRefused, Reason: "refused", Status: 403}, exitcodes.EnrollRefused, nil},
 		"already claimed":       {state.AttachOutcome{Result: state.AttachRefused, Reason: "already_claimed", Status: 409}, exitcodes.Usage, nil},
 		"capver":                {state.AttachOutcome{Result: state.AttachRefused, Reason: reasonCapver, Status: 426}, exitcodes.CapverTooOld, nil},
+		"a credential refused":  {state.AttachOutcome{Result: state.AttachRefused, Reason: "bad_credential", Status: 401}, 0, nil},
 		"expired":               {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonExpired}, exitcodes.MaterialExpired, enroll.ErrAttachExpired},
 		"another installation":  {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonOtherInstallation}, exitcodes.Usage, enroll.ErrOtherInstallation},
 		"other certificates":    {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonOtherCertificates}, exitcodes.Usage, enroll.ErrOtherCertificates},
