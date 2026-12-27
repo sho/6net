@@ -49,27 +49,48 @@ func publicOnly(_, address string, _ syscall.RawConn) error {
 
 // Addresses that are no machine's on the public internet and that the
 // standard library has no name for: "this network", the range carriers and
-// overlays share, and what is reserved. And the two NAT64 prefixes, through
-// which an IPv6-only machine reaches IPv4 ones: the well-known one is as
-// public as the IPv4 address inside it, and the local-use one is local.
-var (
-	notPublic = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("64:ff9b:1::/48"),
-	}
-	nat64 = netip.MustParsePrefix("64:ff9b::/96")
-)
+// overlays share, the ranges set aside for protocols, benchmarks and
+// documentation, what is reserved, and the site-local and local-use NAT64
+// prefixes of IPv6.
+var notPublic = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("fec0::/10"),
+}
+
+// Ways of writing an IPv4 address inside an IPv6 one. A machine or a relay
+// that understands the form delivers to the IPv4 address, so such an address
+// is as public as every IPv4 address it carries: the well-known NAT64 prefix,
+// the IPv4-compatible and IPv4-translated forms, 6to4, and Teredo, which
+// carries its server's address and, inverted, its client's.
+var carriers = []struct {
+	prefix netip.Prefix
+	// carried gives the IPv4 addresses inside an address of the prefix.
+	carried func(raw [16]byte) [][4]byte
+}{
+	{netip.MustParsePrefix("64:ff9b::/96"), func(raw [16]byte) [][4]byte { return [][4]byte{[4]byte(raw[12:])} }},
+	{netip.MustParsePrefix("::/96"), func(raw [16]byte) [][4]byte { return [][4]byte{[4]byte(raw[12:])} }},
+	{netip.MustParsePrefix("::ffff:0:0:0/96"), func(raw [16]byte) [][4]byte { return [][4]byte{[4]byte(raw[12:])} }},
+	{netip.MustParsePrefix("2002::/16"), func(raw [16]byte) [][4]byte { return [][4]byte{[4]byte(raw[2:6])} }},
+	{netip.MustParsePrefix("2001::/32"), func(raw [16]byte) [][4]byte {
+		return [][4]byte{[4]byte(raw[4:8]), {^raw[12], ^raw[13], ^raw[14], ^raw[15]}}
+	}},
+}
 
 // isPublic refuses loopback, link-local, private and unique-local addresses,
-// multicast, the unspecified address, and the ranges in notPublic.
+// multicast, the unspecified address, the ranges in notPublic, and an IPv6
+// address that carries an IPv4 address it would refuse.
 func isPublic(ip netip.Addr) bool {
 	ip = ip.WithZone("").Unmap()
-	if nat64.Contains(ip) {
-		raw := ip.As16()
-		ip = netip.AddrFrom4([4]byte(raw[12:]))
-	}
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
 		return false
@@ -77,6 +98,18 @@ func isPublic(ip netip.Addr) bool {
 	for _, prefix := range notPublic {
 		if prefix.Contains(ip) {
 			return false
+		}
+	}
+	if ip.Is6() {
+		for _, carrier := range carriers {
+			if !carrier.prefix.Contains(ip) {
+				continue
+			}
+			for _, inside := range carrier.carried(ip.As16()) {
+				if !isPublic(netip.AddrFrom4(inside)) {
+					return false
+				}
+			}
 		}
 	}
 	return true

@@ -348,6 +348,20 @@ func TestTheReleaseClientConnectsOnlyToPublicAddresses(t *testing.T) {
 		"::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
 		"64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1",
 		"224.0.0.1", "ff02::1", "255.255.255.255", "240.0.0.1",
+		// Set aside for protocols, benchmarks and documentation.
+		"192.0.0.1", "192.0.0.170", "198.18.0.1", "198.19.255.255",
+		"192.0.2.1", "198.51.100.1", "203.0.113.10", "2001:db8::1", "3fff::1",
+		// Site-local.
+		"fec0::1", "feff::1",
+		// An IPv4 address it would refuse, written inside an IPv6 one:
+		// IPv4-compatible, IPv4-translated, 6to4, and Teredo by its server
+		// and by its client.
+		"::10.0.0.1", "::127.0.0.1", "::169.254.169.254", "::0.0.0.2",
+		"::ffff:0:10.0.0.1", "::ffff:0:127.0.0.1", "::ffff:0:192.168.1.1",
+		"2002:a00:1::1", "2002:7f00:1::1", "2002:c0a8:101::1", "2002:a9fe:a9fe::1", "2002:6440:1::1",
+		"2001:0:a00:1::8c52:7003", "2001:0:8c52:7003::f5ff:fffe", "2001:0:8c52:7003::80ff:fffe",
+		"2001:0:7f00:1::8c52:7003",
+		"64:ff9b::c612:1", "64:ff9b::cb00:710a",
 	} {
 		if isPublic(netip.MustParseAddr(address)) {
 			t.Errorf("%s was taken for a public address", address)
@@ -359,6 +373,14 @@ func TestTheReleaseClientConnectsOnlyToPublicAddresses(t *testing.T) {
 	for _, address := range []string{
 		"140.82.112.3", "185.199.108.133", "2606:50c0:8000::154", "::ffff:140.82.112.3",
 		"64:ff9b::8c52:7003", "172.32.0.1", "100.128.0.1", "169.255.0.1",
+		// Beside each range that is refused.
+		"191.255.255.255", "192.0.1.1", "198.17.255.255", "198.20.0.1", "203.0.112.1", "203.0.114.1",
+		"2001:db7::1", "2001:db9::1", "fe00::1",
+		// A public IPv4 address inside an IPv6 one is still public.
+		"::140.82.112.3", "::ffff:0:140.82.112.3", "2002:8c52:7003::1",
+		"2001:0:8c52:7003::469c:fff9",
+		// Beside the forms that carry one.
+		"2001:1::1", "2003::1", "2a00:1450:4001::1",
 	} {
 		if !isPublic(netip.MustParseAddr(address)) {
 			t.Errorf("%s was not taken for a public address", address)

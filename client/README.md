@@ -213,9 +213,11 @@ archive it names are at `https://HOST[:PORT]/PATH`, where `HOST` is a name
 and never an IP address in any spelling. A redirect is followed only to
 another `https` host name, at most five times. Whatever the name resolves
 to, the client connects only to a public address: not to loopback, a
-link-local, private, unique-local or carrier-shared address, nor to one of
-those through NAT64. It uses no proxy, because a proxy would make that
-connection in its place.
+link-local, site-local, private, unique-local or carrier-shared address, not
+to the ranges set aside for protocols, benchmarks and documentation, and not
+to an IPv6 address that carries one of those as an IPv4 address inside it
+(NAT64, IPv4-compatible, IPv4-translated, 6to4, Teredo). It uses no proxy,
+because a proxy would make that connection in its place.
 
 The manifest's address is `https://HOST[:PORT]/PATH` and nothing else: no
 credentials, no query string, no fragment, a host name and not an address, a
@@ -449,7 +451,11 @@ the variable that lets the job run.
    below. Limit its deployment tags to `client/v*` and require a reviewer, so
    that only a release tag, approved by a person, can reach the key. The
    reviewer should not be the person who pushed the tag: turn on "Prevent
-   self-review".
+   self-review". Before approving, the reviewer confirms that the tag's
+   commit is on `main` (`git branch -r --contains <tag>` names
+   `origin/main`). A tag can point at any commit, and the workflow that runs
+   is the one in that commit, so a tag on a commit that was never merged can
+   carry an edited workflow to the key.
 5. Add the contents of `release-key.pem` to that environment as the secret
    `CLIENT_MANIFEST_SIGNING_KEY`. Not as a repository secret: an environment
    secret is readable by the one job bound to the environment.
