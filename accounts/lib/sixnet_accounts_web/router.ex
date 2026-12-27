@@ -66,6 +66,14 @@ defmodule SixnetAccountsWeb.Router do
     get "/readyz", HealthController, :readyz, log: false
   end
 
+  # A device that signed in holds this service's address as the one to leave
+  # at, so `6net leave` asks here. It is passed on to the control plane.
+  scope "/overlay/self", SixnetAccountsWeb do
+    pipe_through :cli
+
+    post "/revoke", NodeWithdrawalController, :revoke, log: false
+  end
+
   # OAuth device authorisation (RFC 8628), for `6net login`.
   scope "/oauth", SixnetAccountsWeb do
     pipe_through :cli

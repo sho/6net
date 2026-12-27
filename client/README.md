@@ -716,7 +716,10 @@ A device holds one origin for as long as it has its identity. It is the one
 given to `6net join --origin` (`SIXNET_ORIGIN` in the container). A device
 that joined with `6net login` is given none, and holds the one in the first
 config it receives. `6net leave` sends the device's credential there, so
-nothing a device is told later may change it.
+nothing a device is told later may change it. For a device that joined with
+`6net login` that origin is the accounts service, which passes the request on
+to the control plane and keeps nothing of it (`accounts/README.md`, "A device
+that leaves").
 
 Control names an origin in every config it gives a device: its `LOGIN_ORIGIN`,
 or the `login_origin` of the device's tenant where the tenant has one
@@ -760,7 +763,9 @@ waited out.
 
 `6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
 The identity is kept. Run `sudo 6net leave` to remove it, then join again with
-a new enrollment.
+a new enrollment, or with `6net login`. That is so however the device joined:
+a device that signed in and was removed from its account has no login left
+for `6net logout` to use, and `leave` needs none.
 
 ### When a device's sign-in expires
 
