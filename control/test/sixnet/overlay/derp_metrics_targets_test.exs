@@ -11,6 +11,11 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
 
   alias Sixnet.Overlay.DerpMetricsWorker
 
+  # Stands where the HTTP client would, and answers as the test says.
+  defmodule Answers do
+    def run(request), do: Process.get(__MODULE__).(request)
+  end
+
   @t0 1_764_000_000
   @old %{id: 900, code: "old", name: "Old", host: "relay-a.example"}
   @new %{id: 901, code: "new", name: "New", host: "relay-b.example", derp_port: 8443}
@@ -48,9 +53,15 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
     )
   end
 
-  defp token(token) do
+  # `OVERLAY_DERP_OPERATIONS_TOKEN`: one token, for the one region.
+  defp token(token), do: settings(token: token, tokens: nil)
+
+  # `OVERLAY_DERP_OPERATIONS_TOKENS`: `region=token;region=token`.
+  defp tokens(tokens), do: settings(token: nil, tokens: tokens)
+
+  defp settings(changes) do
     worker = Application.get_env(:sixnet, DerpMetricsWorker)
-    Application.put_env(:sixnet, DerpMetricsWorker, Keyword.put(worker, :token, token))
+    Application.put_env(:sixnet, DerpMetricsWorker, Keyword.merge(worker, changes))
   end
 
   defp refused(pattern) do
@@ -114,10 +125,72 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
       assert scrapes() == [{{:https, "derp.test", 443, "/metrics"}, "Bearer the-one-token"}]
     end
 
-    test "a token that has '=' and ';' in it is still one bare token" do
-      for bare <- ["c2VjcmV0LXRva2Vu==", "ab;cd=ef", "900", "=900"] do
+    # Nothing in the one token is read as anything but the token: not as a
+    # region, and not as a list.
+    test "the one token is taken as written, whatever it looks like" do
+      for bare <- [
+            "c2VjcmV0LXRva2Vu==",
+            "ab;cd=ef",
+            "900",
+            "=900",
+            "900=token-a",
+            "901=token-b;900=",
+            ";900=token-a",
+            "0900=token-a",
+            "900=token-a;901=token-b"
+          ] do
         token(bare)
         assert [%{region_id: 900, token: ^bare}] = DerpMetricsWorker.targets()
+      end
+    end
+
+    # A header cannot carry it, and the client's refusal would quote it.
+    test "a token that is not visible ASCII is not sent, and is not said" do
+      relay(&Req.Test.text(&1, body()))
+
+      for unsafe <- ["secret-token\nx-other: 1", "secret token", "secret-token\t", "sécret-token"] do
+        token(unsafe)
+
+        log =
+          capture_log(fn ->
+            assert DerpMetricsWorker.load!() == :ok
+            assert minute(@t0) == :ok
+          end)
+
+        assert scrapes() == []
+        assert log =~ "OVERLAY_DERP_OPERATIONS_TOKEN is not visible ASCII"
+        refute log =~ "cret"
+      end
+    end
+
+    test "the keyed setting works for one region too" do
+      tokens("900=the-one-token")
+
+      assert DerpMetricsWorker.targets() == [
+               %{region_id: 900, url: "https://derp.test/metrics", token: "the-one-token"}
+             ]
+    end
+
+    test "both settings at once are refused, and neither is said" do
+      settings(token: "the-one-token", tokens: "900=the-keyed-token")
+      message = refused(~r/are both set/)
+      refute message =~ "the-"
+      refute message =~ "900"
+    end
+
+    # The defect: with only 900 advertised, this was read as one bare token,
+    # and 900's relay was sent another relay's token.
+    test "a keyed setting that is not all region=token is refused, never read as one token" do
+      relay(&Req.Test.text(&1, body()))
+
+      for text <- ["901=token-of-another;900=", "901=token-of-another", ";900=token-a"] do
+        tokens(text)
+        message = refused(~r/OVERLAY_DERP_OPERATIONS_TOKENS/)
+        refute message =~ "token-"
+        refute message =~ ~r/90[01]/
+
+        assert_raise ArgumentError, fn -> minute(@t0) end
+        assert scrapes() == []
       end
     end
 
@@ -146,6 +219,9 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
 
       six_settings(host: "2001:db8::1", derp_port: 8443)
       assert [%{url: "https://[2001:db8::1]:8443/metrics"}] = DerpMetricsWorker.targets()
+
+      six_settings(host: "[2001:db8::1]", derp_port: 8443)
+      assert [%{url: "https://[2001:db8::1]:8443/metrics"}] = DerpMetricsWorker.targets()
     end
 
     test "no token, or no relay, reads nothing" do
@@ -166,7 +242,7 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
     end
 
     test "each relay is read at its own host and port with its own token" do
-      token("900=token-of-the-old-relay;901=token-of-the-new-relay")
+      tokens("900=token-of-the-old-relay;901=token-of-the-new-relay")
 
       assert DerpMetricsWorker.targets() == [
                %{
@@ -193,7 +269,7 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
     # The defect: the preferred mark moved, and the old relay's token went to
     # port 443 of the new relay's host.
     test "moving the preferred mark sends no token anywhere new" do
-      token("900=token-of-the-old-relay;901=token-of-the-new-relay")
+      tokens("900=token-of-the-old-relay;901=token-of-the-new-relay")
       relay(&Req.Test.text(&1, body()))
       assert {:ok, _readings} = minute(@t0)
       before = Enum.sort(scrapes())
@@ -205,7 +281,7 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
     end
 
     test "a region with no token is not read, preferred or not" do
-      token("901=token-of-the-new-relay")
+      tokens("901=token-of-the-new-relay")
       relay(&Req.Test.text(&1, body()))
 
       assert {:ok, readings} = minute(@t0)
@@ -218,33 +294,58 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
 
     test "a bare token is refused, and is not said" do
       token("one-token-for-which-relay")
-      message = refused(~r/names no region, and more than one relay region is advertised/)
+      message = refused(~r/is one relay's token, and more than one relay region is advertised/)
       refute message =~ "one-token"
+
+      # However much it looks like the keyed setting.
+      token("900=token-of-the-old-relay;901=token-of-the-new-relay")
+      message = refused(~r/is one relay's token, and more than one relay region is advertised/)
+      refute message =~ "token-of"
     end
 
     test "a region that is not advertised, or named twice, is refused, and nothing is said" do
-      token("900=token-of-the-old-relay;902=token-of-another")
+      tokens("900=token-of-the-old-relay;902=token-of-another")
       message = refused(~r/names a region that is not advertised/)
       refute message =~ "token-of"
       refute message =~ "902"
 
-      token("900=token-of-the-old-relay;900=token-of-another")
+      tokens("900=token-of-the-old-relay;900=token-of-another")
       message = refused(~r/names a region more than once/)
       refute message =~ "token-of"
     end
 
-    test "a part that is not region=token makes the whole a bare token, which is refused" do
-      for text <- ["900=token-a;token-b", "900=;901=token-b", "old=token-a;901=token-b"] do
-        token(text)
-        message = refused(~r/names no region/)
+    test "the keyed setting is exactly region=token parts, or it is refused" do
+      for text <- [
+            "900=token-a;token-b",
+            "900=;901=token-b",
+            "old=token-a;901=token-b",
+            "0900=token-a;901=token-b",
+            "+900=token-a;901=token-b",
+            " 900=token-a;901=token-b",
+            "900 =token-a;901=token-b",
+            "900=token-a;901=token-b;",
+            ";900=token-a;901=token-b",
+            "900=token-a;;901=token-b",
+            "900=token-a; 901=token-b",
+            "900=token-a;901=token-b\n",
+            "900=token-a;901=token b",
+            "900=token-a;901=token-b\r\nx-other: 1",
+            "900=token-a;901=tökén-b",
+            "900=token-a;65536=token-b",
+            "900=token-a;123456=token-b",
+            "900=token-a;0=token-b"
+          ] do
+        tokens(text)
+        message = refused(~r/must be <region id>=<token> pairs/)
         refute message =~ "token-"
+        refute message =~ ~r/90[01]|65536|123456/
       end
     end
 
     # A relay that answers with a redirect is not followed, so its token is
     # never presented to the place it pointed at.
     test "a redirect to another host or port is an error, and carries no token there" do
-      token("900=token-of-the-old-relay;901=token-of-the-new-relay")
+      tokens("900=token-of-the-old-relay;901=token-of-the-new-relay")
 
       relay(fn conn ->
         conn
@@ -259,13 +360,13 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
                {{:https, "relay-b.example", 8443, "/metrics"}, "Bearer token-of-the-new-relay"}
              ]
 
-      assert log =~ "DERP relay metrics could not be read: {:http, 307} [region 900]"
+      assert log =~ "DERP relay metrics could not be read: http 307 [region 900]"
       assert log =~ "[region 901]"
       refute log =~ "token-of"
     end
 
     test "each region's state is its own from one minute to the next" do
-      token("900=token-of-the-old-relay;901=token-of-the-new-relay")
+      tokens("900=token-of-the-old-relay;901=token-of-the-new-relay")
 
       # The old relay's stream is down throughout; the new relay's is up.
       relay(fn conn ->
@@ -291,7 +392,7 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
     end
 
     test "one relay that cannot be read does not stop the other being read" do
-      token("900=token-of-the-old-relay;901=token-of-the-new-relay")
+      tokens("900=token-of-the-old-relay;901=token-of-the-new-relay")
 
       relay(fn conn ->
         if conn.host == "relay-a.example",
@@ -304,6 +405,111 @@ defmodule Sixnet.Overlay.DerpMetricsTargetsTest do
         assert %{901 => %{cache_entries: 3}} = readings
         refute Map.has_key?(readings, 900)
       end)
+    end
+  end
+
+  describe "what is said when a relay cannot be read" do
+    # The client's own words may quote the request, bearer and all.
+    defp failing(answer) do
+      Process.put(Answers, answer)
+      settings(token: "the-one-token", tokens: nil, plug: nil, req: [adapter: Answers])
+      capture_log(fn -> assert minute(@t0) == :ok end)
+    end
+
+    test "an error that quotes the bearer is not logged" do
+      quoting = {:invalid_header_value, "authorization", "Bearer the-one-token"}
+
+      for error <- [
+            %Req.HTTPError{protocol: :http1, reason: quoting},
+            %Req.TransportError{reason: {:failed, "Bearer the-one-token"}},
+            %RuntimeError{message: "could not send Bearer the-one-token"}
+          ] do
+        log = failing(fn request -> {request, error} end)
+        assert log =~ "DERP relay metrics could not be read: other [region 900]"
+        refute log =~ "the-one-token"
+      end
+    end
+
+    test "a client that raises, throws or exits is not logged either, and stops nothing" do
+      for fail <- [
+            fn -> raise "could not send Bearer the-one-token" end,
+            fn -> throw({:header, "Bearer the-one-token"}) end,
+            fn -> exit({:timeout, "Bearer the-one-token"}) end
+          ] do
+        log = failing(fn _request -> fail.() end)
+        assert log =~ "DERP relay metrics could not be read: other [region 900]"
+        refute log =~ "the-one-token"
+      end
+    end
+
+    test "the reason is one of a few fixed texts" do
+      for {answer, reason} <- [
+            {%Req.TransportError{reason: :timeout}, "timeout"},
+            {%Req.TransportError{reason: :econnrefused}, "refused"},
+            {%Req.TransportError{reason: {:tls_alert, {:unknown_ca, ~c"Bearer the-one-token"}}},
+             "tls"},
+            {%Req.TransportError{reason: :nxdomain}, "other"},
+            {%Req.HTTPError{protocol: :http1, reason: :invalid_status_line}, "invalid response"},
+            {%Req.Response{status: 200, body: %{"not" => "text"}}, "invalid response"},
+            {%Req.Response{status: 401, body: "Bearer the-one-token"}, "http 401"}
+          ] do
+        log = failing(fn request -> {request, answer} end)
+        assert log =~ "DERP relay metrics could not be read: #{reason} [region 900]"
+        refute log =~ "the-one-token"
+      end
+    end
+  end
+
+  describe "the URL a token is sent to" do
+    test "names the host and the port, and /metrics" do
+      for {host, port, url} <- [
+            {"relay.example", 443, "https://relay.example/metrics"},
+            {"relay.example", 0, "https://relay.example/metrics"},
+            {"relay.example", 8443, "https://relay.example:8443/metrics"},
+            {"RELAY.example.", 8443, "https://RELAY.example.:8443/metrics"},
+            {"192.0.2.7", 8443, "https://192.0.2.7:8443/metrics"},
+            {"2001:db8::1", 8443, "https://[2001:db8::1]:8443/metrics"},
+            {"[::1]", 443, "https://[::1]/metrics"}
+          ] do
+        assert DerpMetricsWorker.destination(host, port) == {:ok, url}
+      end
+    end
+
+    # Each of these, written into a URL, names somewhere else.
+    test "is not formed from a host that would name another place" do
+      for host <- [
+            "localhost@127.0.0.1",
+            "user:password@relay.example",
+            "localhost?",
+            "localhost#",
+            "relay.example/elsewhere",
+            "relay.example:9443",
+            "relay.example%2e",
+            "relay.example\\@192.0.2.7",
+            "relay .example",
+            ""
+          ] do
+        assert DerpMetricsWorker.destination(host, 38_510) == :error
+      end
+
+      assert DerpMetricsWorker.destination("relay.example", 65_536) == :error
+      assert DerpMetricsWorker.destination("relay.example", -1) == :error
+    end
+
+    test "such a host is refused before that, so nothing is sent" do
+      relay(&Req.Test.text(&1, body()))
+      token("the-one-token")
+
+      for host <- ["localhost@127.0.0.1", "localhost?", "localhost#", "relay.example:9443"] do
+        six_settings(host: host, derp_port: 38_510)
+
+        assert_raise ArgumentError, ~r/host must be a DNS name/, fn ->
+          DerpMetricsWorker.load!()
+        end
+
+        assert_raise ArgumentError, fn -> minute(@t0) end
+        assert scrapes() == []
+      end
     end
   end
 

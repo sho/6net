@@ -6,7 +6,8 @@ defmodule Sixnet.RuntimeConfigRelayTest do
   @names ~w(OVERLAY_DERP_REGIONS OVERLAY_DERP_RELAY_REGIONS OVERLAY_DERP_HOST
             OVERLAY_DERP_SECRET OVERLAY_DERP_SIGNING_KEY OVERLAY_DERP_SIGNING_KEY_ID
             OVERLAY_DERP_PORT OVERLAY_DERP_STUN_PORT OVERLAY_DERP_REGION_ID
-            OVERLAY_DERP_REGION_CODE OVERLAY_DERP_REGION_NAME)
+            OVERLAY_DERP_REGION_CODE OVERLAY_DERP_REGION_NAME
+            OVERLAY_DERP_OPERATIONS_TOKEN OVERLAY_DERP_OPERATIONS_TOKENS)
   @regions ~s([{"id": 901, "code": "new", "name": "New", "host": "relay.example", "preferred": true}])
 
   setup do
@@ -54,6 +55,30 @@ defmodule Sixnet.RuntimeConfigRelayTest do
       end
 
     assert error.message == "OVERLAY_DERP_SECRET names relay instance derp-1 more than once"
+  end
+
+  # Two settings, so that neither is ever read as the other.
+  test "the one operations token and the keyed tokens are handed on apart, as written" do
+    worker = fn env ->
+      System.put_env(env)
+
+      @runtime
+      |> Config.Reader.read!(env: :test)
+      |> get_in([:sixnet, Sixnet.Overlay.DerpMetricsWorker])
+    end
+
+    assert worker.(%{}) == nil
+
+    assert worker.(%{"OVERLAY_DERP_OPERATIONS_TOKEN" => "900=one;901=other"}) ==
+             [token: "900=one;901=other"]
+
+    System.delete_env("OVERLAY_DERP_OPERATIONS_TOKEN")
+
+    assert worker.(%{"OVERLAY_DERP_OPERATIONS_TOKENS" => "900=one;901=other"}) ==
+             [tokens: "900=one;901=other"]
+
+    assert worker.(%{"OVERLAY_DERP_OPERATIONS_TOKEN" => "bare"}) ==
+             [token: "bare", tokens: "900=one;901=other"]
   end
 
   test "the list of regions beside any of the six settings is refused" do

@@ -75,7 +75,8 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_SECRET` | One bearer per relay instance: `id=secret;id=secret` |
 | `OVERLAY_DERP_RELAY_REGIONS` | The region each relay instance serves: `id=region;id=region`. Without it every instance serves `OVERLAY_DERP_REGION_ID` (900 if unset) |
 | `OVERLAY_DERP_SIGNING_KEY_ID`, `OVERLAY_DERP_SIGNING_KEY` | What relay answers are signed with: an id and a 32-byte Ed25519 seed in base64 |
-| `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read each relay's metrics: `region=token;region=token`, or one bare token while one region is advertised. See [relay regions](#relay-regions) |
+| `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the one relay's metrics: one token, taken as written. Only while one region is advertised |
+| `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
 | `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6 |
 | `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined |
@@ -102,7 +103,7 @@ both stops the start.
 |---|---|
 | `id` | The region's number, 1 to 65,535. Required |
 | `code`, `name` | Its short and long names, any text, spaces included. Required. No two regions share a code: a node reports its home by code |
-| `host` | The relay's host name: no spaces, no control characters, not a URL. Required |
+| `host` | The relay's DNS name (letters, digits, hyphens and dots), or its IPv4 or IPv6 address, the latter bare or in square brackets. Nothing else: no port, no URL. Required |
 | `derp_port`, `stun_port` | 1 to 65,535; 443 and 3478 unless given |
 | `preferred` | True for exactly one region |
 | `draining` | True for a region nodes should leave. Not the preferred one |
@@ -164,40 +165,62 @@ container: they read its settings. The head serves its own relay map to a node
 whose World carries none, so keep the head's map naming the same regions.
 
 **Each relay's metrics are read with its own token.** A relay answers
-`/metrics` on the port nodes connect to, for its own operations token only. So
-`OVERLAY_DERP_OPERATIONS_TOKEN` names each token's region:
+`/metrics` on the port nodes connect to, for its own operations token only.
+Two settings carry the tokens, and only one of them may be set:
 
-    OVERLAY_DERP_OPERATIONS_TOKEN='900=<the old relay's token>;901=<the new relay's token>'
+- `OVERLAY_DERP_OPERATIONS_TOKEN` is one token, taken exactly as written,
+  for the one advertised region. The service does not start with it and more
+  than one region.
+- `OVERLAY_DERP_OPERATIONS_TOKENS` names each token's region:
+
+      OVERLAY_DERP_OPERATIONS_TOKENS='900=<the old relay's token>;901=<the new relay's token>'
+
+  Each part is a region id (1 to 65535, no leading zero), `=`, and the token.
+  The parts are separated by `;`, with none empty and no `;` at the end.
+  Every region named is advertised, and named once. A token is visible ASCII
+  with no space, and so cannot contain `;`. The service does not start with
+  anything else here: nothing is guessed, and the text is never read as one
+  token.
 
 Every advertised region with a token is read once a minute, at its own `host`
 and `derp_port`, preferred or not, and each alert says which region it is
 about. A region with no token is not read. A token is sent to its own region's
-host and port and nowhere else, and a redirect is not followed.
+host and port and nowhere else, and a redirect is not followed. So add a
+region's token when the region goes into the list and take it out when the
+region does.
 
-A bare token, with no region, is the one advertised region's. The service does
-not start with a bare token and more than one region, with a token for a
-region that is not advertised, or with a region named twice. So add a region's
-token when the region goes into the list and take it out when the region does.
-A bare token that itself begins with digits and `=` must be written with its
-region.
+A token is sent as a header. One in `OVERLAY_DERP_OPERATIONS_TOKEN` that is
+not visible ASCII is never sent: the service starts, reads no metrics, and
+says so at the start and once a minute, without the token. When a relay cannot be read, the
+log gives its region and one of `timeout`, `refused`, `tls`, `http <status>`,
+`invalid response` or `other`, and nothing the HTTP client said.
+
+**Rolling back.** The build before these settings knows only
+`OVERLAY_DERP_OPERATIONS_TOKEN`, and sends whatever is in it to port 443 of
+the preferred region's host. It ignores `OVERLAY_DERP_OPERATIONS_TOKENS`, so
+with only that set it reads no metrics and sends no token anywhere. Before
+rolling back to it with more than one region listed, or across a change of
+which region is preferred, make sure `OVERLAY_DERP_OPERATIONS_TOKEN` is unset.
 
 ### Moving nodes from one relay to another
 
 Each step is a change of settings, a restart, `rerender_relay_map` and a
-`relay_map_report` that shows nothing behind.
+`relay_map_report` that shows nothing behind. Start from this build running
+with the one region and its token in `OVERLAY_DERP_OPERATIONS_TOKEN`.
 
 1. Give the new relay a credential and a region, in no map:
    `OVERLAY_DERP_SECRET` gains its instance and `OVERLAY_DERP_RELAY_REGIONS`
    names both. It can now authorize, reconcile and read revocations. Nodes are
    told nothing.
-2. Put both regions in `OVERLAY_DERP_REGIONS`, the old one `preferred`, and
-   write `OVERLAY_DERP_OPERATIONS_TOKEN` with a token for each. Nodes
-   learn of the new region and stay where they are.
+2. In one restart: put both regions in `OVERLAY_DERP_REGIONS`, the old one
+   `preferred`, unset `OVERLAY_DERP_OPERATIONS_TOKEN`, and set
+   `OVERLAY_DERP_OPERATIONS_TOKENS` with a token for each. Nodes learn of the
+   new region and stay where they are.
 3. Mark the new one `preferred` and the old one `draining`. Nodes that can
    measure the new region move to it over their next measurements.
    `home_derp` in a node's `presence` says where each one is.
-4. When no node reports the old region as its home, take it out of the list,
-   and its token out of `OVERLAY_DERP_OPERATIONS_TOKEN`.
+4. When no node reports the old region as its home, take it out of the list
+   and its part out of `OVERLAY_DERP_OPERATIONS_TOKENS`, together.
    Leave its credential until the old relay is stopped.
 
 ## The gateway

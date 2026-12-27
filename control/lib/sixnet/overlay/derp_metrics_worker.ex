@@ -17,17 +17,34 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
   which is where the host and the port come from. A relay instance id, which
   keys `OVERLAY_DERP_SECRET`, names no host.
 
-  `OVERLAY_DERP_OPERATIONS_TOKEN` is `region=token;region=token`. A bare token
-  is the one advertised region's, and is refused when there is more than one:
-  moving the preferred mark would otherwise send one relay's token to another.
-  `load!/0` runs at boot and also refuses a region that is not advertised, a
-  region named twice, and a part that is not `region=token`. Its messages say
-  nothing of the setting's contents.
+  Two settings, and never both:
+
+  - `OVERLAY_DERP_OPERATIONS_TOKEN` is one token, taken as written, for the
+    one advertised region. With more than one region it is refused: moving
+    the preferred mark would otherwise send one relay's token to another.
+  - `OVERLAY_DERP_OPERATIONS_TOKENS` is `region=token;region=token`. Each
+    part is a region id, 1 to 65,535 with no leading zero, `=`, and a token
+    of visible ASCII (so no space and no `;`). Each region is advertised and
+    named once. There is no empty part and no trailing `;`.
+
+  `load!/0` runs at boot and refuses anything else: nothing is guessed, and a
+  text that is not the keyed form is never read as one token. Its messages say
+  nothing of either setting's contents.
+
+  A token is sent as a header, so it is visible ASCII. A single token that is
+  not is never sent, and each run says so without saying the token. The
+  service still starts: the build before this one started with such a token.
 
   Every region with a token is read, preferred or not, so a relay nodes are
   being moved away from stays watched. A region with no token is not read. A
-  token goes to its own region's host and port and nowhere else: the request
-  may go to that one URL (`Sixnet.Net.Policy`), and a redirect is not followed.
+  token goes to its own region's host and port and nowhere else: the URL is
+  built from the host and the port and read back before it is used, the
+  request may go to that one URL (`Sixnet.Net.Policy`), and a redirect is not
+  followed.
+
+  A relay that cannot be read is logged with its region and one of a few
+  fixed reasons. Nothing the HTTP client says is logged: it may quote the
+  request, token and all.
 
   With no token, or no advertised region, it does nothing. Before a relay
   runs the plane it finds no series there and does nothing for it.
@@ -110,8 +127,11 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
     if readings == %{}, do: :ok, else: {:ok, readings}
   end
 
-  @typedoc "One relay to read: its region, its `/metrics` and its own token."
-  @type target :: %{region_id: pos_integer(), url: String.t(), token: String.t()}
+  @typedoc """
+  One relay to read: its region, its `/metrics` and its own token. No `url`
+  when one could not be formed that names the region's host and port alone.
+  """
+  @type target :: %{region_id: pos_integer(), url: String.t() | nil, token: String.t()}
 
   @doc """
   The relays to read, lowest region first. Raises on a setting `load!/0`
@@ -123,7 +143,14 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
 
     for {region_id, token} <- Enum.sort(tokens(regions)) do
       region = Enum.find(regions, &(&1.id == region_id))
-      %{region_id: region_id, url: url(region), token: token}
+
+      url =
+        case destination(region.host, region.derp_port) do
+          {:ok, url} -> url
+          :error -> nil
+        end
+
+      %{region_id: region_id, url: url, token: token}
     end
   end
 
@@ -134,58 +161,131 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
     :ok
   end
 
-  # Keyed when every part is `<digits>=<token>`. Anything else is one bare
-  # token, which may itself contain `=` or `;`.
   defp tokens(regions) do
-    case Application.get_env(:sixnet, __MODULE__, [])[:token] do
-      token when token in [nil, ""] ->
+    settings = Application.get_env(:sixnet, __MODULE__, [])
+
+    case {set(settings[:token]), set(settings[:tokens])} do
+      {nil, nil} ->
         %{}
 
-      token when is_binary(token) ->
-        parts = String.split(token, ";", trim: true)
+      {token, nil} ->
+        bare(token, regions)
 
-        if parts != [] and Enum.all?(parts, &(&1 =~ ~r/\A\d+=./s)),
-          do: keyed(parts, regions),
-          else: bare(token, regions)
+      {nil, tokens} ->
+        keyed(tokens, regions)
+
+      {_token, _tokens} ->
+        refuse!(
+          "OVERLAY_DERP_OPERATIONS_TOKEN and OVERLAY_DERP_OPERATIONS_TOKENS are both set: " <>
+            "set one"
+        )
     end
   end
 
+  defp set(value) when is_binary(value) and value != "", do: value
+  defp set(_unset), do: nil
+
   defp bare(_token, []), do: %{}
-  defp bare(token, [region]), do: %{region.id => token}
+
+  defp bare(token, [region]) do
+    if token =~ ~r/\A[\x21-\x7E]+\z/ do
+      %{region.id => token}
+    else
+      Logger.error(
+        "OVERLAY_DERP_OPERATIONS_TOKEN is not visible ASCII, so it cannot be sent as a " <>
+          "header: the relay's metrics are not read"
+      )
+
+      %{}
+    end
+  end
 
   defp bare(_token, _several) do
     refuse!(
-      "names no region, and more than one relay region is advertised: " <>
-        "write it as <region id>=<token> pairs separated by ';'"
+      "OVERLAY_DERP_OPERATIONS_TOKEN is one relay's token, and more than one relay region " <>
+        "is advertised: unset it, and set OVERLAY_DERP_OPERATIONS_TOKENS to " <>
+        "<region id>=<token> pairs separated by ';'"
     )
   end
 
-  defp keyed(parts, regions) do
+  # Every part is `<region id>=<token>`, or the whole is refused: nothing
+  # that fails this is read any other way.
+  @pair ~r/\A([1-9][0-9]{0,4})=([\x21-\x7E]+)\z/
+
+  defp keyed(tokens, regions) do
     pairs =
-      for part <- parts do
-        [region, token] = String.split(part, "=", parts: 2)
-        {String.to_integer(region), token}
+      for part <- String.split(tokens, ";") do
+        case Regex.run(@pair, part, capture: :all_but_first) do
+          [region, token] -> {String.to_integer(region), token}
+          nil -> malformed!()
+        end
       end
 
     ids = Enum.map(pairs, &elem(&1, 0))
 
     cond do
-      ids != Enum.uniq(ids) -> refuse!("names a region more than once")
-      ids -- Enum.map(regions, & &1.id) != [] -> refuse!("names a region that is not advertised")
-      true -> Map.new(pairs)
+      Enum.any?(ids, &(&1 > 0xFFFF)) ->
+        malformed!()
+
+      ids != Enum.uniq(ids) ->
+        refuse!("OVERLAY_DERP_OPERATIONS_TOKENS names a region more than once")
+
+      ids -- Enum.map(regions, & &1.id) != [] ->
+        refuse!("OVERLAY_DERP_OPERATIONS_TOKENS names a region that is not advertised")
+
+      true ->
+        Map.new(pairs)
     end
   end
 
-  # Nothing of the setting is repeated: a mistyped one may be all token.
-  @spec refuse!(String.t()) :: no_return()
-  defp refuse!(why), do: raise(ArgumentError, "OVERLAY_DERP_OPERATIONS_TOKEN " <> why)
+  defp malformed! do
+    refuse!(
+      "OVERLAY_DERP_OPERATIONS_TOKENS must be <region id>=<token> pairs separated by ';': " <>
+        "each region id from 1 to 65535 with no leading zero, each token visible ASCII, " <>
+        "and no empty part"
+    )
+  end
 
-  # The listener nodes use. 443 is https's own port, and 0 is how the six
-  # settings say "the default", so neither is written.
-  defp url(%{host: host, derp_port: port}) do
-    host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
-    port = if port in [0, 443], do: "", else: ":#{port}"
-    "https://#{host}#{port}/metrics"
+  # Nothing of either setting is repeated: a mistyped one may be all token.
+  @spec refuse!(String.t()) :: no_return()
+  defp refuse!(why), do: raise(ArgumentError, why)
+
+  @doc """
+  The URL of a relay's metrics, on the listener nodes use: `host`, as a
+  region gives it, and its `derp_port`.
+
+  `:error` unless the host is one `DerpRegions` takes and the URL, read back,
+  names exactly that host, that port and `/metrics`, with no user, query or
+  fragment. `DerpRegions` refuses any other host at boot; this asks again of
+  the URL a token is about to be sent to.
+  """
+  @spec destination(String.t(), integer()) :: {:ok, String.t()} | :error
+  def destination(host, port) when is_binary(host) and is_integer(port) do
+    if DerpRegions.host?(host), do: read_back(DerpRegions.unbracketed(host), port), else: :error
+  end
+
+  defp read_back(host, port) do
+    # 0 is how the six settings say "the default".
+    port = if port == 0, do: 443, else: port
+    url = URI.to_string(%URI{scheme: "https", host: host, port: port, path: "/metrics"})
+
+    case URI.new(url) do
+      {:ok,
+       %URI{
+         scheme: "https",
+         userinfo: nil,
+         host: ^host,
+         port: ^port,
+         path: "/metrics",
+         query: nil,
+         fragment: nil
+       }}
+      when port in 1..65_535 ->
+        {:ok, url}
+
+      _other ->
+        :error
+    end
   end
 
   # The readings are kept on the job's own row, under `meta`, by region, so
@@ -213,6 +313,10 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
 
   defp fetch_recorded(%Oban.Job{}), do: :error
 
+  defp watch(%{region_id: region_id, url: nil}, _at, _previous) do
+    could_not_be_read("no URL names its host and port alone", region_id)
+  end
+
   defp watch(%{region_id: region_id, url: url, token: token}, at, previous) do
     case scrape(url, token) do
       {:ok, series} when series != %{} ->
@@ -225,29 +329,54 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
         :none
 
       {:error, reason} ->
-        Logger.warning(
-          "DERP relay metrics could not be read: #{inspect(reason)} [region #{region_id}]"
-        )
-
-        :none
+        could_not_be_read(reason, region_id)
     end
+  end
+
+  defp could_not_be_read(reason, region_id) do
+    Logger.warning("DERP relay metrics could not be read: #{reason} [region #{region_id}]")
+    :none
   end
 
   # `redirect: false` is `Sixnet.Net`'s rule too. It is said here as well
   # because this request carries one relay's token: an answer that points
   # somewhere else is an error, never somewhere to send it.
+  #
+  # An error is one of the fixed texts of `reason/1`. Whatever the client
+  # returned, raised or exited with is dropped: it may quote the bearer, and
+  # a job that crashed would have it logged.
   defp scrape(url, token) do
     request =
       [url: url, auth: {:bearer, token}, receive_timeout: 10_000, retry: false, redirect: false]
       |> Req.new()
-      |> with_plug()
+      |> with_options()
 
     case Net.request(%Net.Policy{allowed_urls: [url]}, nil, request) do
       {:ok, %Req.Response{status: 200, body: body}} when is_binary(body) -> {:ok, parse(body)}
-      {:ok, %Req.Response{status: status}} -> {:error, {:http, status}}
-      {:error, exception} -> {:error, Exception.message(exception)}
+      {:ok, %Req.Response{status: 200}} -> {:error, "invalid response"}
+      {:ok, %Req.Response{status: status}} when is_integer(status) -> {:error, "http #{status}"}
+      {:error, error} -> {:error, reason(error)}
     end
+  rescue
+    _raised -> {:error, "other"}
+  catch
+    _kind, _thrown -> {:error, "other"}
   end
+
+  defp reason(%Req.TransportError{reason: reason}) when reason in [:timeout, :etimedout],
+    do: "timeout"
+
+  defp reason(%Req.TransportError{reason: :econnrefused}), do: "refused"
+  defp reason(%Req.TransportError{reason: {:tls_alert, _alert}}), do: "tls"
+
+  # A request the client would not send is not an answer.
+  defp reason(%Req.HTTPError{reason: {name, _header, _value}})
+       when name in [:invalid_header_name, :invalid_header_value],
+       do: "other"
+
+  defp reason(%Req.HTTPError{}), do: "invalid response"
+  defp reason(%Req.DecompressError{}), do: "invalid response"
+  defp reason(_other), do: "other"
 
   @doc """
   The `derpex_gentility_*` samples of a Prometheus text body, keyed by name
@@ -460,11 +589,14 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
     end)
   end
 
-  defp with_plug(request) do
-    case Application.get_env(:sixnet, __MODULE__, [])[:plug] do
-      nil -> request
-      plug -> Req.merge(request, plug: plug)
-    end
+  # What a test puts in the way of the network: a `:plug` that answers, or
+  # `:req` options (an adapter, or the certificates of a loopback listener).
+  defp with_options(request) do
+    settings = Application.get_env(:sixnet, __MODULE__, [])
+
+    request
+    |> Req.merge(Keyword.get(settings, :req, []))
+    |> Req.merge(if plug = settings[:plug], do: [plug: plug], else: [])
   end
 
   defp now, do: System.os_time(:second)
