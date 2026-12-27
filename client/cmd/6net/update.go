@@ -226,6 +226,14 @@ func (s supervised) Stopped(ctx context.Context) (bool, error) {
 	return service.Stopped, err
 }
 
+func (s supervised) Instance(ctx context.Context) string {
+	service, err := supervise.State(ctx, s.options, s.runner)
+	if err != nil || !service.Running {
+		return ""
+	}
+	return service.Instance
+}
+
 func (s supervised) Restart(ctx context.Context) error {
 	return supervise.Restart(ctx, s.options, s.runner)
 }

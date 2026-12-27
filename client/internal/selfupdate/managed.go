@@ -87,6 +87,13 @@ func PackageOwner(tool func(name string) string) func(path string) (string, erro
 			if _, err := os.Stat(command); err != nil {
 				continue
 			}
+			// dpkg-query reads what it is asked about as a pattern, so a
+			// path with a pattern's characters would ask about other files
+			// than this one. No client is installed at such a path; one
+			// that is cannot be asked about, which is a refusal.
+			if manager.by == ByDeb && strings.ContainsAny(path, `*?[]\`) {
+				return "", fmt.Errorf("%s holds a character dpkg-query reads as a pattern, so it cannot be asked whose the file is", path)
+			}
 			query := exec.CommandContext(ctx, command, manager.argv[1:]...)
 			query.Env = []string{"LC_ALL=C"}
 			err := query.Run()

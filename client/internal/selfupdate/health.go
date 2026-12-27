@@ -39,6 +39,11 @@ const DefaultSustain = 20 * time.Second
 // at least Sustain after the first, while the supervisor says the daemon
 // running is the same process it was when the first was seen. A daemon that
 // was started again in between starts the count again.
+//
+// The time between the two is measured twice: by the times the daemon wrote
+// in its status, and by this process's own clock between seeing the first
+// and seeing the second. The first alone would let whoever writes the file,
+// or a clock stepped forward, say that twenty seconds had passed.
 func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) error {
 	sustain := w.Sustain
 	if sustain == 0 {
@@ -49,7 +54,9 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 
 	var (
 		first    time.Time // when the status that started the count was written
+		sighted  time.Time // when it was seen here, on this process's clock
 		instance string    // the process that was running when it was seen
+		early    bool      // a later status was seen before Sustain had passed here
 		seen     bool      // a status naming want was written after since
 		restarts int       // times the count started again on another process
 		down     bool      // the supervisor last said no daemon was running
@@ -65,12 +72,15 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 				case !running:
 					first = time.Time{}
 				case first.IsZero():
-					first, instance = last.WrittenAt, name
-				case name == instance:
-					return nil
-				default:
+					first, sighted, instance = last.WrittenAt, time.Now(), name
+				case name != instance:
 					restarts++
-					first, instance = last.WrittenAt, name
+					first, sighted, instance = last.WrittenAt, time.Now(), name
+				case time.Since(sighted) < sustain:
+					// The file says long enough has passed. It has not.
+					early = true
+				default:
+					return nil
 				}
 			}
 		}
@@ -81,6 +91,8 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 				return fmt.Errorf("the daemon said it was running %s and did not stay up: it was started again %d time(s) while it was watched", want, restarts)
 			case seen && down:
 				return fmt.Errorf("the daemon said it was running %s, and the supervisor says it is not running", want)
+			case seen && early:
+				return fmt.Errorf("the daemon's status says %s passed between two of its writes, and it was not watched that long", sustain)
 			case seen:
 				return fmt.Errorf("the daemon said it was running %s once, and not again in the %s it was watched for", want, sustain)
 			case err != nil:

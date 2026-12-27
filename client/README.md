@@ -254,9 +254,10 @@ read, `manifest_urls.json` and `versions.json`, kept as the same bytes in
    then waits up to two minutes for the daemon to show that it runs the new
    version and stays up: its status naming that version, and a second one at
    least 20 seconds later, which is the daemon's next heartbeat, while the
-   supervisor says the same process has been running throughout. A daemon
-   that writes one status and crashes, however often it is started again,
-   does not pass.
+   supervisor says the same process has been running throughout. The 20
+   seconds are counted on the updater's own clock as well as by the times
+   in the file. A daemon that writes one status and crashes, however often
+   it is started again, does not pass.
 7. If that does not happen, or the command is interrupted, it puts
    `6net.previous` back, restarts the service onto it, and watches the old
    daemon the same way. It then says which of these is true, and exits 1:
@@ -292,6 +293,10 @@ update not confirmed
 
 `sudo 6net update` then watches the daemon as step 6 does and either confirms
 the update or takes it back as step 7 does, before it looks for a release.
+If the daemon running is still the one the update found, because the update
+went before it restarted anything, it restarts the service once first. It
+reads `6net.updating` and runs `6net.previous` only if each is a regular file
+that the binary's owner owns and nobody else can write.
 If the service is not running there is nothing to watch: it says so, changes
 nothing, and names the command that starts the service, after which it can
 be run again. If the new binary does not run at all, restore the old one by

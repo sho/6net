@@ -19,6 +19,10 @@ type Service interface {
 	// service a person stopped, or one it gave up on. An update leaves such a
 	// service as it is.
 	Stopped(ctx context.Context) (bool, error)
+	// Instance is the supervisor's name for the daemon process that is
+	// running, which is another name whenever the daemon has been started
+	// again, and empty when none is running.
+	Instance(ctx context.Context) string
 	// Restart has the supervisor start the running daemon again from the
 	// binary now at its path, and changes nothing else about the service.
 	Restart(ctx context.Context) error
@@ -156,11 +160,12 @@ func (i Installer) Install(ctx context.Context, manifestURL string) error {
 		return err
 	}
 
-	stopped := false
+	stopped, instance := false, ""
 	if i.Service != nil {
 		if stopped, err = i.Service.Stopped(ctx); err != nil {
 			return fmt.Errorf("asking the supervisor about the service: %w", err)
 		}
+		instance = i.Service.Instance(ctx)
 	}
 
 	previous, err := keepPrevious(i.Binary)
@@ -171,7 +176,7 @@ func (i Installer) Install(ctx context.Context, manifestURL string) error {
 	// the update is confirmed or undone, a machine that goes down comes back
 	// knowing what was in progress.
 	since := time.Now()
-	if err := writePending(i.Binary, Pending{From: i.Running, To: target, Started: since.UTC()}); err != nil {
+	if err := writePending(i.Binary, Pending{From: i.Running, To: target, Started: since.UTC(), Instance: instance}); err != nil {
 		os.Remove(previous)
 		return fmt.Errorf("recording the update before making it: %w", err)
 	}
@@ -281,10 +286,15 @@ func (i Installer) resume(ctx context.Context) error {
 	switch {
 	case errors.Is(err, ErrNoPending):
 		return nil
-	case err != nil:
-		fmt.Fprintf(i.Out, "note: %s is not the record of an update (%v); removing it\n", PendingPath(i.Binary), err)
+	case errors.Is(err, errNotARecord):
+		fmt.Fprintf(i.Out, "note: %s is not the record of an update; removing it\n", PendingPath(i.Binary))
 		clearPending(i.Binary)
 		return nil
+	case err != nil:
+		// A file there that this account did not write, or cannot read: it
+		// is neither believed nor removed.
+		return fmt.Errorf("%s is not a record this update can use (%v). Nothing was changed: look at it, and remove it to go on",
+			PendingPath(i.Binary), err)
 	case record.To != i.Running:
 		// The binary in place is not the one that update put there: it was
 		// never swapped in, or someone has put another back since.
@@ -316,20 +326,49 @@ func (i Installer) resume(ctx context.Context) error {
 			"or put %s back by hand with `sudo mv %s %s`",
 			record.To, i.Service.RestartCommand(), record.To, record.From, record.From, previous, i.Binary)
 	}
-	fmt.Fprintf(i.Out, "waiting up to %s for the service to show it is running %s and stays up\n", i.healthWait(), record.To)
-	failure := i.healthy(ctx, record.To, record.Started)
+	// The update may have gone before it restarted anything. The daemon it
+	// found running is then running still, on the old binary, and would
+	// never say it runs the new one: restarted once, it is the daemon the
+	// update meant to watch.
+	since := record.Started
+	var failure error
+	if record.Instance != "" && i.Service.Instance(ctx) == record.Instance {
+		fmt.Fprintf(i.Out, "the daemon that was running %s was never restarted; restarting the service\n", record.From)
+		since = time.Now()
+		failure = i.restart(ctx)
+	}
+	if failure == nil {
+		fmt.Fprintf(i.Out, "waiting up to %s for the service to show it is running %s and stays up\n", i.healthWait(), record.To)
+		failure = i.healthy(ctx, record.To, since)
+	}
 	if failure == nil {
 		clearPending(i.Binary)
 		fmt.Fprintf(i.Out, "the service is running %s: that update is confirmed\n", record.To)
 		return nil
 	}
 
+	// The old binary is run, once, to see that it is the old binary. It is
+	// run only if it is in the hands the binary in place is in.
 	previous := i.Binary + ".previous"
-	if err := checkRuns(ctx, previous, record.From); err != nil {
+	err = inSameHands(previous, i.Binary)
+	if err == nil {
+		err = checkRuns(ctx, previous, record.From)
+	}
+	if err != nil {
 		return fmt.Errorf("%s did not come up (%v), and %s is not there to put back (%v). %s is still %s",
 			record.To, failure, previous, err, i.Binary, record.To)
 	}
 	return i.rollBack(ctx, previous, record.From, record.To, failure)
+}
+
+// inSameHands is sameHands for the file at path, which it does not follow if
+// it is a symlink.
+func inSameHands(path, binary string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	return sameHands(info, binary)
 }
 
 // likeTheOld gives the new binary the owner and the mode of the one it

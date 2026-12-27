@@ -204,6 +204,11 @@ const sustain = 300 * time.Millisecond
 
 func (s *supervisor) Stopped(context.Context) (bool, error) { return s.stopped, nil }
 
+func (s *supervisor) Instance(ctx context.Context) string {
+	name, _ := s.instance(ctx)
+	return name
+}
+
 func (s *supervisor) Restart(context.Context) error {
 	s.restarts++
 	if s.failFrom > 0 && s.restarts >= s.failFrom {
@@ -733,6 +738,48 @@ func TestAwaitHealthyWantsTheSameDaemonToStayUp(t *testing.T) {
 	}
 }
 
+// The twenty seconds are this process's, not the status file's. A status
+// written a second after the restart and another, 1.2 seconds later, that
+// says it was written 24 seconds after the first used to end the wait in a
+// second and a half: the file's writer, or a clock stepped forward, had said
+// the time had passed.
+func TestAwaitHealthyCountsTheTimeOnItsOwnClock(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	write := func(at time.Time) {
+		if err := store.SaveStatus(state.Status{WrittenAt: at, Revision: 1, Connector: "0.4.0", PeerPaths: []state.PeerPath{}}); err != nil {
+			t.Error(err)
+		}
+	}
+	since := time.Now()
+	write(since.Add(time.Second))
+	later := time.AfterFunc(1200*time.Millisecond, func() { write(since.Add(25 * time.Second)) })
+	defer later.Stop()
+
+	same := func(context.Context) (string, bool) { return "one-process", true }
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	began := time.Now()
+	err := AwaitHealthy(ctx, Watch{Store: store, Instance: same}, "0.4.0", since)
+	if err == nil {
+		t.Fatalf("the wait ended after %s on the file's word that %s had passed", time.Since(began), DefaultSustain)
+	}
+	if !strings.Contains(err.Error(), "it was not watched that long") {
+		t.Errorf("the error is %v", err)
+	}
+
+	// And with the time really passed, here a shorter one, the same two
+	// writes are a daemon that stayed up.
+	since = time.Now()
+	write(since.Add(time.Second))
+	later = time.AfterFunc(1200*time.Millisecond, func() { write(since.Add(25 * time.Second)) })
+	defer later.Stop()
+	ctx, cancel = context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := AwaitHealthy(ctx, Watch{Store: store, Instance: same, Sustain: time.Second}, "0.4.0", since); err != nil {
+		t.Errorf("a second really passed, and: %v", err)
+	}
+}
+
 // A machine that goes down between the swap and the daemon coming up comes
 // back with the new binary in place, the old one beside it, and the record.
 // The next update finishes that one or takes it back before anything else.
@@ -740,15 +787,20 @@ func TestAnUpdateTheMachineWentDownUnderIsFinishedOrTakenBack(t *testing.T) {
 	public, private := newKey(t)
 	good := fake(t, "", "Version=0.4.0")
 
-	// interrupted leaves m as an update to candidate left it when the machine
-	// went down, and has the supervisor start the daemon as a boot would.
-	interrupted := func(t *testing.T, m *machine, candidate []byte) {
+	// swapped leaves m as an update to candidate left it the moment after
+	// the swap: the old binary kept, the record written with the daemon that
+	// was running, the new binary in place, and that daemon running still.
+	swapped := func(t *testing.T, m *machine, candidate []byte) {
 		t.Helper()
 		previous, err := keepPrevious(m.binary)
 		if err != nil || previous != m.binary+".previous" {
 			t.Fatal(err)
 		}
-		if err := writePending(m.binary, Pending{From: "0.3.4", To: "0.4.0", Started: time.Now().UTC()}); err != nil {
+		record := Pending{From: "0.3.4", To: "0.4.0", Started: time.Now().UTC(), Instance: m.Instance(t.Context())}
+		if record.Instance == "" {
+			t.Fatal("no daemon is running")
+		}
+		if err := writePending(m.binary, record); err != nil {
 			t.Fatal(err)
 		}
 		next := m.binary + ".next"
@@ -758,12 +810,18 @@ func TestAnUpdateTheMachineWentDownUnderIsFinishedOrTakenBack(t *testing.T) {
 		if err := os.Rename(next, m.binary); err != nil {
 			t.Fatal(err)
 		}
+		// The command is now the new binary's.
+		m.installer.Running = "0.4.0"
+	}
+	// interrupted leaves m as an update to candidate left it when the machine
+	// went down, and has the supervisor start the daemon as a boot would.
+	interrupted := func(t *testing.T, m *machine, candidate []byte) {
+		t.Helper()
+		swapped(t, m, candidate)
 		m.kill()
 		if err := m.start(); err != nil {
 			t.Fatal(err)
 		}
-		// The command is now the new binary's.
-		m.installer.Running = "0.4.0"
 	}
 
 	t.Run("the new daemon is healthy: the update is confirmed", func(t *testing.T) {
@@ -828,6 +886,114 @@ func TestAnUpdateTheMachineWentDownUnderIsFinishedOrTakenBack(t *testing.T) {
 		}
 		if record, err := ReadPending(m.binary); err != nil || record.To != "0.4.0" {
 			t.Errorf("the record is %+v, %v", record, err)
+		}
+	})
+
+	// The update went after the swap and before it restarted anything, so
+	// the daemon is the one it found, still running the old version. Left
+	// alone it would never say it runs the new one, and a good release would
+	// be taken back after two minutes. It is restarted, once.
+	t.Run("the daemon was never restarted: it is, and the update is confirmed", func(t *testing.T) {
+		release := publish(t, private, "0.4.0", good, nil)
+		m := install(t, public, release)
+		swapped(t, m, good)
+		if got := m.running(); got != "0.3.4" {
+			t.Fatalf("the daemon runs %s before anything restarted it", got)
+		}
+
+		if err := m.installer.Install(t.Context(), release.url()); err != nil {
+			t.Fatalf("Install: %v\n%s", err, m.out)
+		}
+		for _, want := range []string{"was never restarted; restarting the service", "that update is confirmed"} {
+			if !strings.Contains(m.out.String(), want) {
+				t.Errorf("it did not say %q:\n%s", want, m.out)
+			}
+		}
+		if m.restarts != 1 || m.running() != "0.4.0" {
+			t.Errorf("after %d restart(s) the daemon runs %s", m.restarts, m.running())
+		}
+		if _, err := ReadPending(m.binary); !errors.Is(err, ErrNoPending) {
+			t.Errorf("the record is still there: %v", err)
+		}
+		if got := m.says(m.binary); !strings.HasPrefix(got, "6net 0.4.0 ") {
+			t.Errorf("the binary says %q", got)
+		}
+	})
+
+	// And a bad release found the same way is restarted onto once, and then
+	// taken back: two restarts, not three.
+	t.Run("the daemon was never restarted, and the new one does not come up", func(t *testing.T) {
+		release := publish(t, private, "0.4.0", good, nil)
+		m := install(t, public, release)
+		swapped(t, m, fake(t, "", "Version=0.4.0", "Dies=yes"))
+
+		err := m.installer.Install(t.Context(), release.url())
+		if err == nil || !strings.Contains(err.Error(), "the service is running it again") {
+			t.Fatalf("Install: %v\n%s", err, m.out)
+		}
+		if m.restarts != 2 || m.running() != "0.3.4" {
+			t.Errorf("after %d restart(s) the daemon runs %s", m.restarts, m.running())
+		}
+	})
+
+	// The record and the old binary are acted on only in the hands the
+	// binary is in. Nobody else can write the directory where root updates;
+	// the rule holds without that.
+	t.Run("a record or an old binary that another account could have written", func(t *testing.T) {
+		release := publish(t, private, "0.4.0", good, nil)
+		for name, loosen := range map[string]func(m *machine){
+			"a record others can write": func(m *machine) { os.Chmod(PendingPath(m.binary), 0o666) },
+			"a record that is a symlink": func(m *machine) {
+				elsewhere := filepath.Join(t.TempDir(), "record")
+				os.Rename(PendingPath(m.binary), elsewhere)
+				os.Symlink(elsewhere, PendingPath(m.binary))
+			},
+		} {
+			m := install(t, public, release)
+			interrupted(t, m, fake(t, "", "Version=0.4.0", "Broken=yes"))
+			loosen(m)
+			err := m.installer.Install(t.Context(), release.url())
+			if err == nil || !strings.Contains(err.Error(), "is not a record this update can use") || !strings.Contains(err.Error(), "Nothing was changed") {
+				t.Errorf("%s: %v", name, err)
+			}
+			if _, err := os.Lstat(PendingPath(m.binary)); err != nil {
+				t.Errorf("%s: the file was removed: %v", name, err)
+			}
+			if got := m.says(m.binary); !strings.HasPrefix(got, "6net 0.4.0 ") || m.restarts != 0 || release.asked.Load() != 0 {
+				t.Errorf("%s: the binary says %q after %d restart(s) and %d request(s)", name, got, m.restarts, release.asked.Load())
+			}
+			if _, err := ReadPending(m.binary); err == nil || errors.Is(err, ErrNoPending) {
+				t.Errorf("%s: ReadPending: %v", name, err)
+			}
+		}
+
+		// The old binary here would say so if it were run.
+		m := install(t, public, release)
+		interrupted(t, m, fake(t, "", "Version=0.4.0", "Broken=yes"))
+		previous := m.binary + ".previous"
+		ran := filepath.Join(t.TempDir(), "ran")
+		os.Remove(previous)
+		script := "#!/bin/sh\ntouch " + ran + "\necho 6net 0.3.4\n"
+		if err := os.WriteFile(previous, []byte(script), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(previous, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		err := m.installer.Install(t.Context(), release.url())
+		if err == nil || !strings.Contains(err.Error(), "writable by accounts other than its owner") || !strings.Contains(err.Error(), m.binary+" is still 0.4.0") {
+			t.Fatalf("Install: %v", err)
+		}
+		if _, err := os.Stat(ran); err == nil {
+			t.Error("an old binary others can write was run")
+		}
+		// The same file, its own again, is run and put back.
+		if err := os.Chmod(previous, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err = m.installer.Install(t.Context(), release.url())
+		if _, ranErr := os.Stat(ran); ranErr != nil || err == nil || !strings.Contains(err.Error(), "0.3.4 is back at") {
+			t.Errorf("Install: %v (run: %v)", err, ranErr)
 		}
 	})
 
@@ -1352,6 +1518,19 @@ func TestPackageOwnerAsksThePackageManagersThatAreThere(t *testing.T) {
 	}
 	if by, err := PackageOwner(tool)("/usr/local/bin/6net"); by != "" || err != nil {
 		t.Errorf("dpkg owns another path: %q, %v", by, err)
+	}
+
+	// dpkg-query reads its argument as a pattern. A path that is one is not
+	// asked about, and is not called nobody's either.
+	asked := filepath.Join(bin, "asked")
+	script("dpkg-query", "touch "+asked+"; exit 0")
+	for _, pattern := range []string{"/usr/bin/6n?t", "/usr/bin/*", "/usr/bin/[6]net", `/usr/bin/6\net`} {
+		if by, err := PackageOwner(tool)(pattern); by != "" || err == nil || !strings.Contains(err.Error(), "reads as a pattern") {
+			t.Errorf("%s: %q, %v", pattern, by, err)
+		}
+	}
+	if _, err := os.Stat(asked); err == nil {
+		t.Error("dpkg-query was asked about a pattern")
 	}
 
 	script("dpkg-query", "exit 2")

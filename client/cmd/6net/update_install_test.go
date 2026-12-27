@@ -71,6 +71,7 @@ type recorder struct {
 }
 
 func (r *recorder) Stopped(context.Context) (bool, error) { return r.stopped, nil }
+func (r *recorder) Instance(context.Context) string       { return "" }
 func (r *recorder) Restart(context.Context) error         { r.restarts++; return nil }
 func (r *recorder) Healthy(_ context.Context, version string, _ time.Time) error {
 	r.waited = append(r.waited, version)
