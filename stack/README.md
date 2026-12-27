@@ -19,9 +19,9 @@ for g to j (`--accounts`).
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
-[wrong](#what-it-found) (scenario j is now). It exits 0 only if nothing
-failed, and an `XFAIL` scenario that passes is a failure: its mark is removed
-with the fix.
+[wrong](#what-it-found) (none is now). It exits 0 only if nothing failed, and
+an `XFAIL` scenario that passes is a failure: its mark is removed with the
+fix.
 
 ## What is in the stack
 
@@ -98,12 +98,13 @@ device: `curl`, or a listener.
 | f | Organisations made one straight after another. A device joins each of the first two within seconds of being enrolled. Then organisations are made until the gateway says it is making one wait for its certificate: a device enrolled into that one waits for it, and joins without its daemon stopping. This scenario runs first |
 | g | A person signs in with a mailed link. `6net login` on two devices, each approved in the person's browser, joins them to the person's own organisation, and each daemon comes up live on the identity the command left. Nothing is reachable between them. After `6net share` on one, that port answers the other and another port does not. `6net unshare` closes it |
 | h | A device of each tenant. The scripted tenant's device reaches its own peer. The control plane tells each tenant that the other's device does not exist, and refuses the scripted tenant a path from it. Neither device reaches the other, on a port each has shared with its own |
-| i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live |
-| j | A device that joined with `6net login` leaves. **Expected to fail**: see [what it found](#what-it-found) |
+| i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live. The removed device then leaves, with no login left to it, and its identity is gone |
+| j | Two devices of one person join with `6net login`, and one leaves. The origin it holds is the accounts service, which passes its withdrawal on to the control plane. Its identity is gone, the home page and `6net devices` stop listing it without the accounts service having been told by anything but the control plane's events, and the person's other device is still listed, still live and still holds its address |
 | k | A device with no interface, run as `6net serve --userspace --socks5` itself, and a program on its machine: `curl` through the proxy. It says at start that any user or process on the machine can use a loopback port with no password. Nothing answers through the proxy until a port is shared with the device; then that port answers and another does not. An address on this machine, a name, and an IPv4 address written as IPv6 are each refused, though the control plane they name answers directly. Started again on a unix socket with a password file, the socket has mode 0600, `curl` without the password is refused, and with it reaches the shared port |
 | l | A device with no interface, run as `6net serve --userspace --forward-shares` itself, and a listener on `127.0.0.1` that knows nothing of 6net. Nothing reaches it until the device's port is shared; then a peer's request to the device's address is answered by the listener. Removing the service closes the port, and the device says that it stopped carrying it. Shared again, it answers again. The same device started without `--forward-shares` answers nothing, with the service and the path still there |
 
-Scenario c ends with a device of the scripted tenant leaving, which works.
+Scenario c ends with a device of the scripted tenant leaving, at the control
+plane itself.
 
 ### Planned
 
@@ -142,10 +143,11 @@ ten without.
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
   removing a device. Not GitHub or passkeys, invitations, shared
   organisations, `6net policy`, `tag` or `link`, or closing an account.
-- **No `6net leave` or `6net logout` command.** Both uninstall the machine's
-  own 6net service, whichever state directory they are given, and the machine
-  a stack runs on may be a 6net device. The probe calls what `6net leave`
-  calls after that step. `6net logout` is not run at all.
+- **No `6net leave` or `6net logout` command.** Both begin with the machine's
+  installed 6net service, and the machine a stack runs on may be a 6net
+  device. With a service installed they [refuse a device kept in another
+  directory](#what-it-found), as every device of a stack is. The probe calls
+  what `6net leave` calls after that step. `6net logout` is not run at all.
 - **No device in two tenants.** A device shared by two tenants
   (`/overlay/enroll/attach`) is [planned](#planned).
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
@@ -181,8 +183,8 @@ With `--answer ADDRESS --say TEXT` the probe is no device at all: it is the
 listener of scenario l, a program on this machine that answers `TEXT`.
 
 With `--leave` the probe withdraws the device in a state directory and stops:
-`sixnet.Client.Leave`, which is `6net leave` without the step that uninstalls
-the machine's service.
+`sixnet.Client.Leave`, which is `6net leave` without the step that looks for
+the machine's installed service.
 
 ## Testing another revision
 
@@ -248,23 +250,16 @@ in a row between 20000 and 29000, chosen where nothing is listening.
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
 
-**A device that joined with `6net login` cannot leave** (scenario j). `6net
-leave` asks the origin the device holds to revoke it, at
-`/overlay/self/revoke`. A device that joined with `6net login` holds its
-tenant's sign-in address, which is the accounts service, and the accounts
-service has no such route: it answers 404. The command says "the control
-service did not confirm that this machine left the network ... Check the
-connection and run leave again", and removes nothing. It is the same whether
-the device is live or was removed on the home page, and `client/README.md` and
-the daemon's last line both tell a revoked device to run `leave`. A device of
-the scripted tenant, whose origin is the control plane, leaves (scenario c).
-Whether the production sign-in address passes that path on to the control
-plane cannot be seen from here; nothing in `accounts/` or its README does.
-
-**`6net leave` and `6net logout` uninstall the machine's 6net service
-whichever state directory they are given.** Read in the code, and for that
-reason not run: `leave` uninstalls an installed service before it looks at the
-state directory (`client/cmd/6net/main.go`), and `logout` after the accounts
-service confirms (`client/cmd/6net/account.go`). A second identity kept in
-another directory, as every device of a stack is, cannot be withdrawn with
-the command on a machine that is itself a 6net device.
+**`6net leave` and `6net logout` cannot withdraw a second identity on a
+machine that has the 6net service installed.** Both go to uninstall an
+installed service before anything else, and the uninstall refuses a state
+directory that is not the service's own (`client/sixnet/service.go`,
+`checkState`): "installed service uses a different state directory", or
+"uninstall requires root" for anybody but root. Nothing is uninstalled, and
+nothing is withdrawn either. `logout` does this after the accounts service
+has removed the device, so the command fails with the device already gone
+from the account and its key and login still on the machine. Run as `leave`
+in a container with a unit installed for another directory; `logout` is read
+in the code (`client/cmd/6net/account.go`). A second identity kept in another
+directory, as every device of a stack is, cannot be withdrawn with either
+command on such a machine.
