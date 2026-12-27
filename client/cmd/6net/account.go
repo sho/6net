@@ -1271,7 +1271,7 @@ func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.St
 	}
 	defer httpClient.CloseIdleConnections()
 
-	return enroll.Exchange(ctx, httpClient, base, env, store)
+	return enroll.Exchange(ctx, httpClient.Client(), base, env, store)
 }
 
 // isTerminalReader reports whether r is a terminal: a file the kernel answers

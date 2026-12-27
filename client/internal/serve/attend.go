@@ -38,6 +38,8 @@ func Default(log func(format string, args ...any)) Deps {
 		},
 
 		Exchange: func(ctx context.Context, env enroll.Env, store *state.Store, session Session) (state.Node, error) {
+			ctx = enroll.WithLog(ctx, logf)
+
 			// state.Node{} rather than the identity: there is none yet, so the
 			// CA this first exchange pins is the one the enrollment carried.
 			base, client, err := enroll.Mothership(env, state.Node{}, session.Node, session.Addresses)
@@ -45,7 +47,7 @@ func Default(log func(format string, args ...any)) Deps {
 				return state.Node{}, err
 			}
 			defer client.CloseIdleConnections()
-			return enroll.Exchange(ctx, client, base, env, store)
+			return enroll.Exchange(ctx, client.Client(), base, env, store)
 		},
 
 		Attend: func(ctx context.Context, opts Options, a Attendance) error {
