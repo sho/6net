@@ -31,6 +31,8 @@ import (
 func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 	const gatewayAddr, own = "fd06:6e7:0:1::1", "fd06:6e7:0:1::a"
 	const nonce, preauth, credential = "the-second-tenants-word", "an-unused-preauth-key", "the-nodes-own-credential"
+	const device, first, second = "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", "5e0b1c2d-3f4a-4b5c-8d6e-f0a1b2c3d4e5", "7a2d3e4f-5b6c-4d7e-9f8a-b2c3d4e5f6a7"
+	const network2 = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -60,19 +62,19 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &body)
 			attaches <- presented{r.Header.Get("Authorization"), body}
-			io.WriteString(w, `{"node_id":"device","network_id":"network-2"}`)
+			io.WriteString(w, `{"node_id":"`+device+`","network_id":"`+network2+`"}`)
 		default:
 			w.WriteHeader(204)
 		}
 	})
 
 	store := &state.Store{Dir: t.TempDir()}
-	identity := state.Node{NodeID: "device", NodeCredential: credential, HeadURL: "https://head.example", Hostname: "box",
+	identity := state.Node{NodeID: device, NodeCredential: credential, HeadURL: "https://head.example", Hostname: "box",
 		GatewayAddr: gatewayAddr, GatewayPort: 443, CAPEM: gateway.CAPEM}
 	if err := store.SaveNode(identity); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.StartClaims("device", state.Claim{Via: state.ViaLogin, EnrollmentID: "enrollment-1"}); err != nil {
+	if err := store.StartClaims(device, state.Claim{Via: state.ViaLogin, EnrollmentID: first}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -103,8 +105,8 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 	default:
 	}
 
-	request := state.AttachRequest{ID: "0123456789abcdef0123456789abcdef", Via: state.ViaEnrollment, Enrollment: state.Enrollment{
-		EnrollmentID: "enrollment-2", PreauthKey: preauth, Nonce: nonce, HeadURL: "https://head.example",
+	request := state.AttachRequest{ID: "8b3e4f5a-6c7d-4e8f-8a9b-c3d4e5f6a7b8", NodeID: device, Via: state.ViaEnrollment, Enrollment: state.Enrollment{
+		EnrollmentID: second, PreauthKey: preauth, Nonce: nonce, HeadURL: "https://head.example",
 		ExpiresAt:   time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339),
 		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: gateway.CAPEM,
 	}}
@@ -121,7 +123,7 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the daemon never presented the enrolment")
 	}
-	if got.bearer != "Bearer "+credential || got.body["enrollment_id"] != "enrollment-2" || got.body["nonce"] != nonce {
+	if got.bearer != "Bearer "+credential || got.body["enrollment_id"] != second || got.body["nonce"] != nonce {
 		t.Fatal("the enrolment was not presented with its nonce and the node's own credential")
 	}
 
@@ -137,7 +139,7 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if outcome.ID != request.ID || outcome.Result != state.AttachAttached || outcome.NetworkID != "network-2" || outcome.NodeID != "device" {
+	if outcome.ID != request.ID || outcome.Result != state.AttachAttached || outcome.NetworkID != network2 || outcome.NodeID != device {
 		t.Fatalf("outcome = %+v", outcome)
 	}
 
@@ -157,10 +159,10 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 
 	// The same node: its credential and name are what they were.
 	after, err := store.LoadNode()
-	if err != nil || after.NodeID != "device" || after.NodeCredential != credential || after.Hostname != "box" {
+	if err != nil || after.NodeID != device || after.NodeCredential != credential || after.Hostname != "box" {
 		t.Fatalf("the identity changed: %v, %v", after, err)
 	}
-	if store.OnlyLogin("device") {
+	if store.OnlyLogin(device) {
 		t.Fatal("the machine's record does not say an organization was added")
 	}
 	// The enrolment's secrets are in no file the daemon left, and no log line.

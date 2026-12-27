@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testNonce = "nonce-that-must-not-travel"
@@ -101,8 +102,10 @@ func staleNames() []string {
 
 func TestWhatAStoppedProcessLeftIsDiscarded(t *testing.T) {
 	s := &Store{Dir: t.TempDir()}
+	long := time.Now().Add(-2 * attachOfferStaleAfter)
 	for _, name := range staleNames() {
 		must(t, os.WriteFile(filepath.Join(s.Dir, name), []byte(testNonce), 0o600))
+		must(t, os.Chtimes(filepath.Join(s.Dir, name), long, long))
 	}
 	must(t, s.DiscardStaleAttach())
 	must(t, s.DiscardStaleAttach())
@@ -121,6 +124,43 @@ func TestStaleOffersAreDiscardedWithoutTheTakenHandoff(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != attachTakenFile {
 		t.Fatalf("left = %v, %v, want only the taken handoff", entries, err)
 	}
+}
+
+// A daemon does not delete the offer a live command is about to leave: it
+// cannot tell whose an offer is except by its age, and a new one is left.
+// What an earlier daemon took is no command's, and goes whatever its age.
+func TestADaemonLeavesAnOfferThatIsNew(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	offer := filepath.Join(store.Dir, attachOfferPrefix+"12345")
+	taken := filepath.Join(store.Dir, attachTakenFile)
+	for _, name := range []string{offer, taken} {
+		must(t, os.WriteFile(name, []byte("{}"), 0o600))
+	}
+
+	must(t, store.DiscardStaleAttach())
+	if _, err := os.Stat(offer); err != nil {
+		t.Fatalf("a live command's offer was deleted under it: %v", err)
+	}
+	if _, err := os.Stat(taken); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the taken handoff was left: %v", err)
+	}
+
+	long := time.Now().Add(-attachOfferStaleAfter - time.Second)
+	must(t, os.Chtimes(offer, long, long))
+	must(t, store.DiscardStaleAttach())
+	if _, err := os.Stat(offer); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a stopped command's offer was left: %v", err)
+	}
+
+	// A command that holds the lock deletes any, new or not.
+	must(t, os.WriteFile(offer, []byte("{}"), 0o600))
+	must(t, store.DiscardStaleOffers())
+	if _, err := os.Stat(offer); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an offer was left by the command that holds the lock: %v", err)
+	}
+
+	// And a state directory that is not there yet has nothing in it.
+	must(t, (&Store{Dir: filepath.Join(t.TempDir(), "absent")}).DiscardStaleAttach())
 }
 
 // An enrolment left for a daemon goes when the identity goes: it was agreed

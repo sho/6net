@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -91,7 +92,10 @@ func (s *Store) LockAttach() (release func(), err error) {
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		f.Close()
-		return nil, ErrAttachBusy
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, ErrAttachBusy
+		}
+		return nil, fmt.Errorf("locking %s: %w", attachLockFile, err)
 	}
 	return func() { f.Close() }, nil
 }
@@ -226,17 +230,33 @@ func (s *Store) TakeAttach() (AttachRequest, bool, error) {
 	return request, true, nil
 }
 
+// attachOfferStaleAfter is how old an offer is before a daemon takes it for one
+// a stopped command left. A live command writes its offer and leaves it for
+// the daemon in one breath, so one that has lain this long is nobody's.
+const attachOfferStaleAfter = time.Minute
+
 // DiscardStaleOffers deletes what a command that stopped halfway left behind:
 // an offer it had written and not yet left for the daemon. Each holds a nonce.
 // It is for a command that holds the attach lock, so that no offer is another
-// live command's, and for a daemon that is starting.
+// live command's.
 func (s *Store) DiscardStaleOffers() error {
+	return s.discardOffers(0)
+}
+
+// discardOffers deletes every offer older than age.
+func (s *Store) discardOffers(age time.Duration) error {
 	for _, pattern := range attachOfferLeftovers {
 		names, err := filepath.Glob(filepath.Join(s.Dir, pattern))
 		if err != nil {
 			return fmt.Errorf("looking for stale enrolment files: %w", err)
 		}
 		for _, name := range names {
+			if age > 0 {
+				info, err := os.Lstat(name)
+				if err != nil || time.Since(info.ModTime()) < age {
+					continue
+				}
+			}
 			if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("removing %s: %w", filepath.Base(name), err)
 			}
@@ -245,14 +265,24 @@ func (s *Store) DiscardStaleOffers() error {
 	return nil
 }
 
-// DiscardStaleAttach is the daemon's, as it starts: it deletes a handoff an
-// earlier daemon had taken and not yet deleted, and every stale offer. None is
-// presented.
+// DiscardStaleAttach is the daemon's, as it starts and now and then after: it
+// deletes a handoff an earlier daemon had taken and not yet deleted, and
+// every offer a stopped command left. None is presented.
+//
+// The daemon holds no lock against a command, so it tells a stopped command's
+// offer from a live one's by its age, and leaves any that is new.
 func (s *Store) DiscardStaleAttach() error {
+	if err := s.discardTaken(); err != nil {
+		return err
+	}
+	return s.discardOffers(attachOfferStaleAfter)
+}
+
+func (s *Store) discardTaken() error {
 	if err := os.Remove(filepath.Join(s.Dir, attachTakenFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", attachTakenFile, err)
 	}
-	return s.DiscardStaleOffers()
+	return nil
 }
 
 // PurgeAttach deletes every trace of a handoff: one that is waiting, one that
@@ -265,7 +295,11 @@ func (s *Store) PurgeAttach() error {
 			return fmt.Errorf("removing %s: %w", name, err)
 		}
 	}
-	return s.DiscardStaleAttach()
+	// Whoever is at work or not: the identity these were for is going.
+	if err := s.discardTaken(); err != nil {
+		return err
+	}
+	return s.DiscardStaleOffers()
 }
 
 // SaveAttachOutcome writes what happened to a handoff.

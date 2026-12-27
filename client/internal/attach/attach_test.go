@@ -768,7 +768,7 @@ func TestTheEnrolmentIsDescribedBeforeAnybodyIsAsked(t *testing.T) {
 
 				want := Description{Known: true, NetworkID: "00000000-0000-4000-8000-0000000000b2", NetworkName: "Acme Robotics", NetworkSlug: "acme"}
 				if len(asked) != 1 || asked[0] != want || c.asked.Load() != 1 {
-					t.Fatalf("asked %+v after %d question(s) to 6net, want once, about %+v", asked, c.asked.Load(), want)
+					t.Fatalf("asked %+v after %d question(s) to 6net, want once, about %+v (run = %v)", asked, c.asked.Load(), want, err)
 				}
 				if agree {
 					if err != nil || result.NetworkID != want.NetworkID || result.Daemon != withDaemon || c.calls.Load() != 1 {

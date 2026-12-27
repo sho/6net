@@ -399,9 +399,11 @@ refused without being used.
   this repository runs `6net leave`.
 
 What the tests here prove is the command, the daemon and the state directory,
-against a control plane that is a test double. That a device attached this way
-holds an address in each organization and reaches a peer in each is proved by
-[the stack](../stack/README.md), scenario b, with real parts.
+against a control plane that is a test double, and the control plane's own
+tests prove its half. Not yet proved with real parts together: that a device a
+second tenant attaches this way holds an address in each and reaches a peer in
+each. [The stack](../stack/README.md) runs one tenant, and that claim waits
+for it to run two.
 
 ### When a device is revoked
 

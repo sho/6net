@@ -65,15 +65,28 @@ func (w Watcher) Run(ctx context.Context) {
 		defer ticker.Stop()
 		ticks = ticker.C
 	}
+	// An offer a command left as it stopped is deleted once it is old enough
+	// to be nobody's, which it may not have been when this daemon started.
+	swept := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticks:
 			w.Once(ctx)
+			if time.Since(swept) >= sweepEvery {
+				swept = time.Now()
+				if err := w.Store.DiscardStaleAttach(); err != nil {
+					w.logf("attach: %v", err)
+				}
+			}
 		}
 	}
 }
+
+// sweepEvery is how often a running daemon looks for what a stopped command
+// left behind.
+const sweepEvery = time.Minute
 
 // Once takes the waiting handoff, if there is one, and sees it through.
 func (w Watcher) Once(ctx context.Context) {
