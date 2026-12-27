@@ -120,6 +120,7 @@ func fromDocument(document *config.Document) state.Status {
 		Services:      services,
 		SignInExpired: expired,
 		Egress:        egress,
+		Update:        updateFrom(document.Update),
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/traffic"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
 )
 
 // Default is the real network: tsnet joins, a real exchange, and the two loops.
@@ -168,6 +169,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 			}
 		}
 	}
+	var floor floorNotice
 	return follow(ctx, configs, forwarder, func(document *config.Document) error {
 		next, err := g.prepare(document.Gateway)
 		if err != nil {
@@ -190,6 +192,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		note(ctx, a, advertised, documents, logf)
 
 		logf("config rev %d applied", document.Revision)
+		floor.note(document.Update, version.Connector, logf)
 		return nil
 	}, refreshHook)
 }
