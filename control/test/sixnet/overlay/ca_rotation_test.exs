@@ -33,6 +33,7 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.CA
+  alias Sixnet.Overlay.CAAcceptance
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.Ingress
@@ -41,6 +42,7 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.ReconcileWorker
   alias Sixnet.Overlay.Renders
+  alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.TrustReport
   alias Sixnet.Release
@@ -122,12 +124,48 @@ defmodule Sixnet.Overlay.CARotationTest do
   end
 
   # A node's client: the certificates in the pool it verifies the gateway with,
-  # and the revision it has applied. It joins holding what it was handed.
-  defp joined(node, pem), do: Process.put({:client, node.id}, %{pool: pem, revision: nil})
+  # the revision it has applied, and the revision it installed that pool from.
+  # It joins holding what it was handed, which is from no document.
+  defp joined(node, pem),
+    do: Process.put({:client, node.id}, %{pool: pem, revision: nil, from: nil})
+
   defp client(node), do: Process.get({:client, node.id})
 
   # The certificates the node verifies the gateway with.
   defp trusted(node), do: client(node).pool
+
+  # The node's client is started again on `pem`, which is from no document.
+  # It keeps the revision it had applied, unless it is told it has none.
+  defp restarted(node, pem), do: restarted(node, pem, client(node).revision)
+
+  defp restarted(node, pem, revision),
+    do: Process.put({:client, node.id}, %{pool: pem, revision: revision, from: nil})
+
+  defp newest(node) do
+    Repo.one(
+      from(r in NodeConfigRevision,
+        where: r.node_id == ^node.id,
+        order_by: [desc: r.revision],
+        limit: 1
+      )
+    )
+  end
+
+  # A document is written for the node, one past its newest, that it has not
+  # been handed: the same one again, or `rendered`.
+  defp rendered_again(node, rendered \\ nil) do
+    %{revision: revision, renderer_version: version, rendered: same} = newest(node)
+
+    Repo.insert!(%NodeConfigRevision{
+      node_id: node.id,
+      revision: revision + 1,
+      renderer_version: version,
+      rendered: Map.put(rendered || same, "revision", revision + 1)
+    })
+  end
+
+  # Later than any document written so far.
+  defp soon, do: DateTime.add(DateTime.utc_now(), 60, :second)
 
   # What a client says it trusts: the SHA-256 of each certificate in its pool.
   defp fingerprints(pem) do
@@ -140,15 +178,27 @@ defmodule Sixnet.Overlay.CARotationTest do
 
   # One turn of the config loop of a client that takes on what it is given,
   # and a second if the first brought a document: it names the revision it
-  # holds and the roots in its pool, puts the document's roots in its pool, and
-  # names those.
+  # holds, the roots in its pool and the document they are from, puts the
+  # document's roots in its pool, and says so.
   defp poll(node) do
-    %{pool: pool, revision: revision} = client(node)
+    case hears(node) do
+      :unchanged ->
+        :unchanged
 
-    case Overlay.await_node_config(node, revision, 0, fingerprints(pool)) do
+      document ->
+        :unchanged = hears(node)
+        document
+    end
+  end
+
+  # The first half of that turn alone: the client says what it has, takes on
+  # what it is answered with, and is gone before it can say that it did.
+  defp hears(node) do
+    %{pool: pool, revision: revision, from: from} = client(node)
+
+    case Overlay.await_node_config(node, revision, 0, fingerprints(pool), from && "#{from}") do
       {:ok, %{"revision" => revision, "gateway" => %{"ca_pem" => pem}} = document} ->
-        Process.put({:client, node.id}, %{pool: pem, revision: revision})
-        :unchanged = Overlay.await_node_config(node, revision, 0, fingerprints(pem))
+        Process.put({:client, node.id}, %{pool: pem, revision: revision, from: revision})
         document
 
       :unchanged ->
@@ -669,7 +719,7 @@ defmodule Sixnet.Overlay.CARotationTest do
       Repo.delete_all(Oban.Job)
       poll(ctx.laptop)
 
-      Process.put({:client, ctx.server.id}, %{client(ctx.server) | pool: CA.trust_pem()})
+      restarted(ctx.server, CA.trust_pem())
       assert poll(ctx.server) == :unchanged
 
       # It names the root. The document it would install next does not carry
@@ -684,6 +734,245 @@ defmodule Sixnet.Overlay.CARotationTest do
       poll(ctx.server)
 
       assert {:ok, %{stranded: []}} = CARotation.activate(second.fingerprint)
+    end
+  end
+
+  describe "what a node says is about the document it had" do
+    # The reviewer's interleaving. A client that started again holding both
+    # roots says so, is answered with a document from before the second was
+    # staged, and is gone. Then the render it was owed lands. Its word names
+    # the root and its newest document carries it, and it holds one root.
+    test "a node answered with a document that takes the root away does not hold it", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
+
+      render(ctx.gateway)
+      render(ctx.laptop)
+      Repo.delete_all(Oban.Job)
+      poll(ctx.laptop)
+
+      # The server starts again on material that carries both roots, with no
+      # state: it asks for its whole document, and says what it starts with.
+      restarted(ctx.server, CA.trust_pem(), nil)
+      assert %{"gateway" => %{"ca_pem" => handed}} = hears(ctx.server)
+      refute handed =~ second.certificate_pem
+      refute trusted(ctx.server) =~ second.certificate_pem
+
+      # The render it was owed lands, and it does not come back for it.
+      render(ctx.server)
+      assert newest(ctx.server).rendered["gateway"]["ca_pem"] =~ second.certificate_pem
+      assert second.fingerprint in Repo.get_by!(TrustReport, node_id: ctx.server.id).roots
+
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
+      assert only.node_id == ctx.server.id
+      assert only.reason == :not_confirmed
+      assert only.spoken_revision == nil
+      assert states() == [:issuing, :staged]
+
+      # It comes back, is handed both, and says so of that document.
+      poll(ctx.server)
+      assert trusted(ctx.server) =~ second.certificate_pem
+      assert {:ok, %{stranded: []}} = CARotation.activate(second.fingerprint)
+    end
+
+    test "a node that names the root of a document that does not carry it does not hold it",
+         ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
+      before = newest(ctx.server).revision
+      run_queued()
+      poll(ctx.laptop)
+
+      # The server names both, and says they are from the document it had
+      # before the second root was staged.
+      both = fingerprints(CA.trust_pem())
+
+      assert {:ok, _document} =
+               Overlay.await_node_config(ctx.server, before, 0, both, "#{before}")
+
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
+      assert %{reason: :not_confirmed, spoken_revision: ^before} = only
+    end
+
+    test "a document a node names before it exists is not one its word is about", ctx do
+      next = newest(ctx.server).revision + 1
+      both = fn pem -> fingerprints(ctx.first.certificate_pem <> pem) end
+
+      {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
+
+      # The server names both roots, of a revision that has not been rendered.
+      assert {:ok, _document} =
+               Overlay.await_node_config(
+                 ctx.server,
+                 nil,
+                 0,
+                 both.(second.certificate_pem),
+                 "#{next}"
+               )
+
+      assert Repo.get_by!(TrustReport, node_id: ctx.server.id).revision == nil
+
+      # Now it is rendered, and carries the root. The server has not polled.
+      run_queued()
+      poll(ctx.laptop)
+      assert newest(ctx.server).revision == next
+
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
+      assert %{reason: :not_confirmed, spoken_revision: nil} = only
+
+      # A revision that is not a number from zero up is no revision.
+      for unread <- ["-1", "1.5", "one", "", "1 ", "9999999999999999999"] do
+        assert TrustReport.parse_from(unread) == nil
+      end
+
+      assert TrustReport.parse_from("0") == 0
+    end
+
+    # The reviewer's other interleaving. A node says what it trusts, is handed
+    # a second root, and is gone; the second root is abandoned. What it last
+    # said does not name the root, and it trusts it.
+    test "a node handed a root after it last spoke is not known to have dropped it", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      run_queued()
+      poll(ctx.laptop)
+
+      before = client(ctx.server).from
+      assert %{"gateway" => %{"ca_pem" => handed}} = hears(ctx.server)
+      assert handed =~ second.certificate_pem
+
+      {:ok, _abandoned} = CARotation.retire(second.fingerprint)
+      run_queued()
+      poll(ctx.laptop)
+
+      # Its newest document is without the root and so is its last word, which
+      # was about the document before the one that carried it.
+      refute newest(ctx.server).rendered["gateway"]["ca_pem"] =~ second.certificate_pem
+      refute second.fingerprint in Repo.get_by!(TrustReport, node_id: ctx.server.id).roots
+      assert trusted(ctx.server) =~ second.certificate_pem
+
+      %{retired: [%{unknown: [unknown]} = retired]} = CARotation.status()
+      assert retired.trusted_by == []
+      assert %{reason: :handed_since, spoken_revision: ^before} = unknown
+      assert unknown.node_id == ctx.server.id
+
+      # It comes back and takes the document on.
+      poll(ctx.server)
+      refute trusted(ctx.server) =~ second.certificate_pem
+      assert retirement(second) == %{trusting: %{}, unknown: [], accepted: %{}}
+    end
+
+    test "a node never rendered a document with the root is done on any document it has",
+         _ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      Repo.delete_all(Oban.Job)
+      {:ok, _abandoned} = CARotation.retire(second.fingerprint)
+      Repo.delete_all(Oban.Job)
+
+      # Nothing was rendered while the root was staged, so no node has a
+      # document from after it either: there is nothing new to write.
+      assert retirement(second) == %{trusting: %{}, unknown: [], accepted: %{}}
+    end
+
+    test "a client that does not say which document its roots are from settles nothing", ctx do
+      retired_with_a_silent_server(ctx)
+      %{revision: revision, pool: _both} = client(ctx.server)
+      second = Enum.find(CA.roots(), &(&1.state == :issuing))
+
+      # The client as it first shipped: what it trusts, and of no document.
+      :unchanged =
+        Overlay.await_node_config(ctx.server, revision, 0, fingerprints(second.certificate_pem))
+
+      %{retired: [%{unknown: [unknown]}]} = CARotation.status()
+      assert %{reason: :no_document_named, spoken_revision: nil} = unknown
+
+      assert %{ctx.server.id => :not_confirmed} == behind(:issuing)
+    end
+
+    # A superseded document is kept thirty days. A node away for longer, whose
+    # document changed meanwhile, has spoken of a document that is gone.
+    test "a word about a document that is no longer kept settles nothing", ctx do
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      issue()
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      run_queued()
+      Enum.each(ctx.fleet, &poll/1)
+
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
+      assert behind(:issuing) == %{}
+
+      # The server is rendered a document again and does not come for it, and
+      # the one it spoke of is pruned.
+      spoken = client(ctx.server).from
+      rendered_again(ctx.server)
+      {:ok, %{node_config_revisions: pruned}} = Store.prune_revisions(Repo, soon())
+      assert pruned > 0
+      refute Repo.get_by(NodeConfigRevision, node_id: ctx.server.id, revision: spoken)
+
+      %{retired: [%{unknown: [unknown]} = retired]} = CARotation.status()
+      assert retired.trusted_by == []
+      assert %{reason: :not_kept, spoken_revision: ^spoken} = unknown
+      assert unknown.node_id == ctx.server.id
+      assert behind(:issuing) == %{ctx.server.id => :not_kept}
+
+      poll(ctx.server)
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
+      assert behind(:issuing) == %{}
+    end
+
+    # The same, with the document a node spoke of still there and one since
+    # gone: the one that handed it the root.
+    test "a document missing since the one a node spoke of settles nothing", ctx do
+      {:ok, %{root: second}} = CARotation.stage()
+      run_queued()
+      poll(ctx.laptop)
+
+      before = client(ctx.server).from
+      assert %{"revision" => carrying, "gateway" => %{"ca_pem" => handed}} = hears(ctx.server)
+      assert handed =~ second.certificate_pem
+
+      {:ok, _abandoned} = CARotation.retire(second.fingerprint)
+      run_queued()
+      poll(ctx.laptop)
+
+      {1, _rows} =
+        Repo.delete_all(
+          from(r in NodeConfigRevision,
+            where: r.node_id == ^ctx.server.id and r.revision == ^carrying
+          )
+        )
+
+      assert Repo.get_by(NodeConfigRevision, node_id: ctx.server.id, revision: before)
+      assert trusted(ctx.server) =~ second.certificate_pem
+
+      %{retired: [%{unknown: [unknown]}]} = CARotation.status()
+      assert %{reason: :not_kept, spoken_revision: ^before} = unknown
+    end
+
+    test "a node that names the root does not hold it past a document since that lacks it",
+         ctx do
+      second = staged_and_held(ctx)
+      assert behind(:staged) == %{}
+
+      # A document from before the root was staged is written after the one
+      # the server spoke of, and a newer one carries the root again.
+      spoken = client(ctx.server).from
+
+      without =
+        put_in(newest(ctx.server).rendered, ["gateway", "ca_pem"], ctx.first.certificate_pem)
+
+      rendered_again(ctx.server, without)
+
+      rendered_again(
+        ctx.server,
+        Repo.get_by!(NodeConfigRevision, node_id: ctx.server.id, revision: spoken).rendered
+      )
+
+      assert newest(ctx.server).rendered["gateway"]["ca_pem"] =~ second.certificate_pem
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
+      assert %{reason: :not_confirmed, spoken_revision: ^spoken} = only
+      assert only.node_id == ctx.server.id
     end
   end
 
@@ -890,8 +1179,9 @@ defmodule Sixnet.Overlay.CARotationTest do
       assert retirement(ctx.first) == %{trusting: %{}, unknown: [ctx.server.id], accepted: %{}}
     end
 
-    test "a node that joined after the last material carrying the root is not asked", ctx do
-      retired_with_a_silent_server(ctx)
+    test "a node that joined after the last material carrying the root is asked only if it names it",
+         ctx do
+      second = retired_with_a_silent_server(ctx)
 
       retired_ago = fn minutes ->
         Repo.update_all(from(k in CAKey, where: k.id == ^ctx.first.id),
@@ -913,6 +1203,28 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert {:error, :unknown_node} =
                CARotation.accept(ctx.first.fingerprint, late.id, "joined later")
+
+      # But it was enrolled with a certificate file kept from before, which
+      # carries the root, and it says so. That counts whenever it joined.
+      joined(late, ctx.first.certificate_pem <> second.certificate_pem)
+      late_revision = newest(late).revision
+
+      assert {:ok, _document} =
+               Overlay.await_node_config(late, nil, 0, fingerprints(trusted(late)))
+
+      assert retirement(ctx.first).trusting == %{late.id => :reports_it}
+
+      # Until it takes its document on, which has never carried the root.
+      :unchanged =
+        Overlay.await_node_config(
+          late,
+          late_revision,
+          0,
+          fingerprints(second.certificate_pem),
+          "#{late_revision}"
+        )
+
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
     end
   end
 
@@ -962,11 +1274,36 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert {:error, {:node_is, :trusting}} = CARotation.accept(root, ctx.server.id, "again")
 
-      # And once it has dropped the root, it is done on its own word.
-      :unchanged =
-        Overlay.await_node_config(ctx.server, revision, 0, fingerprints(second.certificate_pem))
+      # Naming the root took the acceptance back, for good: the client going
+      # quiet again does not bring it back.
+      :unchanged = Overlay.await_node_config(ctx.server, revision, 0)
+
+      assert retirement(ctx.first) == %{trusting: %{}, unknown: [ctx.server.id], accepted: %{}}
+      assert Repo.aggregate(CAAcceptance, :count) == 0
+
+      # And once it has dropped the root, it is done on its own word, about
+      # the document it has.
+      alone = fingerprints(second.certificate_pem)
+      :unchanged = Overlay.await_node_config(ctx.server, revision, 0, alone, "#{revision}")
 
       assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
+    end
+
+    test "settles a node whose word is about no document, until it names the root", ctx do
+      second = retired_with_a_silent_server(ctx)
+      root = ctx.first.fingerprint
+      revision = client(ctx.server).revision
+      alone = fingerprints(second.certificate_pem)
+
+      :unchanged = Overlay.await_node_config(ctx.server, revision, 0, alone)
+      assert retirement(ctx.first).unknown == [ctx.server.id]
+
+      {:ok, _accepted} = CARotation.accept(root, ctx.server.id, "says so, of no document")
+      assert retirement(ctx.first).accepted == %{ctx.server.id => "says so, of no document"}
+
+      # Saying the same again changes nothing.
+      :unchanged = Overlay.await_node_config(ctx.server, revision, 0, alone)
+      assert retirement(ctx.first).accepted == %{ctx.server.id => "says so, of no document"}
     end
 
     test "is for a retired root, and a node that is asked about it", ctx do
@@ -1039,6 +1376,29 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert Renders.stale_node_ids(slack_seconds: 0) == []
       assert retirement(ctx.first) == %{trusting: %{}, unknown: [], accepted: %{}}
+    end
+  end
+
+  describe "a pass of the reconciler with room for fewer nodes than look owed" do
+    # Staging a root moves every node's document, and for five minutes after
+    # its render a node still looks owed one. A node whose render was lost
+    # must not wait behind those.
+    test "takes the node whose render was lost before the ones just rendered", ctx do
+      [first, second, lost] = Enum.sort_by(ctx.nodes, & &1.id)
+
+      {:ok, %{queued: 3}} = CARotation.stage()
+      Repo.delete_all(Oban.Job)
+      render(first)
+      render(second)
+      Repo.delete_all(Oban.Job)
+
+      everyone = Enum.map([first, second, lost], & &1.id)
+      assert Renders.stale_node_ids(slack_seconds: 300) == [lost.id, first.id, second.id]
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 300)) == everyone
+
+      assert Renders.stale_node_ids(slack_seconds: 300, limit: 2) == [lost.id, first.id]
+      assert Renders.stale_node_ids(slack_seconds: 300, limit: 1) == [lost.id]
+      assert Renders.stale_node_ids(slack_seconds: 0) == [lost.id]
     end
   end
 
@@ -1302,7 +1662,7 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert printed =~
                ~s|"#{ctx.first.name}" (retired): finished. Every node says it no longer | <>
-                 "trusts it, but for 1 accepted without saying:"
+                 "trusts it, but for 1 accepted without its word:"
 
       assert printed =~ ~s|node #{ctx.server.id} (#{ctx.server.name}): "reimaged on Tuesday"|
     end

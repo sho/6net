@@ -354,6 +354,52 @@ defmodule SixnetWeb.OverlayRouterTest do
       end
     end
 
+    test "the document a node says its roots are from is kept only if it is one it was rendered",
+         ctx do
+      first = render(ctx.node, %{"renderer_version" => 1})
+      one = String.duplicate("1", 64)
+      path = "/overlay/self/config?since=#{first.revision}&timeout_ms=0&trust=" <> one
+      poll = fn path -> request(:get, path, peer: ctx.address, credential: ctx.credential) end
+
+      from = fn ->
+        Repo.query!("SELECT revision FROM node_trust_reports WHERE node_id = $1", [
+          Ecto.UUID.dump!(ctx.node.id)
+        ]).rows
+      end
+
+      # The client as it first shipped names no document.
+      assert poll.(path).status == 304
+      assert from.() == [[nil]]
+
+      assert poll.(path <> "&trust_from=#{first.revision}").status == 304
+      assert from.() == [[first.revision]]
+
+      # A steady node writes nothing.
+      written = said(ctx.node)
+      assert poll.(path <> "&trust_from=#{first.revision}").status == 304
+      assert said(ctx.node) == written
+
+      # A document that does not exist, or yet, and what is not a revision.
+      for unheld <- [first.revision + 1, -1, "x", "", "1.0", String.duplicate("9", 30)] do
+        assert poll.(path <> "&trust_from=#{first.revision}").status == 304
+        assert from.() == [[first.revision]]
+
+        assert poll.(path <> "&trust_from=#{unheld}").status == 304
+        assert from.() == [[nil]], "kept #{inspect(unheld)}"
+      end
+
+      assert poll.(path <> "&trust_from[]=#{first.revision}").status == 304
+      assert from.() == [[nil]]
+
+      # It is handed the next document, and says its roots are from that.
+      second = render(ctx.node, %{"renderer_version" => 1, "more" => true})
+      assert poll.(path <> "&trust_from=#{first.revision}").status == 200
+
+      now = "/overlay/self/config?since=#{second.revision}&timeout_ms=0&trust=" <> one
+      assert poll.(now <> "&trust_from=#{second.revision}").status == 304
+      assert from.() == [[second.revision]]
+    end
+
     test "a poll that does not say what the node trusts unsays what it said", ctx do
       revision = render(ctx.node, %{"renderer_version" => 1})
       one = String.duplicate("1", 64)

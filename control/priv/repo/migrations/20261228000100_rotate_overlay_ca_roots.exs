@@ -57,6 +57,9 @@ defmodule Sixnet.Repo.Migrations.RotateOverlayCaRoots do
         primary_key: true
 
       add :roots, {:array, :string}, null: false
+      # The revision of the config document the node says those roots are
+      # from, when it named one this service holds for it.
+      add :revision, :bigint
       add :at, :utc_datetime_usec, null: false
     end
 

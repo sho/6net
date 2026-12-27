@@ -1962,10 +1962,11 @@ defmodule Sixnet.Overlay do
   What the node-facing `GET /overlay/self/config` calls: the node holds the
   request open and this is the end of it that decides when to answer.
   `trust` is the poll's `trust` as it arrived: the roots the node says it
-  verifies the gateway against, or `nil` when it said nothing
-  (`Sixnet.Overlay.TrustReport`).
+  verifies the gateway against, or `nil` when it said nothing. `trust_from`
+  is its `trust_from`: the revision of the document it says those roots are
+  from (`Sixnet.Overlay.TrustReport`).
   """
-  defdelegate await_node_config(node, since, timeout_ms, trust \\ nil),
+  defdelegate await_node_config(node, since, timeout_ms, trust \\ nil, trust_from \\ nil),
     to: Config,
     as: :await
 

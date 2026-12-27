@@ -326,8 +326,10 @@ defmodule Sixnet.Release do
       bin/sixnet eval 'Sixnet.Release.ca_status()'
 
   A node holds a root when its client's last poll said the root is in the
-  pool it verifies the gateway with, and its newest document carries the
-  root. `README.md` has the procedure this is read during.
+  pool it verifies the gateway with, said so of a document that carries the
+  root, and every document rendered for it since carries the root.
+  `README.md` has the
+  procedure this is read during.
   """
   def ca_status do
     status = with_services(fn -> CARotation.status() end)
@@ -647,7 +649,7 @@ defmodule Sixnet.Release do
   defp ca_retirement(%{root: root, trusted_by: [], unknown: [], accepted: accepted}) do
     [
       "#{ca_name(root)} (retired): finished. Every node says it no longer trusts it, but " <>
-        "for #{length(accepted)} accepted without saying:"
+        "for #{length(accepted)} accepted without its word:"
     ] ++ Enum.map(accepted, &ca_accepted/1)
   end
 
@@ -659,13 +661,14 @@ defmodule Sixnet.Release do
         &ca_trusting/1
       ) ++
       ca_listed(
-        "not known, #{length(retirement.unknown)}: each has to be upgraded to a client that " <>
-          "says what it trusts, removed, or accepted by name with ca_accept:",
+        "not known, #{length(retirement.unknown)}: each has to say so on its next poll " <>
+          "(a client that says what it trusts, and of which document), or be removed, or " <>
+          "be accepted by name with ca_accept:",
         retirement.unknown,
         &ca_unknown/1
       ) ++
       ca_listed(
-        "accepted without saying, #{length(retirement.accepted)}:",
+        "accepted without its word, #{length(retirement.accepted)}:",
         retirement.accepted,
         &ca_accepted/1
       )
@@ -675,9 +678,27 @@ defmodule Sixnet.Release do
   defp ca_listed(heading, nodes, line), do: ["  " <> heading] ++ Enum.map(nodes, line)
 
   defp ca_unknown(node) do
-    "  node #{node.node_id} (#{node.name || "unnamed"}) does not say what it trusts: its " <>
+    "  node #{node.node_id} (#{node.name || "unnamed"}) #{ca_unsettled(node)}: its " <>
       "client is #{node.version || "of a version it has not said"}; last heard " <>
       ca_heard(node.last_seen_at)
+  end
+
+  defp ca_unsettled(%{reason: :not_reported}), do: "does not say what it trusts"
+
+  defp ca_unsettled(%{reason: :no_document_named}) do
+    "says it does not trust it, but not which document its roots are from, so it may " <>
+      "have been handed the root since"
+  end
+
+  defp ca_unsettled(%{reason: :handed_since, spoken_revision: revision}) do
+    "said it does not trust it when its roots were from revision #{revision}, and that " <>
+      "document or one rendered for it since carries the root"
+  end
+
+  defp ca_unsettled(%{reason: :not_kept, spoken_revision: revision}) do
+    "said it does not trust it when its roots were from revision #{revision}, and that " <>
+      "document or one since is no longer kept (a superseded document is kept thirty " <>
+      "days), so what it was handed since cannot be read"
   end
 
   defp ca_accepted(node) do
@@ -746,6 +767,23 @@ defmodule Sixnet.Release do
 
   defp ca_reason(%{reason: :not_installed, reported: reported, rendered_revision: revision}) do
     "it says it trusts #{ca_short(reported)}, and revision #{revision} carries this root"
+  end
+
+  defp ca_reason(%{reason: :not_confirmed, spoken_revision: nil}) do
+    "it names this root, but not which document its roots are from, so whether it kept " <>
+      "the root through what it was handed since is not known; a client that says which " <>
+      "document says so on its next poll"
+  end
+
+  defp ca_reason(%{reason: :not_confirmed, spoken_revision: spoken}) do
+    "it names this root, but says its roots are from revision #{spoken}, and that " <>
+      "document or one rendered for it since does not carry it"
+  end
+
+  defp ca_reason(%{reason: :not_kept, spoken_revision: spoken}) do
+    "it names this root, and says its roots are from revision #{spoken}, but that " <>
+      "document or one since is no longer kept (a superseded document is kept thirty " <>
+      "days), so whether it kept the root cannot be read; it says again on its next poll"
   end
 
   defp ca_short(fingerprints),

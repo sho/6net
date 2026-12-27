@@ -296,14 +296,19 @@ its expiry, or because its key, or a certificate it signed, may be in the
 wrong hands.
 
 The gateway needs no new release. A node needs a connector that says which
-roots it is verifying the gateway with: **a client release after
-`client/v0.3.3`**, which is the newest as this is written and does not. A
-node on an older client is never counted as holding a new root, so moving to
-one while such nodes remain has to be forced.
+roots it is verifying the gateway with, and which document it took them from:
+**a client release after `client/v0.3.3`**, which is the newest as this is
+written and says neither. A node on an older client is never counted as
+holding a new root or as having dropped an old one, so moving to a root while
+such nodes remain has to be forced, and retiring one leaves each of them to
+be settled by name.
 
 > **To fill in at release:** the minimum client version. No client has been
 > tagged with this yet. When one is, replace "a client release after
-> `client/v0.3.3`" above with that tag.
+> `client/v0.3.3`" above with that tag. It has to be a release that sends
+> `trust_from` with `trust` on its config poll: a build that sends `trust`
+> alone names roots and no document, and is counted like one that says
+> nothing.
 
 Four things to know before starting:
 
@@ -320,15 +325,22 @@ Four things to know before starting:
   name**, which is when a network has its first enrolment. It is not told that
   issuance has moved. Restart it to have it ask now; left alone, it changes
   over at one of the other two moments, which may be the next minute.
-- **Whether a node holds a root is the node's own word, and its document.**
+- **Whether a node holds a root is the node's own word, about one document.**
   Its connector sends, with each poll, the fingerprints of the roots in the
-  pool it made that poll with. A node holds a root when it names it and the
-  newest document rendered for it carries it, because a connector installs
-  what its document carries. Nothing here can check what a connector verifies
-  with: **one that misreports its pool, by fault or on purpose, cannot be
-  detected**, and is counted on what it says. Nor does the count hold for
-  later: a device whose client is replaced with an older one after issuance
-  has moved is where an older client always was.
+  pool it made that poll with, and the revision of the document it last took
+  roots from. What it says is evidence about that document and no later one:
+  a poll is answered after it is made, and a connector installs the roots in
+  whatever it is answered with. So a node holds a root when it names it, the
+  document it names carries it, and so does every document rendered for it
+  since. It has dropped a retired root when it does not name it, the document
+  it names is without it, and so is every document rendered for it since.
+  Anything else is not known. A connector that has just started names no
+  document until its first poll is answered, and for those seconds its node
+  is listed. Nothing here can check what a connector verifies with: **one
+  that misreports its pool, by fault or on purpose, cannot be detected**, and
+  is counted on what it says. Nor does the count hold for later: a device
+  whose client is replaced with an older one after issuance has moved is
+  where an older client always was.
 
 Run every command where the service runs, as for the gateway above. Each says
 what it did, changes nothing when it refuses, and `ca_status` can be run at
@@ -340,8 +352,8 @@ It lists the roots, oldest first, each with its state and its `sha256`: the
 fingerprint of its certificate, which is how every other command is told which
 root is meant. Under each root that nodes are told to trust it lists the nodes
 that do not hold it and why. Under a retired root it says whether the
-retirement is finished, and lists the nodes that still trust it, the nodes
-that do not say what they trust, and the nodes you accepted. The gateway's own
+retirement is finished, and lists the nodes that still trust it, the nodes of
+which that is not known, and the nodes you accepted. The gateway's own
 node is not counted: it reaches the service beside the network and verifies
 nothing with these roots.
 
@@ -376,6 +388,14 @@ List the devices that run them before you stage, and decide for each:
   look again. (A product that installs the daemon under its own name has its
   own unit, and on macOS the daemon writes to its log file.)
 
+A third thing it cannot see is **a copy of the roots that you keep.** A device
+can be enrolled with a certificate file of your own: `OVERLAY_GATEWAY_CA`
+names one for a join configured by environment, and provisioning templates,
+machine images and secret stores keep copies. It is what the device checks the
+gateway with until its first document is applied. The service does not write
+those files, and retiring a root does not change them. List where they are
+before you stage. Step 7 says when to replace them.
+
 And one thing about clients up to `client/v0.3.3`, which say nothing and are
 never counted. What each needs before issuance moves:
 
@@ -396,24 +416,36 @@ never counted. What each needs before issuance moves:
 
 2. **Wait until every node holds it.** Run `ca_status` until the staged root
    is held by every node: each has been rendered a document that carries it,
-   and has said it verifies with it. Nodes that are running take a minute or
-   two. The rest are named, each with when it was last heard from, and take as long as
-   they are switched off. Allow thirty days unless you know the fleet better:
-   that is how long a laptop is reasonably away. Some are never going to
-   arrive, and `ca_status` says which:
+   and has said it verifies with it, of that document. Nodes that are running
+   take a minute or two. The rest are named, each with when it was last heard
+   from, and take as long as they are switched off. Allow thirty days unless
+   you know the fleet better: that is how long a laptop is reasonably away,
+   and how long the service keeps a document that has been replaced. A node
+   away for longer whose document changed meanwhile is listed until it polls,
+   because the document it last spoke of can no longer be read. Some are
+   never going to arrive, and `ca_status` says which:
 
-   - a node whose client is from before clients said what they trust. Its
-     version is shown. Upgrade it.
+   - a node whose client is from before clients said what they trust, or of
+     which document. Its version is shown. Upgrade it.
    - a node with no place in any network has no document to be given. It
      trusts what it joined with.
    - a node in a network with no gateway is not rendered, and keeps the
      document it had.
    - a node whose networks are all closed is refused when it polls.
    - if a node's newest document does not carry the root and nothing explains
-     it, its render was lost. The service queues it again within a minute, and
-     every minute until it has run; a render that goes on failing is tried
-     once an hour. `Sixnet.Release.ca_rerender()` queues the fleet by hand.
-     Such a node is not counted as holding the root, whatever it says.
+     it, its render was lost. The service looks for these once a minute and
+     queues at most 500 nodes a pass, taking first the ones last rendered
+     before the roots changed, in the order they joined. So a lost render is
+     queued on the next pass, within a minute, unless more than 500 were
+     lost, and then 500 a minute. Two cases are slower. A node that was last
+     rendered in the seconds around `ca_stage`, without the root, is one the
+     service can only suspect, along with every node rendered since: if it is
+     not among the first 500 nodes to have joined, it waits five minutes and
+     then its turn, at 500 nodes a minute. And a render that has failed five
+     times running is left alone for an hour from its last failure, and
+     queued on the first pass after that. `Sixnet.Release.ca_rerender()`
+     queues the whole fleet by hand, at once. Until it is rendered, such a
+     node is not counted as holding the root, whatever it says.
 
    Revoke the ones that are not coming back, or accept that they will have to
    join again.
@@ -490,26 +522,55 @@ never counted. What each needs before issuance moves:
 
    After this there is no way back to the old root.
 
+   **Now replace every copy of the roots that you keep with `new-root.pem`**
+   from step 5 ("Before you start"). Not earlier: until every gateway
+   presents a certificate under the new root, and for as long as you might
+   still go back with `ca_reverse`, a device enrolled from the new root alone
+   may be unable to check the gateway. A device enrolled from a copy that
+   still carries the old root trusts it until its first document is applied.
+   If its client says what it trusts, it is listed in step 8 for as long as
+   that lasts, however long after the retirement it joined. If its client
+   does not, and it joined more than fifteen minutes after the retirement, it
+   is on no list, and the copy is the only place to put that right.
+
 8. **Run `ca_status` until it says the retirement is `finished`.** Until then
    it says `NOT finished`, and puts each node that is not done in one of two
    lists:
 
-   - **still trusted by.** A node that last said it trusts the old root, which
-     is one that has not polled since, or a node whose newest document still
-     carries it, which is a render that is owed and is queued again within a
-     minute. A node that is away still holds both roots, is served when it
-     comes back, and drops the old one then.
-   - **not known.** A node that does not say what it trusts. Its document no
-     longer carries the old root, and that is all that is known: a client from
-     before clients said what they trust may have kept it. **This is never
-     counted as done.** Settle each one by name: upgrade its client, after
-     which it says; remove the node; or record why it need not be waited for:
+   - **still trusted by.** A node that last said it trusts the old root, or a
+     node whose newest document still carries it, which is a render that is
+     owed and is found as in step 2. A node that is away still holds both
+     roots, is served when it comes back, and drops the old one then.
+   - **not known.** Each is listed with why:
+     - it *does not say what it trusts*. Its client is from before clients
+       said, and may have kept the root. Upgrade it, and it says.
+     - it *says it does not trust the root, but not which document its roots
+       are from*. Its client says what it trusts and not of which document,
+       so it may have been handed the root since. Upgrade it. A client that
+       does say is here for the seconds between starting and its first poll
+       being answered.
+     - it *said so when its roots were from revision N, and that document or
+       one since carries the root*. It was handed the root after it last
+       spoke, or it has not polled since the root was taken out. It comes off
+       the list when it has polled twice: once to be handed its newest
+       document, and once to say that it took it. A node that is running
+       does that in seconds, and one that is away when it comes back.
+     - it *said so of a document that is no longer kept*. It has been away
+       more than thirty days. It comes off the list when it polls.
+
+     A document having been rendered without the old root says the node was
+     offered it, not that its connector took it. **None of these is ever
+     counted as done.** Settle each one by name: wait for it, or upgrade its
+     client; remove the node; or record why it need not be waited for:
 
          bin/sixnet eval 'Sixnet.Release.ca_accept("SHA256-OF-THE-OLD-ROOT", "NODE-ID", "why")'
 
    The replacement is finished when both lists are empty. The nodes you
-   accepted stay listed with the reason you gave. If one of them later says
-   what it trusts, that is what counts.
+   accepted stay listed with the reason you gave. What a node says counts for
+   more than what you recorded: if an accepted node later says enough to be
+   done, it is done. **If it later names the old root, your acceptance is
+   removed and does not come back.** It is listed as still trusting, and if it
+   then goes quiet it is not known again until you accept it again.
 
 To abandon a replacement before step 3, run `ca_retire` with the staged
 root's `sha256`.
@@ -529,8 +590,9 @@ today every node whose client does not say what it trusts.
    nothing. Nodes cannot reach the service between the two restarts.
 2. `ca_stage()`.
 3. `ca_status()` until the nodes that are running hold the new root, which is
-   a minute or two. A node on a client that does not say what it trusts stays
-   on the list however long you wait, and the table under "Before you start"
+   a minute or two. A node on a client that does not say what it trusts, or
+   of which document, stays on the list however long you wait, and the table
+   under "Before you start"
    says what each mode of such a client needs before the next step: `6net
    serve` nothing; `join`, the egress relay and an embedded node a restart
    once they have fetched the new document; **the preflight proxy an upgrade
@@ -541,21 +603,33 @@ today every node whose client does not say what it trusts.
    have not passed, so this needs forcing whatever the nodes say. **Keep the
    list it prints, with each node's name and id.**
 5. Restart each gateway, and check the certificate each serves against the new
-   root alone, as in step 5 above.
+   root alone, as in step 5 above. **Then replace every copy of the roots
+   that you keep with `new-root.pem`** ("Before you start"): the
+   `OVERLAY_GATEWAY_CA` file on each machine that enrols devices, and the
+   copies in provisioning templates, images and secret stores. A device
+   enrolled from a copy that carries the compromised root accepts a
+   certificate it signed, and the service cannot change that file. Do it now
+   and do not leave it for the retirement: it is the one place the
+   compromised root is trusted that nothing below takes it out of.
 6. Check again, then `ca_retire("SHA256-OF-THE-OLD-ROOT")`.
 7. `ca_status()` until it says the retirement is finished. Work through the
    list from step 4 and the two this prints, until each node on them is
    recovered, removed or accepted by name:
 
-   - a node listed as **still trusted by** is away and still trusts the
-     compromised root. It stops when it next polls. If it is not coming back,
-     revoke it.
-   - a node listed as **not known** does not say what it trusts, so nothing
-     here can tell whether it still accepts a certificate the compromised root
-     signed. Its document having been rendered without the root is not
-     evidence that it dropped it. Upgrade its client and it says. Otherwise
-     remove it. Accept one with `ca_accept` only when you can say how you know
-     it no longer holds the root, and give that as the reason.
+   - a node listed as **still trusted by** still trusts the compromised root:
+     it is away, or it was enrolled from a copy of the roots that step 5
+     missed. It stops when it next polls. If it is not coming back, revoke it.
+     If it joined after the retirement, find the copy it was enrolled from.
+   - a node listed as **not known** has not said enough to tell whether it
+     still accepts a certificate the compromised root signed, and the line
+     says what is missing (step 8 above goes through each). Its document
+     having been rendered without the root is not evidence that it dropped
+     it. A node that is running and says of which document it speaks comes
+     off the list by itself in seconds. One that is away comes off when it
+     is back. Upgrade a client that does not say. Otherwise remove the node.
+     Accept one with `ca_accept` only when you can say how you know it no
+     longer holds the root, and give that as the reason. The acceptance is
+     removed if the node later names the root.
    - a node from step 4 that never took the new root on cannot check the
      gateway. It joins again as a new device, and the old one is revoked.
 
@@ -587,10 +661,20 @@ What this does and does not buy:
   gateway changes certificate, and is begun again.
 - A device joining while `ca_activate` runs waits for it, and so does a node
   whose poll changes what it says it trusts. `ca_activate` reads every node
-  once while they wait: 4 ms at a hundred nodes, 12 ms at a thousand and a
-  third of a second at ten thousand, measured on a development machine.
-- A render that was queued by `ca_stage` or `ca_retire` and lost is queued
-  again by the service within a minute.
+  once while they wait, and each node's documents from the one it last spoke
+  of: 5 ms at a hundred nodes, 10 ms at a thousand and a tenth of a second at
+  ten thousand, measured on a development machine with every node's word
+  about its newest document.
+- A render that was queued by `ca_stage` or `ca_retire` and lost is found by
+  the service, which looks once a minute and queues at most 500 nodes a
+  pass. Step 2 says how long each kind of lost render takes: a minute as a
+  rule, five minutes and its turn for one the service can only suspect, and
+  an hour for one that has failed five times running.
+- The service keeps a document that has been replaced for thirty days. What a
+  node said about one that has gone counts for nothing, so a node away for
+  longer than that, whose document changed meanwhile, is listed under a live
+  root as not holding it and under a retired one as not known, until it
+  polls.
 - A retired root's key is erased from the table. A backup taken before then
   still holds it, encrypted.
 - A root lives ten years, and `ca_status` shows when each expires. Replace one

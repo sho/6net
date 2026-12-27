@@ -18,6 +18,31 @@ defmodule Sixnet.Overlay.TrustReport do
   a root it does not hold is believed, and is stranded when the gateway
   changes certificate.
 
+  ## What a node says is about one document
+
+  A report is made before the answer to it: the node says what it verifies
+  with, and is then handed a document that may change that. So what a node
+  said is evidence about the document it had when it said it, and about no
+  later one. A node that named one root, was handed two, and has not polled
+  since trusts both, and its last report says one.
+
+  So a node also sends `trust_from=<revision>`: the revision of the config
+  document its client last installed roots from. It is kept beside the roots
+  as `revision`, and `Sixnet.Overlay.CARotation` asks every question of that
+  document as well as of the roots, and of every document rendered for the
+  node since: whether each carries a root the node names, and whether any
+  carries a root it does not name.
+
+  It is kept only when this service holds that revision for that node as the
+  poll arrives. A revision that does not exist yet is not a document the node
+  can have installed anything from, and keeping it would let a document
+  rendered later be counted on a word given before it. A node that names no
+  revision, or one this service does not hold, has said what it trusts and
+  not what that is true of: `revision` is `nil`, and nothing is decided on
+  such a report except that the node names a root. That is a client from
+  before clients sent it, and any client between starting and its first
+  document, which verifies with the roots it was started with.
+
   **Not a ledger, and not presence.** One row per node, overwritten in place,
   and a row lost costs one poll.
 
@@ -32,9 +57,18 @@ defmodule Sixnet.Overlay.TrustReport do
 
   ## A steady fleet writes nothing
 
-  `record/2` reads the row and writes only when what the node says differs
+  `record/3` reads the row and writes only when what the node says differs
   from it, so a node that is up to date costs one read by primary key per
-  poll, and a node that says nothing and has no row costs the same.
+  poll, and a node that says nothing and has no row costs the same. A node
+  writes once for each document it installs roots from.
+
+  ## Naming a root takes back an acceptance
+
+  An operator can accept a node that will not settle whether it dropped a
+  retired root (`Sixnet.Overlay.CAAcceptance`). A report that names the root
+  is the node saying the opposite, so the write that records it removes the
+  acceptance, for good: the node going quiet again afterwards does not bring
+  it back, and the operator has to accept it again knowing what it said.
 
   ## A change waits for a move of issuance
 
@@ -56,13 +90,16 @@ defmodule Sixnet.Overlay.TrustReport do
   import Ecto.Query
 
   alias Sixnet.Overlay.CA
+  alias Sixnet.Overlay.CAAcceptance
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Repo
 
   @primary_key false
   schema "node_trust_reports" do
     belongs_to :node, Node, type: :binary_id, primary_key: true
     field :roots, {:array, :string}
+    field :revision, :integer
     field :at, :utc_datetime_usec
   end
 
@@ -96,31 +133,81 @@ defmodule Sixnet.Overlay.TrustReport do
   defp fingerprint?(_other), do: false
 
   @doc """
+  The revision in a poll's `trust_from`, or `nil` when it carries none this
+  can read: anything but a whole number from zero up, in digits.
+  """
+  @spec parse_from(term()) :: non_neg_integer() | nil
+  def parse_from(value) when is_binary(value) and byte_size(value) in 1..18 do
+    case Integer.parse(value) do
+      {revision, ""} when revision >= 0 -> revision
+      _other -> nil
+    end
+  end
+
+  def parse_from(_absent), do: nil
+
+  @doc """
   Notes what `node` said it trusts on this poll, if that is news.
 
-  `roots` is what `parse/1` answered. `nil` removes the node's row. `at` is
-  when this service first heard it, on this service's clock.
+  `roots` is what `parse/1` answered. `nil` removes the node's row. `from` is
+  what `parse_from/1` answered: the revision the node says its roots are from.
+  It is kept when this service holds that revision for the node, and is `nil`
+  otherwise. `at` is when this service first heard it, on this service's
+  clock.
   """
-  @spec record(Node.t(), [String.t()] | nil) :: :ok
-  def record(%Node{id: node_id}, roots) when is_list(roots) or is_nil(roots) do
+  @spec record(Node.t(), [String.t()] | nil, non_neg_integer() | nil) :: :ok
+  def record(%Node{id: node_id}, roots, from \\ nil)
+      when (is_list(roots) or is_nil(roots)) and (is_integer(from) or is_nil(from)) do
     said = from(report in __MODULE__, where: report.node_id == ^node_id)
 
-    case {Repo.one(from(report in said, select: report.roots)), roots} do
-      {same, same} ->
+    case {Repo.one(from(report in said, select: {report.roots, report.revision})), roots} do
+      {nil, nil} ->
         :ok
 
       {_held, nil} ->
         changed(fn -> Repo.delete_all(said) end)
 
-      {_held, roots} ->
-        changed(fn ->
-          Repo.insert!(
-            %__MODULE__{node_id: node_id, roots: roots, at: DateTime.utc_now()},
-            on_conflict: {:replace, [:roots, :at]},
-            conflict_target: [:node_id]
-          )
-        end)
+      # Already kept, so already known to be a revision this service holds.
+      {{^roots, ^from}, _roots} when is_integer(from) ->
+        :ok
+
+      {held, roots} ->
+        revision = if held?(node_id, from), do: from
+
+        if held == {roots, revision} do
+          :ok
+        else
+          changed(fn ->
+            Repo.insert!(
+              %__MODULE__{
+                node_id: node_id,
+                roots: roots,
+                revision: revision,
+                at: DateTime.utc_now()
+              },
+              on_conflict: {:replace, [:roots, :revision, :at]},
+              conflict_target: [:node_id]
+            )
+
+            # See "Naming a root takes back an acceptance".
+            Repo.delete_all(
+              from(acceptance in CAAcceptance,
+                where: acceptance.node_id == ^node_id and acceptance.root in ^roots
+              )
+            )
+          end)
+        end
     end
+  end
+
+  defp held?(_node_id, nil), do: false
+
+  defp held?(node_id, revision) do
+    Repo.exists?(
+      from(document in NodeConfigRevision,
+        where: document.node_id == ^node_id and document.revision == ^revision
+      )
+    )
   end
 
   # See "A change waits for a move of issuance".
