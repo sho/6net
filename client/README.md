@@ -359,6 +359,15 @@ ready. A program that builds its own client with `NewGatewayHTTPClient` is in
 the same position: that client keeps the roots it was built with, and is to be
 built again from the `Binding` each `Lifecycle.Update` hands over.
 
+`node.json` only ever holds roots the device could read, and a document never
+takes them away. A document whose `ca_pem` holds no certificate the device can
+read is refused whole and offered again; nothing of it is written down. A
+document with no `ca_pem` is applied and the roots the device has stay, in use
+and in `node.json`. The daemon refuses that one as well, because it takes the
+gateway's address from the same document and will not move to an address
+without the roots that go with it. Either way a device that is stopped and
+started again verifies the gateway with the roots it was using.
+
 ## Platform gateway
 
 `6net-gateway` (`cmd/6net-gateway`) is 6net's own gateway node. It is a

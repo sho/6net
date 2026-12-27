@@ -88,7 +88,9 @@ func (d *Document) AdoptGrants(node *tsnode.Node) ([]tsnode.Grant, error) {
 //
 // The gateway is written down BEFORE the caller says the document was applied,
 // because a gateway CA this node failed to write down is one it would come back
-// from a restart without.
+// from a restart without. Only roots this node could read are written down,
+// and a document that names none leaves the ones it has
+// (state.Store.RecordGateway).
 //
 // Every node that reaches 6net through a gateway adopts the whole of it:
 // `join`, `egress`, `proxy`, `serve` and an embedded node. `proxy` once took
@@ -98,6 +100,11 @@ func (d *Document) AdoptGrants(node *tsnode.Node) ([]tsnode.Grant, error) {
 // other node records, and it reaches 6net beside the overlay.
 func (d *Document) Adopt(node *tsnode.Node, store *state.Store) error {
 	if err := state.ValidateGateway(d.Gateway.Address, d.Gateway.Port); err != nil {
+		return err
+	}
+	// Before the origin is written: roots this node could not read refuse the
+	// whole document, not the half of it that comes after the origin.
+	if err := state.ValidateRoots(d.Gateway.CAPEM); err != nil {
 		return err
 	}
 	// Validate grants before writing state, and origin before any effect.

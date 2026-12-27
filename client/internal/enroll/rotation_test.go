@@ -90,6 +90,100 @@ func TestARootIsReplacedUnderOneHop(t *testing.T) {
 	}
 }
 
+// 6net should never hand a node roots it cannot read, or a document with
+// none. A node that is handed either goes on verifying the gateway with the
+// roots it has, and what it has written down is still those roots: stopped
+// and started again with nothing but its state, it reaches the gateway.
+//
+// The running hop always kept its roots. The file did not, so the node worked
+// until the restart and then had no way back but a fresh enrollment.
+func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
+	old := rotationtest.NewRoot(t, "old")
+	gateway := rotationtest.NewGateway(t, rotatedGateway, rotatedGrants(), old)
+	store, node := joinedUnder(t, old)
+
+	base, hop, err := NewHop(gateway.Address, node.CAPEM, false, gateway.Dial, netip.Addr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hop.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	applied := make(chan error, 16)
+	record := records(store)
+	configs := config.New(base, node, store, hop)
+	go func() {
+		_ = configs.Run(ctx, func(document *config.Document) error {
+			err := record(document)
+			applied <- err
+			return err
+		})
+	}()
+	next := func() error {
+		t.Helper()
+		select {
+		case err := <-applied:
+			return err
+		case <-ctx.Done():
+			t.Fatal("the node was never handed the document")
+			return nil
+		}
+	}
+	// What a restart has: the state, and the gateway where it was.
+	restarts := func(after string) {
+		t.Helper()
+		saved, err := store.LoadNode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.CAPEM != old.PEM {
+			t.Fatalf("after %s the node's state holds the roots %q", after, saved.CAPEM)
+		}
+		if got := hop.Trust(); got != rotationtest.Says(old) {
+			t.Fatalf("after %s the running hop trusts %s", after, got)
+		}
+		base, again, err := NewHop(gateway.Address, saved.CAPEM, false, gateway.Dial, netip.Addr{})
+		if err != nil {
+			t.Fatalf("after %s the node could not start again: %v", after, err)
+		}
+		defer again.CloseIdleConnections()
+		if _, err := config.New(base, saved, store, again).Pull(ctx); err != nil {
+			t.Fatalf("after %s and a restart the node could not reach the gateway: %v", after, err)
+		}
+	}
+
+	first := gateway.Render(old)
+	if err := next(); err != nil {
+		t.Fatalf("applying the first document: %v", err)
+	}
+
+	gateway.RenderPEM("not a certificate")
+	if err := next(); err == nil {
+		t.Fatal("the node took on a document whose roots it could not read")
+	}
+	if got := configs.Revision(); got != first {
+		t.Fatalf("the node says it applied revision %d, a document it refused", got)
+	}
+	restarts("roots it could not read")
+
+	none := gateway.RenderPEM("")
+	for {
+		// The refused document may be offered again before this one is.
+		if err := next(); err == nil {
+			break
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for configs.Revision() != none {
+		if time.Now().After(deadline) {
+			t.Fatalf("the node never applied revision %d", none)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	restarts("a document with no roots")
+}
+
 // What a client that keeps the pool it built at start does, which is every
 // client released before this one: it is handed both roots, writes them down,
 // and goes on verifying with the first. It must not be able to name the new

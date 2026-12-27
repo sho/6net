@@ -3,24 +3,19 @@ package enroll
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -93,9 +88,8 @@ func Gateway(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Con
 // configuration verifies the gateway with, as a node reports them to 6net
 // (overlayhttp.Hop.Trust). It is "" when there is no configuration.
 //
-// The pool and its name are made together, from the same parsed certificates,
-// so that neither can be made without the other: 6net moves its gateway to a
-// new root on the strength of that name.
+// The pool and its name are made together, from the same parsed certificates
+// (overlayhttp.Roots).
 func Pinned(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Config, string, error) {
 	if addr.Addr().IsLoopback() {
 		if version.Connector != "dev" {
@@ -105,7 +99,7 @@ func Pinned(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Conf
 	}
 
 	if caPEM != "" {
-		pool, trust := roots(caPEM)
+		pool, trust := overlayhttp.Roots(caPEM)
 		if trust == "" {
 			return "", nil, "", usage(fmt.Errorf(
 				"enroll: the gateway's ca_pem holds no certificate this connector could read",
@@ -124,39 +118,6 @@ func Pinned(addr netip.AddrPort, caPEM string, insecure bool) (string, *tls.Conf
 			"the way it was handed the enrollment",
 		addr, VarGatewayInsecure, VarGatewayCA,
 	))
-}
-
-// roots reads the certificates in caPEM into a pool, and names them: the
-// SHA-256 of each one's DER in lowercase hex, sorted, with commas between.
-// 6net names a root the same way (Sixnet.Overlay.CA's fingerprint), which is
-// what lets it find its own roots in what a node says.
-//
-// It reads what x509.CertPool.AppendCertsFromPEM reads and skips what that
-// skips, so a bundle this connector accepted before is still accepted.
-func roots(caPEM string) (*x509.CertPool, string) {
-	pool := x509.NewCertPool()
-	var names []string
-
-	rest := []byte(caPEM)
-	for {
-		var block *pem.Block
-		if block, rest = pem.Decode(rest); block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-			continue
-		}
-		certificate, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		pool.AddCert(certificate)
-		sum := sha256.Sum256(certificate.Raw)
-		names = append(names, hex.EncodeToString(sum[:]))
-	}
-
-	slices.Sort(names)
-	return pool, strings.Join(slices.Compact(names), ",")
 }
 
 // Client builds the HTTP client every call to 6net is made with.

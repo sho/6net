@@ -287,12 +287,17 @@ func (g *Gateway) Show(t testing.TB, root *Root) {
 
 // Render writes a new document for the node carrying these roots, and answers
 // the revision it has.
-func (g *Gateway) Render(roots ...*Root) int64 {
+func (g *Gateway) Render(roots ...*Root) int64 { return g.RenderPEM(Bundle(roots...)) }
+
+// RenderPEM is Render with the document's roots given as they stand. It is
+// for the documents 6net should never write and a node has to survive: roots
+// that cannot be read, and none at all.
+func (g *Gateway) RenderPEM(caPEM string) int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	g.revision++
-	g.caPEM = Bundle(roots...)
+	g.caPEM = caPEM
 	close(g.rendered)
 	g.rendered = make(chan struct{})
 	return g.revision
