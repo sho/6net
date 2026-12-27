@@ -84,9 +84,11 @@ Settings for the pieces it talks to:
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | Where a node is sent to sign in, unless its tenant has an address of its own |
-| `BASE_URL` | Where this service is served: https, or http on this machine (`http://localhost:4000` if unset). Nodes are told the connector manifest is at `/downloads/connector/manifest` under it. The service does not start with one that is not valid |
-| `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. It is not published, and an error is logged, if it is not semver or is above the version in `NODE_RELEASE_DIR` |
-| `NODE_RELEASE_DIR` | The directory with the built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. With no `VERSION` there, nodes are told no version, floor or manifest |
+| `BASE_URL` | Where this service is served: https, or http on this machine (`http://localhost:4000` if unset). The service does not start with one that is not valid |
+| `CONNECTOR_LATEST_VERSION` | The newest client release nodes are told about, such as `0.4.0`, with no leading `v`. Unset, no update is advertised: nodes are told no version, floor or manifest. The service does not start with one that is not semver |
+| `CONNECTOR_MANIFEST_URL` | Where that release's `manifest.json` is, such as `https://github.com/sho/6net/releases/download/client/v0.4.0/manifest.json`. A node fetches it and `manifest.json.sig` beside it, and believes only a manifest signed by a key it was built with. This service serves no manifest. Set it with `CONNECTOR_LATEST_VERSION`. The service does not start without the version, or with an address that is not `https://HOST[:PORT]/PATH`: no credentials, no query string, no fragment, a host name and not an IP address, a port from 1 to 65535. A node refuses the same addresses, because it finds the signature by adding `.sig` to the path |
+| `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. Nothing refuses a node below it: the floor is advice, which the node reports. It is not published, and an error is logged, if it is not semver, is above `CONNECTOR_LATEST_VERSION`, or that is unset |
+| `NODE_RELEASE_DIR` | A directory of built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. Their checksums are added to what nodes are told only when `VERSION` there is `CONNECTOR_LATEST_VERSION` |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
 ## Relay regions
@@ -693,7 +695,7 @@ What this does and does not buy:
 - **With two roots trusted, do not roll back.** The release before this one
   expects one, and fails every render and every certificate request until
   there is one again. Finish the replacement or abandon it first.
-- Migration `20261228000100` can be rolled back with one root trusted. It
+- Migration `20261228000200` can be rolled back with one root trusted. It
   refuses with two. After a finished replacement it deletes the retired root's
   row, which by then holds a certificate and no key.
 
@@ -756,8 +758,8 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `POST /api/v1/networks/:id/computers/:computer_id/enrollments` | Lets a computer's machine join: see [a computer's node](#a-computers-node) |
 | `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
 | `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
-| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label` |
-| `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network. `presence` is [what the node last reported](#a-node-by-itself), and for the gateway only `last_seen_at` |
+| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label`. With `claim_expires_in`, a number of seconds up to ten years (315360000), the tenant's claim on the device lapses that long after it joins: see [a claim that lapses](#a-claim-that-lapses). Without it the claim never lapses. The machine and computer calls refuse it, 422 `claim_expiry_not_allowed` |
+| `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network. `presence` is [what the node last reported](#a-node-by-itself), and for the gateway only `last_seen_at`. `registered_at` is when the tenant came to have the node: when it registered, or for a device another tenant enrolled, when it was [attached](#one-device-two-tenants). It is null for the gateway. `enrollment_id` is the enrolment that made that claim, which is the one to [take back](#taking-back-an-enrolment) to let go of the node as the tenant has it now and of no later claim. It is null where no enrolment made the claim, as for the gateway. `claim_expires_at` and `claim_lapsed` are as for [a node by itself](#a-node-by-itself): a device whose claim has lapsed is still listed, with the address it keeps |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
 
@@ -771,9 +773,10 @@ node: its networks, its owner, its name for it.
 
 | Call | What it does |
 |---|---|
-| `GET /api/v1/nodes/:node_id` | `id`, `name`, `status`, `owner`, the `network_ids` it has an address in, `control_closed` and `presence`. A node the tenant let go of is `revoked`, with no networks and a null `presence` |
+| `GET /api/v1/nodes/:node_id` | `id`, `name`, `status`, `owner`, the `network_ids` it has an address in, `control_closed`, `presence`, and `claim_expires_at` and `claim_lapsed`: when the tenant's claim on it lapses (null for never) and whether it has. A node the tenant let go of is `revoked`, with no networks and a null `presence` |
 | `DELETE /api/v1/nodes/:node_id` | Takes it out of every network of the tenant's, with an optional `reason`. Safe to send again |
-| `POST /api/v1/nodes/:node_id/verify-credential` | Whether `credential`, in the body, is the node's: 200 `{"ok": true, "node_id", "name", "network_ids", "owner", "control_closed"}`, or 401 `invalid_credential` if it is wrong or missing or the node is revoked. It is not logged or stored, so an `Idempotency-Key` is ignored |
+| `PUT /api/v1/nodes/:node_id/claim-expiry` | Sets when the tenant's claim on a person's device lapses, or renews one that has: see [a claim that lapses](#a-claim-that-lapses) |
+| `POST /api/v1/nodes/:node_id/verify-credential` | Whether `credential`, in the body, is the node's: 200 `{"ok": true, "node_id", "name", "network_ids", "owner", "control_closed", "claim_expires_at", "claim_lapsed"}`, or 401 `invalid_credential` if it is wrong or missing or the node is revoked. It is not logged or stored, so an `Idempotency-Key` is ignored |
 | `GET /api/v1/resolve?address=` | Which node has an overlay address: `node_id`, `network_id`, `grant_id` and `status`. 422 `invalid` if it is not an IPv6 address, 404 if no node of the tenant's has it now |
 | `GET /api/v1/enrollments/:enrollment_id` | How far an enrolment got: `status`, `network_id`, the `node_id` that joined, and the `machine_id` or `person_id` it was for. Never the join material |
 | `DELETE /api/v1/enrollments/:enrollment_id` | Takes an enrolment back, whether or not a device has used it yet, with an optional `reason`: see [taking back an enrolment](#taking-back-an-enrolment) |
@@ -982,6 +985,81 @@ that has had it longest. The `origin` in its config is where the tenant that
 enrolled it signs people in. Once a second tenant has had it, each entry in
 `grants` has an `origin` too, its own network's, and the first is left out when
 the enrolling tenant no longer has the device.
+
+### A claim that lapses
+
+A tenant may say that its claim on a person's device lapses: `claim_expires_in`
+when it mints the join material, and `PUT /nodes/:node_id/claim-expiry` after.
+A claim nobody gave an expiry never lapses, and a machine's, a computer's or a
+runtime's cannot be given one.
+
+Once the time passes the device is out of every network of that tenant's, and
+nothing has ended:
+
+- No node is told an address, a name or a path of it, to it or from it, whether
+  the path was granted or a network's policy draws it. `GET /check` answers
+  `allowed: false` with `reason` `claim_expired`, and the device is not on the
+  `map`.
+- The device's calls through the gateway from an address in those networks are
+  401 `claim_expired`, which a device retries, from the instant of the expiry
+  by the database's clock. A device in no other network is given an empty
+  World, and stays registered with the head.
+- Its grants, addresses, names, services and paths are the rows they were, each
+  path with the expiry of its own it had. It is still in `GET /nodes`, with
+  `claim_lapsed` true.
+
+The lapse is taken from the device's World within a minute or so of the
+time: a job every minute records the claims that have come due, by the
+database's clock, and has the device and every node of those networks
+rendered again. A recorded lapse stays one until the claim is renewed,
+whatever a machine's clock says. It does not wait for anything in another
+tenant's networks: a device that cannot be rendered whole, because another
+network it is in has no gateway for the moment, is still written without
+what it lost. That is so too for a closed network and a removed device.
+
+Renewing the claim puts the device back as it was, with the same addresses,
+names, services and paths. Every change of the expiry has the device and
+every node of those networks rendered again, whichever side of the time the
+change was made on: a renewal that began before the time and ended after it
+would otherwise leave a node that rendered in between without the device.
+The tenant has had the device since it first did:
+`registered_at` does not move. The expiry is the claim's and the claim is one
+tenant's: a device another tenant has too keeps its place in that one's
+networks, and neither can read or set the other's. A tenant with no claim on
+the device is answered 404.
+
+`PUT /nodes/:node_id/claim-expiry` takes `expires_at`, an RFC 3339 time or
+null for never, and answers `id`, `claim_expires_at` and `claim_lapsed` as the
+claim now stands.
+
+- A later time moves the expiry, and renews a claim that has lapsed. So does
+  null.
+- The time the claim already has changes nothing, so the call may be sent
+  again.
+- An earlier time changes nothing either, unless `shorten` is true. A claim
+  that never lapses counts as the latest there is, so giving it a time needs
+  `shorten` too. A late repeat of an old renewal therefore cannot bring an
+  expiry forward.
+- With `if_none` true the time is taken only by a claim that has no expiry,
+  and one that has an expiry is left as it is, whatever `shorten` says. A
+  tenant giving a first expiry to a claim made before it gave any sends this:
+  arriving late, it cannot replace a renewal made since.
+- A time that has passed, sent with `shorten`, lapses the claim from that call
+  on. This is the same as an expiry coming due.
+
+| Status | `error` | Why |
+|---|---|---|
+| 404 | `not_found` | The tenant has no claim on the node |
+| 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
+| 422 | `invalid` | `expires_at` is absent, or not a time or null |
+
+The device's config says what it holds. Each entry in `grants` in a network
+whose claim has an expiry carries `expires_at`. `lapsed` lists the networks a
+lapse has taken it out of, each with `org`, `org_id` and `expired_at`. Neither
+key is written for a device with no expiry on any claim. A tenant reading
+the device's documents (`GET …/nodes/:node_id/world`) is shown only its own
+networks in `lapsed`, and no `lapsed` at all where none of them is in it:
+that another tenant's claim lapsed, and when, is that tenant's to know.
 
 ### Sending a call again
 

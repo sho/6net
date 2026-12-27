@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sho/6net/client/internal/advert"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -122,6 +123,13 @@ type Snapshot struct {
 	Organizations []state.OrgStatus     `json:"organizations,omitempty"`
 	Services      []state.ServiceStatus `json:"services,omitempty"`
 	Egress        *state.EgressStatus   `json:"egress,omitempty"`
+
+	// Update is what the control plane advertises this node should run, as the
+	// daemon last wrote it down, and nil where it advertised nothing. Render
+	// does not print it: what to do about an update depends on how the binary
+	// was installed, which the command that reads this knows and a library
+	// embedding the client does not.
+	Update *state.UpdateStatus `json:"update,omitempty"`
 
 	// Partial says an identity file is there and this process may not read
 	// it: a person reading the daemon's directory, where node.json and
@@ -239,6 +247,10 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.Organizations = last.Organizations
 	snapshot.Services = last.Services
 	snapshot.Egress = last.Egress
+	// What the file says of an update is believed only as far as it is what
+	// it claims to be: the file is the daemon's account's to write, and an
+	// older daemon wrote down whatever the control plane sent.
+	snapshot.Update = advert.Sound(last.Update)
 
 	return snapshot, nil
 }

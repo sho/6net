@@ -18,6 +18,7 @@ defmodule Sixnet.Overlay.Inspection do
   import Ecto.Query
 
   alias Sixnet.Subjects.Subject
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.EgressRefusals
@@ -54,6 +55,11 @@ defmodule Sixnet.Overlay.Inspection do
   row (design §3: "presence is not a fact"); a node with no presence row
   reports `path: :offline, last_seen_at: nil`. A node's other organizations are
   never included — the address and label are this organization's alone.
+
+  A device whose claim has lapsed is still listed, with the address it keeps:
+  `claim_expires_at` and `claim_lapsed` say so
+  (`Sixnet.Overlay.ClaimExpiry`). They are the claim of this organization's
+  tenant, and nil and false where it has none or the claim never lapses.
   """
   @spec machines(Network.ref()) :: [map()]
   def machines(%{id: _} = org) do
@@ -83,11 +89,34 @@ defmodule Sixnet.Overlay.Inspection do
     presences = presences_by_node(node_ids)
     services = services_by_node(org.id, node_ids)
     owners = owners_by_node(Enum.map(grants, & &1.node))
+    claimed = NodeClaims.claims_in(node_ids, org.id)
+    claims = claims_by_node(org.id, node_ids)
+    now = ClaimExpiry.clock()
 
     grants
-    |> Enum.map(&machine_entry(&1, presences, services, owners))
+    |> Enum.map(fn grant ->
+      grant
+      |> machine_entry(presences, services, owners, claimed)
+      |> Map.merge(claim_expiry(Map.get(claims, grant.node_id), now))
+    end)
     |> Enum.sort_by(& &1.dns_label)
   end
+
+  # The live claim of this organization's tenant on each node, where it has
+  # an expiry.
+  defp claims_by_node(org_id, node_ids) do
+    from(claim in NodeClaims.live_in(org_id),
+      where: claim.node_id in ^node_ids and not is_nil(claim.expires_at),
+      select: {claim.node_id, claim}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  defp claim_expiry(nil, _now), do: %{claim_expires_at: nil, claim_lapsed: false}
+
+  defp claim_expiry(%NodeClaim{} = claim, now),
+    do: %{claim_expires_at: claim.expires_at, claim_lapsed: ClaimExpiry.lapsed?(claim, now)}
 
   @doc """
   The organization's 6net inhabitants and permitted service paths.
@@ -105,6 +134,9 @@ defmodule Sixnet.Overlay.Inspection do
       |> preload([:node, :organization])
       |> Repo.all()
       |> NodeClaims.with_nodes_seen(org.id)
+      # A device whose claim has lapsed is not on the network, and holds no
+      # end of any connection (`Sixnet.Overlay.ClaimExpiry`).
+      |> ClaimExpiry.view(ClaimExpiry.clock())
 
     services = Repo.all(from(service in NodeService, where: service.organization_id == ^org.id))
     reaches = Repo.all(from(reach in ReachGrant, where: reach.organization_id == ^org.id))
@@ -287,13 +319,19 @@ defmodule Sixnet.Overlay.Inspection do
   defp subnet(%Postgrex.INET{address: address, netmask: netmask}),
     do: "#{:inet.ntoa(address)}/#{netmask}"
 
-  defp machine_entry(%NodeGrant{node: node} = grant, presences, services, owners) do
+  defp machine_entry(%NodeGrant{node: node} = grant, presences, services, owners, claimed) do
     presence = Map.get(presences, node.id)
 
     %{
       node_id: node.id,
       name: node.name,
       owner: Map.fetch!(owners, node.id),
+      # When the network's tenant came to have it, which for a device another
+      # tenant enrolled is later than the time in its id.
+      registered_at: get_in(claimed, [node.id, :at]),
+      # The enrollment that made that claim: what names this claim, and what
+      # the tenant takes back to end it and no later one.
+      enrollment_id: get_in(claimed, [node.id, :enrollment_id]),
       address: Render.address(grant),
       dns_label: grant.dns_label,
       tags: grant.tags || [],
@@ -501,7 +539,18 @@ defmodule Sixnet.Overlay.Inspection do
     with {:ok, src_grant} <- resolve_endpoint(org, src),
          {:ok, dst_grant} <- resolve_endpoint(org, dst),
          {:ok, proto_num} <- parse_check_proto(proto) do
-      decide(org, src_grant, dst_grant, port, proto_num)
+      # An end whose claim has lapsed is told as that, and not as a path
+      # nobody granted: the paths are all still there.
+      case ClaimExpiry.view([src_grant, dst_grant], ClaimExpiry.clock()) do
+        [%NodeGrant{status: status}, _dst] when status != src_grant.status ->
+          {:denied, %{reason: :claim_expired, port: port}}
+
+        [_src, %NodeGrant{status: status}] when status != dst_grant.status ->
+          {:denied, %{reason: :claim_expired, port: port}}
+
+        [_src, _dst] ->
+          decide(org, src_grant, dst_grant, port, proto_num)
+      end
     else
       :not_found -> {:denied, %{reason: :cross_org}}
       :invalid_proto -> {:denied, %{reason: :invalid_proto}}
@@ -542,6 +591,7 @@ defmodule Sixnet.Overlay.Inspection do
       |> where([grant], grant.organization_id == ^org.id)
       |> preload(:organization)
       |> Repo.all()
+      |> ClaimExpiry.view(now)
 
     services =
       NodeService

@@ -85,6 +85,34 @@ defmodule Sixnet.Overlay.NodeClaims do
     Enum.zip_with(records, nodes, &%{&1 | node: &2})
   end
 
+  @doc """
+  The claim a network's tenant has on each of these nodes, by id.
+
+  `at` is when the tenant came to have the node: when it registered, for the
+  tenant that enrolled it, and when it was attached, for one that was given it
+  later. `enrollment_id` is the enrollment that made the claim, which names
+  this claim among every one the tenant has had on the node, and is what the
+  tenant takes back to end this one and no other
+  (`Sixnet.Overlay.Nodes.release_enrolled/5`).
+
+  Only a claim of the tenant's own answers. The platform's gateway is in
+  every network and was claimed by nobody there, and a node the tenant has let
+  go of is no longer its to date, so neither is in the map.
+  """
+  @spec claims_in([Ecto.UUID.t()], Ecto.UUID.t()) ::
+          %{Ecto.UUID.t() => %{at: DateTime.t(), enrollment_id: Ecto.UUID.t() | nil}}
+  def claims_in([], _network_id), do: %{}
+
+  def claims_in(node_ids, network_id) do
+    Repo.all(
+      from(claim in subquery(live_in(network_id)),
+        where: claim.node_id in ^Enum.uniq(node_ids),
+        select: {claim.node_id, %{at: claim.claimed_at, enrollment_id: claim.enrollment_id}}
+      )
+    )
+    |> Map.new()
+  end
+
   @doc "The node as one claim has it. See `seen_in/2`."
   @spec view(Node.t(), NodeClaim.t() | nil) :: Node.t()
   def view(%Node{} = node, nil) do

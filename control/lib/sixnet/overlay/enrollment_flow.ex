@@ -381,13 +381,32 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   `user` must hold a live membership in the actor's organization —
   `Sixnet.Overlay.NodeSubject` refuses before anything is appended.
+
+  `claim_expires_in: seconds` gives the claim this enrollment makes an expiry
+  that long after it is made, whether the device joins with it or is attached
+  by it (`Sixnet.Overlay.ClaimExpiry`). Without it the claim never lapses.
   """
   @spec create_for_user(Actor.t(), Subject.t(), String.t()) ::
           {:ok, minted()}
           | {:error, :head_unavailable | :not_minting | :enrollment_gone | term()}
-  def create_for_user(%Actor{} = actor, %Subject{kind: "user", id: user_id}, machine_label)
+  @spec create_for_user(Actor.t(), Subject.t(), String.t(), keyword()) ::
+          {:ok, minted()}
+          | {:error, :head_unavailable | :not_minting | :enrollment_gone | term()}
+  def create_for_user(
+        %Actor{} = actor,
+        %Subject{kind: "user", id: user_id},
+        machine_label,
+        opts \\ []
+      )
       when is_binary(machine_label) do
-    subject = %{user_id: user_id, machine_label: machine_label}
+    subject =
+      case Keyword.get(opts, :claim_expires_in) do
+        nil ->
+          %{user_id: user_id, machine_label: machine_label}
+
+        seconds when is_integer(seconds) and seconds > 0 ->
+          %{user_id: user_id, machine_label: machine_label, claim_expires_in: seconds}
+      end
 
     with :ok <- NodeSubject.in_organization(actor, subject), do: mint_or_abandon(actor, subject)
   end
@@ -1133,7 +1152,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     actor = actor(Repo.get!(Network, enrollment.organization_id))
 
     attrs =
-      Map.merge(subject(enrollment), %{name: node_name(enrollment), enrollment_id: enrollment.id})
+      enrollment
+      |> subject()
+      |> Map.merge(%{name: node_name(enrollment), enrollment_id: enrollment.id})
+      |> claim_expiry(enrollment)
 
     with {:ok, node} <- Nodes.claim(actor, node, attrs),
          {:ok, bound, registered_event_id} <-
@@ -1559,14 +1581,24 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   defp enroll(actor, %Enrollment{} = enrollment, callback) do
     Nodes.enroll(
       actor,
-      Map.merge(subject(enrollment), %{
+      enrollment
+      |> subject()
+      |> Map.merge(%{
         name: node_name(enrollment),
         head_node_id: callback.head_node_id,
         node_key: callback.node_key,
         enrollment_id: enrollment.id
       })
+      |> claim_expiry(enrollment)
     )
   end
+
+  # The claim an enrollment makes lapses that long after it is made, if its
+  # tenant said how long (`Sixnet.Overlay.ClaimExpiry`).
+  defp claim_expiry(attrs, %Enrollment{claim_expires_in: nil}), do: attrs
+
+  defp claim_expiry(attrs, %Enrollment{claim_expires_in: seconds}) when is_integer(seconds),
+    do: Map.put(attrs, :claim_expires_at, DateTime.add(DateTime.utc_now(), seconds, :second))
 
   defp record(actor, %Enrollment{} = enrollment, node_id, callback) do
     Enrollments.register(actor, enrollment, binding(node_id, callback))

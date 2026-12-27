@@ -1,0 +1,447 @@
+{
+  "about": "Addresses a release manifest may and may not be published at. The control plane refuses to start with a CONNECTOR_MANIFEST_URL that is not accepted here, and the client refuses to fetch one. An accepted address is https://HOST[:PORT]/PATH and nothing else: lower-case https; a host name of letters, digits and inner hyphens in dot-separated labels, the last of which starts with a letter, so that no way of writing an IP address is a name; a port from 1 to 65535 with no leading zero; a path of non-empty segments, none of them . or .., made of unreserved characters, sub-delimiters, : and @, and %XX escapes. No credentials, no query string, no fragment, no address literal. signature is where the client fetches the manifest's signature: .sig appended to the path. The same file is at control/test/fixtures/connector/manifest_urls.json and client/internal/contracttest/testdata/connector/manifest_urls.json.",
+  "accepted": [
+    {
+      "url": "https://example.com/manifest.json",
+      "signature": "https://example.com/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com:443/manifest.json",
+      "signature": "https://example.com:443/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com:8443/a/b/manifest.json",
+      "signature": "https://example.com:8443/a/b/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com:1/manifest.json",
+      "signature": "https://example.com:1/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com:65535/manifest.json",
+      "signature": "https://example.com:65535/manifest.json.sig"
+    },
+    {
+      "url": "https://github.com/sho/6net/releases/download/client%2Fv0.4.0/manifest.json",
+      "signature": "https://github.com/sho/6net/releases/download/client%2Fv0.4.0/manifest.json.sig"
+    },
+    {
+      "url": "https://github.com/sho/6net/releases/download/client/v0.4.0/manifest.json",
+      "signature": "https://github.com/sho/6net/releases/download/client/v0.4.0/manifest.json.sig"
+    },
+    {
+      "url": "https://releases.example.com/6net/0.4.0-rc.1/manifest.json",
+      "signature": "https://releases.example.com/6net/0.4.0-rc.1/manifest.json.sig"
+    },
+    {
+      "url": "https://EXAMPLE.com/Manifest.JSON",
+      "signature": "https://EXAMPLE.com/Manifest.JSON.sig"
+    },
+    {
+      "url": "https://xn--bcher-kva.example/manifest.json",
+      "signature": "https://xn--bcher-kva.example/manifest.json.sig"
+    },
+    {
+      "url": "https://a-b.example.com/manifest.json",
+      "signature": "https://a-b.example.com/manifest.json.sig"
+    },
+    {
+      "url": "https://localhost/manifest.json",
+      "signature": "https://localhost/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com/manifest",
+      "signature": "https://example.com/manifest.sig"
+    },
+    {
+      "url": "https://example.com/~u/m-1_2.json",
+      "signature": "https://example.com/~u/m-1_2.json.sig"
+    },
+    {
+      "url": "https://example.com/@scope/manifest.json",
+      "signature": "https://example.com/@scope/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com/a;b/m,n=1.json",
+      "signature": "https://example.com/a;b/m,n=1.json.sig"
+    },
+    {
+      "url": "https://example.com/a:b.json",
+      "signature": "https://example.com/a:b.json.sig"
+    },
+    {
+      "url": "https://example.com/a'b(c)*!$&+.json",
+      "signature": "https://example.com/a'b(c)*!$&+.json.sig"
+    },
+    {
+      "url": "https://example.com/a%20b/manifest.json",
+      "signature": "https://example.com/a%20b/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com/%7Eu/manifest.json",
+      "signature": "https://example.com/%7Eu/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com/%7eu/manifest.json",
+      "signature": "https://example.com/%7eu/manifest.json.sig"
+    },
+    {
+      "url": "https://example.com/...",
+      "signature": "https://example.com/....sig"
+    },
+    {
+      "url": "https://example.com/.well-known/6net/manifest.json",
+      "signature": "https://example.com/.well-known/6net/manifest.json.sig"
+    },
+    {
+      "url": "https://1.example.com/manifest.json",
+      "signature": "https://1.example.com/manifest.json.sig"
+    },
+    {
+      "url": "https://3com.example/manifest.json",
+      "signature": "https://3com.example/manifest.json.sig"
+    },
+    {
+      "url": "https://example.co1/manifest.json",
+      "signature": "https://example.co1/manifest.json.sig"
+    }
+  ],
+  "rejected": [
+    {
+      "url": "",
+      "why": "empty"
+    },
+    {
+      "url": "https://example.com/manifest.json?track=stable",
+      "why": "a query string"
+    },
+    {
+      "url": "https://example.com/manifest.json?",
+      "why": "an empty query string"
+    },
+    {
+      "url": "https://example.com/manifest.json#top",
+      "why": "a fragment"
+    },
+    {
+      "url": "https://example.com/manifest.json#",
+      "why": "an empty fragment"
+    },
+    {
+      "url": "https://example.com/manifest.json?a=1#top",
+      "why": "a query string and a fragment"
+    },
+    {
+      "url": "https://user@example.com/manifest.json",
+      "why": "credentials"
+    },
+    {
+      "url": "https://user:pass@example.com/manifest.json",
+      "why": "credentials"
+    },
+    {
+      "url": "https://@example.com/manifest.json",
+      "why": "empty credentials"
+    },
+    {
+      "url": "http://example.com/manifest.json",
+      "why": "not https"
+    },
+    {
+      "url": "ftp://example.com/manifest.json",
+      "why": "not https"
+    },
+    {
+      "url": "HTTPS://example.com/manifest.json",
+      "why": "the scheme is written in lower case"
+    },
+    {
+      "url": "Https://example.com/manifest.json",
+      "why": "the scheme is written in lower case"
+    },
+    {
+      "url": "example.com/manifest.json",
+      "why": "no scheme"
+    },
+    {
+      "url": "//example.com/manifest.json",
+      "why": "no scheme"
+    },
+    {
+      "url": "/manifest.json",
+      "why": "no scheme or host"
+    },
+    {
+      "url": "https:/example.com/manifest.json",
+      "why": "no host"
+    },
+    {
+      "url": "https:example.com/manifest.json",
+      "why": "no host"
+    },
+    {
+      "url": "https:///manifest.json",
+      "why": "no host"
+    },
+    {
+      "url": "https://:443/manifest.json",
+      "why": "no host"
+    },
+    {
+      "url": "https://example.com",
+      "why": "no path"
+    },
+    {
+      "url": "https://example.com/",
+      "why": "the path names no file"
+    },
+    {
+      "url": "https://example.com/dir/",
+      "why": "the path names no file"
+    },
+    {
+      "url": "https://example.com//manifest.json",
+      "why": "an empty path segment"
+    },
+    {
+      "url": "https://example.com/a//manifest.json",
+      "why": "an empty path segment"
+    },
+    {
+      "url": "https://example.com/./manifest.json",
+      "why": "a dot segment"
+    },
+    {
+      "url": "https://example.com/../manifest.json",
+      "why": "a dot segment"
+    },
+    {
+      "url": "https://example.com/a/../manifest.json",
+      "why": "a dot segment"
+    },
+    {
+      "url": "https://example.com/manifest.json/.",
+      "why": "a dot segment"
+    },
+    {
+      "url": "https://example.com/manifest.json/..",
+      "why": "a dot segment"
+    },
+    {
+      "url": "https://example.com:0/manifest.json",
+      "why": "port 0"
+    },
+    {
+      "url": "https://example.com:65536/manifest.json",
+      "why": "a port above 65535"
+    },
+    {
+      "url": "https://example.com:99999/manifest.json",
+      "why": "a port above 65535"
+    },
+    {
+      "url": "https://example.com:100000/manifest.json",
+      "why": "a port above 65535"
+    },
+    {
+      "url": "https://example.com:99999999999999999999/manifest.json",
+      "why": "a port above 65535"
+    },
+    {
+      "url": "https://example.com:/manifest.json",
+      "why": "an empty port"
+    },
+    {
+      "url": "https://example.com:080/manifest.json",
+      "why": "a port with a leading zero"
+    },
+    {
+      "url": "https://example.com:+80/manifest.json",
+      "why": "a port that is not digits"
+    },
+    {
+      "url": "https://example.com:-1/manifest.json",
+      "why": "a port that is not digits"
+    },
+    {
+      "url": "https://example.com:80a/manifest.json",
+      "why": "a port that is not digits"
+    },
+    {
+      "url": "https://example.com:8 0/manifest.json",
+      "why": "a space"
+    },
+    {
+      "url": "https://exa mple.com/manifest.json",
+      "why": "a space"
+    },
+    {
+      "url": "https://example.com/a b/manifest.json",
+      "why": "a space"
+    },
+    {
+      "url": " https://example.com/manifest.json",
+      "why": "a space"
+    },
+    {
+      "url": "https://example.com/manifest.json ",
+      "why": "a space"
+    },
+    {
+      "url": "https://example.com/manifest.json\n",
+      "why": "a line break"
+    },
+    {
+      "url": "https://example.com/manifest.json\nhttps://example.com/other.json",
+      "why": "a line break"
+    },
+    {
+      "url": "https://example.com/mani\tfest.json",
+      "why": "a tab"
+    },
+    {
+      "url": "https://example.com/%zz/manifest.json",
+      "why": "a broken percent escape"
+    },
+    {
+      "url": "https://example.com/%2/manifest.json",
+      "why": "a broken percent escape"
+    },
+    {
+      "url": "https://example.com/manifest.json%",
+      "why": "a broken percent escape"
+    },
+    {
+      "url": "https://exam%70le.com/manifest.json",
+      "why": "a percent escape in the host"
+    },
+    {
+      "url": "https://example.com\\manifest.json",
+      "why": "a backslash"
+    },
+    {
+      "url": "https://example.com/a\\b.json",
+      "why": "a backslash"
+    },
+    {
+      "url": "https://example.com/é/manifest.json",
+      "why": "a character outside ASCII"
+    },
+    {
+      "url": "https://éxample.com/manifest.json",
+      "why": "a character outside ASCII"
+    },
+    {
+      "url": "https://example.com/a\"b.json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://example.com/a<b>.json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://example.com/a{b}.json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://example.com/a|b.json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://example.com/a^b.json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://example.com/a`b.json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://example.com/a[b].json",
+      "why": "a character no address carries unescaped"
+    },
+    {
+      "url": "https://[2001:db8::1]/manifest.json",
+      "why": "an address literal in brackets"
+    },
+    {
+      "url": "https://[2001:db8::1]:8443/manifest.json",
+      "why": "an address literal in brackets"
+    },
+    {
+      "url": "https://[fe80::1%25eth0]/manifest.json",
+      "why": "an address literal in brackets"
+    },
+    {
+      "url": "https://[::1/manifest.json",
+      "why": "an address literal in brackets"
+    },
+    {
+      "url": "https://::1/manifest.json",
+      "why": "a host that is not a name"
+    },
+    {
+      "url": "https://example..com/manifest.json",
+      "why": "an empty label in the host"
+    },
+    {
+      "url": "https://example.com./manifest.json",
+      "why": "a host ending in a dot"
+    },
+    {
+      "url": "https://.example.com/manifest.json",
+      "why": "an empty label in the host"
+    },
+    {
+      "url": "https://-example.com/manifest.json",
+      "why": "a label starting with a hyphen"
+    },
+    {
+      "url": "https://example-.com/manifest.json",
+      "why": "a label ending in a hyphen"
+    },
+    {
+      "url": "https://exa_mple.com/manifest.json",
+      "why": "an underscore in the host"
+    },
+    {
+      "url": "https://192.0.2.1:8443/manifest.json",
+      "why": "an IPv4 address"
+    },
+    {
+      "url": "https://127.0.0.1:8443/manifest.json",
+      "why": "an IPv4 address"
+    },
+    {
+      "url": "https://169.254.169.254/latest/meta-data",
+      "why": "an IPv4 address"
+    },
+    {
+      "url": "https://127.1/manifest.json",
+      "why": "an IPv4 address written short"
+    },
+    {
+      "url": "https://2130706433/manifest.json",
+      "why": "an IPv4 address written as one number"
+    },
+    {
+      "url": "https://0x7f000001/manifest.json",
+      "why": "an IPv4 address written in hexadecimal"
+    },
+    {
+      "url": "https://0x7f.0.0.1/manifest.json",
+      "why": "an IPv4 address written in hexadecimal"
+    },
+    {
+      "url": "https://017700000001/manifest.json",
+      "why": "an IPv4 address written in octal"
+    },
+    {
+      "url": "https://example.123/manifest.json",
+      "why": "a last label that starts with a digit"
+    },
+    {
+      "url": "https://example.1a/manifest.json",
+      "why": "a last label that starts with a digit"
+    }
+  ]
+}

@@ -45,7 +45,8 @@ defmodule SixnetAccountsWeb.DeviceController do
               title: "Does your terminal show this code?",
               authorization: waiting.authorization,
               code: DeviceAuth.show(waiting.authorization.user_code),
-              known_device: waiting.known_device
+              known_device: waiting.known_device,
+              joined_elsewhere: waiting.joined_elsewhere
             )
 
           # It expired, or was decided, since it was claimed a moment ago.

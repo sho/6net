@@ -102,9 +102,25 @@ defmodule Sixnet.Overlay.RenderWorker do
       is where they read it — `overlay_render_marks.outcome` says
       `awaiting_gateway` for exactly these nodes, on every pass, for as long as
       it lasts.
+
+      **What the node has lost is still taken away.** Waiting for one
+      organization's gateway must not keep a node in another it is out of: a
+      laptop two tenants have, whose claim in the first lapses while the
+      second is between gateways, would otherwise keep the first's addresses
+      for as long as the swap took. So when the World the node holds names an
+      address it has no live place for any more — the claim lapsed or was
+      released, the organization closed, the grant ended — that World is
+      written again without it (`Sixnet.Overlay.Render.without/3`): the
+      address, its name, its organization's records and every filter rule it
+      is an end of. Everything else stays as it was, the waiting
+      organization's part included, and the outcome is still
+      `awaiting_gateway`. The config is not written: it names a gateway, and
+      it is rendered whole when there is one. The same holds for a node left
+      with only places it holds through a link, which is `:ungranted`.
     * `:closed` — every live grant the node holds is in a closed
-      organization. This one may write: an empty World over the one the node
-      held, once. See "A closed organization" below.
+      organization, or in one whose tenant's claim on the node has lapsed.
+      This one may write: an empty World over the one the node held, once.
+      See "A closed organization" and "A lapsed claim" below.
     * `:unchanged` — the facts moved but the documents did not. No revision is
       written and no change seq is spent, so a head walking the cursor is not
       woken for a document identical to the one it holds.
@@ -134,6 +150,25 @@ defmodule Sixnet.Overlay.RenderWorker do
   polls meanwhile (`organization_closed`), and its config document is left as
   it was. Clearing `closed_at` and rendering again writes the full World back
   over the empty one, so the head is told by the same change stream.
+
+  ## A lapsed claim
+
+  A tenant's claim on a person's device may have an expiry
+  (`Sixnet.Overlay.ClaimExpiry`), and past it the device is out of that
+  tenant's networks in the way a closed organization's nodes are out of
+  theirs, with nothing ended. `live_places/2` leaves the device's places in
+  that tenant out, so the next of its places is its home, and `grants/5` reads
+  those places as inactive, which is what every edge, name, service and lease
+  is already left out for: in the device's own documents and in those of every
+  node that had a path to it or from it, whether a reach grant drew the path
+  or a network's policy did. A device with no other place renders `:closed`
+  and is given the empty World above. Its places in another tenant's networks
+  are untouched.
+
+  The device's config says what it holds: each of its `grants` in a network
+  whose claim has an expiry carries `expires_at`, and `lapsed` lists the
+  places a lapse has taken out. Neither key is written for a device no
+  claim on has an expiry.
 
   ## The home organization
 
@@ -169,6 +204,7 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   alias Sixnet.Overlay.CA
   alias Sixnet.Overlay.Capver
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.ComputerNodes
   alias Sixnet.Overlay.DerpMap
   alias Sixnet.Overlay.DerpRegions
@@ -319,6 +355,11 @@ defmodule Sixnet.Overlay.RenderWorker do
 
       {:skip, reason} ->
         {:skip, reason}
+
+      # It would be given no new document. What it has lost is taken out of
+      # the one it holds, which is not a document to compare.
+      {:narrow, reason, _places} ->
+        {:skip, reason}
     end
   end
 
@@ -343,6 +384,7 @@ defmodule Sixnet.Overlay.RenderWorker do
     case inputs(node, now) do
       {:ok, inputs} -> write(node, inputs)
       :closed -> withdraw(node, now)
+      {:narrow, reason, places} -> narrow(node, places, reason)
       {:skip, reason} -> {:ok, reason}
     end
   end
@@ -359,10 +401,10 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp inputs(%Node{status: :revoked}, _now), do: {:skip, :revoked}
 
   defp inputs(%Node{} = node, now) do
-    with {:ok, places} <- live_places(node.id),
+    with {:ok, places, lapsed} <- live_places(node.id, now),
          direct_places = Enum.filter(places, &is_nil(&1.link_id)),
-         true <- direct_places != [] || {:skip, :ungranted},
-         {:ok, gateways} <- gateways(direct_places) do
+         true <- direct_places != [] || {:narrow, :ungranted, places},
+         {:ok, gateways} <- gateways(direct_places, places) do
       home = hd(direct_places)
       org_ids = Enum.map(places, & &1.organization_id)
       policies = Policies.parsed_by_org(org_ids)
@@ -370,7 +412,7 @@ defmodule Sixnet.Overlay.RenderWorker do
       reach_grants = ReachGrants.active_for_node(node.id, now)
       org_egress = EgressSelection.get(home.organization_id)
       services = services(node.id, reach_grants, org_egress, gateways, policy_org_ids)
-      grants = grants(node.id, reach_grants, services, policy_org_ids)
+      grants = grants(node.id, reach_grants, services, policy_org_ids, now)
       claims = Map.new(policy_org_ids, &{&1, Policies.claims_with_handles(&1)})
 
       link_ctxs = Map.new(policy_org_ids, &{&1, OrgLinks.consumer_link_context(&1)})
@@ -386,6 +428,7 @@ defmodule Sixnet.Overlay.RenderWorker do
        %{
          now: now,
          grants: grants,
+         lapsed: lapsed,
          services: services,
          nodes: hosts(services),
          reach_grants: reach_grants,
@@ -415,21 +458,27 @@ defmodule Sixnet.Overlay.RenderWorker do
   # the organization with the lowest prefix: a second tenant that attaches the
   # device must not take over where it sends its traffic by having the older
   # network. A closed organization is no place: see "A closed organization" in
-  # the moduledoc.
+  # the moduledoc. Nor is a place in a tenant whose claim on the node has
+  # lapsed ("A lapsed claim"): those come back second, for the config to name.
   #
-  # A node whose every live grant is in a closed organization is not
-  # `:ungranted`: it HAD a place, and its World still says so. It answers
+  # A node whose every live grant is in a closed organization, or lapsed, is
+  # not `:ungranted`: it HAD a place, and its World still says so. It answers
   # `:closed`, and `withdraw/2` renders the absence.
-  defp live_places(node_id) do
-    NodeGrant
-    |> where([grant], grant.node_id == ^node_id and grant.status == :active)
-    |> preload(:organization)
-    |> Repo.all()
-    |> Enum.split_with(&is_nil(&1.organization.closed_at))
-    |> case do
+  defp live_places(node_id, now) do
+    {open, closed} =
+      NodeGrant
+      |> where([grant], grant.node_id == ^node_id and grant.status == :active)
+      |> preload(:organization)
+      |> Repo.all()
+      |> Enum.split_with(&is_nil(&1.organization.closed_at))
+
+    {places, lapsed} =
+      open |> ClaimExpiry.view(now) |> Enum.split_with(&(&1.status == :active))
+
+    case {places, lapsed ++ closed} do
       {[], []} -> {:skip, :ungranted}
       {[], [_ | _]} -> :closed
-      {places, _closed} -> {:ok, home_first(places, node_id)}
+      {places, _out} -> {:ok, home_first(places, node_id), lapsed}
     end
   end
 
@@ -445,13 +494,14 @@ defmodule Sixnet.Overlay.RenderWorker do
     end)
   end
 
-  # One gateway per organization the node is live in, or nothing to render.
-  defp gateways(places) do
+  # One gateway per organization the node is live in, or nothing to render:
+  # only what the node has lost is taken out of the World it holds.
+  defp gateways(direct_places, places) do
     gateways =
-      Map.new(places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
+      Map.new(direct_places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
 
     if Enum.any?(gateways, fn {_org_id, service} -> is_nil(service) end) do
-      {:skip, :awaiting_gateway}
+      {:narrow, :awaiting_gateway, places}
     else
       {:ok, gateways}
     end
@@ -490,8 +540,10 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   # Every grant held by every node either document names — this one, the
   # grantee of every path, the host of every service above, and every active
-  # grant in any organization that holds a JSON access policy.
-  defp grants(node_id, reach_grants, services, policy_org_ids) do
+  # grant in any organization that holds a JSON access policy. A place whose
+  # claim has lapsed is read as inactive, which is what the renderer and the
+  # policy compiler leave an end of a path out for.
+  defp grants(node_id, reach_grants, services, policy_org_ids, now) do
     node_ids =
       [node_id | Enum.map(reach_grants, & &1.grantee_node_id) ++ Enum.map(services, & &1.node_id)]
 
@@ -504,11 +556,13 @@ defmodule Sixnet.Overlay.RenderWorker do
     |> join(:inner, [grant], org in assoc(grant, :organization), on: is_nil(org.closed_at))
     |> preload(:organization)
     |> Repo.all()
+    |> ClaimExpiry.view(now)
   end
 
   # ── The withdrawal ────────────────────────────────────────────────────────
   #
-  # A node placed only in closed organizations: the World it holds names
+  # A node placed only in closed organizations, or in ones whose claim on it
+  # has lapsed: the World it holds names
   # peers, addresses and paths the network no longer carries, so it is
   # replaced by one carrying nothing of any organization — the empty inputs a
   # render with no place is handed. It goes through `put_world/4` like any
@@ -539,6 +593,28 @@ defmodule Sixnet.Overlay.RenderWorker do
         else
           {:ok, :closed}
         end
+    end
+  end
+
+  # ── What cannot be rendered, less what was lost ───────────────────────────
+  #
+  # `places` are the node's live ones. The World it holds is written again
+  # without any address that is not among them, and is otherwise left as it
+  # is: see `:awaiting_gateway` in the moduledoc. A node that has lost nothing
+  # writes nothing, as before.
+  defp narrow(%Node{} = node, places, reason) do
+    kept = Enum.map(places, &Render.address/1)
+
+    with %{rendered: %{"addresses" => held_addresses} = held} = latest <-
+           Store.latest_world(node.id),
+         [_ | _] = gone <- held_addresses -- kept do
+      world = held |> Render.without(gone, kept) |> Map.put("revision", next_revision(latest))
+
+      with {:ok, {_revision, _change}} <-
+             Store.put_world(Repo, node.id, world["renderer_version"], world),
+           do: {:ok, {reason, true}}
+    else
+      _nothing_lost -> {:ok, reason}
     end
   end
 
@@ -633,12 +709,21 @@ defmodule Sixnet.Overlay.RenderWorker do
         capver_floor: Capver.floor(),
         origin: origin,
         origins: origins,
+        claim_expiries: claim_expiries(node, inputs.now),
+        lapsed: inputs.lapsed,
         now: inputs.now,
         nodes: inputs.nodes,
         gateway: inputs.gateway,
         update: NodeUpdate.release()
       }
     )
+  end
+
+  # When each tenant's claim on the node lapses or lapsed, for those that say.
+  defp claim_expiries(%Node{id: node_id}, now) do
+    for {claim, _lapsed?} <- ClaimExpiry.of_node(node_id, now),
+        into: %{},
+        do: {claim.tenant_id, claim.expires_at}
   end
 
   # Where the node's owners sign in: the enrolling tenant's address for the
@@ -722,11 +807,15 @@ defmodule Sixnet.Overlay.RenderWorker do
   # What the render came to, from what it wrote. The mark records it inside the
   # transaction and the telemetry event reports it outside, and they are the
   # same answer because they are the same function.
-  defp outcome({:closed, _world}), do: :closed
+  # The outcomes that may write a World and never a config: one taken away
+  # whole, or less what the node lost.
+  @withdrawals [:closed, :awaiting_gateway, :ungranted]
+
+  defp outcome({reason, _world}) when reason in @withdrawals, do: reason
   defp outcome({world, config}), do: if(world or config, do: :rendered, else: :unchanged)
   defp outcome(reason) when is_atom(reason), do: reason
 
-  defp report({:ok, {:closed, world} = written}) do
+  defp report({:ok, {reason, world} = written}) when reason in @withdrawals do
     {%{world_revisions: count(world), config_revisions: 0}, outcome(written)}
   end
 

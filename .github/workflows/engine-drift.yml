@@ -1,0 +1,29 @@
+name: engine-drift
+
+# Monthly: how far is the client's engine behind upstream Tailscale?
+#
+# client/go.mod pins the engine (genscale, a fork of tailscale/tailscale) to
+# one upstream tag. Nothing else says when upstream has moved on, and the
+# longer the gap the harder the carry. This keeps one issue, "Engine is N
+# releases behind upstream", open while the pin is behind upstream's newest
+# stable tag and closes it when they match. See .github/scripts/engine-drift.sh.
+
+on:
+  schedule:
+    - cron: '23 4 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the pin with upstream and keep the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: .github/scripts/engine-drift.sh

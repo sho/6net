@@ -77,7 +77,7 @@
     </li>
 <% end %>
   </ul>
-  <p class="section-note">Removing a device takes it out of every organisation at once. Only you can remove your devices.</p>
+  <p class="section-note">Removing a device takes it out of every organisation here at once. A machine that is also on 6net through another service stays there. Only you can remove your devices.</p>
 <% end %>
 </section>
 

@@ -21,8 +21,8 @@ defmodule Sixnet.Overlay.CARotationMigrationTest do
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.RenderWorker
 
-  @file_name "20261228000100_rotate_overlay_ca_roots.exs"
-  @version 20_261_228_000_100
+  @file_name "20261228000200_rotate_overlay_ca_roots.exs"
+  @version 20_261_228_000_200
 
   setup_all do
     path = Application.app_dir(:sixnet, "priv/repo/migrations/#{@file_name}")

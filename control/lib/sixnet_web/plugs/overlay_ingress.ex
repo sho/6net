@@ -49,6 +49,10 @@ defmodule SixnetWeb.Plugs.OverlayIngress do
   exits on any 403, and treats a 401 whose code it does not know as
   retryable, with backoff.
 
+  A device whose claim has lapsed is a 401 `claim_expired` for the same
+  reason: nothing was ended, and the same device is admitted again once the
+  claim is renewed. A Connector that does not know the word retries it.
+
   Every refusal is JSON with one key, because the caller is a program: a node
   cannot be shown a page, and the body is the only place to say what to do
   next.
