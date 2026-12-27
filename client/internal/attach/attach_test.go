@@ -286,6 +286,13 @@ func daemon(t *testing.T, store *state.Store, c *control) (tick chan<- time.Time
 	done := make(chan struct{})
 	go func() { defer close(done); watcher.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
+	// It has started once it looks: what it does as it starts, to a handoff
+	// that was waiting, is over and written down by then.
+	select {
+	case ticks <- time.Now():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon never looked")
+	}
 	return ticks, out
 }
 
@@ -582,8 +589,8 @@ func TestDaemon_TheHandoffHasADeadlineAndNoKey(t *testing.T) {
 	}()
 
 	const wait = 300 * time.Millisecond
-	started := time.Now()
-	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: wait}, Deps{Poll: 10 * time.Millisecond})
+	started, brought := time.Now(), enrollment()
+	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: brought, Via: state.ViaEnrollment, Wait: wait}, Deps{Poll: 10 * time.Millisecond})
 	if !errors.Is(err, ErrUnsettled) {
 		t.Fatalf("run = %v, want %v", err, ErrUnsettled)
 	}
@@ -592,7 +599,7 @@ func TestDaemon_TheHandoffHasADeadlineAndNoKey(t *testing.T) {
 	if bytes.Contains(got.raw, []byte(preauth)) || bytes.Contains(got.raw, []byte("fd06:6e7:0:2::1")) {
 		t.Fatal("the handoff holds the pre-auth key or the gateway's address, which an attach does not use")
 	}
-	want := enrollment().ForAttach()
+	want := brought.ForAttach()
 	if got.request.Enrollment != want || got.request.Enrollment.Nonce != nonce {
 		t.Fatalf("the handoff's enrolment = %+v, want %+v", got.request.Enrollment, want)
 	}
