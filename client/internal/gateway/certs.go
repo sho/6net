@@ -31,15 +31,16 @@ const (
 	// checkEvery is how often Run asks whether the certificate in hand is
 	// still the right one.
 	//
-	// Short, because one of the two questions it asks is short-lived: an
-	// organization added after boot is an address this gateway starts
-	// answering on within a second (listen.go's reconcile), and until the leaf
-	// names that address every node in that organization fails the handshake.
-	// The other question — is it time to renew — would be happy with a day.
+	// As short as listen.go's reconcileEvery, because one of the two questions
+	// it asks is the same question: an organization added after boot is an
+	// address this gateway starts answering on within a second, and until the
+	// leaf names that address every node in that organization fails the
+	// handshake. The other question — is it time to renew — would be happy
+	// with a day.
 	//
 	// Asking is free: it reads the local netmap and compares two small lists.
-	// Acting is not, which is what the two waits below are for.
-	checkEvery = 5 * time.Second
+	// Acting is not, which is what the waits below are for.
+	checkEvery = time.Second
 
 	// renewRetry is the wait after a fetch that did not work.
 	//
@@ -49,11 +50,34 @@ const (
 	// happening and says why it failed each time.
 	renewRetry = 5 * time.Minute
 
-	// renewFloor is the shortest gap between two fetches that worked, and it
-	// is what stops a flapping netmap — or a leaf that arrives already past
-	// its own renewal point — from spinning against the issuing endpoint at
-	// checkEvery.
+	// renewFloor is the shortest gap between two renewals that worked, and it
+	// is what stops a leaf that arrives already past its own renewal point
+	// from spinning against the issuing endpoint at checkEvery.
 	renewFloor = time.Minute
+
+	// addressBurst is how many fetches may follow one another without waiting
+	// when the reason is an address the leaf does not name.
+	//
+	// An organization made a few seconds after another is ordinary — a person
+	// signing up, a device added to a second organization — and a floor of a
+	// minute between any two fetches made every node of the second one fail
+	// its handshake for the rest of that minute. So a new address is fetched
+	// for at the next check, out of an allowance of addressBurst fetches that
+	// is given back one every renewFloor.
+	//
+	// That keeps what the floor was for. A netmap flapping an address in and
+	// out, or organizations made faster than this, cost addressBurst fetches
+	// and then one a minute: the same rate as before, with the first few let
+	// through at once. And an address that arrives with the allowance spent
+	// waits a minute at most, which is what every one of them used to wait.
+	addressBurst = 4
+)
+
+// The reasons Run fetches, as they are logged.
+const (
+	dueNone    = "there is none"
+	dueAddress = "an address it does not name"
+	dueRenewal = "renewal"
 )
 
 // RefusedError is the app declining to issue.
@@ -157,13 +181,15 @@ type Certs struct {
 	// never given the bearer, the key or the certificate to print.
 	Log func(string, ...any)
 
-	// CheckEvery, RenewFloor and RenewRetry are the three waits in Run.
-	// Exported for the tests, which would otherwise spend minutes per case
-	// proving the loop turns — the same reason config.Client.MinPoll is
-	// exported.
-	CheckEvery time.Duration
-	RenewFloor time.Duration
-	RenewRetry time.Duration
+	// CheckEvery, RenewFloor and RenewRetry are the three waits in Run, and
+	// AddressBurst is how many fetches for a new address it lets through
+	// before the floor applies to them too. Exported for the tests, which
+	// would otherwise spend minutes per case proving the loop turns — the
+	// same reason config.Client.MinPoll is exported.
+	CheckEvery   time.Duration
+	RenewFloor   time.Duration
+	RenewRetry   time.Duration
+	AddressBurst int
 
 	upstream *url.URL
 	secret   []byte
@@ -183,14 +209,15 @@ func NewCerts(upstream *url.URL, secret []byte, httpClient *http.Client, log fun
 	}
 
 	return &Certs{
-		Now:        time.Now,
-		Log:        log,
-		CheckEvery: checkEvery,
-		RenewFloor: renewFloor,
-		RenewRetry: renewRetry,
-		upstream:   upstream,
-		secret:     secret,
-		http:       httpClient,
+		Now:          time.Now,
+		Log:          log,
+		CheckEvery:   checkEvery,
+		RenewFloor:   renewFloor,
+		RenewRetry:   renewRetry,
+		AddressBurst: addressBurst,
+		upstream:     upstream,
+		secret:       secret,
+		http:         httpClient,
 	}
 }
 
@@ -260,25 +287,41 @@ func (c *Certs) Fetch(ctx context.Context, addresses []netip.Addr) (*Leaf, error
 //     would be an organization enrolled and unreachable.
 //
 // addresses is therefore read every checkEvery rather than at each fetch, and
-// what it answers is compared against the SANs actually in hand. The two waits
-// keep that from becoming a hammer: nothing is fetched within RenewFloor of a
-// fetch that worked, or within RenewRetry of one that did not, so a netmap
-// flapping an address in and out costs one request a minute rather than one
-// per flap.
+// what it answers is compared against the SANs actually in hand. An address
+// the leaf does not name is fetched for at that check, not at the next
+// minute.
+//
+// The waits keep that from becoming a hammer. Nothing is fetched within
+// RenewRetry of a fetch that did not work. A renewal waits RenewFloor after a
+// fetch that worked. And a new address is fetched for at once only out of an
+// allowance of AddressBurst fetches, given back one every RenewFloor, so a
+// netmap flapping an address in and out costs a few requests and then one a
+// minute, rather than one per flap.
 //
 // It expects a leaf to have been fetched already: `connector gateway` fetches
 // once at boot and treats a refusal there as fatal, because a gateway with no
 // certificate serves nobody and saying so is more use than retrying quietly.
 func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]netip.Addr, error)) error {
-	// The earliest the next fetch may happen. Zero is "now".
-	var next time.Time
+	var (
+		// Nothing is fetched before retry: it is set by a fetch that failed.
+		retry time.Time
+		// No renewal before renew: it is set by a fetch that worked.
+		renew time.Time
+		// When the allowance for new addresses will be whole again. Each
+		// fetch that works moves it RenewFloor later, and a new address is
+		// fetched for while it is less than AddressBurst floors away.
+		whole time.Time
+		// Whether the wait for a new address has been said, so that it is
+		// said once and not at every check.
+		waiting bool
+	)
 
 	for {
 		if err := sleep(ctx, c.CheckEvery); err != nil {
 			return err
 		}
 
-		if c.Now().Before(next) {
+		if c.Now().Before(retry) {
 			continue
 		}
 
@@ -289,12 +332,24 @@ func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]neti
 			}
 
 			c.logf("gateway: reading this node's addresses: %v; trying again in %s", err, c.RenewRetry)
-			next = c.Now().Add(c.RenewRetry)
+			retry = c.Now().Add(c.RenewRetry)
 			continue
 		}
 
 		why := c.due(held)
-		if why == "" {
+		switch {
+		case why == "":
+			continue
+		case why == dueAddress:
+			if until := whole.Add(-time.Duration(c.burst()-1) * c.RenewFloor); c.Now().Before(until) {
+				if !waiting {
+					c.logf("gateway: the certificate does not name an address this node holds, and the %d it fetches without waiting are spent; fetching the next at %s",
+						c.burst(), until.Format(time.RFC3339))
+					waiting = true
+				}
+				continue
+			}
+		case c.Now().Before(renew):
 			continue
 		}
 
@@ -305,29 +360,45 @@ func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]neti
 			}
 
 			c.logf("gateway: fetching a certificate (%s): %v; trying again in %s", why, err, c.RenewRetry)
-			next = c.Now().Add(c.RenewRetry)
+			retry = c.Now().Add(c.RenewRetry)
 			continue
 		}
 
 		c.logf("gateway: certificate issued (%s), good until %s", why, leaf.NotAfter.Format(time.RFC3339))
-		next = c.Now().Add(c.RenewFloor)
+		waiting = false
+		renew = c.Now().Add(c.RenewFloor)
+		if whole.Before(c.Now()) {
+			whole = c.Now()
+		}
+		whole = whole.Add(c.RenewFloor)
 	}
+}
+
+// burst is AddressBurst, and one where it was left unset: a new address is
+// always worth one fetch.
+func (c *Certs) burst() int {
+	return max(c.AddressBurst, 1)
 }
 
 // due says why the gateway wants another certificate, or "" if it does not.
 //
 // The reason is a constant from this file and it goes in the log line, so a
-// fetch at an unexpected moment says which of the two questions asked for it.
+// fetch at an unexpected moment says which of the questions asked for it.
+//
+// An address the leaf does not name is asked about before renewal, because it
+// is the one somebody is waiting on: a leaf that is both due and short of an
+// address is fetched for under the address's rule, not held back by the
+// renewal's.
 func (c *Certs) due(held []netip.Addr) string {
 	leaf := c.Current()
 
 	switch {
 	case leaf == nil:
-		return "there is none"
-	case !c.Now().Before(leaf.renewAt()):
-		return "renewal"
+		return dueNone
 	case !leaf.covers(held):
-		return "an address it does not name"
+		return dueAddress
+	case !c.Now().Before(leaf.renewAt()):
+		return dueRenewal
 	default:
 		return ""
 	}
