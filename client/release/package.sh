@@ -93,7 +93,10 @@ for platform in $PLATFORMS; do
   if [ "$os" = linux ]; then
     # Debian keeps every licence in one file named copyright.
     { cat "$dir/LICENSE"; printf '\n'; cat "$dir/$NOTICES"; } >"$dir/copyright"
-    TZ=UTC touch -t "$stamp" "$dir/copyright"
+    # Who installed the binary and where, for `6net update` to read.
+    printf 'deb /usr/bin/6net\n' >"$dir/installed-by.deb"
+    printf 'rpm /usr/bin/6net\n' >"$dir/installed-by.rpm"
+    TZ=UTC touch -t "$stamp" "$dir/copyright" "$dir/installed-by.deb" "$dir/installed-by.rpm"
     sed -e "s/@ARCH@/$arch/" -e "s/@VERSION@/$VERSION/" release/nfpm.yaml >"$stage/nfpm_$arch.yaml"
     for packager in deb rpm; do
       (cd "$dir" && "$NFPM" package --config "$stage/nfpm_$arch.yaml" --packager "$packager" \

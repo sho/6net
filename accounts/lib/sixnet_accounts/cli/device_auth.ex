@@ -41,6 +41,7 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   alias SixnetAccounts.Accounts.Session
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Cli.DeviceAuthorization
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.RateLimit
@@ -507,12 +508,21 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   end
 
   defp redeem(row) do
-    Repo.transact(fn ->
-      with {:ok, account} <- active(row.account_id, row.node_id),
-           {:ok, authorization} <- consume(row.id) do
-        Tokens.issue(account, authorization)
-      end
-    end)
+    result =
+      Repo.transact(fn ->
+        with {:ok, account} <- active(row.account_id, row.node_id),
+             {:ok, authorization} <- consume(row.id) do
+          Tokens.issue(account, authorization)
+        end
+      end)
+
+    # The login renewed its device's sign-in. The control API is told now,
+    # and by the minute's worker if it does not answer.
+    with {:ok, _token} <- result, node_id when is_binary(node_id) <- row.node_id do
+      DeviceExpiry.deliver(node_id)
+    end
+
+    result
   end
 
   defp active(account_id, node_id) do

@@ -377,7 +377,23 @@ func TestCLIOrgsAndDevices(t *testing.T) {
 						"addresses":     []map[string]string{{"org_id": "o1", "slug": "ada-m3x8p", "name": "Ada", "address": "fd06:6e7:0:3::3"}},
 					},
 					{
-						"node_id":         "n3",
+						"node_id":            "n3",
+						"name":               "tablet",
+						"first_seen_at":      "2026-06-01T09:00:00Z",
+						"sign_in_expires_at": "2027-06-15T09:00:00Z",
+						"expired":            false,
+						"addresses":          []map[string]string{},
+					},
+					{
+						"node_id":            "n4",
+						"name":               "old-laptop",
+						"first_seen_at":      "2026-01-01T09:00:00Z",
+						"sign_in_expires_at": "2026-12-01T09:00:00Z",
+						"expired":            true,
+						"addresses":          []map[string]string{},
+					},
+					{
+						"node_id":         "n5",
 						"name":            "phone",
 						"this_device":     false,
 						"first_seen_at":   "2026-12-16T10:00:00Z",
@@ -412,7 +428,12 @@ func TestCLIOrgsAndDevices(t *testing.T) {
 	if code := runWithDeps(t.Context(), []string{"devices", "--state-dir", stateDir}, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{}); code != 0 {
 		t.Fatalf("devices failed %d: %s", code, stderr.String())
 	}
-	for _, want := range []string{"laptop", "[this device]", "2026-12-17T12:00:00Z", "fd06:6e7:0:3::2", "acme-k7q2x:22 (ssh)", "server", "[removing]", "phone", "[needs attention: 6net could not remove it]"} {
+	for _, want := range []string{"laptop", "[this device]", "2026-12-17T12:00:00Z", "fd06:6e7:0:3::2", "acme-k7q2x:22 (ssh)", "server", "[removing]",
+		"signed in until: 2027-06-15T09:00:00Z",
+		"old-laptop  n4  [sign-in expired]",
+		"sign-in expired: 2026-12-01T09:00:00Z; run `6net login` on it to sign in again",
+		"phone", "[needs attention: 6net could not remove it]",
+	} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("devices output missing %q:\n%s", want, out.String())
 		}

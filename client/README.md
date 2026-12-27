@@ -171,22 +171,23 @@ from the same signed bytes.
 ## Updates
 
 The client never updates itself unasked. The control plane tells each node
-which release is newest and which is the oldest it supports, and the client
-says so:
+which release is newest and which is the oldest it supports, the client says
+so, and a person runs `6net update`:
 
 ```
 $ 6net status
 ...
 update
   0.4.0 is available and this is 0.3.4
-  this build cannot verify updates: install 0.4.0 the way this one was installed
+  install it with: sudo 6net update
 ```
 
 | | |
 |---|---|
-| `6net status` | Ends with an `update` block when the control plane advertises a newer release, and says nothing when it does not. `--json` carries the control plane's block as `update`. |
+| `6net status` | Ends with an `update` block when the control plane advertises a newer release, and says nothing when it does not. `--json` carries the control plane's block as `update`. It also says when an update changed the binary and was never confirmed. |
 | `6net update --check` | Fetches the release's `manifest.json` and `manifest.json.sig` from the address the control plane gave, and reports the manifest's version only if a release key signed it. It installs nothing. |
-| `SIXNET_UPDATE=off` | Silences the notice and the check. |
+| `sudo 6net update` | Installs that release, restarts the service onto it, and puts the old binary back if the daemon does not come up and stay up. `--pre` takes a pre-release too. |
+| `SIXNET_UPDATE=off` | Silences the notice and the check. It does not stop `6net update`. |
 | "update required" | The control plane supports only newer versions than this one. `status` says so, whatever `SIXNET_UPDATE` is, and the daemon logs it when it learns so. The daemon keeps running. |
 
 A release is trusted because its manifest is signed by a key compiled into
@@ -195,7 +196,8 @@ because the control plane named it, and not because of where it was
 downloaded from. **No release key exists yet, so that list is empty.** A
 build with an empty list reports what the control plane says, marked
 `unverified`, fetches nothing, and `6net update` answers
-`this build cannot verify updates`.
+`this build cannot verify updates`. Its `6net status` says the same in place
+of the `sudo 6net update` line above.
 
 The control plane is believed about which release is newest and where its
 manifest is, and about nothing else. A version it names that is not a
@@ -211,9 +213,11 @@ archive it names are at `https://HOST[:PORT]/PATH`, where `HOST` is a name
 and never an IP address in any spelling. A redirect is followed only to
 another `https` host name, at most five times. Whatever the name resolves
 to, the client connects only to a public address: not to loopback, a
-link-local, private, unique-local or carrier-shared address, nor to one of
-those through NAT64. It uses no proxy, because a proxy would make that
-connection in its place.
+link-local, site-local, private, unique-local or carrier-shared address, not
+to the ranges set aside for protocols, benchmarks and documentation, and not
+to an IPv6 address that carries one of those as an IPv4 address inside it
+(NAT64, IPv4-compatible, IPv4-translated, 6to4, Teredo). It uses no proxy,
+because a proxy would make that connection in its place.
 
 The manifest's address is `https://HOST[:PORT]/PATH` and nothing else: no
 credentials, no query string, no fragment, a host name and not an address, a
@@ -227,7 +231,133 @@ read, `manifest_urls.json` and `versions.json`, kept as the same bytes in
 `internal/contracttest/testdata/connector` and
 `../control/test/fixtures/connector`.
 
-Installing an update with `6net update` is not in this version.
+`6net update` replaces the binary it is run from, in this order:
+
+1. It refuses unless it is root. Without a service installed, the binary's
+   owner may also run it. Root replaces only a binary `6net install` would
+   run as root: a regular file that root owns and nobody else can write, in
+   directories of which the same is true all the way up. Two updates of one
+   binary cannot run at once: the lock is `.6net-update.lock` beside the
+   binary, a file of mode 0600 that only the updating account can open, so
+   no other account can hold it. It is left there.
+2. An update that an earlier run began and never confirmed is finished or
+   taken back first (see below).
+3. It fetches the manifest, its signature and the platform's tarball, and
+   checks the signature, then the tarball's checksum, then the binary's.
+4. It checks that the binary is an executable for this OS and architecture,
+   and runs its `version` to see that it starts and is the release named.
+   It does so while the file is still the updating account's alone, mode
+   0700; only afterwards is it given the old binary's owner and mode. Until
+   here nothing on the machine has changed but the lock file.
+5. It keeps the running binary beside it as `6net.previous`, writes
+   `6net.updating`, the record of what it is about to do, and has both on
+   the disk before it renames the new binary into place.
+6. It restarts the service, with two minutes for the restart itself, and
+   then waits up to two minutes for the daemon to show that it runs the new
+   version and stays up: its status naming that version, and a second one at
+   least 20 seconds later, which is the daemon's next heartbeat, while the
+   supervisor says the same process has been running throughout. The 20
+   seconds are counted on the updater's own clock as well as by the times
+   in the file. A daemon that writes one status and crashes, however often
+   it is started again, does not pass.
+7. If that does not happen, or the command is interrupted, it puts
+   `6net.previous` back, restarts the service onto it, and watches the old
+   daemon the same way. It then says which of these is true, and exits 1:
+
+   | It says | The machine is |
+   |---|---|
+   | `... is back at PATH and the service is running it again` | on the old version, which was seen to stay up |
+   | `... but RECOVERY IS NOT CONFIRMED` | on the old binary, restarted, with a daemon that has not shown it is up |
+   | `... so THE DAEMON IS NOT RUNNING` | on the old binary, and the service would not restart |
+   | `... putting X back failed` | still on the new binary, with the command that restores the old one |
+
+It never installs an older release or the one already running, and it takes a
+pre-release only with `--pre`. With no service installed it stops after step
+5. A service that is stopped, failed or not loaded is left that way: the
+binary is replaced and nothing is started. The restart is `systemctl restart`
+or `launchctl kickstart -k` and nothing more, so a unit that was not enabled
+at boot is still not enabled. Run over the overlay itself, the restart ends
+the session; the update carries on to its end or its rollback without it.
+
+If the machine goes down between the swap and the confirmation, the new
+binary is in place, `6net.previous` and `6net.updating` are beside it, and
+nothing has decided whether the daemon works. Nothing decides it on its own
+at boot either: that would take a unit that runs at boot, which this version
+does not install. What there is instead:
+
+```
+$ 6net status
+...
+update not confirmed
+  this is 0.4.0, put here at 2026-12-28 03:04 UTC by an update from 0.3.4 that has not seen the daemon come up on it
+  unless that update is still running, finish it or put 0.3.4 back with: sudo 6net update
+```
+
+`sudo 6net update` then watches the daemon as step 6 does and either confirms
+the update or takes it back as step 7 does, before it looks for a release.
+If the daemon running is still the one the update found, because the update
+went before it restarted anything, it restarts the service once first. It
+reads `6net.updating` and runs `6net.previous` only if each is a regular file
+that the binary's owner owns and nobody else can write.
+If the service is not running there is nothing to watch: it says so, changes
+nothing, and names the command that starts the service, after which it can
+be run again. If the new binary does not run at all, restore the old one by
+hand:
+
+```
+sudo mv /usr/local/bin/6net.previous /usr/local/bin/6net && sudo systemctl restart 6net-connector
+```
+
+A client something else installed is that thing's to replace. `6net update`
+then changes nothing, and it and `6net status` name what to do instead:
+
+| Installed by | How `6net update` knows | What it says to run |
+|---|---|---|
+| `.deb` | `/usr/lib/6net/installed-by`, which the package ships; failing that, `dpkg-query --search` on the binary's path | `sudo dpkg -i 6net_<version>_linux_<arch>.deb`, then restart the service |
+| `.rpm` | the same file; failing that, `rpm --query --file` on the binary's path | `sudo rpm -U 6net_<version>_linux_<arch>.rpm`, then restart the service |
+| Container image | the same file, in the image | pull `ghcr.io/sho/6net:<version>` and recreate the container |
+| Homebrew | the binary is under Homebrew's `Cellar` | `brew upgrade sixnet` |
+
+The file names the one path it speaks for. A copy that `6net install
+--place-binary` made elsewhere is not the package's: `6net update` run from
+that copy replaces it, and leaves the package's own file alone. A file that
+is there and cannot be read, or does not say what it should, and a package
+manager that cannot answer, both mean the client may be a package's:
+`6net update` then refuses rather than guess.
+
+On macOS the service is a launchd daemon run from a root-owned binary, and
+the restart is the `launchctl kickstart -k` that `6net install` already uses
+after it places a binary. launchd can refuse to start a job whose binary was
+replaced; the update notices and loads the job afresh before it gives up.
+
+Everything the updater runs, it runs by an absolute path in `/usr/bin`,
+`/bin`, `/usr/sbin` or `/sbin`: `systemctl`, `launchctl`, `dpkg-query` and
+`rpm`. `PATH` is not consulted. `6net install` and `6net uninstall` still
+find `systemctl` and `launchctl` through `PATH`, as they did before.
+
+**Known limit.** Root's `6net update` takes two things from `status.json` in
+the state directory: where the manifest is, and whether the daemon came up.
+Whoever can write that file has a say in both. The daemon `6net install` sets
+up runs as root, so that is root. Where the state directory belongs to a
+service account instead, as it does under the unit this client renders for a
+daemon without an interface (`User=6net`), that account has that say. The
+first is bounded by the signature: an address that account chooses still has
+to be a public host name serving a manifest a release key signed. The second
+is not bounded: that account can write a status that says the new version is
+healthy, or one that says it is not, and so have an update kept or rolled
+back. It cannot make root install or run anything but a signed release.
+
+The tests in `internal/selfupdate` update, crash-loop and roll back a
+stand-in daemon under a stand-in supervisor that starts it again when it
+dies. The command has also been run as root under a real systemd
+(AlmaLinux 9 in a local container), with the daemon alone replaced by one
+that only writes its status and the release key by one made for the run: a
+release that crashes after its first status was rolled back and the old
+daemon seen to stay up; a good release was installed; a unit that was not
+enabled stayed that way and a stopped one stayed stopped; an update killed
+after the swap was reported by `6net status` and taken back by the next
+`6net update`. A successful update of a daemon that joins a network has not
+been run under systemd, and nothing has been run against a real launchd.
 
 The Go library (`sixnet`) has no updater and does not import one, which a
 test holds it to. A product that embeds the client updates its own binary.
@@ -321,7 +451,11 @@ the variable that lets the job run.
    below. Limit its deployment tags to `client/v*` and require a reviewer, so
    that only a release tag, approved by a person, can reach the key. The
    reviewer should not be the person who pushed the tag: turn on "Prevent
-   self-review".
+   self-review". Before approving, the reviewer confirms that the tag's
+   commit is on `main` (`git branch -r --contains <tag>` names
+   `origin/main`). A tag can point at any commit, and the workflow that runs
+   is the one in that commit, so a tag on a commit that was never merged can
+   carry an edited workflow to the key.
 5. Add the contents of `release-key.pem` to that environment as the secret
    `CLIENT_MANIFEST_SIGNING_KEY`. Not as a repository secret: an environment
    secret is readable by the one job bound to the environment.
@@ -380,9 +514,10 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   under the state directory, enrolls the device in memory without writing
   `enrollment.json` to disk, and binds the token to the resulting node. If the
   device is already joined (`node.json` exists) and is one of the account's
-  devices, `6net login` rebinds without re-enrolling. If it is joined and is not
-  one of the account's, because an organization enrolled it, `6net login` adds
-  it to the account as the device it is: see
+  devices, `6net login` rebinds without re-enrolling, and renews the device's
+  sign-in (see [below](#when-a-devices-sign-in-expires)). If it is joined and is
+  not one of the account's, because an organization enrolled it, `6net login`
+  adds it to the account as the device it is: see
   [One device, more than one organization](#one-device-more-than-one-organization).
 - `6net accept` never takes an invite link or token as a CLI argument. Paste the
   link or token when prompted, or pipe it on stdin.
@@ -607,6 +742,40 @@ waited out.
 `6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
 The identity is kept. Run `sudo 6net leave` to remove it, then join again with
 a new enrollment.
+
+### When a device's sign-in expires
+
+A device that joined with `6net login` stays signed in for a period the
+accounts service sets (180 days), counted from its last `6net login`. When
+that passes the device is out of its organizations, and nothing is removed:
+the daemon keeps running, and the device keeps its identity, names and
+addresses. `6net login` on the device brings it back as it was.
+
+- Account commands (`6net devices`, `6net share` and the rest) are refused
+  with `401 device_expired`, and say to sign in again with `6net login`.
+  `6net login` itself needs no saved token.
+- `6net logout` still works: the accounts service lets a lapsed device's token
+  remove that device and end itself, so the credentials can always be taken
+  off the machine.
+- The config channel answers `401 claim_expired` from that organization. The
+  daemon waits it out, and asks another organization's gateway if the device
+  is in one.
+- A daemon started again while the device is in no organization stops with
+  ``this device's sign-in to <organization> has expired … Run `6net login` on
+  it to sign in again``. It exits as for any failure a restart may cure, so
+  a supervisor brings it back once somebody has signed in.
+- `6net status` lists each organization by name under `sign-in expired`, and
+  before that shows `signed in until …` beside each. A service or relay of an
+  organization in that list reads `sign-in expired` in place of the state the
+  last document gave it. Signing in renews the organizations of the account
+  that signs in, and no other's. `status.json` carries
+  `sign_in_expires_at` on an organization and a `sign_in_expired` list, as the
+  last config document gave them; `6net status --json` adds the organizations
+  whose time has passed on this machine's clock.
+- `6net devices` shows when each device's sign-in lapses, or that it has.
+
+A device joined with `6net join`, a server's or a gateway's, has no sign-in
+and none of this applies to it.
 
 ### When 6net replaces its gateway's root
 

@@ -91,6 +91,22 @@ Settings for the pieces it talks to:
 | `NODE_RELEASE_DIR` | A directory of built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. Their checksums are added to what nodes are told only when `VERSION` there is `CONNECTOR_LATEST_VERSION` |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
 
+### The client release settings, at the deploy that first has them
+
+The newest client release used to be read from the `VERSION` file in
+`NODE_RELEASE_DIR`. It is now only what `CONNECTOR_LATEST_VERSION` says, and
+the file is not read for it. So at the first deploy of a build with these
+settings:
+
+- A deployment that sets `CONNECTOR_MIN_VERSION` must also set
+  `CONNECTOR_LATEST_VERSION`, to a release at or above the floor. Without it
+  the floor stops being published to nodes, and an error saying so is logged
+  on every pass of the update reconciler, which is every ten minutes.
+- A deployment that sets neither needs to set nothing: no update was
+  advertised before and none is after.
+- `CONNECTOR_MANIFEST_URL` is optional, and is set only together with
+  `CONNECTOR_LATEST_VERSION`.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here

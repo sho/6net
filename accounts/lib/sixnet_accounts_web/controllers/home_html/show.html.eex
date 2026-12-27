@@ -67,6 +67,9 @@
 <%= if device.shares == [] and not device.removing do %>
         <p class="dim small">Sharing is off</p>
 <% end %>
+<%= if not device.removing and sign_in(device) do %>
+        <p class="dim small"><%= sign_in(device) %></p>
+<% end %>
 <%= if device.needs_attention do %>
         <p class="dim small">We tried to remove this device and could not. It is still on 6net. We have been told, and are looking at it.</p>
 <% end %>

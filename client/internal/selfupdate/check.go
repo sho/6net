@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -126,26 +127,36 @@ func (c Checker) client() *http.Client {
 }
 
 func (c Checker) fetch(ctx context.Context, address string, limit int64) ([]byte, error) {
+	var body bytes.Buffer
+	if err := c.download(ctx, address, &body, limit); err != nil {
+		return nil, err
+	}
+	return body.Bytes(), nil
+}
+
+// download writes what address answers to w, and fails on anything but a 200
+// or on more than limit bytes.
+func (c Checker) download(ctx context.Context, address string, w io.Writer, limit int64) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	response, err := c.client().Do(request)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		// The code and not the status line: the words after the code are the
 		// server's own.
-		return nil, fmt.Errorf("%s answered %d", request.URL.Host, response.StatusCode)
+		return fmt.Errorf("%s answered %d", request.URL.Host, response.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	written, err := io.Copy(w, io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("more than %d bytes", limit)
+	if written > limit {
+		return fmt.Errorf("more than %d bytes", limit)
 	}
-	return body, nil
+	return nil
 }
