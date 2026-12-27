@@ -144,6 +144,9 @@ and 29000, chosen where nothing is listening.
 
 ## What it found
 
+What the stack met that is wrong in the product, not in the harness, and is
+still so.
+
 **A revoked device can go on saying `live`.** A device learns it was revoked
 from the head, or from the control plane's config channel answering
 `403 unknown_peer`. Either stops the daemon with exit code 3. Only the first
