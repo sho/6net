@@ -604,18 +604,28 @@ directory they were given**, and say so otherwise:
 | There is none | Withdraw the device in the directory. No root is needed for a directory the caller owns |
 | Runs this directory | Stop and remove it, then withdraw the device. Needs root |
 | Runs another directory | Leave it as it is, say so, and withdraw the device in this directory. No root is needed |
-| Its unit cannot be read | Refuse, and remove nothing: which of the two it is cannot be told |
+| Its unit cannot be read, or is not one `6net install` wrote | Refuse, name the unit file, and remove nothing: which of the two it is cannot be told |
 
-The service's directory is read from its unit: the `--state-dir` in
+The service's directory is read back from its unit: the `--state-dir` in
 `ExecStart` of `/etc/systemd/system/6net-connector.service` on Linux, and in
 `ProgramArguments` of `/Library/LaunchDaemons/io.6net.connector.plist` on
-macOS. It is compared as written, after `..` and doubled or trailing slashes
-are taken out. Another path to the service's directory, through a symbolic
-link, counts as another directory, and the service is left installed. While
-its daemon runs the command then stops at "device state busy" and removes
-nothing. With its daemon stopped the device is withdrawn and the service is
-left with nothing to run: `sudo 6net uninstall` removes it. Give the directory
-as the service was installed with it.
+macOS. The unit is read as the exact inverse of how `6net install` writes it,
+so a directory with spaces, quotes, backslashes or a `%` in it reads back as
+the one it was installed with. A unit that does not read back that way, one
+edited by hand or written by something else, is a refusal: the command names
+the file, says what in it could not be read, and removes nothing. So is a
+systemd unit whose directory has a `$` in it, since systemd would put a
+variable's value there and the directory the daemon runs on is not the one
+written.
+
+The two directories are then compared as places, not as spellings. A path
+that reaches the service's directory through a symbolic link, a `..`, or a
+doubled or trailing slash is the service's directory, and the service is
+removed with the device: both paths are resolved, and where one cannot be
+resolved the two are compared by device and inode. A directory that is not
+there is known by its name alone. One that is there and cannot be looked
+at, as under a directory the caller may not search, is a refusal with nothing
+removed, since it might be the service's.
 
 `6net logout` decides all of this before it asks the account to remove the
 device. A unit that cannot be read, or a service on this directory with the

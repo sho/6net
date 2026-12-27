@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 
 	"github.com/sho/6net/client/internal/supervise"
@@ -39,19 +38,20 @@ func (s Service) checkOwner(goos, root string) error {
 }
 
 // Supervises reports whether the installed system service is the one that
-// runs this state directory: a unit is installed, and the state directory it
-// starts the daemon on is this product's.
+// runs this state directory: a unit is installed, and the directory it starts
+// the daemon on is this product's, by whatever path either names it.
 //
-// Linux: /etc/systemd/system/<name>.service, whose ExecStart is
-// `<binary> serve --state-dir DIR --interface`. macOS:
-// /Library/LaunchDaemons/<label>.plist, whose ProgramArguments hold
-// `--state-dir` and then DIR. The directory is compared as it is written, and
-// again with the redundant parts of the path taken out. A symbolic link to the
-// service's directory is another directory here.
+// The service's directory is read back from its unit. Linux:
+// /etc/systemd/system/<name>.service, the word after `--state-dir` in
+// ExecStart. macOS: /Library/LaunchDaemons/<label>.plist, the string after
+// `--state-dir` in ProgramArguments. The two directories are then compared as
+// real paths, with symbolic links resolved, and by device and inode
+// (supervise.RunsStateDir).
 //
 // False is both "no service is installed" and "one is, for another
-// directory": Installed tells them apart. An error is a unit that is there
-// and cannot be read, so that which it is cannot be said.
+// directory": Installed tells them apart. An error is not knowing which: a
+// unit that is there and cannot be read, one this program did not write, or a
+// directory that cannot be looked at. It names the unit file.
 func (s Service) Supervises() (bool, error) {
 	return s.supervises(runtime.GOOS, "/")
 }
@@ -61,20 +61,7 @@ func (s Service) supervises(goos, root string) (bool, error) {
 	if !supervise.UnitInstalled(goos, root, p.Label) {
 		return false, nil
 	}
-	dirs := []string{p.StateDir}
-	if clean := filepath.Clean(p.StateDir); clean != p.StateDir {
-		dirs = append(dirs, clean)
-	}
-	for _, dir := range dirs {
-		owns, err := supervise.OwnsState(supervise.Options{Product: p, GOOS: goos, Root: root, StateDir: dir})
-		if err != nil {
-			return false, fmt.Errorf("the installed service's unit cannot be read, so which state directory it runs on is not known: %w", err)
-		}
-		if owns {
-			return true, nil
-		}
-	}
-	return false, nil
+	return supervise.RunsStateDir(supervise.Options{Product: p, GOOS: goos, Root: root})
 }
 
 // Supervisor is the machine's installed service, as a device that is being
@@ -148,8 +135,16 @@ func (s Service) Uninstall(ctx context.Context) error {
 	if os.Geteuid() != 0 {
 		return errors.New("uninstall requires root")
 	}
-	if err := s.checkState(); err != nil {
-		return err
+	// The same question leave and logout ask, answered the same way, so that
+	// a directory they found to be the service's is one this then removes.
+	if s.Installed() {
+		ours, err := s.Supervises()
+		if err != nil {
+			return err
+		}
+		if !ours {
+			return errors.New("installed service uses a different state directory, specify its --state-dir")
+		}
 	}
 	p := s.Product.Resolve()
 	iface := supervise.UnitIsInterface(runtime.GOOS, "/", p.Label)

@@ -78,6 +78,26 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 				}
 			}
 
+			// The same directory by another path: a link to it.
+			real := filepath.Join(t.TempDir(), "state")
+			link := filepath.Join(t.TempDir(), "link")
+			if err := os.Mkdir(real, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(real, link); err != nil {
+				t.Fatal(err)
+			}
+			aliased := t.TempDir()
+			unitFor(t, goos, aliased, real)
+			for _, dir := range []string{real, link, link + "/"} {
+				if got, err := serviceOn(dir).supervises(goos, aliased); !got || err != nil {
+					t.Errorf("a service installed on %q, asked about %q: %t, %v; want true", real, dir, got, err)
+				}
+			}
+			if got, err := serviceOn(t.TempDir()).supervises(goos, aliased); got || err != nil {
+				t.Errorf("a service installed on %q, asked about another directory that is there: %t, %v", real, got, err)
+			}
+
 			// There, and not to be read: a directory in the unit's place.
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
@@ -87,8 +107,19 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 			}
 			if got, err := serviceOn(theirs).supervises(goos, root); got || err == nil {
 				t.Fatalf("with a unit that cannot be read: %t, %v", got, err)
-			} else if !strings.Contains(err.Error(), "cannot be read") {
-				t.Fatalf("the error does not say why: %v", err)
+			} else if !strings.Contains(err.Error(), "cannot be read") || !strings.Contains(err.Error(), path) {
+				t.Fatalf("the error does not say why, or does not name the unit: %v", err)
+			}
+
+			// There, and not one of ours.
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("[Service]\nExecStart=/usr/bin/6net serve --state-dir '"+theirs+"'\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := serviceOn(theirs).supervises(goos, root); got || err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("with a unit this program did not write: %t, %v", got, err)
 			}
 		})
 	}

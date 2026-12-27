@@ -120,7 +120,7 @@ func run(ctx context.Context) int {
 // The command looks at the machine's own service first, and the harness never
 // runs it: the machine a stack runs on may be a 6net device itself. So the
 // service here is a unit file in a directory of the run's, written by
-// writeUnitUnder, and read by the client's own code (supervise.OwnsState).
+// writeUnitUnder, and read by the client's own code (supervise.RunsStateDir).
 // What is done about it is the client's own decision too (sixnet.Release),
 // and then the device is withdrawn as the command withdraws it
 // (sixnet.Client.Leave). With no root there is no service to look at, and
@@ -157,7 +157,7 @@ func (s pretended) Supervises() (bool, error) {
 	if !s.Installed() {
 		return false, nil
 	}
-	return supervise.OwnsState(supervise.Options{Product: s.product, Root: s.root})
+	return supervise.RunsStateDir(supervise.Options{Product: s.product, Root: s.root})
 }
 
 func (s pretended) Uninstall(context.Context) error {

@@ -850,6 +850,19 @@ scenario_k() {
   node_named "$net" k1 > /dev/null || fail "the uninstall did not happen, and the device was revoked"
   ok "a service installed on the device's own directory: leave goes to uninstall it, and withdraws nothing until it has"
 
+  # The same directory by another path. Read as another directory, the device
+  # would be withdrawn and the service left behind, running nothing.
+  ln -s k1 "$RUN/dev/k1-link"
+  if leaves_beside k1-link "$root"; then
+    fail "the device's directory was given through a link, and leave took it for another"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-k1-link.log" ||
+    fail "leave through a link stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-k1-link.log" | cut -c1-260)"
+  [ -e "$RUN/dev/k1/node.json" ] || fail "leave through a link stopped at the uninstall, and the identity is gone"
+  node_named "$net" k1 > /dev/null || fail "leave through a link stopped at the uninstall, and the device was revoked"
+  rm "$RUN/dev/k1-link"
+  ok "the same directory through a symbolic link: it is still the service's, and nothing is withdrawn"
+
   # The machine's service runs another directory, as it does on a machine
   # that is a 6net device itself and also keeps this one.
   "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir /var/lib/6net ||
