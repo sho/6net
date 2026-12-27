@@ -1000,6 +1000,58 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   end
 
   @doc """
+  Says which network an enrolment is for, to a device that brings it.
+
+  A device that is on the network already is asked to agree before it is given
+  to a second tenant (`attach/2`), and what it agrees to has to come from here:
+  the enrolment's material names no network, and a name written into the file
+  it came in is whatever the file's author wrote. `node` and the nonce are
+  proved as `attach/2` proves them.
+
+  Answers `{:ok, %{enrollment_id:, network_id:, network_name:, network_slug:}}`.
+  It changes nothing: the enrolment is not spent, nothing is claimed,
+  and a nonce another device has used is not recorded as taken until it is
+  presented to `attach/2`. So it answers for any enrolment whose nonce this is,
+  spent or expired included, and whether `attach/2` would go on to accept it is
+  `attach/2`'s to say.
+
+  `:refused` is the one refusal: there is no such enrolment, or the nonce is
+  not its nonce.
+  """
+  @spec describe(Node.t(), exchange_request()) ::
+          {:ok,
+           %{
+             enrollment_id: Ecto.UUID.t(),
+             network_id: Ecto.UUID.t(),
+             network_name: String.t(),
+             network_slug: String.t()
+           }}
+          | {:error, :refused}
+  def describe(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
+      when is_binary(nonce) do
+    with %Enrollment{nonce_hash: nonce_hash} = enrollment when is_binary(nonce_hash) <-
+           Repo.get(Enrollment, enrollment_id),
+         true <- Plug.Crypto.secure_compare(hash(nonce), nonce_hash),
+         %Network{} = network <- Repo.get(Network, enrollment.organization_id) do
+      {:ok,
+       %{
+         enrollment_id: enrollment.id,
+         network_id: network.id,
+         network_name: network.name,
+         network_slug: network.slug
+       }}
+    else
+      _no ->
+        Logger.warning(
+          "overlay describe named no enrollment, or not with its nonce - " <>
+            "enrollment_id: #{enrollment_id}, node_id: #{node.id}"
+        )
+
+        {:error, :refused}
+    end
+  end
+
+  @doc """
   Gives a device that is already on the network to a second tenant.
 
   An enrolment is a tenant saying "a device may join here as this person". A

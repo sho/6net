@@ -545,6 +545,102 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     end
   end
 
+  describe "a device asks what an enrolment is for" do
+    defp describe_it(laptop, material),
+      do:
+        as_device(
+          laptop,
+          :post,
+          "/overlay/enroll/describe",
+          Map.take(material, ~w(enrollment_id nonce))
+        )
+
+    test "and is told the network, in the control plane's words, and uses nothing", ctx do
+      material = mint!(ctx.two)
+      network = Repo.get!(Network, hd(ctx.two.networks))
+      claims = Repo.aggregate(NodeClaim, :count)
+      events = events(ctx.laptop)
+      recorded = Repo.aggregate(EnrollmentEvent, :count)
+      _ = head_calls()
+
+      answer = %{
+        "enrollment_id" => material["enrollment_id"],
+        "network_id" => network.id,
+        "network_name" => network.name,
+        "network_slug" => network.slug
+      }
+
+      assert {200, ^answer} = describe_it(ctx.laptop, material)
+      assert {200, ^answer} = describe_it(ctx.laptop, material)
+      run_jobs()
+
+      # Nothing came of asking, twice.
+      assert Repo.aggregate(NodeClaim, :count) == claims
+      assert events(ctx.laptop) == events
+      assert Repo.aggregate(EnrollmentEvent, :count) == recorded
+      assert head_calls() == []
+      assert live_claims(ctx.laptop) == [ctx.one.id]
+      assert addresses(ctx.two, ctx.laptop) == []
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
+
+      # And the enrolment is as good as it was.
+      assert {200, %{"network_id" => joined}} = attach(ctx.laptop, material)
+      assert joined == network.id
+    end
+
+    test "and is told nothing without the nonce, or about no enrolment", ctx do
+      material = mint!(ctx.two)
+      wrong = %{material | "nonce" => mint!(ctx.two)["nonce"]}
+      unknown = %{material | "enrollment_id" => UUIDv7.generate()}
+
+      for body <- [wrong, unknown] do
+        capture_log(fn ->
+          assert {403, %{"error" => "refused"} = refusal} = describe_it(ctx.laptop, body)
+          assert map_size(refusal) == 1
+        end)
+      end
+
+      for body <- [%{}, %{"nonce" => "x"}, %{"enrollment_id" => "x", "nonce" => "y"}],
+          do: assert({422, %{"error" => "invalid_request"}} = describe_it(ctx.laptop, body))
+
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
+    end
+
+    test "and not with the nonce alone, or as another device, or once revoked", ctx do
+      material = mint!(ctx.two)
+      other = join_laptop!(ctx.one)
+
+      for credential <- [nil, "wrong", other.credential] do
+        capture_log(fn ->
+          assert {401, _error} = describe_it(%{ctx.laptop | credential: credential}, material)
+        end)
+      end
+
+      revoke!(ctx.one, ctx.laptop)
+
+      capture_log(fn ->
+        assert {status, body} = describe_it(ctx.laptop, material)
+        assert status in [401, 403]
+        refute is_map(body) and Map.has_key?(body, "network_name")
+      end)
+    end
+
+    test "and asking does not tell on a nonce another device has used", ctx do
+      material = attach!(ctx)
+      other = join_laptop!(ctx.one)
+      events = Repo.aggregate(EnrollmentEvent, :count)
+
+      # Asking is not presenting: the enrolment stands until it is presented.
+      assert {200, %{"network_id" => _}} = describe_it(other, material)
+      assert Repo.aggregate(EnrollmentEvent, :count) == events
+      refute Repo.get!(Enrollment, material["enrollment_id"]).state == :compromised
+
+      capture_log(fn ->
+        assert {403, %{"error" => "compromised"}} = attach(other, material)
+      end)
+    end
+  end
+
   test "an attached enrolment's key no longer joins anything", ctx do
     material = attach!(ctx)
     "hskey-auth-" <> ordinal = material["preauth_key"]

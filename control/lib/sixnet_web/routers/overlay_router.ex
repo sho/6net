@@ -12,6 +12,7 @@ defmodule SixnetWeb.OverlayRouter do
   |---|---|---|
   | `POST /overlay/enroll/exchange` | the nonce | the node's two secrets, once |
   | `POST /overlay/enroll/attach` | the node credential and the nonce | the network joined: a device already on 6net, given to a second tenant |
+  | `POST /overlay/enroll/describe` | the node credential and the nonce | the network an enrolment is for, which uses nothing |
   | `GET /overlay/self/config` | the node credential | the config document, long-polled |
   | `POST /overlay/self/presence` | the node credential | 204 |
   | `POST /overlay/self/refusals` | the node credential | 204, refused attempts (≤256 edges, ≤1/min) |
@@ -134,6 +135,21 @@ defmodule SixnetWeb.OverlayRouter do
       case exchange_request(conn.body_params) do
         {:ok, request} ->
           attached(conn, Overlay.attach_node(conn.assigns.overlay_node, request))
+
+        :error ->
+          json(conn, 422, %{error: :invalid_request})
+      end
+    end)
+  end
+
+  # What a device is told before its person agrees to `attach`: which network
+  # the enrolment is for, in this control plane's words. The same two proofs as
+  # the attach, and nothing is spent or written.
+  post "/overlay/enroll/describe" do
+    authenticated(conn, fn conn ->
+      case exchange_request(conn.body_params) do
+        {:ok, request} ->
+          described(conn, Overlay.describe_enrollment(conn.assigns.overlay_node, request))
 
         :error ->
           json(conn, 422, %{error: :invalid_request})
@@ -503,6 +519,9 @@ defmodule SixnetWeb.OverlayRouter do
   # answer is to enrol again rather than to retry this.
   defp exchanged(conn, {:error, :material_purged}),
     do: json(conn, 410, %{error: :material_purged})
+
+  defp described(conn, {:ok, described}), do: json(conn, 200, described)
+  defp described(conn, {:error, :refused}), do: json(conn, 403, %{error: :refused})
 
   defp attached(conn, {:ok, attached}), do: json(conn, 200, attached)
 
