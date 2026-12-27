@@ -121,6 +121,26 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     refute index?()
     assert claims() == before
 
+    # A claim the backfill made is as old as the node's enrolment, which is
+    # what its tenant is told: never later than when the device first appeared.
+    enrolled =
+      Repo.one!(
+        from(e in NodeEvent,
+          where: e.node_id == ^ctx.laptop and e.kind == "enrolled",
+          select: min(e.occurred_at)
+        )
+      )
+
+    assert %{"registered_at" => registered} =
+             call!(
+               ctx.one.credential,
+               :get,
+               "/networks/#{ctx.one.network}/nodes/#{ctx.laptop}",
+               200
+             )
+
+    assert {:ok, ^enrolled, 0} = DateTime.from_iso8601(registered)
+
     # The rows are what their streams say, so a rebuild keeps them.
     rows = NodeClaim |> Repo.all() |> Map.new(&{&1.id, {&1.node_id, &1.ended_at}})
 
