@@ -563,3 +563,48 @@ func TestSharePortAllowlistedErrorCodes(t *testing.T) {
 		})
 	}
 }
+
+// A lapsed sign-in is its own refusal, and says what ends it. The device list
+// carries when each device's lapses.
+func TestDeviceExpiredRefusalAndTheDeviceListsExpiry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer 6nc_lapsed" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "device_expired"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"devices": []map[string]any{
+			{"node_id": "n1", "name": "laptop", "sign_in_expires_at": "2027-06-26T10:00:00.000000Z", "expired": false},
+			{"node_id": "n2", "name": "old", "sign_in_expires_at": "2026-12-01T10:00:00.000000Z", "expired": true},
+			{"node_id": "n3", "name": "earlier", "sign_in_expires_at": nil, "expired": false},
+		}})
+	}))
+	defer srv.Close()
+
+	lapsed := &Client{BaseURL: srv.URL, Token: "6nc_lapsed"}
+	for name, call := range map[string]func() error{
+		"me":      func() error { _, err := lapsed.Me(t.Context()); return err },
+		"devices": func() error { _, err := lapsed.Devices(t.Context()); return err },
+		"remove":  func() error { _, err := lapsed.RemoveDevice(t.Context()); return err },
+	} {
+		err := call()
+		var refused *APIError
+		if !errors.As(err, &refused) || refused.StatusCode != 401 || refused.Code != "device_expired" {
+			t.Fatalf("%s: err = %v, want 401 device_expired", name, err)
+		}
+		if got := err.Error(); !strings.Contains(got, "sign in again with `6net login`") || strings.Contains(got, "6nc_") {
+			t.Fatalf("%s: message = %q", name, got)
+		}
+	}
+
+	devices, err := (&Client{BaseURL: srv.URL, Token: "6nc_live"}).Devices(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 3 ||
+		devices[0].SignInExpiresAt != "2027-06-26T10:00:00.000000Z" || devices[0].Expired ||
+		!devices[1].Expired || devices[2].SignInExpiresAt != "" || devices[2].Expired {
+		t.Fatalf("devices = %+v", devices)
+	}
+}

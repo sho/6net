@@ -39,6 +39,8 @@ func TestRenderGoldens(t *testing.T) {
 		{"no_peers", noPeers()},
 		{"unheard", unheard()},
 		{"revoked", revoked()},
+		{"signed_in_until", signedInUntil()},
+		{"sign_in_expired", expiredSignIns()},
 	}
 
 	for _, c := range cases {
@@ -280,6 +282,26 @@ func live() Snapshot {
 		},
 		Egress: &state.EgressStatus{Org: "acme", Via: "fd06:6e7:0:1::a", Port: 8443},
 	}
+}
+
+// A sign-in with an expiry ahead.
+func signedInUntil() Snapshot {
+	s := live()
+	s.Organizations[0].SignInExpiresAt = time.Date(2027, 3, 5, 11, 30, 0, 0, time.UTC)
+	return s
+}
+
+// One organization whose expiry has passed and is still in the last document,
+// and one the document said the sign-in had lapsed in.
+func expiredSignIns() Snapshot {
+	s := live()
+	at := time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC)
+	s.Organizations[0].SignInExpiresAt = at
+	s.SignInExpired = []state.ExpiredSignIn{
+		{Org: "acme", Since: at},
+		{Org: "northwind", Since: time.Date(2026, 9, 1, 8, 15, 0, 0, time.UTC)},
+	}
+	return s
 }
 
 func relayed() Snapshot {
@@ -693,5 +715,76 @@ func TestSnapshotJSONSaysHowLongUnheardInSeconds(t *testing.T) {
 	}
 	if !strings.Contains(string(encoded), `"unheard_seconds":120`) || back.Unheard != 2*time.Minute {
 		t.Fatalf("unheard did not travel as seconds and back: %s -> %v", encoded, back.Unheard)
+	}
+}
+
+// A device in one organization is sent no document once its sign-in lapses
+// there, so the expiry in the last one is compared with the clock.
+func TestLoadSaysWhereTheSignInHasExpired(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	passed, ahead := now().Add(-time.Minute), now().Add(time.Minute)
+	listed := now().Add(-48 * time.Hour)
+	if err := store.SaveStatus(state.Status{
+		WrittenAt: now().Add(-12 * time.Second),
+		Revision:  5,
+		Organizations: []state.OrgStatus{
+			{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: passed},
+			{Org: "widgets", Address: "fd06:6e7:0:2::a", SignInExpiresAt: ahead},
+			{Org: "plain", Address: "fd06:6e7:0:3::a"},
+		},
+		SignInExpired: []state.ExpiredSignIn{{Org: "northwind", Since: listed}, {Org: "acme", Since: listed}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load(store, now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.SignInExpired) != 2 ||
+		got.SignInExpired[0].Org != "acme" || !got.SignInExpired[0].Since.Equal(passed) ||
+		got.SignInExpired[1].Org != "northwind" || !got.SignInExpired[1].Since.Equal(listed) {
+		t.Fatalf("SignInExpired = %+v, want acme by the clock and northwind as listed, each once", got.SignInExpired)
+	}
+
+	block := Render(got)
+	for _, want := range []string{
+		"acme     fd06:6e7:0:1::a/80    sign-in expired",
+		"widgets  fd06:6e7:0:2::a/80    signed in until 2026-09-06 11:31 UTC",
+		"northwind  since 2026-09-04 11:30 UTC",
+		"6net login",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("status is missing %q:\n%s", want, block)
+		}
+	}
+
+	// The moment before, the clock says nothing: only what the document listed.
+	before, err := Load(store, passed.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.SignInExpired) != 2 ||
+		before.SignInExpired[0].Org != "northwind" || before.SignInExpired[1].Org != "acme" ||
+		!before.SignInExpired[1].Since.Equal(listed) {
+		t.Fatalf("SignInExpired before the expiry = %+v", before.SignInExpired)
+	}
+
+	// And a snapshot with no expiry in it says nothing of one.
+	if err := store.SaveStatus(state.Status{
+		WrittenAt: now(), Revision: 5,
+		Organizations: []state.OrgStatus{{Org: "plain", Address: "fd06:6e7:0:3::a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := Load(store, now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.SignInExpired != nil || strings.Contains(Render(plain), "sign") {
+		t.Fatalf("a device with no expiry was told of one:\n%s", Render(plain))
 	}
 }

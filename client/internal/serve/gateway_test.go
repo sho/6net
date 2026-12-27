@@ -284,10 +284,13 @@ func TestDaemonHomeRemoval(t *testing.T) {
 	for _, tc := range []struct {
 		name                             string
 		offline, single, revoked, closed bool
-		probeStatus                      int
+		// The home organization's claim on the device has lapsed.
+		lapsed      bool
+		probeStatus int
 	}{
 		{name: "between polls"},
 		{name: "home org closed", closed: true},
+		{name: "home org sign-in lapsed", lapsed: true},
 		{name: "offline with only Acme", offline: true},
 		{name: "unchanged probe", probeStatus: 304},
 		{name: "render pending", probeStatus: 409},
@@ -336,6 +339,10 @@ func TestDaemonHomeRemoval(t *testing.T) {
 				}
 				if tc.closed {
 					http.Error(w, `{"error":"organization_closed"}`, 401)
+					return
+				}
+				if tc.lapsed {
+					http.Error(w, `{"error":"claim_expired"}`, 401)
 					return
 				}
 				refusalResponse(w)

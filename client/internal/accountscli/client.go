@@ -66,6 +66,7 @@ var knownErrorCodes = map[string]struct{}{
 	"rate_limited":            {},
 	// CLI v1
 	"unauthorized":            {},
+	"device_expired":          {},
 	"enrolment_held":          {},
 	"not_ready":               {},
 	"retry":                   {},
@@ -135,6 +136,8 @@ func (e *APIError) Error() string {
 	switch e.Code {
 	case "unauthorized":
 		return "accounts service rejected credentials (401 unauthorized); run `6net login`"
+	case "device_expired":
+		return "this device's sign-in has expired; sign in again with `6net login`"
 	case "access_denied":
 		return "login was denied"
 	case "expired_token":
@@ -699,6 +702,12 @@ type Device struct {
 	Removing    bool            `json:"removing"`
 	Addresses   []DeviceAddress `json:"addresses"`
 	Shares      []DeviceShare   `json:"shares,omitempty"`
+
+	// SignInExpiresAt is when the device's sign-in lapses, and empty where it
+	// never does. Expired is the accounts service's word that it has: `6net
+	// login` on that device renews it.
+	SignInExpiresAt string `json:"sign_in_expires_at,omitempty"`
+	Expired         bool   `json:"expired,omitempty"`
 }
 
 // Devices calls GET /cli/v1/devices.

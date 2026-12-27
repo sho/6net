@@ -123,6 +123,13 @@ type Snapshot struct {
 	Services      []state.ServiceStatus `json:"services,omitempty"`
 	Egress        *state.EgressStatus   `json:"egress,omitempty"`
 
+	// SignInExpired is the organizations this device's sign-in has lapsed in:
+	// the ones the daemon's last document said so of, and the ones whose expiry
+	// in that document has passed on the clock Load was handed. The second is
+	// how a device in one organization learns it, because a lapse there ends
+	// its documents. `login` on the device brings each back as it was.
+	SignInExpired []state.ExpiredSignIn `json:"sign_in_expired,omitempty"`
+
 	// Partial says an identity file is there and this process may not read
 	// it: a person reading the daemon's directory, where node.json and
 	// enrollment.json are root's and 0600. The state is still right — the
@@ -239,8 +246,29 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.Organizations = last.Organizations
 	snapshot.Services = last.Services
 	snapshot.Egress = last.Egress
+	snapshot.SignInExpired = signInExpired(last, now)
 
 	return snapshot, nil
+}
+
+// signInExpired is every organization the sign-in has lapsed in, each once:
+// those whose expiry has passed, then those the document listed.
+func signInExpired(last state.Status, now time.Time) []state.ExpiredSignIn {
+	var expired []state.ExpiredSignIn
+	seen := map[string]bool{}
+	for _, org := range last.Organizations {
+		if at := org.SignInExpiresAt; !at.IsZero() && !now.Before(at) && !seen[org.Org] {
+			seen[org.Org] = true
+			expired = append(expired, state.ExpiredSignIn{Org: org.Org, Since: at})
+		}
+	}
+	for _, lapsed := range last.SignInExpired {
+		if !seen[lapsed.Org] {
+			seen[lapsed.Org] = true
+			expired = append(expired, lapsed)
+		}
+	}
+	return expired
 }
 
 // loadNode and loadEnrollment are the Store's readers, held in variables so a
@@ -356,6 +384,15 @@ the daemon has not written a status yet. On a server, start it:
 			section(&b, "peer paths", rows, "")
 		}
 		section(&b, "organizations", organizations(snapshot), "none granted")
+		if len(snapshot.SignInExpired) > 0 {
+			section(&b, "sign-in expired", signIns(snapshot), "")
+			fmt.Fprintf(&b, `
+this device is out of the organizations above until somebody signs in on it
+again. Nothing was removed, and it comes back as it was:
+
+  %s login
+`, name)
+		}
 		section(&b, "services", services(snapshot), "none advertised")
 		section(&b, "egress", egress(snapshot), "no relay selected")
 
@@ -479,12 +516,39 @@ func peerPath(peer state.PeerPath) string {
 }
 
 func organizations(snapshot Snapshot) [][]string {
+	expired := map[string]bool{}
+	for _, lapsed := range snapshot.SignInExpired {
+		expired[lapsed.Org] = true
+	}
 	rows := make([][]string, 0, len(snapshot.Organizations))
 	for _, org := range snapshot.Organizations {
-		rows = append(rows, []string{org.Org, org.Address + "/80", org.Label})
+		row := []string{org.Org, org.Address + "/80", org.Label}
+		switch {
+		case expired[org.Org]:
+			row = append(row, "sign-in expired")
+		case !org.SignInExpiresAt.IsZero():
+			row = append(row, "signed in until "+instant(org.SignInExpiresAt))
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
+
+func signIns(snapshot Snapshot) [][]string {
+	rows := make([][]string, 0, len(snapshot.SignInExpired))
+	for _, lapsed := range snapshot.SignInExpired {
+		row := []string{lapsed.Org}
+		if !lapsed.Since.IsZero() {
+			row = append(row, "since "+instant(lapsed.Since))
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// instant is a time to the minute, in UTC so that it reads the same on every
+// machine a person compares.
+func instant(at time.Time) string { return at.UTC().Format("2006-01-02 15:04 UTC") }
 
 func services(snapshot Snapshot) [][]string {
 	rows := make([][]string, 0, len(snapshot.Services))

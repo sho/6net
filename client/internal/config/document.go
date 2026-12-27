@@ -50,6 +50,13 @@ type Document struct {
 	Grants   []tsnode.ConfigGrant `json:"grants"`
 	Services []Service            `json:"services"`
 
+	// Lapsed is the organizations a lapsed sign-in has taken this node out of
+	// while it stays in another. It is additive in v1 and absent from a
+	// document with none. A node in no other organization is sent no document
+	// at all (401 claim_expired), and learns the same from the ExpiresAt of
+	// the grants in the last one it was.
+	Lapsed []Lapsed `json:"lapsed,omitempty"`
+
 	// Leasable is the gateway's directory: every approved service on the far
 	// end of a live path the gateway holds as grantee. It is [] for every node
 	// that is not the gateway. The gateway's lease API resolves against this
@@ -120,6 +127,14 @@ func (d *Document) Adopt(node *tsnode.Node, store *state.Store) error {
 	}
 	node.SetGrants(grants)
 	return nil
+}
+
+// Lapsed is one organization this node's sign-in has lapsed in, and when.
+// Signing in again on the device brings the grant back as it was.
+type Lapsed struct {
+	OrgID     string `json:"org_id,omitempty"`
+	Org       string `json:"org"`
+	ExpiredAt string `json:"expired_at"`
 }
 
 // Service is one listener this node advertises, as the mothership recorded it.

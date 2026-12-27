@@ -480,6 +480,9 @@ func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag 
 		if d.Removing {
 			tags = append(tags, "removing")
 		}
+		if d.Expired {
+			tags = append(tags, "sign-in expired")
+		}
 		header := fmt.Sprintf("%s  %s", name, terminal.Text(d.NodeID))
 		if len(tags) > 0 {
 			header += "  [" + strings.Join(tags, ", ") + "]"
@@ -487,6 +490,14 @@ func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag 
 		fmt.Fprintln(out, header)
 		if d.LastSeenAt != "" {
 			fmt.Fprintf(out, "  last seen: %s\n", terminal.Text(d.LastSeenAt))
+		}
+		switch {
+		case d.Expired && d.SignInExpiresAt != "":
+			fmt.Fprintf(out, "  sign-in expired: %s; run `6net login` on it to sign in again\n", terminal.Text(d.SignInExpiresAt))
+		case d.Expired:
+			fmt.Fprintln(out, "  sign-in expired; run `6net login` on it to sign in again")
+		case d.SignInExpiresAt != "":
+			fmt.Fprintf(out, "  signed in until: %s\n", terminal.Text(d.SignInExpiresAt))
 		}
 		for _, a := range d.Addresses {
 			fmt.Fprintf(out, "  %s: %s\n", terminal.Text(a.Slug), terminal.Text(a.Address))

@@ -44,11 +44,16 @@ var ErrNoGrant = errors.New("it holds no address in that organization")
 
 // ConfigGrant is one grant exactly as the config document carries it:
 // strings, straight off the wire, nothing checked yet.
+//
+// ExpiresAt is when the sign-in that holds this grant lapses, as RFC 3339,
+// and empty where it never does. It is for telling a person, and nothing is
+// decided on it here: the control service is what takes the grant away.
 type ConfigGrant struct {
-	OrgID   string `json:"org_id,omitempty"`
-	Org     string `json:"org"`
-	Address string `json:"address"`
-	Label   string `json:"label"`
+	OrgID     string `json:"org_id,omitempty"`
+	Org       string `json:"org"`
+	Address   string `json:"address"`
+	Label     string `json:"label"`
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 // Grant is one organization's address on this node — the node's half of a
