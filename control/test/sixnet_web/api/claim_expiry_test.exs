@@ -19,15 +19,20 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Ledger
   alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.ClaimExpirySweeper
+  alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeKey
+  alias Sixnet.Overlay.NodePresence
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias SixnetWeb.OverlayRouter
@@ -1040,6 +1045,213 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
         assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(kept)
         refute names?(head_world(laptop), theirs)
       end
+    end
+
+    # An approved relay in the tenant's first network, which the network has
+    # selected and the device has the path to: its config then names it.
+    defp egress!(tenant, laptop) do
+      network = hd(tenant.networks)
+      relay = machine_node!(tenant.credential, network)
+      service = service!(tenant.credential, network, relay, 8443, "egress")
+      actor = Sixnet.Actor.system(:test)
+      {:ok, _selected} = EgressSelection.select_service(actor, %{id: network}, service)
+      {:ok, _listed} = EgressSelection.set_allowlist(actor, %{id: network}, ["*.example.com"])
+
+      # The tenant API gives no such path: it is drawn for a runtime as it
+      # starts. Here the device is given one, as the network's own actor.
+      {:ok, _path} =
+        ReachGrants.grant(Sixnet.Actor.system(:test, network_id: network), %{
+          grantee_node_id: laptop.id,
+          service_id: service,
+          basis: :org_egress_selection,
+          basis_ref: service,
+          expires_at: DateTime.add(DateTime.utc_now(), 3600, :second)
+        })
+
+      run_jobs()
+      relay
+    end
+
+    defp world(tenant, laptop, revision \\ nil) do
+      path = "/networks/#{hd(tenant.networks)}/nodes/#{laptop.id}/world"
+
+      conn =
+        call(
+          tenant.credential,
+          :get,
+          if(revision, do: "#{path}?revision=#{revision}", else: path)
+        )
+
+      {conn.status, Jason.decode!(conn.resp_body)}
+    end
+
+    # All a tenant can read of the device's documents: the newest, and each
+    # numbered one up to two past the newest, found or not.
+    defp readable(tenant, laptop) do
+      {200, %{"world" => %{"revision" => worlds}, "config" => %{"revision" => configs}}} =
+        current = world(tenant, laptop)
+
+      [current | for(number <- 1..(max(worlds, configs) + 2), do: world(tenant, laptop, number))]
+    end
+
+    # How many of each document the device has been given, by every tenant's count.
+    defp written(laptop) do
+      for schema <- [WorldRevision, NodeConfigRevision] do
+        Repo.aggregate(from(row in schema, where: row.node_id == ^laptop.id), :count)
+      end
+    end
+
+    defp health(tenant),
+      do: call!(tenant.credential, :get, "/networks/#{hd(tenant.networks)}/health", 200)
+
+    for {moves, other} <- [{:one, :two}, {:two, :one}] do
+      test "reads the same to #{other}, numbers and all, whatever #{moves}'s claim on it does",
+           ctx do
+        moves = Map.fetch!(ctx, unquote(moves))
+        other = Map.fetch!(ctx, unquote(other))
+        %{laptop: laptop} = ctx
+        [_theirs, relay] = for tenant <- [moves, other], do: egress!(tenant, laptop)
+        home = hd(other.networks)
+        %{"slug" => slug} = call!(other.credential, :get, "/networks/#{home}", 200)
+
+        # Its own gateway and its own relay, whichever tenant the device is
+        # at home with.
+        [{200, %{"config" => %{"rendered" => config}}} | _numbered] =
+          before = readable(other, laptop)
+
+        assert config["gateway"]["address"] == address!(home, ctx.gateway)
+        assert %{"org" => ^slug, "port" => 8443} = config["egress"]
+        assert config["egress"]["via"] == address!(home, relay)
+        seen = health(other)["stale_config_revisions"]
+
+        steps = [
+          lapses: fn -> lapse!(moves, laptop) end,
+          renews: fn -> renew!(moves, laptop) end,
+          closes: fn ->
+            for network <- moves.networks,
+                do: call!(moves.credential, :put, "/networks/#{network}/closure", 200)
+          end,
+          reopens: fn ->
+            for network <- moves.networks,
+                do: call!(moves.credential, :delete, "/networks/#{network}/closure", 200)
+          end,
+          releases: fn ->
+            path = "/networks/#{hd(moves.networks)}/nodes/#{laptop.id}"
+            call!(moves.credential, :delete, path, 200)
+          end
+        ]
+
+        for {step, take} <- steps do
+          [worlds, configs] = written(laptop)
+          take.()
+          run_jobs()
+
+          # The device was given new documents, so there was something to tell.
+          assert [world, config] = written(laptop)
+          assert world > worlds or config > configs, "nothing was written when it #{step}"
+
+          assert readable(other, laptop) == before, "it tells when the other #{step}"
+          assert health(other)["stale_config_revisions"] == seen, "#{step}"
+        end
+      end
+    end
+
+    test "is numbered for each tenant by its own changes, the other's between them or not", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+
+      {200, %{"world" => %{"revision" => worlds}, "config" => %{"revision" => configs}} = was} =
+        world(two, laptop)
+
+      lapse!(one, laptop)
+      renew!(one, laptop)
+
+      # A port of its own on the device, and a path to it: one change to each
+      # document, after two of the other tenant's.
+      listener = service!(two.credential, hd(two.networks), laptop.id, 9000)
+      reach!(two, %{node_id: two.server, service_id: listener, expires_at: in_an_hour()})
+      run_jobs()
+
+      assert {200, %{"world" => world, "config" => config}} = world(two, laptop)
+      assert world["revision"] == worlds + 1
+      assert config["revision"] == configs + 1
+      assert Enum.any?(config["rendered"]["services"], &(&1["port"] == 9000))
+
+      # The one before is still the one it was, by the number it had.
+      assert {200, %{"config" => %{"rendered" => kept}}} = world(two, laptop, configs)
+      assert kept == was["config"]["rendered"]
+      assert {404, _not_found} = world(two, laptop, worlds + 2)
+    end
+
+    test "is behind on its config to the tenant whose change it has not fetched, and not the other",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      ago = &DateTime.add(DateTime.utc_now(), -&1, :second)
+
+      # Every config so far is two hours old, and the device was seen an hour ago.
+      Repo.update_all(from(row in NodeConfigRevision, where: row.node_id == ^laptop.id),
+        set: [at: ago.(7_200)]
+      )
+
+      Sixnet.OverlayFixtures.presence_fixture(Repo.get!(Node, laptop.id))
+
+      Repo.update_all(from(row in NodePresence, where: row.node_id == ^laptop.id),
+        set: [last_seen_at: ago.(3_600)]
+      )
+
+      stale = fn tenant ->
+        for entry <- health(tenant)["stale_config_revisions"],
+            entry["node_id"] == laptop.id,
+            do: entry["latest"]
+      end
+
+      assert {stale.(one), stale.(two)} == {[], []}
+
+      # The first tenant's lapse writes a config that tells the device where
+      # it lapsed. It is that tenant's news and none of the second's.
+      lapse!(one, laptop)
+      {200, %{"config" => %{"revision" => own}}} = world(one, laptop)
+      assert {stale.(one), stale.(two)} == {[own], []}
+
+      # A change of the second's own is the second's news, by its own number.
+      service!(two.credential, hd(two.networks), laptop.id, 9000)
+      run_jobs()
+      {200, %{"config" => %{"revision" => own}}} = world(two, laptop)
+      assert stale.(two) == [own]
+    end
+
+    # The limit of the above. A peer that waits for a gateway is not rendered,
+    # and only what it has lost itself is taken out of the World it holds
+    # (`Sixnet.Overlay.RenderWorker`, "awaiting_gateway"). So its rule for a
+    # device that has lapsed stays until its gateway is back. The rule names
+    # an address: the device's own World has lost that address, and no other
+    # node is ever given it.
+    test "is still named by a rule of a peer that waits for a gateway, and has no address to use it from",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      [theirs, kept] = [addresses(one, laptop), addresses(two, laptop)]
+      held = head_world(one.server)
+      assert Enum.any?(held["filters"], &names?(&1, theirs))
+
+      gateway!(one, :declared)
+      assert Repo.get!(RenderMark, one.server).outcome == :awaiting_gateway
+      lapse!(one, laptop)
+
+      # The peer's World is the one it held, rule and all.
+      assert head_world(one.server) == held
+
+      # The device has none of the addresses the rule names, and the tenant is
+      # told the path is closed.
+      assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(kept)
+      refute names?(head_world(laptop), theirs)
+      refute open?(one, laptop)
+
+      # Rendered whole once its gateway is back, the peer has no such rule.
+      gateway!(one, :approved)
+      assert Repo.get!(RenderMark, one.server).outcome == :rendered
+      refute names?(head_world(one.server), theirs)
+
+      renew!(one, laptop)
+      assert standing(head_world(one.server)) == standing(held)
     end
 
     test "is at home with the first tenant again once that one renews", ctx do

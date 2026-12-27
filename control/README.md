@@ -595,6 +595,19 @@ Each tenant sees the device as its own, with its own owner and name for it, and
 nothing that says another has it. That covers every call above, `world`
 included.
 
+For such a device `world` is each tenant's own reading of the stored documents,
+and nothing in it moves when another tenant's claim on the device lapses, is
+renewed, closes or is let go of:
+
+- `gateway` and `egress` in the config are the ones the tenant's own networks
+  give the device now, in every revision, whichever tenant's gateway the device
+  itself uses. Both are null where those networks alone would give it no config.
+- `revision` and `at` count and date the changes to what this tenant is shown,
+  from 1, and `?revision=` takes that number. A change to `gateway` or `egress`
+  alone is not counted.
+- `stale_config_revisions` in `health` lists the device only for a config this
+  tenant would read differently from the last, under the same number.
+
 A tenant that has let the device go is answered the same whether or not another
 still has it, and the same as for any node it revoked. What the node was can
 still be read: `GET /nodes/:node_id`, the timeline, and its services and paths,

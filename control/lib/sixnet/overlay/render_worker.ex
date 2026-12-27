@@ -117,6 +117,15 @@ defmodule Sixnet.Overlay.RenderWorker do
       `awaiting_gateway`. The config is not written: it names a gateway, and
       it is rendered whole when there is one. The same holds for a node left
       with only places it holds through a link, which is `:ungranted`.
+
+      **What a peer has lost is not.** Only the node's own places are
+      compared. A rule in the World it holds that names a peer whose claim
+      has since lapsed, or whose place has ended, stays until the node is
+      rendered whole. The rule names an address that the peer's own World no
+      longer has and that no other node is ever given. Taking it out here
+      could not be undone here: a node waiting for one organization's
+      gateway, whose peer came back in another, would be without the rule
+      until its own gateway was there.
     * `:closed` — every live grant the node holds is in a closed
       organization, or in one whose tenant's claim on the node has lapsed.
       This one may write: an empty World over the one the node held, once.
@@ -363,6 +372,30 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
+  @doc """
+  The `gateway` and `egress` a node's config would name if `tenant_id` were
+  the only tenant that had it: those of its home among that tenant's networks
+  (see "The home organization"), as they are now. Both are nil where the node
+  would be given no config, for any of the reasons in "What it renders nothing
+  for".
+
+  For `Sixnet.Overlay.TenantView`, which shows a tenant these in place of the
+  stored ones: the stored document names the home's, and which tenant is home
+  moves with another tenant's claim.
+  """
+  @spec home_alone(Ecto.UUID.t(), Ecto.UUID.t()) :: %{String.t() => map() | nil}
+  def home_alone(node_id, tenant_id) do
+    Repo.transact(fn ->
+      node = Repo.get!(Node, node_id)
+
+      case inputs(node, Store.clock(Repo), tenant_id) do
+        {:ok, inputs} -> {:ok, Map.take(config(node, inputs, nil), ["gateway", "egress"])}
+        _no_document -> {:ok, %{"gateway" => nil, "egress" => nil}}
+      end
+    end)
+    |> then(fn {:ok, home} -> home end)
+  end
+
   # The lock first, then the clock, then the first row. See the moduledoc for
   # why the lock precedes the load; the clock is between the two because that
   # is the only instant a watermark can honestly claim — everything that had
@@ -398,10 +431,12 @@ defmodule Sixnet.Overlay.RenderWorker do
   # here — the far end of every path, the node hosting it, every gateway, and
   # the relay the organization selected whether or not this node may reach it.
 
-  defp inputs(%Node{status: :revoked}, _now), do: {:skip, :revoked}
+  defp inputs(node, now, tenant \\ :every)
 
-  defp inputs(%Node{} = node, now) do
-    with {:ok, places, lapsed} <- live_places(node.id, now),
+  defp inputs(%Node{status: :revoked}, _now, _tenant), do: {:skip, :revoked}
+
+  defp inputs(%Node{} = node, now, tenant) do
+    with {:ok, places, lapsed} <- live_places(node.id, now, tenant),
          direct_places = Enum.filter(places, &is_nil(&1.link_id)),
          true <- direct_places != [] || {:narrow, :ungranted, places},
          {:ok, gateways} <- gateways(direct_places, places) do
@@ -459,16 +494,18 @@ defmodule Sixnet.Overlay.RenderWorker do
   # network. A closed organization is no place: see "A closed organization" in
   # the moduledoc. Nor is a place in a tenant whose claim on the node has
   # lapsed ("A lapsed claim"): those come back second, for the config to name.
+  # Given a tenant, only its places are read (`home_alone/2`).
   #
   # A node whose every live grant is in a closed organization, or lapsed, is
   # not `:ungranted`: it HAD a place, and its World still says so. It answers
   # `:closed`, and `withdraw/2` renders the absence.
-  defp live_places(node_id, now) do
+  defp live_places(node_id, now, tenant) do
     {open, closed} =
       NodeGrant
       |> where([grant], grant.node_id == ^node_id and grant.status == :active)
       |> preload(:organization)
       |> Repo.all()
+      |> Enum.filter(&(tenant == :every or &1.organization.tenant_id == tenant))
       |> Enum.split_with(&is_nil(&1.organization.closed_at))
 
     {places, lapsed} =

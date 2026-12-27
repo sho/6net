@@ -222,6 +222,20 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc """
+  Whether a tenant other than this one has ever claimed the node. Its claim
+  may have ended.
+  """
+  @spec another?(Ecto.UUID.t(), tenant_id()) :: boolean()
+  def another?(node_id, tenant_id) do
+    Repo.exists?(
+      from(claim in NodeClaim,
+        where: claim.node_id == ^node_id,
+        where: fragment("? IS DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id))
+      )
+    )
+  end
+
   @doc "The tenant a network belongs to."
   @spec tenant_of(Ecto.UUID.t()) :: tenant_id()
   def tenant_of(network_id),
