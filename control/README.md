@@ -433,7 +433,13 @@ never counted. What each needs before issuance moves:
      trusts what it joined with.
    - a node in a network with no gateway is not rendered, and keeps the
      document it had.
-   - a node whose networks are all closed is refused when it polls.
+   - a node whose networks are all closed, or a person's device on which the
+     only claim has lapsed, is refused when it polls and is not rendered: it
+     keeps the document it had, without the root. `ca_status` says which of
+     the two. It holds step 3 off for as long as it lasts. Reopen the network
+     or renew the claim, and it is rendered and polls like any other. Forced
+     past in step 3, it has to join again once it is let back: by then the
+     gateway presents a certificate it cannot check.
    - if a node's newest document does not carry the root and nothing explains
      it, its render was lost. The service looks for these once a minute and
      queues at most 500 nodes a pass, taking first the ones last rendered
@@ -535,14 +541,26 @@ never counted. What each needs before issuance moves:
    does not, and it joined more than fifteen minutes after the retirement, it
    is on no list, and the copy is the only place to put that right.
 
-8. **Run `ca_status` until it says the retirement is `finished`.** Until then
-   it says `NOT finished`, and puts each node that is not done in one of two
-   lists:
+8. **Run `ca_status` until it says the retirement is `finished`.** Under the
+   retired root it counts the fleet, and the numbers add up: every active node
+   that verifies the gateway was either asked or not, and each one asked no
+   longer trusts the root, still trusts it, is not known, or was accepted by
+   you. **A node is not asked** when it joined more than fifteen minutes
+   after the retirement and does not name the root: nothing it could have
+   joined with carried it. `ca_status` says how many those are, and says
+   "every node" only of a fleet in which every node was asked.
+
+   Until it is finished it says `NOT finished`, and puts each node that is not
+   done in one of two lists:
 
    - **still trusted by.** A node that last said it trusts the old root, or a
      node whose newest document still carries it, which is a render that is
      owed and is found as in step 2. A node that is away still holds both
-     roots, is served when it comes back, and drops the old one then.
+     roots, is served when it comes back, and drops the old one then. A node
+     in a closed network, or a device whose only claim has lapsed, is neither
+     rendered nor let in to say anything, and the line says so: it stays
+     here until the network is reopened or the claim renewed, or the node is
+     removed.
    - **not known.** Each is listed with why:
      - it *does not say what it trusts*. Its client is from before clients
        said, and may have kept the root. Upgrade it, and it says.
@@ -567,8 +585,18 @@ never counted. What each needs before issuance moves:
 
          bin/sixnet eval 'Sixnet.Release.ca_accept("SHA256-OF-THE-OLD-ROOT", "NODE-ID", "why")'
 
-   The replacement is finished when both lists are empty. The nodes you
-   accepted stay listed with the reason you gave. What a node says counts for
+   The replacement is finished when both lists are empty.
+
+   **It can read `NOT finished` again later, with nothing wrong.** A node that
+   has been away more than thirty days, whose document changed meanwhile,
+   spoke last of a document the service no longer keeps, so what it said can
+   no longer be checked. When that is the only thing open, the first line
+   says so in place of a bare `NOT finished`: no node is known to trust the
+   root, and each one listed says again when it next polls. The service does
+   not record that a retirement was once finished, so the line cannot tell
+   you that it was: keep the output of the run that said `finished`.
+
+   The nodes you accepted stay listed with the reason you gave. What a node says counts for
    more than what you recorded: if an accepted node later says enough to be
    done, it is done. **If it later names the old root, your acceptance is
    removed and does not come back.** It is listed as still trusting, and if it

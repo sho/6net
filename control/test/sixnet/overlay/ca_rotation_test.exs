@@ -38,6 +38,7 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.InternalToken
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.ReconcileWorker
@@ -1689,9 +1690,157 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert printed =~
                ~s|"#{ctx.first.name}" (retired): finished. Every node says it no longer | <>
-                 "trusts it, but for 1 accepted without its word:"
+                 "trusts it, but for 1 accepted without its word."
 
+      assert printed =~
+               "of 2 active nodes that verify the gateway: 2 asked (1 no longer trust it, " <>
+                 "0 still trust it, 0 not known, 1 accepted), 0 not asked"
+
+      assert printed =~ "accepted without its word, 1:"
       assert printed =~ ~s|node #{ctx.server.id} (#{ctx.server.name}): "reimaged on Tuesday"|
+    end
+
+    test "say how many nodes were asked, and never that every node said so when some were not",
+         ctx do
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      issue()
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      run_queued()
+      Enum.each(ctx.fleet, &poll/1)
+
+      printed = capture_io(fn -> Release.ca_status() end)
+
+      assert printed =~
+               ~s|"#{ctx.first.name}" (retired): finished. Every node says it no longer trusts it.|
+
+      assert printed =~
+               "of 2 active nodes that verify the gateway: 2 asked (2 no longer trust it, " <>
+                 "0 still trust it, 0 not known, 0 accepted), 0 not asked"
+
+      refute printed =~ "not asked,"
+
+      # The fleet joined an hour ago, the root was retired sixteen minutes
+      # ago, and a device joins now: nothing it joined with carried the root.
+      ago = fn minutes -> DateTime.add(DateTime.utc_now(), -minutes, :minute) end
+      ids = Enum.map(ctx.fleet, & &1.id)
+
+      Repo.update_all(from(n in Sixnet.Overlay.Node, where: n.id in ^ids),
+        set: [inserted_at: ago.(60)]
+      )
+
+      Repo.update_all(from(k in CAKey, where: k.id == ^ctx.first.id), set: [retired_at: ago.(16)])
+      {late, _grant} = user_node_fixture(ctx.scope)
+      render(late)
+
+      %{retired: [counted]} = CARotation.status()
+      assert %{nodes: 3, asked: 2, done: 2, not_asked: 1} = counted
+      assert %{trusted_by: [], unknown: [], accepted: []} = counted
+
+      printed = capture_io(fn -> Release.ca_status() end)
+      refute printed =~ "Every node says"
+
+      assert printed =~
+               ~s|"#{ctx.first.name}" (retired): finished. Every node that was asked says | <>
+                 "it no longer trusts it."
+
+      assert printed =~
+               "of 3 active nodes that verify the gateway: 2 asked (2 no longer trust it, " <>
+                 "0 still trust it, 0 not known, 0 accepted), 1 not asked"
+
+      assert printed =~ "not asked, 1: each joined after"
+      assert printed =~ "does not name it"
+    end
+
+    test "say when a retirement is open only because what a node said can no longer be checked",
+         ctx do
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      issue()
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      run_queued()
+      Enum.each(ctx.fleet, &poll/1)
+
+      rendered_again(ctx.server)
+      {:ok, _pruned} = Store.prune_revisions(Repo, soon())
+
+      printed = capture_io(fn -> Release.ca_status() end)
+
+      assert printed =~
+               ~s|"#{ctx.first.name}" (retired): NOT finished, though no node is known to | <>
+                 "trust it: what 1 node(s) last said can no longer be checked."
+
+      assert printed =~ "whether this one had finished is not recorded"
+
+      assert printed =~
+               "of 2 active nodes that verify the gateway: 2 asked (1 no longer trust it, " <>
+                 "0 still trust it, 1 not known, 0 accepted), 0 not asked"
+
+      # A node that has never said is another matter, and the line says so.
+      :ok = TrustReport.record(ctx.laptop, nil)
+      printed = capture_io(fn -> Release.ca_status() end)
+      assert printed =~ ~s|"#{ctx.first.name}" (retired): NOT finished\n|
+    end
+
+    test "name a node whose only claim has lapsed, and say that is why", ctx do
+      claim = Repo.get_by!(NodeClaim, node_id: ctx.laptop.id)
+
+      {:ok, _lapsed} =
+        Overlay.set_claim_expiry(
+          ctx.scope,
+          ctx.laptop,
+          claim.tenant_id,
+          DateTime.add(DateTime.utc_now(), -60, :second),
+          shorten: true
+        )
+
+      {:ok, %{root: second}} = CARotation.stage()
+      aged(second, 16)
+      run_queued()
+      poll(ctx.server)
+
+      # It is not rendered, so it is not told of the root, and holds the move off.
+      assert {:error, {:not_converged, [only]}} = CARotation.activate(second.fingerprint)
+      assert %{reason: :not_rendered, render: :closed, lapsed: true} = only
+      assert only.node_id == ctx.laptop.id
+
+      printed = capture_io(fn -> Release.ca_status() end)
+
+      assert printed =~
+               "node #{ctx.laptop.id} (#{ctx.laptop.name}) does not hold it: its newest " <>
+                 "document, revision #{newest_revision(ctx.laptop)}, does not carry it, and " <>
+                 "it is not being rendered because a tenant's claim on it has lapsed"
+
+      # Forced past it, and the old root retired. It named the old root when
+      # it last polled, and cannot poll to say otherwise.
+      {:ok, %{stranded: [_laptop]}} = CARotation.activate(second.fingerprint, force: true)
+      issue()
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      run_queued()
+      poll(ctx.server)
+
+      %{retired: [%{trusted_by: [trusting]}]} = CARotation.status()
+      assert %{reason: :reports_it, render: :closed, lapsed: true} = trusting
+      assert trusting.node_id == ctx.laptop.id
+
+      printed = capture_io(fn -> Release.ca_status() end)
+
+      assert printed =~
+               "node #{ctx.laptop.id} (#{ctx.laptop.name}) said it trusts it when it last " <>
+                 "polled, and a tenant's claim on it has lapsed since"
+
+      # Its last word gone, what is left is its document, which is not being
+      # rendered again.
+      :ok = TrustReport.record(ctx.laptop, nil)
+      %{retired: [%{trusted_by: [told]}]} = CARotation.status()
+      assert %{reason: :rendered_with_it, render: :closed, lapsed: true} = told
+
+      printed = capture_io(fn -> Release.ca_status() end)
+
+      assert printed =~
+               "node #{ctx.laptop.id} (#{ctx.laptop.name}) is still told to trust it: its " <>
+                 "newest document carries it, and it is not being rendered because a " <>
+                 "tenant's claim on it has lapsed"
     end
 
     test "forced, say which nodes were left behind", ctx do

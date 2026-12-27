@@ -320,8 +320,9 @@ defmodule Sixnet.Release do
   Says where the certificate authority's roots stand, and writes nothing: each
   root with its state and the `sha256` it is named by; under each root nodes
   are told to trust, the nodes that do not hold it and why; and under each
-  retired root, whether its retirement is finished, with the nodes that still
-  trust it, the ones that do not say, and the ones accepted with `ca_accept/3`.
+  retired root, whether its retirement is finished, how many nodes were asked
+  and how many were not, and the nodes that still trust it, the ones of which
+  that is not known, and the ones accepted with `ca_accept/3`.
 
       bin/sixnet eval 'Sixnet.Release.ca_status()'
 
@@ -642,19 +643,9 @@ defmodule Sixnet.Release do
 
   defp ca_retired(retired), do: Enum.flat_map(retired, &ca_retirement/1)
 
-  defp ca_retirement(%{root: root, trusted_by: [], unknown: [], accepted: []}) do
-    ["#{ca_name(root)} (retired): finished. Every node says it no longer trusts it."]
-  end
-
-  defp ca_retirement(%{root: root, trusted_by: [], unknown: [], accepted: accepted}) do
-    [
-      "#{ca_name(root)} (retired): finished. Every node says it no longer trusts it, but " <>
-        "for #{length(accepted)} accepted without its word:"
-    ] ++ Enum.map(accepted, &ca_accepted/1)
-  end
-
   defp ca_retirement(%{root: root} = retirement) do
-    ["#{ca_name(root)} (retired): NOT finished"] ++
+    ["#{ca_name(root)} (retired): #{ca_finished(retirement)}", ca_counted(retirement)] ++
+      ca_not_asked(retirement) ++
       ca_listed(
         "still trusted by #{length(retirement.trusted_by)}:",
         retirement.trusted_by,
@@ -672,6 +663,54 @@ defmodule Sixnet.Release do
         retirement.accepted,
         &ca_accepted/1
       )
+  end
+
+  # The line a person reads first. "Every node" is said only of a fleet in
+  # which every node was asked.
+  defp ca_finished(%{asked: 0, not_asked: not_asked}) when not_asked > 0,
+    do: "finished. No node was asked."
+
+  defp ca_finished(%{trusted_by: [], unknown: []} = retirement) do
+    who = if retirement.not_asked == 0, do: "Every node", else: "Every node that was asked"
+
+    case length(retirement.accepted) do
+      0 -> "finished. #{who} says it no longer trusts it."
+      n -> "finished. #{who} says it no longer trusts it, but for #{n} accepted without its word."
+    end
+  end
+
+  defp ca_finished(%{trusted_by: [], unknown: unknown}) do
+    if Enum.all?(unknown, &(&1.reason == :not_kept)) do
+      "NOT finished, though no node is known to trust it: what #{length(unknown)} node(s) " <>
+        "last said can no longer be checked. Each said it does not trust the root, of a " <>
+        "document that is no longer kept (a superseded document is kept thirty days). A " <>
+        "retirement that had finished reads like this once a node has been away that long " <>
+        "and its document has changed; whether this one had finished is not recorded. " <>
+        "Each says again when it next polls."
+    else
+      "NOT finished"
+    end
+  end
+
+  defp ca_finished(_retirement), do: "NOT finished"
+
+  # These add up: the fleet is the asked and the not asked, and the asked are
+  # the four that follow.
+  defp ca_counted(retirement) do
+    "  of #{retirement.nodes} active nodes that verify the gateway: #{retirement.asked} " <>
+      "asked (#{retirement.done} no longer trust it, #{length(retirement.trusted_by)} still " <>
+      "trust it, #{length(retirement.unknown)} not known, #{length(retirement.accepted)} " <>
+      "accepted), #{retirement.not_asked} not asked"
+  end
+
+  defp ca_not_asked(%{not_asked: 0}), do: []
+
+  defp ca_not_asked(%{not_asked: not_asked, joined_by: joined_by}) do
+    [
+      "  not asked, #{not_asked}: each joined after #{ca_time(joined_by)}, when nothing a " <>
+        "device could join with still carried this root, and does not name it. A device " <>
+        "enrolled from a kept copy of the old roots names it, and is asked."
+    ]
   end
 
   defp ca_listed(_heading, [], _line), do: []
@@ -710,13 +749,33 @@ defmodule Sixnet.Release do
 
   defp ca_trusting(%{reason: :reports_it} = node) do
     "  node #{node.node_id} (#{node.name || "unnamed"}) said it trusts it when it last " <>
-      "polled; last heard #{ca_heard(node.last_seen_at)}"
+      "polled#{ca_refused(node)}; last heard #{ca_heard(node.last_seen_at)}"
   end
 
   defp ca_trusting(%{reason: :rendered_with_it} = node) do
     "  node #{node.node_id} (#{node.name || "unnamed"}) is still told to trust it: its " <>
-      "newest document carries it (run ca_rerender); last heard #{ca_heard(node.last_seen_at)}"
+      "newest document carries it#{ca_unrendered(node)}; last heard " <>
+      ca_heard(node.last_seen_at)
   end
+
+  # Why a node that names the root is not going to say anything else yet.
+  defp ca_refused(%{render: :closed, lapsed: true}) do
+    ", and a tenant's claim on it has lapsed since: it is refused when it polls, and " <>
+      "is not rendered, until the claim is renewed"
+  end
+
+  defp ca_refused(_node), do: ""
+
+  # Why a node's newest document is not the one it would be rendered now.
+  defp ca_unrendered(%{render: :closed, lapsed: true}) do
+    ", and it is not being rendered because a tenant's claim on it has lapsed: it keeps " <>
+      "that document and is refused when it polls, until the claim is renewed"
+  end
+
+  defp ca_unrendered(%{render: render}) when render in [:closed, :awaiting_gateway, :ungranted],
+    do: ", and it is not being rendered (#{render}), so it keeps that document"
+
+  defp ca_unrendered(_node), do: " (run ca_rerender)"
 
   defp ca_stranded([]), do: []
 
@@ -750,6 +809,17 @@ defmodule Sixnet.Release do
     do: "it has no document, because a network of its has no gateway"
 
   defp ca_reason(%{reason: :no_document}), do: "it has no document"
+
+  defp ca_reason(%{
+         reason: :not_rendered,
+         render: :closed,
+         lapsed: true,
+         rendered_revision: revision
+       }) do
+    "its newest document, revision #{revision}, does not carry it, and it is not being " <>
+      "rendered because a tenant's claim on it has lapsed: it keeps that document and is " <>
+      "refused when it polls, until the claim is renewed"
+  end
 
   defp ca_reason(%{reason: :not_rendered, render: render, rendered_revision: revision})
        when render in [:closed, :awaiting_gateway, :ungranted] do

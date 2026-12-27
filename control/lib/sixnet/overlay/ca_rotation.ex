@@ -218,6 +218,9 @@ defmodule Sixnet.Overlay.CARotation do
       `:closed` and `:awaiting_gateway` keep the document a node had).
 
   Those two are so whatever the node says: `reported` may name the root.
+  `lapsed` says a tenant's claim on the node has lapsed, which is one way a
+  render ends `:closed` (`Sixnet.Overlay.ClaimExpiry`): the node is refused
+  when it polls, and is rendered again when the claim is renewed.
     * `:not_reported` — its last poll did not say what it trusts, or it has
       not polled. `version` is the client it last said it runs.
     * `:not_installed` — it says it trusts `reported`, and the root is not
@@ -241,6 +244,7 @@ defmodule Sixnet.Overlay.CARotation do
             | :not_confirmed
             | :not_kept,
           render: atom() | nil,
+          lapsed: boolean(),
           reported: [String.t()] | nil,
           spoken_revision: non_neg_integer() | nil,
           rendered_revision: non_neg_integer() | nil,
@@ -252,12 +256,16 @@ defmodule Sixnet.Overlay.CARotation do
   A node that still trusts a retired root, or is still told to.
 
   `:reports_it` — its last poll named the root. `:rendered_with_it` — its
-  newest document carries it, so a render is owed.
+  newest document carries it, so a render is owed, or its renders end
+  without writing a document: `render` says how its last one ended, and
+  `lapsed` whether a tenant's claim on it has lapsed.
   """
   @type trusting :: %{
           node_id: Ecto.UUID.t(),
           name: String.t() | nil,
           reason: :reports_it | :rendered_with_it,
+          render: atom() | nil,
+          lapsed: boolean(),
           last_seen_at: DateTime.t() | nil
         }
 
@@ -300,6 +308,14 @@ defmodule Sixnet.Overlay.CARotation do
   is all of them but the gateway's own. `live` is in the order nodes are given
   the certificates. A retirement is finished when `trusted_by` and `unknown`
   are both empty.
+
+  Under a retired root the numbers add up: `nodes` is `asked` and
+  `not_asked`, and `asked` is `done`, `trusted_by`, `unknown` and `accepted`.
+  A node is not asked when it joined after `joined_by` and does not name the
+  root ("A retirement is finished when every node has said so").
+
+  The count and every list are read in one statement, so they are of the
+  same fleet.
   """
   @spec status() :: %{
           roots: [CA.root()],
@@ -308,6 +324,11 @@ defmodule Sixnet.Overlay.CARotation do
           retired: [
             %{
               root: CA.root(),
+              nodes: non_neg_integer(),
+              asked: non_neg_integer(),
+              not_asked: non_neg_integer(),
+              done: non_neg_integer(),
+              joined_by: DateTime.t() | nil,
               trusted_by: [trusting()],
               unknown: [unknown()],
               accepted: [accepted()]
@@ -316,12 +337,25 @@ defmodule Sixnet.Overlay.CARotation do
         }
   def status do
     roots = CA.roots()
+    standing = standings(roots)
+    of = fn root -> Map.get(standing, root.fingerprint, []) end
 
     %{
       roots: roots,
-      nodes: Repo.aggregate(fleet(), :count),
-      live: for(root <- roots, root.state != :retired, do: %{root: root, behind: behind(root)}),
-      retired: for(root <- roots, root.state == :retired, do: retirement(root))
+      # The same rows the lists below are made from, where there is a root to
+      # make any from.
+      nodes:
+        case roots do
+          [] -> Repo.aggregate(fleet(), :count)
+          [any | _rest] -> length(of.(any))
+        end,
+      live:
+        for(
+          root <- roots,
+          root.state != :retired,
+          do: %{root: root, behind: behind(of.(root))}
+        ),
+      retired: for(root <- roots, root.state == :retired, do: retirement(root, of.(root)))
     }
   end
 
@@ -409,7 +443,7 @@ defmodule Sixnet.Overlay.CARotation do
 
   # Runs inside `CA.activate/3`, under both locks.
   defp gate(root, force) do
-    behind = behind(root)
+    behind = root |> standing() |> behind()
     until = redeemable_until(root)
 
     cond do
@@ -512,7 +546,7 @@ defmodule Sixnet.Overlay.CARotation do
   end
 
   defp unknown(root, node_id) do
-    case Enum.find(standing(root), &(&1.node_id == node_id)) do
+    case Enum.find(standing(root), &(&1.node_id == node_id and asked?(&1, root))) do
       nil ->
         {:error, :unknown_node}
 
@@ -543,24 +577,32 @@ defmodule Sixnet.Overlay.CARotation do
   # own. A gateway is a node whose `gateway` listener the platform approved,
   # which is not something a tenant can say of its own node.
   defp fleet do
-    gateway =
-      from(service in NodeService,
-        where:
-          service.node_id == parent_as(:node).id and service.kind == :gateway and
-            service.status == :approved
-      )
-
-    from(node in Node, as: :node, where: node.status == :active and not exists(gateway))
+    from(node in Node, as: :node, where: node.status == :active and not exists(gateway()))
   end
 
-  # Each node of the fleet with what it was last rendered and what it last
-  # said, as far as `root` goes. A bundle is certificates one after another,
-  # so a document carrying a root is one containing its PEM.
+  defp gateway do
+    from(service in NodeService,
+      where:
+        service.node_id == parent_as(:node).id and service.kind == :gateway and
+          service.status == :approved
+    )
+  end
+
+  # Each node of the fleet, once for each of `roots`, with what it was last
+  # rendered and what it last said, as far as that root goes: a map from a
+  # root's fingerprint to its nodes, in the order of their ids. One statement
+  # for all of them, so every list and every count is of the same fleet at the
+  # same moment. A bundle is certificates one after another, so a document
+  # carrying a root is one containing its PEM.
   #
   # `since` is the documents rendered for the node from the one it says its
   # roots are from: whether they are all still there (`whole`), and whether
   # some or every one of them carries the root.
-  defp standing(%{certificate_pem: certificate_pem, fingerprint: fingerprint} = root) do
+  defp standings([]), do: %{}
+
+  defp standings(roots) do
+    named = for root <- roots, do: %{fingerprint: root.fingerprint, pem: root.certificate_pem}
+
     newest =
       from(revision in NodeConfigRevision,
         where: revision.node_id == parent_as(:node).id,
@@ -586,18 +628,25 @@ defmodule Sixnet.Overlay.CARotation do
             fragment(
               "coalesce(bool_or(coalesce(strpos(?->'gateway'->>'ca_pem', ?) > 0, false)), false)",
               revision.rendered,
-              type(^certificate_pem, :string)
+              parent_as(:root).pem
             ),
           every:
             fragment(
               "coalesce(bool_and(coalesce(strpos(?->'gateway'->>'ca_pem', ?) > 0, false)), false)",
               revision.rendered,
-              type(^certificate_pem, :string)
+              parent_as(:root).pem
             )
         }
       )
 
-    from(node in fleet(),
+    # The roots are what this is `from`, and the fleet is joined to them: a
+    # subquery that is joined may read only that binding in what it selects,
+    # and `since` selects on the root's certificate.
+    from(root in values(named, %{fingerprint: :string, pem: :string}),
+      as: :root,
+      cross_join: node in Node,
+      as: :node,
+      where: node.status == :active and not exists(gateway()),
       left_lateral_join: newest in subquery(newest),
       on: true,
       left_join: report in TrustReport,
@@ -610,20 +659,17 @@ defmodule Sixnet.Overlay.CARotation do
       left_join: mark in RenderMark,
       on: mark.node_id == node.id,
       left_join: acceptance in CAAcceptance,
-      on: acceptance.node_id == node.id and acceptance.root == ^fingerprint,
+      on: acceptance.node_id == node.id and acceptance.root == root.fingerprint,
       order_by: node.id,
       select: %{
+        root: root.fingerprint,
         node_id: node.id,
         name: node.name,
+        joined_at: node.inserted_at,
         rendered_revision: newest.revision,
-        rendered:
-          fragment(
-            "coalesce(strpos(?, ?) > 0, false)",
-            newest.ca_pem,
-            type(^certificate_pem, :string)
-          ),
+        rendered: fragment("coalesce(strpos(?, ?) > 0, false)", newest.ca_pem, root.pem),
         reported: report.roots,
-        held: fragment("coalesce(? = ANY(?), false)", type(^fingerprint, :string), report.roots),
+        held: fragment("coalesce(? = ANY(?), false)", root.fingerprint, report.roots),
         spoken_revision: report.revision,
         # Revisions of a node count up by one, so this many rows is every
         # document from the one it named to its newest, the named one too.
@@ -639,44 +685,69 @@ defmodule Sixnet.Overlay.CARotation do
         version: presence.version,
         last_seen_at: presence.last_seen_at,
         render: mark.outcome,
+        # A tenant's claim on the node has lapsed, by the clock a render is
+        # judged by (`Sixnet.Overlay.ClaimExpiry`).
+        lapsed:
+          fragment(
+            """
+            EXISTS (
+              SELECT 1 FROM node_claims claim
+               WHERE claim.node_id = ?
+                 AND claim.ended_at IS NULL
+                 AND claim.expires_at IS NOT NULL
+                 AND (claim.lapsed_at IS NOT NULL
+                      OR claim.expires_at <= (clock_timestamp() AT TIME ZONE 'UTC'))
+            )
+            """,
+            node.id
+          ),
         accepted: acceptance.reason,
         accepted_at: acceptance.at
       }
     )
-    |> asked(root)
     |> Repo.all()
+    |> Enum.group_by(& &1.root)
   end
+
+  defp standing(root), do: [root] |> standings() |> Map.get(root.fingerprint, [])
 
   # Of a retired root, a node that joined after the last join material
   # carrying it could be redeemed is asked only if it names the root.
-  defp asked(nodes, %{
-         state: :retired,
-         retired_at: %DateTime{} = retired_at,
-         fingerprint: fingerprint
-       }) do
-    joined_by =
-      DateTime.add(
-        retired_at,
-        EnrollmentFlow.preauth_ttl_seconds() + @join_material_margin_seconds,
-        :second
-      )
+  defp asked?(%{held: true}, _root), do: true
 
-    from([node, report: report] in nodes,
-      where:
-        node.inserted_at <= ^joined_by or
-          fragment("coalesce(? = ANY(?), false)", type(^fingerprint, :string), report.roots)
+  defp asked?(%{joined_at: joined_at}, %{state: :retired, retired_at: %DateTime{} = retired_at}),
+    do: DateTime.compare(utc(joined_at), joined_by(retired_at)) != :gt
+
+  defp asked?(_node, _live), do: true
+
+  defp joined_by(%DateTime{} = retired_at) do
+    DateTime.add(
+      retired_at,
+      EnrollmentFlow.preauth_ttl_seconds() + @join_material_margin_seconds,
+      :second
     )
   end
 
-  defp asked(nodes, _live), do: nodes
+  defp utc(%DateTime{} = at), do: at
+  defp utc(%NaiveDateTime{} = at), do: DateTime.from_naive!(at, "Etc/UTC")
 
   # A node holds a live root when it names it, of a document that carries it,
   # and every document rendered for it since carries it. See "Holding a root
   # takes the node's word, about a document that carries it".
-  defp behind(root) do
-    for node <- standing(root), not (node.held and node.whole and node.every) do
+  defp behind(nodes) do
+    for node <- nodes, not (node.held and node.whole and node.every) do
       node
-      |> Map.drop([:held, :rendered, :whole, :some, :every, :accepted, :accepted_at])
+      |> Map.drop([
+        :root,
+        :joined_at,
+        :held,
+        :rendered,
+        :whole,
+        :some,
+        :every,
+        :accepted,
+        :accepted_at
+      ])
       |> Map.put(:reason, reason(node))
     end
   end
@@ -689,25 +760,31 @@ defmodule Sixnet.Overlay.CARotation do
   defp reason(_node), do: :not_confirmed
 
   # See "A retirement is finished when every node has said so".
-  defp retirement(root) do
-    nodes = Enum.group_by(standing(root), &place/1)
+  defp retirement(root, nodes) do
+    {asked, not_asked} = Enum.split_with(nodes, &asked?(&1, root))
+    placed = Enum.group_by(asked, &place/1)
 
     %{
       root: root,
+      nodes: length(nodes),
+      asked: length(asked),
+      not_asked: length(not_asked),
+      done: length(Map.get(placed, :done, [])),
+      joined_by: if(root.retired_at, do: joined_by(root.retired_at)),
       trusted_by:
-        for node <- Map.get(nodes, :trusting, []) do
+        for node <- Map.get(placed, :trusting, []) do
           node
-          |> Map.take([:node_id, :name, :last_seen_at])
+          |> Map.take([:node_id, :name, :render, :lapsed, :last_seen_at])
           |> Map.put(:reason, if(node.held, do: :reports_it, else: :rendered_with_it))
         end,
       unknown:
-        for node <- Map.get(nodes, :unknown, []) do
+        for node <- Map.get(placed, :unknown, []) do
           node
           |> Map.take([:node_id, :name, :spoken_revision, :version, :last_seen_at])
           |> Map.put(:reason, unsettled(node))
         end,
       accepted:
-        for node <- Map.get(nodes, :accepted, []) do
+        for node <- Map.get(placed, :accepted, []) do
           node
           |> Map.take([:node_id, :name, :last_seen_at])
           |> Map.merge(%{reason: node.accepted, at: node.accepted_at})
