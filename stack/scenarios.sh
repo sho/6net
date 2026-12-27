@@ -255,20 +255,16 @@ ended() {
 
 client_state() { "$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -r .state; }
 
-# revoked_status DEVICE: what `6net status` says of a device that was revoked
-# and has stopped. client/README.md says `revoked`.
+# revoked_status DEVICE: `6net status` says a device that was revoked and has
+# stopped is revoked, whether the head or the config channel told it first.
 revoked_status() {
   local state
   state=$(client_state "$1")
-  case $state in
-    revoked) ok "6net status says revoked" ;;
-    live)
-      grep -q 'answered 403 unknown_peer' "$RUN/log/dev-$1.log" ||
-        fail "6net status says live, and the daemon was not stopped by a 403 unknown_peer"
-      seen "$1 stopped on the config channel's 403 unknown_peer, and 6net status still says live, not revoked"
-      ;;
-    *) fail "6net status says $state, not revoked" ;;
-  esac
+  [ "$state" = revoked ] || fail "6net status says $state, not revoked"
+  ok "6net status says revoked"
+  if grep -q 'answered 403 unknown_peer' "$RUN/log/dev-$1.log"; then
+    note "$1 was told by the config channel (403 unknown_peer), before the head"
+  fi
 }
 
 # ---------------------------------------------------------------------------

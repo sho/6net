@@ -328,7 +328,8 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
 
 The daemon stops and exits 3, which the systemd unit does not restart. It
 learns of a revocation in two ways, and either is enough: the config channel
-answers `401 node_revoked`, or the head answers a poll with `404 node not
+answers `401 node_revoked`, or `403 unknown_peer` from every gateway the
+device could reach it through; or the head answers a poll with `404 node not
 found`. An outage or a restart of the head or the gateway is neither, and is
 waited out.
 

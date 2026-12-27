@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -904,5 +905,66 @@ func TestTheEnvironmentsGatewayInTheLegacyRangeIsTakenAsGiven(t *testing.T) {
 	}
 	if want := netip.MustParseAddrPort("[fd7a:115c:a1e0:2::1]:443"); env.GatewayAddr != want {
 		t.Fatalf("GatewayAddr = %v, want %v as given", env.GatewayAddr, want)
+	}
+}
+
+// A revoked node is told so three ways, and each is the same revocation:
+// the head ending the session, the config channel's node_revoked, and the
+// unknown_peer 6net answers a node whose address names nothing any more.
+// Nothing else is one, and neither is an unknown_peer from the exchange,
+// which is a first join that was never admitted.
+func TestRevokedIsWhicheverRefusalCameFirst(t *testing.T) {
+	headSaid, stop := context.WithCancelCause(context.Background())
+	stop(tsnode.ErrNodeRevoked)
+
+	for name, c := range map[string]struct {
+		ctx     context.Context
+		err     error
+		revoked bool
+	}{
+		"the head": {headSaid, context.Canceled, true},
+		"config channel, node_revoked": {
+			context.Background(),
+			exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 401, Reason: "node_revoked"}),
+			true,
+		},
+		"config channel, unknown_peer": {
+			context.Background(),
+			exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 403, Reason: "unknown_peer"}),
+			true,
+		},
+		"config channel, bad_credential": {
+			context.Background(),
+			exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 401, Reason: "bad_credential"}),
+			false,
+		},
+		"config channel, organization_closed": {
+			context.Background(),
+			&config.HTTPError{StatusCode: 401, Reason: "organization_closed"},
+			false,
+		},
+		"the exchange, unknown_peer": {
+			context.Background(),
+			exitcodes.Wrap(exitcodes.EnrollRefused, &HTTPError{StatusCode: 403, Reason: "unknown_peer"}),
+			false,
+		},
+		"a clean stop": {context.Background(), context.Canceled, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := Revoked(c.ctx, c.err)
+			if !c.revoked {
+				if got != nil {
+					t.Fatalf("Revoked = %v, want nil", got)
+				}
+				return
+			}
+
+			if !errors.Is(got, tsnode.ErrNodeRevoked) {
+				t.Fatalf("Revoked = %v, want ErrNodeRevoked", got)
+			}
+			if code, fatal := exitcodes.Of(got); !fatal || code != exitcodes.EnrollRefused {
+				t.Fatalf("Revoked exits (%d, %v), want (%d, true)", code, fatal, exitcodes.EnrollRefused)
+			}
+		})
 	}
 }
