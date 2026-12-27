@@ -94,7 +94,7 @@ Optional settings:
 | Name | Default | What it is |
 |---|---|---|
 | `PORT` | 4010 | Where it listens, without TLS. Cookies need HTTPS, so TLS must end at a proxy in front |
-| `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
+| `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **It must be set when the service is behind a proxy. Without it everyone behind the proxy counts as one caller: the sign-in limits soon refuse them all, and one request a minute stops every device from leaving ("A device that leaves")** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
 | `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. See [below](#when-a-devices-sign-in-lapses) |
@@ -140,17 +140,30 @@ control plane's route of the same name at `CONTROL_URL`.
 - **What comes back is the control plane's answer**, its status and body
   unchanged: `200 {"status":"revoked"}`, also for a device that was revoked
   already, such as one removed on the home page; `401` for a credential that
-  is not that node's. The device removes its identity only on the first.
+  is not that node's. The device removes its identity only on the first. It
+  is always sent on as JSON, with `X-Content-Type-Options: nosniff`, whatever
+  the control plane called it.
 - **When the control plane does not answer** within four seconds, or answers
   with a redirect, which is not followed, this service answers `503
   revocation_unavailable`. The device removes nothing, and `leave` can be run
-  again.
+  again. The same when what answered was not an answer of the control
+  plane's: not `application/json`, compressed, or more than 4096 bytes. This
+  is the address people sign in at, and a page served from it would be read
+  as this service's. An answer is not asked for compressed and is not
+  unpacked, and no more than 4096 bytes of one are read, so it cannot be made
+  to take more room here than it took on the way.
 - **It is the node's request, not this service's.** It is sent without
   `CONTROL_CREDENTIAL`, it is passed on while the service is paused, and it
-  writes nothing here. The device goes from its owner's home page and from
-  `6net devices` when the control API's events say so, as after any other
-  change. The login the device had is not ended by this, here or on the
-  device: `6net logout` ends it, before `leave` or after.
+  writes nothing here. One pause holds it back: "an answer was not
+  recognised". What answers at `CONTROL_URL` may then not be the control
+  plane, and a node's credential is not sent to it; the device is answered
+  `503 revocation_unavailable` and can leave when an operator has looked. The
+  other pauses are about a control plane that is not as this service left
+  it, and that is still the one a node withdraws at. The device goes from
+  its owner's home page and from `6net devices` when the control API's
+  events say so, as after any other change. The login the device had is not
+  ended by this, here or on the device: `6net logout` ends it, before
+  `leave` or after.
 - **Nobody is signed in, and nothing is checked here.** This service cannot
   check a node credential: only the control plane holds what it is checked
   against. A node of another tenant that calls this route gains nothing it
@@ -165,8 +178,14 @@ control plane's route of the same name at `CONTROL_URL`.
   from, thirty a minute, and every one passed on comes from this service's
   address. So all the devices leaving through this service share that
   thirty, and more than that in a minute are answered `429` by the control
-  plane and can leave a minute later. `TRUSTED_PROXY` must be set for callers
-  to be told apart.
+  plane and can leave a minute later.
+- **`TRUSTED_PROXY` must be set when this service is behind a proxy**, as it
+  is wherever TLS ends in front of it. Without it every request comes from
+  the proxy's address, so everyone is one caller and shares one count of ten
+  in ten minutes: a single request a minute, from anybody, with any body of
+  the right shape, keeps that count full, and every device that leaves
+  through this service is answered `429` for as long as it goes on. With it
+  a caller is the address the proxy saw, an IPv4 address or an IPv6 `/64`.
 
 `6net logout` is the other way a signed-in device goes, and is this service's
 own: it takes the device out of the account with the CLI token

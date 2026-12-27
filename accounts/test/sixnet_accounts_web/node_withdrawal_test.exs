@@ -4,8 +4,10 @@ defmodule SixnetAccountsWeb.NodeWithdrawalTest do
 
   import ExUnit.CaptureLog
 
+  alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.Client
   alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Control.Verdict
 
   @route "/overlay/self/revoke"
   @node_id "0193a000-0000-7000-8000-0000000000aa"
@@ -43,6 +45,7 @@ defmodule SixnetAccountsWeb.NodeWithdrawalTest do
     assert conn.status == 200
     assert conn.resp_body == ~s({"status":"revoked"})
     assert header(conn, "content-type") == "application/json; charset=utf-8"
+    assert header(conn, "x-content-type-options") == "nosniff"
     assert header(conn, "cache-control") == "no-store"
 
     assert_received {:passed_on, sent, body}
@@ -52,22 +55,67 @@ defmodule SixnetAccountsWeb.NodeWithdrawalTest do
     # A node's withdrawal is the node's, not this tenant's.
     assert get_req_header(sent, "authorization") == []
     assert get_req_header(sent, "idempotency-key") == []
+    # An answer is asked for as it is, not packed.
+    assert get_req_header(sent, "accept-encoding") == ["identity"]
     refute_received {:passed_on, _conn, _body}
   end
 
   test "whatever the control plane answers comes back with its status and body as they were" do
-    for {status, body} <- [
-          {401, ~s({"error":"unauthorized"})},
-          {429, ~s({"error":"rate_limited"})},
-          {503, ~s({"error":"revocation_unavailable"})},
-          {403, ~s({"error":"unknown_peer","detail":"said  as it was"})},
-          {500, "not json at all"}
+    for {status, body, type} <- [
+          {401, ~s({"error":"unauthorized"}), "application/json; charset=utf-8"},
+          {429, ~s({"error":"rate_limited"}), "application/json"},
+          {503, ~s({"error":"revocation_unavailable"}), "Application/JSON; charset=utf-8"},
+          {403, ~s({"error":"unknown_peer","detail":"said  as it was"}), "application/json"},
+          {500, "", "application/json"}
         ] do
-      control_says(status, body, [{"content-type", "text/plain"}])
+      control_says(status, body, [{"content-type", type}])
       conn = leave(from_address(build_conn(), "192.0.2.#{status - 400 + 1}"))
 
       assert {conn.status, conn.resp_body} == {status, body}
-      assert header(conn, "content-type") == "text/plain"
+      # Ours, whatever it said of its own.
+      assert header(conn, "content-type") == "application/json; charset=utf-8"
+      assert header(conn, "x-content-type-options") == "nosniff"
+    end
+  end
+
+  # This is the address people sign in at. What something at the control
+  # plane's address says in another form is not served from it.
+  test "an answer that is not JSON is not passed on" do
+    page = ~s(<html><script>document.location="https://elsewhere.test"</script></html>)
+
+    for {headers, body} <- [
+          {[{"content-type", "text/html; charset=utf-8"}], page},
+          {[{"content-type", "text/plain"}], ~s({"status":"revoked"})},
+          {[{"content-type", "text/html"}, {"x-content-type-options", "nosniff"}], page},
+          {[{"content-type", "application/jsonp"}], page},
+          {[{"content-type", "image/svg+xml"}], page}
+        ] do
+      control_says(200, body, headers)
+      conn = leave()
+
+      assert json_response(conn, 503) == %{"error" => "revocation_unavailable"}
+      refute conn.resp_body =~ "script"
+    end
+
+    # No content type at all.
+    Req.Test.stub(Client, &Plug.Conn.send_resp(&1, 200, ~s({"status":"revoked"})))
+    assert json_response(leave(), 503) == %{"error" => "revocation_unavailable"}
+  end
+
+  # Unpacked, a few bytes can be made into as many as the sender likes.
+  test "an answer that comes compressed is not unpacked, and is not passed on" do
+    for packed <- [
+          :zlib.gzip(~s({"status":"revoked"})),
+          :zlib.gzip(String.duplicate("0", 4_000_000))
+        ] do
+      assert byte_size(packed) < 4_096
+
+      control_says(200, packed, [
+        {"content-type", "application/json"},
+        {"content-encoding", "gzip"}
+      ])
+
+      assert json_response(leave(), 503) == %{"error" => "revocation_unavailable"}
     end
   end
 
@@ -89,6 +137,41 @@ defmodule SixnetAccountsWeb.NodeWithdrawalTest do
 
     assert leave().status == 200
     assert_received {:passed_on, _conn, _body}
+  end
+
+  # The other pauses are about a control plane that is not as we left it. This
+  # one is about what answers at its address not being the control plane.
+  describe "while the service is paused because an answer was not recognised" do
+    test "nothing is sent, and leave is told there was no answer" do
+      {:pause, reason} =
+        Verdict.decide(:other, {:ok, %Answer{status: 200, body: nil}}, fn _body -> true end, %{})
+
+      for reason <- [reason, reason <> ", for device_remove 0193a000-0000-7000-8000-0000000000bb"] do
+        Repo.delete_all("control_state")
+        # It would say yes, if it were asked.
+        control_says(200, ~s({"status":"revoked"}))
+        State.pause(reason)
+        assert State.unrecognised?()
+
+        assert json_response(leave(), 503) == %{"error" => "revocation_unavailable"}
+        refute_received {:passed_on, _conn, _body}
+      end
+    end
+
+    test "it is that pause and no other" do
+      refute State.unrecognised?()
+
+      for reason <- [
+            "the credential was refused (401)",
+            "something we know of was not found",
+            "the last event read has changed",
+            "an operator saw that an answer was not recognised"
+          ] do
+        Repo.delete_all("control_state")
+        State.pause(reason)
+        refute State.unrecognised?()
+      end
+    end
   end
 
   describe "when the control plane gives no answer, leave is told so and removes nothing" do
@@ -115,6 +198,55 @@ defmodule SixnetAccountsWeb.NodeWithdrawalTest do
     test "a body longer than any answer is" do
       control_says(200, String.duplicate("x", 4_097))
       assert json_response(leave(), 503) == %{"error" => "revocation_unavailable"}
+
+      control_says(200, String.duplicate("x", 4_096))
+      assert leave(from_address(build_conn(), "192.0.2.9")).status == 200
+    end
+
+    # Over a real connection, where a body arrives in pieces: the reading
+    # stops at the first piece that is too many, and the rest is never taken.
+    test "a body with no end is not read to its end" do
+      {:ok, listening} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listening)
+      piece = String.duplicate("x", 65_536)
+      pieces = 1_024
+
+      server =
+        Task.async(fn ->
+          {:ok, socket} = :gen_tcp.accept(listening, 5_000)
+          {:ok, _request} = :gen_tcp.recv(socket, 0, 5_000)
+
+          :ok =
+            :gen_tcp.send(
+              socket,
+              "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n" <>
+                "content-length: #{pieces * byte_size(piece)}\r\n\r\n"
+            )
+
+          Enum.reduce_while(1..pieces, 0, fn _n, sent ->
+            case :gen_tcp.send(socket, piece) do
+              :ok -> {:cont, sent + byte_size(piece)}
+              {:error, _closed} -> {:halt, sent}
+            end
+          end)
+        end)
+
+      settings = Application.fetch_env!(:sixnet_accounts, Client)
+      on_exit(fn -> Application.put_env(:sixnet_accounts, Client, settings) end)
+
+      Application.put_env(
+        :sixnet_accounts,
+        Client,
+        settings |> Keyword.delete(:plug) |> Keyword.put(:base_url, "http://127.0.0.1:#{port}")
+      )
+
+      {microseconds, conn} = :timer.tc(fn -> leave() end)
+
+      assert json_response(conn, 503) == %{"error" => "revocation_unavailable"}
+      # Given up at once, not when the time for an answer ran out.
+      assert microseconds < 2_000_000
+      # What the sender got rid of is what the connection's buffers held.
+      assert Task.await(server, 10_000) < div(pieces * byte_size(piece), 4)
     end
 
     test "something that goes wrong in the request" do

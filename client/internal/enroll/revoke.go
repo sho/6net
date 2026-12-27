@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sho/6net/client/internal/origin"
@@ -58,6 +60,11 @@ func RevokeNode(ctx context.Context, store *state.Store) error {
 		return errors.New("Couldn't confirm with the control service that this machine left the network. Nothing was removed from this machine. Check the connection and run leave again.")
 	}
 	defer response.Body.Close()
+	// Withdrawals are counted, and the count is not this machine's alone. The
+	// connection is fine: checking it would help nobody.
+	if response.StatusCode == http.StatusTooManyRequests {
+		return errors.New("Too many devices are leaving at once, and the control service did not take this one. Nothing was removed from this machine. Run leave again in " + waitFor(response.Header.Get("Retry-After")) + ".")
+	}
 	if response.StatusCode != http.StatusOK {
 		return errors.New("the control service did not confirm that this machine left the network. Nothing was removed from this machine. Check the connection and run leave again.")
 	}
@@ -69,4 +76,16 @@ func RevokeNode(ctx context.Context, store *state.Store) error {
 		return errors.New("the control service did not confirm that this machine left the network. Nothing was removed from this machine. Check the connection and run leave again.")
 	}
 	return nil
+}
+
+// waitFor is how long a refusal said to wait, in words: a minute, unless it
+// named a longer time in whole seconds, and never more than an hour, which is
+// longer than any count of withdrawals is kept.
+func waitFor(retryAfter string) string {
+	seconds, err := strconv.Atoi(strings.TrimSpace(retryAfter))
+	if err != nil || seconds <= 60 {
+		return "a minute"
+	}
+	minutes := (min(seconds, 3600) + 59) / 60
+	return strconv.Itoa(minutes) + " minutes"
 }

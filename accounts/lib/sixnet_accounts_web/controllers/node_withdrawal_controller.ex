@@ -27,9 +27,10 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
 
   ## What is answered
 
-  - What the control plane answered, unchanged, when it answered: `200
-    {"status":"revoked"}`, also for a node that was revoked already; `401
-    unauthorized`; `429 rate_limited`; `503 revocation_unavailable`.
+  - What the control plane answered, its status and body unchanged, when it
+    answered in JSON: `200 {"status":"revoked"}`, also for a node that was
+    revoked already; `401 unauthorized`; `429 rate_limited`; `503
+    revocation_unavailable`. It is always sent on as JSON.
   - `401 unauthorized`, without asking, for a body that is not a node id and a
     credential of a length either can have: what the control plane says of
     one.
@@ -38,7 +39,11 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
     the address they come from, and every one passed on comes from this
     service's. Its limit is thirty a minute, so one caller cannot use it up.
   - `503 revocation_unavailable` when the control plane did not answer, or
-    answered with a redirect. `6net leave` then removes nothing and can be run
+    answered with a redirect, with something that is not JSON, or at more
+    length than any answer of its has. The same, with nothing sent, while the
+    service is paused because an answer was not recognised: what is at the
+    control plane's address may not be the control plane, and is not given a
+    node's credential. `6net leave` then removes nothing and can be run
     again.
   """
 
@@ -55,8 +60,13 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
   def revoke(conn, _params) do
     with {:ok, node_id, credential} <- asked(conn.body_params),
          :ok <- RateLimit.hit(:node_withdrawal_by_caller, ClientAddress.caller(conn)),
-         {:ok, {status, body, type}} <- Client.withdraw_node(node_id, credential) do
-      conn |> put_resp_header("content-type", type) |> send_resp(status, body)
+         {:ok, {status, body}} <- Client.withdraw_node(node_id, credential) do
+      # Always as JSON, and never as whatever it might be taken for: this is
+      # the address people sign in at.
+      conn
+      |> put_resp_content_type("application/json")
+      |> put_resp_header("x-content-type-options", "nosniff")
+      |> send_resp(status, body)
     else
       :malformed ->
         error(conn, 401, "unauthorized")
