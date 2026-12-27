@@ -321,6 +321,58 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert registered_at(one, laptop) == when_one
     end
 
+    # A tenant that lets a device go by the enrolment that gave it lets go of
+    # that claim alone, so it has to be told which enrolment that was.
+    test "and each tenant is told the enrolment that made its claim, and no other's", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      first = claim_enrollment(one, laptop)
+      assert is_binary(first)
+      assert read(one, "/nodes/#{laptop.id}")["enrollment_id"] == first
+
+      material = mint!(two)
+      assert {200, _answer} = attach(laptop, material)
+      run_jobs()
+      assert read(two, "/nodes/#{laptop.id}")["enrollment_id"] == material["enrollment_id"]
+      assert read(one, "/nodes/#{laptop.id}")["enrollment_id"] == first
+
+      for tenant <- [one, two],
+          %{"nodes" => nodes} = read(tenant, "/nodes"),
+          %{"node_id" => id} = node <- nodes do
+        assert Map.has_key?(node, "enrollment_id")
+        # Nobody enrolled the gateway, so no enrolment names its place there.
+        if id == ctx.gateway, do: assert(is_nil(node["enrollment_id"]))
+        if id == laptop.id, do: assert(is_binary(node["enrollment_id"]))
+      end
+
+      # Let go of and given again, it is the enrolment of the giving: taking
+      # the old one back then ends nothing.
+      revoke!(two, laptop)
+      again = mint!(two)
+      assert {200, _answer} = attach(laptop, again)
+      run_jobs()
+      assert read(two, "/nodes/#{laptop.id}")["enrollment_id"] == again["enrollment_id"]
+
+      assert %{"status" => "revoked"} =
+               call!(two.credential, :delete, "/enrollments/#{material["enrollment_id"]}", 200)
+
+      assert read(two, "/nodes/#{laptop.id}")["enrollment_id"] == again["enrollment_id"]
+
+      assert %{"status" => "revoked"} =
+               call!(two.credential, :delete, "/enrollments/#{again["enrollment_id"]}", 200)
+
+      read(two, "/nodes/#{laptop.id}", 404)
+      assert read(one, "/nodes/#{laptop.id}")["enrollment_id"] == first
+    end
+
+    defp claim_enrollment(tenant, laptop) do
+      Repo.one!(
+        from(c in NodeClaim,
+          where: c.node_id == ^laptop.id and c.tenant_id == ^tenant.id and is_nil(c.ended_at),
+          select: c.enrollment_id
+        )
+      )
+    end
+
     defp registered_at(tenant, laptop) do
       %{"registered_at" => at} = read(tenant, "/nodes/#{laptop.id}")
       {:ok, at, 0} = DateTime.from_iso8601(at)
