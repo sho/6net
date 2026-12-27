@@ -1,0 +1,56 @@
+# The 6net .deb and .rpm. release/package.sh fills in @ARCH@ and @VERSION@ and
+# runs nfpm beside the staged 6net, LICENSE, THIRD-PARTY-NOTICES.txt and copyright.
+#
+# The package carries the binary and its licences and nothing else: no unit, no
+# user, no scripts. `sudo 6net install` writes the systemd unit and creates
+# what it needs, and /usr/bin/6net is a root-owned path it accepts as it stands.
+name: 6net
+arch: @ARCH@
+platform: linux
+version: @VERSION@
+release: "1"
+section: net
+priority: optional
+# No address yet: nothing in this repository names one for packages.
+maintainer: The 6net authors
+vendor: 6net
+homepage: https://6net.io
+license: MIT
+description: |-
+  Client for 6net, an IPv6-only overlay network.
+  One device joins once and gets an address in each of its organizations.
+
+rpm:
+  # Not the machine that happened to build it.
+  buildhost: localhost
+
+contents:
+  - src: 6net
+    dst: /usr/bin/6net
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  # Debian's one licence file, and the only file under /usr/share/doc that a
+  # slim container image keeps: 6net's LICENSE followed by the notices.
+  - src: copyright
+    dst: /usr/share/doc/6net/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: LICENSE
+    dst: /usr/share/licenses/6net/LICENSE
+    packager: rpm
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: THIRD-PARTY-NOTICES.txt
+    dst: /usr/share/licenses/6net/THIRD-PARTY-NOTICES.txt
+    packager: rpm
+    file_info:
+      mode: 0644
+      owner: root
+      group: root

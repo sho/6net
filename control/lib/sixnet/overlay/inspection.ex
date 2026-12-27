@@ -83,9 +83,10 @@ defmodule Sixnet.Overlay.Inspection do
     presences = presences_by_node(node_ids)
     services = services_by_node(org.id, node_ids)
     owners = owners_by_node(Enum.map(grants, & &1.node))
+    claimed = NodeClaims.claimed_in(node_ids, org.id)
 
     grants
-    |> Enum.map(&machine_entry(&1, presences, services, owners))
+    |> Enum.map(&machine_entry(&1, presences, services, owners, claimed))
     |> Enum.sort_by(& &1.dns_label)
   end
 
@@ -287,13 +288,16 @@ defmodule Sixnet.Overlay.Inspection do
   defp subnet(%Postgrex.INET{address: address, netmask: netmask}),
     do: "#{:inet.ntoa(address)}/#{netmask}"
 
-  defp machine_entry(%NodeGrant{node: node} = grant, presences, services, owners) do
+  defp machine_entry(%NodeGrant{node: node} = grant, presences, services, owners, claimed) do
     presence = Map.get(presences, node.id)
 
     %{
       node_id: node.id,
       name: node.name,
       owner: Map.fetch!(owners, node.id),
+      # When the network's tenant came to have it, which for a device another
+      # tenant enrolled is later than the time in its id.
+      registered_at: Map.get(claimed, node.id),
       address: Render.address(grant),
       dns_label: grant.dns_label,
       tags: grant.tags || [],
