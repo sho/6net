@@ -1,0 +1,72 @@
+name: stack
+
+# Stands the control plane, the head, the relay, the gateway and several
+# devices up on the runner, and sends traffic between the devices:
+# stack/README.md. It runs only where it can tell something: on a change to
+# the client, the control plane, or the revisions they are tested with.
+
+on:
+  pull_request:
+    paths:
+      - 'client/**'
+      - 'control/**'
+      - 'stack/**'
+      - '.github/workflows/stack.yml'
+  workflow_dispatch:
+    inputs:
+      head_ref:
+        description: A branch, tag or commit of the head to test in place of the one in stack/stack.lock
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sixnet_stack
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      STACK_DATABASE_URL: ecto://postgres:postgres@127.0.0.1:5432/sixnet_stack
+      HEAD_REF: ${{ inputs.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20.5'
+
+      # The newest Go, not client/go.mod's: the head and the client each name
+      # a version of their own, and this builds both.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: client/go.sum
+
+      # The built head and relay, and the control plane's compiled
+      # dependencies.
+      - uses: actions/cache@v4
+        with:
+          path: stack/.cache
+          key: stack-${{ runner.os }}-${{ hashFiles('stack/stack.lock', 'control/mix.lock') }}
+          restore-keys: stack-${{ runner.os }}-
+
+      - run: stack/run ${HEAD_REF:+--head-ref "$HEAD_REF"}
