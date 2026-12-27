@@ -12,7 +12,7 @@ defmodule SixnetWeb.OverlayInternalRouter do
 
   | Route | Who it is | What it answers |
   |---|---|---|
-  | `POST /internal/gateway/cert` | `Sixnet.Overlay.InternalToken` | a leaf, its key, and the root to chain it to |
+  | `POST /internal/gateway/cert` | `Sixnet.Overlay.InternalToken` | a leaf, its key, and the roots nodes are told to trust |
 
   It shares a listener with the node-facing router rather than binding a second
   port, because the two are the same container reached from two sides of the

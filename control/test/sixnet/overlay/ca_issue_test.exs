@@ -109,10 +109,10 @@ defmodule Sixnet.Overlay.CAIssueTest do
       end
     end
 
-    test "it carries the root along, and it is the same root root_pem/0 answers" do
+    test "it carries the root along, and it is the same root trust_pem/0 answers" do
       leaf = issue()
 
-      assert leaf.ca_pem == CA.root_pem()
+      assert leaf.ca_pem == CA.trust_pem()
       assert leaf.ca_pem =~ "BEGIN CERTIFICATE"
     end
 
@@ -180,7 +180,7 @@ defmodule Sixnet.Overlay.CAIssueTest do
 
     test "its authority key identifier names the root that signed it" do
       leaf = issue()
-      root = decode(CA.root_pem())
+      root = decode(CA.trust_pem())
 
       {:AuthorityKeyIdentifier, authority, _issuer, _serial} =
         extension_value(leaf, {2, 5, 29, 35})

@@ -44,6 +44,7 @@ defmodule Sixnet.Overlay.Config do
   rather than one per revision.
   """
 
+  alias Sixnet.Overlay.ConfigCursor
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.Render.Store
@@ -84,10 +85,15 @@ defmodule Sixnet.Overlay.Config do
 
   The subscription is taken before the first read and given back on every path
   out — see "The long poll subscribes before it reads".
+
+  The revision the node named is noted on the way in
+  (`Sixnet.Overlay.ConfigCursor`): this is the node's own poll, and `since` is
+  its word for the document it holds.
   """
   @spec await(Node.t(), non_neg_integer() | nil, non_neg_integer()) ::
           {:ok, map()} | :unchanged | {:error, :not_rendered}
   def await(%Node{id: node_id} = node, since, timeout_ms) when is_integer(timeout_ms) do
+    :ok = ConfigCursor.record(node, since)
     :ok = Store.subscribe_config(node_id)
 
     answer = poll(node, since, System.monotonic_time(:millisecond) + timeout_ms)

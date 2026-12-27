@@ -2634,13 +2634,17 @@ defmodule Sixnet.Overlay do
   defdelegate admit_internal_bearer(token), to: InternalToken, as: :verify
 
   @doc """
-  The internal CA's public root PEM. See `Sixnet.Overlay.CA.root_pem/0`.
+  The internal CA's roots a node is to trust, as PEM. See
+  `Sixnet.Overlay.CA.trust_pem/0`.
 
-  A public certificate, not a secret: a joining node is handed it in its join
-  material so the connector's first exchange can verify the gateway's TLS.
+  Public certificates, not a secret: a joining node is handed them in its join
+  material so the connector's first exchange can verify the gateway's TLS. One
+  certificate, and two while one root is replacing another — a node that joins
+  then has to trust whichever of them signs the gateway's certificate by the
+  time it connects.
   """
   @spec gateway_ca_pem() :: String.t()
-  defdelegate gateway_ca_pem, to: CA, as: :root_pem
+  defdelegate gateway_ca_pem, to: CA, as: :trust_pem
 
   @doc """
   A gateway TLS certificate for the platform's overlay hostname.

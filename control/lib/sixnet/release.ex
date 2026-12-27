@@ -4,6 +4,7 @@ defmodule Sixnet.Release do
   installed.
   """
   alias Sixnet.Import.Gentility
+  alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Repo
@@ -314,6 +315,224 @@ defmodule Sixnet.Release do
 
   defp regions([]), do: "no regions"
   defp regions(ids), do: "regions " <> Enum.join(ids, ", ")
+
+  @doc """
+  Says where the certificate authority's roots stand, and writes nothing: each
+  root with its state, and for each root nodes are told to trust, the active
+  nodes that do not hold it and why.
+
+      bin/sixnet eval 'Sixnet.Release.ca_status()'
+
+  A node holds a root when the config document it last said it has carries the
+  root's certificate. `README.md` has the procedure this is read during.
+  """
+  def ca_status do
+    status = with_services(fn -> CARotation.status() end)
+
+    IO.puts(
+      Enum.join(
+        ["certificate authority roots, oldest first:"] ++
+          Enum.map(status.roots, &("  " <> ca_root(&1))) ++
+          ["active nodes: #{status.active_nodes}"] ++
+          Enum.flat_map(status.live, &ca_held(&1, status.active_nodes)),
+        "\n"
+      )
+    )
+  end
+
+  @doc """
+  Mints a second root and has every node told to trust it beside the one that
+  issues. Nothing is signed with it until `ca_activate/1`.
+
+      bin/sixnet eval 'Sixnet.Release.ca_stage()'
+
+  The running service does the renders. Follow it with `ca_status/0`.
+  """
+  def ca_stage do
+    case with_services(fn -> CARotation.stage() end) do
+      {:ok, %{root: root, queued: queued}} ->
+        IO.puts("""
+        staged #{ca_name(root)}, key #{root.key_id}
+        queued a render of #{queued} active nodes, so that each is told to trust it
+        Nothing is signed with it yet. Run ca_status to see which nodes hold it.
+        """)
+
+      {:error, :rotation_in_progress} ->
+        raise "Two roots are already live. Finish that rotation, or abandon it with " <>
+                "ca_retire, before staging another. Nothing was changed."
+
+      {:error, reason} ->
+        raise "No root was staged: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Moves issuance to the other live root. It refuses while any active node does
+  not hold that root, and names them:
+
+      bin/sixnet eval 'Sixnet.Release.ca_activate()'
+
+  `force: true` moves it anyway. Each node named then has to join again,
+  unless it fetches its document before the gateway changes certificate:
+
+      bin/sixnet eval 'Sixnet.Release.ca_activate(force: true)'
+
+  The gateway is given a certificate under the new root the next time it asks
+  for one. Restart it, so that it asks now. Run this again to move issuance
+  back, for as long as neither root has been retired.
+  """
+  def ca_activate(opts \\ []) do
+    case with_services(fn -> CARotation.activate(opts) end) do
+      {:ok, %{issuing: issuing, superseded: superseded, stranded: stranded}} ->
+        IO.puts(
+          Enum.join(
+            [
+              "#{ca_name(issuing)} now issues. #{ca_name(superseded)} is still trusted.",
+              "Restart the gateway so that it asks for a certificate under it."
+            ] ++ ca_stranded(stranded),
+            "\n"
+          )
+        )
+
+      {:error, {:not_converged, behind}} ->
+        IO.puts(Enum.map_join(behind, "\n", &ca_behind/1))
+
+        raise "#{length(behind)} active node(s) do not hold the root issuance would move to. " <>
+                "Nothing was changed. Wait for them, or pass force: true: each one that has " <>
+                "not fetched its document when the gateway changes certificate has to join again."
+
+      {:error, :nothing_to_activate} ->
+        raise "There is one live root, so there is nothing to move issuance to. Run ca_stage first."
+
+      {:error, :expired} ->
+        raise "The other root is past its expiry. Nothing was changed."
+    end
+  end
+
+  @doc """
+  Retires the live root that is not issuing, erases its key, and has every
+  node told to stop trusting it:
+
+      bin/sixnet eval 'Sixnet.Release.ca_retire()'
+
+  After `ca_activate/1` that is the root that used to issue, and this refuses
+  until the root that issues now has signed a certificate since. Check the
+  certificate the gateway is serving first, as `README.md` says: this cannot.
+  Before `ca_activate/1` it is the staged root, and this abandons the rotation.
+  """
+  def ca_retire do
+    case with_services(fn -> CARotation.retire() end) do
+      {:ok, %{root: root, queued: queued}} ->
+        IO.puts("""
+        retired #{ca_name(root)}, key #{root.key_id}; its key is erased
+        queued a render of #{queued} active nodes, so that each stops being told to trust it
+        """)
+
+      {:error, :gateway_not_reissued} ->
+        raise "The root that issues has signed no certificate since issuance moved to it, so " <>
+                "the gateway is still serving one the other root signed. Restart the gateway, " <>
+                "check the certificate it serves, and run this again. Nothing was changed."
+
+      {:error, :nothing_to_retire} ->
+        raise "There is one live root, and the root that issues cannot be retired. " <>
+                "Nothing was changed."
+    end
+  end
+
+  @doc """
+  Queues a render of every active node, for a node `ca_status/0` says has not
+  been rendered with the roots as they are now. Safe to run again.
+
+      bin/sixnet eval 'Sixnet.Release.ca_rerender()'
+  """
+  def ca_rerender do
+    {:ok, %{queued: queued}} = with_services(fn -> CARotation.rerender() end)
+
+    IO.puts("queued a render of #{queued} active nodes")
+  end
+
+  defp ca_name(root), do: inspect(root.name)
+
+  defp ca_root(root) do
+    Enum.join(
+      [
+        String.pad_trailing(to_string(root.state), 10),
+        ca_name(root),
+        "key #{root.key_id}",
+        "expires #{Date.to_iso8601(DateTime.to_date(root.not_after))}",
+        ca_signed(root)
+      ],
+      "  "
+    )
+  end
+
+  defp ca_signed(%{state: :retired, retired_at: at}), do: "retired #{ca_time(at)}"
+  defp ca_signed(%{last_issued_at: nil}), do: "has signed no certificate since this was recorded"
+  defp ca_signed(%{last_issued_at: at}), do: "last signed a certificate #{ca_time(at)}"
+
+  defp ca_time(%DateTime{} = at), do: at |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+
+  defp ca_held(%{root: root, behind: behind}, active) do
+    [
+      "#{ca_name(root)} (#{root.state}): held by #{active - length(behind)} of #{active} active nodes"
+    ] ++ Enum.map(behind, &ca_behind/1) ++ ca_warning(root, behind)
+  end
+
+  defp ca_warning(_root, []), do: []
+
+  defp ca_warning(%{state: :issuing}, behind) do
+    [
+      "  These #{length(behind)} cannot be seen to trust the certificate the gateway serves. " <>
+        "One that is running and reaching the service is waiting on its next poll."
+    ]
+  end
+
+  defp ca_warning(_root, behind) do
+    [
+      "  ca_activate(force: true) would strand these #{length(behind)}: each has to join " <>
+        "again unless it fetches its document before the gateway changes certificate."
+    ]
+  end
+
+  defp ca_stranded([]), do: []
+
+  defp ca_stranded(stranded) do
+    ["Forced past #{length(stranded)} node(s) that do not hold it:"] ++
+      Enum.map(stranded, &ca_behind/1)
+  end
+
+  defp ca_behind(node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}) does not hold it: " <>
+      ca_reason(node) <> "; last heard #{ca_heard(node.last_seen_at)}"
+  end
+
+  defp ca_heard(nil), do: "never"
+  defp ca_heard(%DateTime{} = at), do: ca_time(at)
+
+  defp ca_reason(%{reason: :no_document, render: :ungranted}),
+    do: "it has no document, because it has no place in any network"
+
+  defp ca_reason(%{reason: :no_document, render: :awaiting_gateway}),
+    do: "it has no document, because a network of its has no gateway"
+
+  defp ca_reason(%{reason: :no_document}), do: "it has no document"
+
+  defp ca_reason(%{reason: :not_rendered, render: render, rendered_revision: revision})
+       when render in [:closed, :awaiting_gateway, :ungranted] do
+    "its newest document, revision #{revision}, does not carry it, and it is not being " <>
+      "rendered (#{render}), so it keeps that document"
+  end
+
+  defp ca_reason(%{reason: :not_rendered, rendered_revision: revision}) do
+    "its newest document, revision #{revision}, does not carry it; a render is queued, " <>
+      "or failed (run ca_rerender)"
+  end
+
+  defp ca_reason(%{reason: :not_heard}),
+    do: "it has not polled for its document since this release was installed"
+
+  defp ca_reason(%{reason: :not_fetched, held_revision: held, rendered_revision: rendered}),
+    do: "it holds revision #{held}, and revision #{rendered} carries it"
 
   # What the network's writers need and no more: nothing listens, and jobs are
   # only queued, for the running service to do. On a service that is already

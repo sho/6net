@@ -286,6 +286,178 @@ The command does whichever step is due, so it is safe to run again:
 There is no more to do for other networks: each is given the gateway with its
 first enrolment.
 
+## Replacing the certificate authority's root
+
+The service has its own certificate authority. Its root signs the certificate
+the gateway presents, and every node is told to trust that root in its config
+document (`gateway.ca_pem`) and in what it joins with (`gateway_ca`). This is
+how to replace the root without enrolling the fleet again: because it is near
+its expiry, or because its key, or a certificate it signed, may be in the
+wrong hands.
+
+Only this service changes. The gateway and the connector need no new release:
+a node already trusts every certificate in `ca_pem`, and for a while it is
+given two.
+
+Three things to know before starting:
+
+- **A node is given its document through the gateway.** So a node has to hold
+  the new root before the gateway presents a certificate under it. A node that
+  does not can no longer check the gateway, cannot be given the document that
+  would fix that, and has to join again as a new device (`sudo 6net leave`,
+  then a new enrolment; grants made to the old device are made again).
+- **What nodes trust and what signs are changed separately**, by you, in that
+  order. Nothing moves issuance by itself: not a deploy, not a restart of the
+  gateway, not a renewal.
+- **The gateway asks for a certificate when it starts, and when the one it has
+  is sixty days old.** It is not told that issuance has moved. Restart it to
+  have it ask.
+
+Run every command where the service runs, as for the gateway above. Each says
+what it did, changes nothing when it refuses, and `ca_status` can be run at
+any time:
+
+    bin/sixnet eval 'Sixnet.Release.ca_status()'
+
+It lists the roots, oldest first, with the state of each, and under each root
+that nodes are told to trust, the active nodes that do not hold it and why. A
+node holds a root when the document it last said it has carries it. Just after
+this release is first deployed every node is listed, as not having polled
+since; a running node drops off the list at its next poll, within a minute or
+two.
+
+A root is `staged` (trusted, signs nothing), `issuing` (signs the gateway's
+certificate), `superseded` (was issuing, still trusted, still has its key) or
+`retired` (not trusted, key erased). One issues, and at most two are trusted.
+
+### A planned replacement
+
+1. **Stage.** Mints the new root and has every node told to trust it beside
+   the old one. The gateway is untouched.
+
+       bin/sixnet eval 'Sixnet.Release.ca_stage()'
+
+2. **Wait until every node holds it.** Run `ca_status` until the staged root
+   is held by every active node. Nodes that are running take a minute or two.
+   The rest are named, each with when it was last heard from, and take as long as
+   they are switched off. Allow thirty days unless you know the fleet better:
+   that is how long a laptop is reasonably away. Some are never going to
+   arrive, and `ca_status` says which:
+
+   - a node with no place in any network has no document to be given. It
+     trusts what it joined with.
+   - a node in a network with no gateway is not rendered, and keeps the
+     document it had.
+   - a node whose networks are all closed is refused when it polls.
+   - if a node's newest document does not carry the root and nothing explains
+     it, its render was lost: `Sixnet.Release.ca_rerender()` queues it again.
+
+   Revoke the ones that are not coming back, or accept that they will have to
+   join again.
+
+3. **Activate.** Moves issuance to the new root. It refuses, and names them,
+   while any active node does not hold it.
+
+       bin/sixnet eval 'Sixnet.Release.ca_activate()'
+
+   To go ahead without the nodes it names, which strands each one that has not
+   fetched its document by the time the gateway changes certificate:
+
+       bin/sixnet eval 'Sixnet.Release.ca_activate(force: true)'
+
+4. **Restart the gateway.** It asks for a certificate as it starts and is
+   given one under the new root. Nodes reconnect; they hold both roots, so
+   they accept it. Until it restarts it goes on presenting the certificate it
+   had, which nodes also accept, and it would change over by itself when that
+   certificate is sixty days old.
+
+5. **Check the certificate the gateway is serving.** On a device that is in
+   the network and running `6net serve` with its system interface (the
+   default):
+
+       gateway=$(sudo jq -r '"[\(.gateway_addr)]:\(.gateway_port)"' /var/lib/6net/node.json)
+       openssl s_client -connect "$gateway" </dev/null 2>/dev/null | openssl x509 -noout -issuer -enddate
+
+   The issuer must be the name `ca_status` shows as `issuing`, for example
+   `issuer=CN=Sixnet Overlay Root CA 6f02591c`. If it is the old root's name,
+   the gateway has not been given a new certificate: restart it and look
+   again. If more than one gateway process is running, restart and check each.
+
+   **Do not retire before this says the new name.** The next step checks that
+   the new root has signed a certificate since issuance moved. It cannot check
+   that the gateway is serving it.
+
+6. **Leave both trusted for a day**, or longer. While they are, the way back is
+   `ca_activate` again, which moves issuance to the old root, and a restart of
+   the gateway.
+
+7. **Retire the old root.** Takes it out of what nodes are told to trust,
+   erases its key, and has every node told.
+
+       bin/sixnet eval 'Sixnet.Release.ca_retire()'
+
+   A node that is away when this runs still holds both roots and is still
+   served when it comes back. After this there is no way back to the old root.
+
+To abandon a replacement before step 3, run `ca_retire`: before issuance has
+moved, the root it retires is the staged one.
+
+### The root may be compromised
+
+The same steps without the waits. It takes a few minutes, and the cost is the
+nodes that are not running during them.
+
+1. `ca_stage()`.
+2. `ca_status()` until the nodes that are running hold the new root, which is
+   a minute or two. Note the ones that do not.
+3. `ca_activate(force: true)`. The nodes it lists are the ones that will have
+   to join again.
+4. Restart the gateway, and check the certificate it serves as in step 5
+   above.
+5. `ca_retire()`.
+
+What this does and does not buy:
+
+- The old root is trusted until step 5, and a node goes on trusting it after
+  that until it next polls. A node that was switched off through all of this
+  is the one stranded by step 3, so it does not come back trusting it either:
+  it cannot fetch anything until it has joined again.
+- Nothing shorter is safe. Dropping the old root before nodes hold the new one
+  strands every node, which is the outage this procedure exists to avoid.
+- This is also the remedy for a gateway certificate, or the gateway's bearer,
+  in the wrong hands: no certificate is revoked individually, so the root that
+  signed it is replaced.
+- It does not change `SIXNET_ENCRYPTION_KEY`, which is what the root's key is
+  encrypted with in the database, or `OVERLAY_INGRESS_SECRET`. If the root's
+  key was read, ask how.
+
+### Things to know
+
+- While two roots are trusted, `ca_pem` and what a node joins with hold two
+  certificates, about 1.2 kB instead of 600 bytes. Anything that stores an
+  enrolment's `gateway_ca` has to have room for that.
+- An enrolment made before `ca_stage` and not yet used carries only the old
+  root. If the gateway has changed certificate by the time it is used, it
+  fails, and a new one is needed.
+- A retired root's key is erased from the table. A backup taken before then
+  still holds it, encrypted.
+- A root lives ten years, and `ca_status` shows when each expires. Replace one
+  well before: once it has expired no node accepts the gateway's certificate,
+  no node can be told about a successor, and every node has to join again.
+- This table is not a ledger. `mix ledger.rebuild` does not touch it.
+
+### Rolling this service back
+
+- **With one root trusted** — before `ca_stage`, or after `ca_retire` — the
+  release before this one runs on this schema as it is. Roll the release back
+  and leave the migration where it is.
+- **With two roots trusted, do not roll back.** The release before this one
+  expects one, and fails every render and every certificate request until
+  there is one again. Finish the replacement or abandon it first.
+- Migration `20261228000100` can be rolled back with one root trusted. It
+  refuses with two. After a finished replacement it deletes the retired root's
+  row, which by then holds a certificate and no key.
+
 ## Bringing Gentility's network here
 
 6net's network was first built inside Gentility. `Sixnet.Release.import_gentility/2`

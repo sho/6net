@@ -92,6 +92,18 @@ defmodule SixnetWeb.OverlayRouterTest do
     revision
   end
 
+  # The revision the node last named, when, and where the row version is:
+  # `ctid` moves on every write, so an equal one is a row nothing wrote to.
+  defp held(node) do
+    case Repo.query!(
+           "SELECT revision, at, ctid::text FROM node_config_cursors WHERE node_id = $1",
+           [Ecto.UUID.dump!(node.id)]
+         ).rows do
+      [[revision, at, written]] -> {revision, at, written}
+      [] -> nil
+    end
+  end
+
   describe "POST /overlay/enroll/exchange" do
     test "hands over the node's two secrets, and needs no bearer to do it", ctx do
       ready = ready_to_exchange(ctx.scope, %{case_runtime_id: case_runtime_fixture(ctx.scope).id})
@@ -300,6 +312,64 @@ defmodule SixnetWeb.OverlayRouterTest do
 
       assert conn.status == 409
       assert error(conn) == "not_rendered"
+    end
+
+    test "the revision a node names is kept as the one it holds", ctx do
+      first = render(ctx.node, %{"renderer_version" => 1})
+      path = "/overlay/self/config?since=#{first.revision}&timeout_ms=0"
+      assert held(ctx.node) == nil
+
+      assert request(:get, path, peer: ctx.address, credential: ctx.credential).status == 304
+      assert {revision, at, written} = held(ctx.node)
+      assert revision == first.revision
+
+      # A node that is up to date asks again and again. Nothing is written.
+      assert request(:get, path, peer: ctx.address, credential: ctx.credential).status == 304
+      assert held(ctx.node) == {revision, at, written}
+
+      # It is given a newer document on a poll that still names the old one,
+      # and holds the newer one only once it says so.
+      second = render(ctx.node, %{"renderer_version" => 1, "moved" => true})
+      assert request(:get, path, peer: ctx.address, credential: ctx.credential).status == 200
+      assert held(ctx.node) == {revision, at, written}
+
+      path = "/overlay/self/config?since=#{second.revision}&timeout_ms=0"
+      assert request(:get, path, peer: ctx.address, credential: ctx.credential).status == 304
+      assert {held, _at, later} = held(ctx.node)
+      assert held == second.revision
+      assert later != written
+    end
+
+    test "a poll with no cursor, or one that cannot be read, says nothing of what is held",
+         ctx do
+      first = render(ctx.node, %{"renderer_version" => 1})
+      path = "/overlay/self/config?since=#{first.revision}&timeout_ms=0"
+      request(:get, path, peer: ctx.address, credential: ctx.credential)
+      before = held(ctx.node)
+
+      for path <- ["/overlay/self/config", "/overlay/self/config?since=lolwhat&timeout_ms=0"] do
+        assert request(:get, path, peer: ctx.address, credential: ctx.credential).status == 200
+        assert held(ctx.node) == before
+      end
+    end
+
+    test "a cursor too large to be a revision gets the document, and is not kept", ctx do
+      revision = render(ctx.node, %{"renderer_version" => 1})
+      path = "/overlay/self/config?since=#{String.duplicate("9", 30)}&timeout_ms=0"
+
+      conn = request(:get, path, peer: ctx.address, credential: ctx.credential)
+
+      assert conn.status == 200
+      assert body(conn) == revision.rendered
+      assert held(ctx.node) == nil
+    end
+
+    test "a refused poll is not the node's word for anything", ctx do
+      first = render(ctx.node, %{"renderer_version" => 1})
+      path = "/overlay/self/config?since=#{first.revision}&timeout_ms=0"
+
+      assert request(:get, path, peer: ctx.address, credential: "not-anybody's").status == 401
+      assert held(ctx.node) == nil
     end
 
     test "a credential belonging to another node is refused", ctx do

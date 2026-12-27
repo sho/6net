@@ -154,7 +154,12 @@ defmodule Sixnet.Import.Gentility.Tables do
         enums: enums(Overlay.RenderMark, [:outcome])
       ),
       table("overlay_head_cursors"),
-      table("overlay_ca_keys", secrets: ["encrypted_private_key"]),
+      # The three are this service's own: Gentility has one root and no states.
+      # Its root arrives `issuing`, which is the column's default.
+      table("overlay_ca_keys",
+        secrets: ["encrypted_private_key"],
+        added_columns: ["state", "activated_at", "last_issued_at"]
+      ),
       table("derp_revocations",
         key: ["seq"],
         enums: %{"reason" => Overlay.DerpRevocation.reasons()}

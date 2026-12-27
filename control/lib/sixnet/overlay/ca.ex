@@ -4,37 +4,74 @@ defmodule Sixnet.Overlay.CA do
 
   Phase 1's gateway terminates TLS itself (master §0) rather than proxying to a
   public certificate, so it needs a certificate for the platform's overlay
-  hostname. Nodes trust exactly this root and nothing else: it reaches them as
-  `gateway.ca_pem` in their config document (master §2.5), and
-  `node/internal/state`'s `RecordGateway` is what writes it down on the node.
-  Nothing public ever chains to it, and nothing here is a substitute for a
-  public CA — a leaf this signs is worth exactly what the config document that
-  carried the root was worth.
+  hostname. Nodes trust the roots this module says are live and nothing else:
+  they reach a node as `gateway.ca_pem` in its config document (master §2.5),
+  and `client/internal/state`'s `RecordGateway` is what writes them down on the
+  node. Nothing public ever chains to one, and nothing here is a substitute for
+  a public CA — a leaf this signs is worth exactly what the config document
+  that carried its root was worth.
 
   Built on `:public_key` and the OTP-PUB-KEY records directly. `x509` is not a
   dependency of this app and one CA is not enough certificate work to make it
   one.
 
-  ## One root, minted on first ask
+  ## The first root is minted on first ask
 
-  `ensure_root/0` is the only way a root comes into being, and `root_pem/0`
-  calls it. That is deliberate: the config document's `gateway.ca_pem` is
-  rendered from this, a document is only re-rendered when something a node can
-  see moves, and a root that appeared *after* a render would leave every
-  already-rendered node pinning `null` with nothing to trigger a second one.
-  Minting on the first read means the first document ever written carries the
-  real root, and every one after it carries the same bytes — a root is created
-  once and lives ten years, so this is idempotent in practice as well as in
-  principle.
+  `ensure_root/0` is the only way an installation's first root comes into
+  being, and `trust_pem/0` calls it. That is deliberate: the config document's
+  `gateway.ca_pem` is rendered from this, a document is only re-rendered when
+  something a node can see moves, and a root that appeared *after* a render
+  would leave every already-rendered node pinning `null` with nothing to
+  trigger a second one. Minting on the first read means the first document
+  ever written carries the real root.
 
-  The creation is serialised by
+  Only an empty table is minted into. Rows with none of them issuing is a
+  broken installation, and a root minted behind them would be one no node has
+  been told about.
+
+  ## Two roots while one replaces the other
+
+  A root is `staged`, `issuing`, `superseded` or `retired`
+  (`Sixnet.Overlay.CAKey`). Exactly one issues, and at most two are live:
+
+    * `stage/0` mints a second root that nodes are told to trust and nothing is
+      signed with;
+    * `activate/0` moves issuance to the live root that is not issuing, and the
+      one that was becomes `superseded` — still trusted, still holding its key,
+      so `activate/0` again moves issuance back;
+    * `retire/0` takes the live root that is not issuing out of what nodes are
+      told to trust, and erases its key.
+
+  **What nodes trust and what signs are deliberately two things.** A node
+  verifies the gateway against the roots in the document it last fetched, and
+  it fetches documents through the gateway. So a root has to be in every
+  node's document *before* anything is signed with it, and moving issuance is
+  an act of its own that nothing here does by itself: not a render, not a
+  gateway restart, not a renewal. A gateway that asks for a certificate at any
+  moment is given one under a root the fleet was told about before that root
+  could sign. Whether the fleet has actually fetched it is a question about
+  nodes rather than about roots, and `Sixnet.Overlay.CARotation` is what
+  asks it before it calls `activate/0`.
+
+  `trust_pem/0` is the live roots' certificates, oldest first, one PEM after
+  another. Oldest first and not issuer first, so that moving issuance changes
+  no document. With one root it is that root's certificate, byte for byte.
+
+  ## The lock
+
+  Every write here but one is serialised by
   `pg_advisory_xact_lock(hashtextextended('overlay:ca', 0))` inside the
-  transaction that writes the row, with a partial unique index on `label`
-  behind it for a writer the lock does not know about. `overlay:ca` is a
-  **leaf**: nothing is locked while it is held, so it cannot be half of a
-  cycle, and a caller that already holds another of this context's locks —
+  transaction that makes it, with a partial unique index on `label` behind it
+  for a writer the lock does not know about. `overlay:ca` is a **leaf**:
+  nothing is locked while it is held, so it cannot be half of a cycle, and a
+  caller that already holds another of this context's locks —
   `Sixnet.Overlay.RenderWorker` holds `overlay:render` — can take it
   without joining an order.
+
+  The one is issuing, which takes no advisory lock. It stamps `last_issued_at`
+  on the issuing row and signs inside that transaction, so the row is held
+  until the leaf is made: an `activate/0` arriving meanwhile waits, and a leaf
+  is never signed with a root that stopped issuing before the leaf existed.
 
   ## What is public and what is not
 
@@ -42,14 +79,19 @@ defmodule Sixnet.Overlay.CA do
   pin. The private key is Cloak-encrypted at rest, `redact: true`, and out of
   `Inspect` (`Sixnet.Overlay.CAKey`), and it is decoded into memory only
   inside this module, only to sign. Nothing here logs, and no function returns
-  the root's private key — `root_pem/0` hands back the certificate alone.
+  a root's private key — `trust_pem/0` hands back certificates alone, and
+  `roots/0` what can be read off them.
 
   ## The shape of what it issues
 
-  A P-256 key and `ecdsa-with-SHA256` throughout, root and leaf. The root is
+  A P-256 key and `ecdsa-with-SHA256` throughout, root and leaf. A root is
   `basicConstraints{cA: true, pathLenConstraint: 0}` critical — it signs
   gateway leaves and nothing that could sign anything else —
-  `keyUsage[keyCertSign, cRLSign]` critical, ten years. The leaf is Task 4's,
+  `keyUsage[keyCertSign, cRLSign]` critical, ten years. Each has its own name:
+  `Sixnet Overlay Root CA` and the first eight hex digits of its key
+  identifier, so the issuer a certificate names says which root signed it. A
+  root minted before roots could be replaced is named `Sixnet Overlay Root CA`
+  alone. The leaf is Task 4's,
   is not a CA, carries `serverAuth` alone, is `keyUsage[digitalSignature]` (an
   ECDSA key encrypts nothing, so `keyEncipherment` would be a bit no handshake
   can use), and lives ninety days from issue — starting five minutes before it,
@@ -171,60 +213,231 @@ defmodule Sixnet.Overlay.CA do
   # of tolerance rather than five minutes of extra validity.
   @clock_skew_seconds 300
 
+  @typedoc """
+  What can be read off a root, and nothing that could sign with it.
+
+  `name` is the certificate's common name, which is the issuer every leaf it
+  signs carries. `key_id` is its subject key identifier in hex, forty digits.
+  `certificate_pem` is the certificate, which is public.
+  """
+  @type root :: %{
+          id: Ecto.UUID.t(),
+          name: String.t(),
+          key_id: String.t(),
+          certificate_pem: String.t(),
+          state: :staged | :issuing | :superseded | :retired,
+          not_before: DateTime.t(),
+          not_after: DateTime.t(),
+          inserted_at: DateTime.t(),
+          activated_at: DateTime.t() | nil,
+          last_issued_at: DateTime.t() | nil,
+          retired_at: DateTime.t() | nil
+        }
+
   @doc """
-  The overlay's root, creating it the first time it is asked for.
+  The root that issues, creating it if this installation has none at all.
 
   Idempotent: the second call reads the row the first one wrote. Concurrent
   calls serialise on `overlay:ca` and the loser reads rather than writes, so
-  there is exactly one live root however many callers arrive at once.
+  there is exactly one root however many callers arrive at once.
 
   **The read comes first, outside the transaction and outside the lock.** A
   root is minted once and lives ten years, so every call after the first is a
-  read of a row that is already there, and every one of those taking a
-  transaction and an advisory lock would put a serialisation point on the
-  renderer's path — `Sixnet.Overlay.RenderWorker` asks for this on every
-  render — to protect an event that has already happened. Missing is the only
-  answer worth locking for, and the lock is taken then, with the read repeated
-  under it.
+  read of a row that is already there. Missing is the only answer worth
+  locking for, and the lock is taken then, with the read repeated under it.
 
-  The struct carries the encrypted key. Nothing outside this module should hold
-  one; `root_pem/0` is what a caller that wants the certificate asks for.
+  `{:error, :no_issuing_root}` when there are rows and none of them issues.
+  Nothing writes that state, and minting behind it would put a root no node
+  has been told about in charge of the gateway's certificate.
+
+  The struct carries the key. Nothing outside this module should hold one;
+  `trust_pem/0` and `roots/0` are what a caller asks for.
   """
   @spec ensure_root() :: {:ok, CAKey.t()} | {:error, term()}
   def ensure_root do
-    case live_root() do
+    case issuing_root() do
       %CAKey{} = root -> {:ok, root}
       nil -> mint_root_once()
     end
   end
 
   @doc """
-  The root certificate, PEM-encoded — and never anything else.
+  The certificates a node is to trust, PEM-encoded — and never anything else.
 
-  This is the value that reaches a node as `gateway.ca_pem`, so it is the
-  certificate alone: a caller of this function is publishing what it gets back.
+  This is the value that reaches a node as `gateway.ca_pem` and a joining one
+  as `gateway_ca`, so it is certificates alone: a caller of this function is
+  publishing what it gets back. The live roots' certificates, oldest first; see
+  "Two roots while one replaces the other". With one root it is that root's
+  certificate and not a byte more.
 
   It mints the root if there is none, for the reason in the moduledoc — a
   document rendered before the root existed would pin `null` forever. A failure
-  here is a broken installation rather than a condition to branch on, so it
+  there is a broken installation rather than a condition to branch on, so it
   raises.
+
+  A root past its `not_after` is still in it. The certificate says when it
+  stopped being good and a node reads that for itself; leaving it out here
+  would only make every render fail on the day, and a render also carries what
+  a node may reach.
   """
-  @spec root_pem() :: String.t()
-  def root_pem do
+  @spec trust_pem() :: String.t()
+  def trust_pem do
+    case live_certificates() do
+      [] -> minted_trust_pem()
+      certificates -> Enum.join(certificates)
+    end
+  end
+
+  defp minted_trust_pem do
     case ensure_root() do
-      {:ok, %CAKey{certificate_pem: certificate_pem}} ->
-        certificate_pem
+      {:ok, %CAKey{}} ->
+        Enum.join(live_certificates())
 
       {:error, reason} ->
         raise "overlay CA: could not read or mint the root certificate: #{inspect(reason)}"
     end
   end
 
+  @doc """
+  Every root this installation has had, oldest first, retired ones included.
+  """
+  @spec roots() :: [root()]
+  def roots do
+    from(key in views(), order_by: [key.inserted_at, key.id])
+    |> Repo.all()
+    |> Enum.map(&described/1)
+  end
+
+  @doc """
+  Mints a second root that nodes are told to trust and nothing is signed with.
+
+  The caller owes every node a render, and owes it in this transaction: what
+  this changes is `trust_pem/0`, no ledger records it, and so nothing else
+  would notice a node's document is behind. `Sixnet.Overlay.CARotation`
+  is the caller.
+
+  `{:error, :rotation_in_progress}` when two roots are already live. Two is
+  the most a node is ever told to trust: retire one first.
+  """
+  @spec stage() :: {:ok, root()} | {:error, :rotation_in_progress | term()}
+  def stage do
+    with {:ok, _issuing} <- ensure_root() do
+      Repo.transact(fn ->
+        :ok = lock()
+
+        case live_roots() do
+          [_issuing] -> with {:ok, staged} <- mint_root(:staged), do: {:ok, view(staged)}
+          _two -> {:error, :rotation_in_progress}
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Moves issuance to the live root that is not issuing.
+
+  The root that was issuing becomes `superseded`: nodes go on trusting it and
+  it keeps its key, so calling this again moves issuance back. That is the way
+  out of a rotation that has gone wrong, for as long as neither root has been
+  retired.
+
+  **This does not ask whether nodes hold the root it moves to.** A gateway
+  that fetches a certificate after this is given one under that root, and a
+  node whose document does not carry it can no longer verify the gateway, nor
+  fetch the document that would let it. `Sixnet.Overlay.CARotation.activate/1`
+  asks first and is what an operator runs.
+
+  `{:error, :nothing_to_activate}` with one live root, and
+  `{:error, :expired}` when the other root is past its `not_after`.
+  """
+  @spec activate() ::
+          {:ok, %{issuing: root(), superseded: root()}}
+          | {:error, :nothing_to_activate | :expired}
+  def activate do
+    Repo.transact(fn ->
+      :ok = lock()
+
+      case live_roots() do
+        [_first, _second] = live ->
+          {[issuing], [other]} = Enum.split_with(live, &(&1.state == :issuing))
+          now = DateTime.utc_now()
+
+          if DateTime.after?(now, other.not_after) do
+            {:error, :expired}
+          else
+            # In this order: the index that allows one issuing root is checked
+            # at each statement.
+            set(issuing, state: :superseded)
+            set(other, state: :issuing, activated_at: now)
+
+            {:ok, %{issuing: view(other.id), superseded: view(issuing.id)}}
+          end
+
+        _one ->
+          {:error, :nothing_to_activate}
+      end
+    end)
+  end
+
+  @doc """
+  Retires the live root that is not issuing, and erases its key.
+
+  After a rotation that is the root that used to issue. Before `activate/0` it
+  is the staged one, and retiring it abandons the rotation. Either way the
+  caller owes every node a render, as with `stage/0`.
+
+  A root that has ever issued is retired only once the issuing root has
+  signed a leaf since it began issuing: until then the certificate the gateway
+  holds is one the retired root signed, and every node that took the new
+  document would refuse it. `{:error, :gateway_not_reissued}` otherwise. Ever
+  issued, and not "has a `last_issued_at`": a root from before that column
+  existed has none, and is the one the gateway's certificate chains to. That
+  the issuing root has signed a leaf is not that the gateway is serving it;
+  see the runbook in `README.md`.
+
+  `{:error, :nothing_to_retire}` with one live root.
+  """
+  @spec retire() :: {:ok, root()} | {:error, :nothing_to_retire | :gateway_not_reissued}
+  def retire do
+    Repo.transact(fn ->
+      :ok = lock()
+
+      case live_roots() do
+        [_first, _second] = live ->
+          {[issuing], [other]} = Enum.split_with(live, &(&1.state == :issuing))
+
+          if other.state == :staged or reissued?(issuing) do
+            set(other,
+              state: :retired,
+              retired_at: DateTime.utc_now(),
+              encrypted_private_key: nil
+            )
+
+            {:ok, view(other.id)}
+          else
+            {:error, :gateway_not_reissued}
+          end
+
+        _one ->
+          {:error, :nothing_to_retire}
+      end
+    end)
+  end
+
+  # Whether this root has signed a leaf since it last began issuing. A root
+  # with no `activated_at` has issued since it was minted.
+  defp reissued?(%{last_issued_at: nil}), do: false
+  defp reissued?(%{activated_at: nil}), do: true
+
+  defp reissued?(%{last_issued_at: issued, activated_at: activated}),
+    do: DateTime.compare(issued, activated) != :lt
+
   @typedoc """
   A freshly issued leaf, and the only place its private key ever exists.
 
-  `ca_pem` rides along so the caller can install a chain without a second
-  request, and is the same bytes `root_pem/0` answers.
+  `ca_pem` rides along so the caller can check what it was given against what
+  nodes are told to trust, and is the same bytes `trust_pem/0` answers: the
+  root that signed the leaf, and beside it the other live root if there is one.
   """
   @type leaf :: %{
           certificate_pem: String.t(),
@@ -236,7 +449,7 @@ defmodule Sixnet.Overlay.CA do
         }
 
   @doc """
-  A ninety-day server certificate for the gateway, signed by the root.
+  A ninety-day server certificate for the gateway, signed by the issuing root.
 
   `hostname` is the name nodes dial the mothership by and the one they verify —
   the `dNSName` SAN. `addresses` are the gateway's overlay addresses, one per
@@ -247,8 +460,9 @@ defmodule Sixnet.Overlay.CA do
   A **fresh key every time**, returned to the caller and stored nowhere.
   Renewal is therefore just another call: the gateway asks again at two thirds
   of the leaf's life and swaps it in without a listener restart, and this app
-  keeps no record it would have to expire. The root row stays the only key
-  material this context holds.
+  keeps no record of the leaf it would have to expire. What it does keep is
+  when the issuing root last signed one, `last_issued_at`, which is how
+  `retire/0` knows the gateway has been given a certificate under it.
 
   Ninety days rather than a year because the renewal path is the only thing
   that proves the issuing path still works. A certificate nobody has replaced
@@ -256,19 +470,52 @@ defmodule Sixnet.Overlay.CA do
 
   Raises on an address that is not a well-formed IPv6 literal. Whether an
   address is one the *caller* may name is a different question and is
-  `Sixnet.Overlay.issue_gateway_cert/1`'s, at the door.
+  `Sixnet.Overlay.issue_gateway_cert/1`'s, at the door. Raises too when the
+  issuing root is past its `not_after`; see `refuse_expired/1`.
   """
   @spec issue_gateway_cert(keyword()) :: {:ok, leaf()} | {:error, term()}
   def issue_gateway_cert(opts) do
     hostname = Keyword.fetch!(opts, :hostname)
     addresses = Keyword.fetch!(opts, :addresses)
 
-    with {:ok, root} <- ensure_root() do
-      {:ok, sign_gateway_cert(root, hostname, addresses)}
+    with {:ok, _root} <- ensure_root() do
+      Repo.transact(fn ->
+        case stamp_issuing() do
+          %CAKey{} = root ->
+            root = refuse_expired(root)
+
+            {:ok, sign_gateway_cert(root, hostname, addresses, Enum.join(live_certificates()))}
+
+          nil ->
+            {:error, :no_issuing_root}
+        end
+      end)
     end
   end
 
-  defp sign_gateway_cert(%CAKey{} = root, hostname, addresses) do
+  # The update is the read. It holds the issuing row until the leaf is signed
+  # and the transaction commits, so issuance cannot move in between; see "The
+  # lock".
+  #
+  # Twice, because of the one moment it can miss. A statement that waited on
+  # `activate/0` wakes to find the row it was waiting for no longer issuing,
+  # and it cannot see the row that now is: that one was not issuing when the
+  # statement began. A second statement begins after the move and finds it.
+  defp stamp_issuing(attempts \\ 2) do
+    issuing =
+      from(key in CAKey,
+        where: key.label == ^@root_label and key.state == :issuing,
+        select: key
+      )
+
+    case Repo.update_all(issuing, set: [last_issued_at: DateTime.utc_now()]) do
+      {1, [root]} -> root
+      {0, []} when attempts > 1 -> stamp_issuing(attempts - 1)
+      {0, []} -> nil
+    end
+  end
+
+  defp sign_gateway_cert(%CAKey{} = root, hostname, addresses, trust_pem) do
     issuer_key = decode_private_key(root.encrypted_private_key)
     key = generate_key()
     serial = serial()
@@ -282,10 +529,10 @@ defmodule Sixnet.Overlay.CA do
         serialNumber: serial,
         signature: signature_algorithm(algorithm: @ecdsa_with_sha256),
         # The root's subject as it was ISSUED, read back off the certificate
-        # rather than recomposed from `@root_common_name`. A chain is built by
-        # matching this field to the issuer's subject byte for byte, and a
-        # rotation that changed the name would otherwise sign leaves nothing
-        # could build a path for.
+        # rather than recomposed. A chain is built by matching this field to
+        # the issuer's subject byte for byte, and every root has a name of its
+        # own (`root_common_name/1`), so the only spelling of it that is sure
+        # to match is the one in the certificate of the root signing here.
         issuer: subject_of(root.certificate_pem),
         validity: validity(notBefore: asn1_time(not_before), notAfter: asn1_time(not_after)),
         subject: common_name(hostname),
@@ -336,7 +583,7 @@ defmodule Sixnet.Overlay.CA do
     %{
       certificate_pem: certificate_pem(:public_key.pkix_sign(tbs, issuer_key)),
       private_key_pem: private_key_pem(key),
-      ca_pem: root.certificate_pem,
+      ca_pem: trust_pem,
       serial: serial,
       not_before: not_before,
       not_after: not_after
@@ -383,48 +630,133 @@ defmodule Sixnet.Overlay.CA do
       # other caller by design; the loser of that race has to find the winner's
       # row here rather than write a second one, and the partial unique index
       # on `label` is what catches a writer that took no lock at all.
-      case live_root() do
-        %CAKey{} = root -> {:ok, root}
-        nil -> mint_root()
+      case issuing_root() do
+        %CAKey{} = root ->
+          {:ok, root}
+
+        nil ->
+          if Repo.exists?(from(key in CAKey, where: key.label == ^@root_label)),
+            do: {:error, :no_issuing_root},
+            else: mint_root(:issuing)
       end
     end)
   end
 
-  defp live_root do
-    root =
-      Repo.one(
-        from(key in CAKey,
-          where: key.label == ^@root_label and is_nil(key.retired_at)
-        )
-      )
-
-    refuse_expired(root)
+  defp issuing_root do
+    Repo.one(from(key in CAKey, where: key.label == ^@root_label and key.state == :issuing))
   end
 
-  # A root past its `not_after` is not a root, and this refuses rather than
-  # falls back: minting a second one would collide with the partial unique
-  # index, and quietly serving the expired one would sign leaves that every
-  # node rejects while telling the gateway its renewal succeeded. Rotation is
-  # what fixes this and rotation is not implemented (`Sixnet.Overlay.CAKey`
-  # — nothing writes `retired_at`), so the honest answer is a loud stop.
+  # Every read below this line leaves the key where it is: the column is not
+  # selected, so it is not decrypted and is in no struct.
+  defp views do
+    from(key in CAKey,
+      where: key.label == ^@root_label,
+      select:
+        map(key, [
+          :id,
+          :state,
+          :certificate_pem,
+          :not_before,
+          :not_after,
+          :inserted_at,
+          :activated_at,
+          :last_issued_at,
+          :retired_at
+        ])
+    )
+  end
+
+  # The roots a node is told to trust, oldest first. The order is the order of
+  # `trust_pem/0`, and is why it does not move when issuance does.
+  defp live do
+    from(key in CAKey,
+      where: key.label == ^@root_label and key.state != :retired,
+      order_by: [key.inserted_at, key.id]
+    )
+  end
+
+  defp live_certificates, do: Repo.all(from(key in live(), select: key.certificate_pem))
+
+  defp live_roots do
+    from(key in views(), where: key.state != :retired, order_by: [key.inserted_at, key.id])
+    |> Repo.all()
+    |> Enum.map(&described/1)
+  end
+
+  defp view(%CAKey{id: id}), do: view(id)
+
+  defp view(id) when is_binary(id),
+    do: from(key in views(), where: key.id == ^id) |> Repo.one!() |> described()
+
+  defp set(%{id: id}, fields) do
+    {1, _rows} =
+      Repo.update_all(
+        from(key in CAKey, where: key.id == ^id),
+        set: Keyword.put(fields, :updated_at, DateTime.utc_now())
+      )
+
+    :ok
+  end
+
+  # What a person is shown of a root: the name its leaves carry as their
+  # issuer, and the identifier of its key. Both are read off the certificate,
+  # so they are what a verifier sees and not what this app remembers minting.
+  defp described(row) do
+    tbs =
+      row.certificate_pem
+      |> der()
+      |> :public_key.pkix_decode_cert(:otp)
+      |> otp_certificate(:tbsCertificate)
+
+    subject_public_key_info(subjectPublicKey: ec_point(point: point)) =
+      tbs_certificate(tbs, :subjectPublicKeyInfo)
+
+    Map.merge(row, %{
+      name: common_name_of(tbs_certificate(tbs, :subject)),
+      key_id: Base.encode16(:crypto.hash(:sha, point), case: :lower)
+    })
+  end
+
+  defp common_name_of({:rdnSequence, names}) do
+    names
+    |> List.flatten()
+    |> Enum.find_value(fn attribute ->
+      case attribute do
+        attribute_type_and_value(type: @id_at_common_name, value: {_string_type, name}) ->
+          to_string(name)
+
+        attribute_type_and_value(type: @id_at_common_name, value: name) ->
+          to_string(name)
+
+        _other ->
+          nil
+      end
+    end)
+  end
+
+  # A root past its `not_after` signs nothing, and this refuses rather than
+  # falls back: quietly using it would sign leaves that every node rejects
+  # while telling the gateway its renewal succeeded. Replacing the root is what
+  # fixes this, and has to be finished before the day: a node can only be told
+  # about a successor through a gateway whose certificate it still accepts
+  # (`README.md`, "Replacing the certificate authority's root").
   #
   # The message carries dates and no key material: an exception is a crash
   # report, a log line and a Sentry event.
-  defp refuse_expired(nil), do: nil
-
   defp refuse_expired(%CAKey{} = root) do
     if DateTime.after?(DateTime.utc_now(), root.not_after) do
-      raise "overlay CA: the live root expired at #{DateTime.to_iso8601(root.not_after)} " <>
-              "and nothing may be issued under it. Rotation — a second row, the first " <>
-              "retired, and an overlay change so every node re-renders and re-pins — is " <>
-              "not implemented."
+      raise "overlay CA: the issuing root expired at #{DateTime.to_iso8601(root.not_after)} " <>
+              "and nothing may be issued under it. Move issuance to a root that has not " <>
+              "expired: Sixnet.Release.ca_stage/0, then ca_activate/1. Nodes that never " <>
+              "held the new root have to join again."
     else
       root
     end
   end
 
-  defp mint_root do
+  defp mint_root(state) do
     key = generate_key()
+    name = root_common_name(key)
     issued_at = DateTime.utc_now() |> DateTime.truncate(:second)
     # Validators check the root's dates too: backdating only the leaf still
     # rejects a newly enrolled node whose clock is behind the issuer's.
@@ -436,14 +768,14 @@ defmodule Sixnet.Overlay.CA do
         version: :v3,
         serialNumber: serial(),
         signature: signature_algorithm(algorithm: @ecdsa_with_sha256),
-        issuer: common_name(@root_common_name),
+        issuer: common_name(name),
         validity: validity(notBefore: asn1_time(not_before), notAfter: asn1_time(not_after)),
-        subject: common_name(@root_common_name),
+        subject: common_name(name),
         subjectPublicKeyInfo: public_key_info(key),
         extensions: [
           # `pathLenConstraint: 0`: this root signs end-entity certificates and
-          # nothing that could sign another. There is one issuer in this scheme
-          # and there is no plan for a second, so saying so in the certificate
+          # nothing that could sign another. A root is replaced by another
+          # root, never by something it signed, so saying so in the certificate
           # costs nothing and makes an intermediate minted against this root
           # unusable rather than merely unexpected.
           extension(
@@ -467,6 +799,7 @@ defmodule Sixnet.Overlay.CA do
     %CAKey{}
     |> CAKey.changeset(%{
       label: @root_label,
+      state: state,
       certificate_pem: certificate_pem(:public_key.pkix_sign(tbs, key)),
       encrypted_private_key: private_key_pem(key),
       not_before: not_before,
@@ -488,6 +821,15 @@ defmodule Sixnet.Overlay.CA do
   defp serial do
     <<_sign::1, serial::127>> = :crypto.strong_rand_bytes(16)
     serial
+  end
+
+  # A name per root, so the issuer on a leaf says which root signed it — to a
+  # chain builder, which matches issuer to subject, and to a person reading
+  # `openssl x509 -issuer`. Eight hex digits of the key identifier is the part
+  # `Sixnet.Overlay.CARotation.status/0` prints beside each root.
+  defp root_common_name(key) do
+    @root_common_name <>
+      " " <> (key |> key_identifier() |> Base.encode16(case: :lower) |> binary_part(0, 8))
   end
 
   defp common_name(name) do
