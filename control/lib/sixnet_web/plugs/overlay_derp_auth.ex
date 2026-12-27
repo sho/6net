@@ -31,6 +31,13 @@ defmodule SixnetWeb.Plugs.OverlayDerpAuth do
 
   The instance id goes on `conn.assigns.derp_instance` for
   `SixnetWeb.Plugs.OverlayDerpRateLimit`.
+
+  ## The credential says which region
+
+  Each instance serves one region (`Sixnet.Overlay.DerpRegions`), and it goes
+  on `conn.assigns.derp_region`. `SixnetWeb.Overlay.DerpController` answers
+  for that region and no other. It comes from the settings and never from the
+  call, so a relay cannot be answered for a region by naming it.
   """
 
   @behaviour Plug
@@ -39,6 +46,7 @@ defmodule SixnetWeb.Plugs.OverlayDerpAuth do
 
   require Logger
 
+  alias Sixnet.Overlay.DerpRegions
   alias SixnetWeb.OverlayDerpRefusalRateLimiter
 
   @impl Plug
@@ -55,10 +63,13 @@ defmodule SixnetWeb.Plugs.OverlayDerpAuth do
   defp admit(conn, secrets) do
     instance = conn |> get_req_header("x-derp-instance") |> List.first()
 
-    if presented?(conn, secret_for(secrets, instance)) do
-      assign(conn, :derp_instance, instance)
+    with true <- presented?(conn, secret_for(secrets, instance)),
+         {:ok, region_id} <- DerpRegions.relay_region(instance) do
+      conn
+      |> assign(:derp_instance, instance)
+      |> assign(:derp_region, region_id)
     else
-      refuse(conn)
+      _refused -> refuse(conn)
     end
   end
 

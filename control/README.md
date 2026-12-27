@@ -70,8 +70,10 @@ Settings for the pieces it talks to:
 |---|---|
 | `OVERLAY_HEAD_URL`, `OVERLAY_HEAD_API_KEY`, `OVERLAY_HEAD_USER_ID` | Where the head is called, and with what |
 | `OVERLAY_HEAD_PUBLIC_URL` | The head's address as nodes see it |
-| `OVERLAY_DERP_HOST`, `_DERP_PORT`, `_STUN_PORT`, `_REGION_ID`, `_REGION_CODE`, `_REGION_NAME` | The relay nodes are told to use |
-| `OVERLAY_DERP_SECRET` | One bearer per relay: `id=secret;id=secret` |
+| `OVERLAY_DERP_HOST`, `_DERP_PORT`, `_STUN_PORT`, `_REGION_ID`, `_REGION_CODE`, `_REGION_NAME` | The one relay region nodes are told to use |
+| `OVERLAY_DERP_REGIONS` | Several relay regions, as a JSON list, in place of the six settings above: see [relay regions](#relay-regions) |
+| `OVERLAY_DERP_SECRET` | One bearer per relay instance: `id=secret;id=secret` |
+| `OVERLAY_DERP_RELAY_REGIONS` | The region each relay instance serves: `id=region;id=region`. Without it every instance serves `OVERLAY_DERP_REGION_ID` (900 if unset) |
 | `OVERLAY_DERP_SIGNING_KEY_ID`, `OVERLAY_DERP_SIGNING_KEY` | What relay answers are signed with: an id and a 32-byte Ed25519 seed in base64 |
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the relay's metrics |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
@@ -84,6 +86,103 @@ Settings for the pieces it talks to:
 | `CONNECTOR_MIN_VERSION` | The lowest connector version nodes may run, such as `0.1.30`. It is not published, and an error is logged, if it is not semver or is above the version in `NODE_RELEASE_DIR` |
 | `NODE_RELEASE_DIR` | The directory with the built connectors (`connector-linux-amd64` and so on) and their `VERSION` file. `priv/node` in the release if unset. With no `VERSION` there, nodes are told no version, floor or manifest |
 | `DEPLOY_DESTINATION` | `production` (default) or `staging` |
+
+## Relay regions
+
+With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
+applies. With more than one, `OVERLAY_DERP_REGIONS` replaces those six. Setting
+both stops the start.
+
+    OVERLAY_DERP_REGIONS='[
+      {"id": 900, "code": "old", "name": "Old", "host": "relay-a.example", "draining": true},
+      {"id": 901, "code": "new", "name": "New", "host": "relay-b.example", "preferred": true}
+    ]'
+
+| Key | What it is |
+|---|---|
+| `id` | The region's number, 1 to 65,535. Required |
+| `code`, `name` | Its short and long names, any text, spaces included. Required. No two regions share a code: a node reports its home by code |
+| `host` | The relay's host name: no spaces, no control characters, not a URL. Required |
+| `derp_port`, `stun_port` | 1 to 65,535; 443 and 3478 unless given |
+| `preferred` | True for exactly one region |
+| `draining` | True for a region nodes should leave. Not the preferred one |
+
+The service does not start with two regions that share an id, a host or a
+code, with no preferred region or more than one, or with a key it does not
+know. `OVERLAY_DERP_REGION_ID` is held to 1 to 65,535 too, and
+`OVERLAY_DERP_HOST` to the same rule as `host`. The two ports of the six
+settings are not checked, as before: the list cannot say a port of 0 or -1,
+which a node reads as "the default" and "no STUN".
+
+**What the marks do.** A node chooses its own home relay: the region it
+measures as nearest, and it keeps the one it has unless another is clearly
+better. The map cannot name a node's home and cannot move one. It carries a
+score for each region that scales what the node measured, so the marks bias
+that choice: towards the preferred region, and strongly away from a draining
+one.
+
+A node moves only when it has measured the preferred region, so the new
+relay's STUN port must be reachable from every node. Even then a node may keep
+a draining home for a while: one that is carrying traffic there, with no
+current measurement of it, keeps it, and a node measures only its nearest few
+regions and its home each time. A move may take several measurements, and no
+time is promised. The report below says the map reached a node's World. It
+does not say the node moved. Confirm that from `home_derp` in each node's
+`presence`, and do not remove a region while any node still reports it.
+
+**Do not change a region nodes are using.** A node closes its connection to a
+region whose `code`, `name`, `host` or ports changed. Give a region the same
+values in `OVERLAY_DERP_REGIONS` that the six settings gave it. Marking it
+`preferred` or `draining` changes only the scores, and closes nothing.
+
+**Each relay has its own credential, bound to one region.** `OVERLAY_DERP_SECRET`
+names each relay instance and `OVERLAY_DERP_RELAY_REGIONS` the region it
+serves. Admission is signed for that region. A call that names another is 403
+`wrong_region`, and so is one that names its own region twice. A body is
+read only as JSON or a form, on `authorize`: any other body, a multipart call,
+or a body on a `GET` is 415 `unsupported_body`. No two instances
+may share a secret, and none may be named twice. The region need not be in the
+map: a relay with a credential is
+served whether or not nodes are told about it, until its credential is removed.
+With `OVERLAY_DERP_REGIONS` set, every instance with a secret must be in
+`OVERLAY_DERP_RELAY_REGIONS`, and no other.
+
+A node's World takes a new map at its next render. After the settings change
+and the service has restarted with them, queue a render of every active node,
+and then see how far it has got:
+
+    bin/sixnet eval 'Sixnet.Release.rerender_relay_map()'
+    bin/sixnet eval 'Sixnet.Release.relay_map_report()'
+
+The report counts the nodes whose newest World names each region, and lists
+each node that does not have the configured map, with why. A node with a
+render queued will catch up. A node whose network has no gateway, or that has
+no place in any network, is not rendered at all, so its stored World keeps the
+map it had until that changes. Nothing is served to such a node meanwhile, and
+the report will go on listing it: do not wait for it. Run both in the service's
+container: they read its settings. The head serves its own relay map to a node
+whose World carries none, so keep the head's map naming the same regions.
+
+**Known gap: one relay's metrics.** The service reads the relay's admission
+metrics, and raises its alerts, for the preferred region's host only. Another
+region's relay is not watched from here.
+
+### Moving nodes from one relay to another
+
+Each step is a change of settings, a restart, `rerender_relay_map` and a
+`relay_map_report` that shows nothing behind.
+
+1. Give the new relay a credential and a region, in no map:
+   `OVERLAY_DERP_SECRET` gains its instance and `OVERLAY_DERP_RELAY_REGIONS`
+   names both. It can now authorize, reconcile and read revocations. Nodes are
+   told nothing.
+2. Put both regions in `OVERLAY_DERP_REGIONS`, the old one `preferred`. Nodes
+   learn of the new region and stay where they are.
+3. Mark the new one `preferred` and the old one `draining`. Nodes that can
+   measure the new region move to it over their next measurements.
+   `home_derp` in a node's `presence` says where each one is.
+4. When no node reports the old region as its home, take it out of the list.
+   Leave its credential until the old relay is stopped.
 
 ## The gateway
 

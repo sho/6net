@@ -249,7 +249,7 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
       end
 
       leased_to = fn ->
-        assert {:lease, lease} = DerpAdmission.authorize(bytes, DateTime.utc_now())
+        assert {:lease, lease} = DerpAdmission.authorize(bytes, 900, DateTime.utc_now())
         {lease.owner_kind, lease.organization}
       end
 

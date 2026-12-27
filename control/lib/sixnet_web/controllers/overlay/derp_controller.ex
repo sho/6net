@@ -16,9 +16,21 @@ defmodule SixnetWeb.Overlay.DerpController do
 
   - 404 `not_found`: the plane is off (no secret configured), for every call.
   - 401 `unauthorized`: no bearer, a wrong one, or another instance's.
+  - 403 `wrong_region`: the call names a region, as `region_id` in the body or
+    the query, that is not the one this instance's credential is bound to
+    (`Sixnet.Overlay.DerpRegions`). Any route. A call that names none is
+    answered for the credential's region. It may name it once in the query and
+    once in the body, as a number or its decimal text. Naming it twice in
+    either, as a list or an object, or as two different values, is refused
+    too, whichever value a parser would have kept.
   - 429 `rate_limited`: refusals have emptied the refusals bucket for this TCP
     peer (`retry-after: 60`), or this instance has spent its own bucket
     (`retry-after: 1`).
+
+  - 415 `unsupported_body`: a body this cannot read all of, so cannot check
+    for a region. A body is taken only as JSON or an urlencoded form, on
+    `authorize`. Any other content type with a body, any multipart call, and
+    a body on either `GET`, is refused before anything is answered.
 
   On the relay's side, any answer but 200 or 204 means "could not answer",
   never a denial (ADR 0002). After one on the revocation feed, the relay drops
@@ -41,9 +53,10 @@ defmodule SixnetWeb.Overlay.DerpController do
       this as "could not answer", never as a denial, so a made-up key cannot
       fill the relay's revocation table.
     - 422 `invalid_request`: a body with no 32-byte key.
-    The adapter also sends `renewal` and `region_id`; neither is read. The
-    answer is the same for a renewal. The lease carries this deployment's
-    region, and DERPEX refuses one that is not its own (`wrong_region`).
+    The adapter also sends `renewal`, which is not read: the answer is the
+    same for a renewal. The lease carries the region the calling instance's
+    credential is bound to, whether or not the map nodes are given names it,
+    and DERPEX refuses a lease that is not for its own region (`wrong_region`).
   - `GET /overlay/derp/revocations?cursor=&wait_ms=`
     - 200: the next live `DXRV` after the cursor, with its `seq` as the next
       cursor.
@@ -67,7 +80,14 @@ defmodule SixnetWeb.Overlay.DerpController do
 
   use SixnetWeb, :controller
 
+  require Logger
+
   alias Sixnet.Overlay
+  alias SixnetWeb.OverlayDerpRefusalRateLimiter
+  alias SixnetWeb.RateLimiter
+
+  plug :readable_body
+  plug :own_region
 
   @max_wait_ms 25_000
   @cursor_header "x-derp-cursor"
@@ -75,8 +95,11 @@ defmodule SixnetWeb.Overlay.DerpController do
   @doc "Answers one node key with a signed lease or revocation."
   def authorize(conn, %{"node_key" => hex}) when is_binary(hex) do
     case Base.decode16(hex, case: :mixed) do
-      {:ok, <<_::256>> = node_key} -> admitted(conn, Overlay.derp_authorize(node_key))
-      _other -> refuse(conn, 422, "invalid_request")
+      {:ok, <<_::256>> = node_key} ->
+        admitted(conn, Overlay.derp_authorize(node_key, conn.assigns.derp_region))
+
+      _other ->
+        refuse(conn, 422, "invalid_request")
     end
   end
 
@@ -159,6 +182,114 @@ defmodule SixnetWeb.Overlay.DerpController do
       {value, ""} when value >= 0 and value <= 9_223_372_036_854_775_807 -> {:ok, value}
       _other -> :error
     end
+  end
+
+  # A body is taken only where `own_region` can read all of it: JSON or a form
+  # on a POST, which `SixnetWeb.RelayBody` kept the bytes of. Anything else is
+  # a body no parser read, or one the multipart parser read without it, and
+  # what such a body names cannot be checked. A correct relay sends neither.
+  defp readable_body(conn, _opts) do
+    cond do
+      multipart?(conn) -> unsupported_body(conn)
+      is_list(conn.private[:relay_body]) -> conn
+      true -> no_body(conn)
+    end
+  end
+
+  defp multipart?(conn) do
+    conn
+    |> get_req_header("content-type")
+    |> Enum.any?(
+      &(&1
+        |> String.trim_leading()
+        |> String.downcase()
+        |> String.starts_with?("multipart/"))
+    )
+  end
+
+  # No parser read this call's body, so it is still to be read: it must be empty.
+  defp no_body(conn) do
+    case read_body(conn, length: 1, read_length: 1) do
+      {:ok, "", conn} -> conn
+      _some -> unsupported_body(conn)
+    end
+  end
+
+  defp unsupported_body(conn), do: conn |> refuse(415, "unsupported_body") |> halt()
+
+  # The region is the credential's (`OverlayDerpAuth`). A call may name it too,
+  # once in the query and once in the body, and every time it does it must
+  # name that region. What is checked is what was sent, not the one value the
+  # parsers keep of several: a call that says two things is refused, whichever
+  # of them the parser kept.
+  defp own_region(%{assigns: %{derp_region: region_id}} = conn, _opts) do
+    text = Integer.to_string(region_id)
+
+    with {:ok, in_query} <- sent_once(region_values(conn.query_string)),
+         {:ok, in_body} <- sent_once(body_region_values(conn)),
+         true <- Enum.all?(in_query ++ in_body, &(&1 === region_id or &1 === text)) do
+      conn
+    else
+      _refused -> wrong_region(conn)
+    end
+  end
+
+  defp sent_once([]), do: {:ok, []}
+  defp sent_once([{:scalar, value}]), do: {:ok, [value]}
+  defp sent_once(_repeated_or_nested), do: :error
+
+  # Every `region_id` in an urlencoded string. `region_id[]` and
+  # `region_id[x]` are the same parameter as a list or a map.
+  defp region_values(encoded) do
+    for {key, value} <- URI.query_decoder(encoded),
+        key == "region_id" or String.starts_with?(key, "region_id["),
+        do: if(key == "region_id", do: {:scalar, value}, else: :nested)
+  rescue
+    # Not urlencoded at all, so it names nothing this can read.
+    ArgumentError -> []
+  end
+
+  defp body_region_values(conn) do
+    raw = IO.iodata_to_binary(conn.private[:relay_body] || [])
+
+    case Jason.decode(raw, objects: :ordered_objects) do
+      {:ok, %Jason.OrderedObject{values: pairs}} ->
+        for {"region_id", value} <- pairs, do: scalar(value)
+
+      {:ok, _not_an_object} ->
+        unread(conn)
+
+      {:error, _not_json} ->
+        case region_values(raw) do
+          [] -> unread(conn)
+          values -> values
+        end
+    end
+  end
+
+  defp scalar(value) when is_integer(value) or is_binary(value), do: {:scalar, value}
+  defp scalar(_other), do: :nested
+
+  # A body this could not read the region out of, in which a parser found one.
+  defp unread(%{body_params: %{"region_id" => _parsed}}), do: [:nested]
+  defp unread(_conn), do: []
+
+  # Logged while a bucket of the relay's own holds, so a relay bound to the
+  # wrong region cannot fill the log. It is in the refusals limiter and is not
+  # the bucket an unauthorized call spends: a stranger's refusals and a
+  # relay's do not use each other up.
+  defp wrong_region(conn) do
+    instance = conn.assigns.derp_instance
+
+    if RateLimiter.allow?(OverlayDerpRefusalRateLimiter, {:wrong_region, instance}) == :allow do
+      Logger.warning(
+        "overlay derp plane refused a call - relay instance #{instance} " <>
+          "serves region #{conn.assigns.derp_region} and named another, or named one twice, " <>
+          "path: #{conn.request_path}"
+      )
+    end
+
+    conn |> refuse(403, "wrong_region") |> halt()
   end
 
   defp refuse(conn, status, word) do

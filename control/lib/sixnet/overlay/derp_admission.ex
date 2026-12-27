@@ -3,8 +3,18 @@ defmodule Sixnet.Overlay.DerpAdmission do
   Who the DERP relay admits, and what the lease it is given says
   (`docs/plans/2026-11-24-derp-admission.md`, "Admission").
 
-  `authorize/2` answers one node key, read fresh on each call. Phoenix keeps
-  no cache: the relay does.
+  `authorize/3` answers one node key for the relay that asked, read fresh on
+  each call. Phoenix keeps no cache: the relay does.
+
+  ## The region is the relay's
+
+  A lease names the region it is good in, and a relay refuses one that is not
+  its own. That region is the caller's: the one the asking relay's credential
+  is bound to (`Sixnet.Overlay.DerpRegions`), never one read from the map
+  nodes are given. So two relays are each answered for their own region, and a
+  relay the map does not name is answered all the same. Who is admitted does
+  not depend on the region. A revocation names none and covers the key at
+  every relay.
 
   - **A lease** for a node's current key: a `node_keys` interval still open,
     on an `active` node. No grant is required, so a node is admitted the
@@ -107,34 +117,46 @@ defmodule Sixnet.Overlay.DerpAdmission do
   def lease_ms, do: @lease_ms
 
   @doc """
-  Answers the relay's question about one 32-byte node key.
+  Answers the question a relay serving `region_id` asks about one 32-byte node
+  key.
 
   Emits `#{inspect(@telemetry)}` with the outcome (`lease`, `revocation` or
   `unknown`) and the owner kind as a metric label: `computer@<runner id>` is
   labelled `computer`, so no runner id becomes a series.
   """
-  @spec authorize(<<_::256>>, DateTime.t()) ::
+  @spec authorize(<<_::256>>, pos_integer(), DateTime.t()) ::
           {:lease, lease()} | {:revocation, DerpRevocation.t()} | {:error, :unknown_node}
-  def authorize(<<_::256>> = node_key, %DateTime{} = now) do
+  def authorize(<<_::256>> = node_key, region_id, %DateTime{} = now)
+      when is_integer(region_id) and region_id in 1..0xFFFF do
     node_key
-    |> answer(now)
+    |> answer(region_id, now)
     |> tap(&measure/1)
   end
 
-  defp answer(node_key, now) do
+  defp answer(node_key, region_id, now) do
     text = "nodekey:" <> Base.encode16(node_key, case: :lower)
 
     case current(text) do
-      nil -> {:error, :unknown_node}
-      {%NodeKey{active_until: nil} = key, %Node{status: :active} = node} -> live(key, node, now)
-      {%NodeKey{active_until: nil}, %Node{}} -> {:error, :unknown_node}
-      {%NodeKey{}, %Node{}} -> {:revocation, %DerpRevocation{} = DerpRevocations.for_key(text)}
+      nil ->
+        {:error, :unknown_node}
+
+      {%NodeKey{active_until: nil} = key, %Node{status: :active} = node} ->
+        live(key, node, region_id, now)
+
+      {%NodeKey{active_until: nil}, %Node{}} ->
+        {:error, :unknown_node}
+
+      {%NodeKey{}, %Node{}} ->
+        {:revocation, %DerpRevocation{} = DerpRevocations.for_key(text)}
     end
   end
 
-  defp live(key, node, now) do
+  defp live(key, node, region_id, now) do
     node = claimed(node)
-    if ComputerNodes.ended?(node), do: {:error, :unknown_node}, else: lease(key, node, now)
+
+    if ComputerNodes.ended?(node),
+      do: {:error, :unknown_node},
+      else: lease(key, node, region_id, now)
   end
 
   # A relay gives a key one lease, with one owner to count it against. A node
@@ -158,7 +180,7 @@ defmodule Sixnet.Overlay.DerpAdmission do
     )
   end
 
-  defp lease(key, node, now) do
+  defp lease(key, node, region_id, now) do
     {kind, organization} = owner(node)
     "nodekey:" <> hex = key.node_key
 
@@ -169,7 +191,7 @@ defmodule Sixnet.Overlay.DerpAdmission do
        organization: organization,
        owner_kind: kind,
        deployment: deployment(),
-       region_id: region_id(),
+       region_id: region_id,
        policy_revision: DateTime.to_unix(key.active_from, :microsecond),
        quota_revision: @quota_revision,
        issued_at: now,
@@ -223,13 +245,6 @@ defmodule Sixnet.Overlay.DerpAdmission do
     do: Repo.one!(from(run in Subject, where: run.id == ^run_id, select: run.organization_id))
 
   defp deployment, do: Application.fetch_env!(:sixnet, :deploy_destination)
-
-  defp region_id do
-    :sixnet
-    |> Application.get_env(Sixnet.Overlay, [])
-    |> Keyword.get(:derp, [])
-    |> Keyword.fetch!(:region_id)
-  end
 
   defp measure(answer) do
     :telemetry.execute(@telemetry, %{count: 1}, labels(answer))

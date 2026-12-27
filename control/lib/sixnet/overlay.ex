@@ -306,10 +306,10 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Repo
 
   @doc """
-  The DERP relay's authorize: a signed lease or revocation for one node key.
-  See `Sixnet.Overlay.DerpPlane`.
+  The DERP relay's authorize: a signed lease or revocation for one node key,
+  for the region of the relay that asked. See `Sixnet.Overlay.DerpPlane`.
   """
-  defdelegate derp_authorize(node_key), to: DerpPlane, as: :authorize
+  defdelegate derp_authorize(node_key, region_id), to: DerpPlane, as: :authorize
 
   @doc "The DERP relay's revocation stream. See `Sixnet.Overlay.DerpPlane`."
   defdelegate derp_next_revocation(cursor, wait_ms), to: DerpPlane, as: :next_revocation

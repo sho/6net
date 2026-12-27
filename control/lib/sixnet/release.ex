@@ -4,6 +4,7 @@ defmodule Sixnet.Release do
   installed.
   """
   alias Sixnet.Import.Gentility
+  alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Repo
   alias Sixnet.Tenants
@@ -242,6 +243,77 @@ defmodule Sixnet.Release do
     String.pad_trailing(name, 28) <>
       Enum.map_join(values, &(&1 |> to_string() |> String.pad_leading(10)))
   end
+
+  @doc """
+  Queues a render of every active node. Run it after the relay settings
+  (`OVERLAY_DERP_*`) change and the service has restarted with them, so that
+  every node's World takes the new map:
+
+      bin/sixnet eval 'Sixnet.Release.rerender_relay_map()'
+
+  The running service does the renders. A node whose World would not change
+  gets no new revision. It is safe to run again. Follow it with
+  `relay_map_report/0`.
+  """
+  def rerender_relay_map do
+    {:ok, %{nodes: nodes, already_queued: already}} =
+      with_services(fn -> DerpConvergence.rerender() end)
+
+    IO.puts("queued a render of #{nodes} active nodes (#{already} had one queued already)")
+  end
+
+  @doc """
+  Says how far a change to the relay map has got: how many active nodes'
+  newest World names each region, and which nodes do not have the map as it is
+  configured now, each with why. A node waiting on a render will catch up. One
+  whose network has no gateway, or that has no place in any, is not rendered
+  and keeps the World it had until that changes: do not wait for it.
+
+      bin/sixnet eval 'Sixnet.Release.relay_map_report()'
+
+  It reads the settings of the release it runs in, so run it where the service
+  runs. It writes nothing. Only the World carries the map: a node's config
+  names no relay.
+  """
+  def relay_map_report do
+    report = with_services(fn -> DerpConvergence.report() end)
+
+    IO.puts(
+      Enum.join(
+        [
+          "configured map: " <> regions(report.current),
+          "active nodes: #{report.active}"
+        ] ++
+          Enum.map(Enum.sort(report.regions), fn {region, count} ->
+            "region #{region}: named in #{count} nodes' World"
+          end) ++
+          Enum.map(report.behind, fn {node_id, reason} ->
+            "node #{node_id} does not have the configured map: #{behind(reason)}"
+          end) ++
+          Enum.map(report.without_world, &"node #{&1} has no World") ++
+          [
+            "#{length(report.behind)} behind, #{length(report.without_world)} with no World, " <>
+              "#{report.active - length(report.behind) - length(report.without_world)} current"
+          ],
+        "\n"
+      )
+    )
+  end
+
+  defp behind(:queued), do: "a render is queued"
+  defp behind(:retrying), do: "its render failed and will be tried again"
+  defp behind(:failed), do: "its render failed for the last time; see the job's errors"
+
+  defp behind(:awaiting_gateway),
+    do: "a network of its has no gateway, so it is not rendered until one is placed"
+
+  defp behind(:ungranted),
+    do: "it has no place in any network, so it is not rendered until it has one"
+
+  defp behind(:not_queued), do: "no render is queued; run rerender_relay_map"
+
+  defp regions([]), do: "no regions"
+  defp regions(ids), do: "regions " <> Enum.join(ids, ", ")
 
   # What the network's writers need and no more: nothing listens, and jobs are
   # only queued, for the running service to do. On a service that is already

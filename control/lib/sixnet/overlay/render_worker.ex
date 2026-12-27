@@ -171,6 +171,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   alias Sixnet.Overlay.Capver
   alias Sixnet.Overlay.ComputerNodes
   alias Sixnet.Overlay.DerpMap
+  alias Sixnet.Overlay.DerpRegions
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
@@ -547,7 +548,7 @@ defmodule Sixnet.Overlay.RenderWorker do
       base_domain: setting(:overlay_base_domain),
       public_records: setting(:public_records),
       gateway_addresses: %{},
-      derp_map: DerpMap.build(setting(:derp)),
+      derp_map: DerpMap.build(DerpRegions.advertised()),
       computer: computer?(node),
       now: now
     })
@@ -591,7 +592,7 @@ defmodule Sixnet.Overlay.RenderWorker do
         base_domain: setting(:overlay_base_domain),
         public_records: setting(:public_records),
         gateway_addresses: inputs.gateway_addresses,
-        derp_map: DerpMap.build(setting(:derp)),
+        derp_map: DerpMap.build(DerpRegions.advertised()),
         policies: inputs.policies,
         claims: inputs.claims,
         links_by_org: inputs.links_by_org,

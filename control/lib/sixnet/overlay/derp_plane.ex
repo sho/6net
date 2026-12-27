@@ -15,10 +15,13 @@ defmodule Sixnet.Overlay.DerpPlane do
   alias Sixnet.Overlay.DerpContract
   alias Sixnet.Overlay.DerpRevocations
 
-  @doc "A signed lease or revocation for one 32-byte node key."
-  @spec authorize(<<_::256>>) :: {:ok, binary()} | {:error, :unknown_node}
-  def authorize(<<_::256>> = node_key) do
-    case DerpAdmission.authorize(node_key, DateTime.utc_now()) do
+  @doc """
+  A signed lease or revocation for one 32-byte node key. The lease is for
+  `region_id`, the region of the relay that asked.
+  """
+  @spec authorize(<<_::256>>, pos_integer()) :: {:ok, binary()} | {:error, :unknown_node}
+  def authorize(<<_::256>> = node_key, region_id) do
+    case DerpAdmission.authorize(node_key, region_id, DateTime.utc_now()) do
       {:lease, lease} -> {:ok, DerpContract.lease(lease)}
       {:revocation, row} -> {:ok, DerpContract.revocation(row)}
       {:error, :unknown_node} = unknown -> unknown

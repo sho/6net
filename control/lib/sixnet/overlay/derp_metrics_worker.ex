@@ -9,7 +9,9 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
   `[:sixnet, :overlay, :derp, :relay]` telemetry. It stores no address:
   DERPEX labels none.
 
-  With no token, or no relay host, it does nothing. Before the relay runs
+  It reads one relay: the preferred region's. A second region's relay is not
+  read, which `README.md` lists as a known gap. With no token, or no relay
+  host, it does nothing. Before the relay runs
   the plane it finds no series and does nothing.
 
   ## The alerts, as errors to Sentry
@@ -48,6 +50,7 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
   import Ecto.Query
 
   alias Sixnet.Net
+  alias Sixnet.Overlay.DerpRegions
   alias Sixnet.Repo
 
   require Logger
@@ -331,10 +334,9 @@ defmodule Sixnet.Overlay.DerpMetricsWorker do
 
   defp settings do
     config = Application.get_env(:sixnet, __MODULE__, [])
-    host = :sixnet |> Application.get_env(Sixnet.Overlay, []) |> Keyword.get(:derp, [])
 
     with token when is_binary(token) <- config[:token],
-         host when is_binary(host) <- host[:host] do
+         %{host: host} <- Enum.find(DerpRegions.advertised(), & &1.preferred) do
       {"https://#{host}/metrics", token}
     else
       _unset -> nil

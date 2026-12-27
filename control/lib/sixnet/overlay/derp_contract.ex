@@ -62,12 +62,27 @@ defmodule Sixnet.Overlay.DerpContract do
   @typedoc "A signing key: its id, and the 32-byte Ed25519 seed."
   @type signing_key :: {String.t(), <<_::256>>}
 
-  @doc "Signs the lease `DerpAdmission.authorize/2` answered, with the configured key."
+  @doc """
+  Signs the lease `DerpAdmission.authorize/3` answered, with the configured
+  key.
+
+  Raises for a region outside 1 to 65,535. The record carries the region in 32
+  bits and a node addresses one in 16, so a larger number would be signed as
+  another region's. `DerpAdmission` and the settings refuse one first; this is
+  the last step, and holds whoever calls it.
+  """
   @spec lease(DerpAdmission.lease()) :: binary()
-  def lease(lease) do
+  def lease(%{region_id: region_id} = lease)
+      when is_integer(region_id) and region_id in 1..0xFFFF do
     lease
     |> lease_fields()
     |> encode_lease(signing_key())
+  end
+
+  def lease(%{region_id: region_id}) do
+    raise ArgumentError,
+          "a lease is not signed for region #{inspect(region_id)}: " <>
+            "a region is a whole number from 1 to 65535"
   end
 
   @doc "Signs a `derp_revocations` row, with the configured key."

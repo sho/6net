@@ -88,12 +88,28 @@ if derp != [] do
   config :sixnet, Sixnet.Overlay, derp: Keyword.merge(defaults, derp)
 end
 
+# Several relay regions, as a JSON list, in place of the six settings above.
+# `Sixnet.Overlay.DerpRegions` reads it and says what it refuses.
+if derp_regions = text.("OVERLAY_DERP_REGIONS", nil) do
+  if derp != [] do
+    raise "OVERLAY_DERP_REGIONS replaces OVERLAY_DERP_HOST, _DERP_PORT, _STUN_PORT, " <>
+            "_REGION_ID, _REGION_CODE and _REGION_NAME: unset those"
+  end
+
+  config :sixnet, Sixnet.Overlay, derp_regions: derp_regions
+end
+
+# Which region each relay instance serves: `<instance id>=<region id>;...`.
+if derp_relay_regions = text.("OVERLAY_DERP_RELAY_REGIONS", nil) do
+  config :sixnet, Sixnet.Overlay, derp_relay_regions: derp_relay_regions
+end
+
 # One bearer per relay instance: `<instance id>=<secret>;<instance id>=<secret>`.
-derp_secrets =
+derp_secret_pairs =
   "OVERLAY_DERP_SECRET"
   |> text.("")
   |> String.split(";", trim: true)
-  |> Map.new(fn pair ->
+  |> Enum.map(fn pair ->
     case String.split(pair, "=", parts: 2) do
       [instance, secret] when instance != "" and secret != "" ->
         {instance, secret}
@@ -102,6 +118,14 @@ derp_secrets =
         raise "OVERLAY_DERP_SECRET must be <instance id>=<secret> pairs separated by ';'"
     end
   end)
+
+# A relay named twice would keep one of its two secrets, and which is not
+# said. `Sixnet.Overlay.DerpRegions` refuses two relays with one secret.
+for {instance, count} <- Enum.frequencies_by(derp_secret_pairs, &elem(&1, 0)), count > 1 do
+  raise "OVERLAY_DERP_SECRET names relay instance #{instance} more than once"
+end
+
+derp_secrets = Map.new(derp_secret_pairs)
 
 if config_env() == :prod do
   for {instance, secret} <- derp_secrets, byte_size(secret) < 32 do
