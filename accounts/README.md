@@ -105,13 +105,17 @@ Optional settings:
 - `GET /readyz` is for an alert: what people do takes effect. It is 503 while
   the service is paused. **Do not send people by it**, because they can still
   sign in and make changes while it fails. `stopped_lanes` above 0 also needs
-  somebody.
+  somebody, and so does `lapsed_unconfirmed_device_expiries`: devices whose
+  sign-in has lapsed here while the control API has not confirmed their
+  expiry. `unconfirmed_device_expiries` counts every device still to be
+  confirmed, and is above 0 for a minute or so after a deploy or a login.
 - A log line that begins `ALARM` needs an operator, except
   `control_reconciled`, which records that one acted.
 
 | Alarm | What happened |
 |---|---|
 | `control_paused` | Nothing is sent to the control API. See below |
+| `device_expiry_undelivered` | The control API has not confirmed when some devices' sign-in lapses: `failed` were tried this minute and not confirmed, `waiting` are still to confirm, `lapsed` of those have lapsed here and are still in their networks there. See [When a device's sign-in lapses](#when-a-devices-sign-in-lapses) |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
@@ -128,7 +132,11 @@ last `6net login`. After that:
 
 - the CLI token bound to it is refused on every `/cli/v1` call with 401
   `device_expired`, though the token has not ended. Whoever holds the device's
-  files can no longer read or change the account with them;
+  files can no longer read or change the account with them. The two calls
+  `6net logout` makes are the exception, `DELETE /cli/v1/device` and
+  `DELETE /cli/v1/token`: a person can always take the credentials off their
+  own machine, and all either call does is remove that one device and end
+  that one token;
 - the control API lets this service's claim on the device lapse
   (see [`control/README.md`](../control/README.md#a-claim-that-lapses)), so it
   leaves the networks of its person's organisations here. Its place in another
@@ -141,18 +149,48 @@ had, as it always has. A login needs no token, so a lapsed device can always
 make one. A token that is bound to no device does not lapse.
 
 The time is kept here, on the device's row, and is in force here at once. The
-control API is told at the login and, if it does not answer, every minute
-until it does. It never moves a claim's expiry backwards for a renewal, so an
-answer that arrives late or twice changes nothing. The home page and
-`GET /cli/v1/devices` say when each device's sign-in lapses, or that it has.
+home page and `GET /cli/v1/devices` say when each device's sign-in lapses, or
+that it has.
 
-The migration that added this gave every device there was the full period
-from the moment it ran, once, and the minute's job tells the control API of
-each. Changing the setting afterwards changes what later logins and new
-devices are given, and nothing already given. A `control/` without claim
-expiry answers 404 to no route, which is taken as no answer, so the times
-wait here until it is deployed; deploy `control/` first all the same, because
-until then a new device joins with no expiry there.
+### Telling the control API
+
+What is sent is the instant itself, never a length of time, so one that
+arrives late lapses the claim when it was always going to, and one that has
+already passed lapses it at once. It is sent at the login and then every
+minute until the control API **answers with a time at or after it**. Any
+other answer, or none, leaves it to be sent again: an answer of no expiry is
+not a confirmation. A renewal only ever moves a claim's expiry later, so one
+that arrives late or twice changes nothing. A first expiry, for a device that
+has never had one confirmed, is sent to take effect only if the claim has
+none, so it cannot replace a renewal made since.
+
+Each minute's pass tries every device that waits, oldest first, and one that
+is refused goes to the back: no answer stops the pass or keeps another device
+from its turn. A pass that leaves any unconfirmed after trying, or finds any
+that has lapsed here unconfirmed, logs `ALARM device_expiry_undelivered` at
+error level with the counts, and `/readyz` carries the same two numbers.
+Until it is confirmed, such a device is refused here and is still in its
+networks there.
+
+### Deploying it
+
+Deploy `control/` first. A `control/` without claim expiry answers 404 to no
+route, which is not a confirmation, so the times wait here and the alarm
+sounds until it is deployed; and until then a new device joins with no expiry
+there.
+
+The migration adds the column with a default, and writes no row of its own:
+every device there was has the full period from the moment it ran, and so has
+any row an instance of the release before writes while the two run side by
+side. No device can be without one. The minute's job then tells the control
+API of each. Changing `DEVICE_SIGN_IN_DAYS` afterwards changes what later
+logins and new devices are given, and nothing already given.
+
+Rolling the migration back drops the times here and leaves the claims'
+expiries in the control API as they were: devices then lapse there with
+nothing here to say so or to renew them. Before rolling back, clear them with
+`PUT /api/v1/nodes/<id>/claim-expiry {"expires_at": null}` for each device,
+or roll `control/` back too.
 
 ## Disabling an account
 

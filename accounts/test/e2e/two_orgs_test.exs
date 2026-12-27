@@ -1074,25 +1074,33 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert {200, %{"devices" => [%{"node_id" => ^laptop, "expired" => false}]}} =
              cli(ctx, token, :get, "/devices")
 
-    # Cut short, as the time a deploy gives an existing device is sent: the
-    # first answer is lost, and the same call is heard again.
-    soon = DateTime.add(DateTime.utc_now(), 3, :second)
+    # As a device from before there was any expiry: the control plane has none
+    # for it, and the one the deploy gave it here has not been sent. It is sent
+    # late, after it passed.
+    assert %{"claim_expires_at" => nil} =
+             api!(native, :put, "/nodes/#{laptop}/claim-expiry", 200, %{expires_at: nil})
+
+    past = DateTime.add(DateTime.utc_now(), -60, :second)
 
     Repo.update_all(from(d in Device, where: d.node_id == ^laptop),
-      set: [sign_in_expires_at: soon, sign_in_expiry_send: :set]
+      set: [sign_in_expires_at: past, sign_in_expiry_send: :set]
     )
 
-    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
-    assert {^soon, false} = claim.()
-    assert {200, _me} = cli(ctx, token, :get, "/me")
-
-    # Lapsed: the saved token is refused here on a read and on a write, and the
-    # control plane says the claim has lapsed. Nothing was removed.
-    eventually(fn -> DateTime.compare(DateTime.utc_now(), soon) == :gt end)
+    # Here it has lapsed whatever was sent: the saved token is refused on a
+    # read and on a write.
     assert {401, %{"error" => "device_expired"}} = cli(ctx, token, :get, "/me")
-    assert {401, %{"error" => "device_expired"}} = cli(ctx, token, :delete, "/device")
-    assert {^soon, true} = claim.()
-    assert %Device{removed_at: nil} = Repo.get!(Device, laptop)
+
+    assert {401, %{"error" => "device_expired"}} =
+             cli(ctx, token, :put, "/device/shares", json: %{port: 22, kind: "ssh"})
+
+    assert DeviceExpiry.waiting() == %{unsent: 1, lapsed: 1}
+
+    # Sent, it is the instant itself, and the claim lapses at once and from
+    # then. Nothing was removed.
+    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
+    assert {^past, true} = claim.()
+    assert DeviceExpiry.waiting() == %{unsent: 0, lapsed: 0}
+    assert %Device{removed_at: nil, sign_in_expires_at: ^past} = Repo.get!(Device, laptop)
 
     # `6net login` on the device, which needs no token. Its token replaces the
     # saved one, and both services have the full period again.
@@ -1115,6 +1123,18 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     # The device is where it was: the same address in her network.
     assert {200, %{"address" => "fd06:" <> _}} =
              api(native, :get, "/networks/#{personal.id}/nodes/#{laptop}")
+
+    # Lapsed again, it can still be logged out: `6net logout` removes the
+    # device with the token it has, and that ends the token.
+    Repo.update_all(from(d in Device, where: d.node_id == ^laptop),
+      set: [sign_in_expires_at: past]
+    )
+
+    assert {401, %{"error" => "device_expired"}} = cli(ctx, renewed, :get, "/me")
+    assert {200, %{"removed" => ^laptop}} = cli(ctx, renewed, :delete, "/device")
+    deliver_all()
+    assert {401, %{"error" => "unauthorized"}} = cli(ctx, renewed, :get, "/me")
+    assert %{"status" => "revoked"} = api!(native, :get, "/nodes/#{laptop}", 200)
   end
 
   # The design's check that the test does not pass for the wrong reason.

@@ -18,7 +18,7 @@ defmodule SixnetAccounts.Cli.Tokens do
 
   A token bound to a device is refused while that device's sign-in has lapsed
   (`SixnetAccounts.Cli.DeviceExpiry`), though it has not ended: `authenticate/1`
-  answers `{:error, :device_expired}`. Signing in again on the device renews
+  answers `{:lapsed, token, account}`. Signing in again on the device renews
   the sign-in and issues a new token, which ends this one.
 
   ## Join material outlives its token
@@ -151,17 +151,19 @@ defmodule SixnetAccounts.Cli.Tokens do
   The live token in an `Authorization: Bearer 6nc_…` value, with its account.
   Its last use is written down.
 
-  `{:error, :device_expired}` for a live token whose device's sign-in has
-  lapsed. That is not a use of it, and is not written down.
+  `{:lapsed, token, account}` for a live token whose device's sign-in has
+  lapsed. That is not a use of it, and is not written down. It is good for
+  nothing but taking the caller's own credentials away
+  (`SixnetAccountsWeb.CliAuth`).
   """
   @spec authenticate(term()) ::
-          {:ok, CliToken.t(), Account.t()} | {:error, :device_expired} | :error
+          {:ok, CliToken.t(), Account.t()} | {:lapsed, CliToken.t(), Account.t()} | :error
   def authenticate("Bearer " <> @prefix <> text) do
     with {:ok, hash} <- SecretToken.hash_of(text),
          {%CliToken{} = token, %Account{} = account} <-
            Repo.one(from([t, account: a] in live(), where: t.token_hash == ^hash, select: {t, a})) do
       if token.node_id && DeviceExpiry.expired?(token.node_id),
-        do: {:error, :device_expired},
+        do: {:lapsed, token, account},
         else: {:ok, touch(token), account}
     else
       _none -> :error

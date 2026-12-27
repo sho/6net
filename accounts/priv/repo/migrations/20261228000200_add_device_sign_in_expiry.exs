@@ -2,34 +2,47 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
   @moduledoc """
   A device's sign-in lapses (`SixnetAccounts.Cli.DeviceExpiry`).
 
-  `sign_in_expires_at` is when, and null for a device whose sign-in never
-  lapses. `sign_in_expiry_send` says the control API has not been told of it
-  yet: `set` for a device that had none there, `extend` for a renewal.
+  `sign_in_expires_at` is when. `sign_in_expiry_send` says the control API has
+  not confirmed it yet: `set` for a device that had none there, `extend` for a
+  renewal.
 
-  Every device there is now is given the full period from this migration, and
-  marked to be sent. It runs once, so a device is given it once. The period is
-  `DEVICE_SIGN_IN_DAYS`, as the release reads it.
+  Both columns have a default, and that is the whole of it:
+
+    * Every device there is now is given the full period from this migration,
+      and `set`, so the control API is told of each. PostgreSQL keeps a
+      default that does not vary within a statement as the column's value for
+      the rows that exist, without writing them, so the table is not locked
+      for an update of every row.
+    * A row written by a release that does not know the columns, while the old
+      and the new run side by side, is given the full period from when it is
+      written, and `set`. No device can be without an expiry: the column takes
+      no null.
+
+  The period is `DEVICE_SIGN_IN_DAYS` as the release reads it when it
+  migrates. This service writes both columns itself from then on, so a later
+  change to the setting does not need the default changed.
   """
 
   use Ecto.Migration
 
   def up do
     alter table(:devices) do
-      add :sign_in_expires_at, :utc_datetime_usec
-      add :sign_in_expiry_send, :text
+      add :sign_in_expires_at, :utc_datetime_usec,
+        null: false,
+        default: fragment("((now() AT TIME ZONE 'UTC') + make_interval(days => #{days()}))")
+
+      add :sign_in_expiry_send, :text, default: "set"
     end
 
     create constraint(:devices, :sign_in_expiry_send_is_known,
              check: "sign_in_expiry_send IS NULL OR sign_in_expiry_send IN ('set', 'extend')"
            )
 
-    # What the worker reads each minute.
+    # What the worker reads each minute: the ones it has not tried longest.
     create index(:devices, [:updated_at],
              where: "sign_in_expiry_send IS NOT NULL AND removed_at IS NULL",
              name: :devices_sign_in_expiry_unsent_index
            )
-
-    execute(backfill(days()))
   end
 
   def down do
@@ -42,17 +55,11 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
     end
   end
 
-  @doc "Gives every device that is not removed `days` from now, to be sent."
-  def backfill(days) when is_integer(days) and days > 0 do
-    """
-    UPDATE devices
-    SET sign_in_expires_at = (clock_timestamp() AT TIME ZONE 'UTC') + make_interval(days => #{days}),
-        sign_in_expiry_send = 'set'
-    WHERE removed_at IS NULL AND sign_in_expires_at IS NULL
-    """
-  end
-
   defp days do
-    Application.get_env(:sixnet_accounts, SixnetAccounts.Cli.DeviceExpiry, [])[:days] || 180
+    days =
+      Application.get_env(:sixnet_accounts, SixnetAccounts.Cli.DeviceExpiry, [])[:days] || 180
+
+    true = is_integer(days) and days > 0
+    days
   end
 end

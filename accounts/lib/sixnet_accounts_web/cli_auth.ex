@@ -5,8 +5,12 @@ defmodule SixnetAccountsWeb.CliAuth do
   `unauthorized`.
 
   A token whose device's sign-in has lapsed is 401 `device_expired`
-  (`SixnetAccounts.Cli.DeviceExpiry`), on every call: the CLI tells its person
-  to sign in again with `6net login`, which needs no token.
+  (`SixnetAccounts.Cli.DeviceExpiry`): the CLI tells its person to sign in
+  again with `6net login`, which needs no token. Two calls are let through,
+  because a person must always be able to take their credentials off their
+  own machine: `DELETE /cli/v1/device`, which removes the token's own device,
+  and `DELETE /cli/v1/token`, which ends the token. Neither reads the account
+  or changes anything else in it, so `6net logout` works on a lapsed device.
 
   Puts the token in `conn.assigns.cli_token` and the account in
   `conn.assigns.account`.
@@ -27,13 +31,20 @@ defmodule SixnetAccountsWeb.CliAuth do
       {:ok, token, account} ->
         conn |> assign(:cli_token, token) |> assign(:account, account)
 
-      {:error, :device_expired} ->
-        refuse(conn, "device_expired")
+      {:lapsed, token, account} ->
+        if own_credentials?(conn),
+          do: conn |> assign(:cli_token, token) |> assign(:account, account),
+          else: refuse(conn, "device_expired")
 
       :error ->
         refuse(conn, "unauthorized")
     end
   end
+
+  defp own_credentials?(%Plug.Conn{method: "DELETE", path_info: ["cli", "v1", last]}),
+    do: last in ["device", "token"]
+
+  defp own_credentials?(_conn), do: false
 
   defp refuse(conn, error) do
     conn

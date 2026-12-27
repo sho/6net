@@ -56,31 +56,15 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
       assert [{node, call}] = expiry_calls()
       assert node == laptop.node_id
-      assert %{"expires_at" => sent, "shorten" => false} = call.body
+      # A renewal: an instant, sent plainly, which only ever moves a claim later.
+      assert %{"expires_at" => sent} = call.body
+      assert Map.keys(call.body) == ["expires_at"]
       {:ok, sent, 0} = DateTime.from_iso8601(sent)
       assert_in_delta from_now(sent), @period, 60
-      assert call.key == "sign-in:#{laptop.node_id}:#{DateTime.to_iso8601(sent)}"
+      assert call.key == "sign-in:#{laptop.node_id}:extend:#{DateTime.to_iso8601(sent)}"
 
       assert %Device{sign_in_expires_at: ^sent, sign_in_expiry_send: nil} = row(laptop)
       refute DeviceExpiry.expired?(laptop.node_id)
-    end
-
-    test "keeps the expiry the control API answers, which may be a later one or none", %{
-      ada: ada
-    } do
-      later = DateTime.add(DateTime.utc_now(), 400 * @day)
-
-      for {held, kept} <- [{DateTime.to_iso8601(later), later}, {nil, nil}] do
-        laptop = device!(ada, sign_in_expires_at: in_days(-3))
-
-        ControlStub.answer_with(fn %{path: "/nodes/" <> _rest} ->
-          {200, %{id: laptop.node_id, claim_expires_at: held, claim_lapsed: false}}
-        end)
-
-        cli_login!(ada, %{"node_id" => laptop.node_id})
-        assert %Device{sign_in_expires_at: ^kept, sign_in_expiry_send: nil} = row(laptop)
-        refute DeviceExpiry.expired?(laptop.node_id)
-      end
     end
 
     test "is in force here though the control API did not answer, and is sent again", %{
@@ -105,7 +89,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert {again.key, again.body} == {first.key, first.body}
       assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
 
-      # And nothing once it is sent.
+      # And nothing once it is confirmed.
       assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
       assert expiry_calls() == []
     end
@@ -135,8 +119,94 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
     end
   end
 
-  describe "sending" do
-    test "stops asking for a device the control API does not have, or that is not a person's",
+  describe "what counts as sent" do
+    defp answer(held) do
+      ControlStub.answer_with(fn %{path: "/nodes/" <> _rest} = call ->
+        held = if is_function(held), do: held.(call), else: held
+
+        {200,
+         %{id: "node", claim_expires_at: held && DateTime.to_iso8601(held), claim_lapsed: false}}
+      end)
+    end
+
+    defp bodies, do: for({_node, call} <- expiry_calls(), do: call.body)
+
+    test "is the control API holding this time or a later one, and never changes the time here",
+         %{ada: ada} do
+      at = in_days(10)
+
+      for held <- [at, DateTime.add(at, 30 * @day)] do
+        laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+        answer(held)
+
+        {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+        assert result == :ok
+        assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+      end
+    end
+
+    test "an answer of no expiry is not: a renewal is sent again as a first expiry", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :extend)
+      iso = DateTime.to_iso8601(at)
+
+      # The control API moves an expiry later, and a claim with none has the
+      # latest there is: a plain renewal leaves it with none.
+      answer(fn call -> if call.body["if_none"], do: at, else: nil end)
+
+      assert DeviceExpiry.deliver(laptop.node_id) == :ok
+      assert bodies() == [%{"expires_at" => iso}, %{"expires_at" => iso, "if_none" => true}]
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+    end
+
+    test "a first expiry answered with none stays unconfirmed, and keeps its time", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :set)
+      answer(nil)
+
+      {result, log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+      assert result == :unknown
+      assert log =~ "answered no expiry"
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: :set} = row(laptop)
+      assert [%{"if_none" => true}] = bodies()
+    end
+
+    test "a first expiry is sent to take effect only if the claim has none, so a late one cannot replace a renewal",
+         %{ada: ada} do
+      at = in_days(10)
+      iso = DateTime.to_iso8601(at)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :set)
+
+      # The claim already had an earlier expiry: ours is then sent as a renewal.
+      earlier = DateTime.add(at, -5 * @day)
+      answer(fn call -> if call.body["if_none"], do: earlier, else: at end)
+
+      assert DeviceExpiry.deliver(laptop.node_id) == :ok
+      assert bodies() == [%{"expires_at" => iso, "if_none" => true}, %{"expires_at" => iso}]
+      assert Enum.all?(bodies(), &(not Map.has_key?(&1, "shorten")))
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+    end
+
+    test "a first expiry that has already passed is still sent, as the instant it is", %{ada: ada} do
+      at = in_days(-2)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :set)
+
+      assert DeviceExpiry.deliver(laptop.node_id) == :ok
+      assert bodies() == [%{"expires_at" => DateTime.to_iso8601(at), "if_none" => true}]
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+    end
+
+    test "an answer from a control API that has no such route is not one", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :set)
+      ControlStub.answer_with(fn _call -> {404, %{errors: %{detail: "Not Found"}}} end)
+
+      {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+      assert result == :unknown
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: :set} = row(laptop)
+    end
+
+    test "stops for a device the control API does not have, or that is not a person's",
          %{ada: ada} do
       for answer <- [{404, %{error: "not_found"}}, {409, %{error: "not_a_persons_device"}}] do
         at = in_days(10)
@@ -165,52 +235,122 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert DeviceExpiry.deliver(laptop.node_id) == :ok
       assert %Device{sign_in_expires_at: ^newer, sign_in_expiry_send: :extend} = row(laptop)
     end
+  end
 
-    test "is not tried while the service is paused, and stops at the first unanswered", %{
-      ada: ada
-    } do
-      for _n <- 1..3, do: device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :set)
+  describe "the minute's pass" do
+    defp old!(device, minutes) do
+      Repo.update_all(from(d in Device, where: d.node_id == ^device.node_id),
+        set: [updated_at: DateTime.add(DateTime.utc_now(), -minutes * 60)]
+      )
 
-      ControlStub.answer_with(fn _call -> :no_answer end)
-      capture_log(fn -> assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok end)
-      assert length(expiry_calls()) == 1
+      device
+    end
 
+    test "tries every device that waits, whatever the others are answered", %{ada: ada} do
+      waiting =
+        for minutes <- [50, 40, 30, 20, 10] do
+          ada
+          |> device!(sign_in_expires_at: in_days(10), sign_in_expiry_send: :set)
+          |> old!(minutes)
+        end
+
+      [silent, refused | fine] = Enum.map(waiting, & &1.node_id)
+
+      ControlStub.answer_with(fn %{path: "/nodes/" <> rest} ->
+        cond do
+          String.starts_with?(rest, silent) -> :no_answer
+          String.starts_with?(rest, refused) -> {422, %{error: "invalid"}}
+          true -> :ok
+        end
+      end)
+
+      # The two it tries first are not confirmed, and the rest still are.
+      {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert counts == %{sent: 3, failed: 2, waiting: 2, lapsed: 0}
+      assert for({node, _call} <- expiry_calls(), do: node) == [silent, refused | fine]
+      for node <- fine, do: assert(%Device{sign_in_expiry_send: nil} = Repo.get!(Device, node))
+
+      # An operator is told how many.
+      assert log =~ "ALARM device_expiry_undelivered"
+      assert log =~ "failed: 2"
+      assert log =~ "waiting: 2"
+
+      # The next pass tries the two again, and every later one does.
+      for _pass <- 1..2 do
+        {counts, _log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+        assert counts == %{sent: 0, failed: 2, waiting: 2, lapsed: 0}
+        assert for({node, _call} <- expiry_calls(), do: node) == [silent, refused]
+      end
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert counts == %{sent: 2, failed: 0, waiting: 0, lapsed: 0}
+      refute log =~ "ALARM"
+    end
+
+    test "goes through more than one batch, and what it has no time for is first in the next",
+         %{ada: ada} do
+      count = 450
+
+      rows =
+        for n <- 1..count do
+          %{
+            node_id: UUIDv7.generate(),
+            account_id: ada.id,
+            name: "device-#{n}",
+            first_seen_at: DateTime.utc_now(),
+            sign_in_expires_at: in_days(10),
+            sign_in_expiry_send: :set,
+            inserted_at: DateTime.utc_now(),
+            updated_at: DateTime.add(DateTime.utc_now(), -3600)
+          }
+        end
+
+      {^count, _rows} = Repo.insert_all(Device, rows)
+
+      # No time at all: nothing is tried, and nothing is counted as failed.
       ControlStub.expect_silence()
-      State.pause("for the test")
+      assert %{sent: 0, failed: 0, waiting: ^count} = DeviceExpiry.deliver_waiting(budget_ms: 0)
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      assert %{sent: ^count, failed: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
+      assert length(expiry_calls()) == count
+    end
+
+    test "says how many that wait have already lapsed here, and so does /readyz", %{ada: ada} do
+      device!(ada, sign_in_expires_at: in_days(-1), sign_in_expiry_send: :set)
+      device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :extend)
+      device!(ada, sign_in_expires_at: in_days(-1))
+
+      device!(ada,
+        sign_in_expires_at: in_days(-1),
+        sign_in_expiry_send: :set,
+        removed_at: in_days(-1)
+      )
+
+      assert DeviceExpiry.waiting() == %{unsent: 2, lapsed: 1}
+
+      assert %{"unconfirmed_device_expiries" => 2, "lapsed_unconfirmed_device_expiries" => 1} =
+               Phoenix.ConnTest.build_conn()
+               |> Phoenix.ConnTest.dispatch(SixnetAccountsWeb.Endpoint, :get, "/readyz")
+               |> Phoenix.ConnTest.json_response(200)
+
+      # A pass that cannot send them sounds the alarm, with the count.
+      ControlStub.answer_with(fn _call -> :no_answer end)
+      {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert counts == %{sent: 0, failed: 2, waiting: 2, lapsed: 1}
+      assert log =~ "ALARM device_expiry_undelivered"
+      assert log =~ "lapsed: 1"
+    end
+
+    test "is not made while the service is paused", %{ada: ada} do
+      device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :set)
+      ControlStub.expect_silence()
+      capture_log(fn -> State.pause("for the test") end)
       assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
     end
 
-    test "one the control API will not take does not keep the others waiting", %{ada: ada} do
-      long_ago = DateTime.add(DateTime.utc_now(), -3600)
-
-      refused =
-        device!(ada,
-          sign_in_expires_at: in_days(10),
-          sign_in_expiry_send: :set,
-          updated_at: long_ago
-        )
-
-      other = device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :set)
-      refused_path = "/nodes/#{refused.node_id}/claim-expiry"
-
-      ControlStub.answer_with(fn
-        %{path: ^refused_path} -> {422, %{error: "invalid"}}
-        _call -> :ok
-      end)
-
-      # It is first, and what follows waits a minute: the control API may be down.
-      capture_log(fn -> assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok end)
-      assert [{node, _call}] = expiry_calls()
-      assert node == refused.node_id
-
-      # Then it is last.
-      capture_log(fn -> assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok end)
-      assert for({node, _call} <- expiry_calls(), do: node) == [other.node_id, refused.node_id]
-      assert %Device{sign_in_expiry_send: nil} = row(other)
-      assert %Device{sign_in_expiry_send: :set} = row(refused)
-    end
-
-    test "a removed device's is never sent", %{ada: ada} do
+    test "never sends a removed device's", %{ada: ada} do
       ControlStub.expect_silence()
 
       device!(ada,
@@ -224,62 +364,115 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
   end
 
   describe "when expiry began" do
-    setup do
-      path = Application.app_dir(:sixnet_accounts, "priv/repo/migrations")
-      file = Path.join(path, "20261228000200_add_device_sign_in_expiry.exs")
-      [{migration, _beam}] = Code.require_file(file) || Code.compile_file(file)
-      %{migration: migration}
+    @version 20_261_228_000_200
+
+    defp migration do
+      file =
+        Application.app_dir(
+          :sixnet_accounts,
+          "priv/repo/migrations/#{@version}_add_device_sign_in_expiry.exs"
+        )
+
+      [{module, _beam} | _rest] = Code.compile_file(file)
+      module
     end
 
-    test "every device there was is given the full period, once, and the control API told",
-         %{ada: ada, migration: migration} do
-      bob = account!()
-      # As they were before: no expiry, nothing to send.
-      [one, two] = [device!(ada), device!(bob)]
-      gone = device!(ada, removed_at: DateTime.utc_now())
+    defp migrate(direction) do
+      Repo.transaction(fn ->
+        Ecto.Migration.Runner.run(
+          Repo,
+          Repo.config(),
+          @version,
+          migration(),
+          :forward,
+          direction,
+          direction,
+          log: false
+        )
+      end)
+    end
 
-      Repo.query!(migration.backfill(DeviceExpiry.days()))
+    defp expiry(node_id) do
+      %{rows: [[at, send]]} =
+        Repo.query!(
+          "SELECT sign_in_expires_at, sign_in_expiry_send FROM devices WHERE node_id = $1",
+          [Ecto.UUID.dump!(node_id)]
+        )
 
-      for device <- [one, two] do
-        assert %Device{sign_in_expires_at: at, sign_in_expiry_send: :set} = row(device)
-        assert_in_delta from_now(at), @period, 60
-        refute DeviceExpiry.expired?(device.node_id)
-      end
+      {DateTime.from_naive!(at, "Etc/UTC"), send}
+    end
 
-      assert %Device{sign_in_expires_at: nil, sign_in_expiry_send: nil} = row(gone)
+    # As a release that knows nothing of expiry writes one.
+    defp plain_device!(account, removed_at \\ nil) do
+      id = UUIDv7.generate()
 
-      # Run again, it gives nobody a second period.
-      given = for device <- [one, two], do: row(device).sign_in_expires_at
-      Repo.query!(migration.backfill(DeviceExpiry.days()))
-      assert for(device <- [one, two], do: row(device).sign_in_expires_at) == given
+      Repo.query!(
+        """
+        INSERT INTO devices (node_id, account_id, name, first_seen_at, removed_at, inserted_at, updated_at)
+        VALUES ($1, $2, 'laptop', now(), $3, now(), now() - interval '1 hour')
+        """,
+        [Ecto.UUID.dump!(id), Ecto.UUID.dump!(account.id), removed_at]
+      )
 
-      # The control API holds no expiry for them, so each is sent with `shorten`.
-      assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
+      id
+    end
+
+    test "the migration gives every device there was the full period, and the control API is told",
+         %{ada: ada} do
+      migrate(:down)
+      [one, two] = [plain_device!(ada), plain_device!(account!())]
+      gone = plain_device!(ada, DateTime.utc_now())
+      migrate(:up)
+
+      # One instant for all of them: the moment it ran.
+      {at, "set"} = expiry(one)
+      assert {^at, "set"} = expiry(two)
+      assert_in_delta from_now(at), @period, 60
+
+      # Each is sent as a first expiry, once. The removed one is not.
+      assert %{sent: 2, failed: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
       calls = Map.new(expiry_calls())
-      assert Map.keys(calls) |> Enum.sort() == Enum.sort([one.node_id, two.node_id])
+      assert Enum.sort(Map.keys(calls)) == Enum.sort([one, two])
+      refute Map.has_key?(calls, gone)
 
-      for {device, at} <- Enum.zip([one, two], given) do
-        assert calls[device.node_id].body ==
-                 %{"expires_at" => DateTime.to_iso8601(at), "shorten" => true}
-
-        assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(device)
+      for node <- [one, two] do
+        assert calls[node].body == %{"expires_at" => DateTime.to_iso8601(at), "if_none" => true}
+        assert {^at, nil} = expiry(node)
       end
 
-      assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
+      assert %{sent: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
       assert expiry_calls() == []
     end
 
-    test "a login before it was sent is still sent with `shorten`", %{
-      ada: ada,
-      migration: migration
-    } do
-      laptop = device!(ada)
-      Repo.query!(migration.backfill(DeviceExpiry.days()))
-      ControlStub.answer_with(fn _call -> :no_answer end)
-      capture_log(fn -> cli_login!(ada, %{"node_id" => laptop.node_id}) end)
+    test "a row written by a release that does not know of expiry has one all the same",
+         %{ada: ada} do
+      # While the old release and the new run side by side, after the migration.
+      node = plain_device!(ada)
 
-      assert %Device{sign_in_expiry_send: :set} = row(laptop)
-      assert [{_node, %{body: %{"shorten" => true}}}] = expiry_calls()
+      {at, "set"} = expiry(node)
+      assert_in_delta from_now(at), @period, 60
+      refute DeviceExpiry.expired?(node)
+
+      assert %{sent: 1, failed: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
+      assert [{^node, %{body: %{"if_none" => true}}}] = expiry_calls()
+
+      # And no row can be without one.
+      assert_raise Postgrex.Error, ~r/not_null_violation|null value/, fn ->
+        Repo.query!("UPDATE devices SET sign_in_expires_at = NULL WHERE node_id = $1", [
+          Ecto.UUID.dump!(node)
+        ])
+      end
+    end
+
+    test "a login before the first expiry was confirmed is still sent as a first expiry", %{
+      ada: ada
+    } do
+      node = plain_device!(ada)
+      ControlStub.answer_with(fn _call -> :no_answer end)
+      capture_log(fn -> cli_login!(ada, %{"node_id" => node}) end)
+
+      assert %Device{sign_in_expiry_send: :set} = Repo.get!(Device, node)
+      assert [{_node, %{body: %{"if_none" => true}}}] = expiry_calls()
     end
   end
 
@@ -334,7 +527,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
       assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
 
-      assert [{^id, %{body: %{"shorten" => true, "expires_at" => sent}}}] = expiry_calls()
+      assert [{^id, %{body: %{"if_none" => true, "expires_at" => sent}}}] = expiry_calls()
       assert sent == DateTime.to_iso8601(at)
       assert %Device{sign_in_expiry_send: nil} = Repo.get!(Device, id)
     end

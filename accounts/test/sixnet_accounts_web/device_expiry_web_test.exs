@@ -84,8 +84,8 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
           &put(&1, "/cli/v1/device", %{"node_id" => node}),
           &put(&1, "/cli/v1/device/shares", %{"port" => 22, "kind" => "ssh"}),
           &post(&1, "/cli/v1/devices", %{"label" => "another"}),
-          &delete(&1, "/cli/v1/device"),
-          &delete(&1, "/cli/v1/token")
+          &delete(&1, "/cli/v1/device/shares", %{"port" => 22}),
+          &delete(&1, "/cli/v1/orgs/personal/policy")
         ] do
       conn = call.(cli(text))
       assert json_response(conn, 401) == %{"error" => "device_expired"}
@@ -96,6 +96,38 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
     assert %Device{removed_at: nil} = Repo.get!(Device, laptop.node_id)
     assert %CliToken{revoked_at: nil, last_used_at: ^used} = Repo.get!(CliToken, token.id)
     assert Repo.aggregate(from(c in Command, where: c.kind == :remove_device), :count) == 0
+  end
+
+  test "a lapsed device can still be logged out: its token removes the device and ends", ctx do
+    %{laptop: laptop, text: text, token: token} = ctx
+    node = laptop.node_id
+    lapse!(laptop)
+
+    # What `6net logout` calls on a device that has joined.
+    assert %{"removed" => ^node} =
+             text |> cli() |> delete("/cli/v1/device") |> json_response(200)
+
+    assert %Device{removed_at: %DateTime{}} = Repo.get!(Device, node)
+    assert %CliToken{revoked_at: %DateTime{}} = Repo.get!(CliToken, token.id)
+
+    # And it is a token no more, for this or anything else.
+    for call <- [&get(&1, "/cli/v1/me"), &delete(&1, "/cli/v1/device")] do
+      assert text |> cli() |> call.() |> json_response(401) == %{"error" => "unauthorized"}
+    end
+  end
+
+  test "a lapsed device's token can end itself, and nothing else", ctx do
+    %{laptop: laptop, text: text, token: token} = ctx
+    lapse!(laptop)
+    ControlStub.expect_silence()
+
+    assert text |> cli() |> delete("/cli/v1/token") |> response(204) == ""
+    assert %CliToken{revoked_at: %DateTime{}} = Repo.get!(CliToken, token.id)
+    assert %Device{removed_at: nil} = Repo.get!(Device, laptop.node_id)
+
+    assert text |> cli() |> get("/cli/v1/me") |> json_response(401) == %{
+             "error" => "unauthorized"
+           }
   end
 
   test "a token of the same account on another device, or on none, still works", ctx do
@@ -137,10 +169,11 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
     refute new == old
 
     # The control API was told once, of a time 180 days on.
-    assert [%{method: "PUT", path: path, body: %{"expires_at" => sent, "shorten" => false}}] =
+    assert [%{method: "PUT", path: path, body: %{"expires_at" => sent} = body}] =
              ControlStub.full_calls()
 
     assert path == "/nodes/#{laptop.node_id}/claim-expiry"
+    assert Map.keys(body) == ["expires_at"]
     {:ok, sent, 0} = DateTime.from_iso8601(sent)
     assert_in_delta DateTime.diff(sent, DateTime.utc_now()), 180 * @day, 60
 
