@@ -112,6 +112,7 @@ Optional settings:
 | `control_paused` | Nothing is sent to the control API. See below |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
+| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses. Deploy `control/` first, then have the removal asked for again |
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
 | `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
 
@@ -136,6 +137,26 @@ accounts created before handles were synced (safe to run live without pausing):
 
     bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles(dry_run: true)'
     bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles()'
+
+## Devices that joined in an enrolment hold before holds were enforced
+
+When a CLI token is ended while join material it asked for could still be
+used, the account's enrolling is held until that material expires, and a
+device that joins in the hold is removed. A hold that had already ended when
+the release that names device claims was deployed is not enforced: nothing is
+removed because of it. Run this once after deploying that release, and decide
+by hand about what it lists. It reads the control API and changes nothing:
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.historical_hold_report()'
+
+| In the report | What it means |
+|---|---|
+| `accounts` | How many accounts have such a hold |
+| `devices` | Each device its account still has whose claim was made inside the hold: the account, the node, when the claim was made (`claimed_at`, by the control API's clock, or `nil` where it does not say) and the hold's window |
+| `unanswered` | Accounts the control API did not answer for. Run it again |
+
+A device listed there was not approved by anything this service can check. Ask
+its owner, or remove it from their devices page.
 
 ## When the control API is not what we left
 

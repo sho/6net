@@ -103,6 +103,20 @@ type Status struct {
 	// What it actually binds is the approved service's port, in Services; this
 	// is the declaration, and the two differing is worth being able to see.
 	AdvertisedPort int `json:"advertised_port,omitempty"`
+
+	// Update is what the control plane last said this node should be running,
+	// and nil where it advertised nothing. It is the control plane's word and
+	// nothing has checked it: a reader may say an update exists, and whoever
+	// installs one verifies the release for itself.
+	Update *UpdateStatus `json:"update,omitempty"`
+}
+
+// UpdateStatus is the config document's update block as the daemon last read
+// it. An empty field is one the control plane did not set.
+type UpdateStatus struct {
+	LatestVersion string `json:"latest_version,omitempty"`
+	MinVersion    string `json:"min_version,omitempty"`
+	ManifestURL   string `json:"manifest_url,omitempty"`
 }
 
 // UDPProbe is the public self-only summary. Keep this allowlist separate from

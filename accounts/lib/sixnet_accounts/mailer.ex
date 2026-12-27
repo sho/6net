@@ -81,9 +81,12 @@ defmodule SixnetAccounts.Mailer do
   end
 
   @doc """
-  Tells a person that a device of theirs was removed as soon as it joined,
-  because it registered while their enrolling was held after a CLI login was
-  ended. It may have been their own login on another device.
+  Tells a person that a device of theirs is being removed, because it joined
+  while their enrolling was held after a CLI login was ended. It may have
+  been their own login on another device.
+
+  It is sent when the removal is asked for, which is before the control API
+  has carried it out, so it says what is being done and not that it is done.
   """
   @spec send_device_removed_while_held(String.t(), String.t() | nil) :: :ok
   def send_device_removed_while_held(address, device) do
@@ -91,16 +94,18 @@ defmodule SixnetAccounts.Mailer do
 
     new()
     |> to(address)
-    |> subject("#{device} was removed from 6net")
+    |> subject("#{device} is being removed from 6net")
     |> text_body("""
-    #{device} joined 6net as one of your devices, and was removed at once.
+    #{device} joined 6net as one of your devices, and we are removing it.
 
     It joined within ten minutes of a 6net login being ended, by signing out \
     everywhere or ending a CLI token, while the key that login was given could \
-    still be used. We cannot tell which login a device came from, so it was removed.
+    still be used. We cannot tell which login a device came from, so it is \
+    being removed. That usually takes a few seconds. Your devices page shows \
+    it until it has gone.
 
-    If it was yours, run 6net login on it again. If it was not, nothing more \
-    needs doing: it is gone.
+    If it was yours, run 6net login on it again once it has gone. If it was \
+    not, nothing more needs doing.
 
     #{SixnetAccountsWeb.Endpoint.url()}/
     """)

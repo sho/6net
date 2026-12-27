@@ -66,6 +66,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       network: network,
       exit: exit,
       from: from,
+      laptop: node!(network, %{user_id: person}),
       partner_slug: partner_slug,
       link_token: link_token,
       computer_machine: site.machine,
@@ -113,6 +114,8 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:delete, "/networks/:network_id/computers/:computer_id/nodes"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/nodes/:node_id"} => {%{}, 200, 200},
       {:delete, "/nodes/:node_id"} => {%{reason: "stolen"}, 200, 200},
+      {:put, "/nodes/:node_id/claim-expiry"} =>
+        {%{expires_at: in_an_hour(), shorten: true}, 200, 200},
       {:delete, "/enrollments/:enrollment_id"} => {%{reason: "stolen"}, 200, 200},
       {:put, "/networks/:network_id/nodes/:node_id/services/:port"} => {%{kind: "api"}, 200, 200},
       {:put, "/networks/:network_id/services/:service_id/approval"} => {%{}, 200, 200},
@@ -141,8 +144,12 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
   # Sent as the person, whom the refusal calls need and the others record.
   defp send_keyed(ctx, {verb, route}, body, key, ids \\ nil) do
     headers = Map.put(acting(ctx.ids["person_id"]), "idempotency-key", key)
-    call(ctx.credential, verb, fill(route, ids || ctx.ids), body, headers)
+    call(ctx.credential, verb, fill(route, ids || ids(ctx, route)), body, headers)
   end
+
+  # A claim's expiry is a person's device's. Every other call is a machine's.
+  defp ids(ctx, "/nodes/:node_id/claim-expiry"), do: %{ctx.ids | "node_id" => ctx.laptop}
+  defp ids(ctx, _route), do: ctx.ids
 
   defp replayed?(conn), do: get_resp_header(conn, "idempotency-replayed") == ["true"]
 

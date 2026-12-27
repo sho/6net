@@ -151,8 +151,12 @@ EOF
 # latest_version, and checksums, the SHA-256 of each binary by os/arch. A release
 # cannot know min_version, which is the operator's floor, so it leaves it out.
 # archives is this release's addition: where each binary is downloaded from.
+# product says whose release it is, which a client checks before anything else.
+#
+# A client reads these four fields and refuses any other, any spelled in
+# another case, and any that appears twice (internal/selfupdate/manifest.go).
 {
-  printf '{\n  "latest_version": "%s",\n  "checksums": {\n' "$VERSION"
+  printf '{\n  "product": "6net",\n  "latest_version": "%s",\n  "checksums": {\n' "$VERSION"
   sep=
   for platform in $PLATFORMS; do
     printf '%s    "%s": "%s"' "$sep" "$platform" "$(sha256 "$DIST/bin/${platform%/*}_${platform#*/}/6net")"

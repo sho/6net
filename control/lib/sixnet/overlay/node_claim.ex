@@ -13,8 +13,15 @@ defmodule Sixnet.Overlay.NodeClaim do
   `tenant_id` is nil on the platform's own nodes, as it is on the platform's
   network.
 
-  A projection of `claimed`, `claim_ended` and `revoked` in
-  `Sixnet.Overlay.NodeEvent`. `Sixnet.Overlay.NodeClaims` reads it.
+  `expires_at` is when the claim lapses, and nil for one that never does. A
+  lapsed claim is still live: it keeps the device's addresses, names, services
+  and paths, and the network carries none of them until the tenant renews it
+  (`Sixnet.Overlay.ClaimExpiry`). `lapsed_at` is when the sweep recorded the
+  lapse, and is cleared by a renewal.
+
+  A projection of `claimed`, `claim_expiry_set`, `claim_lapsed`, `claim_ended`
+  and `revoked` in `Sixnet.Overlay.NodeEvent`. `Sixnet.Overlay.NodeClaims`
+  reads it.
   """
 
   use Sixnet.Schema
@@ -32,6 +39,8 @@ defmodule Sixnet.Overlay.NodeClaim do
     field :name, :string
     field :claimed_at, :utc_datetime_usec
     field :ended_at, :utc_datetime_usec
+    field :expires_at, :utc_datetime_usec
+    field :lapsed_at, :utc_datetime_usec
 
     belongs_to :node, Node
     belongs_to :tenant, Tenant
@@ -53,7 +62,9 @@ defmodule Sixnet.Overlay.NodeClaim do
     :case_runtime_id,
     :enrollment_id,
     :claimed_at,
-    :ended_at
+    :ended_at,
+    :expires_at,
+    :lapsed_at
   ]
 
   @doc false

@@ -283,11 +283,20 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   end
 
   @typedoc "What the approval page shows."
-  @type waiting :: %{authorization: DeviceAuthorization.t(), known_device: String.t() | nil}
+  @type waiting :: %{
+          authorization: DeviceAuthorization.t(),
+          known_device: String.t() | nil,
+          joined_elsewhere: boolean()
+        }
 
   @doc """
   A login the account has entered the code of, and has not decided, with the
   name of the device it says it is, if that is one of the account's.
+
+  `joined_elsewhere` is whether the CLI named a device that is not one of the
+  account's: a machine already on 6net some other way, which approving lets
+  the CLI add to this account without it joining again. The page says so,
+  because that is more than a new device.
   """
   @spec waiting(Account.t(), term()) :: {:ok, waiting()} | {:error, :not_found}
   def waiting(%Account{id: account_id}, id) do
@@ -298,8 +307,14 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
                where: d.id == ^id and d.account_id == ^account_id and d.state == :pending
              )
            ) do
+      known = known_device(account_id, authorization)
+
       {:ok,
-       %{authorization: authorization, known_device: known_device(account_id, authorization)}}
+       %{
+         authorization: authorization,
+         known_device: known,
+         joined_elsewhere: authorization.node_id != nil and known == nil
+       }}
     else
       _none -> {:error, :not_found}
     end
@@ -365,7 +380,9 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   defp active_for(:deny, _account_id), do: :ok
 
   # A device that is not the account's is forgotten, so the token is bound to
-  # nothing and the CLI enrols as a new device.
+  # nothing. The CLI then enrols, and brings the enrolment to the device it
+  # has rather than joining again; the token is bound once that has happened
+  # (`SixnetAccounts.Cli.Devices.bind/3`).
   defp keep_own_device(%DeviceAuthorization{node_id: nil} = authorization, _decision),
     do: authorization
 

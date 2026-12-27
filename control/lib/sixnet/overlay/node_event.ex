@@ -50,12 +50,15 @@ defmodule Sixnet.Overlay.NodeEvent do
   alias Sixnet.Overlay.Nodes
 
   @kinds ~w(enrolled credential_issued token_issued renamed key_rotated
-            key_expired updated update_failed revoked claimed claim_ended)
+            key_expired updated update_failed revoked claimed claim_ended
+            claim_expiry_set claim_lapsed)
 
   @doc """
-  Every valid event kind: master plan §2.6, and the two that say whose the
+  Every valid event kind: master plan §2.6, and the four that say whose the
   node is. `claimed` gives a tenant's person, machine or runtime the node, and
   `claim_ended` takes it back. `revoked` ends every claim with the node.
+  `claim_expiry_set` says when a claim lapses and `claim_lapsed` that it has
+  (`Sixnet.Overlay.ClaimExpiry`).
   """
   def kinds, do: @kinds
 
