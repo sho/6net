@@ -331,31 +331,25 @@ defmodule Sixnet.Overlay.Nodes do
   end
 
   defp move_claim_expiry(actor, %NodeClaim{node_id: node_id} = claim, expires_at) do
-    # The renderer's clock: whether the claim crossed into a lapse is judged
-    # by the one the render that follows is.
-    now = ClaimExpiry.clock()
-
     event = %{
       kind: "claim_expiry_set",
       payload: %{
         "claim_id" => claim.id,
         "expires_at" => expires_at && DateTime.to_iso8601(expires_at)
       },
-      occurred_at: now
+      # The renderer's clock, which the fold reads a passed expiry by.
+      occurred_at: ClaimExpiry.clock()
     }
 
-    with {:ok, _node} <- append(actor, node_id, [event], claim.tenant_id) do
-      moved = Repo.get!(NodeClaim, claim.id)
-
-      # The node's own render is `append/4`'s. Its peers see it come or go
-      # only when the claim crossed between lapsed and not.
-      with :ok <- render_peers(claim, ClaimExpiry.lapsed?(claim, now), moved, now),
-           do: {:ok, moved}
-    end
-  end
-
-  defp render_peers(claim, was_lapsed, moved, now) do
-    if was_lapsed or ClaimExpiry.lapsed?(moved, now), do: render_tenant_places(claim), else: :ok
+    # The node's own render is `append/4`'s. Its peers are rendered whenever
+    # the expiry moves, and not only when this call found the claim on the
+    # other side of a lapse: a peer that rendered between this call's reading
+    # of the clock and its commit saw the expiry it had before, and may have
+    # dropped the device. Nothing else would render that peer again, since the
+    # sweep finds nothing due and no ledger says the peer is behind.
+    with {:ok, _node} <- append(actor, node_id, [event], claim.tenant_id),
+         :ok <- render_tenant_places(claim),
+         do: {:ok, Repo.get!(NodeClaim, claim.id)}
   end
 
   # Every node of the tenant's networks this device has a place in: each of

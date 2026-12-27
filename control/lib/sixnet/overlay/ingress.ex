@@ -128,7 +128,7 @@ defmodule Sixnet.Overlay.Ingress do
   # A second query, and only for a peer already resolved in an open
   # organization: `resolve/1` has callers that are not a device's poll.
   defp claimed(%{node: %Node{id: node_id}, organization: %Network{} = organization}) do
-    if ClaimExpiry.lapsed_place?(node_id, organization, DateTime.utc_now()),
+    if ClaimExpiry.lapsed_place?(node_id, organization),
       do: {:error, :claim_expired},
       else: :ok
   end

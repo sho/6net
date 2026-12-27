@@ -126,21 +126,37 @@ defmodule Sixnet.Overlay.ClaimExpiry do
     end
   end
 
-  @doc "Whether the claim a node's place in this network stands on has lapsed at `now`."
-  @spec lapsed_place?(Ecto.UUID.t(), Network.t(), DateTime.t()) :: boolean()
-  def lapsed_place?(node_id, %Network{tenant_id: tenant_id}, %DateTime{} = now),
-    do: MapSet.member?(lapsed_claims([node_id], now), {node_id, tenant_id})
+  @doc """
+  Whether the claim a node's place in this network stands on has lapsed, by
+  the database's clock and in the one query: what the listener asks of every
+  call a device makes, so that it refuses by the clock the render is made by.
+  """
+  @spec lapsed_place?(Ecto.UUID.t(), Network.t()) :: boolean()
+  def lapsed_place?(node_id, %Network{tenant_id: tenant_id}),
+    do: MapSet.member?(lapsed_claims([node_id], :database), {node_id, tenant_id})
 
   # `{node_id, tenant_id}` for each lapsed claim on these nodes.
   defp lapsed_claims(node_ids, now) do
     from(claim in NodeClaim,
       where: claim.node_id in ^node_ids and is_nil(claim.ended_at),
       where: not is_nil(claim.expires_at),
-      where: claim.expires_at <= ^now or not is_nil(claim.lapsed_at),
       select: {claim.node_id, claim.tenant_id}
     )
+    |> passed(now)
     |> Repo.all()
     |> MapSet.new()
+  end
+
+  defp passed(claims, %DateTime{} = now),
+    do: where(claims, [claim], claim.expires_at <= ^now or not is_nil(claim.lapsed_at))
+
+  defp passed(claims, :database) do
+    where(
+      claims,
+      [claim],
+      claim.expires_at <= fragment("(clock_timestamp() AT TIME ZONE 'UTC')") or
+        not is_nil(claim.lapsed_at)
+    )
   end
 
   @doc """

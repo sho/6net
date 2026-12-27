@@ -90,7 +90,7 @@ defmodule Sixnet.Api.Nodes do
   defp claim_expiry(%NodeClaim{} = claim) do
     %{
       claim_expires_at: claim.expires_at,
-      claim_lapsed: ClaimExpiry.lapsed?(claim, DateTime.utc_now())
+      claim_lapsed: ClaimExpiry.lapsed?(claim, ClaimExpiry.clock())
     }
   end
 

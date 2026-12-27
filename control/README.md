@@ -588,8 +588,9 @@ nothing has ended:
   `allowed: false` with `reason` `claim_expired`, and the device is not on the
   `map`.
 - The device's calls through the gateway from an address in those networks are
-  401 `claim_expired`, which a device retries. A device in no other network is
-  given an empty World, and stays registered with the head.
+  401 `claim_expired`, which a device retries, from the instant of the expiry
+  by the database's clock. A device in no other network is given an empty
+  World, and stays registered with the head.
 - Its grants, addresses, names, services and paths are the rows they were, each
   path with the expiry of its own it had. It is still in `GET /nodes`, with
   `claim_lapsed` true.
@@ -604,7 +605,11 @@ network it is in has no gateway for the moment, is still written without
 what it lost. That is so too for a closed network and a removed device.
 
 Renewing the claim puts the device back as it was, with the same addresses,
-names, services and paths. The tenant has had the device since it first did:
+names, services and paths. Every change of the expiry has the device and
+every node of those networks rendered again, whichever side of the time the
+change was made on: a renewal that began before the time and ended after it
+would otherwise leave a node that rendered in between without the device.
+The tenant has had the device since it first did:
 `registered_at` does not move. The expiry is the claim's and the claim is one
 tenant's: a device another tenant has too keeps its place in that one's
 networks, and neither can read or set the other's. A tenant with no claim on
@@ -638,7 +643,10 @@ claim now stands.
 The device's config says what it holds. Each entry in `grants` in a network
 whose claim has an expiry carries `expires_at`. `lapsed` lists the networks a
 lapse has taken it out of, each with `org`, `org_id` and `expired_at`. Neither
-key is written for a device with no expiry on any claim.
+key is written for a device with no expiry on any claim. A tenant reading
+the device's documents (`GET …/nodes/:node_id/world`) is shown only its own
+networks in `lapsed`, and no `lapsed` at all where none of them is in it:
+that another tenant's claim lapsed, and when, is that tenant's to know.
 
 ### Sending a call again
 

@@ -91,7 +91,7 @@ defmodule Sixnet.Overlay.Inspection do
     owners = owners_by_node(Enum.map(grants, & &1.node))
     claimed = NodeClaims.claims_in(node_ids, org.id)
     claims = claims_by_node(org.id, node_ids)
-    now = DateTime.utc_now()
+    now = ClaimExpiry.clock()
 
     grants
     |> Enum.map(fn grant ->
@@ -136,7 +136,7 @@ defmodule Sixnet.Overlay.Inspection do
       |> NodeClaims.with_nodes_seen(org.id)
       # A device whose claim has lapsed is not on the network, and holds no
       # end of any connection (`Sixnet.Overlay.ClaimExpiry`).
-      |> ClaimExpiry.view(DateTime.utc_now())
+      |> ClaimExpiry.view(ClaimExpiry.clock())
 
     services = Repo.all(from(service in NodeService, where: service.organization_id == ^org.id))
     reaches = Repo.all(from(reach in ReachGrant, where: reach.organization_id == ^org.id))
@@ -541,7 +541,7 @@ defmodule Sixnet.Overlay.Inspection do
          {:ok, proto_num} <- parse_check_proto(proto) do
       # An end whose claim has lapsed is told as that, and not as a path
       # nobody granted: the paths are all still there.
-      case ClaimExpiry.view([src_grant, dst_grant], DateTime.utc_now()) do
+      case ClaimExpiry.view([src_grant, dst_grant], ClaimExpiry.clock()) do
         [%NodeGrant{status: status}, _dst] when status != src_grant.status ->
           {:denied, %{reason: :claim_expired, port: port}}
 

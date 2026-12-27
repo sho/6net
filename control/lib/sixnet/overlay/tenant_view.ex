@@ -72,6 +72,7 @@ defmodule Sixnet.Overlay.TenantView do
     |> keep("grants", &network?(&1, own))
     |> keep("services", &network?(&1, own))
     |> keep("leasable", &network?(&1, own))
+    |> lapsed(own)
     |> only("egress", &network?(&1, own))
     |> only("gateway", &address?(&1["address"], own))
     |> origin(enrolled?)
@@ -90,6 +91,18 @@ defmodule Sixnet.Overlay.TenantView do
       _absent -> document
     end
   end
+
+  # Where a lapse took the node out of is each tenant's own to know: which
+  # networks, and when. One with none of its own in the list is shown no list,
+  # as a node that has lapsed nowhere has none.
+  defp lapsed(%{"lapsed" => entries} = document, own) when is_list(entries) do
+    case Enum.filter(entries, &network?(&1, own)) do
+      [] -> Map.delete(document, "lapsed")
+      mine -> %{document | "lapsed" => mine}
+    end
+  end
+
+  defp lapsed(document, _own), do: document
 
   # The document's one origin is the enrolling tenant's sign-in address.
   defp origin(document, true), do: document

@@ -848,6 +848,99 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       end
     end
 
+    # Whatever names a tenant to somebody who is not it: its networks by id
+    # and by slug, its claims, itself.
+    defp marks(tenant) do
+      networks =
+        for network <- tenant.networks do
+          %{"slug" => slug} = call!(tenant.credential, :get, "/networks/#{network}", 200)
+          [network, slug]
+        end
+
+      claims = Repo.all(from(c in NodeClaim, where: c.tenant_id == ^tenant.id, select: c.id))
+      List.flatten([networks, claims, tenant.id, tenant.person, tenant.origin])
+    end
+
+    defp revisions(tenant, laptop) do
+      path = "/networks/#{hd(tenant.networks)}/nodes/#{laptop.id}/world"
+      %{"world" => %{"revision" => latest}} = current = call!(tenant.credential, :get, path, 200)
+
+      numbered =
+        for revision <- 1..latest,
+            conn = call(tenant.credential, :get, path <> "?revision=#{revision}"),
+            conn.status == 200,
+            do: Jason.decode!(conn.resp_body)
+
+      [current | numbered]
+    end
+
+    for {lapsed, other} <- [{:one, :two}, {:two, :one}] do
+      test "that lapses with #{lapsed} tells #{other} nothing of it, in any document or list",
+           ctx do
+        lapsed = Map.fetch!(ctx, unquote(lapsed))
+        other = Map.fetch!(ctx, unquote(other))
+        %{laptop: laptop} = ctx
+        feed = fn -> call!(other.credential, :get, "/events?after=0&limit=500", 200)["events"] end
+        heard = feed.()
+
+        lapse!(lapsed, laptop)
+        assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+        run_jobs()
+        marks = marks(lapsed)
+
+        # The device is told of it, at an address it still has.
+        assert [_ | _] = config(laptop, hd(other.networks))["lapsed"]
+
+        # The other tenant reads the same stored documents, and every earlier
+        # one, with no list of where it lapsed, and nothing that names whose.
+        documents = revisions(other, laptop)
+        assert length(documents) > 2
+
+        for %{"config" => config} = document <- documents do
+          if config, do: refute(Map.has_key?(config["rendered"], "lapsed"))
+          text = Jason.encode!(document)
+          refute text =~ @past
+          for mark <- marks, do: refute(text =~ mark, "it names #{mark}")
+        end
+
+        # Nor do the device as it reads it, its lists, its timeline or its feed.
+        for network <- other.networks,
+            path <- [
+              "/nodes/#{laptop.id}",
+              "/networks/#{network}/nodes",
+              "/networks/#{network}/nodes/#{laptop.id}",
+              "/networks/#{network}/map",
+              "/networks/#{network}/timeline?limit=200",
+              "/networks/#{network}/timeline?limit=200&node_id=#{laptop.id}"
+            ] do
+          text = other.credential |> call(:get, path) |> response(200)
+          refute text =~ "claim_lapsed\":true"
+          refute text =~ "claim_expiry_set"
+          refute text =~ ~s("type":"claim_lapsed")
+          refute text =~ @past
+          for mark <- marks, do: refute(text =~ mark, "#{path} names #{mark}")
+        end
+
+        assert feed.() == heard
+
+        # The tenant whose claim it is reads all of it.
+        assert Enum.any?(revisions(lapsed, laptop), fn document ->
+                 lapsed_in = get_in(document, ["config", "rendered", "lapsed"]) || []
+                 Enum.sort(Enum.map(lapsed_in, & &1["org_id"])) == Enum.sort(lapsed.networks)
+               end)
+
+        timeline =
+          call!(
+            lapsed.credential,
+            :get,
+            "/networks/#{hd(lapsed.networks)}/timeline?limit=200&node_id=#{laptop.id}",
+            200
+          )
+
+        assert Jason.encode!(timeline) =~ "claim_lapsed"
+      end
+    end
+
     # The second tenant is between gateways, so the device cannot be rendered
     # whole. What it has lost in the first is taken away all the same.
     defp gateway!(tenant, status) do
