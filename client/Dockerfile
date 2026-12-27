@@ -66,6 +66,9 @@ RUN mkdir -p /var/lib/6net \
   && chmod 0700 /var/lib/6net
 
 COPY --from=builder /out/6net /usr/local/bin/6net
+# The image owns that binary: `6net update` inside a container replaces
+# nothing and says to pull a newer image.
+RUN mkdir -p /usr/lib/6net && echo 'image /usr/local/bin/6net' > /usr/lib/6net/installed-by
 COPY --chmod=0755 client/release/entrypoint.sh /usr/local/bin/6net-entrypoint
 COPY LICENSE /usr/share/doc/6net/LICENSE
 COPY --from=builder /out/THIRD-PARTY-NOTICES.txt /usr/share/doc/6net/THIRD-PARTY-NOTICES.txt
