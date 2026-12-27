@@ -102,6 +102,93 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
     end
   end
 
+  describe "the fold of a claim's expiry" do
+    defp expiring(id, at), do: claimed(id, %{"expires_at" => DateTime.to_iso8601(at)})
+
+    defp expiry_set(id, at),
+      do: {"claim_expiry_set", %{"claim_id" => id, "expires_at" => at && DateTime.to_iso8601(at)}}
+
+    defp lapsed(id), do: {"claim_lapsed", %{"claim_id" => id}}
+    defp expiries(state), do: Enum.map(state.claims, &{&1.id, &1.expires_at, &1.lapsed_at})
+
+    test "a claim has none unless it was given one, and keeps the one it was given" do
+      state = fold([enrolled(), claimed("a"), expiring("b", at(600))])
+      assert expiries(state) == [{"a", nil, nil}, {"b", at(600), nil}]
+    end
+
+    test "a stream written before there were any folds as it did" do
+      events = [enrolled(), claimed("a"), claimed("b"), ended("a")]
+      state = fold(events)
+      assert expiries(state) == [{"a", nil, nil}, {"b", nil, nil}]
+      assert claims(state) == [{"a", "n-a", at(3)}, {"b", "n-b", nil}]
+    end
+
+    test "is set on the claim named and no other" do
+      state = fold([enrolled(), claimed("a"), claimed("b"), expiry_set("b", at(600))])
+      assert expiries(state) == [{"a", nil, nil}, {"b", at(600), nil}]
+    end
+
+    test "a lapse is recorded at its own instant, once, and only on a claim with an expiry" do
+      state =
+        fold([
+          enrolled(),
+          expiring("a", at(2)),
+          claimed("b"),
+          lapsed("a"),
+          lapsed("a"),
+          lapsed("b")
+        ])
+
+      assert expiries(state) == [{"a", at(2), at(3)}, {"b", nil, nil}]
+    end
+
+    test "a later expiry, or none, clears the lapse; one already passed leaves it" do
+      lapsed = [enrolled(), expiring("a", at(2)), lapsed("a")]
+
+      assert expiries(fold(lapsed ++ [expiry_set("a", at(600))])) == [{"a", at(600), nil}]
+      assert expiries(fold(lapsed ++ [expiry_set("a", nil)])) == [{"a", nil, nil}]
+      assert expiries(fold(lapsed ++ [expiry_set("a", at(1))])) == [{"a", at(1), at(2)}]
+
+      # Set to a time already passed, with no lapse recorded yet: the sweep's.
+      state = fold([enrolled(), expiring("a", at(600)), expiry_set("a", at(1))])
+      assert expiries(state) == [{"a", at(1), nil}]
+    end
+
+    test "nothing is said of a claim that ended, or of a node that was revoked" do
+      state =
+        fold([
+          enrolled(),
+          expiring("a", at(600)),
+          ended("a"),
+          expiry_set("a", at(900)),
+          lapsed("a"),
+          expiry_set("?", at(900))
+        ])
+
+      assert expiries(state) == [{"a", at(600), nil}]
+
+      state =
+        fold([
+          enrolled(),
+          expiring("a", at(600)),
+          {"revoked", %{}},
+          expiry_set("a", nil),
+          lapsed("a")
+        ])
+
+      assert expiries(state) == [{"a", at(600), nil}]
+      assert claims(state) == [{"a", "n-a", at(2)}]
+    end
+
+    test "an expiry is the same instant however it was written" do
+      plus =
+        {"claim_expiry_set", %{"claim_id" => "a", "expires_at" => "2027-06-01T12:00:00+02:00"}}
+
+      state = fold([enrolled(), claimed("a"), plus])
+      assert expiries(state) == [{"a", ~U[2027-06-01 10:00:00.000000Z], nil}]
+    end
+  end
+
   describe "the rows" do
     setup do
       %{node: gateway} = platform!()

@@ -11,6 +11,7 @@ defmodule SixnetAccounts.Release do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Control.Handles
+  alias SixnetAccounts.Control.HistoricalHolds
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
 
@@ -41,6 +42,18 @@ defmodule SixnetAccounts.Release do
   @doc "Compares the control API with what we have. Changes nothing."
   def control_report do
     report = with_repo(&Reconcile.report/0)
+    IO.puts(inspect(report, pretty: true, limit: :infinity))
+    report
+  end
+
+  @doc """
+  Lists the devices that joined in an enrolment hold which was over before
+  devices were set against holds. Nothing is removed because of such a hold,
+  so this is for a person to decide by. Changes nothing. Run it once after
+  deploying the release that names device claims.
+  """
+  def historical_hold_report do
+    report = with_repo(&HistoricalHolds.report/0)
     IO.puts(inspect(report, pretty: true, limit: :infinity))
     report
   end

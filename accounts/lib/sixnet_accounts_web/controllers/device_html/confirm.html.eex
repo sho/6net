@@ -12,6 +12,12 @@
     <dd>This is your device <strong><%= @known_device %></strong>, already joined. Approving signs it in again.</dd>
   </div>
 <% end %>
+<%= if @joined_elsewhere do %>
+  <div>
+    <dt>Already on 6net</dt>
+    <dd>This machine says it is on 6net already, and not as a device of this account. Approving adds it to this account as <strong><%= @authorization.device_label %></strong>, with an address in each of your organisations. It keeps its key and what it already belongs to.</dd>
+  </div>
+<% end %>
   <div>
     <dt>The login came from</dt>
     <dd><code class="mono"><%= @authorization.ip %></code></dd>

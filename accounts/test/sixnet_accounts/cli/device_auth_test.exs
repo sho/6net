@@ -286,7 +286,9 @@ defmodule SixnetAccounts.Cli.DeviceAuthTest do
       laptop = device!(ada, name: "laptop.ada")
       started = start_login!(%{"node_id" => laptop.node_id})
       {:ok, claimed} = DeviceAuth.claim(ada, started.user_code)
-      assert {:ok, %{known_device: "laptop.ada"}} = DeviceAuth.waiting(ada, claimed.id)
+
+      assert {:ok, %{known_device: "laptop.ada", joined_elsewhere: false}} =
+               DeviceAuth.waiting(ada, claimed.id)
 
       {:ok, _approved} = DeviceAuth.decide(session!(ada), claimed.id, :approve)
       {:ok, %{access_token: text}} = poll(started)
@@ -300,7 +302,10 @@ defmodule SixnetAccounts.Cli.DeviceAuthTest do
       bobs = device!(bob)
       started = start_login!(%{"node_id" => bobs.node_id})
       {:ok, claimed} = DeviceAuth.claim(ada, started.user_code)
-      assert {:ok, %{known_device: nil}} = DeviceAuth.waiting(ada, claimed.id)
+
+      assert {:ok, %{known_device: nil, joined_elsewhere: true}} =
+               DeviceAuth.waiting(ada, claimed.id)
+
       {:ok, approved} = DeviceAuth.decide(session!(ada), claimed.id, :approve)
       assert approved.node_id == nil
       {:ok, %{access_token: text}} = poll(started)
