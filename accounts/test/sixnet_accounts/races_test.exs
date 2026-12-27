@@ -298,4 +298,98 @@ defmodule SixnetAccounts.RacesTest do
 
     assert Repo.reload!(passkey).sign_count == 2
   end
+
+  # A lane's worker takes the organisation and then the device's row. The
+  # events reader has to take them in that order too, or each waits for the
+  # other. Here the worker's half is played by hand: it holds the personal
+  # organisation, waits until the reader is waiting, and then writes the
+  # device's row. A reader that had written the row first would be holding it.
+  test "the events reader takes a device's organisation before its row, as a lane's worker does" do
+    ControlStub.answer_with(fn _call -> :ok end)
+    ada = account!("ada@example.com")
+    personal = request_network!(ada)
+    assert Lanes.deliver(personal.id) == :done
+    now = DateTime.utc_now()
+
+    # The node is hers by an earlier enrolment, and is listed by a later one,
+    # made in her hold: a new claim, to be written and removed.
+    laptop = ControlStub.node_id_at(DateTime.add(now, -20))
+    device!(ada, node_id: laptop, enrollment_id: UUIDv7.generate(), registered_at: now)
+
+    ada
+    |> Ecto.Changeset.change(
+      enrolment_hold_from: DateTime.add(now, -120),
+      enrolment_hold_until: DateTime.add(now, 480),
+      enrolment_hold_assessed_at: now
+    )
+    |> Repo.update!()
+
+    listed = ControlStub.node(laptop, ada.id, "fd06::1")
+
+    ControlStub.answer_with(fn
+      %{method: "GET", path: "/events", query: query} ->
+        cursor = SixnetAccounts.Control.State.get().cursor
+
+        if query =~ "&limit=1" do
+          {200, %{events: [SixnetAccounts.Control.State.get().anchor], cursor: cursor}}
+        else
+          event = %{
+            "position" => cursor + 1,
+            "network_id" => personal.id,
+            "resource" => "nodes",
+            "record_id" => UUIDv7.generate(),
+            "occurred_at" => "2027-01-01T00:00:00.000000Z"
+          }
+
+          {200, %{events: [event], cursor: cursor + 1}}
+        end
+
+      %{method: "GET", path: "/networks/" <> rest} = call ->
+        case String.split(rest, "/") do
+          [_network, "nodes"] -> {200, %{nodes: [listed]}}
+          [_network, "nodes", ^laptop] -> {200, listed}
+          _other -> ControlStub.success(call)
+        end
+
+      call ->
+        ControlStub.success(call)
+    end)
+
+    test = self()
+
+    worker =
+      Task.async(fn ->
+        Repo.transact(fn ->
+          Orgs.lock(personal.id)
+          send(test, :organisation_held)
+          receive do: (:go -> :ok)
+          Repo.query!("SET LOCAL lock_timeout = '3s'")
+
+          {rows, _none} =
+            Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^laptop),
+              set: [updated_at: DateTime.utc_now()]
+            )
+
+          {:ok, rows}
+        end)
+      end)
+
+    assert_receive :organisation_held, 5_000
+    reader = Task.async(fn -> SixnetAccounts.Control.Events.poll(wait: 0) end)
+
+    # Until the reader is waiting for a lock: the organisation's.
+    waiting = fn ->
+      %{rows: [[count]]} = Repo.query!("SELECT count(*) FROM pg_locks WHERE NOT granted")
+      count > 0
+    end
+
+    assert Enum.any?(1..200, fn _try -> waiting.() or (Process.sleep(25) && false) end)
+
+    send(worker.pid, :go)
+    assert Task.await(worker, 10_000) == {:ok, 1}
+    assert Task.await(reader, 10_000) == :ok
+
+    assert [%{kind: :remove_device}] =
+             Repo.all(from(c in Command, where: c.kind == :remove_device))
+  end
 end

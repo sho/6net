@@ -483,6 +483,9 @@ func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag 
 		if d.Expired {
 			tags = append(tags, "sign-in expired")
 		}
+		if d.NeedsAttention {
+			tags = append(tags, "needs attention: 6net could not remove it")
+		}
 		header := fmt.Sprintf("%s  %s", name, terminal.Text(d.NodeID))
 		if len(tags) > 0 {
 			header += "  [" + strings.Join(tags, ", ") + "]"

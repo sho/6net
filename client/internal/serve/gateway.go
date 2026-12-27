@@ -68,12 +68,15 @@ type dialFunc func(context.Context, string, string) (net.Conn, error)
 
 // trust names the roots client verifies the gateway with (enroll.Pinned). It
 // is made with the client and travels with it, so whatever is published as
-// the gateway in use is published with the name of its own roots.
+// the gateway in use is published with the name of its own roots. from is the
+// revision of the config document those roots are from, or
+// overlayhttp.NoDocument for the ones the daemon was started with.
 type endpoint struct {
 	gateway config.Gateway
 	base    *url.URL
 	client  *http.Client
 	trust   string
+	from    int64
 }
 
 // An endpoint is a hop for the one pull a failover probe makes over it. The
@@ -81,8 +84,8 @@ type endpoint struct {
 // probe that named none would have 6net forget what this node last said. It
 // installs nothing, because a probe adopts nothing.
 func (e *endpoint) Do(r *http.Request) (*http.Response, error) { return e.client.Do(r) }
-func (e *endpoint) Trust() string                              { return e.trust }
-func (e *endpoint) Install(string) error                       { return nil }
+func (e *endpoint) Trust() (string, int64)                     { return e.trust, e.from }
+func (e *endpoint) Install(string, int64) error                { return nil }
 
 // One config writer publishes a matched target and trust root. Every request,
 // including those made by an already running relay, takes exactly one snapshot.
@@ -113,7 +116,13 @@ func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &endpoint{target, u, enroll.Client(g.dial, tlsConfig, netip.Addr{}), trust}, nil
+	// The same roots at another address are from the document they were from:
+	// a failover moves where the gateway is reached and not what verifies it.
+	from := overlayhttp.NoDocument
+	if prev := g.current.Load(); prev != nil && prev.gateway.CAPEM == target.CAPEM {
+		from = prev.from
+	}
+	return &endpoint{target, u, enroll.Client(g.dial, tlsConfig, netip.Addr{}), trust, from}, nil
 }
 
 func (g *liveGateway) publish(next *endpoint) {
@@ -131,13 +140,31 @@ func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 }
 
 // Trust names the roots of the endpoint in use: what the next request is
-// verified with, and so what this node says it trusts.
-func (g *liveGateway) Trust() string { return g.current.Load().trust }
+// verified with, and so what this node says it trusts, and the document they
+// are from.
+func (g *liveGateway) Trust() (string, int64) {
+	ep := g.current.Load()
+	return ep.trust, ep.from
+}
 
-// Install has nothing left to do. The daemon's apply publishes a document's
+// Install has the roots already. The daemon's apply publishes a document's
 // gateway whole, its address and its roots in one endpoint, after writing it
-// down and before the config loop gets here.
-func (g *liveGateway) Install(string) error { return nil }
+// down and before the config loop gets here. What is left to say is which
+// document they are from, and it is said of the endpoint in use only if its
+// roots are that document's.
+//
+// The endpoint is replaced by a copy and not published: the client is the
+// same one, and there is nothing of the old endpoint's to close.
+func (g *liveGateway) Install(caPEM string, revision int64) error {
+	ep := g.current.Load()
+	if caPEM == "" || ep.gateway.CAPEM != caPEM || ep.from == revision {
+		return nil
+	}
+	next := *ep
+	next.from = revision
+	g.current.Store(&next)
+	return nil
+}
 
 func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, doc *config.Document) error {
 	ep := g.current.Load()

@@ -8,6 +8,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/rotationtest"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -81,13 +82,53 @@ func TestAFailoverProbeNamesTheRootsItIsVerifiedWith(t *testing.T) {
 	}
 
 	polls := gateway.Polls()
-	if len(polls) != 1 || polls[0].Trust != rotationtest.Says(root) {
-		t.Fatalf("the probe said %v, want it to name the root it was verified with", polls)
+	if len(polls) != 1 || polls[0].Trust != rotationtest.Says(root) || polls[0].From != "" {
+		t.Fatalf("the probe said %v, want it to name the root it was verified with, and no document", polls)
 	}
 
-	// And the gateway in use names its own.
+	// And the gateway in use names its own, which the daemon was started
+	// with: they are from no document.
 	g.publish(ep)
-	if got := g.Trust(); got != rotationtest.Says(root) {
-		t.Fatalf("the gateway in use names %s", got)
+	if got, from := g.Trust(); got != rotationtest.Says(root) || from != overlayhttp.NoDocument {
+		t.Fatalf("the gateway in use names %s from revision %d", got, from)
+	}
+
+	// A document is applied: its gateway is published, and then its revision
+	// is what the roots are from.
+	if err := g.Install(root.PEM, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got, from := g.Trust(); got != rotationtest.Says(root) || from != 7 {
+		t.Fatalf("after a document the gateway in use names %s from revision %d, want revision 7", got, from)
+	}
+	// Roots that are not the ones in use are not what is being named.
+	other := rotationtest.NewRoot(t, "other")
+	for _, not := range []string{"", other.PEM} {
+		if err := g.Install(not, 8); err != nil {
+			t.Fatal(err)
+		}
+		if _, from := g.Trust(); from != 7 {
+			t.Fatalf("installing %q moved the document the roots are from to revision %d", not, from)
+		}
+	}
+
+	// A probe of another address is verified with the same roots, so it
+	// speaks for the same document.
+	elsewhere, err := g.prepare(config.Gateway{Address: "fd06:6e7:0:3::1", Port: 443, CAPEM: root.PEM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer elsewhere.client.CloseIdleConnections()
+	if got, from := elsewhere.Trust(); got != rotationtest.Says(root) || from != 7 {
+		t.Fatalf("a probe of another address names %s from revision %d, want revision 7", got, from)
+	}
+	// And one with other roots speaks for none.
+	foreign, err := g.prepare(config.Gateway{Address: "fd06:6e7:0:3::1", Port: 443, CAPEM: other.PEM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreign.client.CloseIdleConnections()
+	if _, from := foreign.Trust(); from != overlayhttp.NoDocument {
+		t.Fatalf("an endpoint with roots from no document names revision %d", from)
 	}
 }

@@ -708,6 +708,10 @@ type Device struct {
 	// login` on that device renews it.
 	SignInExpiresAt string `json:"sign_in_expires_at,omitempty"`
 	Expired         bool   `json:"expired,omitempty"`
+
+	// NeedsAttention is a device 6net tried to remove and could not. It is
+	// still on 6net. An accounts service from before it said so leaves it false.
+	NeedsAttention bool `json:"needs_attention"`
 }
 
 // Devices calls GET /cli/v1/devices.
