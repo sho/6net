@@ -58,7 +58,9 @@ defmodule Sixnet.Import.Gentility.Tables do
           {"node_id", "nodes", :nilify}
         ],
         enums: enums(Overlay.Enrollment, [:state]),
-        free_text: ["reason", "machine_label"]
+        free_text: ["reason", "machine_label"],
+        # This service's own: Gentility's claims have no expiry.
+        added_columns: ["claim_expires_in"]
       ),
       table("enrollment_material",
         refs: [{"enrollment_id", "enrollments", :drop}],
@@ -68,11 +70,14 @@ defmodule Sixnet.Import.Gentility.Tables do
         organization(),
         {"enrollment_id", "enrollments", :drop}
       ]),
-      # `claimed` and `claim_ended` are this service's own: Gentility has no
-      # claims, so one there is as unknown as any other word.
+      # The claim kinds are this service's own: Gentility has no claims, so
+      # one there is as unknown as any other word.
       table("node_events",
         refs: [of_node()],
-        enums: %{"kind" => Overlay.NodeEvent.kinds() -- ~w(claimed claim_ended)},
+        enums: %{
+          "kind" =>
+            Overlay.NodeEvent.kinds() -- ~w(claimed claim_ended claim_expiry_set claim_lapsed)
+        },
         free_text: ["payload", "actor_subject_id"],
         ledger: true
       ),

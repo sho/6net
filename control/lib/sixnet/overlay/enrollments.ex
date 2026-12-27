@@ -45,7 +45,9 @@ defmodule Sixnet.Overlay.Enrollments do
   carry the `:machine_label` their client gave for the machine. A
   `:computer_id` is written only when the caller passes one, and only
   `Sixnet.Overlay.EnrollmentFlow.begin_for_computer/3` does: the other
-  doors build their own subject maps.
+  doors build their own subject maps. A person's may carry
+  `:claim_expires_in`, the seconds its claim on the device is given
+  (`Sixnet.Overlay.ClaimExpiry`); it is written only where one is passed.
 
   The organization is the scope's. An enrollment is org-scoped even though the
   node it will bind to is not: the grant it leads to belongs to one tenant —
@@ -69,7 +71,8 @@ defmodule Sixnet.Overlay.Enrollments do
             :user_id,
             :case_runtime_id,
             :machine_label,
-            :computer_id
+            :computer_id,
+            :claim_expires_in
           ])
           |> Map.new(fn {key, value} -> {to_string(key), value} end)
           |> Map.put("organization_id", org_id)
@@ -389,6 +392,7 @@ defmodule Sixnet.Overlay.Enrollments do
       case_runtime_id: state.case_runtime_id,
       machine_label: state.machine_label,
       computer_id: state.computer_id,
+      claim_expires_in: state.claim_expires_in,
       nonce_hash: state.nonce_hash,
       state: state.state,
       reason: state.reason,

@@ -2,17 +2,25 @@ defmodule Sixnet.Overlay.NodeUpdate do
   @moduledoc """
   What every Connector should be running (master §2.5's `update` block).
 
-  `latest_version` is the build this deployment ships (`NodeRelease.version/0`);
-  `min_version` is the floor an operator set (`Settings` `:connector_min_version`),
-  published only when it and the shipped version both parse and the floor is
-  not above it — a floor nobody can download to would take the fleet down, so
-  any other floor publishes as `nil`. Reading it logs nothing, because an
-  anonymous manifest request reaches it; `NodeUpdate.Reconciler` raises the
-  error for an unpublished floor once per pass (`unpublished_floor/0`).
-  `manifest_url` is where a node reads per-platform checksums. `release/0`
-  adds those checksums for the config document and the manifest; `current/0`
-  hashes no file (it reads only `VERSION`), because the door asks it on every
-  hello.
+  All three are an operator's settings. `latest_version` is the newest release
+  nodes are told about (`:connector_latest_version`) and `manifest_url` is
+  where that release's signed manifest is (`:connector_manifest_url`): any
+  address the operator names, such as a file of a GitHub release. This service
+  serves no manifest and does not vouch for one. A node believes a release
+  because its manifest is signed by a key the node was built with, never
+  because it was named here. With no `latest_version` set, no update is
+  advertised: all three are `nil`.
+
+  `min_version` is the floor (`:connector_min_version`), published only when
+  it and the latest version both parse and the floor is not above it — a floor
+  nobody can download to would take the fleet down, so any other floor
+  publishes as `nil`. Reading it logs nothing; `NodeUpdate.Reconciler` raises
+  the error for an unpublished floor once per pass (`unpublished_floor/0`).
+
+  `release/0` adds the checksums of the binaries in `NodeRelease`'s directory,
+  and only when that directory holds the release being advertised. A node
+  takes a release's checksums from its signed manifest, not from these.
+  `current/0` hashes no file, because the door asks it on every hello.
 
   Versions are semver. A version that does not parse is **unknown**: it is
   never below the floor and never refused, because today's stamp
@@ -20,7 +28,6 @@ defmodule Sixnet.Overlay.NodeUpdate do
   """
 
   alias Sixnet.Overlay.NodeRelease
-  alias Sixnet.Urls
 
   @type update :: %{
           latest_version: String.t() | nil,
@@ -47,9 +54,25 @@ defmodule Sixnet.Overlay.NodeUpdate do
     }
   end
 
-  @doc "The update block plus each built binary's sha256, for the config document and the release manifest."
+  @doc """
+  The update block plus each built binary's sha256, for the config document.
+
+  The binaries on disk are named only when their `VERSION` is the advertised
+  one. Checksums of some other build beside a version they do not belong to
+  would be a lie.
+  """
   @spec release() :: release()
-  def release, do: Map.put(current(), :checksums, checksums())
+  def release do
+    update = current()
+
+    checksums =
+      if is_binary(update.latest_version) and
+           NodeRelease.version() == {:ok, update.latest_version},
+         do: checksums(),
+         else: %{}
+
+    Map.put(update, :checksums, checksums)
+  end
 
   @doc "SHA-256, lower hex, of each built binary, by `os/arch`. Computed once per file version."
   @spec checksums() :: %{optional(String.t()) => String.t()}
@@ -64,8 +87,9 @@ defmodule Sixnet.Overlay.NodeUpdate do
   @doc """
   The operator's floor when it is set but not published, or `nil`.
 
-  A set floor publishes as `nil` when it or the shipped version does not parse,
-  or when it is above the shipped version. That is an operator's mistake the
+  A set floor publishes as `nil` when it or the latest version does not parse,
+  when no latest version is set, or when it is above the latest version. That
+  is an operator's mistake the
   fleet cannot see, so `NodeUpdate.Reconciler` logs an error from this.
   """
   @spec unpublished_floor() :: String.t() | nil
@@ -93,12 +117,8 @@ defmodule Sixnet.Overlay.NodeUpdate do
   @spec below_floor?(String.t() | nil) :: boolean()
   def below_floor?(version), do: compare(version, current().min_version) == :lt
 
-  defp version do
-    case NodeRelease.version() do
-      {:ok, version} -> version
-      {:error, :not_found} -> nil
-    end
-  end
+  # The newest release an operator named; `nil` when they named none.
+  defp version, do: setting(:connector_latest_version)
 
   defp min_version(latest) do
     case floor() do
@@ -107,11 +127,13 @@ defmodule Sixnet.Overlay.NodeUpdate do
     end
   end
 
-  # The operator's floor, trimmed; `nil` when unset or blank.
-  defp floor do
-    case Application.get_env(:sixnet, :connector_min_version) do
-      floor when is_binary(floor) ->
-        case String.trim(floor) do
+  defp floor, do: setting(:connector_min_version)
+
+  # An operator's setting, trimmed; `nil` when unset or blank.
+  defp setting(key) do
+    case Application.get_env(:sixnet, key) do
+      value when is_binary(value) ->
+        case String.trim(value) do
           "" -> nil
           trimmed -> trimmed
         end
@@ -144,6 +166,7 @@ defmodule Sixnet.Overlay.NodeUpdate do
     end
   end
 
+  # A manifest belongs to a release: with none advertised, none is named.
   defp manifest_url(nil), do: nil
-  defp manifest_url(_latest), do: Urls.base_url() <> "/downloads/connector/manifest"
+  defp manifest_url(_latest), do: setting(:connector_manifest_url)
 end

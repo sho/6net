@@ -146,6 +146,7 @@ defmodule SixnetWeb.Router do
 
     get "/nodes/:node_id", NodeController, :show
     delete "/nodes/:node_id", NodeController, :release
+    put "/nodes/:node_id/claim-expiry", NodeController, :set_claim_expiry
     # It is sent a node's credential.
     post "/nodes/:node_id/verify-credential", NodeController, :verify_credential, log: false
     get "/enrollments/:enrollment_id", NodeController, :show_enrollment
