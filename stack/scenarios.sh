@@ -290,10 +290,10 @@ stops() {
 }
 
 # leaves DEVICE: what `6net leave` does to withdraw a device, on one whose
-# daemon has stopped. The command itself is never run here: before it
-# withdraws the device it uninstalls the machine's own 6net service, whichever
-# state directory it was given, and the machine may be a 6net device itself.
-# The probe calls what the command calls next (sixnet.Client.Leave).
+# daemon has stopped. The command itself is never run here: its first step is
+# about the machine's installed 6net service, and the machine may be a 6net
+# device itself. The probe calls what the command calls next
+# (sixnet.Client.Leave).
 leaves() {
   "$RUN/bin/stackprobe" --leave --state-dir "$RUN/dev/$1" > "$RUN/log/leave-$1.log" 2>&1
 }
@@ -303,13 +303,18 @@ leaves() {
 # loaded last. Nothing a person holds is put on a command line: a form's
 # values are read from files.
 
-page() { # WHO PATH: loads the page, and prints its status
-  curl -sS --max-time 30 -c "$RUN/web/$1.jar" -b "$RUN/web/$1.jar" -o "$RUN/web/$1.page" \
-    -w '%{http_code}' "$ACCOUNTS$2"
+# page WHO PATH-OR-ADDRESS [CURL-ARGUMENTS...]: loads the page, and prints
+# its status.
+page() {
+  local who=$1 url=$2
+  shift 2
+  case $url in http://* | https://*) ;; *) url=$ACCOUNTS$url ;; esac
+  curl -sS --max-time 30 -c "$RUN/web/$who.jar" -b "$RUN/web/$who.jar" -o "$RUN/web/$who.page" \
+    -w '%{http_code}' "$@" "$url"
 }
 
-field() { # WHO NAME: the hidden field of that name in the page, kept in $RUN/web/WHO.NAME
-  sed -n "s/.*name=\"$2\" value=\"\([^\"]*\)\".*/\1/p" "$RUN/web/$1.page" | head -n 1 | tr -d '\n' \
+field() { # WHO NAME: what the field of that name in the page holds, kept in $RUN/web/WHO.NAME
+  sed -n "s/.*name=\"$2\"[^>]* value=\"\([^\"]*\)\".*/\1/p" "$RUN/web/$1.page" | head -n 1 | tr -d '\n' \
     > "$RUN/web/$1.$2"
   [ -s "$RUN/web/$1.$2" ]
 }
@@ -328,12 +333,12 @@ submit() {
 }
 
 # signs_in WHO: the person asks for a sign-in link for WHO@stack.test, the
-# accounts service mails it, and they use it. The link in the mail is not
-# opened as it stands: the accounts service writes every link as https on
-# port 443, whatever port it listens on, so the token is taken from the link
-# and sent to the same form the link's page sends it to.
+# accounts service mails it, and they open it and press the button on its
+# page. That page reads the token from the link with a script and puts it in
+# its form. No script runs here, so that one step is done for it: the token
+# is taken from the link and sent with the page's form.
 signs_in() {
-  local who=$1 mail=$RUN/mail/in/$1@stack.test deadline=$((SECONDS + 30)) status
+  local who=$1 mail=$RUN/mail/in/$1@stack.test deadline=$((SECONDS + 30)) status link
   rm -f "$mail"
   [ "$(page "$who" /login)" = 200 ] || fail "the sign-in page did not load"
   status=$(submit "$who" /login "email=$who@stack.test" "return_to=")
@@ -342,9 +347,15 @@ signs_in() {
     [ "$SECONDS" -lt "$deadline" ] || fail "no sign-in mail came for $who@stack.test"
     sleep 0.2
   done
-  sed -n 's|.*/login/email#t=\([^[:space:]]*\).*|\1|p' "$mail" | head -n 1 | tr -d '\n' > "$RUN/web/$who.token"
-  [ -s "$RUN/web/$who.token" ] || fail "the mail to $who@stack.test holds no sign-in link"
-  [ "$(page "$who" /login/email)" = 200 ] || fail "the page a sign-in link opens did not load"
+
+  # The link, without what follows the #: a browser sends that part to nobody.
+  link=$(sed -n 's|^\(https\{0,1\}://[^[:space:]#]*\)#t=.*|\1|p' "$mail" | head -n 1)
+  [ "$link" = "$ACCOUNTS/login/email" ] ||
+    fail "the link in the mail goes to ${link:-nowhere}, and the accounts service is at $ACCOUNTS"
+  sed -n 's|^https\{0,1\}://[^[:space:]#]*#t=\([^[:space:]]*\).*|\1|p' "$mail" | head -n 1 | tr -d '\n' \
+    > "$RUN/web/$who.token"
+  [ -s "$RUN/web/$who.token" ] || fail "the link in the mail holds no token"
+  [ "$(page "$who" "$link")" = 200 ] || fail "the link in the mail did not open"
   status=$(submit "$who" /login/email "token@$RUN/web/$who.token")
   [ "$status" = 302 ] || fail "using the sign-in link answered $status"
   [ "$(page "$who" /)" = 200 ] || fail "signed in, the home page answered otherwise"
@@ -357,14 +368,15 @@ account() {
   shift
   case $1 in
     login | orgs | devices | share | unshare) ;;
-    *) fail "the harness does not run 6net $1: it is not known to leave the machine's own install alone" ;;
+    *) fail "the harness does not run 6net $1: it may act on the machine's own 6net service" ;;
   esac
   SIXNET_STATE_DIR=$RUN/dev/$name "$RUN/bin/6net" "$@"
 }
 
-# logs_in DEVICE WHO: `6net login` on a new device. It shows a code, the
-# person enters it at /device in the browser they are signed in with and
-# approves, and the command enrols the device and joins. Then the device's
+# logs_in DEVICE WHO: `6net login` on a new device. It prints a link and a
+# code. The person opens the link in the browser they are signed in with, which
+# fills the code in, checks it is the one their terminal shows, and approves.
+# The command then enrols the device and joins. Then the device's
 # daemon is started on the identity that left, as `6net serve` would be, and
 # waited for. $took is then how many seconds it was from the command to that.
 logs_in() {
@@ -382,9 +394,17 @@ logs_in() {
     [ "$SECONDS" -lt "$deadline" ] || fail "6net login showed no code"
     sleep 0.2
   done
-  sed -n 's/^Code: //p' "$log" | head -n 1 | tr -d '\n' > "$RUN/web/$who.user_code"
+  sed -n 's/^Code: //p' "$log" | head -n 1 | tr -d '\n' > "$RUN/web/$who.code"
+  grep -qx "  $ACCOUNTS/device" "$log" ||
+    fail "6net login does not send the person to the accounts service at $ACCOUNTS/device"
+  grep -q "^Direct link: $ACCOUNTS/device?user_code=" "$log" ||
+    fail "6net login prints no link to $ACCOUNTS/device with the code in it"
 
-  [ "$(page "$who" /device)" = 200 ] || fail "the page that asks for the code did not load"
+  # The link with the code in it. The code goes to curl in a file.
+  [ "$(page "$who" /device -G --data-urlencode "user_code@$RUN/web/$who.code")" = 200 ] ||
+    fail "the link 6net login printed did not open"
+  field "$who" user_code && cmp -s "$RUN/web/$who.user_code" "$RUN/web/$who.code" ||
+    fail "the page the link opens does not show the code the terminal shows"
   status=$(submit "$who" /device "user_code@$RUN/web/$who.user_code")
   [ "$status" = 200 ] || fail "entering the code answered $status"
   grep -q "<dd>$name</dd>" "$RUN/web/$who.page" || fail "the page that asks to approve does not name the device"

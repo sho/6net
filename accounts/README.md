@@ -80,7 +80,7 @@ Required settings:
 |---|---|
 | `DATABASE_URL` | `ecto://USER:PASS@HOST/DATABASE`. Not the control plane's database |
 | `SECRET_KEY_BASE` | 64 bytes or more; `mix phx.gen.secret` |
-| `PHX_HOST` | The public name, such as `login.6net.io`. Sign-in links point to it |
+| `PHX_HOST` | The public name, such as `login.6net.io`. Every link this service writes is `https://` and this name: in a mail, in what `6net login` prints, and on the way back from GitHub. Not needed with `BASE_URL` |
 | `CONTROL_URL` | The control API's address, such as `https://control.6net.io` |
 | `CONTROL_CREDENTIAL` | This service's tenant credential |
 | `SMTP_URL` | `smtp://USER:PASS@HOST:587`, which must move to TLS, or `smtps://USER:PASS@HOST:465`. The server's certificate is checked against the image's CA certificates. Percent-encode a `@`, `:`, `/` or `%` in the name or password |
@@ -91,6 +91,8 @@ Optional settings:
 | Name | Default | What it is |
 |---|---|---|
 | `PORT` | 4010 | Where it listens, without TLS. Cookies need HTTPS, so TLS must end at a proxy in front |
+| `BIND_IP` | every interface | The address it listens on, such as `127.0.0.1` for a proxy on the same machine. The service does not start with one that is not an address |
+| `BASE_URL` | `https://PHX_HOST` | Where people reach this service, in place of `PHX_HOST`, for one that is not on port 443 or is tried on this machine: https, or http on a loopback host, such as `http://localhost:4010`. Every link begins with it. The service does not start with one that is not valid |
 | `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |

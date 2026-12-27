@@ -72,14 +72,13 @@ certificate as the only one this one process trusts. It is Erlang's own
 setting. No trust store of the machine is touched, and nothing in `accounts/`
 is changed or configured in a way a deployment could not be.
 
-Two things are not as a person would do them:
+The accounts service is told where it is with `BASE_URL`, so the link in a
+mail and the link `6net login` prints are opened as they were written, and it
+listens on this machine only (`BIND_IP`).
 
-- **The link in the mail is not opened as it stands.** The accounts service
-  writes every link as `https://PHX_HOST` on port 443, whatever port it
-  listens on. The harness takes the token from the link and sends it to
-  `/login/email`, the form the link's page sends it to.
-- **No page's JavaScript runs.** The link's page reads the token from the
-  link with a script, and the harness does that part itself.
+One thing is not as a person would do it: **no page's JavaScript runs.** The
+page a sign-in link opens reads the token from the link with a script and puts
+it in its form. The harness does that one step itself, and sends the form.
 
 ## What it proves
 
@@ -136,10 +135,10 @@ ten without.
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
   removing a device. Not GitHub or passkeys, invitations, shared
   organisations, `6net policy`, `tag` or `link`, or closing an account.
-- **No `6net leave` or `6net logout` command.** Both uninstall the machine's
-  own 6net service, whichever state directory they are given, and the machine
-  a stack runs on may be a 6net device. The probe calls what `6net leave`
-  calls after that step. `6net logout` is not run at all.
+- **No `6net leave` or `6net logout` command.** Each has a step about the
+  machine's installed 6net service, and the machine a stack runs on may be a
+  6net device. The probe calls what `6net leave` calls after that step.
+  `6net logout` is not run at all.
 - **No device in two tenants.** A device shared by two tenants
   (`/overlay/enroll/attach`) is [planned](#planned).
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
@@ -169,8 +168,8 @@ leaves its identity in the state directory and stops. The probe is then
 started on that directory, as `6net serve` would be.
 
 With `--leave` the probe withdraws the device in a state directory and stops:
-`sixnet.Client.Leave`, which is `6net leave` without the step that uninstalls
-the machine's service.
+`sixnet.Client.Leave`, which is `6net leave` without its step about the
+machine's installed service.
 
 ## Testing another revision
 
@@ -223,13 +222,11 @@ named in `STACK_ACCOUNTS_DATABASE_URL`. Both databases must be empty at the
 start: the accounts service stops talking to a control plane that is not the
 one it began with.
 
-While it runs, the control plane's main listener, the accounts service and the
-relay accept connections on every interface, because that is how each release
-binds. The control plane and the relay are
-behind secrets made for the run. The accounts service is a sign-in page: it
-will mail a link to anyone who asks, and the mail goes nowhere but the run's
-directory. The mail server listens on this machine only. The ports are eleven
-in a row between 20000 and 29000, chosen where nothing is listening.
+While it runs, the control plane's main listener and the relay accept
+connections on every interface, because that is how each release binds. Both
+are behind secrets made for the run. The accounts service and the mail server
+listen on this machine only. The ports are eleven in a row between 20000 and
+29000, chosen where nothing is listening.
 
 ## What it found
 
@@ -249,10 +246,15 @@ the scripted tenant, whose origin is the control plane, leaves (scenario c).
 Whether the production sign-in address passes that path on to the control
 plane cannot be seen from here; nothing in `accounts/` or its README does.
 
-**`6net leave` and `6net logout` uninstall the machine's 6net service
-whichever state directory they are given.** Read in the code, and for that
-reason not run: `leave` uninstalls an installed service before it looks at the
-state directory (`client/cmd/6net/main.go`), and `logout` after the accounts
-service confirms (`client/cmd/6net/account.go`). A second identity kept in
-another directory, as every device of a stack is, cannot be withdrawn with
-the command on a machine that is itself a 6net device.
+**A second identity on a machine where 6net is installed cannot leave.** Read
+in the code, not run. `6net leave` begins with the machine's installed
+service: it uninstalls one that uses the state directory it was given, and
+stops with "installed service uses a different state directory" when one uses
+another (`Uninstall` and `checkState` in `client/sixnet/service.go`), before it
+has asked anyone to revoke the device. `6net logout` reaches the same step
+after the accounts service has removed the device, so there it fails with the
+device gone and its keys still on the machine.
+
+An earlier version of this section said that both commands uninstall the
+machine's service whichever state directory they are given. That was wrong:
+the check is there, and nothing is uninstalled.

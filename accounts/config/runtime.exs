@@ -54,9 +54,52 @@ if config_env() == :prod do
     pool_size: int.("POOL_SIZE", 10),
     socket_options: if(text.("ECTO_IPV6", "false") in ~w(true 1), do: [:inet6], else: [])
 
+  # Where people reach this service. Every link it writes begins with it: in a
+  # mail, in what `6net login` prints, and on the way back from GitHub. It is
+  # BASE_URL, or https://PHX_HOST. One that no browser could open stops the
+  # start.
+  url =
+    case text.("BASE_URL", nil) do
+      nil ->
+        [
+          scheme: "https",
+          host: required.("PHX_HOST", "For example: login.6net.io. Or set BASE_URL"),
+          port: 443
+        ]
+
+      base_url ->
+        loopback? = fn host ->
+          host in ["localhost", "127.0.0.1", "::1"] or String.ends_with?(host, ".localhost")
+        end
+
+        with {:ok, %URI{host: host, userinfo: nil, query: nil, fragment: nil} = uri}
+             when is_binary(host) and host != "" <- URI.new(String.trim(base_url)),
+             true <- uri.path in [nil, "", "/"],
+             true <- uri.scheme == "https" or (uri.scheme == "http" and loopback?.(host)) do
+          [scheme: uri.scheme, host: host, port: uri.port]
+        else
+          _invalid ->
+            raise "BASE_URL must be an https address, or http on a loopback host, " <>
+                    "with no credentials, path, query or fragment"
+        end
+    end
+
+  # The address it listens on. Every interface, IPv4 and IPv6, unless said.
+  ip =
+    case text.("BIND_IP", nil) do
+      nil ->
+        {0, 0, 0, 0, 0, 0, 0, 0}
+
+      address ->
+        case address |> String.trim() |> String.to_charlist() |> :inet.parse_address() do
+          {:ok, ip} -> ip
+          {:error, _reason} -> raise "BIND_IP must be an address, such as 127.0.0.1 or ::"
+        end
+    end
+
   config :sixnet_accounts, SixnetAccountsWeb.Endpoint,
-    url: [host: required.("PHX_HOST", "For example: login.6net.io"), port: 443, scheme: "https"],
-    http: [ip: {0, 0, 0, 0, 0, 0, 0, 0}],
+    url: url,
+    http: [ip: ip],
     secret_key_base: required.("SECRET_KEY_BASE", "Make one with: mix phx.gen.secret")
 
   required.("CONTROL_URL", "The control API's address, such as https://control.6net.io")
