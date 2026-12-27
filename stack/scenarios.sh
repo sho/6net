@@ -3,8 +3,8 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f drive it as the
-# first, a script with a credential, over /api/v1. Scenarios g to j go through
+# The control plane has two tenants here. Scenarios a to f and m drive it as
+# the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`.
 #
@@ -21,6 +21,7 @@ title_g="a person signs in, and their devices join with 6net login and reach eac
 title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login can leave"
+title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -100,7 +101,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -769,6 +770,79 @@ scenario_j() {
   ok "it leaves, and its identity is gone"
 }
 
+# claim NODE: the tenant's claim on the device as the control plane has it,
+# as "<when it lapses, to the second, or null> <whether it has>".
+claim() {
+  api_ok GET "/nodes/$1" |
+    jq -er '"\(.claim_expires_at | if . then sub("\\.[0-9]+Z$"; "Z") else . end) \(.claim_lapsed)"'
+}
+
+scenario_m() {
+  local net ada bob a b node pid at began deadline lapsed
+  net=$(net m-acme)
+  ada=$(person m-ada "$net")
+  bob=$(person m-bob "$net")
+  device m1 "$net" "$ada"
+  device m2 "$net" "$bob"
+  a=$(address m1 "$net")
+  b=$(address m2 "$net")
+  node=$(node m1)
+  pid=$(cat "$RUN/pids/dev-m1")
+  listen m2 "$b" 8080
+  listen m1 "$a" 8081
+  share m2 "$net" 8080 m1 > /dev/null
+  share m1 "$net" 8081 m2 > /dev/null
+  reaches "the device reaches a port shared with it" m1 "$a" m2 "$b" 8080
+  reaches "and a port it shares is reached" m2 "$b" m1 "$a" 8081
+  [ "$(claim "$node")" = "null false" ] || fail "a claim nobody gave an expiry is $(claim "$node")"
+
+  # A claim with no expiry counts as the latest there is, so giving it one
+  # shortens it. Then nothing more is asked of the control plane: the time
+  # passes, and its job, which runs every minute, finds the claim due.
+  at=$(jq -rn 'now + 20 | todate')
+  api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
+  [ "$(claim "$node")" = "$at false" ] || fail "the claim was given $at and is $(claim "$node")"
+  ok "the tenant says its claim on the device lapses in 20 seconds"
+
+  began=$SECONDS deadline=$((SECONDS + 150))
+  until
+    fetch m1 "$a" "$b" 8080 2s > /dev/null
+    [ "$(cat "$RUN/fetch.status")" = 502 ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s after the claim was to lapse the device still reaches the port"
+    sleep 1
+  done
+  lapsed=$((SECONDS - began - 20))
+  blocked "$lapsed s after the time, the device reaches nothing" m1 "$a" "$b" 8080
+  blocked "and nothing reaches it" m2 "$b" "$a" 8081
+
+  [ "$(claim "$node")" = "$at true" ] || fail "the control plane has the claim as $(claim "$node")"
+  api_ok GET "/networks/$net/nodes" | jq -e --arg n "$node" '.nodes[] | select(.node_id == $n) | .claim_lapsed' > /dev/null ||
+    fail "the network's list does not have the device with its claim lapsed"
+  api_ok GET "/networks/$net/check?from=$node&to=$(node m2)&port=8080" > "$RUN/check.json"
+  [ "$(jq -r '"\(.allowed) \(.reason)"' "$RUN/check.json")" = "false claim_expired" ] ||
+    fail "asked whether the device may reach the port, the control plane says $(head -c 200 "$RUN/check.json")"
+  ok "the control plane still lists the device, with its claim lapsed, and says why it reaches nothing"
+
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped when its claim lapsed"
+  deadline=$((SECONDS + 60))
+  until [ "$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/m1" | jq -r '.sign_in_expired | length')" = 1 ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "6net status does not say the sign-in has expired: $("$RUN/bin/6net" status --json --state-dir "$RUN/dev/m1" | head -c 300)"
+    sleep 1
+  done
+  ok "its daemon keeps running, and 6net status says its sign-in to the organisation has expired"
+
+  # Renewed: null is never.
+  api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
+  [ "$(claim "$node")" = "null false" ] || fail "the renewed claim is $(claim "$node")"
+  reaches "renewed, the device reaches the port again" m1 "$a" m2 "$b" 8080
+  reaches "and is reached again" m2 "$b" m1 "$a" 8081
+  [ "$(address m1 "$net")" = "$a" ] || fail "the device came back with $(address m1 "$net"), not $a"
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
+  ok "with the address it had, the same paths, and the daemon that never stopped"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -782,7 +856,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e g h i j"
+ORDER="f a b c d e m g h i j"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=

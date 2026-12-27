@@ -13,8 +13,8 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: about six for scenarios a to f (`--no-accounts`) and about four for g to
-j (`--accounts`).
+Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
+about four for g to j (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -42,7 +42,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f and m drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -98,6 +98,7 @@ to another, and on the control plane's own view only where that is the point.
 | h | A device of each tenant. The scripted tenant's device reaches its own peer. The control plane tells each tenant that the other's device does not exist, and refuses the scripted tenant a path from it. Neither device reaches the other, on a port each has shared with its own |
 | i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live |
 | j | A device that joined with `6net login` leaves. **Expected to fail**: see [what it found](#what-it-found) |
+| m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
 
 Scenario c ends with a device of the scripted tenant leaving, which works.
 
@@ -110,8 +111,8 @@ need, and are here.
 | Scenario | Waits for |
 |---|---|
 | Attach in both orders: a device that joined through one tenant is added to an organisation of the other, first a scripted device to the accounts tenant and then the reverse. It holds an address in each and reaches a peer in each. Then each tenant removes it in turn, and the other's address and traffic stay | #82 (#75 has merged) |
-| A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it | #79, #81, #84 |
-| The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | #80 |
+| A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it. Scenario m is the lapse and the renewal by one tenant | #82, for a device in two tenants (#79, #81 and #84 have merged) |
+| The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | Nothing: #80 has merged. Not built yet |
 
 Without the relay two devices on one machine still connect, directly: scenario
 a reports its path as `direct`. The relay is there because a relayed path is
@@ -178,7 +179,7 @@ the machine's service.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f: no accounts service is built or started
+    stack/run --no-accounts         # a to f and m: no accounts service is built or started
     stack/run --accounts            # g to j: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
