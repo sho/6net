@@ -6,13 +6,17 @@ name: client-release
 # client/release/ hold the build, so it runs the same on a laptop.
 #
 #   pull request        builds and checks all of it. Publishes nothing.
-#   client/vX.Y.Z tag   attaches the files to a DRAFT release, signs SHA256SUMS
-#                       with cosign, and pushes the image to ghcr.io/sho/6net.
-#   Run workflow        the same build for a version typed in, attached to a
-#                       draft release. The image is built and not pushed.
+#   client/vX.Y.Z tag   PREPARES a release: builds it all, signs SHA256SUMS with
+#                       cosign and attaches the files to a DRAFT release. It
+#                       pushes nothing to any registry.
+#   Run workflow        the same, for a version typed in and the chosen ref.
+#   publishing a draft  IS the release, and a person's act; nothing here does
+#                       it. Only then does publish-image build the image from
+#                       the release's tag, check that it holds the binary in
+#                       the published files, and push it to ghcr.io/sho/6net.
 #
-# A draft release is visible to maintainers only. Publishing it is a person's
-# step, and nothing here does it.
+# A draft release is visible to maintainers only. The same tags are cut for
+# the Go library alone; a draft nobody wants is deleted by hand.
 
 on:
   push:
@@ -25,6 +29,10 @@ on:
         description: Version to build, without a leading v (0.3.4)
         required: true
         type: string
+  # A person published a release. Only publish-image runs, and only for a
+  # client release.
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -39,8 +47,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The four binaries, each with the notices of what it compiled in.
+  # The four binaries, each with the notices of what it compiled in. The jobs
+  # that follow all need this one, so none of them runs for a published release.
   binaries:
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -239,35 +249,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The client image, for both architectures. Pushed only for a tag.
+  # The client image, for both architectures, built and checked. It is never
+  # pushed from here: this job cannot write to the registry.
   image:
-    needs: binaries
+    needs: [binaries, package]
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     env:
-      IMAGE: ghcr.io/sho/6net
       VERSION: ${{ needs.binaries.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: binaries
-          path: client/dist/bin
+          name: release
+          path: ${{ runner.temp }}/release
 
-      - name: Read the Go version and name the image
+      - name: Read the Go version
         id: meta
-        run: |
-          echo "go=$(sed -n 's/^go //p' client/go.mod)" >> "$GITHUB_OUTPUT"
-          {
-            echo "tags<<EOF"
-            echo "$IMAGE:$VERSION"
-            # A pre-release does not move latest.
-            case "$VERSION" in *-*) ;; *) echo "$IMAGE:latest" ;; esac
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+        run: echo "go=$(sed -n 's/^go //p' client/go.mod)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
         with:
@@ -293,39 +293,27 @@ jobs:
         run: |
           docker run --rm 6net:ci version | grep -F "6net $VERSION "
           test "$(docker run --rm --entrypoint id 6net:ci -u)" = 65534
-          # The image carries the binary the release ships, byte for byte.
-          test "$(docker run --rm --entrypoint sha256sum 6net:ci /usr/local/bin/6net | cut -d' ' -f1)" \
-            = "$(sha256sum < client/dist/bin/linux_amd64/6net | cut -d' ' -f1)"
-          docker run --rm --entrypoint sh 6net:ci -c '
-            test -s /usr/share/doc/6net/LICENSE &&
-            grep -q "replaced by github.com/gentility-ai/genscale" /usr/share/doc/6net/THIRD-PARTY-NOTICES.txt'
           # With nothing to join with, it says so and exits 2.
           status=0; docker run --rm 6net:ci || status=$?
           test "$status" = 2
 
-      - name: Sign in to ghcr.io
-        if: github.event_name == 'push'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # The only push in this workflow is a tag's: nothing else reaches the registry.
       - name: Build both architectures
         uses: docker/build-push-action@v6
         with:
           context: .
           file: client/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=local,dest=${{ runner.temp }}/image
           build-args: |
             GO_VERSION=${{ steps.meta.outputs.go }}
             VERSION=${{ env.VERSION }}
             COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=client-image
           cache-to: type=gha,scope=client-image,mode=max
+
+      # The check publish-image makes before it pushes, against this run's files.
+      - name: Check both hold the binary this run packaged
+        run: client/release/check-image.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/release/manifest.json"
 
   # Signs SHA256SUMS and attaches everything to a draft release. Never on a
   # pull request.
@@ -346,7 +334,32 @@ jobs:
           name: release
           path: dist
 
+      # A release already published is never changed. Publishing a draft that
+      # "Run workflow" prepared creates its tag, which starts this workflow
+      # again: that run finds the same files and has nothing left to do.
+      - name: Look for the release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="client/v$VERSION"
+          if ! draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            echo "state=none" >> "$GITHUB_OUTPUT"
+          elif [ "$draft" = true ]; then
+            echo "state=draft" >> "$GITHUB_OUTPUT"
+          else
+            gh release download "$tag" --pattern SHA256SUMS --dir "$RUNNER_TEMP/published"
+            if ! cmp -s dist/SHA256SUMS "$RUNNER_TEMP/published/SHA256SUMS"; then
+              echo "::error::$tag is already published, with files that differ from this build. They are not replaced."
+              exit 1
+            fi
+            echo "::notice::$tag is already published with exactly these files. Nothing to do."
+            echo "state=published" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install cosign
+        if: steps.existing.outputs.state != 'published'
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL -o "$RUNNER_TEMP/bin/cosign" \
@@ -358,6 +371,7 @@ jobs:
       # Keyless: the signature is bound to this workflow's GitHub identity,
       # and no key is stored anywhere.
       - name: Sign SHA256SUMS
+        if: steps.existing.outputs.state != 'published'
         working-directory: dist
         run: |
           sha256sum -c SHA256SUMS
@@ -367,19 +381,104 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
       - name: Attach to a draft release
+        if: steps.existing.outputs.state != 'published'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          STATE: ${{ steps.existing.outputs.state }}
         run: |
           tag="client/v$VERSION"
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [ "$draft" != true ]; then
-              echo "::error::$tag is already published; its files are not replaced"
-              exit 1
-            fi
+          if [ "$STATE" = draft ]; then
             gh release upload "$tag" dist/* --clobber
           else
             gh release create "$tag" dist/* --draft --target "$GITHUB_SHA" \
               --title "6net client $VERSION" \
               --notes "Built from $GITHUB_SHA. client/README.md says how to install and verify each file."
           fi
+
+  # The only job that pushes anything, and the only one that may write to the
+  # registry. It runs when a person publishes a client release, and at no
+  # other time.
+  publish-image:
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'client/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/sho/6net
+      TAG: ${{ github.event.release.tag_name }}
+      PRERELEASE: ${{ github.event.release.prerelease }}
+    steps:
+      # The release's tag, which is the commit its files were built from.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+
+      - name: Read the version and the published files
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${TAG#client/v}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$version' is not a version like 0.3.4"
+            exit 1
+          fi
+          gh release download "$TAG" --pattern manifest.json --pattern SHA256SUMS --dir "$RUNNER_TEMP/published"
+          (cd "$RUNNER_TEMP/published" && sha256sum --check --ignore-missing SHA256SUMS)
+          test "$(jq -r .latest_version "$RUNNER_TEMP/published/manifest.json")" = "$version"
+          {
+            echo "version=$version"
+            echo "go=$(sed -n 's/^go //p' client/go.mod)"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "tags<<EOF"
+            echo "$IMAGE:$version"
+            # latest moves only for a release that is not a pre-release, by
+            # its own flag and by its version.
+            if [ "$PRERELEASE" = false ] && [[ $version != *-* ]]; then echo "$IMAGE:latest"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build both architectures
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: client/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          outputs: type=local,dest=${{ runner.temp }}/image
+          build-args: |
+            GO_VERSION=${{ steps.meta.outputs.go }}
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.commit }}
+
+      # The image must hold the binaries the published release lists, or
+      # nothing is pushed.
+      - name: Check both hold the published binary
+        run: client/release/check-image.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/published/manifest.json"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same build again, from the builder's cache, this time pushed.
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: client/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            GO_VERSION=${{ steps.meta.outputs.go }}
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.commit }}

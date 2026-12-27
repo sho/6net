@@ -6,8 +6,8 @@ move that gateway while the session is running.
 
 ## Install
 
-No release has been published yet. The first `client/vX.Y.Z` tag pushed after
-the release pipeline landed makes a draft release, and a person publishes it.
+No release has been published yet. A `client/vX.Y.Z` tag only prepares a
+draft, and a release exists once a person publishes one ([Release](#release)).
 Until then, [build from source](#build-and-test). This section says what a
 release holds and how each file is installed and checked.
 
@@ -20,7 +20,8 @@ release holds and how each file is installed and checked.
 | `SHA256SUMS` | The SHA-256 of every file above. |
 | `SHA256SUMS.sigstore.json` | cosign's signature of `SHA256SUMS`. |
 
-A tag also pushes the container image `ghcr.io/sho/6net:<version>`.
+Publishing the release also pushes the container image
+`ghcr.io/sho/6net:<version>`.
 
 ### Check a download
 
@@ -191,11 +192,29 @@ same way and carries the same bytes. The `.deb` and `.rpm` come out the same
 too. So does what a tarball holds, though its compressed bytes depend on the
 machine's `gzip`, so a tarball built on macOS differs from the release's.
 
+A tag prepares a release. Publishing the draft is the release:
+
 | Event | What the workflow does |
 |---|---|
 | Pull request touching `client/` | Builds all four binaries, the packages and the image, installs the `.deb`, the `.rpm` and the formula, and runs each. Publishes nothing. |
-| Tag `client/vX.Y.Z` | The same, then signs `SHA256SUMS`, attaches the files to a **draft** release and pushes the image. A person publishes the draft. |
-| Run workflow, with a version | The same as a tag for the chosen ref, as a draft release, except that the image is not pushed. |
+| Tag `client/vX.Y.Z` | The same, then signs `SHA256SUMS` and attaches the files to a **draft** release. It pushes nothing to any registry, and only maintainers can see a draft. |
+| Run workflow, with a version | The same as a tag, for the chosen ref. |
+| A person publishes the draft | Builds the image for both architectures from the release's tag, checks that the binary inside is the one the published `manifest.json` lists, and pushes `ghcr.io/sho/6net:<version>`. A release that is not a pre-release also moves `:latest`. |
+
+Publishing the draft is the only thing that pushes the image, and only the job
+that does it may write to the registry. Nothing in the workflow publishes a
+draft: that is a person's decision, made once for each release.
+
+`client/vX.Y.Z` tags are also cut for the Go library alone, and each one
+prepares a draft. A draft nobody wants is deleted by hand. A release that is
+already published is never changed: a build for its tag checks that it made
+the same files and stops.
+
+Still to be decided, by the owner:
+
+- where the Homebrew tap lives, which would carry each release's `sixnet.rb`;
+- whether there are apt and dnf repositories, and where;
+- whether the image on ghcr.io is public. A new package there starts private.
 
 The version is the tag without `client/v`. It has no leading `v`, because the
 control plane compares versions as semver.
