@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
@@ -44,7 +45,7 @@ func client(t *testing.T, s *state.Store, handler http.HandlerFunc) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(server.URL, node, s, server.Client())
+	return New(server.URL, node, s, overlayhttp.Unpinned(server.Client()))
 }
 
 // document is the configuration response shape, as the server's renderer

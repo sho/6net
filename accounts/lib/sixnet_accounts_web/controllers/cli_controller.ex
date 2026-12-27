@@ -102,7 +102,10 @@ defmodule SixnetAccountsWeb.CliController do
     })
   end
 
-  @doc "Removes this device, in every network, and ends this token."
+  @doc """
+  Removes this device from every network of the account's, and ends this
+  token. A machine another service has too stays on 6net for that service.
+  """
   def remove(conn, _params) do
     %{account: account, cli_token: token} = conn.assigns
 

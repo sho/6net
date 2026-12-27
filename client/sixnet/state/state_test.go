@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/rotationtest"
 	"github.com/sho/6net/client/sixnet/state"
 )
 
@@ -78,7 +79,10 @@ func TestStoreNodeEnrollmentStatusAndPermissions(t *testing.T) {
 	if err := store.AdvanceRevision(5); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordGateway("fd06:6e7:0:1::1", 443, "pem"); err != nil {
+	if err := store.RecordGateway("fd06:6e7:0:1::1", 443, "pem"); err == nil {
+		t.Fatal("expected roots that cannot be read to be rejected")
+	}
+	if err := store.RecordGateway("fd06:6e7:0:1::1", 443, rotationtest.NewRoot(t, "root").PEM); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := store.LoadNode()

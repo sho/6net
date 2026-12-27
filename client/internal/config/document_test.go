@@ -42,6 +42,37 @@ func TestAdoptRefusesTheWholeDocumentWhenTheGrantsDoNot(t *testing.T) {
 	}
 }
 
+// Roots this connector cannot read refuse the whole document, and before the
+// first write: the login origin goes down ahead of the gateway, so a check
+// left to the gateway's own write would leave half a refused document behind.
+func TestAdoptRefusesTheWholeDocumentWhenItsRootsCannotBeRead(t *testing.T) {
+	directory := t.TempDir()
+	store := &state.Store{Dir: directory}
+	if err := store.SaveNode(state.Node{NodeID: "node", NodeCredential: "secret", LastRevision: 12}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(directory, "node.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	document := &Document{
+		Grants:   []tsnode.ConfigGrant{{Org: "acme", Address: "fd06:6e7:0:1::a"}},
+		Origin:   "https://mcp.example",
+		Revision: 13,
+		Gateway:  Gateway{Address: "fd06:6e7:0:1::1", Port: 443, CAPEM: "not a certificate"},
+	}
+	// A nil tsnode panics if the refusal permits any grant application.
+	if err := document.Adopt(nil, store); err == nil {
+		t.Fatal("a document whose roots cannot be read was adopted")
+	}
+
+	after, err := os.ReadFile(filepath.Join(directory, "node.json"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("a refused document changed the node's state (%v):\n%s", err, after)
+	}
+}
+
 func TestOriginRefusalPrecedesEffects(t *testing.T) {
 	store := &state.Store{Dir: t.TempDir()}
 	if err := store.SaveNode(state.Node{NodeID: "node", NodeCredential: "secret", Origin: "https://old.example", LastRevision: 12}); err != nil {

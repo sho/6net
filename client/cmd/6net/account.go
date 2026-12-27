@@ -1112,7 +1112,7 @@ func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.St
 	}
 	defer httpClient.CloseIdleConnections()
 
-	return enroll.Exchange(ctx, httpClient, base, env, store)
+	return enroll.Exchange(ctx, httpClient.Client(), base, env, store)
 }
 
 func isTerminalReader(r io.Reader) bool {

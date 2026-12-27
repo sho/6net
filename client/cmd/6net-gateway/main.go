@@ -32,6 +32,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -218,7 +219,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		}
 	}()
 
-	configs := config.New(cfg.Upstream.String(), stored, store, client)
+	configs := config.New(cfg.Upstream.String(), stored, store, overlayhttp.Unpinned(client))
 	configs.Log = say
 
 	presence := &report.Reporter{

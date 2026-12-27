@@ -13,6 +13,7 @@ import (
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -65,11 +66,23 @@ func redacted(secret string) string {
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
 
+// trust names the roots client verifies the gateway with (enroll.Pinned). It
+// is made with the client and travels with it, so whatever is published as
+// the gateway in use is published with the name of its own roots.
 type endpoint struct {
 	gateway config.Gateway
 	base    *url.URL
 	client  *http.Client
+	trust   string
 }
+
+// An endpoint is a hop for the one pull a failover probe makes over it. The
+// probe names the endpoint's own roots, the ones that pull is verified with: a
+// probe that named none would have 6net forget what this node last said. It
+// installs nothing, because a probe adopts nothing.
+func (e *endpoint) Do(r *http.Request) (*http.Response, error) { return e.client.Do(r) }
+func (e *endpoint) Trust() string                              { return e.trust }
+func (e *endpoint) Install(string) error                       { return nil }
 
 // One config writer publishes a matched target and trust root. Every request,
 // including those made by an already running relay, takes exactly one snapshot.
@@ -77,6 +90,11 @@ type liveGateway struct {
 	current atomic.Pointer[endpoint]
 	dial    dialFunc
 }
+
+var (
+	_ overlayhttp.Hop = (*liveGateway)(nil)
+	_ overlayhttp.Hop = (*endpoint)(nil)
+)
 
 func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
 	if prev := g.current.Load(); prev != nil && prev.gateway == target {
@@ -86,7 +104,7 @@ func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
 		return nil, err
 	}
 	addr := netip.AddrPortFrom(netip.MustParseAddr(target.Address), uint16(target.Port))
-	base, tlsConfig, err := enroll.Gateway(addr, target.CAPEM, false)
+	base, tlsConfig, trust, err := enroll.Pinned(addr, target.CAPEM, false)
 	if err != nil {
 		// A bad document is retryable. Only startup assigns a usage exit code.
 		return nil, fmt.Errorf("gateway: %v", err)
@@ -95,7 +113,7 @@ func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &endpoint{target, u, enroll.Client(g.dial, tlsConfig, netip.Addr{})}, nil
+	return &endpoint{target, u, enroll.Client(g.dial, tlsConfig, netip.Addr{}), trust}, nil
 }
 
 func (g *liveGateway) publish(next *endpoint) {
@@ -111,6 +129,15 @@ func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 	req.URL.Scheme, req.URL.Host, req.Host = ep.base.Scheme, ep.base.Host, ep.base.Host
 	return ep.client.Do(req)
 }
+
+// Trust names the roots of the endpoint in use: what the next request is
+// verified with, and so what this node says it trusts.
+func (g *liveGateway) Trust() string { return g.current.Load().trust }
+
+// Install has nothing left to do. The daemon's apply publishes a document's
+// gateway whole, its address and its roots in one endpoint, after writing it
+// down and before the config loop gets here.
+func (g *liveGateway) Install(string) error { return nil }
 
 func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, doc *config.Document) error {
 	ep := g.current.Load()
@@ -165,7 +192,7 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 		if err != nil {
 			return nil, err
 		}
-		probe := config.New(ep.base.String(), a.Identity, a.Store, ep.client)
+		probe := config.New(ep.base.String(), a.Identity, a.Store, ep)
 		doc, err := probe.Pull(ctx)
 		if errors.Is(err, config.ErrUnchanged) || errors.Is(err, config.ErrNotRendered) {
 			// A pinned, authenticated gateway can carry the next full poll even

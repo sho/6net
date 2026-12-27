@@ -14,6 +14,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/forward"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -53,7 +54,7 @@ func channel(t *testing.T, document *config.Document) *config.Client {
 	if err := store.SaveNode(node); err != nil {
 		t.Fatal(err)
 	}
-	configs := config.New(server.URL, node, store, server.Client())
+	configs := config.New(server.URL, node, store, overlayhttp.Unpinned(server.Client()))
 	configs.MinPoll = time.Millisecond
 	return configs
 }

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"slices"
 	"sync"
@@ -204,7 +203,7 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 		t1 := time.Now()
 		exchangeCtx, stop := tsNode.UntilRevoked(ctx)
 		defer stop()
-		stored, err = enroll.Exchange(exchangeCtx, client, base, env, store)
+		stored, err = enroll.Exchange(exchangeCtx, client.Client(), base, env, store)
 		if err != nil {
 			if revoked := enroll.Revoked(exchangeCtx, err); revoked != nil {
 				err = revoked
@@ -227,7 +226,7 @@ func startNode(
 	stored state.Node,
 	store *state.Store,
 	base string,
-	client *http.Client,
+	client *enroll.Hop,
 	t0 time.Time,
 	netmap, exchange, readyTimeout time.Duration,
 	logf func(string, ...any),
