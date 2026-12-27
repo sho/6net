@@ -525,6 +525,12 @@ defmodule SixnetAccounts.Control.LanesTest do
       assert Repo.reload!(command).state == :refused
       refute Repo.reload!(device).removed_at
       refute Commands.removing_device?(org, device)
+
+      # The device is still hers, and is shown to her as needing attention.
+      assert Repo.reload!(device).removal_refused_at
+
+      assert [%{removing: false, needs_attention: true}] =
+               SixnetAccounts.Cli.Devices.list(account, live: false)
     end
   end
 

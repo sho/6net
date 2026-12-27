@@ -535,4 +535,327 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       assert %Device{removed_at: nil} = Repo.get!(Device, was.old)
     end
   end
+
+  # Another organisation of hers, with a network, that a device can be in
+  # before it is in her own.
+  defp acme!(ada) do
+    ControlStub.answer_with(fn _call -> :ok end)
+    {:ok, acme} = Orgs.create(ada, "Acme")
+    assert Lanes.deliver(acme.id) == :done
+    Repo.reload!(acme)
+  end
+
+  # Ends a token of hers that has a key out, asked for `ago` seconds ago and
+  # good for `left` more: her enrolling is held from then until then.
+  defp end_token_with_key!(ada, now, ago, left) do
+    {:ok, :ok} =
+      Repo.transact(fn ->
+        Tokens.lock_account(ada.id)
+        {_text, token} = cli_login!(ada)
+
+        Repo.insert!(%Enrolment{
+          account_id: ada.id,
+          cli_token_id: token.id,
+          key: "k-#{System.unique_integer([:positive])}",
+          attempt: 1,
+          label: "laptop",
+          started_at: DateTime.add(now, -ago),
+          minted_at: DateTime.add(now, -ago),
+          expires_at: DateTime.add(now, left)
+        })
+
+        {:ok, Tokens.end_token(token, DateTime.utc_now())}
+      end)
+
+    Repo.reload!(ada)
+  end
+
+  defp alarms(fun) do
+    test = self()
+    name = "alarms-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      name,
+      [:sixnet_accounts, :alarm],
+      fn _event, _measures, %{name: alarm}, _config -> send(test, {:alarm, alarm}) end,
+      nil
+    )
+
+    try do
+      ExUnit.CaptureLog.capture_log(fun)
+    after
+      :telemetry.detach(name)
+    end
+
+    sounded(test, [])
+  end
+
+  defp sounded(test, alarms) do
+    receive do
+      {:alarm, alarm} -> sounded(test, [alarm | alarms])
+    after
+      0 -> Enum.reverse(alarms)
+    end
+  end
+
+  defp mails(mails \\ []) do
+    receive do
+      {:email, %{subject: subject}} -> mails([subject | mails])
+    after
+      0 -> Enum.reverse(mails)
+    end
+  end
+
+  describe "a device that is in another organisation before it is in its owner's own" do
+    # Each address is given by a job of its own, so the personal one can come
+    # last. The hold is set against her devices in between.
+    test "is removed by a hold that finds it only in the other organisation", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      acme = acme!(ada)
+      flush_mail()
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -20))
+      lists!(world, %{acme => [ControlStub.node(laptop, ada.id, "fd06:1::1")]})
+
+      assert Events.poll(wait: 0) == :ok
+      assert mails() == ["laptop.ada joined 6net"]
+      assert removed() == []
+
+      end_token_with_key!(ada, now, 120, 480)
+      assert Events.poll(wait: 0) == :ok
+
+      assert removed() == [laptop]
+      assert mails() == ["laptop.ada is being removed from 6net"]
+
+      # Its address in her own network comes after. Nothing more is asked.
+      lists!(world, %{personal => [ControlStub.node(laptop, ada.id, "fd06::1")]})
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [laptop]
+      assert mails() == []
+    end
+
+    test "is left where the other organisation says it is gone, or not hers", %{
+      ada: ada,
+      now: now
+    } do
+      acme = acme!(ada)
+      flush_mail()
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -20))
+      lists!(world, %{acme => [ControlStub.node(laptop, ada.id, "fd06:1::1")]})
+      assert Events.poll(wait: 0) == :ok
+      flush_mail()
+
+      # It went between the listing and the hold: there is nothing to remove.
+      finds!(world, [])
+      end_token_with_key!(ada, now, 120, 480)
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == []
+      assert mails() == []
+      assert Repo.reload!(ada).enrolment_hold_assessed_at
+    end
+
+    # The hold was set against her devices, and this one was missed. It is
+    # its row's claim, made in the hold, live, with no removal on its way.
+    test "is removed when it is next listed, if a hold that covers it missed it", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -20))
+      node = ControlStub.node(laptop, ada.id, "fd06::1")
+      lists!(world, %{personal => [node]})
+      assert Events.poll(wait: 0) == :ok
+      flush_mail()
+
+      ada
+      |> Ecto.Changeset.change(
+        enrolment_hold_from: DateTime.add(now, -120),
+        enrolment_hold_until: DateTime.add(now, 480),
+        enrolment_hold_assessed_at: now
+      )
+      |> Repo.update!()
+
+      lists!(world, %{personal => [node]})
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [laptop]
+      assert mails() == ["laptop.ada is being removed from 6net"]
+
+      # Listed again while the removal is on its way: once is enough.
+      lists!(world, %{personal => [node]})
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [laptop]
+      assert mails() == []
+    end
+
+    test "is left when it was made outside the hold", %{ada: ada, personal: personal, now: now} do
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -3_600))
+      node = ControlStub.node(laptop, ada.id, "fd06::1")
+      lists!(world, %{personal => [node]})
+      assert Events.poll(wait: 0) == :ok
+      flush_mail()
+
+      end_token_with_key!(ada, now, 120, 480)
+      lists!(world, %{personal => [node]})
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == []
+      assert mails() == []
+    end
+  end
+
+  describe "a hold that is over and was never set against her devices" do
+    # The reader was not running for the first hold. A second token ends.
+    test "is kept by the next hold, which runs from its start", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      first_from = DateTime.add(now, -3_600)
+      hold!(ada, first_from, DateTime.add(now, -3_000))
+      held = end_token_with_key!(ada, now, 60, 540)
+
+      assert DateTime.compare(held.enrolment_hold_from, first_from) == :eq
+      assert DateTime.diff(held.enrolment_hold_until, now) in 539..541
+      refute held.enrolment_hold_assessed_at
+
+      # The device that joined in the first hold is found, and removed.
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -3_300))
+      lists!(world, %{personal => [ControlStub.node(laptop, ada.id, "fd06::1")]})
+      assert Events.poll(wait: 0) == :ok
+      assert removed() == [laptop]
+      assert mails() == ["laptop.ada is being removed from 6net"]
+    end
+
+    test "is replaced once it has been set against them", %{ada: ada, now: now} do
+      hold!(ada, DateTime.add(now, -3_600), DateTime.add(now, -3_000))
+      control!()
+      assert Events.poll(wait: 0) == :ok
+      assert Repo.reload!(ada).enrolment_hold_assessed_at
+
+      held = end_token_with_key!(ada, now, 60, 540)
+      assert DateTime.diff(held.enrolment_hold_from, now) in -61..-59
+    end
+  end
+
+  describe "the CLI token bound to a device a hold removes" do
+    # The node may stay on 6net, for another tenant. A live token bound to it
+    # would keep the next owner, and her own next login, from binding.
+    test "ends with it", %{ada: ada, personal: personal, now: now} do
+      {_text, token} = cli_login!(ada)
+      {_text, other} = cli_login!(ada)
+      laptop = ControlStub.node_id_at(DateTime.add(now, -20))
+
+      Repo.update_all(from(t in SixnetAccounts.Cli.CliToken, where: t.id == ^token.id),
+        set: [node_id: laptop, last_used_at: now]
+      )
+
+      hold!(ada, DateTime.add(now, -120), DateTime.add(now, 480))
+      world = control!()
+      lists!(world, %{personal => [ControlStub.node(laptop, ada.id, "fd06::1")]})
+      assert Events.poll(wait: 0) == :ok
+
+      assert removed() == [laptop]
+      refute Tokens.live?(token.id)
+      assert Tokens.live?(other.id)
+
+      # So a token of whoever has the node next is not refused for it.
+      refute Repo.exists?(from(t in Tokens.live(), where: t.node_id == ^laptop))
+    end
+  end
+
+  describe "a claim made in a hold whose enrolment the control API does not name" do
+    # A control API from before it could say. A claim is let go of by its
+    # enrolment and in no other way, so this one cannot be.
+    test "is not removed, and its owner and an operator are told once", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      hold!(ada, DateTime.add(now, -600), DateTime.add(now, 600))
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -7_200))
+
+      unnamed =
+        laptop
+        |> ControlStub.node(ada.id, "fd06::1")
+        |> Map.drop(["enrollment_id", "registered_at"])
+
+      sounded =
+        alarms(fn ->
+          for _event <- 1..3 do
+            lists!(world, %{personal => [unnamed]})
+            assert Events.poll(wait: 0) == :ok
+          end
+        end)
+
+      assert sounded == [:device_removal_needs_attention]
+      assert mails() == ["laptop.ada joined 6net"]
+      assert removed() == []
+
+      assert [%{node_id: ^laptop, removing: false, needs_attention: true}] =
+               Devices.list(ada, live: false)
+
+      # Set against her devices again, the hold says nothing new of it.
+      Repo.update_all(from(a in SixnetAccounts.Accounts.Account, where: a.id == ^ada.id),
+        set: [enrolment_hold_assessed_at: nil]
+      )
+
+      assert alarms(fn -> assert Events.poll(wait: 0) == :ok end) == []
+      assert mails() == []
+      assert removed() == []
+
+      # The control API comes to name the enrolment, and the claim is in the
+      # hold: now it can be let go of, and is.
+      named = ControlStub.node_id_at(DateTime.add(now, -30))
+
+      lists!(world, %{
+        personal => [Map.put(ControlStub.node(named, ada.id, "fd06::1"), "node_id", laptop)]
+      })
+
+      assert alarms(fn -> assert Events.poll(wait: 0) == :ok end) == []
+      assert removed() == [laptop]
+      assert mails() == ["laptop.ada is being removed from 6net"]
+
+      assert [%{node_id: ^laptop, removing: true, needs_attention: false}] =
+               Devices.list(ada, live: false)
+    end
+
+    test "is not removed by a hold that begins after it was seen, and is not mailed", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      world = control!()
+      laptop = ControlStub.node_id_at(DateTime.add(now, -7_200))
+
+      unnamed =
+        laptop
+        |> ControlStub.node(ada.id, "fd06::1")
+        |> Map.drop(["enrollment_id", "registered_at"])
+
+      lists!(world, %{personal => [unnamed]})
+      assert Events.poll(wait: 0) == :ok
+      assert mails() == ["laptop.ada joined 6net"]
+
+      hold!(ada, DateTime.add(now, -600), DateTime.add(now, 600))
+
+      sounded =
+        alarms(fn ->
+          assert Events.poll(wait: 0) == :ok
+          lists!(world, %{personal => [unnamed]})
+          assert Events.poll(wait: 0) == :ok
+        end)
+
+      assert sounded == [:device_removal_needs_attention]
+      assert mails() == []
+      assert removed() == []
+      assert [%{needs_attention: true}] = Devices.list(ada, live: false)
+    end
+  end
 end

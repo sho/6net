@@ -324,17 +324,23 @@ defmodule SixnetAccounts.Cli.Tokens do
     end
   end
 
-  # A hold that is still on is widened, never narrowed. Either way the devices
-  # the account already has are to be set against the window again
-  # (`SixnetAccounts.Control.Events`): one of them may have registered in it
-  # and been seen before there was a hold.
+  # A hold that is still on is widened, never narrowed. So is one that is over
+  # and has not been set against the account's devices yet: the reader was not
+  # there for it, and replacing it would lose the devices that joined in it.
+  # The new hold then runs from the start of the old one, the time between
+  # them included.
+  #
+  # Either way the devices the account already has are to be set against the
+  # window again (`SixnetAccounts.Control.Events`): one of them may have
+  # registered in it and been seen before there was a hold.
   defp hold(account_id, from, until) do
     account =
       Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
 
     {from, until} =
       if account.enrolment_hold_until &&
-           DateTime.compare(account.enrolment_hold_until, from) == :gt,
+           (is_nil(account.enrolment_hold_assessed_at) or
+              DateTime.compare(account.enrolment_hold_until, from) == :gt),
          do:
            {earliest(account.enrolment_hold_from || from, from),
             latest(account.enrolment_hold_until, until)},

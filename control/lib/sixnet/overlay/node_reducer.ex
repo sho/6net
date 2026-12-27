@@ -25,6 +25,15 @@ defmodule Sixnet.Overlay.NodeReducer do
   migration that introduced claims wrote one for nodes already revoked: it is
   recorded as a claim that ended with the node, and never as a live one.
 
+  **A claim's expiry is its tenant's.** `claimed` may carry an `expires_at`,
+  and one written before expiry existed carries none and folds to a claim that
+  never lapses. `claim_expiry_set` moves it, or clears it with a null, and
+  `claim_lapsed` records that the sweep found it due. Both name a claim by id
+  and change that claim alone, and neither changes one that has ended. A
+  `claim_expiry_set` whose expiry is after its own instant, or null, clears
+  the record of a lapse: the claim is renewed. `Sixnet.Overlay.ClaimExpiry`
+  says what a lapse does.
+
   **A success supersedes the last failure.** `updated` clears
   `last_update_failure`; the column answers "what went wrong with the update
   this node is still stuck on", not "what has ever gone wrong".
@@ -72,7 +81,9 @@ defmodule Sixnet.Overlay.NodeReducer do
           case_runtime_id: Ecto.UUID.t() | nil,
           enrollment_id: Ecto.UUID.t() | nil,
           claimed_at: DateTime.t(),
-          ended_at: DateTime.t() | nil
+          ended_at: DateTime.t() | nil,
+          expires_at: DateTime.t() | nil,
+          lapsed_at: DateTime.t() | nil
         }
 
   @doc "The state a node with no events is in."
@@ -165,6 +176,24 @@ defmodule Sixnet.Overlay.NodeReducer do
     end
   end
 
+  defp apply_kind("claim_expiry_set", payload, at, state) do
+    expires_at = datetime(payload["expires_at"])
+
+    update_live_claim(state, payload["claim_id"], fn claim ->
+      %{claim | expires_at: expires_at, lapsed_at: lapsed_after_set(claim, expires_at, at)}
+    end)
+  end
+
+  # The writer appends this under the node's lock, to a claim it has just
+  # read as due (`Sixnet.Overlay.Nodes.lapse_claim/3`). One with no expiry,
+  # or with a lapse recorded already, is left as it is.
+  defp apply_kind("claim_lapsed", payload, at, state) do
+    update_live_claim(state, payload["claim_id"], fn
+      %{expires_at: %DateTime{}, lapsed_at: nil} = claim -> %{claim | lapsed_at: at}
+      claim -> claim
+    end)
+  end
+
   defp apply_kind("key_rotated", payload, at, state) do
     keys =
       state.keys
@@ -207,8 +236,40 @@ defmodule Sixnet.Overlay.NodeReducer do
       case_runtime_id: payload["case_runtime_id"],
       enrollment_id: payload["enrollment_id"],
       claimed_at: at,
-      ended_at: nil
+      ended_at: nil,
+      expires_at: datetime(payload["expires_at"]),
+      lapsed_at: nil
     }
+  end
+
+  defp update_live_claim(state, claim_id, change) do
+    claims =
+      Enum.map(state.claims, fn
+        %{id: ^claim_id, ended_at: nil} = claim -> change.(claim)
+        claim -> claim
+      end)
+
+    %{state | claims: claims}
+  end
+
+  # A renewal clears the lapse. An expiry set at or before its own instant
+  # leaves a recorded lapse standing, and leaves an unrecorded one to the
+  # sweep.
+  defp lapsed_after_set(_claim, nil, _at), do: nil
+
+  defp lapsed_after_set(claim, %DateTime{} = expires_at, at),
+    do: if(DateTime.after?(expires_at, at), do: nil, else: claim.lapsed_at)
+
+  # `payload` is jsonb, so an instant written as a `DateTime` is read back a
+  # string. Both are read: the same fold serves a replay and a list in memory.
+  defp datetime(nil), do: nil
+  defp datetime(%DateTime{} = at), do: at
+
+  defp datetime(at) when is_binary(at) do
+    {:ok, %DateTime{microsecond: {microsecond, _digits}} = parsed, _offset} =
+      DateTime.from_iso8601(at)
+
+    %{parsed | microsecond: {microsecond, 6}}
   end
 
   defp end_claim(%{ended_at: nil} = claim, at), do: %{claim | ended_at: at}

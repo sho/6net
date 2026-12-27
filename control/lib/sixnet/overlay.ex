@@ -2056,6 +2056,21 @@ defmodule Sixnet.Overlay do
     to: EnrollmentFlow,
     as: :create_for_user
 
+  @doc """
+  `create_enrollment_for_user/3` with `claim_expires_in: seconds`, for a claim
+  that lapses: `Sixnet.Overlay.EnrollmentFlow.create_for_user/4`.
+  """
+  @spec create_enrollment_for_user(Actor.t(), Subject.t(), String.t(), keyword()) ::
+          {:ok, EnrollmentFlow.minted()} | {:error, term()}
+  defdelegate create_enrollment_for_user(actor, user, machine_label, opts),
+    to: EnrollmentFlow,
+    as: :create_for_user
+
+  @doc "Sets when a tenant's claim on a person's device lapses: `Sixnet.Overlay.Nodes.set_claim_expiry/5`."
+  @spec set_claim_expiry(Actor.t(), Node.t(), Ecto.UUID.t() | nil, DateTime.t() | nil, keyword()) ::
+          {:ok, Sixnet.Overlay.NodeClaim.t()} | {:error, term()}
+  defdelegate set_claim_expiry(actor, node, tenant_id, expires_at, opts), to: Nodes
+
   @type enrolment_subject :: %{
           machine_id: Ecto.UUID.t() | nil,
           name: String.t() | nil
