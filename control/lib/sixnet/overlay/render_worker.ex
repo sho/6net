@@ -355,6 +355,11 @@ defmodule Sixnet.Overlay.RenderWorker do
 
       {:skip, reason} ->
         {:skip, reason}
+
+      # It would be given no new document. What it has lost is taken out of
+      # the one it holds, which is not a document to compare.
+      {:narrow, reason, _places} ->
+        {:skip, reason}
     end
   end
 
