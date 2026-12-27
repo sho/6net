@@ -211,7 +211,7 @@ func TestOnlyHTTPSIsFetched(t *testing.T) {
 
 	checker := Checker{Verify: Pinned(public)}
 	for _, address := range []string{plain.URL + "/manifest.json", "file:///etc/passwd", "manifest.json", ""} {
-		if _, err := checker.Manifest(t.Context(), address); err == nil || !strings.Contains(err.Error(), "not an https URL") {
+		if _, err := checker.Manifest(t.Context(), address); err == nil || !strings.Contains(err.Error(), "the manifest address is not https://") {
 			t.Errorf("Manifest(%q): %v, want a refusal", address, err)
 		}
 	}

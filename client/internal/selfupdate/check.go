@@ -67,7 +67,8 @@ func (c Checker) Manifest(ctx context.Context, manifestURL string) (Manifest, er
 	if c.Verify == nil {
 		return Manifest{}, ErrCannotVerify
 	}
-	if err := httpsOnly(manifestURL); err != nil {
+	signatureURL, err := signatureAddress(manifestURL)
+	if err != nil {
 		return Manifest{}, fmt.Errorf("the manifest address is %w", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
@@ -77,7 +78,7 @@ func (c Checker) Manifest(ctx context.Context, manifestURL string) (Manifest, er
 	if err != nil {
 		return Manifest{}, fmt.Errorf("fetching the manifest: %w", err)
 	}
-	signature, err := c.fetch(ctx, manifestURL+SignatureSuffix, signatureLimit)
+	signature, err := c.fetch(ctx, signatureURL, signatureLimit)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("fetching the manifest's signature: %w", err)
 	}

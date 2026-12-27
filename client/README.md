@@ -189,6 +189,18 @@ build with an empty list reports what the control plane says, marked
 `unverified`, fetches nothing, and `6net update` answers
 `this build cannot verify updates`.
 
+The manifest's address is `https://HOST[:PORT]/PATH` and nothing else: no
+credentials, no query string, no fragment, a host name and not an address in
+brackets, a port from 1 to 65535. The signature is at the same address with
+`.sig` on the end of the path. The client refuses any other address without
+asking it, and the control plane refuses to start with one, so the two cannot
+disagree about where the signature is. Versions are read the same way on both
+sides too: semver with no leading `v`, no leading zeros, and numbers of at
+most fourteen digits. Each rule has one file of cases that both test suites
+read, `manifest_urls.json` and `versions.json`, kept as the same bytes in
+`internal/contracttest/testdata/connector` and
+`../control/test/fixtures/connector`.
+
 Installing an update with `6net update` is not in this version.
 
 The Go library (`sixnet`) has no updater and does not import one, which a

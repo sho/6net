@@ -16,7 +16,8 @@ import (
 // ErrCannotVerify is why a build with no release key installs nothing.
 var ErrCannotVerify = errors.New("this build cannot verify updates")
 
-// SignatureSuffix is appended to a manifest's URL to name its signature.
+// SignatureSuffix is appended to the path of a manifest's URL to name its
+// signature.
 const SignatureSuffix = ".sig"
 
 // A Verifier returns nil when signature is a release signature over exactly

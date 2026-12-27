@@ -11,7 +11,8 @@ import (
 // and then nothing may be concluded from the number.
 //
 // Versions are written the way the control plane writes them, without a
-// leading "v". Build metadata after "+" is not part of the order.
+// leading "v", and are read by the grammar the control plane reads them by
+// (see parse). Build metadata after "+" is not part of the order.
 func Compare(a, b string) (order int, ok bool) {
 	x, okA := parse(a)
 	y, okB := parse(b)
@@ -42,12 +43,43 @@ func Prerelease(v string) bool {
 
 type semver struct {
 	core [3]uint64
-	pre  []string
+	pre  []identifier
 }
 
+// identifier is one dot-separated piece of a pre-release part. It is numeric
+// when it is all digits, and then orders as the number.
+type identifier struct {
+	text    string
+	number  uint64
+	numeric bool
+}
+
+// maxDigits is the longest numeric field a version may carry. It is the limit
+// Elixir's Version applies, so the control plane refuses anything longer, and
+// it keeps every number inside a uint64.
+const maxDigits = 14
+
+// parse reads MAJOR.MINOR.PATCH[-PRE][+BUILD] and nothing looser, so that a
+// string is a version here exactly when it is one to the control plane, which
+// reads it with Elixir's Version.parse. The cases both sides must agree on are
+// in contracttest's connector/versions.json.
+//
+//   - MAJOR, MINOR and PATCH are numbers: digits only, no leading zero, at
+//     most maxDigits digits.
+//   - PRE and BUILD are dot-separated identifiers, none of them empty, made of
+//     ASCII letters, digits and hyphens.
+//   - A PRE identifier that is all digits is a number and follows the rule for
+//     numbers. A BUILD identifier may be anything in the alphabet.
 func parse(v string) (semver, bool) {
 	var out semver
-	v, _, _ = strings.Cut(v, "+")
+	v, build, hasBuild := strings.Cut(v, "+")
+	if hasBuild {
+		for _, id := range strings.Split(build, ".") {
+			if !wellFormed(id) {
+				return out, false
+			}
+		}
+	}
 	core, pre, hasPre := strings.Cut(v, "-")
 	parts := strings.Split(core, ".")
 	if len(parts) != 3 {
@@ -63,18 +95,36 @@ func parse(v string) (semver, bool) {
 	if !hasPre {
 		return out, true
 	}
-	out.pre = strings.Split(pre, ".")
-	for _, id := range out.pre {
-		if id == "" || strings.Trim(id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") != "" {
+	for _, text := range strings.Split(pre, ".") {
+		if !wellFormed(text) {
 			return out, false
 		}
+		id := identifier{text: text}
+		if digits(text) {
+			n, ok := number(text)
+			if !ok {
+				return out, false
+			}
+			id.number, id.numeric = n, true
+		}
+		out.pre = append(out.pre, id)
 	}
 	return out, true
 }
 
-// number reads a numeric identifier: digits only, and no leading zero.
+// wellFormed reports whether s is a non-empty identifier in the alphabet.
+func wellFormed(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") == ""
+}
+
+func digits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
+// number reads a numeric field: digits only, no leading zero, and no longer
+// than maxDigits.
 func number(s string) (uint64, bool) {
-	if s == "" || strings.Trim(s, "0123456789") != "" || (len(s) > 1 && s[0] == '0') {
+	if !digits(s) || len(s) > maxDigits || (len(s) > 1 && s[0] == '0') {
 		return 0, false
 	}
 	n, err := strconv.ParseUint(s, 10, 64)
@@ -84,23 +134,22 @@ func number(s string) (uint64, bool) {
 // comparePre orders two pre-release parts. A version with none is newer than
 // the same version with one; numeric identifiers order as numbers and below
 // every other identifier; a longer part is newer than its own prefix.
-func comparePre(a, b []string) int {
+func comparePre(a, b []identifier) int {
 	if len(a) == 0 || len(b) == 0 {
 		return sign(len(a) == 0) * boolInt(len(a) != len(b))
 	}
 	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i] == b[i] {
+		x, y := a[i], b[i]
+		if x.text == y.text {
 			continue
 		}
-		x, xNumeric := number(a[i])
-		y, yNumeric := number(b[i])
 		switch {
-		case xNumeric && yNumeric:
-			return sign(x > y)
-		case xNumeric != yNumeric:
-			return sign(yNumeric)
+		case x.numeric && y.numeric:
+			return sign(x.number > y.number)
+		case x.numeric != y.numeric:
+			return sign(y.numeric)
 		default:
-			return sign(a[i] > b[i])
+			return sign(x.text > y.text)
 		}
 	}
 	if len(a) == len(b) {
