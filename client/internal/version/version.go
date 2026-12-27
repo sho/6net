@@ -17,17 +17,26 @@ var Connector = "unreleased"
 var Commit string
 
 // Tailscale is the upstream library tag this binary's library is cut from.
-// It pairs with go.mod's require line and with the tag headscale pins:
-// changing one without the others is a lie; changing all is a deliberate move
-// of the pinned pair. The replace line is Genscale's.
-const Tailscale = "v1.101.0-pre"
+// It pairs with go.mod's require line: changing one without the other is a
+// lie. The replace line is Genscale's.
+//
+// It used to equal the tag the head fork pins as well. It is ahead of it now:
+// the head (6net-dev/headscale, registry-v2) still requires tailscale.com
+// v1.101.0-pre, and whether and when it follows is the head's decision.
+const Tailscale = "v1.106.8"
 
-// Genscale is the tag of our fork of the library, genscale, that go.mod's
+// Genscale is the version of our fork of the library, genscale, that go.mod's
 // `replace` compiles in instead of Tailscale's own: Tailscale's tree with
 // 6net's range and names (genscale's GENSCALE.md lists every divergence).
 // It must equal the replace line's version; the test reads go.mod to hold it
 // there.
-const Genscale = "v1.101.0-pre.6net.8"
+//
+// It is a pseudo-version, not a fork tag, while the fork's patch on upstream
+// v1.106.8 is an untagged branch (6net-rebase-v1.106.8): Go names an untagged
+// commit after the newest tag below it in the fork's repository, which is
+// upstream's v1.103.0-pre and says nothing about what the commit holds. The
+// twelve hex digits are the commit. A fork tag replaces it.
+const Genscale = "v1.103.0-pre.0.20261227172451-06ce06975de9"
 
 // NodeCapver is the node_capver this binary speaks, sent as X-Node-Capver on
 // EVERY node → 6net request — the exchange included,

@@ -12,10 +12,20 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"tailscale.com/control/controlclient"
+	"tailscale.com/ipn"
 )
 
+// reported is the line LocalBackend logs for a poll that failed with text, put
+// together as the library does: a 404 is wrapped in ErrNodeRemoved by Direct,
+// and Auto prefixes whatever it is given.
 func reported(text string) (string, []any) {
-	return receivedErrorFormat, []any{fmt.Errorf("PollNetMap: %w", errors.New(text))}
+	err := errors.New(text)
+	if strings.HasPrefix(text, "initial fetch failed 404: ") {
+		err = fmt.Errorf("%w: %w", controlclient.ErrNodeRemoved, err)
+	}
+	return receivedErrorFormat, []any{fmt.Errorf("PollNetMap: %w", err)}
 }
 
 func TestOnlyTheHeadsAnswerIsARevocation(t *testing.T) {
@@ -51,6 +61,58 @@ func TestOnlyTheHeadsAnswerIsARevocation(t *testing.T) {
 	}
 	if headHoldsNoSuchNode("peer said: %v", []any{errors.New(nodeNotFound)}) {
 		t.Error("another line was read as a revocation")
+	}
+}
+
+// Every poll answered 404 is noted, the head's "node not found" or not: the
+// library goes to NeedsLogin on each of them. Nothing else is.
+func TestAnyPollAnswered404IsNoted(t *testing.T) {
+	for _, text := range []string{
+		"initial fetch failed 404: node not found",
+		"initial fetch failed 404: 404 page not found",
+		"initial fetch failed 404: node not found in registration cache",
+	} {
+		if format, args := reported(text); !pollAnswered404(format, args) {
+			t.Errorf("%q was not noted as a 404", text)
+		}
+	}
+	for _, text := range []string{
+		"initial fetch failed 503: node not found",
+		"initial fetch failed 502: Bad Gateway",
+		io.EOF.Error(),
+	} {
+		if format, args := reported(text); pollAnswered404(format, args) {
+			t.Errorf("%q was noted as a 404", text)
+		}
+	}
+	if pollAnswered404("peer said: %v", []any{controlclient.ErrNodeRemoved}) {
+		t.Error("another line was noted as a 404")
+	}
+}
+
+// Until a poll is answered 404, a backend in NeedsLogin is the head asking for
+// a login. After one, the library is in NeedsLogin on its own account, and
+// only a login URL is the head asking.
+func TestAfterA404OnlyALoginURLIsTheHeadAsking(t *testing.T) {
+	state, url := ipn.NeedsLogin, "https://head.example/register/abc"
+	needs, asks := ipn.Notify{State: &state}, ipn.Notify{BrowseToURL: &url}
+
+	r := newRevocation()
+	watch := r.watch(nil)
+	if !r.asksForLogin(needs) || !r.asksForLogin(asks) {
+		t.Fatal("before any 404, both tells are the head asking for a login")
+	}
+
+	format, args := reported("initial fetch failed 404: 404 page not found")
+	watch(format, args...)
+	if r.raised() {
+		t.Fatal("a 404 that is not the head's was read as a revocation")
+	}
+	if r.asksForLogin(needs) {
+		t.Error("the library's own NeedsLogin after a 404 was read as the head asking for a login")
+	}
+	if !r.asksForLogin(asks) {
+		t.Error("a login URL after a 404 was not read as the head asking for a login")
 	}
 }
 
@@ -116,14 +178,23 @@ func TestThePinnedGenscaleStillSaysIt(t *testing.T) {
 	root := strings.TrimSpace(string(out))
 	for file, lines := range map[string][]string{
 		"control/controlclient/direct.go": {
-			`return fmt.Errorf("initial fetch failed %d: %.200s",`,
+			`var ErrNodeRemoved = errors.New("node removed from tailnet")`,
+			`err := fmt.Errorf("initial fetch failed %d: %.200s",`,
 			`res.StatusCode, strings.TrimSpace(string(msg)))`,
+			`if res.StatusCode == http.StatusNotFound {`,
+			`err = fmt.Errorf("%w: %w", ErrNodeRemoved, err)`,
 		},
 		"control/controlclient/auto.go": {
 			`err = fmt.Errorf("%s: %w", msg, err)`,
 			`report(err, "PollNetMap")`,
 		},
-		"ipn/ipnlocal/local.go": {`b.logf("` + receivedErrorFormat + `", st.Err)`},
+		"ipn/ipnlocal/local.go": {
+			`b.logf("` + receivedErrorFormat + `", st.Err)`,
+			// What asksForLogin relies on: the 404 is logged, and then the
+			// backend goes to NeedsLogin for it.
+			`if errors.Is(st.Err, controlclient.ErrNodeRemoved) && !b.nodeRemoved {`,
+			`case wantRunning && nodeRemoved:`,
+		},
 	} {
 		source, err := os.ReadFile(filepath.Join(root, file))
 		if err != nil {
@@ -136,7 +207,8 @@ func TestThePinnedGenscaleStillSaysIt(t *testing.T) {
 		}
 	}
 	// The same formats, put together as genscale does.
-	got := fmt.Errorf("%s: %w", "PollNetMap", fmt.Errorf("initial fetch failed %d: %.200s", 404, "node not found"))
+	got := fmt.Errorf("%s: %w", "PollNetMap", fmt.Errorf("%w: %w", controlclient.ErrNodeRemoved,
+		fmt.Errorf("initial fetch failed %d: %.200s", 404, "node not found")))
 	if got.Error() != nodeNotFound {
 		t.Errorf("genscale's error is %q, and this package looks for %q", got, nodeNotFound)
 	}

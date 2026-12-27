@@ -12,8 +12,19 @@ func TestStringNamesBothHalvesOfThePinnedPair(t *testing.T) {
 	if got != want {
 		t.Fatalf("String() = %q, want %q", got, want)
 	}
-	if Tailscale != "v1.101.0-pre" {
-		t.Fatalf("Tailscale = %q, want the tag ~/Desktop/lib/headscale/go.mod pins", Tailscale)
+	if Tailscale != "v1.106.8" {
+		t.Fatalf("Tailscale = %q, want the upstream tag genscale's patch is on", Tailscale)
+	}
+}
+
+func TestTailscaleIsTheTagGoModRequires(t *testing.T) {
+	gomod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "\ttailscale.com " + Tailscale + "\n"
+	if !strings.Contains(string(gomod), want) {
+		t.Fatalf("go.mod has no line %q; Tailscale and the require line must move together", strings.TrimSpace(want))
 	}
 }
 

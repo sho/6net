@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
-	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/tsnet"
@@ -122,16 +122,13 @@ func New(srv *tsnet.Server) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			watcher, err := client.WatchIPNBus(ctx, ipn.NotifyInitialNetMap)
-			if err != nil {
-				return nil, err
-			}
-			defer watcher.Close()
-			initial, err := watcher.Next()
-			if err != nil {
-				return nil, err
-			}
-			return initial.NetMap, nil
+			// The IPN bus no longer carries the map (upstream removed
+			// Notify.NetMap in v1.104.0). The LocalAPI's current-netmap
+			// action is the one route left that answers with the whole of
+			// it, peers and their endpoints included; upstream calls it a
+			// debug route because the type is theirs to change, and here
+			// both ends of it are this binary's pinned library.
+			return local.GetDebugResultJSON[*netmap.NetworkMap](ctx, client, "current-netmap")
 		},
 		listeners: map[netip.Addr]net.Listener{},
 		probe: func(ctx context.Context) *netcheck.Report {

@@ -118,7 +118,7 @@ func TestTheWaitForRunningReadsTheBusLikeUserspaceDoes(t *testing.T) {
 		{name: "backend error", notify: ipn.Notify{ErrMessage: &message}, done: true, errText: "boom"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			done, err := runningVerdict(tc.notify, tc.rejoin)
+			done, err := runningVerdict(tc.notify, tc.rejoin, needsLogin)
 			if done != tc.done {
 				t.Fatalf("done = %v, want %v", done, tc.done)
 			}
