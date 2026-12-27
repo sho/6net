@@ -293,10 +293,12 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert when_one == claimed_at(one, laptop)
 
       # The node's id says when it first registered, and only the tenant that
-      # enrolled it then may read its own time as that.
+      # enrolled it then may read its own time as that. The id and the claim
+      # each read the clock for themselves, so the two can be a moment apart
+      # in either order.
       {:ok, <<ms::48, _rest::bits>>} = Ecto.UUID.dump(laptop.id)
       first = DateTime.from_unix!(ms, :millisecond)
-      assert DateTime.diff(when_one, first, :millisecond) in 0..5_000
+      assert DateTime.diff(when_one, first, :millisecond) in -1_000..5_000
 
       Process.sleep(5)
       attach!(ctx)
