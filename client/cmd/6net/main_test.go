@@ -111,10 +111,10 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 	check := func(sixnet.Service) error { return other }
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
 	var out bytes.Buffer
-	if err := command(t.Context(), []string{"serve"}, nil, &out, &out, check); !errors.Is(err, other) {
+	if err := command(t.Context(), []string{"serve"}, nil, &out, &out, check, accountDeps{}); !errors.Is(err, other) {
 		t.Fatalf("interface guard: %v", err)
 	}
-	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check); err == nil || !strings.Contains(err.Error(), "not enrolled") {
+	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check, accountDeps{}); err == nil || !strings.Contains(err.Error(), "not enrolled") {
 		t.Fatalf("userspace did not reach state check: %v", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 		{"join", "--userspace", "--socks5", "127.0.0.1:1080", "--origin", "https://control.example", "-"},
 	} {
 		var out bytes.Buffer
-		err := command(t.Context(), args, strings.NewReader(""), &out, &out, check)
+		err := command(t.Context(), args, strings.NewReader(""), &out, &out, check, accountDeps{})
 		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
 			t.Errorf("%v: %v, want a usage error", args, err)
 		}
@@ -161,7 +161,7 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 		{"serve", "--userspace", "--forward-shares"},
 	} {
 		var out bytes.Buffer
-		if err := command(t.Context(), args, nil, &out, &out, check); err == nil || !strings.Contains(err.Error(), "not enrolled") {
+		if err := command(t.Context(), args, nil, &out, &out, check, accountDeps{}); err == nil || !strings.Contains(err.Error(), "not enrolled") {
 			t.Errorf("%v did not reach the state check: %v", args, err)
 		}
 	}

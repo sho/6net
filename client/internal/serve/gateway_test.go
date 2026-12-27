@@ -179,7 +179,7 @@ func TestLiveGatewayRotation(t *testing.T) {
 	attempts := make(chan refusal.Attempt)
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Interface: true, Lifecycle: hook}, attendance, logf, dial, reportTicks{beat, flush, batch, attempts})
+		done <- runDaemon(ctx, Options{Interface: true, Lifecycle: hook}, attendance, logf, dial, reportTicks{presence: beat, refusal: flush, traffic: batch, attempts: attempts})
 	}()
 	defer func() {
 		cancel()

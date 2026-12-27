@@ -75,6 +75,11 @@ type Env struct {
 	// No variable sets it: it is `serve --interface`'s, and every other node
 	// joins in userspace.
 	Interface bool
+	// Via is how the claim this join makes is recorded (state.ViaLogin or
+	// state.ViaEnrollment). No variable sets it, and empty is an enrolment
+	// handed to the device: only `6net login` knows it is 6net's own accounts
+	// doing the enrolling.
+	Via string
 }
 
 // String renders Env without its pre-auth key or nonce so %v/%+v/%s on both
