@@ -450,6 +450,20 @@ func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
 			request: func() state.AttachRequest { r := request(); r.Enrollment.EnrollmentID = nonce[:16]; return r },
 			result:  state.AttachDiscarded, reason: reasonInvalid,
 		},
+		// The nonce after something that reads like an id, which is not in
+		// the nonce and has the nonce in it.
+		"an id with the nonce after a real one": {
+			request: func() state.AttachRequest { r := request(); r.ID += nonce; return r },
+			result:  state.AttachDiscarded, reason: reasonInvalid,
+		},
+		"an enrolment id with the nonce after a real one": {
+			request: func() state.AttachRequest { r := request(); r.Enrollment.EnrollmentID += nonce; return r },
+			result:  state.AttachDiscarded, reason: reasonInvalid,
+		},
+		"a node with the nonce after a real one": {
+			request: func() state.AttachRequest { r := request(); r.NodeID += nonce; return r },
+			result:  state.AttachDiscarded, reason: reasonInvalid,
+		},
 		"a kind of request this daemon does not know": {
 			request: func() state.AttachRequest { r := request(); r.Kind = "spend-twice"; return r },
 			result:  state.AttachDiscarded, reason: reasonInvalid,
