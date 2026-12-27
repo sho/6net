@@ -33,6 +33,10 @@ const (
 	// ViaEnrollment is an enrolment handed to the device by anything else: an
 	// enrolment file, or an embedding product.
 	ViaEnrollment = "enrollment"
+	// ViaUnknown stands for whatever made an identity that had no record when
+	// it was first added to something else: an identity from before the
+	// record existed. It is never what `6net login` is taken to have made.
+	ViaUnknown = "unknown"
 )
 
 // ErrNoClaims reports that the directory holds no claims record for the node
@@ -41,7 +45,7 @@ var ErrNoClaims = errors.New("no claims record")
 
 // Claim is one time this device was given to somebody.
 type Claim struct {
-	// Via is ViaLogin or ViaEnrollment.
+	// Via is ViaLogin, ViaEnrollment or ViaUnknown.
 	Via string `json:"via"`
 	// EnrollmentID is the enrolment that made the claim. It is not a secret.
 	EnrollmentID string `json:"enrollment_id,omitempty"`
@@ -50,6 +54,10 @@ type Claim struct {
 	NetworkID string `json:"network_id,omitempty"`
 	// At is when the claim was written down here, RFC 3339.
 	At string `json:"at,omitempty"`
+	// Uncertain marks a claim written down before its enrolment was presented
+	// that the control plane has not yet said it made. It is read as a claim
+	// that stands: the answer may have been lost on the way back.
+	Uncertain bool `json:"uncertain,omitempty"`
 }
 
 type claimsDocument struct {
@@ -79,15 +87,17 @@ func (s *Store) LoadClaims(nodeID string) ([]Claim, error) {
 		return nil, ErrNoClaims
 	}
 	for _, claim := range document.Claims {
-		if claim.Via != ViaLogin && claim.Via != ViaEnrollment {
+		if claim.Via != ViaLogin && claim.Via != ViaEnrollment && claim.Via != ViaUnknown {
 			return nil, fmt.Errorf("%s names a claim made in a way this program does not know", claimsFile)
 		}
 	}
 	return document.Claims, nil
 }
 
+// The record is what decides whether a key is deleted, so every write of it is
+// on disk before it is relied on.
 func (s *Store) saveClaims(nodeID string, claims []Claim) error {
-	return s.writeJSON(claimsFile, claimsDocument{Version: claimsVersion, NodeID: nodeID, Claims: claims}, filePerm)
+	return s.writeDurable(claimsFile, claimsDocument{Version: claimsVersion, NodeID: nodeID, Claims: claims}, filePerm)
 }
 
 // StartClaims begins the record for a new identity with the join that made
@@ -96,30 +106,42 @@ func (s *Store) StartClaims(nodeID string, first Claim) error {
 	return s.saveClaims(nodeID, []Claim{first})
 }
 
-// AddClaim appends a claim to nodeID's record, once per enrolment.
+// RecordClaim writes a claim down before its enrolment is presented, as one
+// the control plane has not confirmed, and reports whether this call is what
+// put it there. A claim by the same enrolment that is on record already is
+// left exactly as it is, and inserted is false: whatever made it, it was not
+// this attempt, and this attempt has no business taking it back.
 //
-// An identity with no record gets none here: the claim that made it is not
-// known, and a record that began with this one would say less than is true.
-// It stays without, which reads as "another tenant may hold it".
-func (s *Store) AddClaim(nodeID string, claim Claim) error {
-	claims, err := s.LoadClaims(nodeID)
-	if errors.Is(err, ErrNoClaims) {
-		return nil
+// An identity with no record gets one that begins with ViaUnknown, since what
+// made it is not known and a record that began with this claim would say less
+// than is true. A record that cannot be read is an error, and nothing is
+// written over it.
+func (s *Store) RecordClaim(nodeID string, claim Claim) (inserted bool, err error) {
+	if nodeID == "" || claim.EnrollmentID == "" {
+		return false, errors.New("a claim names a node and an enrolment")
 	}
-	if err != nil {
-		return err
+	claims, err := s.LoadClaims(nodeID)
+	switch {
+	case errors.Is(err, ErrNoClaims):
+		claims = []Claim{{Via: ViaUnknown}}
+	case err != nil:
+		return false, err
 	}
 	for _, known := range claims {
-		if claim.EnrollmentID != "" && known.EnrollmentID == claim.EnrollmentID {
-			return nil
+		if known.EnrollmentID == claim.EnrollmentID {
+			return false, nil
 		}
 	}
-	return s.saveClaims(nodeID, append(claims, claim))
+	claim.Uncertain = true
+	if err := s.saveClaims(nodeID, append(claims, claim)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// SetClaimNetwork fills in the network a recorded claim joined, once the
-// control plane has answered. A claim that is not there is left alone.
-func (s *Store) SetClaimNetwork(nodeID, enrollmentID, networkID string) error {
+// ConfirmClaim marks a recorded claim as made, in the network the control
+// plane named. A claim that is not there is left alone.
+func (s *Store) ConfirmClaim(nodeID, enrollmentID, networkID string) error {
 	claims, err := s.LoadClaims(nodeID)
 	if errors.Is(err, ErrNoClaims) {
 		return nil
@@ -129,8 +151,8 @@ func (s *Store) SetClaimNetwork(nodeID, enrollmentID, networkID string) error {
 	}
 	changed := false
 	for i := range claims {
-		if claims[i].EnrollmentID == enrollmentID && claims[i].NetworkID != networkID {
-			claims[i].NetworkID = networkID
+		if claims[i].EnrollmentID == enrollmentID && (claims[i].Uncertain || claims[i].NetworkID != networkID) {
+			claims[i].Uncertain, claims[i].NetworkID = false, networkID
 			changed = true
 		}
 	}
@@ -140,9 +162,10 @@ func (s *Store) SetClaimNetwork(nodeID, enrollmentID, networkID string) error {
 	return s.saveClaims(nodeID, claims)
 }
 
-// DropClaim takes back a claim that was written down and then refused: the
-// control plane said, in so many words, that the enrolment gave this device to
-// nobody. The claim that made the identity is never dropped this way.
+// DropClaim takes back a claim RecordClaim inserted and the control plane then
+// refused, in so many words: the enrolment gave this device to nobody. Only an
+// unconfirmed claim goes, and never the one that made the identity. The caller
+// calls this only for a claim its own attempt inserted.
 func (s *Store) DropClaim(nodeID, enrollmentID string) error {
 	claims, err := s.LoadClaims(nodeID)
 	if errors.Is(err, ErrNoClaims) {
@@ -153,7 +176,7 @@ func (s *Store) DropClaim(nodeID, enrollmentID string) error {
 	}
 	kept := make([]Claim, 0, len(claims))
 	for i, claim := range claims {
-		if i == 0 || claim.EnrollmentID != enrollmentID {
+		if i == 0 || !claim.Uncertain || claim.EnrollmentID != enrollmentID {
 			kept = append(kept, claim)
 		}
 	}
@@ -174,8 +197,8 @@ func (s *Store) ClearClaims() error {
 
 // OnlyLogin reports whether the record says, positively, that 6net's own
 // accounts are the only thing nodeID was ever given to: there is a record
-// about this node, it can be read, it is not empty, and every claim in it was
-// made by `6net login`.
+// about this node, it can be read, it is not empty, and every claim in it,
+// confirmed or not, was made by `6net login`.
 //
 // False is not "another tenant holds it". It is "this program cannot say
 // nobody else does", which is the answer for an identity older than the

@@ -258,7 +258,9 @@ func startNode(
 			if err != nil {
 				return "", err
 			}
-			attached, err := enroll.Spend(ctx, client, base, store, identity, e, state.ViaEnrollment, time.Now())
+			// The node that is running is the one the caller means. An
+			// identity that has changed on disk under it is not.
+			attached, err := enroll.Spend(ctx, client, base, store, identity, stored.NodeID, e, state.ViaEnrollment, time.Now())
 			return attached.NetworkID, err
 		},
 	}
@@ -406,9 +408,12 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 // credential and every address it has; the new network's addresses arrive
 // with the next config document (Grants).
 //
-// Calling it is the consent: Join and Rejoin never attach. An enrollment for a
-// different 6net installation, or one past its expiry, is refused without
-// being presented. Asking again with the same enrollment answers the same.
+// Calling it is the consent, for the node that is running: Join and Rejoin
+// never attach, and an identity that has changed on disk under this node is
+// not added. An enrollment for a different 6net installation, one that does
+// not name its gateway's certificate and port, or one past its expiry, is
+// refused without being presented. Asking again with the same enrollment
+// answers the same.
 func (n *Node) Attach(ctx context.Context, enrollment state.Enrollment) (string, error) {
 	n.attachMu.Lock()
 	defer n.attachMu.Unlock()

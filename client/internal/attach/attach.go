@@ -43,14 +43,33 @@ const DefaultWait = 60 * time.Second
 type Options struct {
 	Product product.ProductConfig
 	// Dir is the state directory of the node being attached.
-	Dir        string
+	Dir string
+	// NodeID is the node the caller means to add: the one a person was shown
+	// and agreed to. The enrolment is used only while the state directory
+	// still holds that node.
+	NodeID     string
 	Enrollment state.Enrollment
 	// Via is how the claim is recorded: state.ViaLogin or state.ViaEnrollment.
 	Via string
-	// Wait bounds the wait for a running daemon. Zero is DefaultWait.
+	// Confirm is asked once the control plane has said what the enrolment is
+	// for, and before the enrolment is spent. An error ends the attach with
+	// nothing spent. Nil asks the control plane nothing and goes straight on:
+	// the caller already knows what it is adding the node to.
+	Confirm func(Description) error
+	// Wait bounds each wait for a running daemon. Zero is DefaultWait.
 	Wait time.Duration
 	// Log is where the session narrates itself. Nil is silence.
 	Log func(format string, args ...any)
+}
+
+// Description is what the control plane says an enrolment is for.
+type Description struct {
+	// Known is false when the control plane could not be asked: it is older
+	// than the question. The other fields are then empty.
+	Known       bool
+	NetworkID   string
+	NetworkName string
+	NetworkSlug string
 }
 
 // Result is a device given to a second tenant.
@@ -111,20 +130,43 @@ var ErrNotTaken = errors.New("the running 6net daemon did not take the enrolment
 // back that says what happened to it.
 var ErrUnsettled = errors.New("the running 6net daemon took the enrolment and has not said what happened, so the enrolment may have been spent; check `6net status`, and run the same command again with the same enrolment to find out")
 
+var errNotOnNet = errors.New("this machine is not on 6net yet, so there is nothing to add an organisation to; join with the enrolment instead")
+
 // Run gives the node in opts.Dir to the tenant opts.Enrollment was minted by.
+//
+// One Run at a time works on a state directory. It holds the directory's
+// attach lock from before it writes anything until it has its answer, so a
+// second command neither replaces what the first left for the daemon nor takes
+// the answer meant for it. The second is told to wait.
 func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	if opts.Via != state.ViaLogin && opts.Via != state.ViaEnrollment {
 		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("an attach must say how the claim is made"))
 	}
-	if opts.Enrollment.EnrollmentID == "" || opts.Enrollment.Nonce == "" {
+	if opts.Enrollment.Nonce == "" || enroll.Plain(opts.Enrollment.EnrollmentID, opts.Enrollment.Nonce) == "" {
 		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("incomplete enrolment"))
+	}
+	if enroll.Plain(opts.NodeID, opts.Enrollment.Nonce) == "" {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("an attach must name the node it is adding"))
 	}
 	if err := enroll.Unexpired(opts.Enrollment, deps.now()); err != nil {
 		return Result{}, err
 	}
 
+	store := &state.Store{Dir: opts.Dir}
+	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
+	}
+	release, err := store.LockAttach()
+	if errors.Is(err, state.ErrAttachBusy) {
+		return Result{}, exitcodes.Wrap(exitcodes.Temporary, err)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	defer release()
+
 	var result Result
-	err := state.Exclusive(opts.Dir, func(store *state.Store) error {
+	err = state.Exclusive(opts.Dir, func(store *state.Store) error {
 		var err error
 		result, err = inline(ctx, store, opts, deps)
 		return err
@@ -132,19 +174,22 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	if !errors.Is(err, state.ErrBusy) {
 		return result, err
 	}
-	return handoff(ctx, &state.Store{Dir: opts.Dir}, opts, deps)
+	return handoff(ctx, store, opts, deps)
 }
 
 // inline is the path with no daemon: this process holds the state directory.
 func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {
 	identity, err := store.LoadNode()
 	if state.IsNotEnrolled(err) {
-		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("this machine is not on 6net yet, so there is nothing to add an organisation to; join with the enrolment instead"))
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
 	}
 	if err != nil {
 		return Result{}, err
 	}
-	// Before the node is brought up for it: neither refusal needs the network.
+	// Before the node is brought up for it: none of these needs the network.
+	if identity.NodeID != opts.NodeID {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
+	}
 	if err := enroll.SameInstallation(identity, opts.Enrollment); err != nil {
 		return Result{}, exitcodes.Wrap(exitcodes.Usage, err)
 	}
@@ -167,7 +212,21 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (R
 	}
 	defer closeSession()
 
-	attached, err := enroll.Spend(ctx, client, base, store, identity, opts.Enrollment, opts.Via, deps.now())
+	if opts.Confirm != nil {
+		described, err := enroll.Describe(ctx, client, base, identity, opts.Enrollment)
+		description := Description{Known: true, NetworkID: described.NetworkID, NetworkName: described.NetworkName, NetworkSlug: described.NetworkSlug}
+		switch {
+		case errors.Is(err, enroll.ErrNoDescription):
+			description = Description{}
+		case err != nil:
+			return Result{}, err
+		}
+		if err := opts.Confirm(description); err != nil {
+			return Result{}, err
+		}
+	}
+
+	attached, err := enroll.Spend(ctx, client, base, store, identity, opts.NodeID, opts.Enrollment, opts.Via, deps.now())
 	if err != nil {
 		return Result{}, err
 	}
@@ -175,22 +234,77 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (R
 }
 
 // handoff is the path with a daemon: the enrolment is left for it, and its
-// answer waited for.
+// answer waited for. With a question to ask first, it goes to the daemon
+// twice: once to be described, which spends nothing, and once to be presented.
 func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {
-	id, err := requestID()
+	// This command holds the attach lock, so whatever is here was left by one
+	// that stopped: an offer it never left, a handoff nobody is waiting on, an
+	// answer nobody will read. None of it is this command's, and the handoff
+	// was not presented.
+	if err := store.DiscardStaleOffers(); err != nil {
+		return Result{}, err
+	}
+	if orphan, err := store.WithdrawAttach(); err != nil {
+		return Result{}, err
+	} else if orphan && opts.Log != nil {
+		opts.Log("an enrolment a command left for the daemon and did not wait for was withdrawn, unspent")
+	}
+
+	if opts.Confirm != nil {
+		outcome, err := exchange(ctx, store, opts, deps, state.AttachKindDescribe)
+		if err != nil {
+			return Result{}, err
+		}
+		var description Description
+		switch outcome.Result {
+		case state.AttachDescribed:
+			description = Description{
+				Known:       true,
+				NetworkID:   outcome.NetworkID,
+				NetworkName: enroll.Label(outcome.NetworkName, opts.Enrollment.Nonce),
+				NetworkSlug: enroll.Label(outcome.NetworkSlug, opts.Enrollment.Nonce),
+			}
+		case state.AttachUndescribed:
+		case state.AttachFailed:
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf(
+				"the running 6net daemon could not ask 6net what the enrolment is for (%s); the enrolment was not spent",
+				known(outcome.Reason),
+			))
+		default:
+			return settled(outcome)
+		}
+		if err := opts.Confirm(description); err != nil {
+			return Result{}, err
+		}
+		// The question may have taken a person a while.
+		if err := enroll.Unexpired(opts.Enrollment, deps.now()); err != nil {
+			return Result{}, err
+		}
+	}
+
+	outcome, err := exchange(ctx, store, opts, deps, state.AttachKindPresent)
 	if err != nil {
 		return Result{}, err
 	}
+	return settled(outcome)
+}
+
+// exchange leaves one request for the daemon and waits for its answer.
+func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, kind string) (state.AttachOutcome, error) {
+	id, err := requestID()
+	if err != nil {
+		return state.AttachOutcome{}, err
+	}
 	// An answer to an earlier question is not an answer to this one.
 	if err := store.ClearAttachOutcome(); err != nil {
-		return Result{}, err
+		return state.AttachOutcome{}, err
 	}
-	request := state.AttachRequest{ID: id, Via: opts.Via, Enrollment: opts.Enrollment}
+	request := state.AttachRequest{ID: id, Kind: kind, NodeID: opts.NodeID, Via: opts.Via, Enrollment: opts.Enrollment}
 	if err := store.OfferAttach(request); err != nil {
 		if errors.Is(err, state.ErrAttachPending) {
-			return Result{}, errors.New("another enrolment is already waiting for the running 6net daemon; try again in a minute")
+			return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, state.ErrAttachBusy)
 		}
-		return Result{}, err
+		return state.AttachOutcome{}, err
 	}
 
 	wait := opts.Wait
@@ -216,37 +330,40 @@ func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (
 			if err := store.ClearAttachOutcome(); err != nil && opts.Log != nil {
 				opts.Log("could not remove the daemon's answer: %v", err)
 			}
-			return settled(outcome)
+			return outcome, nil
 
 		case <-deadline.C:
-			return unanswered(store, id, nil)
+			return unanswered(store, id, kind, nil)
 
 		case <-ctx.Done():
-			return unanswered(store, id, ctx.Err())
+			return unanswered(store, id, kind, ctx.Err())
 		}
 	}
 }
 
 // unanswered ends a wait that got no answer. Taking the handoff back is what
-// tells the two cases apart: if it was still there, nothing presented it.
-func unanswered(store *state.Store, id string, cause error) (Result, error) {
+// tells the two cases apart: if it was still there, nothing acted on it.
+func unanswered(store *state.Store, id, kind string, cause error) (state.AttachOutcome, error) {
 	withdrawn, err := store.WithdrawAttach()
 	if err != nil {
-		return Result{}, fmt.Errorf("%w (%v)", ErrUnsettled, err)
+		return state.AttachOutcome{}, fmt.Errorf("%w (%v)", ErrUnsettled, err)
 	}
 	if withdrawn {
 		if cause != nil {
-			return Result{}, fmt.Errorf("stopped before the running 6net daemon took the enrolment, and it was not spent: %w", cause)
+			return state.AttachOutcome{}, fmt.Errorf("stopped before the running 6net daemon took the enrolment, and it was not spent: %w", cause)
 		}
-		return Result{}, exitcodes.Wrap(exitcodes.Temporary, ErrNotTaken)
+		return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, ErrNotTaken)
 	}
 	// Taken between the last look and the withdrawal: the answer may be a
 	// moment behind it.
 	if outcome, err := store.LoadAttachOutcome(); err == nil && outcome.ID == id {
 		_ = store.ClearAttachOutcome()
-		return settled(outcome)
+		return outcome, nil
 	}
-	return Result{}, exitcodes.Wrap(exitcodes.Temporary, ErrUnsettled)
+	if kind == state.AttachKindDescribe {
+		return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the running 6net daemon took the question about the enrolment and has not answered; the enrolment was not spent, try again"))
+	}
+	return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, ErrUnsettled)
 }
 
 // settled turns the daemon's answer into this call's.
@@ -272,6 +389,10 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 			return Result{}, exitcodes.Wrap(exitcodes.MaterialExpired, enroll.ErrAttachExpired)
 		case reasonOtherInstallation:
 			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherInstallation)
+		case reasonUnchecked:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrUncheckedInstallation)
+		case reasonOtherIdentity:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
 		default:
 			return Result{}, fmt.Errorf("the running 6net daemon would not present the enrolment (%s); it was not spent", known(outcome.Reason))
 		}
@@ -289,6 +410,9 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 const (
 	reasonExpired           = "expired"
 	reasonOtherInstallation = "other_installation"
+	reasonUnchecked         = "installation_unchecked"
+	reasonOtherIdentity     = "identity_changed"
+	reasonNoDescription     = "no_description"
 	reasonInvalid           = "invalid_request"
 	reasonNoIdentity        = "no_identity"
 	reasonState             = "state_not_writable"
@@ -301,7 +425,8 @@ const (
 // outcome is a file, and a file can say anything.
 func known(reason string) string {
 	switch reason {
-	case reasonExpired, reasonOtherInstallation, reasonInvalid, reasonNoIdentity, reasonState,
+	case reasonExpired, reasonOtherInstallation, reasonUnchecked, reasonOtherIdentity, reasonNoDescription,
+		reasonInvalid, reasonNoIdentity, reasonState,
 		reasonCapver, reasonUnreachable, reasonUnanswered,
 		"refused", "compromised", "already_claimed", "organization_closed",
 		"unknown_peer", "no_overlay_peer", "ambiguous_peer", "peer_unverified",
@@ -312,10 +437,15 @@ func known(reason string) string {
 	}
 }
 
+// requestID is a random UUID: the one shape of identifier the daemon copies
+// into its answer.
 func requestID() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("attach: %w", err)
 	}
-	return hex.EncodeToString(raw[:]), nil
+	raw[6] = raw[6]&0x0f | 0x40
+	raw[8] = raw[8]&0x3f | 0x80
+	text := hex.EncodeToString(raw[:])
+	return text[0:8] + "-" + text[8:12] + "-" + text[12:16] + "-" + text[16:20] + "-" + text[20:], nil
 }

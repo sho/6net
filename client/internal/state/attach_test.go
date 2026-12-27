@@ -13,7 +13,7 @@ import (
 const testNonce = "nonce-that-must-not-travel"
 
 func testRequest() AttachRequest {
-	return AttachRequest{ID: "0123456789abcdef0123456789abcdef", Via: ViaEnrollment, Enrollment: Enrollment{
+	return AttachRequest{ID: "0123456789abcdef0123456789abcdef", NodeID: "n1", Via: ViaEnrollment, Enrollment: Enrollment{
 		EnrollmentID: "e1", PreauthKey: "preauth-secret", Nonce: testNonce, HeadURL: "https://head.example", ExpiresAt: "2999-01-01T00:00:00Z",
 	}}
 }
@@ -92,13 +92,71 @@ func TestHandoffThatIsNotAPrivateFileIsDeletedUnread(t *testing.T) {
 	}
 }
 
+// Every name a command or a daemon that stopped halfway can have left a nonce
+// under: the taken handoff, and an offer under each name an offer is, or was,
+// written under before it is left.
+func staleNames() []string {
+	return []string{attachTakenFile, ".attach.offer", "..attach.offer.1234567", attachOfferPrefix + "7654321"}
+}
+
 func TestWhatAStoppedProcessLeftIsDiscarded(t *testing.T) {
 	s := &Store{Dir: t.TempDir()}
-	must(t, os.WriteFile(filepath.Join(s.Dir, attachTakenFile), []byte(testNonce), 0o600))
-	must(t, os.WriteFile(filepath.Join(s.Dir, attachOfferFile), []byte(testNonce), 0o600))
+	for _, name := range staleNames() {
+		must(t, os.WriteFile(filepath.Join(s.Dir, name), []byte(testNonce), 0o600))
+	}
 	must(t, s.DiscardStaleAttach())
 	must(t, s.DiscardStaleAttach())
 	assertNoSecretOnDisk(t, s.Dir)
+}
+
+// A command that holds the attach lock clears stale offers, and leaves alone
+// what a live daemon may be in the middle of reading.
+func TestStaleOffersAreDiscardedWithoutTheTakenHandoff(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	for _, name := range staleNames() {
+		must(t, os.WriteFile(filepath.Join(s.Dir, name), []byte(testNonce), 0o600))
+	}
+	must(t, s.DiscardStaleOffers())
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != attachTakenFile {
+		t.Fatalf("left = %v, %v, want only the taken handoff", entries, err)
+	}
+}
+
+// An enrolment left for a daemon goes when the identity goes: it was agreed
+// to for that node, and is not left for the next one this directory holds.
+func TestAHandoffGoesWithTheIdentity(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	must(t, s.SaveNode(Node{NodeID: "n1", NodeCredential: "c"}))
+	must(t, s.OfferAttach(testRequest()))
+	for _, name := range staleNames() {
+		must(t, os.WriteFile(filepath.Join(s.Dir, name), []byte(testNonce), 0o600))
+	}
+	must(t, s.SaveAttachOutcome(AttachOutcome{ID: "a", Result: AttachAttached}))
+
+	must(t, s.ClearIdentity())
+
+	if _, found, err := s.TakeAttach(); found || err != nil {
+		t.Fatalf("take after the identity went = %t, %v, want nothing", found, err)
+	}
+	if _, err := s.LoadAttachOutcome(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the outcome outlived the identity: %v", err)
+	}
+	assertNoSecretOnDisk(t, s.Dir)
+}
+
+// One command at a time has the place in the queue for the daemon.
+func TestTheAttachLockIsHeldByOneCommand(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	release, err := s.LockAttach()
+	must(t, err)
+	if _, err := s.LockAttach(); !errors.Is(err, ErrAttachBusy) {
+		t.Fatalf("second lock = %v, want %v", err, ErrAttachBusy)
+	}
+	release()
+	again, err := s.LockAttach()
+	must(t, err)
+	again()
 }
 
 func TestAttachOutcomeRoundTrip(t *testing.T) {

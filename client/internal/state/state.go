@@ -36,6 +36,8 @@ const (
 type Store struct {
 	Dir               string
 	writeJSONOverride func(string, any, os.FileMode) error
+	// onSync is told each time a durable write reaches the disk. Tests only.
+	onSync func(what string)
 }
 
 func DefaultDir() string { return product.Default().UserDir() }
@@ -56,6 +58,18 @@ func (s *Store) readJSON(name string, into any) error {
 // mode is the caller's to name, because only the caller knows whether what it
 // writes is a secret.
 func (s *Store) writeJSON(name string, value any, mode os.FileMode) error {
+	return s.write(name, value, mode, false)
+}
+
+// writeDurable is writeJSON for a file whose loss would be believed: the file
+// is on disk before it takes its name, and the name is on disk before this
+// returns. A record that a power cut could take back is a record that says
+// less than what happened.
+func (s *Store) writeDurable(name string, value any, mode os.FileMode) error {
+	return s.write(name, value, mode, true)
+}
+
+func (s *Store) write(name string, value any, mode os.FileMode, durable bool) error {
 	if s.writeJSONOverride != nil {
 		return s.writeJSONOverride(name, value, mode)
 	}
@@ -89,6 +103,15 @@ func (s *Store) writeJSON(name string, value any, mode os.FileMode) error {
 		tmp.Close()
 		return fmt.Errorf("writing %s: %w", tmp.Name(), err)
 	}
+	if durable {
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return fmt.Errorf("writing %s to disk: %w", name, err)
+		}
+		if s.onSync != nil {
+			s.onSync("file")
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("closing %s: %w", tmp.Name(), err)
 	}
@@ -96,5 +119,24 @@ func (s *Store) writeJSON(name string, value any, mode os.FileMode) error {
 	if err := os.Rename(tmp.Name(), filepath.Join(s.Dir, name)); err != nil {
 		return fmt.Errorf("installing %s: %w", name, err)
 	}
+	if durable {
+		if err := syncDir(s.Dir); err != nil {
+			return fmt.Errorf("writing %s to disk: %w", name, err)
+		}
+		if s.onSync != nil {
+			s.onSync("dir")
+		}
+	}
 	return nil
+}
+
+// syncDir puts a directory's entries on disk: a rename is durable only once
+// the directory that holds the name is.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

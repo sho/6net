@@ -235,6 +235,11 @@ func Exchange(ctx context.Context, httpClient *http.Client, base string, env Env
 	if via == "" {
 		via = state.ViaEnrollment
 	}
+	// An enrolment left for a daemon to add an earlier identity with is not
+	// this one's to be added with.
+	if err := store.PurgeAttach(); err != nil {
+		return state.Node{}, fmt.Errorf("enroll: writing down the exchange: %w", err)
+	}
 	first := state.Claim{Via: via, EnrollmentID: env.EnrollmentID, At: time.Now().UTC().Format(time.RFC3339)}
 	if err := store.StartClaims(node.NodeID, first); err != nil {
 		return state.Node{}, fmt.Errorf("enroll: writing down the exchange: %w", err)

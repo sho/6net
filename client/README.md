@@ -349,31 +349,59 @@ new enrollment to 6net itself, over the overlay, with its own credential. An
 enrollment for a different 6net installation, or one past its expiry, is
 refused without being used.
 
-- **It asks first.** Either command says which device this is and asks before
-  adding it. Off a terminal there is nobody to ask, so pass `--yes`. An
-  enrollment piped on standard input always needs `--yes`. Declining changes
-  nothing, and a declined `6net login` is undone.
+- **It asks first, and says what for.** `6net login` names the device and the
+  account it would be added to. `6net join` asks 6net itself which
+  organization the enrollment is for, with the device's own credential, and
+  prints that name and what the organization gets: an address for this machine
+  in its network, sight of the machine there, and its administrators' say over
+  what reaches it. The name comes from 6net and not from the enrollment file.
+  A 6net too old to answer is said to be so, and the question is still asked.
+  Only a real terminal is asked: `/dev/null` and a pipe are not one. Off a
+  terminal pass `--yes`, which prints the same and does not ask. An enrollment
+  piped on standard input always needs `--yes`. Declining changes nothing. A
+  declined `6net login` ends the login that was just approved and keeps the
+  one the machine had.
+- **What was agreed to is what is added.** The agreement is for one device.
+  If the identity in the state directory is another one by the time the
+  enrollment would be used, it is not used. An enrollment that does not name
+  its gateway's certificate and port cannot be shown to be for this 6net, and
+  is refused.
 - **With the daemon running** the command leaves the enrollment for the daemon
   in a private file in the state directory (`attach.json`, mode `0600`), and
   waits up to a minute for its answer. The daemon reads the file once and
   deletes it before using it. If the wait runs out the command says which of
   two things happened: nothing took the enrollment, so it is unspent, or the
-  daemon took it and has not answered, so it may be spent. A daemon older than
-  this feature never takes it. Restart the daemon after upgrading.
+  daemon took it and has not answered, so it may be spent. One command at a
+  time does this on a state directory, and a second is told to wait. A daemon
+  older than this feature never takes the file. Restart the daemon after
+  upgrading.
 - **With no daemon running** the command brings the node up in userspace for
   the length of the call.
 - **Leaving one.** An organization removes the device from itself, and
   `6net logout` removes it from the account. The other keeps it, with its
   address and its traffic. When the last one lets go the device is revoked.
 - **`6net logout` keeps the key unless it is sure.** The state directory
-  records how the device came to be held (`claims.json`, no secret in it). A
+  records how the device came to be held (`claims.json`, no secret in it).
+  The record is written to disk before an enrollment is used, as a claim not
+  yet confirmed, and if it cannot be written the enrollment is not used. A
   device joined before that record existed has none, and is treated as one
-  another organization may hold.
-- **`sudo 6net leave` still removes the device everywhere.** When a person runs
-  it on a device that may have more than one holder, it says so and asks.
-  `--yes` skips the question. A script, or anything else that is not a
-  terminal, is never asked: `6net leave` there does what it always did, and
-  prints the same warning to standard error.
+  another organization may hold. A `6net` older than this release knows none
+  of this: its `logout` still deletes the key of a device another
+  organization holds. Upgrade every `6net` on a machine before adding it to a
+  second organization.
+- **`sudo 6net leave` removes the device everywhere, and has to be told so
+  when that is more than one place.** On a device that joined once it does
+  what it always did, asked nothing. Where the record or the device's last
+  config shows more than one organization, or the record cannot be read or
+  holds a claim that was never confirmed, a person at a terminal is asked,
+  and anything else is refused with exit 2 until it passes `--yes`. A script
+  that means to remove a shared device everywhere passes `--yes`. Nothing in
+  this repository runs `6net leave`.
+
+What the tests here prove is the command, the daemon and the state directory,
+against a control plane that is a test double. That a device attached this way
+holds an address in each organization and reaches a peer in each is proved by
+[the stack](../stack/README.md), scenario b, with real parts.
 
 ### When a device is revoked
 
@@ -457,10 +485,14 @@ On subsequent starts call Run directly. Context cancellation closes the
 session. Status, Diagnostics, Revoke and Leave use the same state directory.
 
 A device that is already joined is given to a second organization with
-`client.Attach(ctx, enrollment)`. It keeps its key and its addresses. Stage
-refuses a joined device and Run never spends an enrollment on one, so Attach
-is the only call that adds an organization, and calling it is the consent. An
-embedded node does the same with `(*embedded.Node).Attach`.
+`client.Attach(ctx, nodeID, enrollment)`. It keeps its key and its addresses.
+Stage refuses a joined device and Run never spends an enrollment on one, so
+Attach is the only call that adds an organization. Calling it is the consent,
+and `nodeID` is what is consented to: the node the caller means to add, as
+Status reports it. The enrollment is used only while the state directory
+holds that node. An embedded node does the same with
+`(*embedded.Node).Attach`, for the node that is running.
+
 Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
 status is then `sixnet.StateRevoked`. The state directory is kept:
 

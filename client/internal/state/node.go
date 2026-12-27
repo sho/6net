@@ -277,6 +277,10 @@ func (s *Store) ClearIdentity() error {
 	if err := s.ClearClaims(); err != nil {
 		return err
 	}
+	// So does an enrolment left for a daemon to add that identity with.
+	if err := s.PurgeAttach(); err != nil {
+		return err
+	}
 	// Keep revocation credentials until all other cleanup succeeds.
 	return s.ClearNode()
 }

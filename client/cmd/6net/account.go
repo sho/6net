@@ -25,6 +25,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/sixnet"
+	"golang.org/x/sys/unix"
 )
 
 type accountDeps struct {
@@ -309,30 +310,34 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 		DeviceLabel: deviceLabel,
 		NodeID:      existingNodeID,
 	}
-	if err := authStore.Save(creds); err != nil {
-		return err
-	}
 	client.Token = tok.AccessToken
 
 	// Already-joined device: re-login rebinds on the server without re-enrolling.
 	if existingNodeID != "" {
 		me, err := client.Me(ctx)
 		if err != nil {
+			// The login was approved and what it is for is not known yet. It is
+			// kept, so that running the command again finds out.
+			if saveErr := authStore.Save(creds); saveErr != nil {
+				return saveErr
+			}
 			return err
 		}
 		switch me.Token.NodeID {
 		case existingNodeID:
+			if err := authStore.Save(creds); err != nil {
+				return err
+			}
 			fmt.Fprintf(out, "Logged in as %s (device %s rebound).\n", formatAccountName(me.Account), terminal.Text(existingNodeID))
 			renderOrgsSummary(out, me.Orgs)
 			return nil
 
 		case "":
 			// On 6net, and not as a device of this account: another tenant
-			// enrolled it. It joins this account as the device it is.
+			// enrolled it. It joins this account as the device it is, if the
+			// person here agrees. Until they do the new login is held here and
+			// not written: the login this machine had stays as it was.
 			creds.NodeID = ""
-			if err := authStore.Save(creds); err != nil {
-				return err
-			}
 			return loginAttach(ctx, p, client, authStore, creds, me, existingNodeID, yes, in, out, stderr, deps)
 
 		default:
@@ -343,6 +348,9 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 	}
 
 	// Fresh device: enroll, perform in-memory Join+Exchange (never writing enrollment.json), and bind token.
+	if err := authStore.Save(creds); err != nil {
+		return err
+	}
 	enrolResp, err := client.Enrol(ctx, deviceLabel)
 	if err != nil {
 		var apiErr *accountscli.APIError
@@ -398,7 +406,9 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 // The browser approval said who the account is. This is the machine's side of
 // it: the person at this machine agreeing that it joins that account, asked
 // here because only now is it known that the account does not have the
-// machine. Without that agreement the login is undone and nothing is attached.
+// machine. Without that agreement the new login is ended and nothing is
+// attached. creds is the new login, which nothing has written down yet: it
+// replaces whatever login this machine had only once the person has agreed.
 func loginAttach(
 	ctx context.Context,
 	p sixnet.ProductConfig,
@@ -420,18 +430,28 @@ func loginAttach(
 		terminal.Text(nodeID), account, terminal.Text(creds.DeviceLabel),
 	)
 	if err := deps.consent(in, stderr, yes, question); err != nil {
-		// Nothing was agreed to, so nothing is kept: a login left behind would
-		// be a token nobody is using.
-		undone := "the login was undone"
+		// Nothing was agreed to, so the new login is ended: left behind it
+		// would be a token nobody is using. It was never written here, so the
+		// login this machine had before, if it had one, is untouched.
+		undone := "the new login was ended"
 		if endErr := client.EndToken(ctx); endErr != nil {
-			undone = "the login could not be undone at the accounts service; run `6net logout`"
-		} else if clearErr := authStore.Clear(); clearErr != nil {
-			return clearErr
+			// The only copy of the token is this one. Where this machine had no
+			// login it is written down, so that `6net logout` can end it. Where
+			// it had one, that one is not replaced by a login nobody agreed to.
+			undone = "the new login could not be ended at the accounts service; end it from the account's page, or it expires on its own"
+			if _, loadErr := authStore.Load(); loadErr != nil {
+				if saveErr := authStore.Save(creds); saveErr == nil {
+					undone = "the new login could not be ended at the accounts service; run `6net logout` to end it"
+				}
+			}
 		}
 		if errors.Is(err, errDeclined) {
 			return fmt.Errorf("this machine was not added to %s, and nothing about it was changed; %s", account, undone)
 		}
 		return fmt.Errorf("this machine is on 6net already and was not added to %s: %w; %s", account, err, undone)
+	}
+	if err := authStore.Save(creds); err != nil {
+		return err
 	}
 
 	enrolResp, err := client.Enrol(ctx, creds.DeviceLabel)
@@ -446,6 +466,7 @@ func loginAttach(
 	result, err := deps.attach(ctx, attach.Options{
 		Product:    p,
 		Dir:        p.StateDir,
+		NodeID:     nodeID,
 		Enrollment: enrolResp.Enrollment,
 		Via:        state.ViaLogin,
 	})
@@ -1253,16 +1274,16 @@ func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.St
 	return enroll.Exchange(ctx, httpClient, base, env, store)
 }
 
+// isTerminalReader reports whether r is a terminal: a file the kernel answers
+// a terminal's question for. A character device is not enough. /dev/null is
+// one, and nobody is sitting at it.
 func isTerminalReader(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlGetTermios)
+	return err == nil
 }
 
 func defaultOpenBrowser(targetURL string) error {

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -25,20 +26,50 @@ import (
 // Only the owner of the state directory can put a file in it, and the owner
 // can read the node's credential, so a handoff says nothing a credential
 // holder could not say itself.
+//
+// One command at a time leaves a handoff and waits for its answer: it holds
+// attachLockFile from before it writes anything until it has its answer or has
+// taken its handoff back. So a handoff that is waiting, and an outcome that has
+// been written, are always that one command's, and a second command changes
+// neither.
 const (
 	attachFile        = "attach.json"
-	attachOfferFile   = ".attach.offer"
+	attachOfferPrefix = ".attach.offer."
 	attachTakenFile   = ".attach.taken"
 	attachOutcomeFile = "attach-outcome.json"
+	attachLockFile    = ".attach.lock"
 )
+
+// What an earlier version of this program could leave where a command stopped
+// between writing an offer and leaving it.
+var attachOfferLeftovers = []string{".attach.offer", "..attach.offer.*", attachOfferPrefix + "*"}
 
 // ErrAttachPending reports that a handoff is already waiting to be taken.
 var ErrAttachPending = errors.New("an enrolment is already waiting for the daemon")
 
-// AttachRequest is the handoff: an enrolment for the running daemon to present.
+// ErrAttachBusy reports that another command is adding this machine to
+// something and has not finished.
+var ErrAttachBusy = errors.New("another command is adding this machine to an organisation or account; wait for it to finish and try again")
+
+// What a handoff asks the daemon for.
+const (
+	// AttachKindPresent presents the enrolment. It is what a handoff that
+	// names no kind asks for.
+	AttachKindPresent = "attach"
+	// AttachKindDescribe asks what the enrolment is for and spends nothing.
+	AttachKindDescribe = "describe"
+)
+
+// AttachRequest is the handoff: an enrolment for the running daemon to
+// describe or to present.
 type AttachRequest struct {
 	// ID ties the outcome to this request. It is not a secret.
 	ID string `json:"id"`
+	// Kind is AttachKindPresent or AttachKindDescribe.
+	Kind string `json:"kind,omitempty"`
+	// NodeID is the node the person at the command line was shown and agreed
+	// to add. The daemon acts only while that is still the node it is.
+	NodeID string `json:"node_id"`
 	// Via is how the claim is to be recorded: ViaLogin or ViaEnrollment.
 	Via        string     `json:"via"`
 	Enrollment Enrollment `json:"enrollment"`
@@ -46,7 +77,23 @@ type AttachRequest struct {
 
 // String renders the request without the enrolment's secrets.
 func (r AttachRequest) String() string {
-	return fmt.Sprintf("attach request %s (%s, via %s)", r.ID, r.Enrollment, r.Via)
+	return fmt.Sprintf("attach request %s (%s, via %s, for node %s)", r.ID, r.Enrollment, r.Via, r.NodeID)
+}
+
+// LockAttach takes the one place in the queue for the running daemon, and
+// answers ErrAttachBusy when another command has it. The caller keeps it until
+// its handoff is settled or withdrawn, then calls release.
+func (s *Store) LockAttach() (release func(), err error) {
+	path := filepath.Join(s.Dir, attachLockFile)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, filePerm)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", attachLockFile, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, ErrAttachBusy
+	}
+	return func() { f.Close() }, nil
 }
 
 // How an attach ended.
@@ -62,6 +109,12 @@ const (
 	// AttachFailed: the enrolment was presented and no answer came back that
 	// settles it. It may have been spent.
 	AttachFailed = "failed"
+	// AttachDescribed: the control plane said what the enrolment is for.
+	// Nothing was spent.
+	AttachDescribed = "described"
+	// AttachUndescribed: the control plane did not say what the enrolment is
+	// for. Nothing was spent.
+	AttachUndescribed = "undescribed"
 )
 
 // AttachOutcome is what the daemon says happened. It has no field a nonce
@@ -75,7 +128,12 @@ type AttachOutcome struct {
 	Status    int    `json:"status,omitempty"`
 	NodeID    string `json:"node_id,omitempty"`
 	NetworkID string `json:"network_id,omitempty"`
-	At        string `json:"at"`
+	// NetworkName and NetworkSlug are what the control plane calls the
+	// enrolment's organisation, for a description. They are text for a person
+	// and are cleaned before they are written here.
+	NetworkName string `json:"network_name,omitempty"`
+	NetworkSlug string `json:"network_slug,omitempty"`
+	At          string `json:"at"`
 }
 
 // OfferAttach leaves an enrolment for the running daemon. It refuses when one
@@ -84,12 +142,34 @@ func (s *Store) OfferAttach(request AttachRequest) error {
 	// The whole file under a name nothing reads, then a link to the name the
 	// daemon takes: a link fails where a rename would replace, so the file
 	// appears complete, with its mode, and only where there was none.
-	if err := s.writeJSON(attachOfferFile, request, filePerm); err != nil {
-		return err
+	data, err := json.Marshal(request)
+	if err != nil {
+		return errors.New("encoding the enrolment for the daemon")
 	}
-	defer os.Remove(filepath.Join(s.Dir, attachOfferFile))
+	// As every write here: the directory is this account's to list and nobody
+	// else's, whoever made it.
+	if err := os.MkdirAll(s.Dir, dirPerm); err != nil {
+		return fmt.Errorf("creating %s: %w", s.Dir, err)
+	}
+	if err := os.Chmod(s.Dir, dirPerm); err != nil {
+		return fmt.Errorf("securing %s: %w", s.Dir, err)
+	}
+	offer, err := os.CreateTemp(s.Dir, attachOfferPrefix+"*")
+	if err != nil {
+		return fmt.Errorf("leaving the enrolment for the daemon: %w", err)
+	}
+	defer os.Remove(offer.Name())
+	if err := offer.Chmod(filePerm); err == nil {
+		_, err = offer.Write(data)
+	}
+	if closeErr := offer.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("leaving the enrolment for the daemon: %w", err)
+	}
 
-	err := os.Link(filepath.Join(s.Dir, attachOfferFile), filepath.Join(s.Dir, attachFile))
+	err = os.Link(offer.Name(), filepath.Join(s.Dir, attachFile))
 	if errors.Is(err, os.ErrExist) {
 		return ErrAttachPending
 	}
@@ -146,16 +226,46 @@ func (s *Store) TakeAttach() (AttachRequest, bool, error) {
 	return request, true, nil
 }
 
-// DiscardStaleAttach deletes what a process that stopped halfway left behind:
-// a handoff a daemon had taken and not yet deleted, and one a command had
-// written and not yet offered. Neither is presented.
+// DiscardStaleOffers deletes what a command that stopped halfway left behind:
+// an offer it had written and not yet left for the daemon. Each holds a nonce.
+// It is for a command that holds the attach lock, so that no offer is another
+// live command's, and for a daemon that is starting.
+func (s *Store) DiscardStaleOffers() error {
+	for _, pattern := range attachOfferLeftovers {
+		names, err := filepath.Glob(filepath.Join(s.Dir, pattern))
+		if err != nil {
+			return fmt.Errorf("looking for stale enrolment files: %w", err)
+		}
+		for _, name := range names {
+			if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("removing %s: %w", filepath.Base(name), err)
+			}
+		}
+	}
+	return nil
+}
+
+// DiscardStaleAttach is the daemon's, as it starts: it deletes a handoff an
+// earlier daemon had taken and not yet deleted, and every stale offer. None is
+// presented.
 func (s *Store) DiscardStaleAttach() error {
-	for _, name := range []string{attachTakenFile, attachOfferFile} {
+	if err := os.Remove(filepath.Join(s.Dir, attachTakenFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", attachTakenFile, err)
+	}
+	return s.DiscardStaleOffers()
+}
+
+// PurgeAttach deletes every trace of a handoff: one that is waiting, one that
+// was taken, stale offers, and the last outcome. It goes with the identity: an
+// enrolment a person agreed to add one node with is not left for the next node
+// this directory holds.
+func (s *Store) PurgeAttach() error {
+	for _, name := range []string{attachFile, attachOutcomeFile} {
 		if err := os.Remove(filepath.Join(s.Dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing %s: %w", name, err)
 		}
 	}
-	return nil
+	return s.DiscardStaleAttach()
 }
 
 // SaveAttachOutcome writes what happened to a handoff.

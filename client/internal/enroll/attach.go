@@ -3,7 +3,10 @@ package enroll
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -77,21 +80,48 @@ var ErrOtherInstallation = errors.New("this enrolment is for a different 6net in
 // use. The claim may have been made.
 var ErrAttachAnswer = errors.New("enroll: the attach succeeded but its answer could not be read")
 
-// Identifier reports whether value is shaped like an identifier: short, and
-// made of letters, digits, hyphens and underscores.
-func Identifier(value string) bool {
-	if value == "" || len(value) > 64 {
+// UUID reports whether value is a UUID written the usual way: thirty-two hex
+// digits in groups of 8, 4, 4, 4 and 12. Every identifier this connector
+// copies from one place to another is one, and nothing else is copied.
+func UUID(value string) bool {
+	if len(value) != 36 {
 		return false
 	}
-	for _, r := range value {
-		switch {
-		case r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '-', r == '_':
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
 		default:
-			return false
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
 		}
 	}
 	return true
 }
+
+// Plain passes an identifier that is a UUID and is no part of the nonce, and
+// nothing else. What is copied into a log, an outcome or a record comes from a
+// file or an answer, and neither may be a way for a nonce, or a piece of one,
+// to get there.
+func Plain(value, nonce string) string {
+	if !UUID(value) || (nonce != "" && strings.Contains(nonce, value)) {
+		return ""
+	}
+	return value
+}
+
+// ErrOtherIdentity reports that the node here is not the one a person agreed
+// to add: the identity changed between the question and the answer's use.
+var ErrOtherIdentity = errors.New("this machine's 6net identity is not the one that was agreed to be added; nothing was added and the enrolment was not used")
+
+// ErrUncheckedInstallation reports an enrolment, or a node, that does not say
+// which gateway it is for, so that the two cannot be shown to be on the same
+// 6net. It is refused before it is presented.
+var ErrUncheckedInstallation = errors.New("this enrolment cannot be shown to be for the 6net this machine is on: one of them names no gateway certificate or port")
 
 // ErrClaimNotRecorded reports that the machine's record of who holds it could
 // not be written, so the enrolment was not presented.
@@ -103,10 +133,13 @@ var ErrAttachExpired = errors.New("this enrolment has expired")
 
 // SameInstallation checks that an enrolment is for the 6net this node is on:
 // the same head, the same revocation origin where both name one, and the same
-// gateway trust root and port where both name them.
+// gateway trust roots and port. Both must name the gateway's certificates and
+// port. An enrolment that leaves them out is not taken to match.
 //
-// The gateway's address is not compared. It is the gateway's address in the
-// enrolment's own network, which is by design not one this node has yet.
+// The certificates are compared as the sets of certificates the two PEM texts
+// hold, not as text. The gateway's address is not compared: it is the
+// gateway's address in the enrolment's own network, which is by design not one
+// this node has yet.
 func SameInstallation(node state.Node, e state.Enrollment) error {
 	if canonical(node.HeadURL) == "" || canonical(node.HeadURL) != canonical(e.HeadURL) {
 		return ErrOtherInstallation
@@ -114,13 +147,40 @@ func SameInstallation(node state.Node, e state.Enrollment) error {
 	if node.Origin != "" && e.Origin != "" && canonical(node.Origin) != canonical(e.Origin) {
 		return ErrOtherInstallation
 	}
-	if node.CAPEM != "" && e.GatewayCA != "" && strings.TrimSpace(node.CAPEM) != strings.TrimSpace(e.GatewayCA) {
+	ours, theirs := certificates(node.CAPEM), certificates(e.GatewayCA)
+	if len(ours) == 0 || len(theirs) == 0 || node.GatewayPort == 0 || e.GatewayPort == 0 {
+		return ErrUncheckedInstallation
+	}
+	if node.GatewayPort != e.GatewayPort || len(ours) != len(theirs) {
 		return ErrOtherInstallation
 	}
-	if node.GatewayPort != 0 && e.GatewayPort != 0 && node.GatewayPort != e.GatewayPort {
-		return ErrOtherInstallation
+	for sum := range theirs {
+		if !ours[sum] {
+			return ErrOtherInstallation
+		}
 	}
 	return nil
+}
+
+// certificates is the set of certificates a PEM text holds, each by the digest
+// of its encoding. Text that holds anything that is not a certificate holds
+// none: a trust root this connector cannot read is not one it can compare.
+func certificates(text string) map[[sha256.Size]byte]bool {
+	set := map[[sha256.Size]byte]bool{}
+	rest := []byte(strings.TrimSpace(text))
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil
+		}
+		set[sha256.Sum256(block.Bytes)] = true
+		rest = bytes.TrimSpace(rest)
+	}
+	return set
 }
 
 func canonical(url string) string {
@@ -190,7 +250,7 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 		// identifier and nothing an answer could smuggle the request back in.
 		var answer Attached
 		raw, err := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
-		if err != nil || json.Unmarshal(raw, &answer) != nil || !Identifier(answer.NetworkID) || answer.NetworkID == e.Nonce {
+		if err != nil || json.Unmarshal(raw, &answer) != nil || Plain(answer.NetworkID, e.Nonce) == "" {
 			return Attached{}, ErrAttachAnswer
 		}
 		if answer.NodeID != identity.NodeID {
@@ -235,18 +295,32 @@ func attachRefusal(response *http.Response) *AttachError {
 // Spend presents an enrolment for a node that has its identity, and keeps the
 // machine's record of who holds it true on either side of the call.
 //
-// The claim is written down before the enrolment is presented. A record that
-// names a claim the control plane never made costs nothing: `6net logout`
-// keeps a key it could have deleted. A claim made and not written down would
-// let logout delete the key of a device another tenant holds. The claim is
-// taken back only when the control plane says, definitely, that it gave the
-// device to nobody.
+// approved is the node a person agreed to add. It is checked against the
+// identity here, at the last moment before anything is written or presented:
+// agreement to add one node is not agreement to add whichever node the
+// directory holds by the time the enrolment is used.
+//
+// The claim is written down, on disk, before the enrolment is presented, as
+// one the control plane has not confirmed. If it cannot be written the
+// enrolment is not presented: a claim made and not written down would let
+// `6net logout` delete the key of a device another tenant holds. Afterwards the
+// claim is confirmed, or, when the control plane says definitely that it gave
+// the device to nobody, taken back. Only a claim this call put there is taken
+// back. One that was on record already was made by an earlier attempt, whose
+// answer may have been the one that was lost, and a refusal now says nothing
+// about it.
 //
 // It refuses, without presenting anything, an enrolment that has expired or
 // that is for another installation.
-func Spend(ctx context.Context, client overlayhttp.Client, base string, store *state.Store, identity state.Node, e state.Enrollment, via string, now time.Time) (Attached, error) {
+func Spend(ctx context.Context, client overlayhttp.Client, base string, store *state.Store, identity state.Node, approved string, e state.Enrollment, via string, now time.Time) (Attached, error) {
 	if via != state.ViaLogin && via != state.ViaEnrollment {
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, errors.New("enroll: an attach must say how the claim is made"))
+	}
+	if approved == "" || identity.NodeID != approved {
+		return Attached{}, exitcodes.Wrap(exitcodes.Usage, ErrOtherIdentity)
+	}
+	if !UUID(e.EnrollmentID) || Plain(e.EnrollmentID, e.Nonce) == "" {
+		return Attached{}, exitcodes.Wrap(exitcodes.Usage, errors.New("incomplete enrolment"))
 	}
 	if err := Unexpired(e, now); err != nil {
 		return Attached{}, err
@@ -256,27 +330,22 @@ func Spend(ctx context.Context, client overlayhttp.Client, base string, store *s
 	}
 
 	claim := state.Claim{Via: via, EnrollmentID: e.EnrollmentID, At: now.UTC().Format(time.RFC3339)}
-	if err := store.AddClaim(identity.NodeID, claim); err != nil {
-		// A record that cannot be read already says "another tenant may hold
-		// it", which is the safe reading, so this does not stop the attach.
-		// One that cannot be written is the disk, and the attach would end with
-		// a claim nothing here remembers.
-		if _, loadErr := store.LoadClaims(identity.NodeID); loadErr == nil {
-			return Attached{}, fmt.Errorf("%w: %v", ErrClaimNotRecorded, err)
-		}
+	inserted, err := store.RecordClaim(identity.NodeID, claim)
+	if err != nil {
+		return Attached{}, fmt.Errorf("%w: %v", ErrClaimNotRecorded, err)
 	}
 
 	attached, err := Attach(ctx, client, base, identity, e)
 	if err != nil {
 		var refused *AttachError
-		if errors.As(err, &refused) && refused.Definite() && refused.Reason != "already_claimed" {
+		if inserted && errors.As(err, &refused) && refused.Definite() && refused.Reason != "already_claimed" {
 			_ = store.DropClaim(identity.NodeID, e.EnrollmentID)
 		}
 		return Attached{}, err
 	}
 
-	// The network is a nicety for what a person is told later. The claim is
-	// already on record.
-	_ = store.SetClaimNetwork(identity.NodeID, e.EnrollmentID, attached.NetworkID)
+	// The claim is on record either way. One that could not be marked as made
+	// stays unconfirmed, which is read as a claim that stands.
+	_ = store.ConfirmClaim(identity.NodeID, e.EnrollmentID, attached.NetworkID)
 	return attached, nil
 }

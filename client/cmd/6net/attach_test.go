@@ -37,6 +37,10 @@ type accounts struct {
 	mu    sync.Mutex
 	calls []string
 	bound string
+	// ended is the Authorization the token was ended with, and refuseEnd makes
+	// the service unable to end one.
+	ended     string
+	refuseEnd bool
 }
 
 func newAccounts(t *testing.T) *accounts {
@@ -84,6 +88,11 @@ func newAccounts(t *testing.T) *accounts {
 			a.bound = body.NodeID
 			_ = json.NewEncoder(w).Encode(map[string]string{"node_id": body.NodeID})
 		case "DELETE /cli/v1/token":
+			if a.refuseEnd {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			a.ended = r.Header.Get("Authorization")
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
@@ -142,23 +151,53 @@ func untouched(t *testing.T, store *state.Store, was state.Node) {
 type attachSpy struct {
 	mu    sync.Mutex
 	calls []attach.Options
+	spent int
 	err   error
+	// says is what the control plane answers when it is asked what the
+	// enrolment is for.
+	says attach.Description
 }
 
+// run is attach.Run as the command sees it: where the command wants to be
+// asked, it is asked before the enrolment is used, and not at all when the
+// answer is no.
 func (s *attachSpy) run(_ context.Context, opts attach.Options) (attach.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, opts)
+	if opts.Confirm != nil {
+		if err := opts.Confirm(s.says); err != nil {
+			return attach.Result{}, err
+		}
+	}
 	if s.err != nil {
 		return attach.Result{}, s.err
 	}
+	s.spent++
 	return attach.Result{NodeID: joinedNode, NetworkID: "network-2"}, nil
 }
 
+// count is how many enrolments were used.
 func (s *attachSpy) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.spent
+}
+
+// asked is how many times attach was begun at all.
+func (s *attachSpy) asked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return len(s.calls)
+}
+
+// addClaim records a claim that was made and confirmed.
+func addClaim(t *testing.T, store *state.Store, claim state.Claim) {
+	t.Helper()
+	if _, err := store.RecordClaim(joinedNode, claim); err != nil {
+		t.Fatal(err)
+	}
+	mustDo(t, store.ConfirmClaim(joinedNode, claim.EnrollmentID, claim.NetworkID))
 }
 
 func loginDeps(t *testing.T, spy *attachSpy, terminal bool) accountDeps {
@@ -196,7 +235,7 @@ func TestLoginAddsADeviceThatIsOnSixnetAlready(t *testing.T) {
 		t.Fatalf("attached %d time(s)", spy.count())
 	}
 	opts := spy.calls[0]
-	if opts.Via != state.ViaLogin || opts.Dir != dir || opts.Enrollment.EnrollmentID != "enr-200" || opts.Enrollment.Nonce != attachNonce {
+	if opts.Via != state.ViaLogin || opts.Dir != dir || opts.NodeID != joinedNode || opts.Enrollment.EnrollmentID != "enr-200" || opts.Enrollment.Nonce != attachNonce {
 		t.Fatalf("attach was asked for the wrong thing: via %q dir %q enrolment %s", opts.Via, opts.Dir, opts.Enrollment)
 	}
 	if a.bound != joinedNode {
@@ -242,7 +281,7 @@ func TestLoginDoesNotAddADeviceWithoutAgreement(t *testing.T) {
 			if code != tc.code || !strings.Contains(stderr.String(), tc.says) {
 				t.Fatalf("login = %d, want %d saying %q: %s", code, tc.code, tc.says, stderr.String())
 			}
-			if spy.count() != 0 || a.called("POST /cli/v1/devices") || a.called("PUT /cli/v1/device") {
+			if spy.asked() != 0 || a.called("POST /cli/v1/devices") || a.called("PUT /cli/v1/device") {
 				t.Fatalf("something was attached or enrolled without agreement: %v", a.calls)
 			}
 			if !a.called("DELETE /cli/v1/token") {
@@ -333,9 +372,21 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		return nil
 	}
 
-	t.Run("with --yes", func(t *testing.T) {
+	acme := attach.Description{Known: true, NetworkID: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", NetworkName: "Acme Robotics", NetworkSlug: "acme"}
+	// What a person is told before they agree: which organization, in 6net's
+	// words and not the enrolment's, and what it gets.
+	told := func(t *testing.T, text string) {
+		t.Helper()
+		for _, want := range []string{joinedNode, "6net says", "Acme Robotics", "acme", acme.NetworkID, "sees the machine", "administrators", "keeps its key"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("what was said before agreeing leaves out %q: %s", want, text)
+			}
+		}
+	}
+
+	t.Run("with --yes, and it is said what was agreed to", func(t *testing.T) {
 		dir, store, was := onSixnet(t)
-		spy := &attachSpy{}
+		spy := &attachSpy{says: acme}
 		var out, stderr bytes.Buffer
 		code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--yes", "--state-dir", dir, enrollmentFile(t)},
 			nil, &out, &stderr, owner, deps(t, spy, false))
@@ -346,28 +397,61 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 			t.Fatalf("attached %d time(s)", spy.count())
 		}
 		opts := spy.calls[0]
-		if opts.Via != state.ViaEnrollment || opts.Enrollment.EnrollmentID != "enr-300" || opts.Enrollment.Origin != "https://control.example" {
-			t.Fatalf("attach was asked for the wrong thing: via %q enrolment %s", opts.Via, opts.Enrollment)
+		if opts.Via != state.ViaEnrollment || opts.NodeID != joinedNode || opts.Enrollment.EnrollmentID != "enr-300" || opts.Enrollment.Origin != "https://control.example" {
+			t.Fatalf("attach was asked for the wrong thing: via %q node %q enrolment %s", opts.Via, opts.NodeID, opts.Enrollment)
 		}
 		untouched(t, store, was)
+		told(t, stderr.String())
+		if strings.Contains(stderr.String(), "[y/N]") {
+			t.Fatalf("--yes was asked a question: %s", stderr.String())
+		}
 		if !strings.Contains(out.String(), "network-2") || strings.Contains(out.String()+stderr.String(), attachNonce) {
 			t.Fatalf("output: %s %s", out.String(), stderr.String())
 		}
 	})
 
-	t.Run("a person agrees at the terminal", func(t *testing.T) {
+	t.Run("a person agrees at the terminal, knowing which organization", func(t *testing.T) {
 		dir, store, was := onSixnet(t)
-		spy := &attachSpy{}
+		spy := &attachSpy{says: acme}
 		var out, stderr bytes.Buffer
 		code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t)},
 			strings.NewReader("yes\n"), &out, &stderr, owner, deps(t, spy, true))
 		if code != 0 || spy.count() != 1 {
 			t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
 		}
-		if !strings.Contains(stderr.String(), joinedNode) || !strings.Contains(stderr.String(), "[y/N]") {
+		told(t, stderr.String())
+		if !strings.Contains(stderr.String(), "[y/N]") {
 			t.Fatalf("the question: %s", stderr.String())
 		}
 		untouched(t, store, was)
+	})
+
+	t.Run("a 6net that cannot say which organization says that it cannot", func(t *testing.T) {
+		dir, store, was := onSixnet(t)
+		spy := &attachSpy{}
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t)},
+			strings.NewReader("n\n"), &out, &stderr, owner, deps(t, spy, true))
+		if code == 0 || spy.count() != 0 {
+			t.Fatalf("join = %d after %d attach(es): %s", code, spy.count(), stderr.String())
+		}
+		for _, want := range []string{"too old to say", "Whoever gave you the enrollment", "sees the machine", "[y/N]"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("the question leaves out %q: %s", want, stderr.String())
+			}
+		}
+		untouched(t, store, was)
+	})
+
+	t.Run("a name 6net gives cannot write on the terminal", func(t *testing.T) {
+		dir, _, _ := onSixnet(t)
+		spy := &attachSpy{says: attach.Description{Known: true, NetworkID: acme.NetworkID, NetworkName: "Acme\x1b[2J\rYours", NetworkSlug: "acme"}}
+		var out, stderr bytes.Buffer
+		runWithDeps(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t)},
+			strings.NewReader("n\n"), &out, &stderr, owner, deps(t, spy, true))
+		if strings.ContainsAny(stderr.String(), "\x1b\r") {
+			t.Fatalf("a control character reached the terminal: %q", stderr.String())
+		}
 	})
 
 	for name, tc := range map[string]struct {
@@ -375,15 +459,19 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 		typed    string
 		stdin    bool
 		says     string
+		// begun is whether the machine was brought up to ask what the
+		// enrolment is for. With nobody to ask it is not.
+		begun int
 	}{
-		"a person says no":             {true, "n\n", false, "was not added"},
-		"not a terminal, and no --yes": {false, "", false, "--yes"},
+		"a person says no":             {true, "n\n", false, "was not added", 1},
+		"a person says nothing":        {true, "\n", false, "was not added", 1},
+		"not a terminal, and no --yes": {false, "", false, "--yes", 0},
 		// The enrolment came down the same pipe an answer would have to.
-		"the enrolment is on standard input": {true, "", true, "--yes"},
+		"the enrolment is on standard input": {true, "", true, "--yes", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir, store, was := onSixnet(t)
-			spy := &attachSpy{}
+			spy := &attachSpy{says: acme}
 			path := enrollmentFile(t)
 			var in io.Reader = strings.NewReader(tc.typed)
 			if tc.stdin {
@@ -399,9 +487,116 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 			if code == 0 || spy.count() != 0 || !strings.Contains(stderr.String(), tc.says) {
 				t.Fatalf("join = %d after %d attach(es), want a refusal saying %q: %s", code, spy.count(), tc.says, stderr.String())
 			}
+			if spy.asked() != tc.begun {
+				t.Fatalf("attach was begun %d time(s), want %d", spy.asked(), tc.begun)
+			}
 			untouched(t, store, was)
 		})
 	}
+}
+
+// A terminal is something a person can be at. /dev/null is a character device
+// and is not one, and neither is a pipe or a file.
+func TestOnlyATerminalIsATerminal(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	file, err := os.Open(filepath.Join(t.TempDir(), "."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for name, r := range map[string]io.Reader{"/dev/null": null, "a pipe": read, "a directory": file, "a string": strings.NewReader("y\n")} {
+		if isTerminalReader(r) {
+			t.Errorf("%s was taken for a terminal", name)
+		}
+	}
+}
+
+// Declining to add this machine to an account ends the login that was just
+// approved and nothing else: the login the machine had is still there.
+func TestLoginDeclinedKeepsTheLoginTheMachineHad(t *testing.T) {
+	earlier := accountscli.Credentials{Origin: "", Token: "6nc_earlier", DeviceLabel: "macbook"}
+	for name, tc := range map[string]struct {
+		terminal bool
+		typed    string
+	}{
+		"a person who says no":         {true, "n\n"},
+		"not a terminal, and no --yes": {false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccounts(t)
+			dir, store, was := onSixnet(t)
+			authStore := &accountscli.AuthStore{Dir: dir}
+			had := earlier
+			had.Origin = a.URL
+			mustDo(t, authStore.Save(had))
+
+			spy := &attachSpy{}
+			var out, stderr bytes.Buffer
+			code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL},
+				strings.NewReader(tc.typed), &out, &stderr, sixnet.Service.CheckOwner, loginDeps(t, spy, tc.terminal))
+			if code == 0 {
+				t.Fatalf("login succeeded without agreement: %s", out.String())
+			}
+			now, err := authStore.Load()
+			if err != nil || now != had {
+				t.Fatalf("the login this machine had = %+v, %v; want it as it was", now.DeviceLabel, err)
+			}
+			// The new token is the one that was ended.
+			if !a.called("DELETE /cli/v1/token") || a.ended != "Bearer 6nc_tok" {
+				t.Fatalf("the new login was not the one ended: %v", a.calls)
+			}
+			if spy.asked() != 0 || a.called("POST /cli/v1/devices") {
+				t.Fatalf("something was enrolled without agreement: %v", a.calls)
+			}
+			untouched(t, store, was)
+		})
+	}
+
+	t.Run("and a new login that cannot be ended does not replace it", func(t *testing.T) {
+		a := newAccounts(t)
+		a.refuseEnd = true
+		dir, _, _ := onSixnet(t)
+		authStore := &accountscli.AuthStore{Dir: dir}
+		had := earlier
+		had.Origin = a.URL
+		mustDo(t, authStore.Save(had))
+
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL},
+			strings.NewReader("n\n"), &out, &stderr, sixnet.Service.CheckOwner, loginDeps(t, &attachSpy{}, true))
+		if code == 0 || !strings.Contains(stderr.String(), "could not be ended") {
+			t.Fatalf("login = %d: %s", code, stderr.String())
+		}
+		if now, err := authStore.Load(); err != nil || now != had {
+			t.Fatalf("the login this machine had was replaced: %v", err)
+		}
+	})
+
+	t.Run("where there was none, one that cannot be ended is kept so logout can end it", func(t *testing.T) {
+		a := newAccounts(t)
+		a.refuseEnd = true
+		dir, _, _ := onSixnet(t)
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL},
+			strings.NewReader("n\n"), &out, &stderr, sixnet.Service.CheckOwner, loginDeps(t, &attachSpy{}, true))
+		if code == 0 || !strings.Contains(stderr.String(), "6net logout") {
+			t.Fatalf("login = %d: %s", code, stderr.String())
+		}
+		now, err := (&accountscli.AuthStore{Dir: dir}).Load()
+		if err != nil || now.Token != "6nc_tok" || now.NodeID != "" {
+			t.Fatalf("the login that could not be ended was lost: %v", err)
+		}
+	})
 }
 
 // Logging out of the account lets go of the account's claim. Whether the
@@ -424,13 +619,13 @@ func TestLogoutKeepsADeviceAnotherTenantMayHold(t *testing.T) {
 		"another tenant enrolled it, and login was added": {
 			record: func(t *testing.T, store *state.Store) {
 				mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
-				mustDo(t, store.AddClaim(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-2"}))
+				addClaim(t, store, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-2"})
 			},
 		},
 		"login made it, and another tenant was added": {
 			record: func(t *testing.T, store *state.Store) {
 				mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-1"}))
-				mustDo(t, store.AddClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"}))
+				addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
 			},
 		},
 		"a record that cannot be read": {
@@ -519,7 +714,8 @@ func TestLogoutAsksAgainOnceNothingElseCanWrite(t *testing.T) {
 		ServiceInstalled: func(sixnet.Service) bool { return true },
 		// The daemon's last act before it stopped.
 		UninstallService: func(context.Context, sixnet.Service) error {
-			return store.AddClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+			_, err := store.RecordClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+			return err
 		},
 	}
 	var out, stderr bytes.Buffer
@@ -534,42 +730,87 @@ func TestLogoutAsksAgainOnceNothingElseCanWrite(t *testing.T) {
 	}
 }
 
-// `6net leave` removes the device everywhere, as it always has. It asks first
-// only when a person is there to answer and more than one holder may exist.
+// `6net leave` removes the device everywhere. Where more than one organization
+// or account may hold it, somebody has to say so: a person at a terminal, or
+// --yes. A machine that joined once is asked nothing, as before.
 func TestLeaveConfirmation(t *testing.T) {
 	one := func(t *testing.T, store *state.Store) {
 		mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
 	}
 	two := func(t *testing.T, store *state.Store) {
 		mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1", NetworkID: "network-1"}))
-		mustDo(t, store.AddClaim(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-2"}))
+		addClaim(t, store, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-2"})
+	}
+	// An enrolment that was presented and never heard back about.
+	unconfirmed := func(t *testing.T, store *state.Store) {
+		mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-1"}))
+		if _, err := store.RecordClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A record begun on an identity older than the record: what it first
+	// joined is not known.
+	begunLate := func(t *testing.T, store *state.Store) {
+		addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+	}
+	unreadable := func(t *testing.T, store *state.Store) {
+		mustDo(t, os.WriteFile(filepath.Join(store.Dir, "claims.json"), []byte("{"), 0o600))
 	}
 	none := func(*testing.T, *state.Store) {}
+	in := func(n int, revoked bool) func(*testing.T, *state.Store) {
+		return func(t *testing.T, store *state.Store) {
+			status := state.Status{WrittenAt: time.Now(), Revision: 4}
+			for i := range n {
+				status.Organizations = append(status.Organizations, state.OrgStatus{Org: "org-" + string(rune('a'+i)), Address: "fd06:6e7:0:1::a"})
+			}
+			if revoked {
+				status.State = state.StateRevoked
+			}
+			mustDo(t, store.SaveStatus(status))
+		}
+	}
 
 	for name, tc := range map[string]struct {
 		record   func(*testing.T, *state.Store)
+		status   func(*testing.T, *state.Store)
 		yes      bool
 		terminal bool
 		typed    string
 		proceeds bool
 		asked    bool
-		told     bool
+		// refused is a script told that nothing was removed, and why.
+		refused bool
 	}{
-		"joined once: nothing to ask":                       {record: one, terminal: true, proceeds: true},
-		"two holders, a person says yes":                    {record: two, terminal: true, typed: "y\n", proceeds: true, asked: true},
-		"two holders, a person says no":                     {record: two, terminal: true, typed: "n\n", asked: true},
-		"two holders, a person says nothing":                {record: two, terminal: true, typed: "\n", asked: true},
-		"two holders, --yes":                                {record: two, yes: true, terminal: true, proceeds: true},
-		"two holders, a script: as before, and told":        {record: two, proceeds: true, told: true},
-		"no record, a person says no":                       {record: none, terminal: true, typed: "no\n", asked: true},
-		"no record, a script: as before, and told":          {record: none, proceeds: true, told: true},
-		"no record, a script that passes --yes: not a word": {record: none, yes: true, proceeds: true},
-		"no record, a script with standard input closed":    {record: none, typed: "", proceeds: true, told: true},
+		"joined once: nothing to ask":                   {record: one, terminal: true, proceeds: true},
+		"joined once, a script: as before":              {record: one, status: in(1, false), proceeds: true},
+		"no record, one organization, a script":         {record: none, status: in(1, false), proceeds: true},
+		"no record, one organization, a person":         {record: none, status: in(1, false), terminal: true, proceeds: true},
+		"no record and no snapshot, a script":           {record: none, proceeds: true},
+		"no record, two organizations, a script":        {record: none, status: in(2, false), refused: true},
+		"no record, two organizations, --yes":           {record: none, status: in(2, false), yes: true, proceeds: true},
+		"no record, two organizations, a person agrees": {record: none, status: in(2, false), terminal: true, typed: "y\n", proceeds: true, asked: true},
+		"no record, revoked with an old snapshot":       {record: none, status: in(2, true), proceeds: true},
+		"one claim, two organizations, a script":        {record: one, status: in(2, false), refused: true},
+		"two holders, a person says yes":                {record: two, terminal: true, typed: "y\n", proceeds: true, asked: true},
+		"two holders, a person says no":                 {record: two, terminal: true, typed: "n\n", asked: true},
+		"two holders, a person says nothing":            {record: two, terminal: true, typed: "\n", asked: true},
+		"two holders, --yes":                            {record: two, yes: true, terminal: true, proceeds: true},
+		"two holders, a script":                         {record: two, refused: true},
+		"two holders, a script that passes --yes":       {record: two, yes: true, proceeds: true},
+		"an unconfirmed claim, a script":                {record: unconfirmed, refused: true},
+		"an unconfirmed claim, a person says no":        {record: unconfirmed, terminal: true, typed: "n\n", asked: true},
+		"a record begun late, a script":                 {record: begunLate, refused: true},
+		"a record that cannot be read, a script":        {record: unreadable, refused: true},
+		"a record that cannot be read, --yes":           {record: unreadable, yes: true, proceeds: true},
+		"a record that cannot be read, a person agrees": {record: unreadable, terminal: true, typed: "yes\n", proceeds: true, asked: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := &state.Store{Dir: t.TempDir()}
 			mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
 			tc.record(t, store)
+			if tc.status != nil {
+				tc.status(t, store)
+			}
 
 			var prompt bytes.Buffer
 			err := confirmLeave(store, tc.yes, strings.NewReader(tc.typed), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return tc.terminal }})
@@ -579,11 +820,25 @@ func TestLeaveConfirmation(t *testing.T) {
 			if asked := strings.Contains(prompt.String(), "[y/N]"); asked != tc.asked {
 				t.Fatalf("asked = %t, want %t: %s", asked, tc.asked, prompt.String())
 			}
-			if told := !tc.asked && strings.Contains(prompt.String(), "all of them"); told != tc.told {
-				t.Fatalf("told = %t, want %t: %s", told, tc.told, prompt.String())
+			if tc.refused {
+				code, _ := exitcodes.Of(err)
+				if code != exitcodes.Usage || !strings.Contains(err.Error(), "Nothing was removed") || !strings.Contains(err.Error(), "--yes") || !strings.Contains(err.Error(), "all of them") {
+					t.Fatalf("a script was not told what to do: exit %d, %v", code, err)
+				}
 			}
 		})
 	}
+
+	t.Run("an unconfirmed claim is said to be one", func(t *testing.T) {
+		store := &state.Store{Dir: t.TempDir()}
+		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
+		unconfirmed(t, store)
+		var prompt bytes.Buffer
+		_ = confirmLeave(store, false, strings.NewReader("n\n"), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return true }})
+		if !strings.Contains(prompt.String(), "never confirmed") {
+			t.Fatalf("the question: %s", prompt.String())
+		}
+	})
 
 	t.Run("a machine with no identity has nothing to ask about", func(t *testing.T) {
 		var prompt bytes.Buffer
@@ -598,7 +853,11 @@ func TestLeaveConfirmation(t *testing.T) {
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
 		var prompt bytes.Buffer
 		if err := confirmLeave(store, false, nil, &prompt, accountDeps{}); err != nil {
-			t.Fatalf("confirmLeave = %v", err)
+			t.Fatalf("a machine that joined once, from a script: %v", err)
+		}
+		two(t, store)
+		if err := confirmLeave(store, false, nil, &prompt, accountDeps{}); err == nil {
+			t.Fatal("a shared machine was removed everywhere from a script that did not say so")
 		}
 	})
 }
@@ -610,7 +869,7 @@ func TestLeaveDeclinedTouchesNothing(t *testing.T) {
 	store := &state.Store{Dir: dir}
 	mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: "https://control.example"}))
 	mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-1"}))
-	mustDo(t, store.AddClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"}))
+	addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
 
 	deps := accountDeps{
 		IsTerminal:       func(io.Reader) bool { return true },
@@ -630,12 +889,21 @@ func TestLeaveDeclinedTouchesNothing(t *testing.T) {
 	}
 }
 
-// What an uninstall script runs today is `6net leave`, with no flag, off a
-// terminal. It still reaches the revocation without waiting on anybody, and
-// --yes is accepted for one that wants to say so.
-func TestLeaveFromAScriptDoesNotWait(t *testing.T) {
-	for _, args := range [][]string{{"leave"}, {"leave", "--yes"}} {
-		t.Run(strings.Join(args, " "), func(t *testing.T) {
+// Off a terminal, `6net leave` on a machine that joined once still reaches the
+// revocation without waiting on anybody. On one that more than one
+// organization may hold it removes nothing until it is given --yes.
+func TestLeaveFromAScript(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args   []string
+		shared bool
+		leaves bool
+	}{
+		"joined once":            {[]string{"leave"}, false, true},
+		"joined once, --yes":     {[]string{"leave", "--yes"}, false, true},
+		"shared, and no --yes":   {[]string{"leave"}, true, false},
+		"shared, and with --yes": {[]string{"leave", "--yes"}, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
 			revoked := make(chan struct{}, 1)
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/overlay/self/revoke" {
@@ -649,7 +917,9 @@ func TestLeaveFromAScriptDoesNotWait(t *testing.T) {
 			store := &state.Store{Dir: dir}
 			mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
 			mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-1"}))
-			mustDo(t, store.AddClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"}))
+			if tc.shared {
+				addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+			}
 
 			uninstalled := false
 			deps := accountDeps{
@@ -660,13 +930,30 @@ func TestLeaveFromAScriptDoesNotWait(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			var out, stderr bytes.Buffer
-			code := runWithDeps(ctx, append(args, "--state-dir", dir), nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+			code := runWithDeps(ctx, append(tc.args, "--state-dir", dir), nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+
+			wasRevoked := false
+			select {
+			case <-revoked:
+				wasRevoked = true
+			default:
+			}
+			if !tc.leaves {
+				if code != exitcodes.Usage || !strings.Contains(stderr.String(), "--yes") {
+					t.Fatalf("leave = %d: %s", code, stderr.String())
+				}
+				if wasRevoked || uninstalled || !store.HoldsMachine() {
+					t.Fatalf("something was removed: revoked %t, uninstalled %t, holds %t", wasRevoked, uninstalled, store.HoldsMachine())
+				}
+				if claims, err := store.LoadClaims(joinedNode); err != nil || len(claims) != 2 {
+					t.Fatalf("the record changed: %v, %v", claims, err)
+				}
+				return
+			}
 			if code != 0 {
 				t.Fatalf("leave = %d: %s", code, stderr.String())
 			}
-			select {
-			case <-revoked:
-			default:
+			if !wasRevoked {
 				t.Fatal("the device was not revoked")
 			}
 			if !uninstalled || store.HoldsMachine() {

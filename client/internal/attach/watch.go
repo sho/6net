@@ -18,8 +18,9 @@ import (
 // A handoff is taken once and deleted before anything is done with it, so a
 // daemon that stops halfway leaves no nonce behind and presents nothing twice.
 // What it writes down never holds the nonce: an outcome has no field for one,
-// and the two identifiers it copies from the handoff are checked to be
-// identifiers.
+// every identifier it copies is a UUID that is no part of the nonce, and the
+// two pieces of text a description carries are cleaned of anything the nonce
+// also holds (enroll.Plain, enroll.Label).
 type Watcher struct {
 	Store *state.Store
 	// HTTP and BaseURL are the node's own hop to the gateway.
@@ -94,9 +95,10 @@ func (w Watcher) Once(ctx context.Context) {
 
 func (w Watcher) present(ctx context.Context, request state.AttachRequest) state.AttachOutcome {
 	now := w.now()
+	nonce := request.Enrollment.Nonce
 	outcome := state.AttachOutcome{
-		ID:           identifier(request.ID, request.Enrollment.Nonce),
-		EnrollmentID: identifier(request.Enrollment.EnrollmentID, request.Enrollment.Nonce),
+		ID:           enroll.Plain(request.ID, nonce),
+		EnrollmentID: enroll.Plain(request.Enrollment.EnrollmentID, nonce),
 		At:           now.UTC().Format(time.RFC3339),
 	}
 	discard := func(reason string) state.AttachOutcome {
@@ -104,8 +106,10 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 		return outcome
 	}
 
-	if outcome.ID == "" || outcome.EnrollmentID == "" || request.Enrollment.Nonce == "" ||
-		(request.Via != state.ViaLogin && request.Via != state.ViaEnrollment) {
+	describe := request.Kind == state.AttachKindDescribe
+	if outcome.ID == "" || outcome.EnrollmentID == "" || nonce == "" || enroll.Plain(request.NodeID, nonce) == "" ||
+		(request.Via != state.ViaLogin && request.Via != state.ViaEnrollment) ||
+		(!describe && request.Kind != "" && request.Kind != state.AttachKindPresent) {
 		return discard(reasonInvalid)
 	}
 	// Read now and not from the session's start: the credential is the one on
@@ -114,26 +118,57 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 	if err != nil {
 		return discard(reasonNoIdentity)
 	}
+	// The handoff is for the node a person was shown. It is not for whichever
+	// node this directory holds by the time a daemon reads it.
+	if identity.NodeID != request.NodeID {
+		return discard(reasonOtherIdentity)
+	}
 	// A handoff that waited past the enrolment's own lifetime is not presented.
 	if enroll.Unexpired(request.Enrollment, now) != nil {
 		return discard(reasonExpired)
 	}
-	if enroll.SameInstallation(identity, request.Enrollment) != nil {
+	switch err := enroll.SameInstallation(identity, request.Enrollment); {
+	case errors.Is(err, enroll.ErrUncheckedInstallation):
+		return discard(reasonUnchecked)
+	case err != nil:
 		return discard(reasonOtherInstallation)
 	}
 
-	attached, err := enroll.Spend(ctx, w.HTTP, w.BaseURL, w.Store, identity, request.Enrollment, request.Via, now)
-	if err == nil {
-		outcome.Result = state.AttachAttached
-		outcome.NodeID, outcome.NetworkID = identifier(attached.NodeID, request.Enrollment.Nonce), identifier(attached.NetworkID, request.Enrollment.Nonce)
-		return outcome
+	if describe {
+		described, err := enroll.Describe(ctx, w.HTTP, w.BaseURL, identity, request.Enrollment)
+		switch {
+		case err == nil:
+			outcome.Result = state.AttachDescribed
+			outcome.NetworkID = enroll.Plain(described.NetworkID, nonce)
+			outcome.NetworkName, outcome.NetworkSlug = described.NetworkName, described.NetworkSlug
+			return outcome
+		case errors.Is(err, enroll.ErrNoDescription):
+			outcome.Result, outcome.Reason = state.AttachUndescribed, reasonNoDescription
+			return outcome
+		}
+		return w.unsuccessful(outcome, err)
 	}
 
+	attached, err := enroll.Spend(ctx, w.HTTP, w.BaseURL, w.Store, identity, request.NodeID, request.Enrollment, request.Via, now)
+	if err == nil {
+		outcome.Result = state.AttachAttached
+		outcome.NodeID, outcome.NetworkID = enroll.Plain(attached.NodeID, nonce), enroll.Plain(attached.NetworkID, nonce)
+		return outcome
+	}
+	if errors.Is(err, enroll.ErrClaimNotRecorded) {
+		return discard(reasonState)
+	}
+	if errors.Is(err, enroll.ErrOtherIdentity) {
+		return discard(reasonOtherIdentity)
+	}
+	return w.unsuccessful(outcome, err)
+}
+
+// unsuccessful writes down a call to the control plane that did not succeed.
+func (w Watcher) unsuccessful(outcome state.AttachOutcome, err error) state.AttachOutcome {
 	var refused *enroll.AttachError
 	code, _ := exitcodes.Of(err)
 	switch {
-	case errors.Is(err, enroll.ErrClaimNotRecorded):
-		return discard(reasonState)
 	case errors.Is(err, enroll.ErrAttachAnswer):
 		outcome.Result, outcome.Reason = state.AttachFailed, reasonUnanswered
 	case errors.As(err, &refused) && refused.Definite():
@@ -149,14 +184,4 @@ func (w Watcher) present(ctx context.Context, request state.AttachRequest) state
 		outcome.Result, outcome.Reason = state.AttachFailed, reasonUnreachable
 	}
 	return outcome
-}
-
-// identifier passes a value that is shaped like an identifier and is not the
-// nonce, and nothing else: what the outcome carries is copied from a file, and
-// the outcome must never be a way for the nonce to reach a second file.
-func identifier(value, nonce string) string {
-	if value == nonce || !enroll.Identifier(value) {
-		return ""
-	}
-	return value
 }

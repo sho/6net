@@ -190,19 +190,25 @@ type AttachResult struct {
 // enrollment was minted by. The device keeps its key, its credential and every
 // address it has, and gains one in each network the enrollment grants.
 //
-// Calling it is the consent: nothing else in this package attaches. Stage
-// refuses a device that is joined, and Run only ever presents an enrollment
-// to a device that has no identity yet. An enrollment for a different 6net
-// installation, or one past its expiry, is refused without being presented.
+// Calling it is the consent, and nodeID is what is consented to: the node the
+// caller means to add, as Status reports it. The enrollment is used only while
+// the state directory still holds that node. Nothing else in this package
+// attaches. Stage refuses a device that is joined, and Run only ever presents
+// an enrollment to a device that has no identity yet. An enrollment for a
+// different 6net installation, one that does not name its gateway's
+// certificate and port, or one past its expiry, is refused without being
+// presented.
 //
 // When a daemon holds the state directory the enrollment is left for it in a
 // private file and its answer is waited for, for about a minute. When none
-// does, the node is brought up in userspace for the length of the call.
-func (c Client) Attach(ctx context.Context, e Enrollment) (AttachResult, error) {
-	return c.attach(ctx, e, attach.Default(c.Log))
+// does, the node is brought up in userspace for the length of the call. One
+// call at a time works on a state directory. A second is refused while the
+// first is waiting.
+func (c Client) Attach(ctx context.Context, nodeID string, e Enrollment) (AttachResult, error) {
+	return c.attach(ctx, nodeID, e, attach.Default(c.Log))
 }
 
-func (c Client) attach(ctx context.Context, e Enrollment, deps attach.Deps) (AttachResult, error) {
+func (c Client) attach(ctx context.Context, nodeID string, e Enrollment, deps attach.Deps) (AttachResult, error) {
 	// A product that embeds the client may hand over an enrollment with no
 	// origin, as an unattended install does: the node keeps its own.
 	if err := validateEnrollment(e, false); err != nil {
@@ -211,6 +217,7 @@ func (c Client) attach(ctx context.Context, e Enrollment, deps attach.Deps) (Att
 	result, err := attach.Run(ctx, attach.Options{
 		Product:    c.Product,
 		Dir:        c.store().Dir,
+		NodeID:     nodeID,
 		Enrollment: e,
 		Via:        state.ViaEnrollment,
 		Log:        c.Log,

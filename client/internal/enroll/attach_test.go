@@ -2,13 +2,21 @@ package enroll
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +26,34 @@ import (
 )
 
 const (
-	attachNonce      = "the-tenants-word"
-	attachCredential = "the-devices-own-credential"
+	attachNonce        = "the-tenants-word"
+	attachCredential   = "the-devices-own-credential"
+	attachEnrollmentID = "00000000-0000-4000-8000-0000000000e2"
 )
+
+// testCA is a trust root of its own for each n, made once.
+var testCAs = map[int]string{}
+
+func testCA(n int) string {
+	if text, ok := testCAs[n]; ok {
+		return text
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(int64(n)), Subject: pkix.Name{CommonName: "gateway root " + strconv.Itoa(n)},
+		NotBefore: attachNow.Add(-time.Hour), NotAfter: attachNow.Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	testCAs[n] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	return testCAs[n]
+}
 
 var attachNow = time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
@@ -28,17 +61,17 @@ func attachIdentity() state.Node {
 	return state.Node{
 		NodeID: "node-1", NodeCredential: attachCredential, LastRevision: state.NoRevision,
 		HeadURL: "https://head.example", Hostname: "box", Origin: "https://control.example",
-		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, CAPEM: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, CAPEM: testCA(1),
 	}
 }
 
 func attachEnrollment() state.Enrollment {
 	return state.Enrollment{
-		EnrollmentID: "enrollment-2", PreauthKey: "unused-key", Nonce: attachNonce,
+		EnrollmentID: attachEnrollmentID, PreauthKey: "unused-key", Nonce: attachNonce,
 		HeadURL: "https://head.example/", ExpiresAt: attachNow.Add(10 * time.Minute).Format(time.RFC3339),
 		// The gateway's address in the enrolment's own network, which is not
 		// the one the node reaches 6net through.
-		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: "\n" + strings.ReplaceAll(testCA(1), "\n", "\r\n"),
 	}
 }
 
@@ -50,7 +83,7 @@ func TestAttachPresentsTheNonceWithTheNodesCredential(t *testing.T) {
 		seen = r
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &body)
-		_ = json.NewEncoder(w).Encode(map[string]string{"node_id": "node-1", "network_id": "network-2"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"node_id": "node-1", "network_id": "00000000-0000-4000-8000-0000000000b2"})
 	}))
 	defer server.Close()
 
@@ -58,7 +91,7 @@ func TestAttachPresentsTheNonceWithTheNodesCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attached != (Attached{NodeID: "node-1", NetworkID: "network-2"}) {
+	if attached != (Attached{NodeID: "node-1", NetworkID: "00000000-0000-4000-8000-0000000000b2"}) {
 		t.Fatalf("attached = %+v", attached)
 	}
 	if seen.Method != http.MethodPost || seen.URL.Path != AttachPath {
@@ -70,7 +103,7 @@ func TestAttachPresentsTheNonceWithTheNodesCredential(t *testing.T) {
 	if seen.Header.Get("X-Node-Capver") == "" {
 		t.Fatal("the attach did not declare a capver")
 	}
-	if len(body) != 2 || body["enrollment_id"] != "enrollment-2" || body["nonce"] != attachNonce {
+	if len(body) != 2 || body["enrollment_id"] != attachEnrollmentID || body["nonce"] != attachNonce {
 		t.Fatalf("the attach sent fields %d, want the enrolment id and the nonce and nothing else", len(body))
 	}
 }
@@ -155,7 +188,7 @@ func TestAttachRefusals(t *testing.T) {
 
 	t.Run("an answer for another node", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, `{"node_id":"somebody-else","network_id":"network-2"}`)
+			_, _ = io.WriteString(w, `{"node_id":"somebody-else","network_id":"00000000-0000-4000-8000-0000000000b2"}`)
 		}))
 		defer server.Close()
 		if _, err := Attach(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment()); err == nil {
@@ -181,7 +214,7 @@ func TestSameInstallation(t *testing.T) {
 		"another head":   func(e *state.Enrollment) { e.HeadURL = "https://head.elsewhere.example" },
 		"another origin": func(e *state.Enrollment) { e.Origin = "https://control.elsewhere.example" },
 		"another gateway CA": func(e *state.Enrollment) {
-			e.GatewayCA = "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
+			e.GatewayCA = testCA(2)
 		},
 		"another gateway port":   func(e *state.Enrollment) { e.GatewayPort = 8443 },
 		"no head named":          func(e *state.Enrollment) { e.HeadURL = "" },
@@ -195,6 +228,41 @@ func TestSameInstallation(t *testing.T) {
 			}
 		})
 	}
+	// Neither side may leave the gateway out: an enrolment that names no
+	// certificate or port has not been shown to be for this 6net.
+	for name, change := range map[string]func(*state.Node, *state.Enrollment){
+		"the enrolment names no gateway CA":   func(_ *state.Node, e *state.Enrollment) { e.GatewayCA = "" },
+		"the enrolment names no gateway port": func(_ *state.Node, e *state.Enrollment) { e.GatewayPort = 0 },
+		"the node has no gateway CA":          func(n *state.Node, _ *state.Enrollment) { n.CAPEM = "" },
+		"the node has no gateway port":        func(n *state.Node, _ *state.Enrollment) { n.GatewayPort = 0 },
+		"a CA that is not a certificate": func(_ *state.Node, e *state.Enrollment) {
+			e.GatewayCA = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			identity, e := attachIdentity(), attachEnrollment()
+			change(&identity, &e)
+			if err := SameInstallation(identity, e); !errors.Is(err, ErrUncheckedInstallation) {
+				t.Fatalf("= %v, want %v", err, ErrUncheckedInstallation)
+			}
+		})
+	}
+	// The certificates are compared as sets: the same ones in another order
+	// match, and one more or one fewer does not.
+	t.Run("the same certificates in another order", func(t *testing.T) {
+		identity, e := attachIdentity(), attachEnrollment()
+		identity.CAPEM, e.GatewayCA = testCA(1)+testCA(2), testCA(2)+"\n\n"+testCA(1)
+		if err := SameInstallation(identity, e); err != nil {
+			t.Fatalf("= %v, want a match", err)
+		}
+	})
+	t.Run("one certificate more", func(t *testing.T) {
+		identity, e := attachIdentity(), attachEnrollment()
+		e.GatewayCA = testCA(1) + testCA(2)
+		if err := SameInstallation(identity, e); !errors.Is(err, ErrOtherInstallation) {
+			t.Fatalf("= %v, want %v", err, ErrOtherInstallation)
+		}
+	})
 	t.Run("a node with no head on record", func(t *testing.T) {
 		identity := attachIdentity()
 		identity.HeadURL = ""
@@ -226,17 +294,18 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 		}
 		return store
 	}
-	ok := `{"node_id":"node-1","network_id":"network-2"}`
+	ok := `{"node_id":"node-1","network_id":"00000000-0000-4000-8000-0000000000b2"}`
 
 	t.Run("attached: the claim and its network are on record", func(t *testing.T) {
 		server, _ := answer(200, ok)
 		store := started(t)
-		attached, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), attachEnrollment(), state.ViaEnrollment, attachNow)
-		if err != nil || attached.NetworkID != "network-2" {
+		attached, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow)
+		if err != nil || attached.NetworkID != "00000000-0000-4000-8000-0000000000b2" {
 			t.Fatalf("spend = %+v, %v", attached, err)
 		}
 		claims, err := store.LoadClaims("node-1")
-		if err != nil || len(claims) != 2 || claims[1].Via != state.ViaEnrollment || claims[1].NetworkID != "network-2" {
+		if err != nil || len(claims) != 2 || claims[1].Via != state.ViaEnrollment || claims[1].Uncertain ||
+			claims[1].NetworkID != "00000000-0000-4000-8000-0000000000b2" {
 			t.Fatalf("claims = %+v, %v", claims, err)
 		}
 		if store.OnlyLogin("node-1") {
@@ -247,7 +316,7 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 	t.Run("no answer: the claim stays, because it may have been made", func(t *testing.T) {
 		server, _ := answer(502, "")
 		store := started(t)
-		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), attachEnrollment(), state.ViaEnrollment, attachNow); err == nil {
+		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow); err == nil {
 			t.Fatal("spend succeeded on a 502")
 		}
 		if store.OnlyLogin("node-1") {
@@ -258,7 +327,7 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 	t.Run("refused: the claim is taken back", func(t *testing.T) {
 		server, _ := answer(403, `{"error":"refused"}`)
 		store := started(t)
-		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), attachEnrollment(), state.ViaEnrollment, attachNow); err == nil {
+		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow); err == nil {
 			t.Fatal("spend succeeded on a refusal")
 		}
 		if !store.OnlyLogin("node-1") {
@@ -269,20 +338,89 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 	t.Run("already claimed: the tenant does hold it, so the claim stays", func(t *testing.T) {
 		server, _ := answer(409, `{"error":"already_claimed"}`)
 		store := started(t)
-		_, _ = Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), attachEnrollment(), state.ViaEnrollment, attachNow)
+		_, _ = Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow)
 		if store.OnlyLogin("node-1") {
 			t.Fatal("a tenant that already holds the device was forgotten")
 		}
 	})
 
-	t.Run("an identity with no record stays without one", func(t *testing.T) {
+	// The first attempt attached and its answer was lost, or it was simply
+	// made before. Asking again is refused, for whatever reason: the tenant
+	// took the device back and gave it again by another enrolment, say. The
+	// refusal is about this attempt, and the claim on record is not its to
+	// take back.
+	t.Run("refused on a retry: a claim that was on record already stays", func(t *testing.T) {
+		store := started(t)
+		first, _ := answer(200, ok)
+		if _, err := Spend(t.Context(), first.Client(), first.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow); err != nil {
+			t.Fatal(err)
+		}
+		again, _ := answer(403, `{"error":"refused"}`)
+		if _, err := Spend(t.Context(), again.Client(), again.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow); err == nil {
+			t.Fatal("spend succeeded on a refusal")
+		}
+		if store.OnlyLogin("node-1") {
+			t.Fatal("a refused retry erased a claim an earlier attempt made")
+		}
+	})
+
+	t.Run("refused on a retry after no answer: the unconfirmed claim stays too", func(t *testing.T) {
+		store := started(t)
+		lost, _ := answer(502, "")
+		_, _ = Spend(t.Context(), lost.Client(), lost.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow)
+		again, _ := answer(403, `{"error":"refused"}`)
+		_, _ = Spend(t.Context(), again.Client(), again.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow)
+		claims, err := store.LoadClaims("node-1")
+		if err != nil || len(claims) != 2 || !claims[1].Uncertain {
+			t.Fatalf("claims = %+v, %v, want the unconfirmed claim still there", claims, err)
+		}
+	})
+
+	// The claim is on disk before the enrolment leaves this machine.
+	t.Run("the claim is written down before the enrolment is presented", func(t *testing.T) {
+		store := started(t)
+		var seen []state.Claim
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			seen, _ = store.LoadClaims("node-1")
+			_, _ = io.WriteString(w, ok)
+		}))
+		t.Cleanup(server.Close)
+		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaEnrollment, attachNow); err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 2 || seen[1].EnrollmentID != attachEnrollmentID || !seen[1].Uncertain {
+			t.Fatalf("on record when the control plane was asked = %+v, want the claim, unconfirmed", seen)
+		}
+	})
+
+	// Agreement to add one node is not agreement to add the node the
+	// directory holds by the time the enrolment is used.
+	for name, approved := range map[string]string{"another node was agreed to": "node-0", "no node was agreed to": ""} {
+		t.Run(name+": not presented, and not recorded", func(t *testing.T) {
+			server, calls := answer(200, ok)
+			store := started(t)
+			_, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), approved, attachEnrollment(), state.ViaEnrollment, attachNow)
+			if !errors.Is(err, ErrOtherIdentity) || *calls != 0 {
+				t.Fatalf("spend = %v after %d call(s), want %v and none", err, *calls, ErrOtherIdentity)
+			}
+			if !store.OnlyLogin("node-1") {
+				t.Fatal("an enrolment that was never presented was recorded as a claim")
+			}
+		})
+	}
+
+	t.Run("an identity with no record gets one that says its making is not known", func(t *testing.T) {
 		server, _ := answer(200, ok)
 		store := &state.Store{Dir: t.TempDir()}
-		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), attachEnrollment(), state.ViaLogin, attachNow); err != nil {
+		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaLogin, attachNow); err != nil {
 			t.Fatal(err)
 		}
 		if store.OnlyLogin("node-1") {
 			t.Fatal("a login added to an identity of unknown origin reads as its only holder")
+		}
+		claims, err := store.LoadClaims("node-1")
+		if err != nil || len(claims) != 2 || claims[0].Via != state.ViaUnknown || claims[1].Uncertain {
+			t.Fatalf("claims = %+v, %v, want an unknown origin and the login, confirmed", claims, err)
 		}
 	})
 
@@ -293,13 +431,14 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 		"expired":              {func(e *state.Enrollment) { e.ExpiresAt = attachNow.Add(-time.Second).Format(time.RFC3339) }, ErrAttachExpired},
 		"unreadable expiry":    {func(e *state.Enrollment) { e.ExpiresAt = "soon" }, ErrAttachExpired},
 		"another installation": {func(e *state.Enrollment) { e.HeadURL = "https://head.elsewhere.example" }, ErrOtherInstallation},
+		"no gateway named":     {func(e *state.Enrollment) { e.GatewayCA, e.GatewayPort = "", 0 }, ErrUncheckedInstallation},
 	} {
 		t.Run(name+": not presented, and not recorded", func(t *testing.T) {
 			server, calls := answer(200, ok)
 			store := started(t)
 			e := attachEnrollment()
 			tc.change(&e)
-			_, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), e, state.ViaEnrollment, attachNow)
+			_, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", e, state.ViaEnrollment, attachNow)
 			if !errors.Is(err, tc.want) || *calls != 0 {
 				t.Fatalf("spend = %v after %d call(s), want %v and none", err, *calls, tc.want)
 			}
@@ -309,23 +448,21 @@ func TestSpendKeepsTheClaimsRecord(t *testing.T) {
 		})
 	}
 
-	t.Run("a record that cannot be read already says the careful thing, so the attach goes on", func(t *testing.T) {
+	t.Run("a record that cannot be written: the enrolment is not presented", func(t *testing.T) {
 		server, calls := answer(200, ok)
 		store := &state.Store{Dir: t.TempDir()}
 		if err := os.Mkdir(filepath.Join(store.Dir, "claims.json"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), attachEnrollment(), state.ViaLogin, attachNow); err != nil || *calls != 1 {
-			t.Fatalf("spend = %v after %d call(s)", err, *calls)
-		}
-		if store.OnlyLogin("node-1") {
-			t.Fatal("an unreadable record reads as login alone")
+		_, err := Spend(t.Context(), server.Client(), server.URL, store, attachIdentity(), "node-1", attachEnrollment(), state.ViaLogin, attachNow)
+		if !errors.Is(err, ErrClaimNotRecorded) || *calls != 0 {
+			t.Fatalf("spend = %v after %d call(s), want %v and none", err, *calls, ErrClaimNotRecorded)
 		}
 	})
 
 	t.Run("how the claim is made must be said", func(t *testing.T) {
 		server, calls := answer(200, ok)
-		if _, err := Spend(context.Background(), server.Client(), server.URL, started(t), attachIdentity(), attachEnrollment(), "", attachNow); err == nil || *calls != 0 {
+		if _, err := Spend(context.Background(), server.Client(), server.URL, started(t), attachIdentity(), "node-1", attachEnrollment(), "", attachNow); err == nil || *calls != 0 {
 			t.Fatalf("spend = %v after %d call(s)", err, *calls)
 		}
 	})

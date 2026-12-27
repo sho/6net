@@ -53,9 +53,9 @@ control origin separately. Leave revokes this device across ALL organizations.
 
 A device that is on 6net already can belong to more than one organization or
 account at once. Login, or join with another organization's enrollment, adds
-it and asks first: it keeps its key and what it belongs to. Off a terminal,
-pass --yes to agree. Leave asks before removing such a device everywhere when
-a person runs it, and never when a script does.
+it and asks first, naming the organization: it keeps its key and what it
+belongs to. Off a terminal, pass --yes to agree. Leave asks before removing
+such a device everywhere, and off a terminal refuses without --yes.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
 Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
@@ -137,7 +137,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	case "install":
 		f.StringVar(&place, "place-binary", "", "install a root-owned copy at this absolute path")
 	case "leave":
-		f.BoolVar(&yes, "yes", false, "do not ask before removing a device that belongs to more than one organization")
+		f.BoolVar(&yes, "yes", false, "remove a device that belongs to more than one organization without asking")
 	case "uninstall", "version":
 	default:
 		return bad
@@ -280,16 +280,23 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 		return err
 	}
 
-	question := fmt.Sprintf(
-		"This machine is on 6net already, as device %s.\n"+
-			"Add it to the organization this enrollment is for? It keeps its key and everything it already belongs to.",
-		terminal.Text(node.NodeID),
-	)
-	if err := deps.consent(asked, stderr, yes, question); err != nil {
-		if errors.Is(err, errDeclined) {
-			return errors.New("this machine was not added, and the enrollment was not used")
+	// Nobody to ask and no --yes: said now, before the machine is brought up
+	// to ask 6net what the enrollment is for.
+	if !yes && (asked == nil || deps.IsTerminal == nil || !deps.IsTerminal(asked)) {
+		return fmt.Errorf("this machine is on 6net already, and adding it to another organization %w",
+			deps.consent(asked, stderr, false, ""))
+	}
+
+	// Asked once 6net itself has said what the enrollment is for, and before
+	// the enrollment is used. With --yes the same is said and not asked.
+	confirm := func(description attach.Description) error {
+		what := fmt.Sprintf("This machine is on 6net already, as device %s.\n%s\n%s",
+			terminal.Text(node.NodeID), describeEnrollment(description), attachGains)
+		if yes {
+			fmt.Fprintln(stderr, what)
+			return nil
 		}
-		return fmt.Errorf("this machine is on 6net already, and adding it to another organization %w", err)
+		return deps.consent(asked, stderr, false, what+"\nAdd this machine to it?")
 	}
 
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
@@ -297,14 +304,19 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 	result, err := deps.attach(ctx, attach.Options{
 		Product:    p,
 		Dir:        p.StateDir,
+		NodeID:     node.NodeID,
 		Enrollment: e,
 		Via:        state.ViaEnrollment,
+		Confirm:    confirm,
 		Log: func(format string, args ...any) {
 			if debug {
 				logger.Printf("overlay: "+strings.TrimSuffix(format, "\n"), args...)
 			}
 		},
 	})
+	if errors.Is(err, errDeclined) {
+		return errors.New("this machine was not added, and the enrollment was not used")
+	}
 	if err != nil {
 		return err
 	}
@@ -319,32 +331,91 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 	return nil
 }
 
-// confirmLeave asks before `6net leave` removes a device that more than one
+// attachGains is what an organization gets when a machine is added to it, said
+// before a person agrees.
+const attachGains = "Adding it gives this machine an address in that organization's network. The organization\n" +
+	"sees the machine there (its name, its address and when it is online), and its administrators\n" +
+	"decide which of its members can reach this machine and what this machine can reach in their\n" +
+	"network. They can remove it from their organization. The machine keeps its key and everything\n" +
+	"it already belongs to."
+
+// describeEnrollment says which organization an enrollment is for, in 6net's
+// own words where it gave them.
+func describeEnrollment(d attach.Description) string {
+	if !d.Known {
+		return "This 6net is too old to say which organization this enrollment is for, so that is not known here.\n" +
+			"Whoever gave you the enrollment is who would be given this machine."
+	}
+	name := d.NetworkName
+	if name == "" {
+		name = d.NetworkSlug
+	}
+	if name == "" {
+		return fmt.Sprintf("6net says this enrollment is for an organization it gives no name for (network %s).", terminal.Text(d.NetworkID))
+	}
+	if d.NetworkSlug != "" && d.NetworkSlug != name {
+		return fmt.Sprintf("6net says this enrollment is for the organization %q (%s, network %s).",
+			terminal.Text(name), terminal.Text(d.NetworkSlug), terminal.Text(d.NetworkID))
+	}
+	return fmt.Sprintf("6net says this enrollment is for the organization %q (network %s).", terminal.Text(name), terminal.Text(d.NetworkID))
+}
+
+// confirmLeave stands between `6net leave` and a device that more than one
 // organization or account may hold.
 //
-// Leave has always removed the device everywhere, and that does not change. A
-// device joined once has nothing here to ask about. Neither does anything that
-// is not a person at a terminal: a script that runs `6net leave` means it, and
-// one that could not answer would be an uninstall that hung. --yes is the same
-// answer given ahead of time.
+// Leave removes the device everywhere and deletes its key. A device that only
+// ever joined one thing has nothing here to ask about. One that may be held by
+// more is removed only on somebody's say-so: a person at a terminal is asked,
+// and anything else must pass --yes. A script that means to destroy a shared
+// identity says so. A device counts as shared when the record of who it was
+// added to names more than one, when the last config document it was given
+// names more than one organization, or when the record cannot be read or
+// holds a claim that was never confirmed.
 func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, deps accountDeps) error {
 	node, err := store.LoadNode()
 	if err != nil {
 		// Nothing exchanged, or nothing readable: leave says what it always has.
 		return nil
 	}
+	// What the daemon last wrote down of the config document. A device that
+	// has been revoked is nobody's any more, whatever an older snapshot said.
+	organizations := 0
+	if last, statusErr := store.LoadStatus(); statusErr == nil && last.State != state.StateRevoked {
+		organizations = len(last.Organizations)
+	}
 	claims, err := store.LoadClaims(node.NodeID)
-	if err == nil && len(claims) <= 1 {
-		return nil
+	unconfirmed := false
+	for _, claim := range claims {
+		unconfirmed = unconfirmed || claim.Uncertain
+	}
+	switch {
+	case errors.Is(err, state.ErrNoClaims):
+		// An identity from before the record existed. The last config document
+		// is all there is to go on, and one organization in it is a device
+		// that joined once.
+		if organizations <= 1 {
+			return nil
+		}
+	case err == nil:
+		if len(claims) <= 1 && organizations <= 1 && !unconfirmed {
+			return nil
+		}
 	}
 
 	var what string
-	if err != nil {
-		what = "This machine may belong to more than one organization or account: nothing here records who it was added to."
-	} else {
+	switch {
+	case errors.Is(err, state.ErrNoClaims):
+		what = fmt.Sprintf("This machine is in %d organizations, and nothing here records who it was added to.", organizations)
+	case err != nil:
+		what = "This machine may belong to more than one organization or account: the record of who it was added to cannot be read."
+	case len(claims) <= 1 && !unconfirmed:
+		what = fmt.Sprintf("This machine is in %d organizations.", organizations)
+	default:
 		holders := make([]string, 0, len(claims))
 		for _, claim := range claims {
 			switch {
+			case claim.Via == state.ViaUnknown:
+				holders = append(holders, "whatever it first joined, which was not recorded")
 			case claim.Via == state.ViaLogin:
 				holders = append(holders, "a 6net account (`6net login`)")
 			case claim.NetworkID != "":
@@ -354,6 +425,9 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 			}
 		}
 		what = fmt.Sprintf("This machine was added to 6net %d times: %s.", len(claims), strings.Join(holders, "; "))
+		if unconfirmed {
+			what += " One of these was never confirmed, and may or may not stand."
+		}
 	}
 	what += "\nLeave removes it from all of them and deletes its key. `6net logout` takes it out of a 6net account only."
 
@@ -361,8 +435,7 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 		return nil
 	}
 	if in == nil || deps.IsTerminal == nil || !deps.IsTerminal(in) {
-		fmt.Fprintln(stderr, what)
-		return nil
+		return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("%s\nNothing was removed: there is no terminal to ask on. Pass --yes to remove it everywhere", what))
 	}
 	if err := deps.consent(in, stderr, false, what+"\nRemove this machine from 6net everywhere?"); err != nil {
 		return errors.New("nothing was removed")
