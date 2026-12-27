@@ -175,6 +175,12 @@ that arrives late or twice changes nothing. A first expiry, for a device that
 has never had one confirmed, is sent to take effect only if the claim has
 none, so it cannot replace a renewal made since.
 
+One delivery is two calls at most. A call that got no answer is made again
+under the same idempotency key, so the control API knows it for the same
+call. A call that was answered with something else is not: the control API
+answers a key it has seen from its record of that call, so the next has a
+new key and is answered from the claim as it is by then.
+
 Each minute's pass tries every device that waits, oldest first, and one that
 is refused goes to the back: no answer stops the pass or keeps another device
 from its turn. A pass that leaves any unconfirmed after trying, or finds any

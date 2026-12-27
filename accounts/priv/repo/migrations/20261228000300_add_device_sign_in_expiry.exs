@@ -4,9 +4,10 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
 
   `sign_in_expires_at` is when. `sign_in_expiry_send` says the control API has
   not confirmed it yet: `set` for a device that had none there, `extend` for a
-  renewal.
+  renewal. `sign_in_expiry_call` counts the answers that did not confirm it,
+  and is part of the next call's idempotency key.
 
-  Both columns have a default, and that is the whole of it:
+  Each column has a default, and that is the whole of it:
 
     * Every device there is now is given the full period from this migration,
       and `set`, so the control API is told of each. PostgreSQL keeps a
@@ -41,6 +42,7 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
         default: fragment("((now() AT TIME ZONE 'UTC') + make_interval(days => #{days()}))")
 
       add :sign_in_expiry_send, :text, default: "set"
+      add :sign_in_expiry_call, :integer, null: false, default: 0
     end
 
     create constraint(:devices, :sign_in_expiry_send_is_known,
@@ -55,6 +57,7 @@ defmodule SixnetAccounts.Repo.Migrations.AddDeviceSignInExpiry do
     alter table(:devices) do
       remove :sign_in_expires_at
       remove :sign_in_expiry_send
+      remove :sign_in_expiry_call
     end
   end
 

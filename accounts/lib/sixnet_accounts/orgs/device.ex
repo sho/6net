@@ -15,8 +15,9 @@ defmodule SixnetAccounts.Orgs.Device do
   means, and ends no other. Both are nil on a row written before they were
   kept, until its organisation is next read.
 
-  `sign_in_expires_at` is when its sign-in lapses, and `sign_in_expiry_send`
-  that the control API has yet to be told (`SixnetAccounts.Cli.DeviceExpiry`).
+  `sign_in_expires_at` is when its sign-in lapses, `sign_in_expiry_send` that
+  the control API has yet to be told, and `sign_in_expiry_call` how many of
+  its answers have not confirmed it (`SixnetAccounts.Cli.DeviceExpiry`).
   """
 
   use SixnetAccounts.Schema
@@ -32,6 +33,7 @@ defmodule SixnetAccounts.Orgs.Device do
     field :removed_at, :utc_datetime_usec
     field :sign_in_expires_at, :utc_datetime_usec
     field :sign_in_expiry_send, Ecto.Enum, values: [:set, :extend]
+    field :sign_in_expiry_call, :integer, default: 0
 
     timestamps()
   end

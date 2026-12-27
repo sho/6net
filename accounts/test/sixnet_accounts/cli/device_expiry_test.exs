@@ -62,8 +62,8 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       {:ok, sent, 0} = DateTime.from_iso8601(sent)
       assert_in_delta from_now(sent), @period, 60
 
-      assert call.key =~
-               ~r/^sign-in:#{laptop.node_id}:extend:#{Regex.escape(DateTime.to_iso8601(sent))}:\d+$/
+      assert call.key ==
+               "sign-in:#{laptop.node_id}:extend:#{DateTime.to_iso8601(sent)}:0"
 
       assert %Device{sign_in_expires_at: ^sent, sign_in_expiry_send: nil} = row(laptop)
       refute DeviceExpiry.expired?(laptop.node_id)
@@ -84,13 +84,12 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       refute DeviceExpiry.expired?(laptop.node_id)
       assert [{_node, first}] = expiry_calls()
 
-      # The minute's worker sends the same time, under a key of its own: the
-      # control API would answer the first key from its record of that call.
+      # The minute's worker makes the same call again, under the same key: the
+      # control API may have taken the first, and knows this for the same one.
       ControlStub.answer_with(fn _call -> :ok end)
       assert DeviceExpiryWorker.perform(%Oban.Job{}) == :ok
       assert [{_node, again}] = expiry_calls()
-      assert again.body == first.body
-      assert again.key != first.key
+      assert {again.body, again.key} == {first.body, first.key}
       assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
 
       # And nothing once it is confirmed.
@@ -247,6 +246,33 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       end)
 
       state
+    end
+
+    # As the integration test's control plane does: the first answer to every
+    # key is lost on its way back, though the call was taken.
+    test "is reached though the first answer to every key is lost", %{ada: ada} do
+      at = in_days(10)
+      laptop = device!(ada, sign_in_expires_at: at, sign_in_expiry_send: :set)
+      {:ok, control} = Agent.start_link(fn -> %{held: nil, seen: MapSet.new()} end)
+
+      ControlStub.answer_with(fn %{key: key, body: body} ->
+        Agent.get_and_update(control, fn %{held: held, seen: seen} ->
+          {:ok, wanted, 0} = DateTime.from_iso8601(body["expires_at"])
+          held = held || wanted
+          answer = {200, %{id: "node", claim_expires_at: DateTime.to_iso8601(held)}}
+
+          {if(key in seen, do: answer, else: :no_answer),
+           %{held: held, seen: MapSet.put(seen, key)}}
+        end)
+      end)
+
+      {result, _log} = with_log(fn -> DeviceExpiry.deliver(laptop.node_id) end)
+      assert result == :unknown
+      assert DeviceExpiry.deliver(laptop.node_id) == :ok
+      assert [{_node, first}, {_same, again}] = expiry_calls()
+      assert {again.body, again.key} == {first.body, first.key}
+      assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+      assert Agent.get(control, & &1.held) == at
     end
 
     test "is two calls at most for one delivery, whatever the control API answers", %{ada: ada} do

@@ -60,9 +60,14 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
 
   One delivery makes two calls at most: the kind the row says, and the other
   kind once if the answer calls for it. What is not confirmed by then waits
-  for the next pass. Each call has an idempotency key of its own, since the
-  control API answers a key it has seen from its record of the claim as it
-  was then.
+  for the next pass.
+
+  The control API answers an idempotency key it has seen from its record of
+  that call, which is of the claim as it was then. So a call that got no
+  answer is made again under the same key, and is the same call. A call that
+  was answered, and not with what confirms it, has shown the claim to be
+  other than the call supposed: the row counts it (`sign_in_expiry_call`),
+  and the next call has a key the control API has not seen.
 
   ## When it cannot be sent
 
@@ -250,23 +255,22 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
     end)
   end
 
-  # Every call has a key of its own, made of what is being sent and of when
-  # the row was last written, which is at each login, each change of kind
-  # and each answer that did not confirm. The control API answers a key it
-  # has seen from its record of that call, which is of the claim as it was
-  # then: an old key would be told of a state that has since changed, for
-  # ever. The call needs no key to be safe to repeat. A renewal only moves an
-  # expiry later, and a first expiry is taken only where there is none.
+  # The key is made of what is being sent and of how many answers have not
+  # confirmed it. The control API answers a key it has seen from its record
+  # of that call: under an old key, a call made after the claim changed would
+  # be told of the claim as it was, for ever. A call that got no answer keeps
+  # its key, so the control API knows it for the same call. The call needs no
+  # key to be safe to repeat. A renewal only moves an expiry later, and a
+  # first expiry is taken only where there is none.
   defp send_once(%Device{node_id: node_id, sign_in_expires_at: expires_at} = device) do
     at = DateTime.to_iso8601(expires_at)
     first? = device.sign_in_expiry_send == :set
-    written = DateTime.to_unix(device.updated_at, :microsecond)
 
     call = %{
       method: :put,
       path: "/nodes/#{node_id}/claim-expiry",
       body: if(first?, do: %{"expires_at" => at, "if_none" => true}, else: %{"expires_at" => at}),
-      key: "sign-in:#{node_id}:#{device.sign_in_expiry_send}:#{at}:#{written}"
+      key: "sign-in:#{node_id}:#{device.sign_in_expiry_send}:#{at}:#{device.sign_in_expiry_call}"
     }
 
     case Client.call(call, timeout_ms: @read_ms) do
@@ -281,8 +285,11 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
         clear(device)
         :gone
 
-      other ->
-        not_taken(device, describe(other))
+      {:ok, %Answer{}} = answered ->
+        not_confirmed(device, describe(answered))
+
+      no_answer ->
+        not_taken(device, describe(no_answer))
     end
   end
 
@@ -294,7 +301,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
         change(device, :extend)
 
       {:lt, :extend} ->
-        not_taken(device, "the control API kept an earlier expiry")
+        not_confirmed(device, "the control API kept an earlier expiry")
 
       {later_or_same, _send} ->
         if later_or_same == :gt,
@@ -310,7 +317,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   defp confirmed(%Device{sign_in_expiry_send: :extend} = device, nil), do: change(device, :set)
 
   defp confirmed(%Device{} = device, _none_or_unreadable),
-    do: not_taken(device, "the control API answered no expiry")
+    do: not_confirmed(device, "the control API answered no expiry")
 
   defp held(text) when is_binary(text) do
     case DateTime.from_iso8601(text) do
@@ -341,10 +348,26 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   defp change(%Device{} = device, as) do
     now = DateTime.utc_now()
 
-    case Repo.update_all(same(device), set: [sign_in_expiry_send: as, updated_at: now]) do
-      {1, _rows} -> {:again, %{device | sign_in_expiry_send: as, updated_at: now}}
-      {0, _rows} -> :ok
+    case Repo.update_all(same(device),
+           set: [sign_in_expiry_send: as, updated_at: now],
+           inc: [sign_in_expiry_call: 1]
+         ) do
+      {1, _rows} ->
+        call = device.sign_in_expiry_call + 1
+        {:again, %{device | sign_in_expiry_send: as, sign_in_expiry_call: call, updated_at: now}}
+
+      {0, _rows} ->
+        :ok
     end
+  end
+
+  # Answered, and not with what confirms it. The next call is another one.
+  defp not_confirmed(%Device{node_id: node_id} = device, why) do
+    Repo.update_all(from(d in Device, where: d.node_id == ^node_id),
+      inc: [sign_in_expiry_call: 1]
+    )
+
+    not_taken(device, why)
   end
 
   # To the back of those waiting, so that it does not keep the others from
