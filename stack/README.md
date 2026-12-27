@@ -46,7 +46,7 @@ to another, and on the control plane's own view only where that is the point.
 |---|---|
 | a | Two devices in one organisation. Nothing is reachable. After a service is declared on one and a path to it opened from the other, that port answers and another port on the same device does not. Revoking the path closes it |
 | b | One device in two organisations. It holds an address in each and reaches a peer in each, from its address there. The control plane refuses a path between the two peers, and neither reaches the other |
-| c | A revoked device. Its daemon stops by itself with exit code 3, and started again it is refused and stops again. Then the `6net` command itself is joined and revoked, and stops the same way. What `6net status` says afterwards is checked: see [what it found](#what-it-found) |
+| c | A revoked device. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, and started again it is refused and stops again. Then the same with the `6net` command itself |
 | d | An organisation with an [access policy](../docs/policy.md). With no service and no path, the rule's port answers, another port does not, and the destination cannot open a connection back. The device's World is version 2 while the policy is there. Clearing the policy closes the port |
 | e | A pair forced through the relay. Both are started with `TS_DEBUG_ALWAYS_USE_DERP=1`, which stops the engine sending to a peer's own endpoint. The request is answered, and each reports its path to the other as the relay |
 | f | Organisations made one straight after another. A device joins each of the first two within seconds of being enrolled. Then organisations are made until the gateway says it is making one wait for its certificate: a device enrolled into that one waits for it, and joins without its daemon stopping. This scenario runs first |
@@ -146,15 +146,6 @@ and 29000, chosen where nothing is listening.
 
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
-
-**A revoked device can go on saying `live`.** A device learns it was revoked
-from the head, or from the control plane's config channel answering
-`403 unknown_peer`. Either stops the daemon with exit code 3. Only the first
-writes down that the device was revoked, so when the config channel is first,
-`6net status` still says `live` afterwards, where `client/README.md` says
-`revoked`. It happened in one run of about five. Scenario c does not fail on
-it: it prints a `SEEN` line at the end of the run when it happens, and fails
-on any other state.
 
 **A device refuses its config unless the control plane's `LOGIN_ORIGIN` is the
 origin it joined with.** `6net join --origin` stores the origin, the config
