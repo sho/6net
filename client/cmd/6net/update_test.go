@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/sho/6net/client/internal/selfupdate/sitetest"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/version"
+	"github.com/sho/6net/client/sixnet"
 )
 
 // live is a state directory as a running daemon leaves it, with the update
@@ -39,6 +42,38 @@ func live(t *testing.T, running string, advertised *state.UpdateStatus) {
 	old := version.Connector
 	version.Connector = running
 	t.Cleanup(func() { version.Connector = old })
+	if !hostStoodIn {
+		standIn(t, filepath.Join(t.TempDir(), "6net"))
+	}
+}
+
+// hostStoodIn says a test has put its own machine in place of this one. No
+// test may ask the real one: `6net update` replaces the binary it is run from,
+// and in a test that is the test.
+var hostStoodIn bool
+
+// standIn points `6net update` at a machine made of temporary directories:
+// this binary is at self, nothing else installed it, the account is root, and
+// no service is installed. It returns the host for a test to change.
+func standIn(t *testing.T, self string) *updateHost {
+	t.Helper()
+	old := host
+	host = updateHost{
+		self:      func() (string, error) { return self, nil },
+		marker:    filepath.Join(t.TempDir(), "installed-by"),
+		owner:     func(string) (string, error) { return "", nil },
+		euid:      func() int { return 0 },
+		trusted:   func(string) error { return nil },
+		installed: func(sixnet.ProductConfig) bool { return false },
+		runs:      func(sixnet.ProductConfig, string) error { return nil },
+		service: func(sixnet.ProductConfig, io.Writer) selfupdate.Service {
+			t.Fatal("a service was asked for on a machine with none installed")
+			return nil
+		},
+	}
+	hostStoodIn = true
+	t.Cleanup(func() { host, hostStoodIn = old, false })
+	return &host
 }
 
 // noKey is the build as it ships today: no release key compiled in.
@@ -245,12 +280,6 @@ func TestCheckWithAKeyBelievesOnlyASignedManifest(t *testing.T) {
 	out, code = cli(t, "update", "--check")
 	if code != 1 || !strings.Contains(out, "the manifest is not a signed release") || strings.Contains(out, "available") {
 		t.Fatalf("update --check exited %d:\n%s", code, out)
-	}
-
-	// Installing is not in this version, key or no key.
-	out, code = cli(t, "update")
-	if code != 1 || !strings.Contains(out, "cannot install one") {
-		t.Fatalf("update exited %d:\n%s", code, out)
 	}
 }
 

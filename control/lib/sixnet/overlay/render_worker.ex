@@ -441,12 +441,13 @@ defmodule Sixnet.Overlay.RenderWorker do
          gateway: %{
            address: Map.fetch!(gateway_addresses, home.organization_id),
            port: Map.fetch!(gateways, home.organization_id).port,
-           # The CA row rather than a configured PEM: S4 mints the root the
-           # gateway's leaf chains to, and `root_pem/0` mints it on first ask,
+           # The CA's rows rather than a configured PEM: S4 mints the root the
+           # gateway's leaf chains to, and `trust_pem/0` mints it on first ask,
            # so the first document ever written already carries the bytes a
            # node will pin. A `gateway_ca_pem` setting alongside it would be a
-           # second answer to what a node should trust.
-           ca_pem: CA.root_pem()
+           # second answer to what a node should trust. It is two certificates
+           # while one root is replacing another (`Sixnet.Overlay.CA`).
+           ca_pem: CA.trust_pem()
          }
        }}
     end

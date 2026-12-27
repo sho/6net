@@ -36,6 +36,8 @@ if config_env() != :test do
     new_networks_per_day: int.("NEW_NETWORKS_PER_DAY", 500),
     max_networks: int.("MAX_NETWORKS", 20_000)
 
+  config :sixnet_accounts, SixnetAccounts.Cli.DeviceExpiry, days: int.("DEVICE_SIGN_IN_DAYS", 180)
+
   config :sixnet_accounts, SixnetAccountsWeb.ClientAddress,
     trusted_proxies: text.("TRUSTED_PROXY", "")
 

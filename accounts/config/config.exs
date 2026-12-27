@@ -26,6 +26,7 @@ config :phoenix, :filter_parameters, [
   "secret",
   "device_code",
   "preauth_key",
+  "credential",
   "nonce",
   "code",
   "state",
@@ -52,6 +53,7 @@ config :sixnet_accounts, Oban,
     {Oban.Plugins.Cron,
      crontab: [
        {"* * * * *", SixnetAccounts.Control.SweepWorker},
+       {"* * * * *", SixnetAccounts.Cli.DeviceExpiryWorker},
        {"23 * * * *", SixnetAccounts.CleanupWorker}
      ]}
   ]

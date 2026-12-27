@@ -124,6 +124,13 @@ type Snapshot struct {
 	Services      []state.ServiceStatus `json:"services,omitempty"`
 	Egress        *state.EgressStatus   `json:"egress,omitempty"`
 
+	// SignInExpired is the organizations this device's sign-in has lapsed in:
+	// the ones the daemon's last document said so of, and the ones whose expiry
+	// in that document has passed on the clock Load was handed. The second is
+	// how a device in one organization learns it, because a lapse there ends
+	// its documents. `login` on the device brings each back as it was.
+	SignInExpired []state.ExpiredSignIn `json:"sign_in_expired,omitempty"`
+
 	// Update is what the control plane advertises this node should run, as the
 	// daemon last wrote it down, and nil where it advertised nothing. Render
 	// does not print it: what to do about an update depends on how the binary
@@ -247,6 +254,8 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.Organizations = last.Organizations
 	snapshot.Services = last.Services
 	snapshot.Egress = last.Egress
+	snapshot.SignInExpired = last.ExpiredSignIns(now)
+
 	// What the file says of an update is believed only as far as it is what
 	// it claims to be: the file is the daemon's account's to write, and an
 	// older daemon wrote down whatever the control plane sent.
@@ -368,6 +377,16 @@ the daemon has not written a status yet. On a server, start it:
 			section(&b, "peer paths", rows, "")
 		}
 		section(&b, "organizations", organizations(snapshot), "none granted")
+		if len(snapshot.SignInExpired) > 0 {
+			section(&b, "sign-in expired", signIns(snapshot), "")
+			fmt.Fprintf(&b, `
+this device is out of each organization above until its sign-in there is
+renewed. Nothing was removed, and it comes back to each as it was. Signing in
+on this device renews the organizations of the account that signs in:
+
+  %s login
+`, name)
+		}
 		section(&b, "services", services(snapshot), "none advertised")
 		section(&b, "egress", egress(snapshot), "no relay selected")
 
@@ -490,19 +509,60 @@ func peerPath(peer state.PeerPath) string {
 	}
 }
 
+// expiredOrgs is the organizations this device is out of for a lapsed sign-in.
+// What the last document said of one, its services and its relay, is not in
+// force while it is.
+func expiredOrgs(snapshot Snapshot) map[string]bool {
+	expired := map[string]bool{}
+	for _, lapsed := range snapshot.SignInExpired {
+		expired[lapsed.Org] = true
+	}
+	return expired
+}
+
 func organizations(snapshot Snapshot) [][]string {
+	expired := expiredOrgs(snapshot)
 	rows := make([][]string, 0, len(snapshot.Organizations))
 	for _, org := range snapshot.Organizations {
-		rows = append(rows, []string{org.Org, org.Address + "/80", org.Label})
+		row := []string{org.Org, org.Address + "/80", org.Label}
+		switch {
+		case expired[org.Org]:
+			row = append(row, "sign-in expired")
+		case !org.SignInExpiresAt.IsZero():
+			row = append(row, "signed in until "+instant(org.SignInExpiresAt))
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
 
+func signIns(snapshot Snapshot) [][]string {
+	rows := make([][]string, 0, len(snapshot.SignInExpired))
+	for _, lapsed := range snapshot.SignInExpired {
+		row := []string{lapsed.Org}
+		if !lapsed.Since.IsZero() {
+			row = append(row, "since "+instant(lapsed.Since))
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// instant is a time to the minute, in UTC so that it reads the same on every
+// machine a person compares.
+func instant(at time.Time) string { return at.UTC().Format("2006-01-02 15:04 UTC") }
+
 func services(snapshot Snapshot) [][]string {
+	expired := expiredOrgs(snapshot)
 	rows := make([][]string, 0, len(snapshot.Services))
 	for _, service := range snapshot.Services {
+		// Approved is what the last document said. Nobody reaches it now.
+		state := service.State
+		if expired[service.Org] {
+			state = "sign-in expired"
+		}
 		rows = append(rows, []string{
-			service.Kind, ":" + strconv.Itoa(service.Port), service.State, service.Org,
+			service.Kind, ":" + strconv.Itoa(service.Port), state, service.Org,
 		})
 	}
 	return rows
@@ -515,7 +575,11 @@ func egress(snapshot Snapshot) [][]string {
 	// JoinHostPort rather than a colon, so an IPv6 relay does not read as an
 	// address with one more group than it has.
 	via := net.JoinHostPort(snapshot.Egress.Via, strconv.Itoa(snapshot.Egress.Port))
-	return [][]string{{snapshot.Egress.Org, "via " + via}}
+	row := []string{snapshot.Egress.Org, "via " + via}
+	if expiredOrgs(snapshot)[snapshot.Egress.Org] {
+		row = append(row, "sign-in expired")
+	}
+	return [][]string{row}
 }
 
 // fieldWidth is the label column of the header lines. It is one wider than the

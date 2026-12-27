@@ -49,9 +49,9 @@ defmodule Sixnet.Overlay.InternalToken do
   and answers no OCSP, and `Sixnet.Overlay.CA` records nothing about a leaf
   it issues — deliberately, so that a renewal is one call with nothing to
   expire, but it means an issued leaf cannot be taken back. The only remedy is
-  to rotate the root, which is not implemented (`Sixnet.Overlay.CAKey`:
-  nothing writes `retired_at`) and which must also append an overlay change, so
-  that every node re-renders its config document and re-pins.
+  to replace the root that signed it, so that no node trusts that root any
+  more: `Sixnet.Overlay.CARotation`, and the emergency procedure in
+  `README.md`.
   """
 
   alias Sixnet.Overlay.IngressSignature

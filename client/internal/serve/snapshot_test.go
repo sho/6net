@@ -394,3 +394,43 @@ func TestANewDocumentKeepsSinceWhenNoHeartbeatWasTaken(t *testing.T) {
 		t.Fatalf("unheard_since = %v after a document, want %v", got, since)
 	}
 }
+
+// What the document says of the sign-in is written down for `status`, which is
+// the only thing that reads it.
+func TestRecordWritesDownTheSignInsExpiry(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	doc := applied()
+	doc.Grants[0].ExpiresAt = "2027-06-26T10:00:00.000000Z"
+	doc.Grants = append(doc.Grants, tsnode.ConfigGrant{Org: "plain", Address: "fd06:6e7:0:3::a", Label: "n1", ExpiresAt: "not a time"})
+	doc.Lapsed = []config.Lapsed{{Org: "widgets", OrgID: "o2", ExpiredAt: "2026-12-28T10:00:00Z"}}
+
+	if err := record(store, fromDocument(doc), tsnode.Report{}, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2027, 6, 26, 10, 0, 0, 0, time.UTC); !got.Organizations[0].SignInExpiresAt.Equal(want) {
+		t.Fatalf("SignInExpiresAt = %v, want %v", got.Organizations[0].SignInExpiresAt, want)
+	}
+	if !got.Organizations[1].SignInExpiresAt.IsZero() {
+		t.Fatalf("an unreadable expiry was kept: %v", got.Organizations[1].SignInExpiresAt)
+	}
+	want := []state.ExpiredSignIn{{Org: "widgets", Since: time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)}}
+	if len(got.SignInExpired) != 1 || got.SignInExpired[0].Org != want[0].Org || !got.SignInExpired[0].Since.Equal(want[0].Since) {
+		t.Fatalf("SignInExpired = %+v, want %+v", got.SignInExpired, want)
+	}
+
+	// A document with none writes neither key.
+	if err := record(store, fromDocument(applied()), tsnode.Report{}, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(store.Dir, "status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "sign_in") {
+		t.Fatalf("status.json names a sign-in nobody gave an expiry:\n%s", raw)
+	}
+}

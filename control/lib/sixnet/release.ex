@@ -4,6 +4,7 @@ defmodule Sixnet.Release do
   installed.
   """
   alias Sixnet.Import.Gentility
+  alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Repo
@@ -314,6 +315,552 @@ defmodule Sixnet.Release do
 
   defp regions([]), do: "no regions"
   defp regions(ids), do: "regions " <> Enum.join(ids, ", ")
+
+  @doc """
+  Says where the certificate authority's roots stand, and writes nothing: each
+  root with its state and the `sha256` it is named by; under each root nodes
+  are told to trust, the nodes that do not hold it and why; and under each
+  retired root, whether its retirement is finished, how many nodes were asked
+  and how many were not, and the nodes that still trust it, the ones of which
+  that is not known, and the ones accepted with `ca_accept/3`.
+
+      bin/sixnet eval 'Sixnet.Release.ca_status()'
+
+  A node holds a root when its client's last poll said the root is in the
+  pool it verifies the gateway with, said so of a document that carries the
+  root, and every document rendered for it since carries the root.
+  `README.md` has the
+  procedure this is read during.
+  """
+  def ca_status do
+    status = with_services(fn -> CARotation.status() end)
+
+    IO.puts(
+      Enum.join(
+        ["certificate authority roots, oldest first:"] ++
+          Enum.map(status.roots, &("  " <> ca_root(&1))) ++
+          ["active nodes that verify the gateway: #{status.nodes}"] ++
+          Enum.flat_map(status.live, &ca_held(&1, status.nodes)) ++
+          ca_retired(status.retired),
+        "\n"
+      )
+    )
+  end
+
+  @doc """
+  Mints a second root and has every node told to trust it beside the one that
+  issues. Nothing is signed with it until `ca_activate/2`.
+
+      bin/sixnet eval 'Sixnet.Release.ca_stage()'
+
+  The running service does the renders. Follow it with `ca_status/0`.
+  """
+  def ca_stage do
+    case with_services(fn -> CARotation.stage() end) do
+      {:ok, %{root: root, queued: queued}} ->
+        IO.puts("""
+        staged #{ca_name(root)}, sha256 #{root.fingerprint}
+        queued a render of #{queued} active nodes, so that each is told to trust it
+        Nothing is signed with it yet. Run ca_status to see which nodes hold it.
+        """)
+
+      {:error, :rotation_in_progress} ->
+        raise "Two roots are already live. Finish that rotation, or abandon it with " <>
+                "ca_retire, before staging another. Nothing was changed."
+
+      {:error, reason} ->
+        raise "No root was staged: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Moves issuance to the staged root named by its `sha256`, as `ca_status/0`
+  prints it. It refuses while any node does not hold that root, and names
+  them, and for fifteen minutes after the root was staged:
+
+      bin/sixnet eval 'Sixnet.Release.ca_activate("SHA256")'
+
+  `force: true` moves it anyway, and is the only option: anything else is
+  refused. Each node named then has to join again, unless its client takes the
+  root on before the gateway changes certificate:
+
+      bin/sixnet eval 'Sixnet.Release.ca_activate("SHA256", force: true)'
+
+  A gateway is given a certificate under the new root the next time it asks
+  for one. Restart each, so that it asks now.
+  """
+  def ca_activate(fingerprint, opts \\ []) do
+    ca_moved(with_services(fn -> CARotation.activate(ca_fingerprint(fingerprint), opts) end))
+  end
+
+  @doc """
+  Moves issuance back to the root it was moved from, named by its `sha256`:
+  the way out of `ca_activate/2`, for as long as neither root is retired.
+
+      bin/sixnet eval 'Sixnet.Release.ca_reverse("SHA256")'
+
+  It asks what `ca_activate/2` asks and takes the same one option. Restart
+  each gateway afterwards, as after `ca_activate/2`.
+  """
+  def ca_reverse(fingerprint, opts \\ []) do
+    ca_moved(with_services(fn -> CARotation.reverse(ca_fingerprint(fingerprint), opts) end))
+  end
+
+  defp ca_moved({:ok, moved}) do
+    IO.puts(
+      Enum.join(
+        [
+          "#{ca_name(moved.issuing)} now issues. #{ca_name(moved.superseded)} is still trusted.",
+          "Restart each gateway so that it asks for a certificate under it."
+        ] ++ ca_stranded(moved.stranded) ++ ca_unredeemed(moved.unredeemed_until),
+        "\n"
+      )
+    )
+  end
+
+  defp ca_moved({:error, {:not_converged, behind}}) do
+    IO.puts(Enum.map_join(behind, "\n", &ca_behind/1))
+
+    raise "#{length(behind)} active node(s) do not hold the root issuance would move to. " <>
+            "Nothing was changed. Wait for them, or pass force: true: each one whose client " <>
+            "has not taken the root on when the gateway changes certificate has to join again."
+  end
+
+  defp ca_moved({:error, {:staged_recently, until}}) do
+    raise "That root was staged less than fifteen minutes ago. A device that is joining " <>
+            "with material made before then holds only the other root. Nothing was changed. " <>
+            "Run this again after #{ca_time(until)}, or pass force: true."
+  end
+
+  defp ca_moved({:error, {:invalid_options, options}}) do
+    raise "The only option is force: true, and this was given #{inspect(options)}. " <>
+            "Nothing was changed."
+  end
+
+  defp ca_moved({:error, :unknown_root}) do
+    raise "No root has that sha256. Run ca_status and copy it from there. Nothing was changed."
+  end
+
+  defp ca_moved({:error, {:root_is, :issuing}}) do
+    raise "That root already issues. Nothing was changed."
+  end
+
+  defp ca_moved({:error, {:root_is, :retired}}) do
+    raise "That root is retired. Nothing was changed."
+  end
+
+  defp ca_moved({:error, {:root_is, :superseded}}) do
+    raise "That root has issued before. Moving back to it is ca_reverse. Nothing was changed."
+  end
+
+  defp ca_moved({:error, {:root_is, :staged}}) do
+    raise "That root has never issued. Moving to it is ca_activate. Nothing was changed."
+  end
+
+  defp ca_moved({:error, :expired}) do
+    raise "That root is past its expiry. Nothing was changed."
+  end
+
+  @doc """
+  Retires the root named by its `sha256`, erases its key, and has every node
+  told to stop trusting it:
+
+      bin/sixnet eval 'Sixnet.Release.ca_retire("SHA256")'
+
+  After `ca_activate/2` that is the root that used to issue, and this refuses
+  until the root that issues now has signed a certificate since. Check the
+  certificate each gateway is serving first, as `README.md` says: this cannot.
+  Before `ca_activate/2` it is the staged root, and this abandons the rotation.
+
+  It is not finished when this returns. Run `ca_status/0` until it says the
+  retirement is finished: every node has said it no longer trusts the root,
+  or has been removed, or has been accepted by name with `ca_accept/3`.
+  """
+  def ca_retire(fingerprint) do
+    case with_services(fn -> CARotation.retire(ca_fingerprint(fingerprint)) end) do
+      {:ok, %{root: root, queued: queued}} ->
+        IO.puts("""
+        retired #{ca_name(root)}, sha256 #{root.fingerprint}; its key is erased
+        queued a render of #{queued} active nodes, so that each stops being told to trust it
+        Run ca_status until it says the retirement is finished.
+        """)
+
+      {:error, :gateway_not_reissued} ->
+        raise "The root that issues has signed no certificate since issuance moved to it, so " <>
+                "the gateway is still serving one the other root signed. Restart the gateway, " <>
+                "check the certificate it serves, and run this again. Nothing was changed."
+
+      {:error, :unknown_root} ->
+        raise "No root has that sha256. Run ca_status and copy it from there. " <>
+                "Nothing was changed."
+
+      {:error, {:root_is, :issuing}} ->
+        raise "That root issues, and the root that issues cannot be retired. Nothing was changed."
+
+      {:error, {:root_is, :retired}} ->
+        raise "That root is already retired. Nothing was changed."
+    end
+  end
+
+  @doc """
+  Records that a node will not say whether it dropped a retired root, and why
+  it is safe to stop waiting for it. For a node `ca_status/0` lists under
+  "not known" and for no other: one that says what it trusts is counted on
+  what it says.
+
+      bin/sixnet eval 'Sixnet.Release.ca_accept("SHA256", "NODE-ID", "why")'
+
+  The reason is printed by `ca_status/0` from then on. Removing the node is
+  the other way to settle it.
+  """
+  def ca_accept(fingerprint, node_id, reason) when is_binary(node_id) and is_binary(reason) do
+    case with_services(fn -> CARotation.accept(ca_fingerprint(fingerprint), node_id, reason) end) do
+      {:ok, node} ->
+        IO.puts(
+          "accepted node #{node.node_id} (#{node.name || "unnamed"}) without its saying " <>
+            "whether it dropped that root: #{inspect(node.reason)}"
+        )
+
+      {:error, :unknown_root} ->
+        raise "No root has that sha256. Run ca_status and copy it from there. " <>
+                "Nothing was changed."
+
+      {:error, {:root_is, state}} ->
+        raise "That root is #{state}, not retired. Nothing was changed."
+
+      {:error, :unknown_node} ->
+        raise "No node with that id is asked about that root: it does not exist, was " <>
+                "removed, is a gateway, or joined after the root was retired. Copy the id " <>
+                "from ca_status. Nothing was changed."
+
+      {:error, {:node_is, :done}} ->
+        raise "That node says it does not trust that root. There is nothing to accept."
+
+      {:error, {:node_is, :trusting}} ->
+        raise "That node still trusts that root, or is still told to. It cannot be " <>
+                "accepted: it has to drop the root, or be removed. Nothing was changed."
+
+      {:error, :reason_required} ->
+        raise "Give the reason, in words. Nothing was changed."
+    end
+  end
+
+  def ca_accept(_fingerprint, _node_id, _reason) do
+    raise "ca_accept takes the root's sha256, the node's id and a reason, each in quotes. " <>
+            "Nothing was changed."
+  end
+
+  @doc """
+  Prints the certificate of the root named by its `sha256`, for checking what
+  a gateway serves against that root alone. A certificate is public.
+
+      bin/sixnet eval 'Sixnet.Release.ca_certificate("SHA256")' > root.pem
+  """
+  def ca_certificate(fingerprint) do
+    fingerprint = ca_fingerprint(fingerprint)
+    roots = with_services(fn -> Sixnet.Overlay.CA.roots() end)
+
+    case Enum.find(roots, &(&1.fingerprint == fingerprint)) do
+      nil -> raise "No root has that sha256. Run ca_status and copy it from there."
+      root -> IO.write(root.certificate_pem)
+    end
+  end
+
+  @doc """
+  Queues a render of every active node, for a node `ca_status/0` says has not
+  been rendered with the roots as they are now. Safe to run again.
+
+      bin/sixnet eval 'Sixnet.Release.ca_rerender()'
+  """
+  def ca_rerender do
+    {:ok, %{queued: queued}} = with_services(fn -> CARotation.rerender() end)
+
+    IO.puts("queued a render of #{queued} active nodes")
+  end
+
+  # A root is named by the sha256 of its certificate: sixty-four hex digits, as
+  # `ca_status` prints it, or as `openssl x509 -fingerprint -sha256` does, in
+  # capitals with colons. Anything else names nothing, and is refused here
+  # rather than looked up.
+  defp ca_fingerprint(fingerprint) when is_binary(fingerprint) do
+    digits = fingerprint |> String.replace(":", "") |> String.downcase()
+
+    if digits =~ ~r/\A[0-9a-f]{64}\z/ do
+      digits
+    else
+      raise "Name the root by its sha256, sixty-four hex digits, as ca_status prints it. " <>
+              "Nothing was changed."
+    end
+  end
+
+  defp ca_fingerprint(_other) do
+    raise "Name the root by its sha256, in quotes, as ca_status prints it. Nothing was changed."
+  end
+
+  defp ca_name(root), do: inspect(root.name)
+
+  defp ca_root(root) do
+    Enum.join(
+      [
+        String.pad_trailing(to_string(root.state), 10),
+        ca_name(root),
+        "sha256 #{root.fingerprint}",
+        "expires #{Date.to_iso8601(DateTime.to_date(root.not_after))}",
+        ca_signed(root)
+      ],
+      "  "
+    )
+  end
+
+  defp ca_signed(%{state: :retired, retired_at: at}), do: "retired #{ca_time(at)}"
+  defp ca_signed(%{last_issued_at: nil}), do: "has signed no certificate since this was recorded"
+  defp ca_signed(%{last_issued_at: at}), do: "last signed a certificate #{ca_time(at)}"
+
+  defp ca_time(%DateTime{} = at), do: at |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+
+  defp ca_held(%{root: root, behind: behind}, nodes) do
+    ["#{ca_name(root)} (#{root.state}): held by #{nodes - length(behind)} of #{nodes}"] ++
+      Enum.map(behind, &ca_behind/1) ++ ca_warning(root, behind)
+  end
+
+  defp ca_warning(_root, []), do: []
+
+  defp ca_warning(%{state: :issuing}, behind) do
+    [
+      "  These #{length(behind)} cannot be seen to trust the certificate the gateway serves. " <>
+        "One that is running and reaching the service is waiting on its next poll, or runs " <>
+        "a client that does not say what it trusts."
+    ]
+  end
+
+  defp ca_warning(_root, behind) do
+    [
+      "  Moving issuance to this root with force: true would strand these #{length(behind)}: " <>
+        "each has to join again unless its client takes the root on before the gateway " <>
+        "changes certificate."
+    ]
+  end
+
+  defp ca_retired(retired), do: Enum.flat_map(retired, &ca_retirement/1)
+
+  defp ca_retirement(%{root: root} = retirement) do
+    ["#{ca_name(root)} (retired): #{ca_finished(retirement)}", ca_counted(retirement)] ++
+      ca_not_asked(retirement) ++
+      ca_listed(
+        "still trusted by #{length(retirement.trusted_by)}:",
+        retirement.trusted_by,
+        &ca_trusting/1
+      ) ++
+      ca_listed(
+        "not known, #{length(retirement.unknown)}: each has to say so on its next poll " <>
+          "(a client that says what it trusts, and of which document), or be removed, or " <>
+          "be accepted by name with ca_accept:",
+        retirement.unknown,
+        &ca_unknown/1
+      ) ++
+      ca_listed(
+        "accepted without its word, #{length(retirement.accepted)}:",
+        retirement.accepted,
+        &ca_accepted/1
+      )
+  end
+
+  # The line a person reads first. "Every node" is said only of a fleet in
+  # which every node was asked.
+  defp ca_finished(%{asked: 0, not_asked: not_asked}) when not_asked > 0,
+    do: "finished. No node was asked."
+
+  defp ca_finished(%{trusted_by: [], unknown: []} = retirement) do
+    who = if retirement.not_asked == 0, do: "Every node", else: "Every node that was asked"
+
+    case length(retirement.accepted) do
+      0 -> "finished. #{who} says it no longer trusts it."
+      n -> "finished. #{who} says it no longer trusts it, but for #{n} accepted without its word."
+    end
+  end
+
+  defp ca_finished(%{trusted_by: [], unknown: unknown}) do
+    if Enum.all?(unknown, &(&1.reason == :not_kept)) do
+      "NOT finished, though no node is known to trust it: what #{length(unknown)} node(s) " <>
+        "last said can no longer be checked. Each said it does not trust the root, of a " <>
+        "document that is no longer kept (a superseded document is kept thirty days). A " <>
+        "retirement that had finished reads like this once a node has been away that long " <>
+        "and its document has changed; whether this one had finished is not recorded. " <>
+        "Each says again when it next polls."
+    else
+      "NOT finished"
+    end
+  end
+
+  defp ca_finished(_retirement), do: "NOT finished"
+
+  # These add up: the fleet is the asked and the not asked, and the asked are
+  # the four that follow.
+  defp ca_counted(retirement) do
+    "  of #{retirement.nodes} active nodes that verify the gateway: #{retirement.asked} " <>
+      "asked (#{retirement.done} no longer trust it, #{length(retirement.trusted_by)} still " <>
+      "trust it, #{length(retirement.unknown)} not known, #{length(retirement.accepted)} " <>
+      "accepted), #{retirement.not_asked} not asked"
+  end
+
+  defp ca_not_asked(%{not_asked: 0}), do: []
+
+  defp ca_not_asked(%{not_asked: not_asked, joined_by: joined_by}) do
+    [
+      "  not asked, #{not_asked}: each joined after #{ca_time(joined_by)}, when nothing a " <>
+        "device could join with still carried this root, and does not name it. A device " <>
+        "enrolled from a kept copy of the old roots names it, and is asked."
+    ]
+  end
+
+  defp ca_listed(_heading, [], _line), do: []
+  defp ca_listed(heading, nodes, line), do: ["  " <> heading] ++ Enum.map(nodes, line)
+
+  defp ca_unknown(node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}) #{ca_unsettled(node)}: its " <>
+      "client is #{node.version || "of a version it has not said"}; last heard " <>
+      ca_heard(node.last_seen_at)
+  end
+
+  defp ca_unsettled(%{reason: :not_reported}), do: "does not say what it trusts"
+
+  defp ca_unsettled(%{reason: :no_document_named}) do
+    "says it does not trust it, but not which document its roots are from, so it may " <>
+      "have been handed the root since (a client that has just started names no " <>
+      "document until its first poll is answered, and says which on its next; one from " <>
+      "before clients said which never does)"
+  end
+
+  defp ca_unsettled(%{reason: :handed_since, spoken_revision: revision}) do
+    "said it does not trust it when its roots were from revision #{revision}, and that " <>
+      "document or one rendered for it since carries the root"
+  end
+
+  defp ca_unsettled(%{reason: :not_kept, spoken_revision: revision}) do
+    "said it does not trust it when its roots were from revision #{revision}, and that " <>
+      "document or one since is no longer kept (a superseded document is kept thirty " <>
+      "days), so what it was handed since cannot be read"
+  end
+
+  defp ca_accepted(node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}): #{inspect(node.reason)}, recorded " <>
+      "#{ca_time(node.at)}; last heard #{ca_heard(node.last_seen_at)}"
+  end
+
+  defp ca_trusting(%{reason: :reports_it} = node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}) said it trusts it when it last " <>
+      "polled#{ca_refused(node)}; last heard #{ca_heard(node.last_seen_at)}"
+  end
+
+  defp ca_trusting(%{reason: :rendered_with_it} = node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}) is still told to trust it: its " <>
+      "newest document carries it#{ca_unrendered(node)}; last heard " <>
+      ca_heard(node.last_seen_at)
+  end
+
+  # Why a node that names the root is not going to say anything else yet.
+  defp ca_refused(%{render: :closed, lapsed: true}) do
+    ", and a tenant's claim on it has lapsed since: it is refused when it polls, and " <>
+      "is not rendered, until the claim is renewed"
+  end
+
+  defp ca_refused(_node), do: ""
+
+  # Why a node's newest document is not the one it would be rendered now.
+  defp ca_unrendered(%{render: :closed, lapsed: true}) do
+    ", and it is not being rendered because a tenant's claim on it has lapsed: it keeps " <>
+      "that document and is refused when it polls, until the claim is renewed"
+  end
+
+  defp ca_unrendered(%{render: render}) when render in [:closed, :awaiting_gateway, :ungranted],
+    do: ", and it is not being rendered (#{render}), so it keeps that document"
+
+  defp ca_unrendered(_node), do: " (run ca_rerender)"
+
+  defp ca_stranded([]), do: []
+
+  defp ca_stranded(stranded) do
+    ["Forced past #{length(stranded)} node(s) that do not hold it:"] ++
+      Enum.map(stranded, &ca_behind/1)
+  end
+
+  defp ca_unredeemed(nil), do: []
+
+  defp ca_unredeemed(%DateTime{} = until) do
+    [
+      "A device joining with material made before this root was staged holds only the " <>
+        "other root, and its join fails once the gateway changes certificate. The last " <>
+        "such material expires at #{ca_time(until)}."
+    ]
+  end
+
+  defp ca_behind(node) do
+    "  node #{node.node_id} (#{node.name || "unnamed"}) does not hold it: " <>
+      ca_reason(node) <> "; last heard #{ca_heard(node.last_seen_at)}"
+  end
+
+  defp ca_heard(nil), do: "never"
+  defp ca_heard(%DateTime{} = at), do: ca_time(at)
+
+  defp ca_reason(%{reason: :no_document, render: :ungranted}),
+    do: "it has no document, because it has no place in any network"
+
+  defp ca_reason(%{reason: :no_document, render: :awaiting_gateway}),
+    do: "it has no document, because a network of its has no gateway"
+
+  defp ca_reason(%{reason: :no_document}), do: "it has no document"
+
+  defp ca_reason(%{
+         reason: :not_rendered,
+         render: :closed,
+         lapsed: true,
+         rendered_revision: revision
+       }) do
+    "its newest document, revision #{revision}, does not carry it, and it is not being " <>
+      "rendered because a tenant's claim on it has lapsed: it keeps that document and is " <>
+      "refused when it polls, until the claim is renewed"
+  end
+
+  defp ca_reason(%{reason: :not_rendered, render: render, rendered_revision: revision})
+       when render in [:closed, :awaiting_gateway, :ungranted] do
+    "its newest document, revision #{revision}, does not carry it, and it is not being " <>
+      "rendered (#{render}), so it keeps that document"
+  end
+
+  defp ca_reason(%{reason: :not_rendered, rendered_revision: revision}) do
+    "its newest document, revision #{revision}, does not carry it; a render is queued, " <>
+      "or failed (run ca_rerender)"
+  end
+
+  defp ca_reason(%{reason: :not_reported, version: version}) do
+    "it has not said what it trusts: its client (#{version || "version unknown"}) is " <>
+      "from before clients said, or has not polled"
+  end
+
+  defp ca_reason(%{reason: :not_installed, reported: reported, rendered_revision: revision}) do
+    "it says it trusts #{ca_short(reported)}, and revision #{revision} carries this root"
+  end
+
+  defp ca_reason(%{reason: :not_confirmed, spoken_revision: nil}) do
+    "it names this root, but not which document its roots are from, so whether it kept " <>
+      "the root through what it was handed since is not known (a client that has just " <>
+      "started names no document until its first poll is answered, and says which on " <>
+      "its next; one from before clients said which never does)"
+  end
+
+  defp ca_reason(%{reason: :not_confirmed, spoken_revision: spoken}) do
+    "it names this root, but says its roots are from revision #{spoken}, and that " <>
+      "document or one rendered for it since does not carry it"
+  end
+
+  defp ca_reason(%{reason: :not_kept, spoken_revision: spoken}) do
+    "it names this root, and says its roots are from revision #{spoken}, but that " <>
+      "document or one since is no longer kept (a superseded document is kept thirty " <>
+      "days), so whether it kept the root cannot be read; it says again on its next poll"
+  end
+
+  defp ca_short(fingerprints),
+    do: Enum.map_join(fingerprints, " and ", &("sha256 " <> binary_part(&1, 0, 8) <> "…"))
 
   # What the network's writers need and no more: nothing listens, and jobs are
   # only queued, for the running service to do. On a service that is already

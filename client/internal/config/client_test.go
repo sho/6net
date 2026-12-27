@@ -353,6 +353,7 @@ func TestPullOnlyNodeRevokedIsErrNodeRevoked(t *testing.T) {
 		{401, "node_revoked", true},
 		{401, "bad_credential", false},
 		{401, "organization_closed", false},
+		{401, "claim_expired", false},
 		{403, "unknown_peer", false},
 		{403, "node_revoked", false},
 		{502, "node_revoked", false},
@@ -629,5 +630,31 @@ func TestOriginMismatchDoesNotAcknowledgeRevision(t *testing.T) {
 	saved, _ := s.LoadNode()
 	if saved.LastRevision != state.NoRevision || saved.GatewayAddr != "" {
 		t.Fatal("refused revision persisted")
+	}
+}
+
+// A lapsed sign-in is the source organization's, and ends when somebody signs
+// in on the device again: the daemon keeps running and keeps asking.
+func TestALapsedClaimIsRetryableAndNamed(t *testing.T) {
+	c := client(t, store(t), func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, 401, map[string]string{"error": "claim_expired"})
+	})
+	_, err := c.Pull(context.Background())
+	if !ClaimExpired(err) {
+		t.Fatalf("Pull = %v, want a claim_expired refusal", err)
+	}
+	if _, fatal := exitcodes.Of(err); fatal {
+		t.Fatalf("Pull = %v, which would end the daemon", err)
+	}
+	if OrganizationClosed(err) || UnknownPeer(err) {
+		t.Fatalf("Pull = %v, read as another refusal", err)
+	}
+
+	// Only this word at this status.
+	other := client(t, store(t), func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, 403, map[string]string{"error": "claim_expired"})
+	})
+	if _, err := other.Pull(context.Background()); ClaimExpired(err) {
+		t.Fatalf("a 403 read as a lapsed claim: %v", err)
 	}
 }
