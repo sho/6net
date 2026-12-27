@@ -268,6 +268,11 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 		if revoked.raised() {
 			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, ErrNodeRevoked)
 		}
+		// The library ends Up itself when the netmap it came up on gives the
+		// node no address, before AdoptAddresses could say so.
+		if err.Error() == upWithNoAddress {
+			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, ErrNoAddress)
+		}
 
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
@@ -384,7 +389,15 @@ func needsLogin(notify ipn.Notify) bool {
 // ErrNoAddress is a netmap that gives this node no overlay address: it is in
 // no organization. The head says nothing of why. A caller that knows, from the
 // last document, says it.
+//
+// Up returns it in userspace mode, where the library refuses to come up on
+// such a netmap, and AdoptAddresses wherever the node came up all the same.
 var ErrNoAddress = errors.New("the netmap gave this node no overlay address")
+
+// upWithNoAddress is the whole of what tsnet.Up returns then. The library has
+// no error value for it, so it is known by its words (tsnet/tsnet.go), and a
+// pin that rewords them fails the join in serve's tests against a real head.
+const upWithNoAddress = "tsnet.Up: running, but no ip"
 
 // AdoptAddresses records this node's netmap addresses as its grants, and
 // returns them.

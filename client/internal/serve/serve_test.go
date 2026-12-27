@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 // A server that has already enrolled comes back on the identity it wrote down,
@@ -291,6 +293,47 @@ func TestRunSaysASignInLapsedWhenTheHeadGivesItNoAddress(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The same through the library, against a head that holds the node and gives
+// it no address: the join itself fails there, before any address is asked for,
+// and the start still says whose sign-in lapsed.
+func TestRunSaysASignInLapsedOnARealJoinTheHeadGivesNoAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, filepath.Join(dir, state.TSNetDir))
+	head.NoAddress()
+
+	store := &state.Store{Dir: dir}
+	if err := store.SaveNode(state.Node{
+		NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision,
+		HeadURL: head.URL, Hostname: "device",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := store.SaveStatus(state.Status{
+		WrittenAt: past, Revision: 7,
+		Organizations: []state.OrgStatus{{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: past}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Run(ctx, Options{StateDir: dir}, Default(nil))
+
+	if !errors.Is(err, tsnode.ErrNoAddress) {
+		t.Fatalf("Run = %v, want ErrNoAddress", err)
+	}
+	if code, fatal := exitcodes.Of(err); fatal {
+		t.Fatalf("Run = %v is fatal with %d, want it retryable", err, code)
+	}
+	for _, want := range []string{"sign-in to acme has expired", "login` on it to sign in again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Run = %q, want it to say %q", err, want)
+		}
 	}
 }
 
