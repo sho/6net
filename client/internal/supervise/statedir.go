@@ -125,7 +125,7 @@ func launchdStateDir(plist string) (string, error) {
 }
 
 // systemdStateDir reads a unit RenderSystemd wrote: the words of ExecStart,
-// each undone as quoteArg did it.
+// each undone as quoteCommand did it.
 func systemdStateDir(unit string) (string, error) {
 	const directive = "ExecStart="
 	command, found := "", false
@@ -151,26 +151,17 @@ func systemdStateDir(unit string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, err := stateDirOf(words)
-	if err != nil {
-		return "", err
-	}
-	// systemd puts an environment variable's value where it finds `$NAME` or
-	// `${NAME}`, quoted or not, and quoteArg writes a `$` as it is. So the
-	// directory systemd starts the daemon on is then not the one written
-	// here, and is not known.
-	if strings.Contains(dir, "$") {
-		return "", errors.New("its --state-dir has a `$` in it, which systemd reads as a variable")
-	}
-	return dir, nil
+	return stateDirOf(words)
 }
 
-// unquoteArgs is the inverse of quoteArgs over one directive's value: the
+// unquoteArgs is the inverse of quoteCommand over one directive's value: the
 // words up to the first newline that is not inside a quoted word, each as it
-// was before quoteArg. A word is taken only if quoteArg writes it back exactly
-// as it stands, so anything quoteArg could not have written is refused: an
-// escape other than `\\` and `\"`, a `%` that is not doubled, quotes around a
-// word that needs none, or a word that needed them and has none.
+// was before it was quoted. A word is taken only if quoteCommand writes it
+// back exactly as it stands, so anything it could not have written is
+// refused: an escape other than `\\` and `\"`, a `%` that is not doubled,
+// quotes around a word that needs none, or a word that needed them and has
+// none. So is an argument with a `$` that is not doubled, which is how a
+// client before this one wrote it, and which systemd may read as a variable.
 func unquoteArgs(value string) ([]string, error) {
 	var words []string
 	for i := 0; i < len(value) && value[i] != '\n'; {
@@ -207,8 +198,16 @@ func unquoteArgs(value string) ([]string, error) {
 			return nil, errors.New("its ExecStart has a word that runs into the next")
 		}
 		raw := value[start:i]
-		plain, ok := undoublePercent(word.String())
-		if !ok || quoteArg(plain) != raw {
+		plain, ok := undouble(word.String(), '%')
+		quote := quoteWord
+		if ok && len(words) > 0 {
+			// An argument, not the program.
+			if plain, ok = undouble(plain, '$'); !ok {
+				return nil, errors.New("its ExecStart has a `$` that is not written `$$`, which systemd may read as a variable")
+			}
+			quote = quoteArg
+		}
+		if !ok || quote(plain) != raw {
 			return nil, errors.New("its ExecStart has a word that is not quoted as this program quotes one")
 		}
 		words = append(words, plain)
@@ -216,13 +215,20 @@ func unquoteArgs(value string) ([]string, error) {
 	return words, nil
 }
 
-// undoublePercent undoes the doubling of `%` that keeps systemd from reading
-// a specifier. One that stands alone was not written by quoteArg.
-func undoublePercent(s string) (string, bool) {
-	if strings.Contains(strings.ReplaceAll(s, "%%", ""), "%") {
-		return "", false
+// undouble undoes the doubling of c, `%` or `$`, that keeps systemd from
+// reading a specifier or a variable. One that stands alone was not written
+// that way.
+func undouble(s string, c byte) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == c {
+			if i++; i >= len(s) || s[i] != c {
+				return "", false
+			}
+		}
+		out.WriteByte(s[i])
 	}
-	return strings.ReplaceAll(s, "%%", "%"), true
+	return out.String(), true
 }
 
 // RunsStateDir reports whether the unit that is installed starts the daemon

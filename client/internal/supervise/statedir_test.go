@@ -62,22 +62,37 @@ func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 		"/--state-dir",
 		"/var/lib/</string><string>/6net",
 	}
-	// launchd expands nothing in a program argument. systemd reads `$` as a
-	// variable, which is its own case below.
-	onlyLaunchd := []string{"/var/lib/$HOME/6net", "/var/lib/${x}/6net", "/var/lib/cost$/6net"}
+	// systemd reads `${NAME}` in an argument as a variable and `$$` as one
+	// `$`, so the renderer doubles each; launchd reads neither.
+	dirs = append(dirs,
+		"/var/lib/$HOME/6net",
+		"/var/lib/${x}/6net",
+		"/var/lib/${x} y/6net",
+		"/var/lib/cost$/6net",
+		"/var/lib/cost$",
+		"/var/lib/a$$b/6net",
+		"/var/lib/$$",
+		"/var/lib/$$$/${$}/6net",
+		"/var/lib/$%$%/%$%$/6net",
+		`/var/lib/"$x"\$y/6net`,
+	)
+	// The program is a word of its own kind: systemd reads no variable in it.
+	binaries := []string{"/opt/6 net/bin/6net", "/opt/a$b/${c}/$$/100%/6net"}
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, iface := range []bool{true, false} {
-			for _, dir := range append(dirs[:len(dirs):len(dirs)], map[string][]string{"darwin": onlyLaunchd}[goos]...) {
-				o := Options{GOOS: goos, Root: t.TempDir(), StateDir: dir, Interface: iface, BinaryPath: "/opt/6 net/bin/6net"}
-				installUnit(t, o)
-				got, err := UnitStateDir(o)
-				if err != nil || got != dir {
-					t.Errorf("%s, interface %t: a unit rendered for %q read back as %q, %v", goos, iface, dir, got, err)
-				}
-				// The directory asked about plays no part in what is read.
-				o.StateDir = "/somewhere/else"
-				if got, err := UnitStateDir(o); err != nil || got != dir {
-					t.Errorf("%s: asked about another directory, %q read back as %q, %v", goos, dir, got, err)
+			for _, binary := range binaries {
+				for _, dir := range dirs {
+					o := Options{GOOS: goos, Root: t.TempDir(), StateDir: dir, Interface: iface, BinaryPath: binary}
+					installUnit(t, o)
+					got, err := UnitStateDir(o)
+					if err != nil || got != dir {
+						t.Errorf("%s, interface %t, binary %q: a unit rendered for %q read back as %q, %v", goos, iface, binary, dir, got, err)
+					}
+					// The directory asked about plays no part in what is read.
+					o.StateDir = "/somewhere/else"
+					if got, err := UnitStateDir(o); err != nil || got != dir {
+						t.Errorf("%s: asked about another directory, %q read back as %q, %v", goos, dir, got, err)
+					}
 				}
 			}
 		}
@@ -157,17 +172,45 @@ func TestUnitStateDirRefusesAUnitItDidNotWrite(t *testing.T) {
 	}
 }
 
-// A unit of our own that systemd will not run as written: the directory it
-// starts the daemon on is whatever the variable holds.
-func TestUnitStateDirRefusesADirectorySystemdWouldExpand(t *testing.T) {
-	for _, dir := range []string{"/var/lib/$HOME/6net", "/var/lib/${x} y/6net", "/var/lib/cost$"} {
-		o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: dir, Interface: true, BinaryPath: "/usr/bin/6net"}
-		path := installUnit(t, o)
-		if got, err := UnitStateDir(o); err == nil || !strings.Contains(err.Error(), path) {
-			t.Errorf("a systemd unit rendered for %q read back as %q, %v", dir, got, err)
+// A client before this one wrote a `$` in the directory as it stood. systemd
+// may start the daemon somewhere else from such a unit, so where it runs is
+// not read from it.
+func TestUnitStateDirRefusesADollarAnOlderClientWrote(t *testing.T) {
+	unitWith := func(command string) (Options, string) {
+		o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: "/var/lib/6net"}
+		p, err := platformFor(o.withDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		putUnit(t, p.unitPath, "[Service]\nExecStart="+command+"\n")
+		return o, p.unitPath
+	}
+	for _, command := range []string{
+		"/b serve --state-dir /var/lib/$HOME/6net --interface",
+		"/b serve --state-dir /var/lib/${x}/6net --interface",
+		"/b serve --state-dir \"/var/lib/${x} y/6net\" --interface",
+		"/b serve --state-dir /var/lib/cost$ --interface",
+		"/b serve --state-dir /var/lib/a$$$b --interface",
+		"/b serve --state-dir $STATE_DIRECTORY --interface",
+	} {
+		o, path := unitWith(command)
+		got, err := UnitStateDir(o)
+		if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "`$$`") {
+			t.Errorf("ExecStart=%s read back as %q, %v", command, got, err)
 		}
 		if got, err := RunsStateDir(o); got || err == nil {
-			t.Errorf("a systemd unit rendered for %q: asked about that directory, %t, %v", dir, got, err)
+			t.Errorf("ExecStart=%s: asked whether it runs a directory, %t, %v", command, got, err)
+		}
+	}
+	// The program is not an argument: a `$` in it stands as it is, and two
+	// are two.
+	for _, command := range []string{
+		"/opt/a$b/6net serve --state-dir /var/lib/6net --interface",
+		"/opt/a$$b/${c}/6net serve --state-dir /var/lib/6net --interface",
+	} {
+		o, _ := unitWith(command)
+		if got, err := UnitStateDir(o); err != nil || got != "/var/lib/6net" {
+			t.Errorf("ExecStart=%s read back as %q, %v", command, got, err)
 		}
 	}
 }

@@ -610,13 +610,20 @@ The service's directory is read back from its unit: the `--state-dir` in
 `ExecStart` of `/etc/systemd/system/6net-connector.service` on Linux, and in
 `ProgramArguments` of `/Library/LaunchDaemons/io.6net.connector.plist` on
 macOS. The unit is read as the exact inverse of how `6net install` writes it,
-so a directory with spaces, quotes, backslashes or a `%` in it reads back as
-the one it was installed with. A unit that does not read back that way, one
-edited by hand or written by something else, is a refusal: the command names
-the file, says what in it could not be read, and removes nothing. So is a
-systemd unit whose directory has a `$` in it, since systemd would put a
-variable's value there and the directory the daemon runs on is not the one
-written.
+so a directory with spaces, quotes, backslashes, a `%` or a `$` in it reads
+back as the one it was installed with. A unit that does not read back that
+way, one edited by hand or written by something else, is a refusal: the
+command names the file, says what in it could not be read, and removes
+nothing.
+
+`6net install` writes a `$` in the state directory as `$$` in `ExecStart`,
+which is how systemd is told that it is not a variable: left as it stood,
+systemd would put a variable's value where the directory has `${NAME}` and
+make one `$` of two, and start the daemon on some other directory. A unit a
+client before this one wrote, with the `$` as it stood, is a refusal too. Its
+directory is not known from the unit; remove such a unit by hand (`systemctl
+disable --now 6net-connector`, then delete the file) and run `6net install`
+again.
 
 The two directories are then compared as places, not as spellings. A path
 that reaches the service's directory through a symbolic link, a `..`, or a

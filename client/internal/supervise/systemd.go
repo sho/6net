@@ -69,9 +69,9 @@ func RenderSystemd(u Unit) (string, error) {
 	b.WriteString("\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
-	b.WriteString("ExecStart=" + strings.Join(quoteArgs(u.args()), " ") + "\n")
+	b.WriteString("ExecStart=" + strings.Join(quoteCommand(u.args()), " ") + "\n")
 	if u.Interface {
-		b.WriteString("ExecStopPost=" + strings.Join(quoteArgs([]string{u.BinaryPath, "cleanup", "--interface"}), " ") + "\n")
+		b.WriteString("ExecStopPost=" + strings.Join(quoteCommand([]string{u.BinaryPath, "cleanup", "--interface"}), " ") + "\n")
 	}
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartPreventExitStatus=" + strings.Join(codes(refusals), " ") + "\n")
@@ -85,7 +85,7 @@ func RenderSystemd(u Unit) (string, error) {
 		b.WriteString("ProtectSystem=true\n")
 	} else {
 		b.WriteString("ProtectSystem=strict\n")
-		b.WriteString("ReadWritePaths=" + quoteArg(u.StateDir) + " " + quoteArg(u.LogDir) + "\n")
+		b.WriteString("ReadWritePaths=" + quoteWord(u.StateDir) + " " + quoteWord(u.LogDir) + "\n")
 	}
 	b.WriteString("\n")
 	b.WriteString("[Install]\n")
@@ -93,7 +93,7 @@ func RenderSystemd(u Unit) (string, error) {
 	return b.String(), nil
 }
 
-// quoteArg renders s as one word of a systemd directive.
+// quoteWord renders s as one word of a systemd directive.
 //
 // systemd splits ExecStart and its space-separated path lists on whitespace,
 // so a state directory named "/var/lib/6net node" would otherwise reach
@@ -105,7 +105,11 @@ func RenderSystemd(u Unit) (string, error) {
 // with backslashes and double quotes inside it escaped. It is applied only when
 // the word actually needs it, so every path a real installation uses — and
 // every golden unit — renders exactly as it did before.
-func quoteArg(s string) string {
+//
+// This is the whole of it for a word of a path list, and for the program a
+// command line starts with: systemd takes a `$` in either as it stands. An
+// argument of a command line is quoteArg's.
+func quoteWord(s string) string {
 	// systemd expands specifiers even inside quotes.
 	s = strings.ReplaceAll(s, "%", "%%")
 	if !strings.ContainsAny(s, " \t\n\r\v\f\"'\\") {
@@ -114,11 +118,31 @@ func quoteArg(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-// quoteArgs is quoteArg over a command's words.
-func quoteArgs(args []string) []string {
+// quoteArg renders s as one argument of a command line: quoteWord, with every
+// `$` doubled.
+//
+// systemd puts an environment variable's value where an argument has
+// `${NAME}`, quoted or not, or is `$NAME` and nothing else, and makes one `$`
+// of `$$`. A state directory named "/srv/${site}/6net" written as it stands
+// would start the daemon on "/srv//6net", and one named "/srv/a$$b" on
+// "/srv/a$b". Doubled, each reaches `serve` as it was given.
+//
+// Only the arguments: systemd does none of this to the program a command line
+// starts with, and would look for a file with two `$` in its name.
+func quoteArg(s string) string {
+	return quoteWord(strings.ReplaceAll(s, "$", "$$"))
+}
+
+// quoteCommand renders a command line's words: the program, then its
+// arguments.
+func quoteCommand(args []string) []string {
 	out := make([]string, len(args))
 	for i, a := range args {
-		out[i] = quoteArg(a)
+		if i == 0 {
+			out[i] = quoteWord(a)
+		} else {
+			out[i] = quoteArg(a)
+		}
 	}
 	return out
 }

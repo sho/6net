@@ -187,6 +187,63 @@ func TestQuoteArgSpeaksOnlyWhenItMustAndEscapesWhenItDoes(t *testing.T) {
 		if got := quoteArg(c.in); got != c.want {
 			t.Errorf("quoteArg(%q) = %q, want %q", c.in, got, c.want)
 		}
+		if got := quoteWord(c.in); got != c.want {
+			t.Errorf("quoteWord(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// systemd puts a variable's value where an argument has `${NAME}`, and makes
+// one `$` of two. An argument is written so that neither happens. The program
+// and a path list are not arguments: systemd reads a `$` in them as it is.
+func TestQuoteArgDoublesADollarAndQuoteWordDoesNot(t *testing.T) {
+	for _, c := range []struct{ in, arg, word string }{
+		{"/x/$HOME", "/x/$$HOME", "/x/$HOME"},
+		{"/x/${HOME}/y", "/x/$${HOME}/y", "/x/${HOME}/y"},
+		{"/x/a$$b", "/x/a$$$$b", "/x/a$$b"},
+		{"$", "$$", "$"},
+		{"/x/${a} b", `"/x/$${a} b"`, `"/x/${a} b"`},
+		{"/x/$%", "/x/$$%%", "/x/$%%"},
+	} {
+		if got := quoteArg(c.in); got != c.arg {
+			t.Errorf("quoteArg(%q) = %q, want %q", c.in, got, c.arg)
+		}
+		if got := quoteWord(c.in); got != c.word {
+			t.Errorf("quoteWord(%q) = %q, want %q", c.in, got, c.word)
+		}
+	}
+}
+
+func TestSystemdDoublesADollarOnlyWhereSystemdReadsOne(t *testing.T) {
+	u := installed()
+	u.BinaryPath = "/opt/a$b/6net"
+	u.StateDir = "/srv/${site}/6net"
+	u.LogDir = "/var/log/$x"
+
+	got, err := RenderSystemd(u)
+	if err != nil {
+		t.Fatalf("RenderSystemd: %v", err)
+	}
+	for _, want := range []string{
+		"\nExecStart=/opt/a$b/6net serve --state-dir /srv/$${site}/6net\n",
+		"\nReadWritePaths=/srv/${site}/6net /var/log/$x\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("RenderSystemd() has no %q:\n%s", strings.TrimSpace(want), got)
+		}
+	}
+
+	u.Interface = true
+	if got, err = RenderSystemd(u); err != nil {
+		t.Fatalf("RenderSystemd: %v", err)
+	}
+	for _, want := range []string{
+		"\nExecStart=/opt/a$b/6net serve --state-dir /srv/$${site}/6net --interface\n",
+		"\nExecStopPost=/opt/a$b/6net cleanup --interface\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("RenderSystemd() has no %q:\n%s", strings.TrimSpace(want), got)
+		}
 	}
 }
 
