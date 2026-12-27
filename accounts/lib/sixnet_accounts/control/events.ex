@@ -761,6 +761,10 @@ defmodule SixnetAccounts.Control.Events do
         {1, _rows} ->
           rows = rows(covered)
           claim(Enum.reject(covered, &(standing(rows[&1.node_id], &1) in [:same, :taken])), now)
+          # A row that named no claim is this one, and says so from now, so
+          # that the same claim listed again while it is on its way out is
+          # not taken for another.
+          keep(Enum.filter(covered, &(standing(rows[&1.node_id], &1) == :taken)), now)
 
           devices =
             for node <- covered do

@@ -218,6 +218,18 @@ defmodule SixnetAccounts.Control.Lanes do
       nil ->
         run([], nil, command, before, token)
 
+      # What was read says the command cannot be carried out as it must be.
+      # It is not, the lane goes on, and an operator is told which.
+      {:refuse, alarm} ->
+        settled(
+          hold(command, token, fn _org ->
+            write(command, state: :refused)
+            refused(command)
+            Alarm.sound(alarm, lane: command.lane, command: command.id)
+            :next
+          end)
+        )
+
       step ->
         with {:ok, command} <- begin_call(command, token) do
           case Client.call(call(command, step)) do

@@ -496,14 +496,15 @@ defmodule SixnetAccounts.Control.LanesTest do
       assert Repo.reload!(device).removed_at
     end
 
-    # A control API from before it named the enrolment of a claim. The node
-    # was read as the account's a moment before.
-    test "falls back to the node itself only where the control API names no enrolment", %{
+    # A control API from before it named the enrolment of a claim. A claim is
+    # let go of by its enrolment and in no other way: deleting the node would
+    # take it from whoever has it when the call lands.
+    test "removes nothing where the control API names no enrolment, and tells an operator", %{
       account: account,
       org: org
     } do
       device = device!(account)
-      command!(fn -> Commands.remove_device(org, device, nil) end)
+      command = command!(fn -> Commands.remove_device(org, device, nil) end)
 
       listed =
         device.node_id
@@ -512,12 +513,18 @@ defmodule SixnetAccounts.Control.LanesTest do
 
       network_with([listed])
 
-      assert deliver!(org) == [
-               {"GET", "/networks/#{org.id}/nodes/#{device.node_id}"},
-               {"DELETE", "/networks/#{org.id}/nodes/#{device.node_id}"}
-             ]
+      log =
+        capture_log(fn ->
+          assert deliver!(org) == [{"GET", "/networks/#{org.id}/nodes/#{device.node_id}"}]
+        end)
 
-      assert Repo.reload!(device).removed_at
+      assert log =~ "ALARM device_removal_needs_attention"
+      assert log =~ command.id
+      refute log =~ account.email
+
+      assert Repo.reload!(command).state == :refused
+      refute Repo.reload!(device).removed_at
+      refute Commands.removing_device?(org, device)
     end
   end
 

@@ -1202,7 +1202,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     node = device.node
 
     read_events_until(fn -> removals_of(node, spare.account) != [] end)
-    mailed!(&(String.starts_with?(&1, "spare") and &1 =~ "was removed"))
+    mailed!(&(String.starts_with?(&1, "spare") and &1 =~ "is being removed"))
     deliver_all()
 
     eventually_in!(device, [elsewhere])

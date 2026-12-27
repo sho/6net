@@ -143,7 +143,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
 
     assert subjects == [
              "desktop.ada joined 6net",
-             "laptop.ada was removed from 6net",
+             "laptop.ada is being removed from 6net",
              "phone.ada joined 6net"
            ]
 
@@ -181,7 +181,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
 
       assert Events.poll(wait: 0) == :ok
       assert removed() == [given]
-      assert_receive {:email, %{subject: "laptop.ada was removed from 6net"}}
+      assert_receive {:email, %{subject: "laptop.ada is being removed from 6net"}}
       assert_receive {:email, %{subject: "desktop.ada joined 6net"}}
     end
 
@@ -212,7 +212,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
       assert Enum.sort(removed()) == Enum.sort([was_hers.node_id, was_bobs.node_id])
 
       for name <- ~w(again.ada taken.ada) do
-        subject = name <> " was removed from 6net"
+        subject = name <> " is being removed from 6net"
         assert_receive {:email, %{subject: ^subject, to: [{_name, "ada@example.com"}]}}
       end
 
@@ -305,7 +305,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
 
       assert Events.poll(wait: 0) == :ok
       assert removed() == [node]
-      assert_receive {:email, %{subject: "again.ada was removed from 6net"}}
+      assert_receive {:email, %{subject: "again.ada is being removed from 6net"}}
       assert Repo.get!(Device, node).enrollment_id == ControlStub.claim_of(node)
     end
 
@@ -327,7 +327,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
 
       assert Events.poll(wait: 0) == :ok
       assert removed() == [node]
-      assert_receive {:email, %{subject: "laptop.ada was removed from 6net"}}
+      assert_receive {:email, %{subject: "laptop.ada is being removed from 6net"}}
     end
 
     test "a live row that names no claim learns one made before the hold, and is not new", %{

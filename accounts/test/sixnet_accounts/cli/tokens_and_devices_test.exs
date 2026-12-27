@@ -9,6 +9,7 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
@@ -382,6 +383,34 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
 
       assert [%{node_id: node, removing: true}] = Devices.list(ada, live: false)
       assert node == laptop.node_id
+    end
+
+    # A removal of an earlier claim on the same node is not a removal of the
+    # claim the account has now, whatever the node's id.
+    test "an unfinished removal of an earlier claim does not show the device as going", %{
+      ada: ada,
+      token: token
+    } do
+      personal = enrolled!(ada, token)
+      earlier = Ecto.UUID.generate()
+      now = Ecto.UUID.generate()
+      laptop = device!(ada, enrollment_id: now)
+
+      command!(fn ->
+        Commands.remove_device(personal, %{laptop | enrollment_id: earlier}, nil)
+      end)
+
+      refute Commands.removing_device?(personal, laptop)
+      assert [%{removing: false}] = Devices.list(ada, live: false)
+
+      # One that names this claim, or names none, is.
+      command!(fn -> Commands.remove_device(personal, laptop, nil) end)
+      assert [%{removing: true}] = Devices.list(ada, live: false)
+
+      Repo.delete_all(from(c in Command, where: c.kind == :remove_device))
+      command!(fn -> Commands.remove_device(personal, %{laptop | enrollment_id: nil}, nil) end)
+      assert Commands.removing_device?(personal, laptop)
+      assert [%{removing: true}] = Devices.list(ada, live: false)
     end
 
     test "a token with no device is only ended", %{ada: ada, text: text, token: token} do

@@ -108,7 +108,7 @@ defmodule SixnetAccounts.Cli.Devices do
       )
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
-    removing = MapSet.new(removing(id))
+    removing = removing(id)
 
     {seen, shares} =
       if devices != [] and Keyword.get(opts, :live, true),
@@ -120,7 +120,7 @@ defmodule SixnetAccounts.Cli.Devices do
         node_id: device.node_id,
         name: device.name,
         first_seen_at: device.first_seen_at,
-        removing: device.node_id in removing,
+        removing: removing?(removing, device),
         last_seen_at: seen[device.node_id],
         shares: Map.get(shares, device.node_id, []),
         addresses: Map.get(addresses, device.node_id, [])
@@ -128,14 +128,26 @@ defmodule SixnetAccounts.Cli.Devices do
     end
   end
 
+  # The removals still on their way for the account: each one's node, and the
+  # claim on it that it names, if it names one.
   defp removing(account_id) do
     Repo.all(
       from(c in Command,
         where: c.account_id == ^account_id and c.kind == :remove_device,
         where: c.state in ^Command.unfinished(),
-        select: fragment("?->>'node_id'", c.body)
+        select: {fragment("?->>'node_id'", c.body), fragment("?->>'enrollment_id'", c.body)}
       )
     )
+  end
+
+  # As `SixnetAccounts.Control.Commands.removing_device?/2` has it: a removal
+  # is of this device when it names the claim the row is, or names none, or
+  # the row does not say which claim it is. One that names an earlier claim
+  # on the same node is not a removal of this one.
+  defp removing?(removing, %Device{node_id: node_id, enrollment_id: claim}) do
+    Enum.any?(removing, fn {node, named} ->
+      node == node_id and (is_nil(named) or is_nil(claim) or named == claim)
+    end)
   end
 
   # Each organisation's node list, read once: when each device was last seen

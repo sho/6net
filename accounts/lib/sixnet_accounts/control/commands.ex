@@ -229,9 +229,11 @@ defmodule SixnetAccounts.Control.Commands do
 
   @doc """
   The calls a command is, in order. Each is made from the answer to the one
-  before, and is `nil` when that left nothing to do.
+  before, and is `nil` when that left nothing to do, or `{:refuse, alarm}`
+  when it showed that the command must not be carried out: it is refused,
+  and the alarm of that name is sounded.
   """
-  @spec steps(Command.t()) :: [(map() | nil -> step() | nil)]
+  @spec steps(Command.t()) :: [(map() | nil -> step() | nil | {:refuse, atom()})]
   def steps(%Command{kind: :put_network, org_id: org_id, body: body}) do
     [fn _first -> step("network", :network, :put, "/networks/#{org_id}", body, named(org_id)) end]
   end
@@ -265,9 +267,13 @@ defmodule SixnetAccounts.Control.Commands do
 
   # One that names none reads the account's claim first, in its personal
   # network, where every device of a person's is and nobody else's. Not
-  # there, or not theirs: there is nothing of theirs to let go of. A control
-  # API that does not say which enrolment made the claim is asked for the
-  # node itself, as before it could say.
+  # there, or not theirs: there is nothing of theirs to let go of.
+  #
+  # A claim is let go of by its enrolment and in no other way. A control API
+  # that does not say which enrolment made the claim is one from before it
+  # could, and deleting the node there would take it from whoever has it by
+  # the time the call lands. So nothing is removed, and an operator is told
+  # (`SixnetAccounts.Control.Lanes`).
   def steps(%Command{kind: :remove_device, org_id: org_id, account_id: owner, body: body}) do
     %{"node_id" => node} = body
     path = "/networks/#{org_id}/nodes/#{node}"
@@ -280,7 +286,7 @@ defmodule SixnetAccounts.Control.Commands do
           release(claim, node)
 
         %{"owner" => %{"kind" => "user", "id" => ^owner}} ->
-          step("node", :removal, :delete, path, nil, named(node))
+          {:refuse, :device_removal_needs_attention}
 
         _not_theirs ->
           nil
