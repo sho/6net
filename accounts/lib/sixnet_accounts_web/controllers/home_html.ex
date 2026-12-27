@@ -20,8 +20,21 @@ defmodule SixnetAccountsWeb.HomeHTML do
     end
   end
 
+  @doc """
+  When a device's sign-in lapses, or that it has, and nothing for one whose
+  sign-in never does.
+  """
+  def sign_in(%{sign_in_expires_at: nil}), do: nil
+
+  def sign_in(%{expired: true}),
+    do: "Sign-in expired. Run 6net login on this device to bring it back."
+
+  def sign_in(%{sign_in_expires_at: at}),
+    do: "Signed in until " <> Calendar.strftime(at, "%-d %B %Y")
+
   @doc "The tone of a device's dot: seen in the last quarter of an hour, or not."
   def seen_tone(%{removing: true}), do: "warn"
+  def seen_tone(%{needs_attention: true}), do: "warn"
 
   def seen_tone(%{last_seen_at: at}) when is_binary(at) do
     case DateTime.from_iso8601(at) do

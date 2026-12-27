@@ -14,6 +14,13 @@ defmodule SixnetAccounts.Cli.Tokens do
   Its account must be `active` as well. Each of these is read at every use
   (`live/0`), so nothing has to run for a token to end.
 
+  ## A device whose sign-in has lapsed
+
+  A token bound to a device is refused while that device's sign-in has lapsed
+  (`SixnetAccounts.Cli.DeviceExpiry`), though it has not ended: `authenticate/1`
+  answers `{:lapsed, token, account}`. Signing in again on the device renews
+  the sign-in and issues a new token, which ends this one.
+
   ## Join material outlives its token
 
   The key a device joins with lasts ten minutes, and the control API has no
@@ -32,6 +39,7 @@ defmodule SixnetAccounts.Cli.Tokens do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceAuthorization
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Orgs.Device
@@ -68,8 +76,9 @@ defmodule SixnetAccounts.Cli.Tokens do
 
   @doc """
   Issues the token for a login being consumed, in its transaction. A login
-  from a device that has joined before binds the token to it, and ends any
-  other token that device still had.
+  from a device that has joined before binds the token to it, ends any other
+  token that device still had, and renews the device's sign-in
+  (`SixnetAccounts.Cli.DeviceExpiry`).
   """
   @spec issue(Account.t(), DeviceAuthorization.t()) ::
           {:ok, %{access_token: String.t(), token_type: String.t()}}
@@ -118,6 +127,7 @@ defmodule SixnetAccounts.Cli.Tokens do
         end_token(token, now)
       end
 
+      :ok = DeviceExpiry.renew(node_id, now)
       node_id
     end
   end
@@ -141,13 +151,21 @@ defmodule SixnetAccounts.Cli.Tokens do
   @doc """
   The live token in an `Authorization: Bearer 6nc_…` value, with its account.
   Its last use is written down.
+
+  `{:lapsed, token, account}` for a live token whose device's sign-in has
+  lapsed. That is not a use of it, and is not written down. It is good for
+  nothing but taking the caller's own credentials away
+  (`SixnetAccountsWeb.CliAuth`).
   """
-  @spec authenticate(term()) :: {:ok, CliToken.t(), Account.t()} | :error
+  @spec authenticate(term()) ::
+          {:ok, CliToken.t(), Account.t()} | {:lapsed, CliToken.t(), Account.t()} | :error
   def authenticate("Bearer " <> @prefix <> text) do
     with {:ok, hash} <- SecretToken.hash_of(text),
          {%CliToken{} = token, %Account{} = account} <-
            Repo.one(from([t, account: a] in live(), where: t.token_hash == ^hash, select: {t, a})) do
-      {:ok, touch(token), account}
+      if token.node_id && DeviceExpiry.expired?(token.node_id),
+        do: {:lapsed, token, account},
+        else: {:ok, touch(token), account}
     else
       _none -> :error
     end
@@ -324,17 +342,23 @@ defmodule SixnetAccounts.Cli.Tokens do
     end
   end
 
-  # A hold that is still on is widened, never narrowed. Either way the devices
-  # the account already has are to be set against the window again
-  # (`SixnetAccounts.Control.Events`): one of them may have registered in it
-  # and been seen before there was a hold.
+  # A hold that is still on is widened, never narrowed. So is one that is over
+  # and has not been set against the account's devices yet: the reader was not
+  # there for it, and replacing it would lose the devices that joined in it.
+  # The new hold then runs from the start of the old one, the time between
+  # them included.
+  #
+  # Either way the devices the account already has are to be set against the
+  # window again (`SixnetAccounts.Control.Events`): one of them may have
+  # registered in it and been seen before there was a hold.
   defp hold(account_id, from, until) do
     account =
       Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
 
     {from, until} =
       if account.enrolment_hold_until &&
-           DateTime.compare(account.enrolment_hold_until, from) == :gt,
+           (is_nil(account.enrolment_hold_assessed_at) or
+              DateTime.compare(account.enrolment_hold_until, from) == :gt),
          do:
            {earliest(account.enrolment_hold_from || from, from),
             latest(account.enrolment_hold_until, until)},

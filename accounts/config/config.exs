@@ -52,6 +52,7 @@ config :sixnet_accounts, Oban,
     {Oban.Plugins.Cron,
      crontab: [
        {"* * * * *", SixnetAccounts.Control.SweepWorker},
+       {"* * * * *", SixnetAccounts.Cli.DeviceExpiryWorker},
        {"23 * * * *", SixnetAccounts.CleanupWorker}
      ]}
   ]

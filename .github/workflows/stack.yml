@@ -1,15 +1,17 @@
 name: stack
 
-# Stands the control plane, the head, the relay, the gateway and several
-# devices up on the runner, and sends traffic between the devices:
-# stack/README.md. It runs only where it can tell something: on a change to
-# the client, the control plane, or the revisions they are tested with.
+# Stands the control plane, the head, the relay, the gateway, the accounts
+# service and several devices up on the runner, signs people in, and sends
+# traffic between the devices: stack/README.md. It runs only where it can tell
+# something: on a change to the client, the control plane, the accounts
+# service, or the revisions they are tested with.
 
 on:
   pull_request:
     paths:
       - 'client/**'
       - 'control/**'
+      - 'accounts/**'
       - 'stack/**'
       - '.github/workflows/stack.yml'
   workflow_dispatch:
@@ -26,7 +28,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Two jobs side by side, which between them run every scenario: the ones
+  # that sign a person in, and the rest.
   run:
+    name: run (${{ matrix.half }})
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [no-accounts, accounts]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -61,12 +70,16 @@ jobs:
           go-version: stable
           cache-dependency-path: client/go.sum
 
-      # The built head and relay, and the control plane's compiled
-      # dependencies.
+      # The built head and relay, and the compiled dependencies of the
+      # control plane and, in the half that has it, the accounts service.
       - uses: actions/cache@v4
         with:
           path: stack/.cache
-          key: stack-${{ runner.os }}-${{ hashFiles('stack/stack.lock', 'control/mix.lock') }}
-          restore-keys: stack-${{ runner.os }}-
+          key: stack-${{ runner.os }}-${{ matrix.half }}-${{ hashFiles('stack/stack.lock', 'control/mix.lock', 'accounts/mix.lock') }}
+          restore-keys: |
+            stack-${{ runner.os }}-${{ matrix.half }}-
+            stack-${{ runner.os }}-
 
-      - run: stack/run ${HEAD_REF:+--head-ref "$HEAD_REF"}
+      - run: stack/run "--$HALF" ${HEAD_REF:+--head-ref "$HEAD_REF"}
+        env:
+          HALF: ${{ matrix.half }}

@@ -47,7 +47,7 @@
     <li class="device">
       <div class="device-id">
         <strong class="device-name"><%= device.name || "A device" %></strong>
-        <span class="status status-<%= seen_tone(device) %> small"><span class="dot"></span><%= if device.removing do %>being removed<% else %><%= seen(device.last_seen_at) %><% end %></span>
+        <span class="status status-<%= seen_tone(device) %> small"><span class="dot"></span><%= cond do %><% device.removing -> %>being removed<% device.needs_attention -> %>needs attention<% true -> %><%= seen(device.last_seen_at) %><% end %></span>
       </div>
       <div class="device-detail">
 <%= if device.addresses != [] do %>
@@ -66,6 +66,12 @@
 <% end %>
 <%= if device.shares == [] and not device.removing do %>
         <p class="dim small">Sharing is off</p>
+<% end %>
+<%= if not device.removing and sign_in(device) do %>
+        <p class="dim small"><%= sign_in(device) %></p>
+<% end %>
+<%= if device.needs_attention do %>
+        <p class="dim small">We tried to remove this device and could not. It is still on 6net. We have been told, and are looking at it.</p>
 <% end %>
       </div>
 <%= if not device.removing do %>

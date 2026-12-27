@@ -10,7 +10,8 @@ personal organisation for each account, shared organisations with their
 members, owners and invitations, deleting an account, the delivery of commands
 to the control API, and the reader of its events. And the command line's side:
 `6net login` (OAuth device authorisation, approved at `/device`), CLI tokens,
-enrolling a device, and the device list with "Remove device" on the home page.
+enrolling a device, the device list with "Remove device" on the home page, and
+a device's sign-in, which lapses after 180 days without `6net login`.
 Sharing a port (`6net share`) is here too, and so is an organisation's access
 policy with its tags and links, written in a subset of Tailscale's policy
 syntax: see [`docs/policy.md`](../docs/policy.md). As of 2026-12-28 the
@@ -94,6 +95,7 @@ Optional settings:
 | `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
+| `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. See [below](#when-a-devices-sign-in-lapses) |
 | `POOL_SIZE` | 10 | Database connections |
 | `ECTO_IPV6` | false | Reach the database over IPv6 |
 
@@ -103,22 +105,116 @@ Optional settings:
 - `GET /readyz` is for an alert: what people do takes effect. It is 503 while
   the service is paused. **Do not send people by it**, because they can still
   sign in and make changes while it fails. `stopped_lanes` above 0 also needs
-  somebody.
+  somebody, and so does `lapsed_unconfirmed_device_expiries`: devices whose
+  sign-in has lapsed here while the control API has not confirmed their
+  expiry. `unconfirmed_device_expiries` counts every device still to be
+  confirmed, and is above 0 for a minute or so after a deploy or a login.
 - A log line that begins `ALARM` needs an operator, except
   `control_reconciled`, which records that one acted.
 
 | Alarm | What happened |
 |---|---|
 | `control_paused` | Nothing is sent to the control API. See below |
+| `device_expiry_undelivered` | The control API has not confirmed when some devices' sign-in lapses: `failed` were tried this minute and not confirmed, `waiting` are still to confirm, `lapsed` of those have lapsed here and are still in their networks there. See [When a device's sign-in lapses](#when-a-devices-sign-in-lapses) |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
-| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses. Deploy `control/` first, then have the removal asked for again |
+| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it |
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
 | `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
 
 `removal_late` also covers an account that is being deleted: its person is
 removed from the control API last, once every organisation it was in has
 taken its leaving, and its page names those still to finish.
+
+## When a device's sign-in lapses
+
+A device a person joins stays signed in for `DEVICE_SIGN_IN_DAYS` from its
+last `6net login`. After that:
+
+- the CLI token bound to it is refused on every `/cli/v1` call with 401
+  `device_expired`, though the token has not ended. Whoever holds the device's
+  files can no longer read or change the account with them. The two calls
+  `6net logout` makes are the exception, `DELETE /cli/v1/device` and
+  `DELETE /cli/v1/token`: a person can always take the credentials off their
+  own machine, and all either call does is remove that one device and end
+  that one token;
+- the control API lets this service's claim on the device lapse
+  (see [`control/README.md`](../control/README.md#a-claim-that-lapses)), so it
+  leaves the networks of its person's organisations here. Its place in another
+  tenant's networks is not this service's, and does not change.
+
+Nothing is removed. `6net login` on the device, approved by its own account,
+renews it for the full period from then: the device keeps its name and
+addresses, and what it shared. The login's token replaces the one the device
+had, as it always has. A login needs no token, so a lapsed device can always
+make one. A token that is bound to no device does not lapse.
+
+A token still ends by itself after 90 days unused, as it did before
+(`SixnetAccounts.Cli.Tokens`), and only the `6net` account commands use it:
+a device that is joined and running uses none. So a device left running, with
+no `6net` command run on it for 90 days, stays in its networks until its
+sign-in lapses, while its token has ended: every account command answers 401
+`unauthorized`, and says to run `6net login`. That includes `6net logout`. The
+exception above is for a token that is otherwise live; an ended token is
+nobody's credentials, lapsed device or not. `6net login` gives the device a
+new token and the full period again.
+
+The time is kept here, on the device's row, and is in force here at once. The
+home page and `GET /cli/v1/devices` say when each device's sign-in lapses, or
+that it has.
+
+### Telling the control API
+
+What is sent is the instant itself, never a length of time, so one that
+arrives late lapses the claim when it was always going to, and one that has
+already passed lapses it at once. It is sent at the login and then every
+minute until the control API **answers with a time at or after it**. Any
+other answer, or none, leaves it to be sent again: an answer of no expiry is
+not a confirmation. A renewal only ever moves a claim's expiry later, so one
+that arrives late or twice changes nothing. A first expiry, for a device that
+has never had one confirmed, is sent to take effect only if the claim has
+none, so it cannot replace a renewal made since.
+
+One delivery is two calls at most. A call that got no answer is made again
+under the same idempotency key, so the control API knows it for the same
+call. A call that was answered with something else is not: the control API
+answers a key it has seen from its record of that call, so the next has a
+new key and is answered from the claim as it is by then.
+
+Each minute's pass tries every device that waits, oldest first, and one that
+is refused goes to the back: no answer stops the pass or keeps another device
+from its turn. A pass that leaves any unconfirmed after trying, or finds any
+that has lapsed here unconfirmed, logs `ALARM device_expiry_undelivered` at
+error level with the counts, and `/readyz` carries the same two numbers.
+Until it is confirmed, such a device is refused here and is still in its
+networks there.
+
+### Deploying it
+
+Deploy `control/` first. A `control/` without claim expiry answers 404 to no
+route, which is not a confirmation, so the times wait here and the alarm
+sounds until it is deployed; and until then a new device joins with no expiry
+there.
+
+The migration adds the column with a default, and writes no row of its own:
+every device there was has the full period from the moment it ran, and so has
+any row an instance of the release before writes while the two run side by
+side. No device can be without one. The minute's job then tells the control
+API of each. Changing `DEVICE_SIGN_IN_DAYS` afterwards changes what later
+logins and new devices are given, and nothing already given.
+
+It is two migrations, so that devices can be read and written while it runs.
+The first adds the columns and a check that is not yet validated, and holds
+the table only for as long as that takes. The second validates the check and
+builds the worker's index concurrently, outside a transaction and without the
+migration lock: run `bin/migrate` from one place at a time, as always. If the
+second fails part way, run it again.
+
+Rolling the migration back drops the times here and leaves the claims'
+expiries in the control API as they were: devices then lapse there with
+nothing here to say so or to renew them. Before rolling back, clear them with
+`PUT /api/v1/nodes/<id>/claim-expiry {"expires_at": null}` for each device,
+or roll `control/` back too.
 
 ## Disabling an account
 
@@ -138,14 +234,31 @@ accounts created before handles were synced (safe to run live without pausing):
     bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles(dry_run: true)'
     bin/sixnet_accounts eval 'SixnetAccounts.Release.sync_member_handles()'
 
-## Devices that joined in an enrolment hold before holds were enforced
+## How long a device that joined in an enrolment hold stays
 
 When a CLI token is ended while join material it asked for could still be
 used, the account's enrolling is held until that material expires, and a
-device that joins in the hold is removed. A hold that had already ended when
-the release that names device claims was deployed is not enforced: nothing is
-removed because of it. Run this once after deploying that release, and decide
-by hand about what it lists. It reads the control API and changes nothing:
+device that joins in the hold is removed. It is not removed at once. This is
+an interim limit, not a bound:
+
+- A claim made in the hold and seen after it began is removed within seconds
+  of its event being read.
+- Any other takes about one poll of the control API's events and one
+  delivery.
+- There is no hard bound when polling is unhealthy: while the reader is not
+  running, or the control API does not answer, nothing is removed.
+- A removal waits behind anything unfinished in its owner's personal lane.
+  Commands in a lane are delivered strictly in order, so one that is waiting
+  or being retried ahead of it holds it back, and a stopped lane
+  (`lane_stopped`) holds it until an operator has looked.
+
+`removal_late` sounds when a removal has not taken effect for over a minute.
+
+## Devices that joined in an enrolment hold before holds were enforced
+
+A hold that had already ended when the release that names device claims was
+deployed is not enforced: nothing is removed because of it. Run this once
+after deploying that release, and decide by hand about what it lists. It reads the control API and changes nothing:
 
     bin/sixnet_accounts eval 'SixnetAccounts.Release.historical_hold_report()'
 

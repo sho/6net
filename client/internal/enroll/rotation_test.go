@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -85,8 +86,9 @@ func TestARootIsReplacedUnderOneHop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := again.Trust(); got != rotationtest.Says(next) {
-		t.Fatalf("after a restart the hop trusts %s, want the new root alone", got)
+	// Of no document yet: these are the roots it was started with.
+	if got, from := again.Trust(); got != rotationtest.Says(next) || from != overlayhttp.NoDocument {
+		t.Fatalf("after a restart the hop trusts %s from revision %d, want the new root alone and no document", got, from)
 	}
 }
 
@@ -130,6 +132,11 @@ func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
 			return nil
 		}
 	}
+	first := gateway.Render(old)
+	if err := next(); err != nil {
+		t.Fatalf("applying the first document: %v", err)
+	}
+
 	// What a restart has: the state, and the gateway where it was.
 	restarts := func(after string) {
 		t.Helper()
@@ -140,8 +147,8 @@ func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
 		if saved.CAPEM != old.PEM {
 			t.Fatalf("after %s the node's state holds the roots %q", after, saved.CAPEM)
 		}
-		if got := hop.Trust(); got != rotationtest.Says(old) {
-			t.Fatalf("after %s the running hop trusts %s", after, got)
+		if got, from := hop.Trust(); got != rotationtest.Says(old) || from != first {
+			t.Fatalf("after %s the running hop trusts %s from revision %d, want the old root from revision %d", after, got, from, first)
 		}
 		base, again, err := NewHop(gateway.Address, saved.CAPEM, false, gateway.Dial, netip.Addr{})
 		if err != nil {
@@ -151,11 +158,6 @@ func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
 		if _, err := config.New(base, saved, store, again).Pull(ctx); err != nil {
 			t.Fatalf("after %s and a restart the node could not reach the gateway: %v", after, err)
 		}
-	}
-
-	first := gateway.Render(old)
-	if err := next(); err != nil {
-		t.Fatalf("applying the first document: %v", err)
 	}
 
 	gateway.RenderPEM("not a certificate")
@@ -182,6 +184,25 @@ func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	restarts("a document with no roots")
+
+	// And what it says is still about the document its roots are from, which
+	// is not the one it holds: that one carried none.
+	deadline = time.Now().Add(10 * time.Second)
+	for said := false; !said; {
+		for _, poll := range gateway.Polls() {
+			if poll.Since != strconv.FormatInt(none, 10) {
+				continue
+			}
+			if poll.Trust != rotationtest.Says(old) || poll.From != strconv.FormatInt(first, 10) {
+				t.Fatalf("holding revision %d, which carried no roots, the node said %v, want the old root from revision %d", none, poll, first)
+			}
+			said = true
+		}
+		if !said && time.Now().After(deadline) {
+			t.Fatalf("the node never polled holding revision %d: %v", none, gateway.Polls())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // What a client that keeps the pool it built at start does, which is every
@@ -279,46 +300,68 @@ func TestInstallKeepsWhatItHasUnlessHandedRootsItCanRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := hop.Client()
+	holds := func(what string, roots string, from int64) {
+		t.Helper()
+		if got, of := hop.Trust(); got != roots || of != from {
+			t.Fatalf("%s the hop trusts %s from revision %d, want %s from revision %d", what, got, of, roots, from)
+		}
+	}
+	// The roots it was made with are from no document.
+	holds("as made,", rotationtest.Says(old), overlayhttp.NoDocument)
 
-	// A document that carries no roots, and one that carries the same ones.
-	for _, same := range []string{"", old.PEM} {
-		if err := hop.Install(same); err != nil {
+	// A document that carries no roots changes nothing: the roots are not
+	// from it.
+	if err := hop.Install("", 3); err != nil {
+		t.Fatal(err)
+	}
+	if hop.Client() != first {
+		t.Fatal("installing no roots changed the client")
+	}
+	holds("after a document with no roots,", rotationtest.Says(old), overlayhttp.NoDocument)
+
+	// One that carries the same roots keeps the client, and the roots are
+	// from it now.
+	for _, revision := range []int64{0, 4, 4, 5} {
+		if err := hop.Install(old.PEM, revision); err != nil {
 			t.Fatal(err)
 		}
-		if hop.Client() != first || hop.Trust() != rotationtest.Says(old) {
-			t.Fatalf("installing %q changed the hop", same)
+		if hop.Client() != first {
+			t.Fatal("installing the same roots changed the client")
 		}
+		holds("after a document with the same roots,", rotationtest.Says(old), revision)
 	}
 
 	// Roots that cannot be read are refused, retryably, and nothing changes.
-	err = hop.Install("not a certificate")
+	err = hop.Install("not a certificate", 6)
 	if err == nil {
 		t.Fatal("unreadable roots were installed")
 	}
 	if _, fatal := exitcodes.Of(err); fatal {
 		t.Fatalf("unreadable roots in a document would end the process: %v", err)
 	}
-	if hop.Client() != first || hop.Trust() != rotationtest.Says(old) {
-		t.Fatal("a refused install changed the hop")
+	if hop.Client() != first {
+		t.Fatal("a refused install changed the client")
 	}
+	holds("after a refused install,", rotationtest.Says(old), 5)
 
-	if err := hop.Install(old.PEM + next.PEM); err != nil {
+	if err := hop.Install(old.PEM+next.PEM, 7); err != nil {
 		t.Fatal(err)
 	}
-	if hop.Client() == first || hop.Trust() != rotationtest.Says(old, next) {
-		t.Fatalf("after installing both roots the hop trusts %s", hop.Trust())
+	if hop.Client() == first {
+		t.Fatal("installing both roots kept the client that verifies with one")
 	}
+	holds("after installing both roots,", rotationtest.Says(old, next), 7)
 
 	// A plaintext hop stays plaintext, and names nothing.
 	base, plain, err := NewHop(addr, "", true, nil, netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := plain.Install(next.PEM); err != nil {
+	if err := plain.Install(next.PEM, 8); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(base, "http://") || plain.Trust() != "" {
-		t.Fatalf("a plaintext hop at %s names %q after an install", base, plain.Trust())
+	if got, from := plain.Trust(); !strings.HasPrefix(base, "http://") || got != "" || from != overlayhttp.NoDocument {
+		t.Fatalf("a plaintext hop at %s names %q from revision %d after an install", base, got, from)
 	}
 }
 

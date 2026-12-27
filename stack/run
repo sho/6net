@@ -3,11 +3,16 @@
 # takes it down again. README.md says what that proves and what it does not.
 #
 #   stack/run [--client-ref REF] [--head-ref REF] [--head-repo URL|DIR]
-#             [--only a,c] [--keep]
+#             [--only a,c | --accounts | --no-accounts] [--keep]
+#
+# --accounts runs the scenarios that sign a person in, and --no-accounts the
+# others. Between them they run every scenario.
 #
 # Everything is a plain process: PostgreSQL, the control plane as a production
-# release, the head and the relay built from stack.lock, the gateway, and the
-# devices. Nothing needs root, a TUN device or Docker.
+# release, the head and the relay built from stack.lock, the gateway, the
+# devices and, for the scenarios that sign a person in, the accounts service
+# as a production release and a mail server for it. Nothing needs root, a TUN
+# device or Docker.
 set -euo pipefail
 umask 077
 
@@ -19,14 +24,15 @@ TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
 # shellcheck source=stack.lock
 . "$HERE/stack.lock"
 
-CLIENT_REF= HEAD_REF= ONLY= KEEP=${STACK_KEEP:-}
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
+CLIENT_REF= HEAD_REF= ONLY= HALF= KEEP=${STACK_KEEP:-}
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case $1 in
     --client-ref) CLIENT_REF=$2; shift 2 ;;
     --head-ref) HEAD_REF=$2; shift 2 ;;
     --head-repo) HEAD_REPO=$2; shift 2 ;;
     --only) ONLY=$2; shift 2 ;;
+    --accounts | --no-accounts) HALF=${1#--}; shift ;;
     --keep) KEEP=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -46,7 +52,7 @@ done
 # on macOS. It is removed on the way out, whatever happened.
 
 RUN=$(cd "$(mktemp -d /tmp/6net-stack.XXXXXX)" && pwd -P)
-mkdir -p "$RUN"/{bin,log,pids,secrets,dev,net} "$CACHE"
+mkdir -p "$RUN"/{bin,log,pids,secrets,dev,net,web} "$CACHE"
 CACHE=$(cd "$CACHE" && pwd -P)
 PG_STARTED=
 
@@ -57,7 +63,8 @@ redact() {
     [ -s "$f" ] || continue
     script="$script s|$(head -n 1 "$f" | sed 's/[][\\.*^$|/]/\\&/g')|<redacted>|g;"
   done
-  sed -e "$script" -e 's/\(hskey-[a-z]*-\)[A-Za-z0-9_-]*/\1<redacted>/g'
+  sed -e "$script" -e 's/\(hskey-[a-z]*-\)[A-Za-z0-9_-]*/\1<redacted>/g' \
+    -e 's/^Code: .*/Code: <redacted>/' -e 's/user_code=[A-Za-z0-9-]*/user_code=<redacted>/'
 }
 
 teardown() {
@@ -197,6 +204,16 @@ build_control() {
     quietly build-control.log mix "do" deps.get --only prod + release --overwrite --path "$CONTROL_REL")
 }
 
+# The accounts service, from this checkout, and the mail server it sends to.
+build_accounts() {
+  say "building the accounts service"
+  ACCOUNTS_REL=$CACHE/accounts/rel
+  (cd "$ROOT/accounts" &&
+    export MIX_ENV=prod MIX_BUILD_ROOT="$CACHE/accounts/_build" MIX_DEPS_PATH="$CACHE/accounts/deps" &&
+    quietly build-accounts.log mix "do" deps.get --only prod + release --overwrite --path "$ACCOUNTS_REL")
+  (cd "$HERE" && CGO_ENABLED=0 quietly build-mail.log go build -o "$RUN/bin/mailsink" ./mail/main.go)
+}
+
 # The client, the gateway and the probe. The probe is stack/probe/main.go
 # compiled as a command of the client module, by overlay, so that it uses the
 # client's own packages and the engine client/go.mod pins.
@@ -219,8 +236,8 @@ build_client() {
 }
 
 # ---------------------------------------------------------------------------
-# Ports. Nine in a row, below both macOS's and Linux's ephemeral ranges, on a
-# base nothing answers on.
+# Ports. Eleven in a row, below both macOS's and Linux's ephemeral ranges, on
+# a base nothing answers on.
 
 port_free() { ! (exec 3<> "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -229,16 +246,17 @@ pick_ports() {
   while [ "$try" -lt 100 ]; do
     base=$((20000 + (RANDOM % 900) * 10))
     ok=1
-    for i in 0 1 2 3 4 5 6 7 8; do port_free $((base + i)) || ok=; done
+    for i in 0 1 2 3 4 5 6 7 8 9 10; do port_free $((base + i)) || ok=; done
     if [ -n "$ok" ]; then
       PG_PORT=$base CONTROL_PORT=$((base + 1)) NODE_PORT=$((base + 2))
       HEAD_PORT=$((base + 3)) HEAD_METRICS_PORT=$((base + 4)) HEAD_GRPC_PORT=$((base + 5))
       LEASE_PORT=$((base + 6)) RELAY_PORT=$((base + 7)) STUN_PORT=$((base + 8))
+      ACCOUNTS_PORT=$((base + 9)) MAIL_PORT=$((base + 10))
       return
     fi
     try=$((try + 1))
   done
-  die "found no nine free ports in a row"
+  die "found no eleven free ports in a row"
 }
 
 # ---------------------------------------------------------------------------
@@ -464,12 +482,78 @@ start_gateway() {
 }
 
 # A tenant, as control/README.md's "The control API" says. Its credential is
-# kept as a header file, so it is never on a command line.
-make_tenant() {
-  control_eval 'Sixnet.Release.create_tenant("stack")' 2>/dev/null |
-    awk '/^credential /{printf "Authorization: Bearer %s", $2}' > "$RUN/secrets/tenant.header"
-  [ -s "$RUN/secrets/tenant.header" ] || die "no tenant was made"
-  awk '{printf "%s", $3}' "$RUN/secrets/tenant.header" > "$RUN/secrets/tenant"
+# kept in a file, and as a header file, so it is never on a command line.
+make_tenant() { # NAME [OPTIONS]: the options as create_tenant takes them
+  control_eval "Sixnet.Release.create_tenant(\"$1\"${2:+, $2})" 2>/dev/null |
+    awk '/^credential /{printf "%s", $2}' > "$RUN/secrets/tenant-$1"
+  [ -s "$RUN/secrets/tenant-$1" ] || die "the tenant $1 was not made"
+  printf 'Authorization: Bearer %s' "$(cat "$RUN/secrets/tenant-$1")" > "$RUN/secrets/tenant-$1.header"
+}
+
+# The mail server the accounts service sends to: stack/mail/main.go. It makes
+# a certificate authority of its own for the run.
+start_mail() {
+  mkdir -p "$RUN/mail/in"
+  "$RUN/bin/mailsink" --listen "127.0.0.1:$MAIL_PORT" --authority "$RUN/mail/authority.pem" \
+    --dir "$RUN/mail/in" > "$RUN/log/mail.log" 2>&1 &
+  echo $! > "$RUN/pids/mail"
+  disown
+  wait_until 15 "the mail server" grep -q 'taking mail' "$RUN/log/mail.log"
+}
+
+# The accounts service, as the release a deployment runs, with the settings
+# accounts/README.md lists. It is a tenant of the control plane with a sign-in
+# address of its own, and has a database of its own on the same server.
+#
+# It sends mail only over TLS to a server it can verify. ERL_FLAGS names the
+# mail server's authority as the one this process trusts, which is a setting
+# of Erlang's (`-public_key cacerts_path`) and changes nothing on the machine.
+start_accounts() {
+  local database
+  make_tenant accounts "max_networks: 100, login_origin: \"$ACCOUNTS\""
+  secret accounts-secret-key-base 64
+  database=${STACK_ACCOUNTS_DATABASE_URL:-$(sed 's|/[^/]*$|/sixnet_stack_accounts|' "$RUN/secrets/database-url")}
+  printf '%s' "$database" > "$RUN/secrets/accounts-database-url"
+  cat > "$RUN/secrets/accounts.env" <<EOF
+DATABASE_URL='$database'
+SECRET_KEY_BASE='$(cat "$RUN/secrets/accounts-secret-key-base")'
+CONTROL_URL=$CONTROL
+CONTROL_CREDENTIAL='$(cat "$RUN/secrets/tenant-accounts")'
+PHX_HOST=127.0.0.1
+PORT=$ACCOUNTS_PORT
+SMTP_URL=smtps://localhost:$MAIL_PORT
+MAIL_FROM='6net stack <login@stack.test>'
+RELEASE_DISTRIBUTION=none
+RELEASE_TMP=$RUN/accounts-tmp
+ERL_FLAGS="-public_key cacerts_path '\\"$RUN/mail/authority.pem\\"'"
+EOF
+  # Its database, made if it is not there, the way Ecto makes one.
+  quietly accounts-database.log accounts_run bin/sixnet_accounts eval '
+    Application.load(:sixnet_accounts)
+    {:ok, _} = Application.ensure_all_started(:postgrex)
+    case SixnetAccounts.Repo.__adapter__().storage_up(SixnetAccounts.Repo.config()) do
+      :ok -> :ok
+      {:error, :already_up} -> :ok
+    end'
+  quietly accounts-migrate.log accounts_run bin/migrate
+  (
+    set -a
+    # shellcheck disable=SC1091
+    . "$RUN/secrets/accounts.env"
+    exec "$ACCOUNTS_REL/bin/server"
+  ) > "$RUN/log/accounts.log" 2>&1 &
+  echo $! > "$RUN/pids/accounts"
+  disown
+  wait_until 60 "the accounts service" http_ok "$ACCOUNTS/readyz"
+}
+
+accounts_run() { # a command of the release, with the service's settings
+  (
+    set -a
+    # shellcheck disable=SC1091
+    . "$RUN/secrets/accounts.env"
+    exec "$ACCOUNTS_REL/$1" "${@:2}"
+  )
 }
 
 # ---------------------------------------------------------------------------
@@ -478,15 +562,42 @@ pick_ports
 BASE_DOMAIN=stack.6net.test
 CONTROL=http://127.0.0.1:$CONTROL_PORT
 HEAD=http://127.0.0.1:$HEAD_PORT
+ACCOUNTS=http://127.0.0.1:$ACCOUNTS_PORT
+
+# shellcheck source=scenarios.sh
+. "$HERE/scenarios.sh"
+
+# --accounts and --no-accounts name the scenarios that sign a person in, and
+# the rest.
+if [ -n "$HALF" ]; then
+  [ -z "$ONLY" ] || die "--only names the scenarios, and --$HALF does too"
+  for id in $ORDER; do
+    case " $WITH_ACCOUNTS :$HALF" in
+      *" $id "*:accounts) ONLY=${ONLY:+$ONLY,}$id ;;
+      *" $id "*:no-accounts | *:accounts) ;;
+      *) ONLY=${ONLY:+$ONLY,}$id ;;
+    esac
+  done
+fi
+
+# The accounts service is built and started only for a scenario that signs a
+# person in.
+ACCOUNTS_UP=
+for id in $WITH_ACCOUNTS; do
+  case ",$ONLY," in ",," | *",$id,"*) ACCOUNTS_UP=1 ;; esac
+done
 
 build_head
 build_relay
 build_control
+[ -z "$ACCOUNTS_UP" ] || build_accounts
 build_client
 
 say
 say "client   $("$RUN/bin/6net" version) at ${CLIENT_REF:-$(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- client || echo ' with local changes')}"
 say "control  $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- control || echo ' with local changes')"
+[ -z "$ACCOUNTS_UP" ] ||
+  say "accounts $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- accounts || echo ' with local changes')"
 say "head     $HEAD_BUILT${HEAD_REF:+ (asked for $HEAD_REF, not the lock)}"
 say "relay    $RELAY_TAG ($RELAY_COMMIT)"
 say
@@ -501,10 +612,12 @@ start_head
 start_control
 start_relay
 start_gateway
-make_tenant
-say "the stack is up: PostgreSQL, control, head, relay, gateway"
+make_tenant stack
+if [ -n "$ACCOUNTS_UP" ]; then
+  start_mail
+  start_accounts
+fi
+say "the stack is up: PostgreSQL, control, head, relay, gateway${ACCOUNTS_UP:+, mail, accounts}"
 say
 
-# shellcheck source=scenarios.sh
-. "$HERE/scenarios.sh"
 run_scenarios "$ONLY"

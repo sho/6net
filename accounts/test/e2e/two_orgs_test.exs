@@ -23,6 +23,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Control.Command
@@ -30,6 +31,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.Invites
 
   @moduletag :e2e
@@ -705,7 +707,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert {200, %{"node_id" => ^laptop}} =
              cli(ctx, laptop_token, :put, "/device", json: %{node_id: laptop})
 
-    assert beta.prefix < acme.prefix and acme.prefix < personal.prefix
+    assert net80(beta.prefix) < net80(acme.prefix) and net80(acme.prefix) < net80(personal.prefix)
 
     assert networks |> Enum.map(& &1["id"]) |> Enum.sort() == Enum.sort([personal.id, acme.id])
     assert Enum.all?(networks, &(&1["pending"] == false))
@@ -1109,6 +1111,105 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert Enum.count(addresses, &in_prefix?(&1, acme.prefix)) == 1
     assert in_prefix?(laptop_docs.config["gateway"]["address"], acme.prefix)
     laptop_docs
+  end
+
+  # A device's sign-in, in this service and in the control plane's claim on
+  # the device (`SixnetAccounts.Cli.DeviceExpiry`).
+  test "a device's sign-in lapses in both, and signing in again on it renews both", ctx do
+    native = ctx.native
+    {browser, ada} = signed_up(unique_email())
+    deliver_all()
+
+    token = cli_login!(ctx, browser, "laptop")
+    material = enrol!(ctx, token, "laptop")["enrollment"]
+    personal = Repo.reload!(Orgs.personal(ada))
+    laptop = addressed!(native, personal.id, register!(material))
+    assert {200, _bound} = cli(ctx, token, :put, "/device", json: %{node_id: laptop})
+
+    claim = fn ->
+      %{"claim_expires_at" => at, "claim_lapsed" => lapsed} =
+        api!(native, :get, "/nodes/#{laptop}", 200)
+
+      {:ok, at, 0} = DateTime.from_iso8601(at)
+      {at, lapsed}
+    end
+
+    days = fn at -> DateTime.diff(at, DateTime.utc_now()) / 86_400 end
+
+    # It joined with the period: the control plane holds it, and the device
+    # list has it from there.
+    {joined_until, false} = claim.()
+    assert_in_delta days.(joined_until), 180, 0.01
+
+    assert Events.poll(wait: 0) == :ok
+
+    assert %Device{sign_in_expires_at: ^joined_until, sign_in_expiry_send: nil} =
+             Repo.get!(Device, laptop)
+
+    assert {200, %{"devices" => [%{"node_id" => ^laptop, "expired" => false}]}} =
+             cli(ctx, token, :get, "/devices")
+
+    # As a device from before there was any expiry: the control plane has none
+    # for it, and the one the deploy gave it here has not been sent. It is sent
+    # late, after it passed.
+    assert %{"claim_expires_at" => nil} =
+             api!(native, :put, "/nodes/#{laptop}/claim-expiry", 200, %{expires_at: nil})
+
+    past = DateTime.add(DateTime.utc_now(), -60, :second)
+
+    Repo.update_all(from(d in Device, where: d.node_id == ^laptop),
+      set: [sign_in_expires_at: past, sign_in_expiry_send: :set]
+    )
+
+    # Here it has lapsed whatever was sent: the saved token is refused on a
+    # read and on a write.
+    assert {401, %{"error" => "device_expired"}} = cli(ctx, token, :get, "/me")
+
+    assert {401, %{"error" => "device_expired"}} =
+             cli(ctx, token, :put, "/device/shares", json: %{port: 22, kind: "ssh"})
+
+    assert DeviceExpiry.waiting() == %{unsent: 1, lapsed: 1}
+
+    # Sent, it is the instant itself, and the claim lapses at once and from
+    # then. Nothing was removed.
+    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
+    assert {^past, true} = claim.()
+    assert DeviceExpiry.waiting() == %{unsent: 0, lapsed: 0}
+    assert %Device{removed_at: nil, sign_in_expires_at: ^past} = Repo.get!(Device, laptop)
+
+    # `6net login` on the device, which needs no token. Its token replaces the
+    # saved one, and both services have the full period again.
+    renewed = cli_login!(ctx, browser, "laptop", laptop)
+    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
+
+    assert {200, %{"token" => %{"node_id" => ^laptop}}} = cli(ctx, renewed, :get, "/me")
+
+    assert {200, %{"devices" => [%{"node_id" => ^laptop, "expired" => false}]}} =
+             cli(ctx, renewed, :get, "/devices")
+
+    assert {401, %{"error" => "unauthorized"}} = cli(ctx, token, :get, "/me")
+
+    {renewed_until, false} = claim.()
+    assert_in_delta days.(renewed_until), 180, 0.01
+
+    assert %Device{sign_in_expires_at: ^renewed_until, sign_in_expiry_send: nil} =
+             Repo.get!(Device, laptop)
+
+    # The device is where it was: the same address in her network.
+    assert {200, %{"address" => "fd06:" <> _}} =
+             api(native, :get, "/networks/#{personal.id}/nodes/#{laptop}")
+
+    # Lapsed again, it can still be logged out: `6net logout` removes the
+    # device with the token it has, and that ends the token.
+    Repo.update_all(from(d in Device, where: d.node_id == ^laptop),
+      set: [sign_in_expires_at: past]
+    )
+
+    assert {401, %{"error" => "device_expired"}} = cli(ctx, renewed, :get, "/me")
+    assert {200, %{"removed" => ^laptop}} = cli(ctx, renewed, :delete, "/device")
+    deliver_all()
+    assert {401, %{"error" => "unauthorized"}} = cli(ctx, renewed, :get, "/me")
+    assert %{"status" => "revoked"} = api!(native, :get, "/nodes/#{laptop}", 200)
   end
 
   ## One device, either tenant first

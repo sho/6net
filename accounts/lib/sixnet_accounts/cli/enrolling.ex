@@ -28,8 +28,10 @@ defmodule SixnetAccounts.Cli.Enrolling do
        * An addition elsewhere that is still on its way does not stop it. Its
          organisation is marked `pending`, and the address follows.
     3. **Minting.** `POST /networks/N/members/P/enrollments`, under the key
-       `enrol:<token id>:<attempt>`. If the answer is lost it is sent once more
-       with the same key, and then the answer is 503 `retry`.
+       `enrol:<token id>:<attempt>`, with the `claim_expires_in` that makes
+       the device's sign-in lapse (`SixnetAccounts.Cli.DeviceExpiry`). If the
+       answer is lost it is sent once more with the same key, and then the
+       answer is 503 `retry`.
     4. **Check again.** In one transaction that takes the account's row and
        then the token's, as ending a token does, the try's key and when it
        expires are written down, and then the account and the token are read.
@@ -53,6 +55,7 @@ defmodule SixnetAccounts.Cli.Enrolling do
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceAuth
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control
@@ -301,7 +304,7 @@ defmodule SixnetAccounts.Cli.Enrolling do
     call = %{
       method: :post,
       path: "/networks/#{personal.id}/members/#{account.id}/enrollments",
-      body: %{"label" => enrolment.label},
+      body: %{"label" => enrolment.label, "claim_expires_in" => DeviceExpiry.claim_expires_in()},
       key: "enrol:#{enrolment.cli_token_id}:#{enrolment.attempt}",
       actor: Commands.actor(account)
     }
