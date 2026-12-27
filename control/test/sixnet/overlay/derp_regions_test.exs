@@ -196,6 +196,72 @@ defmodule Sixnet.Overlay.DerpRegionsTest do
       end
     end
 
+    # The host goes into the URL a relay's metrics are read at, with a
+    # token. Each of these would make that URL name another place.
+    test "a host that is more than a DNS name or an address is refused, and not said" do
+      for host <- [
+            "localhost@127.0.0.1",
+            "user:password@relay-a.example",
+            "localhost?",
+            "relay-a.example?x=1",
+            "relay-a.example#x",
+            "relay-a.example%2e",
+            "relay-a.example\\",
+            "relay-a.example:8443",
+            "192.0.2.7:8443",
+            "[2001:db8::1]:8443",
+            "[relay-a.example]",
+            "[192.0.2.7]",
+            "2001:db8::1%eth0",
+            "[2001:db8::1",
+            "2001:db8::1]",
+            "::g",
+            "relay_a.example",
+            "relay-a..example",
+            ".relay-a.example",
+            "rélay-a.example",
+            String.duplicate("a", 255)
+          ] do
+        regions([Map.merge(@old, %{host: host, preferred: true})])
+        error = refused(~r/relay region 900's host must be a DNS name or an IPv4 or IPv6 address/)
+        refute error.message =~ "password"
+        refute error.message =~ "127.0.0.1"
+
+        settings = Application.get_env(:sixnet, Sixnet.Overlay)[:derp]
+        put(derp_regions: nil, derp: Keyword.put(settings, :host, host))
+        refused(~r/relay region 900's host must be a DNS name or an IPv4 or IPv6 address/)
+        put(derp: settings)
+      end
+    end
+
+    test "a DNS name or an address is taken, and goes into the map as written" do
+      for host <- [
+            "relay-a.example",
+            "RELAY-A.Example",
+            "relay-a.example.",
+            "localhost",
+            "xn--relay-a.example",
+            "192.0.2.7",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "::1",
+            "[::1]",
+            "::ffff:192.0.2.7"
+          ] do
+        regions([Map.merge(@old, %{host: host, preferred: true})])
+        assert DerpRegions.load!() == :ok
+        assert [%{host: ^host}] = DerpRegions.advertised()
+
+        map = Sixnet.Overlay.DerpMap.build(DerpRegions.advertised())
+        assert [%{"HostName" => ^host}] = map["Regions"]["900"]["Nodes"]
+
+        settings = Application.get_env(:sixnet, Sixnet.Overlay)[:derp]
+        put(derp_regions: nil, derp: Keyword.put(settings, :host, host))
+        assert [%{host: ^host}] = DerpRegions.advertised()
+        put(derp: settings)
+      end
+    end
+
     test "a port outside 1 to 65535 is refused" do
       for key <- [:derp_port, :stun_port], port <- [0, -1, 65_536] do
         regions([Map.merge(@old, %{key => port, preferred: true})])

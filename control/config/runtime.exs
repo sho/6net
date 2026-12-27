@@ -162,8 +162,15 @@ if derp_signing_key do
   config :sixnet, Sixnet.Overlay, derp_signing_key: derp_signing_key
 end
 
+# What `Sixnet.Overlay.DerpMetricsWorker` reads each relay's metrics with: one
+# token for the one region, or `<region id>=<token>;...` in the plural. Never
+# both. It checks them at boot.
 if token = text.("OVERLAY_DERP_OPERATIONS_TOKEN", nil) do
   config :sixnet, Sixnet.Overlay.DerpMetricsWorker, token: token
+end
+
+if tokens = text.("OVERLAY_DERP_OPERATIONS_TOKENS", nil) do
+  config :sixnet, Sixnet.Overlay.DerpMetricsWorker, tokens: tokens
 end
 
 if runners = text.("COMPUTER_RUNNERS", nil) do

@@ -48,8 +48,9 @@ defmodule Sixnet.Overlay.DerpRegions do
   - an entry that is not an object, a key it does not know, an id outside
     1 to 65,535 (a node addresses a region in 16 bits), a port outside
     1 to 65,535, or an empty code, name or host;
-  - a host with a space or a control character in it, or a URL where a host
-    name belongs. The six settings' host is held to the same;
+  - a host that is not a DNS name (letters, digits, hyphens and dots) or an
+    IPv4 or IPv6 address, the latter bare or in square brackets. The six
+    settings' host is held to the same;
   - `OVERLAY_DERP_REGION_ID` outside 1 to 65,535, whether or not a host or a
     relay is set;
   - two relay instances with one secret;
@@ -204,8 +205,12 @@ defmodule Sixnet.Overlay.DerpRegions do
     end
   end
 
-  # A host name or an address, and nothing a node could not resolve: no
-  # space, no control character, and no URL.
+  # A DNS name or an IP address, and nothing else. The host is written into a
+  # URL when the relay's metrics are read, with a token: `@`, `?`, `#`, `%`,
+  # `\` or a stray `:` would make that URL name another place. The messages
+  # do not repeat it: what stands before an `@` may be a password.
+  @dns_name ~r/\A[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.?\z/
+
   defp host!(host, id) do
     cond do
       not is_binary(host) or not String.valid?(host) ->
@@ -217,8 +222,45 @@ defmodule Sixnet.Overlay.DerpRegions do
       String.contains?(host, "/") ->
         refuse!("relay region #{id}'s host must be a host name, not a URL or a path")
 
-      true ->
+      host?(host) ->
         host
+
+      true ->
+        refuse!(
+          "relay region #{id}'s host must be a DNS name or an IPv4 or IPv6 address, and " <>
+            "nothing more"
+        )
+    end
+  end
+
+  @doc """
+  Whether `host` is a DNS name or an IP address, and so may be advertised and
+  written into a URL.
+  """
+  @spec host?(term()) :: boolean()
+  def host?(host) when is_binary(host),
+    do: (byte_size(host) <= 254 and host =~ @dns_name) or ipv6?(host)
+
+  def host?(_other), do: false
+
+  @doc """
+  Whether `host` is an IPv6 address, bare or in square brackets. No zone: a
+  `%` has no place in a host that goes into a URL.
+  """
+  @spec ipv6?(String.t()) :: boolean()
+  def ipv6?(host) when is_binary(host) do
+    bare = unbracketed(host)
+
+    bare =~ ~r/\A[0-9A-Fa-f:.]+\z/ and
+      match?({:ok, _address}, :inet.parse_ipv6strict_address(String.to_charlist(bare)))
+  end
+
+  @doc "`host` without the square brackets an IPv6 address may be written in."
+  @spec unbracketed(String.t()) :: String.t()
+  def unbracketed(host) when is_binary(host) do
+    case Regex.run(~r/\A\[(.*)\]\z/s, host) do
+      [_all, inner] -> inner
+      nil -> host
     end
   end
 
