@@ -236,13 +236,28 @@ if connector_manifest_url = trimmed.("CONNECTOR_MANIFEST_URL") do
     raise "CONNECTOR_MANIFEST_URL is the manifest of a release: set CONNECTOR_LATEST_VERSION too"
   end
 
-  case URI.new(connector_manifest_url) do
-    {:ok, %URI{scheme: "https", host: host, userinfo: nil, fragment: nil}}
-    when is_binary(host) and host != "" ->
-      config :sixnet, :connector_manifest_url, connector_manifest_url
+  # The whole of an address a manifest may be published at. A client fetches
+  # the signature at the same address with .sig on the end of the path, so the
+  # address is a path and nothing after it: a query string or a fragment would
+  # take the suffix instead. The client refuses any address outside the same
+  # pattern (client/internal/selfupdate/address.go), and the cases both must
+  # agree on are in test/fixtures/connector/manifest_urls.json. It is written
+  # out and not left to URI because the two languages' parsers disagree about
+  # spaces, escapes, empty ports and more. The first group is the port, the
+  # second the path.
+  manifest_address =
+    ~r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::([1-9][0-9]{0,4}))?((?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+)+)\z"
 
+  with [_address, port, path] <- Regex.run(manifest_address, connector_manifest_url),
+       true <- port == "" or String.to_integer(port) in 1..65_535,
+       false <- Enum.any?(String.split(path, "/"), &(&1 in [".", ".."])),
+       {:ok, %URI{scheme: "https", userinfo: nil, query: nil, fragment: nil}} <-
+         URI.new(connector_manifest_url) do
+    config :sixnet, :connector_manifest_url, connector_manifest_url
+  else
     _invalid ->
-      raise "CONNECTOR_MANIFEST_URL must be an https address with no credentials or fragment"
+      raise "CONNECTOR_MANIFEST_URL must be https://HOST[:PORT]/PATH, with a port from 1 to 65535 " <>
+              "and no credentials, query string or fragment"
   end
 end
 

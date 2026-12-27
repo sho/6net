@@ -36,6 +36,10 @@ defmodule Sixnet.RuntimeConfigTest do
     end)
   end
 
+  @fixtures Path.expand("../fixtures/connector", __DIR__)
+
+  defp fixture(name), do: @fixtures |> Path.join(name) |> File.read!() |> Jason.decode!()
+
   # What config/runtime.exs sets of these, given this environment.
   defp read(env) do
     System.put_env(env)
@@ -98,6 +102,24 @@ defmodule Sixnet.RuntimeConfigTest do
     end
   end
 
+  # The client's suite reads the same file (internal/selfupdate), so a version
+  # is one to both or to neither.
+  test "CONNECTOR_LATEST_VERSION is a version by the grammar the client reads" do
+    %{"ascending" => groups, "invalid" => invalid} = fixture("versions.json")
+
+    for version <- List.flatten(groups) do
+      assert read(%{"CONNECTOR_LATEST_VERSION" => version}) == [connector_latest_version: version]
+    end
+
+    # The setting is trimmed before it is read, so a blank one is unset and a
+    # padded one is the version inside it.
+    for version <- invalid, String.trim(version) == version, version != "" do
+      assert_raise RuntimeError, ~r/CONNECTOR_LATEST_VERSION must be/, fn ->
+        read(%{"CONNECTOR_LATEST_VERSION" => version})
+      end
+    end
+  end
+
   test "CONNECTOR_MANIFEST_URL must be an https address, beside a version" do
     assert read(%{"CONNECTOR_LATEST_VERSION" => "0.1.40", "CONNECTOR_MANIFEST_URL" => @manifest}) ==
              [connector_latest_version: "0.1.40", connector_manifest_url: @manifest]
@@ -105,7 +127,10 @@ defmodule Sixnet.RuntimeConfigTest do
     for url <- ~w(http://releases.example/manifest.json releases.example/manifest.json
                   /downloads/connector/manifest https:// file:///manifest.json
                   https://user:pass@releases.example/manifest.json
-                  https://releases.example/manifest.json#a) do
+                  https://releases.example/manifest.json#a
+                  https://releases.example/manifest.json?track=stable
+                  https://releases.example:0/manifest.json
+                  https://releases.example:65536/manifest.json) do
       assert_raise RuntimeError, ~r/CONNECTOR_MANIFEST_URL must be/, fn ->
         read(%{"CONNECTOR_LATEST_VERSION" => "0.1.40", "CONNECTOR_MANIFEST_URL" => url})
       end
@@ -116,6 +141,53 @@ defmodule Sixnet.RuntimeConfigTest do
 
     assert_raise RuntimeError, ~r/set CONNECTOR_LATEST_VERSION too/, fn ->
       read(%{"CONNECTOR_MANIFEST_URL" => @manifest})
+    end
+  end
+
+  # The client's suite reads the same file (internal/selfupdate), so an
+  # address is a manifest's to both or to neither, and the client's ".sig" is
+  # always on the end of a path.
+  test "CONNECTOR_MANIFEST_URL is an address by the grammar the client fetches" do
+    %{"accepted" => accepted, "rejected" => rejected} = fixture("manifest_urls.json")
+    version = [connector_latest_version: "0.1.40"]
+
+    set = fn url ->
+      read(%{"CONNECTOR_LATEST_VERSION" => "0.1.40", "CONNECTOR_MANIFEST_URL" => url})
+    end
+
+    for %{"url" => url, "signature" => signature} <- accepted do
+      assert set.(url) == version ++ [connector_manifest_url: url]
+      assert signature == url <> ".sig"
+    end
+
+    accepted = MapSet.new(accepted, & &1["url"])
+
+    for %{"url" => url, "why" => why} <- rejected do
+      # The setting is trimmed before it is read. A blank one is unset, and a
+      # padded one is the address inside it, which a node is then sent bare.
+      case String.trim(url) do
+        "" ->
+          assert set.(url) == version
+
+        ^url ->
+          assert_raise RuntimeError, ~r/CONNECTOR_MANIFEST_URL must be/, fn -> set.(url) end
+
+        inside ->
+          assert inside in accepted, "#{inspect(url)} (#{why}) is neither refused nor an address"
+          assert set.(url) == version ++ [connector_manifest_url: inside]
+      end
+    end
+  end
+
+  # The client keeps its own copy of each file both suites read. Two copies
+  # that differ are two contracts, so in a checkout that has both they are the
+  # same bytes. The client's suite makes the same comparison from its side.
+  test "the fixtures the client also reads are the client's bytes" do
+    theirs = Path.expand("../../../client/internal/contracttest/testdata/connector", __DIR__)
+
+    for name <- ~w(manifest_urls.json versions.json), File.exists?(Path.join(theirs, name)) do
+      assert File.read!(Path.join(theirs, name)) == File.read!(Path.join(@fixtures, name)),
+             "#{name} differs from client/internal/contracttest/testdata/connector/#{name}"
     end
   end
 

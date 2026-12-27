@@ -22,6 +22,31 @@ defmodule Sixnet.Overlay.NodeUpdateTest do
     %{dir: dir}
   end
 
+  # The client's suite reads the same file (internal/version), so the two put
+  # any pair of versions in the same order and refuse the same strings.
+  test "compare orders and refuses what the client's does" do
+    %{"ascending" => groups, "invalid" => invalid} =
+      "test/fixtures/connector/versions.json" |> File.read!() |> Jason.decode!()
+
+    indexed = Enum.with_index(groups)
+
+    for {group, i} <- indexed, a <- group, {other, j} <- indexed, b <- other do
+      want =
+        cond do
+          i < j -> :lt
+          i > j -> :gt
+          true -> :eq
+        end
+
+      assert NodeUpdate.compare(a, b) == want, "#{a} against #{b}"
+    end
+
+    for version <- invalid do
+      assert NodeUpdate.compare(version, "1.0.0") == :unknown, inspect(version)
+      assert NodeUpdate.compare("1.0.0", version) == :unknown, inspect(version)
+    end
+  end
+
   test "compare is semver when both parse and :unknown otherwise" do
     assert NodeUpdate.compare("0.1.2", "0.1.10") == :lt
     assert NodeUpdate.compare("0.2.0", "0.1.10") == :gt
