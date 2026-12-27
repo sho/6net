@@ -199,7 +199,7 @@ A tag prepares a release. Publishing the draft is the release:
 | Pull request touching `client/` | Builds all four binaries, the packages and the image, installs the `.deb`, the `.rpm` and the formula, and runs each. Publishes nothing. |
 | Tag `client/vX.Y.Z` | The same, then signs `SHA256SUMS` and attaches the files to a **draft** release. It pushes nothing to any registry, and only maintainers can see a draft. |
 | Run workflow, with a version | The same as a tag, for the chosen ref. |
-| A person publishes the draft | Builds the image for both architectures from the release's tag, checks that the binary inside is the one the published `manifest.json` lists, and pushes `ghcr.io/sho/6net:<version>`. A release that is not a pre-release also moves `:latest`. |
+| A person publishes the draft | Builds the image for both architectures from the release's tag, checks that the binary inside is the one the published `manifest.json` lists, and pushes `ghcr.io/sho/6net:<version>`. It also moves `:latest`, but only forward: not for a pre-release, and not when a newer release is already published (`0.3.5` published after `0.4.0` leaves `:latest` on `0.4.0`). |
 
 Publishing the draft is the only thing that pushes the image, and only the job
 that does it may write to the registry. Nothing in the workflow publishes a
