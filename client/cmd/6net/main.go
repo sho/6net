@@ -37,6 +37,7 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser] 
 6net join --origin https://control.example [--stage] [--yes] [--file] PATH|-
 6net serve [--userspace]
 6net status [--json]
+6net update --check
 6net net check [--json] [--endpoints]
 6net install [--place-binary /usr/local/bin/6net]
 6net uninstall
@@ -53,9 +54,12 @@ control origin separately. Leave revokes this device across ALL organizations.
 
 A device that is on 6net already can belong to more than one organization or
 account at once. Login, or join with another organization's enrollment, adds
-it and asks first, naming the organization: it keeps its key and what it
-belongs to. Off a terminal, pass --yes to agree. Leave asks before removing
-such a device everywhere, and off a terminal refuses without --yes.
+it and asks first, saying every organization it would be added to: it keeps
+its key and what it belongs to. Off a terminal, pass --yes to agree. Leave
+asks before removing such a device everywhere, and off a terminal refuses
+without --yes.
+Status says when the control plane advertises a newer release. Update --check
+asks the release's signed manifest. SIXNET_UPDATE=off silences the notice.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
 Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
@@ -118,7 +122,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	var path, origin, dir, place string
-	var stage, userspace, iface, asJSON, yes bool
+	var stage, userspace, iface, asJSON, yes, check bool
 	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
 	switch cmd {
 	case "join":
@@ -134,6 +138,8 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		f.BoolVar(&userspace, "userspace", false, "run without a system interface")
 	case "status":
 		f.BoolVar(&asJSON, "json", false, "emit JSON")
+	case "update":
+		f.BoolVar(&check, "check", false, "report whether a newer release exists, and install nothing")
 	case "install":
 		f.StringVar(&place, "place-binary", "", "install a root-owned copy at this absolute path")
 	case "leave":
@@ -179,8 +185,10 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if asJSON {
 			return json.NewEncoder(out).Encode(status)
 		}
-		_, err = fmt.Fprint(out, sixnet.RenderStatus(status))
+		_, err = fmt.Fprint(out, sixnet.RenderStatus(status), updateNotice(status))
 		return err
+	case "update":
+		return update(ctx, out, c, check)
 	case "cleanup":
 		if !iface {
 			return bad

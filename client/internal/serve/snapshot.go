@@ -111,6 +111,7 @@ func fromDocument(document *config.Document) state.Status {
 		Organizations: organizations,
 		Services:      services,
 		Egress:        egress,
+		Update:        updateFrom(document.Update),
 	}
 }
 
