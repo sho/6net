@@ -94,7 +94,8 @@ func TestRunningNodeAttachesOnlyWhenAsked(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	n, _, err := startNode(ctx, tsNode, []netip.Addr{netip.MustParseAddr(first)}, stored, store, srv.URL, srv.Client(),
+	base, hop := plaintextHop(t, srv)
+	n, _, err := startNode(ctx, tsNode, []netip.Addr{netip.MustParseAddr(first)}, stored, store, base, hop,
 		time.Now(), 0, 0, 5*time.Second, t.Logf, nil)
 	if err != nil {
 		t.Fatalf("startNode: %v", err)
