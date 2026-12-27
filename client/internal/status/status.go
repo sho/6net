@@ -123,6 +123,13 @@ type Snapshot struct {
 	Services      []state.ServiceStatus `json:"services,omitempty"`
 	Egress        *state.EgressStatus   `json:"egress,omitempty"`
 
+	// Update is what the control plane advertises this node should run, as the
+	// daemon last wrote it down, and nil where it advertised nothing. Render
+	// does not print it: what to do about an update depends on how the binary
+	// was installed, which the command that reads this knows and a library
+	// embedding the client does not.
+	Update *state.UpdateStatus `json:"update,omitempty"`
+
 	// Partial says an identity file is there and this process may not read
 	// it: a person reading the daemon's directory, where node.json and
 	// enrollment.json are root's and 0600. The state is still right — the
@@ -239,6 +246,7 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot.Organizations = last.Organizations
 	snapshot.Services = last.Services
 	snapshot.Egress = last.Egress
+	snapshot.Update = last.Update
 
 	return snapshot, nil
 }

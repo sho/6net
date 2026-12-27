@@ -16,7 +16,8 @@ release holds and how each file is installed and checked.
 | `6net_<version>_<os>_<arch>.tar.gz` | The `6net` binary with its licences, for `darwin` and `linux`, `amd64` and `arm64`. |
 | `6net_<version>_linux_<arch>.deb` and `.rpm` | The same binary at `/usr/bin/6net`. No service, user or script. |
 | `sixnet.rb` | The Homebrew formula for this version. |
-| `manifest.json` | The version and each platform's checksums, for a self-updater. |
+| `manifest.json` | The version and each platform's checksums, for `6net update`. |
+| `manifest.json.sig` | The release key's signature of `manifest.json`. Absent until the release key is set up. |
 | `SHA256SUMS` | The SHA-256 of every file above. |
 | `SHA256SUMS.sigstore.json` | cosign's signature of `SHA256SUMS`. |
 
@@ -138,8 +139,9 @@ read from the Go module cache at the versions `go.mod` pins, so they follow it
 
 ### Update manifest
 
-`manifest.json` is for a self-updater that does not exist yet. Nothing reads
-it today.
+`manifest.json` is what `6net update --check` reads, once it has verified
+`manifest.json.sig` beside it. [Updates](#updates) says what the client does
+with it.
 
 ```json
 {
@@ -157,6 +159,40 @@ block the control plane sends each node (`Sixnet.Overlay.NodeUpdate` in
 `os/arch`. `archives` says where that binary is downloaded from. The manifest
 has no `min_version`: that is the operator's floor, which the control plane
 adds.
+
+## Updates
+
+The client never updates itself unasked. The control plane tells each node
+which release is newest and which is the oldest it supports, and the client
+says so:
+
+```
+$ 6net status
+...
+update
+  0.4.0 is available and this is 0.3.4
+  this build cannot verify updates: install 0.4.0 the way this one was installed
+```
+
+| | |
+|---|---|
+| `6net status` | Ends with an `update` block when the control plane advertises a newer release, and says nothing when it does not. `--json` carries the control plane's block as `update`. |
+| `6net update --check` | Fetches the release's `manifest.json` and `manifest.json.sig` from the address the control plane gave, and reports the manifest's version only if a release key signed it. It installs nothing. |
+| `SIXNET_UPDATE=off` | Silences the notice and the check. |
+| "update required" | The control plane supports only newer versions than this one. `status` says so, whatever `SIXNET_UPDATE` is, and the daemon logs it when it learns so. The daemon keeps running. |
+
+A release is trusted because its manifest is signed by a key compiled into
+the client (`internal/selfupdate/keys.go`), and for no other reason: not
+because the control plane named it, and not because of where it was
+downloaded from. **No release key exists yet, so that list is empty.** A
+build with an empty list reports what the control plane says, marked
+`unverified`, fetches nothing, and `6net update` answers
+`this build cannot verify updates`.
+
+Installing an update with `6net update` is not in this version.
+
+The Go library (`sixnet`) has no updater and does not import one, which a
+test holds it to. A product that embeds the client updates its own binary.
 
 ## Build and test
 
@@ -218,6 +254,44 @@ Still to be decided, by the owner:
 
 The version is the tag without `client/v`. It has no leading `v`, because the
 control plane compares versions as semver.
+
+### Signing the update manifest
+
+`6net update` trusts a release whose `manifest.json` is signed by an ed25519
+key the client was built with. The workflow's `sign-manifest` job makes that
+signature. It is skipped, and a release has no `manifest.json.sig`, until the
+owner has done all of this. None of it has been done, and the job has never
+run.
+
+1. Make the key, on a machine you trust, and keep the file out of every
+   repository:
+
+   ```sh
+   openssl genpkey -algorithm ed25519 -out release-key.pem
+   CLIENT_MANIFEST_SIGNING_KEY="$(cat release-key.pem)" go run ./release/sign public
+   ```
+
+2. Add the line that prints to `releaseKeys` in `internal/selfupdate/keys.go`
+   and merge it. Only builds made after that trust the key.
+3. Create a GitHub environment named `client-release`. Limit its deployment
+   tags to `client/v*` and require a reviewer, so that only a release tag,
+   approved by a person, can reach the key.
+4. Add the contents of `release-key.pem` to that environment as the secret
+   `CLIENT_MANIFEST_SIGNING_KEY`. Not as a repository secret: an environment
+   secret is readable by the one job bound to the environment.
+5. Set the repository variable `SIGN_CLIENT_MANIFEST` to `true`.
+
+From then on a tag signs `manifest.json`, checks the signature the way a
+client does, and attaches `manifest.json.sig` to the draft. The job refuses
+to sign with a key that is not in `releaseKeys` at the tagged commit. If the
+variable is `true` and the secret is missing, the job fails and no draft is
+made, so a release is never silently unsigned. A pull request never signs:
+the job does not run for one.
+
+To replace the key, add the next one to `releaseKeys` one release before
+signing with it, so that every client asked to install a release already
+trusts its key. Change the secret in the release after. Remove the old key
+from the list once no supported client needs it.
 
 ### macOS signing
 

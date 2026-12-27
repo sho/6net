@@ -8,7 +8,10 @@ name: client-release
 #   pull request        builds and checks all of it. Publishes nothing.
 #   client/vX.Y.Z tag   PREPARES a release: builds it all, signs SHA256SUMS with
 #                       cosign and attaches the files to a DRAFT release. It
-#                       pushes nothing to any registry.
+#                       pushes nothing to any registry. Where the owner has
+#                       set up the release key, it also signs manifest.json
+#                       for `6net update`; where they have not, the release
+#                       has no manifest.json.sig and is otherwise the same.
 #   Run workflow        the same, for a version typed in and the chosen ref.
 #   publishing a draft  IS the release, and a person's act; nothing here does
 #                       it. Only then does publish-image build the image from
@@ -320,11 +323,70 @@ jobs:
       - name: Check both hold the binary this run packaged
         run: client/release/check-image.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/release/manifest.json"
 
+  # Signs manifest.json with the release key, which is what lets a client
+  # install this release with `6net update`. client/README.md, "Signing the
+  # update manifest", is the owner's set-up.
+  #
+  # It runs only once the owner has set the repository variable
+  # SIGN_CLIENT_MANIFEST to "true", and never on a pull request. Until then it
+  # is skipped, the environment below is never asked for, and the release has
+  # no manifest.json.sig. The key is a secret of the client-release
+  # environment, so no other job can read it, and the environment's own rules
+  # (which tags, whose approval) decide whether this one may.
+  sign-manifest:
+    needs: [binaries, package]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && vars.SIGN_CLIENT_MANIFEST == 'true' && needs.package.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: client-release
+    steps:
+      - uses: actions/checkout@v4
+
+      # No cache: nothing another run left behind is compiled into the
+      # program that is handed the key.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      - name: Build the signer
+        working-directory: client
+        run: go build -o "$RUNNER_TEMP/sign" ./release/sign
+
+      # The key is in the environment of this one step and of one program.
+      # It refuses a key the client at this commit does not trust.
+      - name: Sign manifest.json
+        env:
+          CLIENT_MANIFEST_SIGNING_KEY: ${{ secrets.CLIENT_MANIFEST_SIGNING_KEY }}
+        run: |
+          if [ -z "$CLIENT_MANIFEST_SIGNING_KEY" ]; then
+            echo "::error::SIGN_CLIENT_MANIFEST is true, and the client-release environment has no CLIENT_MANIFEST_SIGNING_KEY secret."
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/signature"
+          "$RUNNER_TEMP/sign" sign dist/manifest.json "$RUNNER_TEMP/signature/manifest.json.sig"
+
+      # Without the key: what a client will do with the two files.
+      - name: Verify it as a client would
+        run: '"$RUNNER_TEMP/sign" verify dist/manifest.json "$RUNNER_TEMP/signature/manifest.json.sig"'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-signature
+          path: ${{ runner.temp }}/signature/manifest.json.sig
+          if-no-files-found: error
+          retention-days: 7
+
   # Signs SHA256SUMS and attaches everything to a draft release. Never on a
-  # pull request.
+  # pull request. A manifest that was to be signed and could not be stops the
+  # release here, before there is a draft.
   release:
-    needs: [binaries, package, image]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.package.result == 'success' && needs.image.result == 'success' }}
+    needs: [binaries, package, image, sign-manifest]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.package.result == 'success' && needs.image.result == 'success' && (needs.sign-manifest.result == 'success' || needs.sign-manifest.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -337,6 +399,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: release
+          path: dist
+
+      - name: Take the manifest's signature
+        if: needs.sign-manifest.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: manifest-signature
           path: dist
 
       # A release already published is never changed. Publishing a draft that
