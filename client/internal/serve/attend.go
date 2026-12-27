@@ -17,6 +17,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/traffic"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
 )
 
 // Default is the real network: tsnet joins, a real exchange, and the two loops.
@@ -37,6 +38,8 @@ func Default(log func(format string, args ...any)) Deps {
 		},
 
 		Exchange: func(ctx context.Context, env enroll.Env, store *state.Store, session Session) (state.Node, error) {
+			ctx = enroll.WithLog(ctx, logf)
+
 			// state.Node{} rather than the identity: there is none yet, so the
 			// CA this first exchange pins is the one the enrollment carried.
 			base, client, err := enroll.Mothership(env, state.Node{}, session.Node, session.Addresses)
@@ -44,7 +47,7 @@ func Default(log func(format string, args ...any)) Deps {
 				return state.Node{}, err
 			}
 			defer client.CloseIdleConnections()
-			return enroll.Exchange(ctx, client, base, env, store)
+			return enroll.Exchange(ctx, client.Client(), base, env, store)
 		},
 
 		Attend: func(ctx context.Context, opts Options, a Attendance) error {
@@ -166,6 +169,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 			}
 		}
 	}
+	var floor floorNotice
 	return follow(ctx, configs, forwarder, func(document *config.Document) error {
 		next, err := g.prepare(document.Gateway)
 		if err != nil {
@@ -188,6 +192,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		note(ctx, a, advertised, documents, logf)
 
 		logf("config rev %d applied", document.Revision)
+		floor.note(document.Update, version.Connector, logf)
 		return nil
 	}, refreshHook)
 }

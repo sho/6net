@@ -633,8 +633,8 @@ func TestRunFetchesForAnAddressAppearingAfterBoot(t *testing.T) {
 }
 
 // The other half of the same rule: a certificate that already covers what the
-// node holds, and is nowhere near renewal, is left alone. Checking every five
-// seconds is only affordable because checking is not fetching.
+// node holds, and is nowhere near renewal, is left alone. Checking every second
+// is only affordable because checking is not fetching.
 func TestRunLeavesACoveringCertificateAlone(t *testing.T) {
 	server, issues := endpoint(t, testSecret, func(addresses []netip.Addr) issued {
 		return mint(t, "gentility-overlay.internal", addresses,
@@ -660,6 +660,179 @@ func TestRunLeavesACoveringCertificateAlone(t *testing.T) {
 
 	if issues.Load() != 1 {
 		t.Errorf("the endpoint issued %d times, want only the boot fetch", issues.Load())
+	}
+}
+
+// An organization made seconds after another is not made to wait out the
+// minute between two fetches: its address is fetched for at the next check.
+// The floor here is an hour, so a fetch that waited for it would not happen
+// in this test at all.
+func TestANewAddressIsFetchedForWithoutWaitingOutTheFloor(t *testing.T) {
+	booted := netip.MustParseAddr("fd06:6e7:0:1::1")
+	second := netip.MustParseAddr("fd06:6e7:0:2::1")
+	third := netip.MustParseAddr("fd06:6e7:0:3::1")
+
+	server, _ := endpoint(t, testSecret, func(addresses []netip.Addr) issued {
+		return mint(t, "gentility-overlay.internal", addresses,
+			time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour))
+	})
+
+	client := certs(t, server.URL, testSecret)
+	client.CheckEvery = time.Millisecond
+	client.RenewFloor = time.Hour
+	client.RenewRetry = time.Hour
+
+	if _, err := client.Fetch(context.Background(), []netip.Addr{booted}); err != nil {
+		t.Fatalf("the boot fetch: %v", err)
+	}
+
+	held := &atomic.Pointer[[]netip.Addr]{}
+	held.Store(&[]netip.Addr{booted})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go client.Run(ctx, func(context.Context) ([]netip.Addr, error) { return *held.Load(), nil })
+
+	for _, added := range [][]netip.Addr{{booted, second}, {booted, second, third}} {
+		held.Store(&added)
+
+		deadline := time.Now().Add(5 * time.Second)
+		for !client.Current().covers(added) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if !client.Current().covers(added) {
+			t.Fatalf("the certificate never came to name %s, with an hour between renewals", added[len(added)-1])
+		}
+	}
+}
+
+// What the floor was for still holds. A netmap that shows a new address at
+// every check is let through AddressBurst times and then made to wait a floor
+// for each fetch after that.
+func TestFetchesForNewAddressesAreBounded(t *testing.T) {
+	// The clock is the test's, so the endpoint here does not check the
+	// bearer, which carries the time.
+	var issues atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request certRequest
+		_ = json.NewDecoder(r.Body).Decode(&request)
+
+		addresses := make([]netip.Addr, 0, len(request.Addresses))
+		for _, address := range request.Addresses {
+			addresses = append(addresses, netip.MustParseAddr(address))
+		}
+
+		leaf := mint(t, "gentility-overlay.internal", addresses,
+			time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour))
+		issues.Add(1)
+		_ = json.NewEncoder(w).Encode(certResponse{
+			CertificatePEM: leaf.certificatePEM,
+			PrivateKeyPEM:  leaf.privateKeyPEM,
+			CAPEM:          leaf.caPEM,
+			NotBefore:      leaf.notBefore,
+			NotAfter:       leaf.notAfter,
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+
+	var said atomic.Int64
+
+	client := certs(t, server.URL, testSecret)
+	client.Now = func() time.Time { return time.Unix(0, clock.Load()) }
+	client.Log = func(format string, _ ...any) {
+		if strings.Contains(format, "fetching the next at") {
+			said.Add(1)
+		}
+	}
+	client.CheckEvery = time.Millisecond
+	client.RenewFloor = time.Hour
+	client.RenewRetry = time.Hour
+	client.AddressBurst = 2
+
+	if _, err := client.Fetch(context.Background(), testAddresses); err != nil {
+		t.Fatalf("the boot fetch: %v", err)
+	}
+
+	// An address nobody has seen before, at every check.
+	var turn atomic.Uint32
+	flapping := func(context.Context) ([]netip.Addr, error) {
+		n := turn.Add(1)
+		return []netip.Addr{netip.AddrFrom16([16]byte{0xfd, 0x06, 0x06, 0xe7, 0, 0, 0, 1, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n), 0, 0, 0, 1})}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go client.Run(ctx, flapping)
+
+	settled := func(want int64) {
+		t.Helper()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for issues.Load() < want && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		// And a hundred more checks, each of them wanting a fetch.
+		time.Sleep(100 * time.Millisecond)
+
+		if got := issues.Load(); got != want {
+			t.Fatalf("the endpoint issued %d times, want %d", got, want)
+		}
+	}
+
+	// The boot fetch and the two the burst allows.
+	settled(3)
+	if said.Load() != 1 {
+		t.Errorf("the wait was said %d times, want once", said.Load())
+	}
+
+	// A minute short of a floor since those two: still waiting.
+	clock.Add(int64(time.Hour - time.Minute))
+	settled(3)
+
+	// A floor since them: one more, and only one.
+	clock.Add(int64(2 * time.Minute))
+	settled(4)
+
+	// And one more a floor after that.
+	clock.Add(int64(time.Hour))
+	settled(5)
+}
+
+// A renewal still waits out the floor. A leaf that arrives already past its
+// own renewal point is due at every check, and is fetched for once.
+func TestARenewalWaitsOutTheFloor(t *testing.T) {
+	server, issues := endpoint(t, testSecret, func(addresses []netip.Addr) issued {
+		return mint(t, "gentility-overlay.internal", addresses,
+			time.Now().Add(-80*24*time.Hour), time.Now().Add(10*24*time.Hour))
+	})
+
+	client := certs(t, server.URL, testSecret)
+	client.CheckEvery = time.Millisecond
+	client.RenewFloor = time.Hour
+	client.RenewRetry = time.Hour
+
+	if _, err := client.Fetch(context.Background(), testAddresses); err != nil {
+		t.Fatalf("the boot fetch: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go client.Run(ctx, func(context.Context) ([]netip.Addr, error) { return testAddresses, nil })
+
+	deadline := time.Now().Add(5 * time.Second)
+	for issues.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	if got := issues.Load(); got != 2 {
+		t.Errorf("the endpoint issued %d times, want the boot fetch and one renewal", got)
 	}
 }
 

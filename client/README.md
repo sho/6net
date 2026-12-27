@@ -16,7 +16,8 @@ release holds and how each file is installed and checked.
 | `6net_<version>_<os>_<arch>.tar.gz` | The `6net` binary with its licences, for `darwin` and `linux`, `amd64` and `arm64`. |
 | `6net_<version>_linux_<arch>.deb` and `.rpm` | The same binary at `/usr/bin/6net`. No service, user or script. |
 | `sixnet.rb` | The Homebrew formula for this version. |
-| `manifest.json` | The version and each platform's checksums, for a self-updater. |
+| `manifest.json` | The version and each platform's checksums, for `6net update`. |
+| `manifest.json.sig` | The release key's signature of `manifest.json`. Absent until the release key is set up. |
 | `SHA256SUMS` | The SHA-256 of every file above. |
 | `SHA256SUMS.sigstore.json` | cosign's signature of `SHA256SUMS`. |
 
@@ -138,11 +139,13 @@ read from the Go module cache at the versions `go.mod` pins, so they follow it
 
 ### Update manifest
 
-`manifest.json` is for a self-updater that does not exist yet. Nothing reads
-it today.
+`manifest.json` is what `6net update --check` reads, once it has verified
+`manifest.json.sig` beside it. [Updates](#updates) says what the client does
+with it.
 
 ```json
 {
+  "product": "6net",
   "latest_version": "0.3.4",
   "checksums": { "linux/amd64": "<SHA-256 of the 6net binary>" },
   "archives": {
@@ -156,7 +159,78 @@ block the control plane sends each node (`Sixnet.Overlay.NodeUpdate` in
 `control/`): the checksum is of the binary itself, lower hex, keyed by
 `os/arch`. `archives` says where that binary is downloaded from. The manifest
 has no `min_version`: that is the operator's floor, which the control plane
-adds.
+adds. `product` says whose release this is, so that a manifest signed for
+anything else is never taken for the client's.
+
+A client reads these four fields and nothing looser: a manifest with any
+other field, a field spelled in another case, or a field that appears twice
+is refused, signed or not. The workflow checks its manifests with `jq`, and
+two readers that resolved those differently could take different releases
+from the same signed bytes.
+
+## Updates
+
+The client never updates itself unasked. The control plane tells each node
+which release is newest and which is the oldest it supports, and the client
+says so:
+
+```
+$ 6net status
+...
+update
+  0.4.0 is available and this is 0.3.4
+  this build cannot verify updates: install 0.4.0 the way this one was installed
+```
+
+| | |
+|---|---|
+| `6net status` | Ends with an `update` block when the control plane advertises a newer release, and says nothing when it does not. `--json` carries the control plane's block as `update`. |
+| `6net update --check` | Fetches the release's `manifest.json` and `manifest.json.sig` from the address the control plane gave, and reports the manifest's version only if a release key signed it. It installs nothing. |
+| `SIXNET_UPDATE=off` | Silences the notice and the check. |
+| "update required" | The control plane supports only newer versions than this one. `status` says so, whatever `SIXNET_UPDATE` is, and the daemon logs it when it learns so. The daemon keeps running. |
+
+A release is trusted because its manifest is signed by a key compiled into
+the client (`internal/selfupdate/keys.go`), and for no other reason: not
+because the control plane named it, and not because of where it was
+downloaded from. **No release key exists yet, so that list is empty.** A
+build with an empty list reports what the control plane says, marked
+`unverified`, fetches nothing, and `6net update` answers
+`this build cannot verify updates`.
+
+The control plane is believed about which release is newest and where its
+manifest is, and about nothing else. A version it names that is not a
+version, or an address that is not one, is dropped as if it had never been
+set: by the daemon before it writes it down, and again by `6net status` and
+`6net update` when they read it. Nothing the control plane, a release server
+or a manifest says is printed unless it passed one of those two grammars;
+errors, which can carry a server's words, are printed with every byte
+outside printable ASCII escaped.
+
+A release is fetched only from the public internet. The manifest and each
+archive it names are at `https://HOST[:PORT]/PATH`, where `HOST` is a name
+and never an IP address in any spelling. A redirect is followed only to
+another `https` host name, at most five times. Whatever the name resolves
+to, the client connects only to a public address: not to loopback, a
+link-local, private, unique-local or carrier-shared address, nor to one of
+those through NAT64. It uses no proxy, because a proxy would make that
+connection in its place.
+
+The manifest's address is `https://HOST[:PORT]/PATH` and nothing else: no
+credentials, no query string, no fragment, a host name and not an address, a
+port from 1 to 65535. The signature is at the same address with
+`.sig` on the end of the path. The client refuses any other address without
+asking it, and the control plane refuses to start with one, so the two cannot
+disagree about where the signature is. Versions are read the same way on both
+sides too: semver with no leading `v`, no leading zeros, and numbers of at
+most fourteen digits. Each rule has one file of cases that both test suites
+read, `manifest_urls.json` and `versions.json`, kept as the same bytes in
+`internal/contracttest/testdata/connector` and
+`../control/test/fixtures/connector`.
+
+Installing an update with `6net update` is not in this version.
+
+The Go library (`sixnet`) has no updater and does not import one, which a
+test holds it to. A product that embeds the client updates its own binary.
 
 ## Build and test
 
@@ -198,7 +272,7 @@ A tag prepares a release. Publishing the draft is the release:
 |---|---|
 | Pull request touching `client/` | Builds all four binaries, the packages and the image, installs the `.deb`, the `.rpm` and the formula, and runs each. Publishes nothing. |
 | Tag `client/vX.Y.Z` | The same, then signs `SHA256SUMS` and attaches the files to a **draft** release. It pushes nothing to any registry, and only maintainers can see a draft. |
-| Run workflow, with a version | The same as a tag, for the chosen ref. |
+| Run workflow, with a version | The same as a tag, for the chosen ref, except that `manifest.json` is never signed: a version someone typed is not bound to the code it is built from. |
 | A person publishes the draft | Builds the image for both architectures from the release's tag, checks that the binary inside is the one the published `manifest.json` lists, and pushes `ghcr.io/sho/6net:<version>`. It also moves `:latest`, but only forward: not for a pre-release, and not when a newer release is already published (`0.3.5` published after `0.4.0` leaves `:latest` on `0.4.0`). |
 
 Publishing the draft is the only thing that pushes the image, and only the job
@@ -218,6 +292,54 @@ Still to be decided, by the owner:
 
 The version is the tag without `client/v`. It has no leading `v`, because the
 control plane compares versions as semver.
+
+### Signing the update manifest
+
+`6net update` trusts a release whose `manifest.json` is signed by an ed25519
+key the client was built with. The workflow's `sign-manifest` job makes that
+signature. It is skipped, and a release has no `manifest.json.sig`, until the
+owner has done all of this. None of it has been done, and the job has never
+run.
+
+The order matters. A job that names an environment which does not exist
+creates it, with no rules, so the environment and its reviewer come before
+the variable that lets the job run.
+
+1. Make the key, on a machine you trust, and keep the file out of every
+   repository:
+
+   ```sh
+   openssl genpkey -algorithm ed25519 -out release-key.pem
+   CLIENT_MANIFEST_SIGNING_KEY="$(cat release-key.pem)" go run ./release/sign public
+   ```
+
+2. Add the line that prints to `releaseKeys` in `internal/selfupdate/keys.go`
+   and merge it. Only builds made after that trust the key.
+3. Add a tag ruleset to the repository that restricts who may create tags
+   named `client/v*`. Whoever can push such a tag can ask for a signature.
+4. Create a GitHub environment named `client-release`, before anything else
+   below. Limit its deployment tags to `client/v*` and require a reviewer, so
+   that only a release tag, approved by a person, can reach the key. The
+   reviewer should not be the person who pushed the tag: turn on "Prevent
+   self-review".
+5. Add the contents of `release-key.pem` to that environment as the secret
+   `CLIENT_MANIFEST_SIGNING_KEY`. Not as a repository secret: an environment
+   secret is readable by the one job bound to the environment.
+6. Last, set the repository variable `SIGN_CLIENT_MANIFEST` to `true`.
+
+From then on a pushed `client/v*` tag signs `manifest.json`, checks the
+signature the way a client does, and attaches `manifest.json.sig` to the
+draft. The job signs only for a tag push, and only when the tag is the
+version's: "Run workflow" never signs, whatever version is typed. It refuses
+to sign with a key that is not in `releaseKeys` at the tagged commit, and
+refuses a manifest a client would not read. If the variable is `true` and the
+secret is missing, the job fails and no draft is made, so a release is never
+silently unsigned. A pull request never signs: the job does not run for one.
+
+To replace the key, add the next one to `releaseKeys` one release before
+signing with it, so that every client asked to install a release already
+trusts its key. Change the secret in the release after. Remove the old key
+from the list once no supported client needs it.
 
 ### macOS signing
 
@@ -328,13 +450,46 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
 
 The daemon stops and exits 3, which the systemd unit does not restart. It
 learns of a revocation in two ways, and either is enough: the config channel
-answers `401 node_revoked`, or the head answers a poll with `404 node not
+answers `401 node_revoked`, or `403 unknown_peer` from every gateway the
+device could reach it through; or the head answers a poll with `404 node not
 found`. An outage or a restart of the head or the gateway is neither, and is
 waited out.
 
 `6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
 The identity is kept. Run `sudo 6net leave` to remove it, then join again with
 a new enrollment.
+
+### When 6net replaces its gateway's root
+
+A device verifies the gateway with the roots of 6net's own certificate
+authority, and 6net replaces those roots from time to time
+(`control/README.md`, "Replacing the certificate authority's root"). Nothing has
+to be done on the device, and nothing is restarted. The daemon, `6net join`,
+the egress relay, the preflight proxy and an embedded node each do the same
+three things as they run:
+
+- take the roots in a config document on, so that the next request is verified
+  with them, and write them to `node.json`;
+- only then tell 6net which roots they verify with: every config poll carries
+  `trust`, the SHA-256 of each certificate in the pool that request is verified
+  with, in lowercase hex, sorted, with commas between;
+- stop accepting a root once a document no longer carries it.
+
+6net moves its gateway to a new root only when every device has named it. A
+client up to `client/v0.3.3` names nothing and, in every mode but the daemon,
+goes on verifying with the roots it started with, so 6net counts it as not
+ready. A program that builds its own client with `NewGatewayHTTPClient` is in
+the same position: that client keeps the roots it was built with, and is to be
+built again from the `Binding` each `Lifecycle.Update` hands over.
+
+`node.json` only ever holds roots the device could read, and a document never
+takes them away. A document whose `ca_pem` holds no certificate the device can
+read is refused whole and offered again; nothing of it is written down. A
+document with no `ca_pem` is applied and the roots the device has stay, in use
+and in `node.json`. The daemon refuses that one as well, because it takes the
+gateway's address from the same document and will not move to an address
+without the roots that go with it. Either way a device that is stopped and
+started again verifies the gateway with the roots it was using.
 
 ## Platform gateway
 

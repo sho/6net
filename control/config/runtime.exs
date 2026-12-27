@@ -215,6 +215,54 @@ if connector_min_version = trimmed.("CONNECTOR_MIN_VERSION") do
   config :sixnet, :connector_min_version, connector_min_version
 end
 
+# The newest client release nodes are told about, and where its signed
+# manifest is. An operator sets both for each release; with neither, no update
+# is advertised. They go into every node's config, so a value no node could
+# use stops the start.
+connector_latest_version = trimmed.("CONNECTOR_LATEST_VERSION")
+
+if connector_latest_version do
+  case Version.parse(connector_latest_version) do
+    {:ok, _version} ->
+      config :sixnet, :connector_latest_version, connector_latest_version
+
+    :error ->
+      raise "CONNECTOR_LATEST_VERSION must be a version with no leading v, such as 0.4.0"
+  end
+end
+
+if connector_manifest_url = trimmed.("CONNECTOR_MANIFEST_URL") do
+  if is_nil(connector_latest_version) do
+    raise "CONNECTOR_MANIFEST_URL is the manifest of a release: set CONNECTOR_LATEST_VERSION too"
+  end
+
+  # The whole of an address a manifest may be published at. A client fetches
+  # the signature at the same address with .sig on the end of the path, so the
+  # address is a path and nothing after it: a query string or a fragment would
+  # take the suffix instead. The client refuses any address outside the same
+  # pattern (client/internal/advert/address.go), and the cases both must agree
+  # on are in test/fixtures/connector/manifest_urls.json. The host is a name
+  # whose last label starts with a letter, which no spelling of an IP address
+  # is: a client fetches a release only from the public internet, by name. It
+  # is written out and not left to URI because the two languages' parsers
+  # disagree about spaces, escapes, empty ports and more. The first group is
+  # the port, the second the path.
+  manifest_address =
+    ~r"\Ahttps://(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?((?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+)+)\z"
+
+  with [_address, port, path] <- Regex.run(manifest_address, connector_manifest_url),
+       true <- port == "" or String.to_integer(port) in 1..65_535,
+       false <- Enum.any?(String.split(path, "/"), &(&1 in [".", ".."])),
+       {:ok, %URI{scheme: "https", userinfo: nil, query: nil, fragment: nil}} <-
+         URI.new(connector_manifest_url) do
+    config :sixnet, :connector_manifest_url, connector_manifest_url
+  else
+    _invalid ->
+      raise "CONNECTOR_MANIFEST_URL must be https://HOST[:PORT]/PATH, with a host name and not " <>
+              "an IP address, a port from 1 to 65535, and no credentials, query string or fragment"
+  end
+end
+
 # Where the built connectors and their VERSION file are.
 if node_release_dir = trimmed.("NODE_RELEASE_DIR") do
   config :sixnet, :node_release_dir, node_release_dir

@@ -8,8 +8,12 @@ name: client-release
 #   pull request        builds and checks all of it. Publishes nothing.
 #   client/vX.Y.Z tag   PREPARES a release: builds it all, signs SHA256SUMS with
 #                       cosign and attaches the files to a DRAFT release. It
-#                       pushes nothing to any registry.
-#   Run workflow        the same, for a version typed in and the chosen ref.
+#                       pushes nothing to any registry. Where the owner has
+#                       set up the release key, it also signs manifest.json
+#                       for `6net update`; where they have not, the release
+#                       has no manifest.json.sig and is otherwise the same.
+#   Run workflow        the same, for a version typed in and the chosen ref,
+#                       except that it never signs manifest.json.
 #   publishing a draft  IS the release, and a person's act; nothing here does
 #                       it. Only then does publish-image build the image from
 #                       the release's tag, check that it holds the binary in
@@ -181,11 +185,29 @@ jobs:
       - name: Test when latest moves
         run: client/release/moves-latest_test.sh
 
+      # The reader a client has, on the manifest this build wrote. The jq
+      # below is a second reader, and the two must take the same from it.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+
+      - name: Check a client reads the manifest
+        working-directory: client
+        run: go run ./release/sign check dist/manifest.json
+
       - name: Check the checksums and the manifest
         working-directory: client/dist
         run: |
           sha256sum -c SHA256SUMS
+          # A client reads exactly these fields, so the manifest has exactly
+          # these: whose release, which version, and the two lists by platform.
+          test "$(jq -c 'keys' manifest.json)" = '["archives","checksums","latest_version","product"]'
+          test "$(jq -r .product manifest.json)" = 6net
           test "$(jq -r .latest_version manifest.json)" = "$VERSION"
+          test "$(jq -c '.checksums | keys' manifest.json)" = '["darwin/amd64","darwin/arm64","linux/amd64","linux/arm64"]'
+          test "$(jq -c '.archives | keys' manifest.json)" = '["darwin/amd64","darwin/arm64","linux/amd64","linux/arm64"]'
+          test "$(jq -c '[.archives[] | keys] | unique' manifest.json)" = '[["sha256","url"]]'
           for platform in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
             os=${platform%/*} arch=${platform#*/}
             archive=6net_${VERSION}_${os}_${arch}.tar.gz
@@ -320,11 +342,89 @@ jobs:
       - name: Check both hold the binary this run packaged
         run: client/release/check-image.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/release/manifest.json"
 
+  # Signs manifest.json with the release key, which is what lets a client
+  # install this release with `6net update`. client/README.md, "Signing the
+  # update manifest", is the owner's set-up.
+  #
+  # It runs only for a pushed client/v* tag, and only once the owner has set
+  # the repository variable SIGN_CLIENT_MANIFEST to "true". Never on a pull
+  # request, and never from "Run workflow": a version someone typed is not
+  # bound to the code it is built from, and a signature says that it is.
+  # Until the variable is set the job is skipped, the environment below is
+  # never asked for, and the release has no manifest.json.sig. The key is a
+  # secret of the client-release environment, so no other job can read it,
+  # and the environment's own rules (which tags, whose approval) decide
+  # whether this one may.
+  #
+  # Every action here is pinned to a commit: this is the job that builds the
+  # program the key is handed to.
+  sign-manifest:
+    needs: [binaries, package]
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/client/v') && vars.SIGN_CLIENT_MANIFEST == 'true' && needs.package.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: client-release
+    env:
+      VERSION: ${{ needs.binaries.outputs.version }}
+    steps:
+      # What is signed is the release this tag names, built from this tag.
+      - name: Check the tag is this version's
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ] || [ "$GITHUB_REF" != "refs/tags/client/v$VERSION" ]; then
+            echo "::error::$GITHUB_REF is not the tag of version $VERSION, so nothing is signed."
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # No cache: nothing another run left behind is compiled into the
+      # program that is handed the key.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: client/go.mod
+          cache: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: dist
+
+      - name: Check the manifest is this version's
+        run: test "$(jq -r .latest_version dist/manifest.json)" = "$VERSION"
+
+      - name: Build the signer
+        working-directory: client
+        run: go build -o "$RUNNER_TEMP/sign" ./release/sign
+
+      # The key is in the environment of this one step and of one program.
+      # It refuses a key the client at this commit does not trust.
+      - name: Sign manifest.json
+        env:
+          CLIENT_MANIFEST_SIGNING_KEY: ${{ secrets.CLIENT_MANIFEST_SIGNING_KEY }}
+        run: |
+          if [ -z "$CLIENT_MANIFEST_SIGNING_KEY" ]; then
+            echo "::error::SIGN_CLIENT_MANIFEST is true, and the client-release environment has no CLIENT_MANIFEST_SIGNING_KEY secret."
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/signature"
+          "$RUNNER_TEMP/sign" sign dist/manifest.json "$RUNNER_TEMP/signature/manifest.json.sig"
+
+      # Without the key: what a client will do with the two files.
+      - name: Verify it as a client would
+        run: '"$RUNNER_TEMP/sign" verify dist/manifest.json "$RUNNER_TEMP/signature/manifest.json.sig"'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: manifest-signature
+          path: ${{ runner.temp }}/signature/manifest.json.sig
+          if-no-files-found: error
+          retention-days: 7
+
   # Signs SHA256SUMS and attaches everything to a draft release. Never on a
-  # pull request.
+  # pull request. A manifest that was to be signed and could not be stops the
+  # release here, before there is a draft.
   release:
-    needs: [binaries, package, image]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.package.result == 'success' && needs.image.result == 'success' }}
+    needs: [binaries, package, image, sign-manifest]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.package.result == 'success' && needs.image.result == 'success' && (needs.sign-manifest.result == 'success' || needs.sign-manifest.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -337,6 +437,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: release
+          path: dist
+
+      - name: Take the manifest's signature
+        if: needs.sign-manifest.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: manifest-signature
           path: dist
 
       # A release already published is never changed. Publishing a draft that
