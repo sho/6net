@@ -99,7 +99,8 @@ defmodule Sixnet.Api.Nodes do
   RFC 3339 time, or null for never. See `Sixnet.Overlay.ClaimExpiry` for
   what a lapse does and `Sixnet.Overlay.Nodes.set_claim_expiry/5` for the
   rules: the expiry only moves later unless `"shorten"` is true, and the
-  expiry it already has changes nothing.
+  expiry it already has changes nothing. With `"if_none"` true it is set only
+  on a claim that has none.
 
   It finds the tenant's own live claim. A device the tenant does not have, has
   let go of, or that only another tenant has is `{:error, :not_found}`.
@@ -109,8 +110,12 @@ defmodule Sixnet.Api.Nodes do
     with {:ok, node} <- Lookup.node(tenant, id),
          {:ok, expires_at} <- expires_at(attrs),
          {:ok, shorten} <- Params.flag(attrs["shorten"]),
+         {:ok, if_none} <- Params.flag(attrs["if_none"]),
          {:ok, claim} <-
-           Overlay.set_claim_expiry(actor, node, tenant_id, expires_at, shorten: shorten) do
+           Overlay.set_claim_expiry(actor, node, tenant_id, expires_at,
+             shorten: shorten,
+             if_none: if_none
+           ) do
       {:ok, Map.put(claim_expiry(claim), :id, node.id)}
     end
   end

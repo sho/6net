@@ -697,6 +697,46 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert_in_delta seconds_from_now(at), 180 * @day, 60
     end
 
+    test "only if it has none gives a first expiry, and never replaces one", ctx do
+      %{one: one, laptop: laptop} = ctx
+      %{"claim_expires_at" => held} = node(one, laptop)
+
+      # It has one: an earlier time, a later one and a passed one all leave it.
+      for at <- [in_days(30), in_days(400), @past] do
+        assert %{"claim_expires_at" => ^held, "claim_lapsed" => false} =
+                 set(one, laptop, %{expires_at: at, if_none: true, shorten: true})
+      end
+
+      assert said(laptop, "claim_expiry_set") == 0
+
+      # It has none: the time is taken, without `shorten`, and once.
+      set(one, laptop, %{expires_at: nil})
+      first = in_days(90)
+
+      assert %{"claim_expires_at" => taken} =
+               set(one, laptop, %{expires_at: first, if_none: true})
+
+      assert_in_delta seconds_from_now(taken), 90 * @day, 60
+
+      # A renewal since is not replaced by the first one arriving late.
+      %{"claim_expires_at" => renewed} = set(one, laptop, %{expires_at: in_days(180)})
+
+      assert %{"claim_expires_at" => ^renewed} =
+               set(one, laptop, %{expires_at: first, if_none: true})
+
+      # A first expiry that has already passed lapses the claim at once.
+      set(one, laptop, %{expires_at: nil})
+
+      assert %{"claim_expires_at" => @past, "claim_lapsed" => true} =
+               set(one, laptop, %{expires_at: @past, if_none: true})
+
+      run_jobs()
+      assert head_world(laptop)["addresses"] == []
+
+      assert %{"error" => "invalid"} =
+               set(one, laptop, %{expires_at: in_days(1), if_none: "yes"}, 422)
+    end
+
     test "to a time that has passed lapses it from then, and the sweep records it", ctx do
       %{one: one, laptop: laptop} = ctx
       mine = addresses(one, laptop)

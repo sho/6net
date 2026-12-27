@@ -622,6 +622,10 @@ claim now stands.
   that never lapses counts as the latest there is, so giving it a time needs
   `shorten` too. A late repeat of an old renewal therefore cannot bring an
   expiry forward.
+- With `if_none` true the time is taken only by a claim that has no expiry,
+  and one that has an expiry is left as it is, whatever `shorten` says. A
+  tenant giving a first expiry to a claim made before it gave any sends this:
+  arriving late, it cannot replace a renewal made since.
 - A time that has passed, sent with `shorten`, lapses the claim from that call
   on. This is the same as an expiry coming due.
 

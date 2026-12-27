@@ -287,6 +287,11 @@ defmodule Sixnet.Overlay.Nodes do
   either, so the call may be sent again. Either way the claim is answered as
   it now stands.
 
+  With `if_none: true` the time is taken only by a claim that has no expiry,
+  whatever `shorten` says, and one that has an expiry is left as it is. That
+  is for a tenant giving a first expiry to a claim made before it gave any:
+  sent late, it cannot replace a renewal made since.
+
   A later time renews a lapsed claim. A time that has passed makes the claim
   lapsed from this call on, and the next sweep records it.
   """
@@ -304,11 +309,17 @@ defmodule Sixnet.Overlay.Nodes do
     AfterCommit.transact(fn ->
       with {:ok, _locked} <- lock_node(node_id),
            {:ok, claim} <- a_persons_claim(node_id, tenant_id) do
-        if ClaimExpiry.moves?(claim.expires_at, expires_at, Keyword.get(opts, :shorten, false)),
+        if moves_claim_expiry?(claim, expires_at, opts),
           do: move_claim_expiry(actor, claim, expires_at),
           else: {:ok, claim}
       end
     end)
+  end
+
+  defp moves_claim_expiry?(%NodeClaim{expires_at: held}, wanted, opts) do
+    if Keyword.get(opts, :if_none, false),
+      do: is_nil(held) and not is_nil(wanted),
+      else: ClaimExpiry.moves?(held, wanted, Keyword.get(opts, :shorten, false))
   end
 
   defp a_persons_claim(node_id, tenant_id) do
