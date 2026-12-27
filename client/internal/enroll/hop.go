@@ -83,10 +83,13 @@ type Hop struct {
 	current atomic.Pointer[pinned]
 }
 
+// from is the revision of the config document caPEM was installed from, or
+// overlayhttp.NoDocument for the roots a hop is made with.
 type pinned struct {
 	client *http.Client
 	caPEM  string
 	trust  string
+	from   int64
 }
 
 var _ overlayhttp.Hop = (*Hop)(nil)
@@ -106,7 +109,9 @@ func NewHop(
 	}
 
 	hop := &Hop{addr: addr, dial: dial, peer: peer}
-	hop.current.Store(&pinned{client: Client(dial, tlsConfig, peer), caPEM: caPEM, trust: trust})
+	hop.current.Store(&pinned{
+		client: Client(dial, tlsConfig, peer), caPEM: caPEM, trust: trust, from: overlayhttp.NoDocument,
+	})
 	return base, hop, nil
 }
 
@@ -121,23 +126,43 @@ func (h *Hop) Do(request *http.Request) (*http.Response, error) {
 func (h *Hop) Client() *http.Client { return h.current.Load().client }
 
 // Trust names the roots this hop is verifying the gateway with, or "" on a
-// plaintext hop, which verifies with none.
-func (h *Hop) Trust() string { return h.current.Load().trust }
+// plaintext hop, which verifies with none, and the revision of the config
+// document they were installed from. That is overlayhttp.NoDocument until the
+// first document: the roots a hop is made with are the ones the node was
+// started with, whichever document once wrote them down.
+func (h *Hop) Trust() (string, int64) {
+	held := h.current.Load()
+	return held.trust, held.from
+}
 
-// Install takes on the roots a config document carries: calls made after it
-// returns are verified with them and nothing else.
+// Install takes on the roots the config document at revision carries: calls
+// made after it returns are verified with them and nothing else, and Trust
+// says they are from that document.
+//
+// A document that carries the roots this hop already has moves the revision
+// and nothing else. That matters as much as the roots do: 6net takes a node's
+// word for a root it has dropped only when the word is about a document from
+// after the root was taken out, so a hop that went on naming the document it
+// first got its roots from would never be believed.
 //
 // A hop that verifies nothing stays one. Plaintext is the dev recipe's choice
 // for the life of a process, the way it always was; such a hop reports no
 // roots, so 6net never counts it as holding one. A document that carries no
-// roots leaves the ones this hop has, because a hop that verified the gateway
-// a moment ago is not made to stop by a document that says nothing.
+// roots leaves the ones this hop has, and the revision they are from, because
+// a hop that verified the gateway a moment ago is not made to stop by a
+// document that says nothing.
 //
 // A document whose roots cannot be read is refused and the hop keeps what it
 // has. That is retryable: only startup turns unreadable roots into an exit.
-func (h *Hop) Install(caPEM string) error {
+func (h *Hop) Install(caPEM string, revision int64) error {
 	held := h.current.Load()
-	if held.trust == "" || caPEM == "" || caPEM == held.caPEM {
+	if held.trust == "" || caPEM == "" {
+		return nil
+	}
+	if caPEM == held.caPEM {
+		if held.from != revision {
+			h.current.Store(&pinned{client: held.client, caPEM: caPEM, trust: held.trust, from: revision})
+		}
 		return nil
 	}
 
@@ -146,7 +171,7 @@ func (h *Hop) Install(caPEM string) error {
 		return fmt.Errorf("gateway: %v", err)
 	}
 
-	h.current.Store(&pinned{client: Client(h.dial, tlsConfig, h.peer), caPEM: caPEM, trust: trust})
+	h.current.Store(&pinned{client: Client(h.dial, tlsConfig, h.peer), caPEM: caPEM, trust: trust, from: revision})
 	// A connection the old roots verified is not one to make the next call on:
 	// what this hop says it verifies with must be true of every call after.
 	held.client.CloseIdleConnections()

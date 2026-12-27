@@ -351,10 +351,21 @@ three things as they run:
 - only then tell 6net which roots they verify with: every config poll carries
   `trust`, the SHA-256 of each certificate in the pool that request is verified
   with, in lowercase hex, sorted, with commas between;
+- and which document those roots are from: `trust_from`, the revision of the
+  config document they were last installed from. A device is started with the
+  roots in `node.json`, which are from no document it can name, so its first
+  poll after a start carries `trust` alone, and every poll after its first
+  document carries both;
 - stop accepting a root once a document no longer carries it.
 
-6net moves its gateway to a new root only when every device has named it. A
-client up to `client/v0.3.3` names nothing and, in every mode but the daemon,
+A poll is made before it is answered, and the answer may replace the roots the
+poll named. So 6net takes what a device says as true of the document it names
+and of no later one. It moves its gateway to a new root only when every device
+has named the root of a document that carries it, and counts a retired root as
+dropped only on a device's word about a document from after the root was taken
+out. A device that sends `trust` and no `trust_from` is counted on neither.
+
+A client up to `client/v0.3.3` names nothing and, in every mode but the daemon,
 goes on verifying with the roots it started with, so 6net counts it as not
 ready. A program that builds its own client with `NewGatewayHTTPClient` is in
 the same position: that client keeps the roots it was built with, and is to be
