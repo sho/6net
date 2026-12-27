@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/egress"
 	"github.com/sho/6net/client/internal/enroll"
@@ -83,6 +84,8 @@ func attend(ctx context.Context, opts Options, a Attendance, logf func(string, .
 type reportTicks struct {
 	presence, refusal, traffic <-chan time.Time
 	attempts                   <-chan refusal.Attempt
+	// attach is when to look for an enrolment left for this daemon.
+	attach <-chan time.Time
 }
 
 func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string, ...any), dial dialFunc, ticks reportTicks) error {
@@ -148,6 +151,14 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		counted.After = func(time.Duration) <-chan time.Time { return ticks.traffic }
 	}
 	reporters.Go(func() { counted.Run(ctx) })
+
+	// An enrolment the owner of the state directory left for this daemon, to
+	// give this device to a second tenant (internal/attach). The daemon
+	// presents what a person agreed to hand it and attaches nothing of its own
+	// accord. The new addresses arrive the way any others do: the head's next
+	// netmap and the document that follows it.
+	handoffs := attach.Watcher{Store: a.Store, HTTP: g, BaseURL: base, Log: logf, Ticks: ticks.attach}
+	reporters.Go(func() { handoffs.Run(ctx) })
 
 	relay := &relayGeneration{}
 	defer relay.stop()

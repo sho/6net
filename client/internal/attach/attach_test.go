@@ -1,0 +1,588 @@
+package attach
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/state"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	nonce      = "the-tenants-word-kept-off-disk"
+	credential = "the-devices-own-credential"
+	preauth    = "the-unused-preauth-key"
+)
+
+func identity() state.Node {
+	return state.Node{
+		NodeID: "node-1", NodeCredential: credential, LastRevision: state.NoRevision,
+		HeadURL: "https://head.example", Hostname: "box",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, CAPEM: "ca",
+	}
+}
+
+func enrollment() state.Enrollment {
+	return state.Enrollment{
+		EnrollmentID: "enrollment-2", PreauthKey: preauth, Nonce: nonce,
+		HeadURL: "https://head.example", ExpiresAt: time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339),
+		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: "ca",
+	}
+}
+
+// control is the overlay listener's attach endpoint, counting what it is asked.
+type control struct {
+	*httptest.Server
+	calls  atomic.Int32
+	status int
+	body   string
+	bearer atomic.Value
+	sent   atomic.Value
+}
+
+func newControl(t *testing.T) *control {
+	c := &control{status: 200, body: `{"node_id":"node-1","network_id":"network-2"}`}
+	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != enroll.AttachPath {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		c.calls.Add(1)
+		c.bearer.Store(r.Header.Get("Authorization"))
+		raw, _ := io.ReadAll(r.Body)
+		c.sent.Store(string(raw))
+		w.WriteHeader(c.status)
+		_, _ = io.WriteString(w, c.body)
+	}))
+	t.Cleanup(c.Close)
+	return c
+}
+
+func joined(t *testing.T) *state.Store {
+	t.Helper()
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(identity()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartClaims("node-1", state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enrollment-1"}); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// hold takes the state directory the way a running daemon does.
+func hold(t *testing.T, dir string) {
+	t.Helper()
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+}
+
+func sessionAt(c *control, opened *atomic.Int32) func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+	return func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+		opened.Add(1)
+		return c.URL, c.Client(), func() { opened.Add(-1) }, nil
+	}
+}
+
+// noSecretOnDisk reads every file under dir, bar the node's own identity, and
+// wants neither the nonce nor the pre-auth key in any of them.
+func noSecretOnDisk(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		if bytes.Contains(raw, []byte(nonce)) || bytes.Contains(raw, []byte(preauth)) {
+			t.Fatalf("%s holds the enrolment's secret", entry.Name())
+		}
+	}
+}
+
+func TestNoDaemon_TheCommandBringsTheNodeUpAndPresentsTheEnrolment(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	var opened atomic.Int32
+
+	result, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaLogin}, Deps{Session: sessionAt(c, &opened)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != (Result{NodeID: "node-1", NetworkID: "network-2"}) {
+		t.Fatalf("result = %+v", result)
+	}
+	if c.calls.Load() != 1 || c.bearer.Load() != "Bearer "+credential {
+		t.Fatalf("control was asked %d time(s), with the node's credential: %t", c.calls.Load(), c.bearer.Load() == "Bearer "+credential)
+	}
+	if opened.Load() != 0 {
+		t.Fatal("the session brought up for the attach was left open")
+	}
+	// The device is what it was: same identity, and nothing staged to join on.
+	after, err := store.LoadNode()
+	if err != nil || after != identity() {
+		t.Fatalf("the identity changed: %v, %v", after, err)
+	}
+	if _, err := store.LoadEnrollment(); !state.IsNoEnrollment(err) {
+		t.Fatalf("an enrolment was staged: %v", err)
+	}
+	claims, err := store.LoadClaims("node-1")
+	if err != nil || len(claims) != 2 || claims[1].Via != state.ViaLogin || claims[1].NetworkID != "network-2" {
+		t.Fatalf("claims = %+v, %v", claims, err)
+	}
+	noSecretOnDisk(t, store.Dir)
+}
+
+func TestNoDaemon_RefusalsThatNeverReachTheNetwork(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, store *state.Store, opts *Options)
+		code    int
+	}{
+		"a machine that is not on 6net": {
+			prepare: func(t *testing.T, store *state.Store, _ *Options) {
+				if err := store.ClearNode(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			code: exitcodes.Usage,
+		},
+		"an enrolment for another installation": {
+			prepare: func(_ *testing.T, _ *state.Store, opts *Options) {
+				opts.Enrollment.HeadURL = "https://head.elsewhere.example"
+			},
+			code: exitcodes.Usage,
+		},
+		"an expired enrolment": {
+			prepare: func(_ *testing.T, _ *state.Store, opts *Options) {
+				opts.Enrollment.ExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+			},
+			code: exitcodes.MaterialExpired,
+		},
+		"an enrolment with no nonce": {
+			prepare: func(_ *testing.T, _ *state.Store, opts *Options) { opts.Enrollment.Nonce = "" },
+			code:    exitcodes.Usage,
+		},
+		"no word on how the claim is made": {
+			prepare: func(_ *testing.T, _ *state.Store, opts *Options) { opts.Via = "" },
+			code:    exitcodes.Usage,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newControl(t)
+			store := joined(t)
+			var opened atomic.Int32
+			opts := Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment}
+			tc.prepare(t, store, &opts)
+
+			_, err := Run(t.Context(), opts, Deps{Session: sessionAt(c, &opened)})
+			if code, _ := exitcodes.Of(err); err == nil || code != tc.code {
+				t.Fatalf("run = %v (exit %d), want exit %d", err, code, tc.code)
+			}
+			if c.calls.Load() != 0 {
+				t.Fatal("the enrolment was presented")
+			}
+			noSecretOnDisk(t, store.Dir)
+		})
+	}
+}
+
+func TestNoDaemon_ARefusalFromControlIsTheAnswer(t *testing.T) {
+	c := newControl(t)
+	c.status, c.body = 403, `{"error":"refused"}`
+	store := joined(t)
+	var opened atomic.Int32
+
+	_, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment}, Deps{Session: sessionAt(c, &opened)})
+	var refused *enroll.AttachError
+	if !errors.As(err, &refused) || refused.Reason != "refused" {
+		t.Fatalf("run = %v", err)
+	}
+	if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused {
+		t.Fatalf("exit = %d", code)
+	}
+	claims, _ := store.LoadClaims("node-1")
+	if len(claims) != 1 {
+		t.Fatalf("a refused enrolment was left on record: %+v", claims)
+	}
+}
+
+// daemon runs the daemon's half against a state directory this test holds.
+func daemon(t *testing.T, store *state.Store, c *control) (tick chan<- time.Time, logs *narration) {
+	t.Helper()
+	ticks := make(chan time.Time)
+	out := &narration{}
+	watcher := Watcher{Store: store, HTTP: c.Client(), BaseURL: c.URL, Ticks: ticks, Log: out.logf}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); watcher.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return ticks, out
+}
+
+// narration is what a daemon logged, read while it is still running.
+type narration struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (n *narration) logf(format string, args ...any) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	fmt.Fprintf(&n.text, format+"\n", args...)
+}
+
+func (n *narration) String() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.text.String()
+}
+
+func TestDaemon_TheEnrolmentIsHandedOverSpentOnceAndAnswered(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	hold(t, store.Dir)
+	ticks, logs := daemon(t, store, c)
+
+	// The daemon looks while the command waits.
+	go func() {
+		for {
+			select {
+			case ticks <- time.Now():
+				time.Sleep(5 * time.Millisecond)
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+
+	result, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 20 * time.Second},
+		Deps{Poll: 5 * time.Millisecond, Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+			t.Error("a second session was brought up beside the daemon's")
+			return "", nil, nil, errors.New("no")
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != (Result{NodeID: "node-1", NetworkID: "network-2", Daemon: true}) {
+		t.Fatalf("result = %+v", result)
+	}
+	if c.calls.Load() != 1 {
+		t.Fatalf("the enrolment was presented %d time(s)", c.calls.Load())
+	}
+	if c.bearer.Load() != "Bearer "+credential || !strings.Contains(c.sent.Load().(string), nonce) {
+		t.Fatal("the daemon did not present the nonce with the node's credential")
+	}
+	// Nothing of the handoff is left, and the answer was collected.
+	for _, name := range []string{"attach.json", ".attach.taken", ".attach.offer", "attach-outcome.json"} {
+		if _, err := os.Lstat(filepath.Join(store.Dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was left behind: %v", name, err)
+		}
+	}
+	noSecretOnDisk(t, store.Dir)
+	if strings.Contains(logs.String(), nonce) || strings.Contains(logs.String(), preauth) || strings.Contains(logs.String(), credential) {
+		t.Fatalf("the daemon logged a secret: %s", logs.String())
+	}
+	if claims := mustClaims(t, store); len(claims) != 2 || claims[1].EnrollmentID != "enrollment-2" {
+		t.Fatalf("claims = %+v, want the new claim on record", claims)
+	}
+}
+
+func mustClaims(t *testing.T, store *state.Store) []state.Claim {
+	t.Helper()
+	claims, err := store.LoadClaims("node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return claims
+}
+
+// What the daemon writes down never holds the nonce, whatever it was handed.
+func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		request func() state.AttachRequest
+		status  int
+		body    string
+		result  string
+		reason  string
+		calls   int32
+	}{
+		"attached": {
+			request: func() state.AttachRequest { return request() },
+			status:  200, body: `{"node_id":"node-1","network_id":"network-2"}`,
+			result: state.AttachAttached, calls: 1,
+		},
+		"refused": {
+			request: func() state.AttachRequest { return request() },
+			status:  403, body: `{"error":"compromised"}`,
+			result: state.AttachRefused, reason: "compromised", calls: 1,
+		},
+		"control echoes the nonce back as its reason": {
+			request: func() state.AttachRequest { return request() },
+			status:  403, body: `{"error":"` + nonce + `"}`,
+			result: state.AttachRefused, reason: "no reason given", calls: 1,
+		},
+		"control answers with the nonce as the network": {
+			request: func() state.AttachRequest { return request() },
+			status:  200, body: `{"node_id":"node-1","network_id":"` + nonce + `"}`,
+			result: state.AttachFailed, reason: reasonUnanswered, calls: 1,
+		},
+		"no answer": {
+			request: func() state.AttachRequest { return request() },
+			status:  502, body: nonce,
+			result: state.AttachFailed, reason: reasonUnanswered, calls: 1,
+		},
+		"the nonce where the request's id goes": {
+			request: func() state.AttachRequest { r := request(); r.ID = nonce; return r },
+			result:  state.AttachDiscarded, reason: reasonInvalid,
+		},
+		"the nonce where the enrolment's id goes": {
+			request: func() state.AttachRequest { r := request(); r.Enrollment.EnrollmentID = nonce; return r },
+			result:  state.AttachDiscarded, reason: reasonInvalid,
+		},
+		"expired while it waited": {
+			request: func() state.AttachRequest {
+				r := request()
+				r.Enrollment.ExpiresAt = time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
+				return r
+			},
+			result: state.AttachDiscarded, reason: reasonExpired,
+		},
+		"another installation's head": {
+			request: func() state.AttachRequest {
+				r := request()
+				r.Enrollment.HeadURL = "https://head.elsewhere.example"
+				return r
+			},
+			result: state.AttachDiscarded, reason: reasonOtherInstallation,
+		},
+		"another installation's gateway": {
+			request: func() state.AttachRequest { r := request(); r.Enrollment.GatewayCA = "another ca"; return r },
+			result:  state.AttachDiscarded, reason: reasonOtherInstallation,
+		},
+		"no word on how the claim is made": {
+			request: func() state.AttachRequest { r := request(); r.Via = ""; return r },
+			result:  state.AttachDiscarded, reason: reasonInvalid,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newControl(t)
+			if tc.status != 0 {
+				c.status, c.body = tc.status, tc.body
+			}
+			store := joined(t)
+			if err := store.OfferAttach(tc.request()); err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			Watcher{Store: store, HTTP: c.Client(), BaseURL: c.URL, Log: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+			}}.Once(t.Context())
+
+			outcome, err := store.LoadAttachOutcome()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome.Result != tc.result || outcome.Reason != tc.reason {
+				t.Fatalf("outcome = %s %q, want %s %q", outcome.Result, outcome.Reason, tc.result, tc.reason)
+			}
+			if c.calls.Load() != tc.calls {
+				t.Fatalf("the enrolment was presented %d time(s), want %d", c.calls.Load(), tc.calls)
+			}
+			raw, err := json.Marshal(outcome)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte(nonce)) || strings.Contains(logs.String(), nonce) {
+				t.Fatalf("the nonce reached the outcome or the log: %s / %s", raw, logs.String())
+			}
+			// Taken and deleted before anything was written about it.
+			if _, found, _ := store.TakeAttach(); found {
+				t.Fatal("the handoff was still there to be taken again")
+			}
+			noSecretOnDisk(t, store.Dir)
+		})
+	}
+}
+
+func request() state.AttachRequest {
+	return state.AttachRequest{ID: "0123456789abcdef0123456789abcdef", Via: state.ViaEnrollment, Enrollment: enrollment()}
+}
+
+// A daemon that never looks, or one too old to know how, leaves the enrolment
+// unspent, and the command says so within its bound.
+func TestDaemon_NobodyTakesIt_TheEnrolmentIsWithdrawnUnspent(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	hold(t, store.Dir)
+
+	started := time.Now()
+	_, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 150 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond})
+	if !errors.Is(err, ErrNotTaken) {
+		t.Fatalf("run = %v, want %v", err, ErrNotTaken)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("the wait was not bounded: %s", elapsed)
+	}
+	if !strings.Contains(err.Error(), "not spent") {
+		t.Fatalf("the timeout does not say the enrolment is unspent: %v", err)
+	}
+	if c.calls.Load() != 0 {
+		t.Fatal("the enrolment was presented")
+	}
+	noSecretOnDisk(t, store.Dir)
+	// And nothing is left for a daemon that starts later to find.
+	Watcher{Store: store, HTTP: c.Client(), BaseURL: c.URL}.Once(t.Context())
+	if c.calls.Load() != 0 {
+		t.Fatal("a withdrawn enrolment was presented by a daemon that looked later")
+	}
+}
+
+// A daemon that takes the enrolment and then says nothing leaves the command
+// unable to say whether it was spent, and the command says exactly that.
+func TestDaemon_TakenAndUnanswered_TheCommandSaysItMayBeSpent(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+
+	taken := make(chan struct{})
+	go func() {
+		defer close(taken)
+		for t.Context().Err() == nil {
+			if _, found, _ := store.TakeAttach(); found {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	_, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 300 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond})
+	<-taken
+	if !errors.Is(err, ErrUnsettled) {
+		t.Fatalf("run = %v, want %v", err, ErrUnsettled)
+	}
+	if !strings.Contains(err.Error(), "may have been spent") {
+		t.Fatalf("the timeout does not say the enrolment may be spent: %v", err)
+	}
+	noSecretOnDisk(t, store.Dir)
+}
+
+func TestDaemon_TheCommandIsInterrupted_TheEnrolmentIsWithdrawn(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := Run(ctx, Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: time.Minute}, Deps{Poll: 10 * time.Millisecond})
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "not spent") {
+		t.Fatalf("run = %v", err)
+	}
+	if _, found, _ := store.TakeAttach(); found {
+		t.Fatal("an interrupted command left its enrolment for the daemon")
+	}
+}
+
+func TestDaemon_AnEnrolmentAlreadyWaitingIsNotReplaced(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+	earlier := request()
+	if err := store.OfferAttach(earlier); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 100 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "already waiting") {
+		t.Fatalf("run = %v", err)
+	}
+	got, found, err := store.TakeAttach()
+	if err != nil || !found || got != earlier {
+		t.Fatalf("the earlier enrolment was disturbed: %+v, %t, %v", got, found, err)
+	}
+}
+
+func TestDaemon_AStaleAnswerIsNotThisCommandsAnswer(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+	if err := store.SaveAttachOutcome(state.AttachOutcome{ID: "an-earlier-request", Result: state.AttachAttached, NodeID: "node-1", NetworkID: "network-9"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Run(t.Context(), Options{Dir: store.Dir, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 100 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond})
+	if !errors.Is(err, ErrNotTaken) {
+		t.Fatalf("run = %v, want %v", err, ErrNotTaken)
+	}
+}
+
+// A daemon that stopped between taking a handoff and deleting it left a nonce
+// on disk. The next one removes it without presenting it.
+func TestDaemon_WhatAStoppedDaemonLeftIsDeletedAndNotPresented(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	if err := os.WriteFile(filepath.Join(store.Dir, ".attach.taken"), []byte(`{"id":"x","enrollment":{"nonce":"`+nonce+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	ticks := make(chan time.Time)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Watcher{Store: store, HTTP: c.Client(), BaseURL: c.URL, Ticks: ticks}.Run(ctx)
+	}()
+	ticks <- time.Now()
+	cancel()
+	<-done
+	if c.calls.Load() != 0 {
+		t.Fatal("a handoff of unknown fate was presented again")
+	}
+	noSecretOnDisk(t, store.Dir)
+}
+
+func TestSettledAnswers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		outcome state.AttachOutcome
+		code    int
+		is      error
+	}{
+		"refused by control":    {state.AttachOutcome{Result: state.AttachRefused, Reason: "refused", Status: 403}, exitcodes.EnrollRefused, nil},
+		"already claimed":       {state.AttachOutcome{Result: state.AttachRefused, Reason: "already_claimed", Status: 409}, exitcodes.Usage, nil},
+		"capver":                {state.AttachOutcome{Result: state.AttachRefused, Reason: reasonCapver, Status: 426}, exitcodes.CapverTooOld, nil},
+		"expired":               {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonExpired}, exitcodes.MaterialExpired, enroll.ErrAttachExpired},
+		"another installation":  {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonOtherInstallation}, exitcodes.Usage, enroll.ErrOtherInstallation},
+		"unsettled":             {state.AttachOutcome{Result: state.AttachFailed, Reason: reasonUnreachable}, exitcodes.Temporary, nil},
+		"a result nobody knows": {state.AttachOutcome{Result: "celebrated", Reason: nonce}, exitcodes.Temporary, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := settled(tc.outcome)
+			if code, _ := exitcodes.Of(err); err == nil || code != tc.code {
+				t.Fatalf("settled = %v (exit %d), want exit %d", err, code, tc.code)
+			}
+			if tc.is != nil && !errors.Is(err, tc.is) {
+				t.Fatalf("settled = %v, want %v", err, tc.is)
+			}
+			if strings.Contains(err.Error(), nonce) {
+				t.Fatalf("an outcome file's text was printed: %v", err)
+			}
+		})
+	}
+}

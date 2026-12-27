@@ -25,7 +25,7 @@ real engine's PeerAPI URLs in `TestMultiOrgConnections`.
 Sign in with a 6net account using OAuth device authorization (RFC 8628):
 
 ```sh
-6net login [--label NAME] [--accounts-origin URL] [--no-browser]
+6net login [--label NAME] [--accounts-origin URL] [--no-browser] [--yes]
 6net orgs [--json]
 6net accept
 6net devices [--json]
@@ -39,8 +39,11 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   stores the CLI token in a `0600` file inside a `0700` `accounts/` directory
   under the state directory, enrolls the device in memory without writing
   `enrollment.json` to disk, and binds the token to the resulting node. If the
-  device is already joined (`node.json` exists), `6net login` rebinds without
-  re-enrolling.
+  device is already joined (`node.json` exists) and is one of the account's
+  devices, `6net login` rebinds without re-enrolling. If it is joined and is not
+  one of the account's, because an organization enrolled it, `6net login` adds
+  it to the account as the device it is: see
+  [One device, more than one organization](#one-device-more-than-one-organization).
 - `6net accept` never takes an invite link or token as a CLI argument. Paste the
   link or token when prompted, or pipe it on stdin.
 - `6net share` requires an explicit `--org` slug and `--kind` (`ssh`, `desk`,
@@ -48,7 +51,10 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   organization; `api` also allows 6net's gateway.
 - `6net logout` confirms device removal (`DELETE /cli/v1/device`) or token
   revocation (`DELETE /cli/v1/token`) with the accounts service before deleting
-  local credentials and node state.
+  the local login. That removes the device from the account's organizations
+  and from nothing else. The device's key and its service are deleted only
+  when the machine's own record says the account is all the device ever
+  belonged to. Otherwise they are kept and logout says so.
 - `6net policy`, `6net tag` and `6net link` read and change an organisation's
   access policy, the tags on its devices and its links to other organisations.
   The policy language is a subset of Tailscale's policy syntax:
@@ -105,6 +111,51 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
   state directory. The service may already be stopped.
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
+
+### One device, more than one organization
+
+A device is one node with one key. It can belong to an organization that
+enrolled it and to a 6net account at once, in either order, and has an address
+in each. Adding the second never makes it leave the first.
+
+```sh
+# Enrolled by an organization, now added to a 6net account:
+sudo 6net login
+# Joined with `6net login`, now added with an organization's enrollment:
+sudo 6net join --origin https://control.example --file enrollment.json
+```
+
+On a device that is already joined, both commands add it and join nothing.
+The device keeps its key, its credential and its addresses, and presents the
+new enrollment to 6net itself, over the overlay, with its own credential. An
+enrollment for a different 6net installation, or one past its expiry, is
+refused without being used.
+
+- **It asks first.** Either command says which device this is and asks before
+  adding it. Off a terminal there is nobody to ask, so pass `--yes`. An
+  enrollment piped on standard input always needs `--yes`. Declining changes
+  nothing, and a declined `6net login` is undone.
+- **With the daemon running** the command leaves the enrollment for the daemon
+  in a private file in the state directory (`attach.json`, mode `0600`), and
+  waits up to a minute for its answer. The daemon reads the file once and
+  deletes it before using it. If the wait runs out the command says which of
+  two things happened: nothing took the enrollment, so it is unspent, or the
+  daemon took it and has not answered, so it may be spent. A daemon older than
+  this feature never takes it. Restart the daemon after upgrading.
+- **With no daemon running** the command brings the node up in userspace for
+  the length of the call.
+- **Leaving one.** An organization removes the device from itself, and
+  `6net logout` removes it from the account. The other keeps it, with its
+  address and its traffic. When the last one lets go the device is revoked.
+- **`6net logout` keeps the key unless it is sure.** The state directory
+  records how the device came to be held (`claims.json`, no secret in it). A
+  device joined before that record existed has none, and is treated as one
+  another organization may hold.
+- **`sudo 6net leave` still removes the device everywhere.** When a person runs
+  it on a device that may have more than one holder, it says so and asks.
+  `--yes` skips the question. A script, or anything else that is not a
+  terminal, is never asked: `6net leave` there does what it always did, and
+  prints the same warning to standard error.
 
 ### When a device is revoked
 
@@ -186,6 +237,12 @@ return client.Run(ctx)
 
 On subsequent starts call Run directly. Context cancellation closes the
 session. Status, Diagnostics, Revoke and Leave use the same state directory.
+
+A device that is already joined is given to a second organization with
+`client.Attach(ctx, enrollment)`. It keeps its key and its addresses. Stage
+refuses a joined device and Run never spends an enrollment on one, so Attach
+is the only call that adds an organization, and calling it is the consent. An
+embedded node does the same with `(*embedded.Node).Attach`.
 Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
 status is then `sixnet.StateRevoked`. The state directory is kept:
 

@@ -19,12 +19,12 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/accountscli"
+	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/sixnet"
-	"golang.org/x/sys/unix"
 )
 
 type accountDeps struct {
@@ -37,6 +37,46 @@ type accountDeps struct {
 	Hostname         func() (string, error)
 	ServiceInstalled func(sixnet.Service) bool
 	UninstallService func(context.Context, sixnet.Service) error
+	// Attach gives this machine, which is on 6net already, to the tenant an
+	// enrolment was minted by. Nil is the real network (internal/attach).
+	Attach func(ctx context.Context, opts attach.Options) (attach.Result, error)
+}
+
+func (d accountDeps) attach(ctx context.Context, opts attach.Options) (attach.Result, error) {
+	if d.Attach != nil {
+		return d.Attach(ctx, opts)
+	}
+	return attach.Run(ctx, opts, attach.Default(opts.Log))
+}
+
+// errDeclined is a person saying no to a question this program asked.
+var errDeclined = errors.New("declined")
+
+// consent asks a person to agree to something that changes what this machine
+// belongs to, and answers nil only when they did.
+//
+// yes is `--yes`, the agreement of whoever wrote the command line. Without it
+// the question is asked on a terminal and nowhere else: input that is not a
+// person cannot agree to anything, so off a terminal the answer is a refusal
+// that names the flag.
+func (d accountDeps) consent(in io.Reader, prompt io.Writer, yes bool, question string) error {
+	if yes {
+		return nil
+	}
+	if in == nil || d.IsTerminal == nil || !d.IsTerminal(in) {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New("this needs agreement and there is no terminal to ask on; pass --yes to agree"))
+	}
+	fmt.Fprintf(prompt, "%s [y/N] ", question)
+	line, err := bufio.NewReader(io.LimitReader(in, 4096)).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errDeclined
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return nil
+	default:
+		return errDeclined
+	}
 }
 
 func (d accountDeps) serviceInstalled(svc sixnet.Service) bool {
@@ -83,7 +123,7 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	f.SetOutput(io.Discard)
 
 	var dir, accountsOrigin, label, orgSlug, kind, ifMatch string
-	var noBrowser, asJSON bool
+	var noBrowser, asJSON, yes bool
 
 	f.StringVar(&dir, "state-dir", "", "device state directory")
 	f.StringVar(&accountsOrigin, "accounts-origin", "", "accounts service origin (default https://login.6net.io)")
@@ -92,6 +132,7 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	case "login":
 		f.StringVar(&label, "label", "", "device label (defaults to hostname)")
 		f.BoolVar(&noBrowser, "no-browser", false, "do not open a browser automatically")
+		f.BoolVar(&yes, "yes", false, "agree to add a machine that is on 6net already to this account")
 	case "orgs", "devices":
 		f.BoolVar(&asJSON, "json", false, "emit JSON")
 	case "accept", "logout":
@@ -138,7 +179,7 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 		if len(positional) != 0 {
 			return bad
 		}
-		return cmdLogin(ctx, p, accountsOrigin, label, noBrowser, out, deps)
+		return cmdLogin(ctx, p, accountsOrigin, label, noBrowser, yes, in, out, stderr, deps)
 	case "orgs":
 		if len(positional) != 0 {
 			return bad
@@ -187,7 +228,7 @@ func newAccountsClient(baseURL, token string, deps accountDeps) *accountscli.Cli
 	}
 }
 
-func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, labelFlag string, noBrowser bool, out io.Writer, deps accountDeps) error {
+func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, labelFlag string, noBrowser, yes bool, in io.Reader, out, stderr io.Writer, deps accountDeps) error {
 	authStore := &accountscli.AuthStore{Dir: p.StateDir}
 	nodeStore := &state.Store{Dir: p.StateDir}
 
@@ -279,14 +320,26 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 		if err != nil {
 			return err
 		}
-		if me.Token.NodeID != existingNodeID {
+		switch me.Token.NodeID {
+		case existingNodeID:
+			fmt.Fprintf(out, "Logged in as %s (device %s rebound).\n", formatAccountName(me.Account), terminal.Text(existingNodeID))
+			renderOrgsSummary(out, me.Orgs)
+			return nil
+
+		case "":
+			// On 6net, and not as a device of this account: another tenant
+			// enrolled it. It joins this account as the device it is.
+			creds.NodeID = ""
+			if err := authStore.Save(creds); err != nil {
+				return err
+			}
+			return loginAttach(ctx, p, client, authStore, creds, me, existingNodeID, yes, in, out, stderr, deps)
+
+		default:
 			creds.NodeID = me.Token.NodeID
 			_ = authStore.Save(creds)
-			return fmt.Errorf("logged in, but this machine's local node %s was not bound to this account; run `6net leave` first if you want to enroll it as a new device", terminal.Text(existingNodeID))
+			return fmt.Errorf("logged in, but this login is for another device (%s) and not for this machine's (%s); run `6net logout`, then `6net login` again", terminal.Text(me.Token.NodeID), terminal.Text(existingNodeID))
 		}
-		fmt.Fprintf(out, "Logged in as %s (device %s rebound).\n", formatAccountName(me.Account), terminal.Text(existingNodeID))
-		renderOrgsSummary(out, me.Orgs)
-		return nil
 	}
 
 	// Fresh device: enroll, perform in-memory Join+Exchange (never writing enrollment.json), and bind token.
@@ -313,6 +366,9 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 		}
 		env.Product = p
 		env.Interface = false
+		// 6net's own accounts made this identity, which is what lets
+		// `6net logout` say later that nobody else holds it.
+		env.Via = state.ViaLogin
 		joinedNode, err = deps.JoinAndExchange(ctx, env, store)
 		return err
 	})
@@ -330,22 +386,103 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 	}
 
 	fmt.Fprintf(out, "Logged in and joined as %s (%s).\n", terminal.Text(deviceLabel), terminal.Text(joinedNode.NodeID))
-	if len(enrolResp.Networks) > 0 {
-		fmt.Fprintln(out, "Organizations:")
-		for _, n := range enrolResp.Networks {
-			prefix := terminal.Text(n.Prefix)
-			if prefix == "" {
-				prefix = "(pending)"
-			}
-			status := "active"
-			if n.Pending {
-				status = "pending"
-			}
-			fmt.Fprintf(out, "  %s (%s)  %s  [%s]\n", terminal.Text(n.Name), terminal.Text(n.Slug), prefix, status)
-		}
-	}
+	renderEnrolledNetworks(out, enrolResp.Networks)
 	fmt.Fprintln(out, "Run `6net serve` (or `sudo 6net install`) to keep the network connection running.")
 	return nil
+}
+
+// loginAttach adds a machine that is on 6net already to the account that just
+// logged in. The machine keeps its key, its credential and whatever it belongs
+// to, and gains an address in each of the account's organisations.
+//
+// The browser approval said who the account is. This is the machine's side of
+// it: the person at this machine agreeing that it joins that account, asked
+// here because only now is it known that the account does not have the
+// machine. Without that agreement the login is undone and nothing is attached.
+func loginAttach(
+	ctx context.Context,
+	p sixnet.ProductConfig,
+	client *accountscli.Client,
+	authStore *accountscli.AuthStore,
+	creds accountscli.Credentials,
+	me accountscli.MeResponse,
+	nodeID string,
+	yes bool,
+	in io.Reader,
+	out, stderr io.Writer,
+	deps accountDeps,
+) error {
+	account := formatAccountName(me.Account)
+	question := fmt.Sprintf(
+		"This machine is on 6net already, as device %s, and not as a device of %s.\n"+
+			"Add it to that account as %q? It keeps its key and everything it already belongs to,\n"+
+			"and gets an address in each of the account's organisations.",
+		terminal.Text(nodeID), account, terminal.Text(creds.DeviceLabel),
+	)
+	if err := deps.consent(in, stderr, yes, question); err != nil {
+		// Nothing was agreed to, so nothing is kept: a login left behind would
+		// be a token nobody is using.
+		undone := "the login was undone"
+		if endErr := client.EndToken(ctx); endErr != nil {
+			undone = "the login could not be undone at the accounts service; run `6net logout`"
+		} else if clearErr := authStore.Clear(); clearErr != nil {
+			return clearErr
+		}
+		if errors.Is(err, errDeclined) {
+			return fmt.Errorf("this machine was not added to %s, and nothing about it was changed; %s", account, undone)
+		}
+		return fmt.Errorf("this machine is on 6net already and was not added to %s: %w; %s", account, err, undone)
+	}
+
+	enrolResp, err := client.Enrol(ctx, creds.DeviceLabel)
+	if err != nil {
+		var apiErr *accountscli.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "enrolment_held" {
+			return exitcodes.Wrap(exitcodes.Temporary, apiErr)
+		}
+		return err
+	}
+
+	result, err := deps.attach(ctx, attach.Options{
+		Product:    p,
+		Dir:        p.StateDir,
+		Enrollment: enrolResp.Enrollment,
+		Via:        state.ViaLogin,
+	})
+	if err != nil {
+		return fmt.Errorf("logged in, but this machine was not added to the account: %w", err)
+	}
+
+	if err := client.BindDevice(ctx, result.NodeID); err != nil {
+		return fmt.Errorf("this machine was added to the account as %s, but binding the CLI token failed (%w); run `6net login` again to bind", terminal.Text(result.NodeID), err)
+	}
+	creds.NodeID = result.NodeID
+	if err := authStore.Save(creds); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Logged in as %s. This machine (%s) was added to the account as %s and keeps what it already belonged to.\n",
+		account, terminal.Text(result.NodeID), terminal.Text(creds.DeviceLabel))
+	renderEnrolledNetworks(out, enrolResp.Networks)
+	return nil
+}
+
+func renderEnrolledNetworks(out io.Writer, networks []accountscli.EnrolledNetwork) {
+	if len(networks) == 0 {
+		return
+	}
+	fmt.Fprintln(out, "Organizations:")
+	for _, n := range networks {
+		prefix := terminal.Text(n.Prefix)
+		if prefix == "" {
+			prefix = "(pending)"
+		}
+		status := "active"
+		if n.Pending {
+			status = "pending"
+		}
+		fmt.Fprintf(out, "  %s (%s)  %s  [%s]\n", terminal.Text(n.Name), terminal.Text(n.Slug), prefix, status)
+	}
 }
 
 func loadAuthenticatedClient(stateDir, accountsOriginFlag string, deps accountDeps) (*accountscli.Client, accountscli.Credentials, error) {
@@ -1015,15 +1152,42 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return nil
 	}
 
+	// The account has let go of this machine. Whether the machine itself goes
+	// depends on who else has it, and only this machine's own record can say:
+	// the key is deleted only when that record says, positively, that 6net's
+	// accounts are all it was ever given to. A machine joined before the
+	// record existed, or one whose record cannot be read, may be another
+	// organisation's too, and deleting its key would take it from them.
+	const kept = "Logged out. This machine was removed from your account's organizations and the local CLI token was deleted.\n" +
+		"Its key was kept, because it may also belong to an organization that added it another way, and it stays on 6net for that one.\n" +
+		"`sudo 6net leave` removes this machine from 6net everywhere."
+	if !nodeStore.OnlyLogin(localNodeID) {
+		if err := authStore.Clear(); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, kept)
+		return nil
+	}
+
 	svc := sixnet.Service{Product: p, Output: stderr}
+	stopped := false
 	if deps.serviceInstalled(svc) {
 		if err := deps.uninstallService(ctx, svc); err != nil {
 			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w", terminal.Text(resp.Removed), err)
 		}
+		stopped = true
 	}
 
+	keptAfterAll := false
 	if err := exclusiveStateDir(p.StateDir, func(store *state.Store) error {
 		if cur, loadErr := store.LoadNode(); loadErr == nil && cur.NodeID != resp.Removed {
+			return authStore.Clear()
+		}
+		// Asked again now that nothing else can be writing the record: a
+		// daemon may have been adding this machine to an organization while
+		// the question was first asked.
+		if !store.OnlyLogin(resp.Removed) {
+			keptAfterAll = true
 			return authStore.Clear()
 		}
 		if err := store.ClearIdentity(); err != nil {
@@ -1035,6 +1199,13 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return authStore.Clear()
 	}); err != nil {
 		return err
+	}
+	if keptAfterAll {
+		fmt.Fprintln(out, kept)
+		if stopped {
+			fmt.Fprintln(out, "The system service was removed before that was known. Run `sudo 6net install` to start it again.")
+		}
+		return nil
 	}
 
 	fmt.Fprintln(out, "Logged out. This device has been removed from all organizations and local credentials were deleted.")
@@ -1055,29 +1226,7 @@ func formatAccountName(a accountscli.AccountInfo) string {
 }
 
 func exclusiveStateDir(dir string, fn func(*state.Store) error) error {
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
-		return errors.New("use an absolute, dedicated state directory")
-	}
-	if err := os.MkdirAll(dir, 0o711); err != nil {
-		return err
-	}
-	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
-		return err
-	}
-	if int(stat.Uid) != os.Geteuid() || stat.Mode&0o022 != 0 {
-		return errors.New("state directory must be owned by the running account and writable only by it")
-	}
-	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return errors.New("device state busy, stop the running daemon first")
-	}
-	return fn(&state.Store{Dir: dir})
+	return state.Exclusive(dir, fn)
 }
 
 func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.Store, stderr io.Writer) (state.Node, error) {

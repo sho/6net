@@ -227,6 +227,19 @@ func Exchange(ctx context.Context, httpClient *http.Client, base string, env Env
 		node.CAPEM = env.GatewayCA
 	}
 
+	// Who the identity was first given to, written before the identity itself:
+	// an identity with no record reads as "another tenant may hold it", which
+	// is only ever the careful answer, and a record with no identity is
+	// replaced by the next exchange.
+	via := env.Via
+	if via == "" {
+		via = state.ViaEnrollment
+	}
+	first := state.Claim{Via: via, EnrollmentID: env.EnrollmentID, At: time.Now().UTC().Format(time.RFC3339)}
+	if err := store.StartClaims(node.NodeID, first); err != nil {
+		return state.Node{}, fmt.Errorf("enroll: writing down the exchange: %w", err)
+	}
+
 	if err := store.SaveNode(node); err != nil {
 		return state.Node{}, fmt.Errorf("enroll: writing down the exchange: %w", err)
 	}

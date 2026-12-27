@@ -245,8 +245,9 @@ func (s *Store) HoldsMachine() bool {
 }
 
 // ClearIdentity forgets everything that makes this state directory a
-// particular node: the credential, the node key tsnet persisted, and the status
-// snapshot written about the node that is going.
+// particular node: the credential, the node key tsnet persisted, the record of
+// who the node was given to, and the status snapshot written about the node
+// that is going.
 //
 // It is `6net install --replace`'s half of a re-enrolment, and it takes
 // both halves because either one left behind is a node that cannot come up.
@@ -270,6 +271,11 @@ func (s *Store) ClearIdentity() error {
 	}
 	if err := os.Remove(filepath.Join(s.Dir, netCheckFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", netCheckFile, err)
+	}
+	// The record of who the identity was given to goes with the identity: a
+	// record that outlived it would be read as the next one's.
+	if err := s.ClearClaims(); err != nil {
+		return err
 	}
 	// Keep revocation credentials until all other cleanup succeeds.
 	return s.ClearNode()

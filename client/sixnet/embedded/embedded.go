@@ -123,6 +123,8 @@ type Node struct {
 	readyFn   func() bool
 	revFn     func() int64
 	closeFn   func()
+	attachFn  func(context.Context, state.Enrollment) (string, error)
+	attachMu  sync.Mutex
 	closeOnce sync.Once
 	ended     chan error
 
@@ -248,6 +250,16 @@ func startNode(
 			cancel()
 			client.CloseIdleConnections()
 			tsNode.Close()
+		},
+		attachFn: func(ctx context.Context, e state.Enrollment) (string, error) {
+			// The credential on disk, and the trust root the last document
+			// left there.
+			identity, err := store.LoadNode()
+			if err != nil {
+				return "", err
+			}
+			attached, err := enroll.Spend(ctx, client, base, store, identity, e, state.ViaEnrollment, time.Now())
+			return attached.NetworkID, err
 		},
 	}
 
@@ -387,6 +399,20 @@ func (n *Node) Status(ctx context.Context) (Report, error) { return n.statusFn(c
 // address in dst's organization.
 func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 	return n.dialFn(ctx, dst)
+}
+
+// Attach gives this running node to the tenant an enrollment was minted by,
+// and answers the id of the network it joined. The node keeps its key, its
+// credential and every address it has; the new network's addresses arrive
+// with the next config document (Grants).
+//
+// Calling it is the consent: Join and Rejoin never attach. An enrollment for a
+// different 6net installation, or one past its expiry, is refused without
+// being presented. Asking again with the same enrollment answers the same.
+func (n *Node) Attach(ctx context.Context, enrollment state.Enrollment) (string, error) {
+	n.attachMu.Lock()
+	defer n.attachMu.Unlock()
+	return n.attachFn(ctx, enrollment)
 }
 
 // Ended receives an error if the node ends unexpectedly while it is running:
