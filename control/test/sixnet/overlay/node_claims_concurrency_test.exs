@@ -18,6 +18,8 @@ defmodule Sixnet.Overlay.NodeClaimsConcurrencyTest do
   alias Sixnet.Actor
   alias Sixnet.AfterCommit
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.ClaimExpiry
+  alias Sixnet.Overlay.ClaimExpirySweeper
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
@@ -274,6 +276,79 @@ defmodule Sixnet.Overlay.NodeClaimsConcurrencyTest do
 
       assert assert_consistent(ctx.laptop) == [ctx.one.id]
       assert placed(ctx.laptop) == [ctx.one.id]
+    end
+  end
+
+  describe "a renewal held open across the claim's deadline" do
+    defp render_queued(nodes) do
+      unboxed(fn ->
+        Repo.all(
+          from(job in Oban.Job,
+            where: job.worker == "Sixnet.Overlay.RenderWorker",
+            where: job.state in ["available", "scheduled", "retryable"],
+            where: fragment("?->>'node_id'", job.args) in ^Enum.map(nodes, & &1.id),
+            select: fragment("?->>'node_id'", job.args)
+          )
+        )
+      end)
+    end
+
+    defp out?(tenant, node) do
+      unboxed(fn ->
+        network = Repo.get!(Network, tenant.network)
+        ClaimExpiry.lapsed_place?(node.id, network)
+      end)
+    end
+
+    test "has the device's peers rendered again once it commits", %{one: one, laptop: laptop} do
+      peer = unboxed(fn -> join!(one) end)
+      deadline = DateTime.add(unboxed(&ClaimExpiry.clock/0), 4, :second)
+
+      unboxed(fn ->
+        {:ok, _claim} =
+          Overlay.set_claim_expiry(one.actor, laptop, one.id, deadline, shorten: true)
+
+        # Whatever was queued so far is not this test's to count.
+        Repo.delete_all(from(job in Oban.Job, where: job.worker == "Sixnet.Overlay.RenderWorker"))
+      end)
+
+      # The renewal reads the clock and the claim before the deadline, and is
+      # then held with its transaction open.
+      parent = self()
+
+      renewal =
+        Task.async(fn ->
+          unboxed(fn ->
+            AfterCommit.transact(fn ->
+              later = DateTime.add(deadline, 180 * 86_400, :second)
+              {:ok, claim} = Overlay.set_claim_expiry(one.actor, laptop, one.id, later, [])
+              send(parent, {:renewed, ClaimExpiry.clock()})
+              receive do: (:commit -> {:ok, claim})
+            end)
+          end)
+        end)
+
+      assert_receive {:renewed, decided}, 10_000
+
+      assert DateTime.compare(decided, deadline) == :lt,
+             "the renewal was not made before the deadline"
+
+      # The deadline passes. A peer that renders now reads the expiry the
+      # claim had, finds the device out, and drops it.
+      Process.sleep(
+        max(DateTime.diff(deadline, unboxed(&ClaimExpiry.clock/0), :millisecond), 0) + 200
+      )
+
+      assert out?(one, laptop)
+
+      send(renewal.pid, :commit)
+      assert {:ok, %NodeClaim{lapsed_at: nil}} = Task.await(renewal, 10_000)
+
+      # Afterwards nothing is due, so no sweep will ever render that peer: the
+      # renewal has to have queued it, and it did.
+      refute out?(one, laptop)
+      assert unboxed(fn -> ClaimExpirySweeper.sweep() end) == {:ok, %{lapsed: 0}}
+      assert Enum.sort(render_queued([laptop, peer])) == Enum.sort([laptop.id, peer.id])
     end
   end
 

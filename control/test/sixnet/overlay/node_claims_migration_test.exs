@@ -18,10 +18,19 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
   @file_name "20261220000100_create_node_claims.exs"
   @version 20_261_220_000_100
 
+  # What has changed `node_claims` since, which goes down before it and up
+  # after it, as a rollback and a migration run them.
+  @later [{"20261228000100_add_claim_expiry.exs", 20_261_228_000_100}]
+
   setup_all do
-    path = Application.app_dir(:sixnet, "priv/repo/migrations/#{@file_name}")
-    [{migration, _beam}] = Code.require_file(path) || Code.compile_file(path)
-    %{migration: migration}
+    [migration | later] =
+      for {file_name, version} <- [{@file_name, @version} | @later] do
+        path = Application.app_dir(:sixnet, "priv/repo/migrations/#{file_name}")
+        [{migration, _beam}] = Code.require_file(path) || Code.compile_file(path)
+        {version, migration}
+      end
+
+    %{migration: [migration | later]}
   end
 
   setup do
@@ -62,21 +71,32 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
 
   # As `mix ecto.migrate` does it, in a transaction of its own. The test's
   # writes are checked first, as a commit would have.
-  defp migrate(migration, direction) do
+  defp migrate(migrations, direction) do
     Repo.query!("SET CONSTRAINTS ALL IMMEDIATE")
     Repo.query!("SET CONSTRAINTS ALL DEFERRED")
+    migrations = if direction == :down, do: Enum.reverse(migrations), else: migrations
 
     Repo.transaction(fn ->
-      Ecto.Migration.Runner.run(
-        Repo,
-        Repo.config(),
-        @version,
-        migration,
-        :forward,
-        direction,
-        direction,
-        log: false
-      )
+      for {version, migration} <- migrations do
+        # One that is written as a `change` is run backwards to go down.
+        {flow, operation} =
+          cond do
+            function_exported?(migration, direction, 0) -> {:forward, direction}
+            direction == :up -> {:forward, :change}
+            true -> {:backward, :change}
+          end
+
+        Ecto.Migration.Runner.run(
+          Repo,
+          Repo.config(),
+          version,
+          migration,
+          flow,
+          operation,
+          direction,
+          log: false
+        )
+      end
     end)
   end
 
@@ -178,7 +198,8 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
       revoke!(ctx.two, ctx.laptop)
 
       assert {:ok, _} = migrate(ctx.migration, :down)
-      assert Repo.get!(Enrollment, spent).node_id == nil
+      # Read by the column: what came later is down as well, the enrolment's too.
+      assert Repo.one!(from(e in Enrollment, where: e.id == ^spent, select: e.node_id)) == nil
       assert kinds(ctx.laptop) -- ~w(claimed claim_ended) == kinds(ctx.laptop)
 
       assert {:ok, _} = migrate(ctx.migration, :up)
