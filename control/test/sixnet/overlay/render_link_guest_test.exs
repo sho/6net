@@ -130,6 +130,7 @@ defmodule Sixnet.Overlay.RenderLinkGuestTest do
       now: @now,
       nodes: rows.nodes,
       gateway: %{address: @gateway_at, port: 443, ca_pem: nil},
+      gateway_addresses: %{"org-acme" => @gateway_at},
       update: %{latest_version: "0.1.0", min_version: "0.1.0", manifest_url: nil, checksums: %{}}
     })
   end
@@ -202,6 +203,22 @@ defmodule Sixnet.Overlay.RenderLinkGuestTest do
     # Its places are told as they were: the place is the link's to give.
     assert [%{"org" => "acme", "address" => @host_at}] =
              config(rows(@link), rows(@link).host)["grants"]
+  end
+
+  # The organization's gateway is named on a place of the node's own
+  # (`Sixnet.Overlay.Render.config_for/6`), and is not the gateway of a node
+  # that is there by a link, which is given no path to it.
+  test "a place held by a link names no gateway of the organization" do
+    own = rows(nil)
+
+    assert [%{"org" => "acme", "gateway_address" => @gateway_at}] =
+             config(own, own.host)["grants"]
+
+    by_link = rows("link-1")
+    assert [%{"org" => "acme"} = place] = config(by_link, by_link.host)["grants"]
+    refute Map.has_key?(place, "gateway_address")
+
+    assert [%{"gateway_address" => @gateway_at}] = config(by_link, by_link.laptop)["grants"]
   end
 
   test "a relay on a node that is there by a link is no node's egress" do

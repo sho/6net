@@ -493,8 +493,8 @@ defmodule Sixnet.Release do
       Services on devices that are there by a link:
       network <id> (<slug>), tenant <id>
         <label> (node <id>), there by a link from <provider slug>, its place there active
-          api 8080, approved (service <id>): 2 paths, 1 open today
-            explicit from <label> (node <id>), until 2026-12-30T10:00:00Z, open today
+          api 8080, approved (service <id>): 2 paths, 1 drawn today
+            explicit from <label> (node <id>), until 2026-12-30T10:00:00Z, drawn today
             platform_default from <label> (node <id>), no expiry
 
   The second, for each network where such a device holds a path to a service
@@ -502,20 +502,32 @@ defmodule Sixnet.Release do
 
       Paths held by devices that are there by a link:
       network <id> (<slug>), tenant <id>
-        <label> (node <id>), there by a link from <provider slug>, its place there active: 2 paths, 1 open today
-          platform_default to gateway 443 on <label> (node <id>, service <id>), no expiry, open today
+        <label> (node <id>), there by a link from <provider slug>, its place there active: 2 paths, 1 drawn today
+          platform_default to gateway 443 on <label> (node <id>, service <id>), no expiry, drawn today
           explicit to api 8080 on <label> (node <id>, service <id>), until 2026-12-30T10:00:00Z
 
   At most five paths are shown under a service or a device, with how many
   more there are.
 
-  `open today` is a path the releases before this one draw an edge for: the
-  service approved, both places active and the path not lapsed. From the first
-  render under this release that edge is gone at both ends, the device is no
-  longer told of a service on it there, the gateway does not list such a
-  service to lease, and `GET …/check` answers by the policy and the provider's
-  export alone. What the consumer's policy and the provider's export allow is
-  untouched. Tell the tenant before the deploy.
+  `drawn today` is a path the releases before this one could draw an edge for:
+  the service approved, both places active and the path not lapsed. The report
+  reads those facts and no others, so `drawn today` is the most that goes and
+  may count an edge that is not there: none is drawn, for one, where a
+  tenant's claim on the node at either end has lapsed, or while the network
+  has no gateway. From the first render under this release each such edge is gone
+  at both ends, the device is no longer told of a service on it there, the
+  gateway does not list such a service to lease, and `GET …/check` answers by
+  the policy and the provider's export alone. What the consumer's policy and
+  the provider's export allow is untouched. Tell the tenant before the deploy.
+
+  A relay that a network's exit is set to says so on its line:
+
+          egress 8443, approved, the network's selected exit (service <id>): 1 path, 1 drawn today
+
+  From the first render under this release no device leaves through it, so
+  that network has no exit until it selects another relay or clears the
+  selection. The selection itself stays as it was made, and the line of totals
+  counts such relays.
 
   Nothing here is ended or deleted: the rows stay as they are and render
   nothing. The consumer's network can remove each service by its id and
@@ -545,9 +557,11 @@ defmodule Sixnet.Release do
 
     totals =
       "#{length(services)} services on devices that are there by a link " <>
-        "(#{Enum.count(services, &(&1.status == :approved))} approved), in " <>
+        "(#{Enum.count(services, &(&1.status == :approved))} approved" <>
+        selected_exits(Enum.count(services, & &1.selected_exit?)) <>
+        "), in " <>
         "#{services |> Enum.uniq_by(& &1.network.id) |> length()} networks: " <>
-        "#{length(paths)} paths to them, #{Enum.count(paths, & &1.open?)} open today"
+        "#{length(paths)} paths to them, #{Enum.count(paths, & &1.open?)} drawn today"
 
     lines =
       for {network, in_network} <- chunk_by(services, & &1.network),
@@ -567,7 +581,7 @@ defmodule Sixnet.Release do
     totals =
       "#{length(held)} paths held by devices that are there by a link, in " <>
         "#{held |> Enum.uniq_by(& &1.network.id) |> length()} networks: " <>
-        "#{Enum.count(held, & &1.open?)} open today"
+        "#{Enum.count(held, & &1.open?)} drawn today"
 
     lines =
       for {network, in_network} <- chunk_by(held, & &1.network),
@@ -606,27 +620,33 @@ defmodule Sixnet.Release do
 
     case paths do
       [] -> "no paths"
-      [_one] -> "1 path, #{open} open today"
-      _several -> "#{length(paths)} paths, #{open} open today"
+      [_one] -> "1 path, #{open} drawn today"
+      _several -> "#{length(paths)} paths, #{open} drawn today"
     end
   end
 
   defp guest_service_lines(%{paths: paths} = service) do
     [
-      "    #{service.kind} #{service.port}, #{service.status} " <>
-        "(service #{service.service_id}): #{counted(paths)}"
+      "    #{service.kind} #{service.port}, #{service.status}" <>
+        if(service.selected_exit?, do: ", the network's selected exit", else: "") <>
+        " (service #{service.service_id}): #{counted(paths)}"
     ] ++ shown(paths, &[guest_path_line(&1)], "      ")
   end
 
+  # Said only where there is one, so the line reads as it did where there is none.
+  defp selected_exits(0), do: ""
+  defp selected_exits(1), do: ", 1 a network's selected exit"
+  defp selected_exits(count), do: ", #{count} networks' selected exits"
+
   defp guest_path_line(path) do
     "      #{path.basis} from #{path.grantee_label} (node #{path.grantee_node_id}), " <>
-      until(path) <> if(path.open?, do: ", open today", else: "")
+      until(path) <> if(path.open?, do: ", drawn today", else: "")
   end
 
   defp guest_held_line(path) do
     "    #{path.basis} to #{path.kind} #{path.port} on #{path.host_label} " <>
       "(node #{path.host_node_id}, service #{path.service_id}), " <>
-      until(path) <> if(path.open?, do: ", open today", else: "")
+      until(path) <> if(path.open?, do: ", drawn today", else: "")
   end
 
   defp until(%{expires_at: nil}), do: "no expiry"

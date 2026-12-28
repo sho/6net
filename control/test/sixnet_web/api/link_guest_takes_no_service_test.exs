@@ -43,6 +43,7 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
   alias Sixnet.Overlay.ReachGrant
@@ -280,6 +281,118 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
     end
   end
 
+  # A kind the tenant defined is a kind like any other here, whatever its
+  # reach: the door asks how the device comes to be there before it asks
+  # where a kind may be declared.
+  for reach <- ~w(open owner gateway) do
+    test "a service of a kind the tenant defined, reach #{reach}, is refused there too", ctx do
+      name = "mine_#{unquote(reach)}"
+      call!(ctx.cred, :put, "/service-kinds/#{name}", 200, %{reach: unquote(reach)})
+      events = Repo.aggregate(NodeServiceEvent, :count)
+
+      for host <- [ctx.phone, ctx.server] do
+        path = "/networks/#{ctx.acme}/nodes/#{host}/services/9090"
+
+        assert %{"error" => "node_not_active"} =
+                 call!(ctx.cred, :put, path, 409, %{kind: name, approve: true}, acting(ctx.ada))
+
+        assert in_consumer(ctx, host) == @both_allow
+      end
+
+      assert Repo.aggregate(NodeServiceEvent, :count) == events
+    end
+  end
+
+  test "a service of a kind the tenant defined stands where the device has its own place", ctx do
+    call!(ctx.cred, :put, "/service-kinds/mine", 200, %{reach: "open"})
+    path = "/networks/#{ctx.partner}/nodes/#{ctx.server}/services/9090"
+
+    assert %{"kind" => "mine", "state" => "approved"} =
+             call!(ctx.cred, :put, path, 200, %{kind: "mine", approve: true}, acting(ctx.ops))
+
+    assert in_consumer(ctx, ctx.server) == @both_allow
+  end
+
+  # What a kind's definition refuses is refused before the device is asked
+  # about, as a word that is no kind is: nothing is written either way.
+  test "a retired kind of the tenant's, or one on another port than its own, is refused there by its own word",
+       ctx do
+    call!(ctx.cred, :put, "/service-kinds/gone", 200, %{reach: "open"})
+    call!(ctx.cred, :delete, "/service-kinds/gone", 200)
+    call!(ctx.cred, :put, "/service-kinds/fixed", 200, %{reach: "open", port: 9100})
+    events = Repo.aggregate(NodeServiceEvent, :count)
+    path = "/networks/#{ctx.acme}/nodes/#{ctx.server}/services/9090"
+
+    assert %{"error" => "kind_retired"} =
+             call!(ctx.cred, :put, path, 409, %{kind: "gone"}, acting(ctx.ada))
+
+    assert %{"error" => "kind_port"} =
+             call!(ctx.cred, :put, path, 422, %{kind: "fixed"}, acting(ctx.ada))
+
+    assert Repo.aggregate(NodeServiceEvent, :count) == events
+    assert in_consumer(ctx, ctx.server) == @both_allow
+  end
+
+  # The place a link made is the link's for good, standing or ended: the doors
+  # ask whose it is, not whether the link still stands.
+  test "a service is refused on a device whose link was revoked: its place there is still the link's",
+       ctx do
+    # A listener the phone's heartbeat declared there before the rule.
+    beat = %{version: "0.4.1", services: [%{kind: "api", port: 8081}]}
+    credential = node_credential!(ctx.phone)
+    before_the_rule(ctx, ctx.phone, fn -> beat(ctx.partner, ctx.phone, credential, beat) end)
+
+    listeners =
+      from(s in NodeService,
+        where: s.node_id in ^[ctx.phone, ctx.server] and s.organization_id == ^ctx.acme,
+        select: {s.id, s.port, s.status}
+      )
+
+    assert [{copy, 8081, :declared}] = Repo.all(listeners)
+
+    call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link}", 200)
+    settle()
+    events = Repo.aggregate(NodeServiceEvent, :count)
+
+    for host <- [ctx.phone, ctx.server] do
+      assert %NodeGrant{status: :inactive} = guest!(host, ctx.acme)
+      path = "/networks/#{ctx.acme}/nodes/#{host}/services/9090"
+
+      assert %{"error" => "node_not_active"} =
+               call!(ctx.cred, :put, path, 409, %{kind: "api", approve: true}, acting(ctx.ada))
+
+      # What asks before a declaration is written, which does not ask whether
+      # the node holds an address there, says so too.
+      assert {:error, :node_not_active} =
+               Services.declarable(Repo.get!(Node, host), %{
+                 kind: :api,
+                 port: 9090,
+                 organization_id: ctx.acme
+               })
+    end
+
+    # And the listener that stood there is not approved.
+    approval = "/networks/#{ctx.acme}/services/#{copy}/approval"
+
+    assert %{"error" => "node_not_active"} =
+             call!(ctx.cred, :put, approval, 409, %{}, acting(ctx.ada))
+
+    assert Repo.aggregate(NodeServiceEvent, :count) == events
+    assert [{^copy, 8081, :declared}] = Repo.all(listeners)
+  end
+
+  test "what asks whether a declaration would be refused says the same as the door", ctx do
+    for host <- [ctx.phone, ctx.server] do
+      node = Repo.get!(Node, host)
+      asked = %{kind: :api, port: 9090}
+
+      assert {:error, :node_not_active} =
+               Services.declarable(node, Map.put(asked, :organization_id, ctx.acme))
+
+      assert :ok = Services.declarable(node, Map.put(asked, :organization_id, ctx.partner))
+    end
+  end
+
   test "a linked device's heartbeat declares its listener where the device has its own place, and not in the consumer",
        ctx do
     beat = %{version: "0.4.1", services: [%{kind: "api", port: 8081}]}
@@ -378,8 +491,30 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
       assert %{"basis" => "explicit"} = reach(ctx, 201, explicit(box, service))
     end
 
-    test "a gateway approved after the link gives it none, and the consumer's own device its own",
+    test "with its link revoked it is still given none, and none is given to a service on it",
          ctx do
+      api = allowed_before!(ctx)
+      own = service!(ctx.cred, ctx.acme, ctx.laptop, 7070)
+      box = node!(ctx.acme, %{machine_id: machine!(ctx.cred, ctx.acme)})
+
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link}", 200)
+      settle()
+      assert %NodeGrant{status: :inactive} = guest!(ctx.phone, ctx.acme)
+      events = Repo.aggregate(ReachGrantEvent, :count)
+
+      # Held by it, and to a service on it: both are refused with the same word.
+      assert %{"error" => "node_not_active"} = reach(ctx, 409, explicit(ctx.phone, own))
+      assert %{"error" => "node_not_active"} = reach(ctx, 409, explicit(box, api))
+
+      assert {:error, :node_not_active} = Overlay.grant_reach(manager(ctx), asked(ctx.phone, own))
+      assert {:error, :node_not_active} = Overlay.grant_reach(manager(ctx), asked(box, api))
+
+      assert Repo.aggregate(ReachGrantEvent, :count) == events
+    end
+
+    # A network the provider exports to as well, with a device of ada's and no
+    # gateway yet.
+    defp late!(ctx) do
       late = network!(ctx.cred)
       slug = Repo.get!(Network, late).slug
       call!(ctx.cred, :put, "/networks/#{late}/members/#{ctx.ada}", 200)
@@ -404,16 +539,37 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
         assert is_binary(link)
       end
 
+      {late, own}
+    end
+
+    defp paths_in(network) do
+      Repo.all(
+        from(r in ReachGrant,
+          where: r.organization_id == ^network,
+          select: {r.grantee_node_id, r.basis, r.status}
+        )
+      )
+    end
+
+    test "a gateway approved after the link gives it none, and the consumer's own device its own",
+         ctx do
+      {late, own} = late!(ctx)
+
       # The approval derives the platform's paths for every active place there.
       gateway_fixture(Actor.new(:user, id: ctx.ada, network_id: late, role: :manage))
 
-      assert [{own, :platform_default, :active}] ==
-               Repo.all(
-                 from(r in ReachGrant,
-                   where: r.organization_id == ^late,
-                   select: {r.grantee_node_id, r.basis, r.status}
-                 )
-               )
+      assert [{own, :platform_default, :active}] == paths_in(late)
+    end
+
+    test "the gateway placed there by the minute's job gives it none either", ctx do
+      {late, own} = late!(ctx)
+      assert Grants.gateway_service(late) == nil
+      assert late in Enum.map(Grants.networks_without_gateway(), & &1.id)
+
+      assert :ok = perform_job(Sixnet.Overlay.GatewayPlacementWorker, %{})
+
+      assert %NodeService{kind: :gateway, status: :approved} = Grants.gateway_service(late)
+      assert [{own, :platform_default, :active}] == paths_in(late)
     end
 
     # Today a person's reconcile ends the place their device holds by a link
@@ -597,6 +753,101 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
     # The path is there and live, and the policy and the export allow the
     # port: the answer names what allowed it, which is not the path.
+    # A service that is not for others keeps a policy's rules off its port
+    # where it stands on a device of the network's own
+    # (`Sixnet.Overlay.Policy.Compiler.shut_port/1`). No door writes one on a
+    # device that is there by a link, so the row is made here.
+    for kind <- [:vmrunner, :site_runtime], status <- [:declared, :approved] do
+      test "a #{status} #{kind} on the exported port shuts nothing, and its removal opens nothing",
+           ctx do
+        id = put_before!(ctx, ctx.server, 5432, %{kind: "api"})
+
+        Repo.update_all(from(s in NodeService, where: s.id == ^id),
+          set: [kind: unquote(kind), status: unquote(status)]
+        )
+
+        assert in_consumer(ctx, ctx.server).admitted == @both_allow.admitted
+
+        assert %{"allowed" => true, "basis" => "acl_policy", "reach_grant_id" => nil} =
+                 check(ctx, ctx.server, 5432)
+
+        call!(
+          ctx.cred,
+          :delete,
+          "/networks/#{ctx.acme}/services/#{id}",
+          200,
+          %{},
+          acting(ctx.ada)
+        )
+
+        settle()
+
+        assert %{paths: [], admitted: admitted} = in_consumer(ctx, ctx.server)
+        assert admitted == @both_allow.admitted
+      end
+    end
+
+    # The ceiling is asked of the place and not of the kind, so a service of a
+    # kind the tenant defined is under it as the nine are, and the report
+    # lists it by its word. A kind whose reach is `gateway` was never one a
+    # door wrote here: it is declared only on a server the network owns.
+    for reach <- ~w(open owner) do
+      test "a service of a kind the tenant defined, reach #{reach}, opens nothing and is listed",
+           ctx do
+        name = "mine_#{unquote(reach)}"
+        call!(ctx.cred, :put, "/service-kinds/#{name}", 200, %{reach: unquote(reach)})
+        path = "/networks/#{ctx.acme}/nodes/#{ctx.server}/services/9090"
+
+        %{"id" => id, "kind" => ^name, "state" => "approved"} =
+          before_the_rule(ctx, ctx.server, fn ->
+            call!(ctx.cred, :put, path, 200, %{kind: name, approve: true}, acting(ctx.ada))
+          end)
+
+        settle()
+
+        assert in_consumer(ctx, ctx.server).admitted == @both_allow.admitted
+        refute Enum.any?(config(ctx.server)["services"], &(&1["org"] == ctx.acme_slug))
+        assert %{"allowed" => false} = check(ctx, ctx.server, 9090)
+
+        assert [%{service_id: ^id, kind: ^name, port: 9090, status: :approved}] =
+                 OrgLinks.guest_services()
+
+        assert capture_io(fn -> Release.link_guest_services_report() end) =~
+                 "    #{name} 9090, approved (service #{id}): "
+      end
+    end
+
+    # A withdrawn service keeps its port, and the port takes a service again
+    # under the same kind or, with `rekind`, another. Either is a service put
+    # on the device, and is refused as one.
+    test "a withdrawn service there is not put back, under its own kind or another", ctx do
+      call!(ctx.cred, :put, "/service-kinds/mine", 200, %{reach: "open"})
+      call!(ctx.cred, :put, "/service-kinds/other", 200, %{reach: "open"})
+      path = "/networks/#{ctx.acme}/nodes/#{ctx.server}/services/9090"
+
+      %{"id" => id} =
+        before_the_rule(ctx, ctx.server, fn ->
+          call!(ctx.cred, :put, path, 200, %{kind: "mine", approve: true}, acting(ctx.ada))
+        end)
+
+      call!(ctx.cred, :delete, "/networks/#{ctx.acme}/services/#{id}", 200, %{}, acting(ctx.ada))
+      events = Repo.aggregate(NodeServiceEvent, :count)
+
+      for body <- [%{kind: "mine"}, %{kind: "other", rekind: true}, %{kind: "api", rekind: true}] do
+        assert %{"error" => "node_not_active"} =
+                 call!(ctx.cred, :put, path, 409, body, acting(ctx.ada))
+      end
+
+      # Another kind without `rekind` is refused by the port's own word, as
+      # on any device.
+      assert %{"error" => "port_taken", "kind" => "mine", "withdrawn" => true} =
+               call!(ctx.cred, :put, path, 409, %{kind: "api"}, acting(ctx.ada))
+
+      assert Repo.aggregate(NodeServiceEvent, :count) == events
+      assert %NodeService{status: :removed} = Repo.get!(NodeService, id)
+      assert in_consumer(ctx, ctx.server).admitted == @both_allow.admitted
+    end
+
     test "check says the policy allowed the exported port, not a path to a service on it", ctx do
       put_before!(ctx, ctx.phone, 5432, %{kind: "api"})
       settle()
@@ -900,6 +1151,282 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
     end
   end
 
+  describe "a relay written before the rule" do
+    # An approved `egress` on the server's 8443 in the consumer.
+    defp relay_before!(ctx) do
+      path = "/networks/#{ctx.acme}/nodes/#{ctx.server}/services/8443"
+      body = %{kind: "egress", approve: true}
+
+      before_the_rule(ctx, ctx.server, fn ->
+        %{"id" => id} = call!(ctx.cred, :put, path, 200, body, acting(ctx.ada))
+        id
+      end)
+    end
+
+    # A relay on a server of the consumer's own.
+    defp own_relay!(ctx) do
+      box = node!(ctx.acme, %{machine_id: machine!(ctx.cred, ctx.acme)})
+      service!(ctx.cred, ctx.acme, box, 8443, "egress")
+    end
+
+    defp exits(ctx),
+      do: call!(ctx.cred, :get, "/networks/#{ctx.acme}/exits", 200, %{}, acting(ctx.ada))
+
+    defp exit!(ctx, status, id) do
+      path = "/networks/#{ctx.acme}/exit"
+      call!(ctx.cred, :put, path, status, %{service_id: id}, acting(ctx.ada))
+    end
+
+    defp selections, do: Repo.aggregate(Sixnet.Overlay.OrgEgressEvent, :count)
+
+    # A case of the consumer's that starts, and the paths it is given to the
+    # relay the consumer selected.
+    defp case_starts(ctx) do
+      id = UUIDv7.generate()
+      path = "/networks/#{ctx.acme}/subjects/#{id}"
+      call!(ctx.cred, :put, path, 200, %{kind: "runtime", label: "run"})
+      node = node!(ctx.acme, %{case_runtime_id: id})
+      run = Repo.get!(Sixnet.Subjects.Subject, id)
+      until = DateTime.add(DateTime.utc_now(), 3600)
+      scope = Actor.system(:test, network_id: ctx.acme)
+      {node, Grants.derive_for_runtime_start(scope, run, expires_at: until)}
+    end
+
+    test "is not an exit: it cannot be selected and is not offered", ctx do
+      relay = relay_before!(ctx)
+      own = own_relay!(ctx)
+      before = selections()
+
+      assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, relay)
+      assert selections() == before
+
+      assert %{
+               "selected_service_id" => nil,
+               "exits" => [%{"service_id" => ^own, "state" => "approved", "selected" => false}]
+             } = exits(ctx)
+
+      # The consumer's own relay is selected as ever.
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+      assert %{"exits" => [%{"service_id" => ^own, "selected" => true}]} = exits(ctx)
+
+      # With the link revoked the device's place there is still the link's.
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link}", 200)
+      settle()
+      assert %NodeGrant{status: :inactive} = guest!(ctx.server, ctx.acme)
+      assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, relay)
+      assert %{"exits" => [%{"service_id" => ^own}]} = exits(ctx)
+    end
+
+    test "one selected before the rule gives a case no path once its link is revoked", ctx do
+      relay = relay_before!(ctx)
+      before_the_rule(ctx, ctx.server, fn -> exit!(ctx, 200, relay) end)
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link}", 200)
+      settle()
+
+      assert %{"selected_service_id" => ^relay, "exits" => []} = exits(ctx)
+      assert {_node, {:ok, []}} = case_starts(ctx)
+      assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, relay)
+
+      ask = %{source_address: address!(ctx.acme, gateway(ctx)), host: "example.com", port: 443}
+
+      assert {:ok, %{decision: :refuse, reason: "not_selected"}} ==
+               Overlay.admit_egress(Repo.get!(Node, ctx.server), ask)
+    end
+
+    test "one selected before the rule stays the selection, and is no exit", ctx do
+      relay = relay_before!(ctx)
+      own = own_relay!(ctx)
+      before_the_rule(ctx, ctx.server, fn -> exit!(ctx, 200, relay) end)
+      settle()
+
+      # The selection is as the consumer made it, and none of the exits on
+      # offer answers to it.
+      assert %{
+               "selected_service_id" => ^relay,
+               "exits" => [%{"service_id" => ^own, "selected" => false}]
+             } = exits(ctx)
+
+      assert config(ctx.laptop)["egress"] == nil
+
+      # A case that starts is given no path to it, and is not failed for it.
+      {node, given} = case_starts(ctx)
+      assert given == {:ok, []}
+      assert held(ctx, node) == [{:platform_default, :gateway, 443, :active}]
+
+      # Naming it again is refused as naming it first is, and the selection
+      # stays as it was made.
+      before = selections()
+      assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, relay)
+      assert selections() == before
+      assert %{"selected_service_id" => ^relay} = exits(ctx)
+
+      # The consumer selects another, and cannot go back. Its own relay named
+      # again is the decision already made: 200, and nothing written.
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+      before = selections()
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+      assert selections() == before
+      assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, relay)
+      assert {_node, {:ok, [%ReachGrant{basis: :org_egress_selection}]}} = case_starts(ctx)
+    end
+
+    # Naming the selection again writes nothing and is refused only for a
+    # relay on a device that is there by a link. On a node of the
+    # organisation's own it is the decision already made, though the node is
+    # no longer one a relay could be selected on.
+    test "the selection named again is answered as ever on a node of the organisation's own",
+         ctx do
+      box = node!(ctx.acme, %{machine_id: machine!(ctx.cred, ctx.acme)})
+      own = service!(ctx.cred, ctx.acme, box, 8443, "egress")
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+
+      Repo.update_all(from(n in Node, where: n.id == ^box), set: [status: :revoked])
+      before = selections()
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+      assert selections() == before
+
+      # Cleared, it is named for the first time and is refused as any relay
+      # on such a node is.
+      call!(ctx.cred, :delete, "/networks/#{ctx.acme}/exit", 200, %{}, acting(ctx.ada))
+      assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, own)
+    end
+
+    # The relay asks the control plane about each connection it is handed
+    # (`Sixnet.Overlay.Egress`), and is answered as the organisation's relay
+    # only where it is one.
+    test "one selected before the rule is answered as no relay of the organisation's", ctx do
+      relay = relay_before!(ctx)
+      own = own_relay!(ctx)
+      before_the_rule(ctx, ctx.server, fn -> exit!(ctx, 200, relay) end)
+      settle()
+
+      {run, {:ok, []}} = case_starts(ctx)
+      facts = Repo.aggregate(Sixnet.Overlay.EgressFact, :count)
+
+      # The platform's own traffic, for which the gateway's path stands with
+      # no expiry, and a case's.
+      for source <- [gateway(ctx), run] do
+        ask = %{source_address: address!(ctx.acme, source), host: "example.com", port: 443}
+
+        assert {:ok, %{decision: :refuse, reason: "not_selected"}} ==
+                 Overlay.admit_egress(Repo.get!(Node, ctx.server), ask)
+      end
+
+      assert Repo.aggregate(Sixnet.Overlay.EgressFact, :count) == facts
+
+      # A relay of the consumer's own is answered as its relay.
+      exit!(ctx, 200, own)
+      %NodeService{node_id: box} = Repo.get!(NodeService, own)
+      ask = %{source_address: address!(ctx.acme, gateway(ctx)), host: "example.com", port: 443}
+
+      assert {:ok, %{decision: :admit, fact_id: _}} =
+               Overlay.admit_egress(Repo.get!(Node, box), ask)
+    end
+
+    test "one selected before the rule is cleared as ever", ctx do
+      relay = relay_before!(ctx)
+      before_the_rule(ctx, ctx.server, fn -> exit!(ctx, 200, relay) end)
+
+      assert %{"selected_service_id" => nil} =
+               call!(ctx.cred, :delete, "/networks/#{ctx.acme}/exit", 200, %{}, acting(ctx.ada))
+
+      assert %{"selected_service_id" => nil, "exits" => []} = exits(ctx)
+    end
+  end
+
+  # Whose a place is, is read off `node_grants.link_id` for as long as the
+  # row stands. So the row it names stays.
+  describe "a link that has guest places" do
+    test "cannot be deleted, standing or revoked", ctx do
+      link = Repo.get!(OrgLink, ctx.link)
+
+      refused = fn ->
+        assert_raise Ecto.ConstraintError,
+                     ~r/"node_grants_link_id_fkey" \(foreign_key_constraint\)/,
+                     fn ->
+                       Repo.delete(link)
+                     end
+
+        assert %Postgrex.Error{postgres: %{code: :foreign_key_violation}} =
+                 catch_error(Repo.delete_all(from(l in OrgLink, where: l.id == ^ctx.link)))
+      end
+
+      refused.()
+
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link}", 200)
+      settle()
+      assert %OrgLink{status: :revoked} = Repo.get!(OrgLink, ctx.link)
+
+      for host <- [ctx.phone, ctx.server] do
+        assert %NodeGrant{status: :inactive, link_id: link_id} = guest!(host, ctx.acme)
+        assert link_id == ctx.link
+      end
+
+      refused.()
+      assert Repo.get!(OrgLink, ctx.link)
+    end
+
+    test "is all the database keeps: one that made no place is not held", ctx do
+      other = network!(ctx.cred)
+      slug = Repo.get!(Network, other).slug
+
+      %{"link" => %{"id" => pending}} =
+        call!(ctx.cred, :post, "/networks/#{ctx.partner}/links", 201, %{consumer_slug: slug})
+
+      refute Repo.exists?(from(g in NodeGrant, where: g.link_id == ^pending))
+      assert {1, nil} = Repo.delete_all(from(l in OrgLink, where: l.id == ^pending))
+    end
+
+    # Links end by status. A network's deletion would take its links with it
+    # (`org_links.provider_org_id`, `consumer_org_id`), so that is asked too.
+    test "and nothing in lib deletes a link, or a network" do
+      named = ~r/\bOrgLink\b|\borg_links\b|\bNetwork\b(?!\.ref)|\bnetworks\b/
+
+      deletes =
+        for file <- Path.wildcard("lib/**/*.ex"),
+            source = File.read!(file),
+            [{at, length}] <-
+              Regex.scan(~r/\bdelete(_all)?!?\(|\bDELETE\s+FROM\b|\bTRUNCATE\b/, source,
+                return: :index,
+                capture: :first
+              ),
+            statement = statement(source, at, length),
+            statement =~ named,
+            do: {file, statement}
+
+      assert deletes == []
+
+      # The scan does find one: it is asked of a delete that is there.
+      assert statement("Repo.delete_all(from(l in OrgLink, where: l.id == ^id))\nnext", 5, 11) =~
+               named
+
+      assert Enum.any?(Path.wildcard("lib/**/*.ex"), &(File.read!(&1) =~ ~r/\bdelete_all\(/))
+    end
+
+    # A call with its arguments, to the bracket that closes it; a statement of
+    # SQL to the end of its line and the two after.
+    defp statement(source, at, length) do
+      rest = binary_part(source, at, byte_size(source) - at)
+
+      if String.ends_with?(binary_part(source, at, length), "(") do
+        rest
+        |> String.graphemes()
+        |> Enum.reduce_while({0, []}, fn char, {depth, seen} ->
+          depth = depth + if(char == "(", do: 1, else: 0) - if(char == ")", do: 1, else: 0)
+
+          if depth == 0 and char == ")",
+            do: {:halt, {0, seen}},
+            else: {:cont, {depth, [char | seen]}}
+        end)
+        |> elem(1)
+        |> Enum.reverse()
+        |> Enum.join()
+      else
+        rest |> String.split("\n") |> Enum.take(3) |> Enum.join("\n")
+      end
+    end
+  end
+
   describe "the report" do
     defp written do
       for table <- [NodeServiceEvent, ReachGrantEvent, NodeGrantEvent, Oban.Job],
@@ -921,14 +1448,14 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
                """
                Services on devices that are there by a link:
                0 services on devices that are there by a link (0 approved), in 0 networks: \
-               0 paths to them, 0 open today
+               0 paths to them, 0 drawn today
 
                Paths held by devices that are there by a link:
-               0 paths held by devices that are there by a link, in 0 networks: 0 open today
+               0 paths held by devices that are there by a link, in 0 networks: 0 drawn today
                """
     end
 
-    test "lists each service with its paths, says which are open today, and writes nothing",
+    test "lists each service with its paths, says which are drawn today, and writes nothing",
          ctx do
       api = allowed_before!(ctx)
       credential = node_credential!(ctx.phone)
@@ -991,25 +1518,25 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
         [{laptop, ctx.laptop}, {server, ctx.server}]
         |> Enum.sort()
         |> Enum.map(fn {label, node} ->
-          "      explicit from #{label} (node #{node}), until #{until.(api, node)}, open today"
+          "      explicit from #{label} (node #{node}), until #{until.(api, node)}, drawn today"
         end)
 
       of_phone =
         [
           "  #{phone} (node #{ctx.phone}), there by a link from #{ctx.partner_slug}, its place there active",
-          "    api 8080, approved (service #{api}): 3 paths, 3 open today"
+          "    api 8080, approved (service #{api}): 3 paths, 3 drawn today"
         ] ++
           to_the_api ++
           [
-            "      platform_default from #{door} (node #{gateway(ctx)}), no expiry, open today",
+            "      platform_default from #{door} (node #{gateway(ctx)}), no expiry, drawn today",
             "    api 8081, declared (service #{copy}): no paths"
           ]
 
       of_server = [
         "  #{server} (node #{ctx.server}), there by a link from #{ctx.partner_slug}, its place there active",
-        "    db 9091, approved (service #{db}): 2 paths, 2 open today",
-        "      explicit from #{laptop} (node #{ctx.laptop}), until #{until.(db, ctx.laptop)}, open today",
-        "      platform_default from #{door} (node #{gateway(ctx)}), no expiry, open today"
+        "    db 9091, approved (service #{db}): 2 paths, 2 drawn today",
+        "      explicit from #{laptop} (node #{ctx.laptop}), until #{until.(db, ctx.laptop)}, drawn today",
+        "      platform_default from #{door} (node #{gateway(ctx)}), no expiry, drawn today"
       ]
 
       # In the order of the devices' labels there.
@@ -1030,19 +1557,19 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
       to_the_door =
         "    platform_default to gateway 443 on #{door} " <>
-          "(node #{gateway(ctx)}, service #{door_service}), no expiry, open today"
+          "(node #{gateway(ctx)}, service #{door_service}), no expiry, drawn today"
 
       held_by_phone = [
         "  #{phone} (node #{ctx.phone}), there by a link from #{ctx.partner_slug}, " <>
-          "its place there active: 2 paths, 2 open today",
+          "its place there active: 2 paths, 2 drawn today",
         "    explicit to api 7070 on #{laptop} (node #{ctx.laptop}, service #{own}), " <>
-          "until #{until.(own, ctx.phone)}, open today",
+          "until #{until.(own, ctx.phone)}, drawn today",
         to_the_door
       ]
 
       held_by_server = [
         "  #{server} (node #{ctx.server}), there by a link from #{ctx.partner_slug}, " <>
-          "its place there active: 1 path, 1 open today",
+          "its place there active: 1 path, 1 drawn today",
         to_the_door
       ]
 
@@ -1059,7 +1586,7 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
                    devices ++
                    [
                      "3 services on devices that are there by a link (2 approved), in 1 networks: " <>
-                       "5 paths to them, 5 open today",
+                       "5 paths to them, 5 drawn today",
                      "",
                      "Paths held by devices that are there by a link:",
                      network
@@ -1067,7 +1594,7 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
                    holders ++
                    [
                      "3 paths held by devices that are there by a link, in 1 networks: " <>
-                       "3 open today",
+                       "3 drawn today",
                      ""
                    ],
                  "\n"
@@ -1082,10 +1609,88 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
       assert report() =~
                "3 services on devices that are there by a link (2 approved), in 1 networks: " <>
-                 "5 paths to them, 0 open today"
+                 "5 paths to them, 0 drawn today"
 
       assert report() =~
-               "3 paths held by devices that are there by a link, in 1 networks: 0 open today"
+               "3 paths held by devices that are there by a link, in 1 networks: 0 drawn today"
+    end
+
+    test "leaves out a service that was removed and a path that was revoked", ctx do
+      api = allowed_before!(ctx)
+      db = put_before!(ctx, ctx.server, 9091, %{kind: "db", destination: "10.0.0.5:5432"})
+      own = service!(ctx.cred, ctx.acme, ctx.laptop, 7070)
+
+      %{"id" => held} =
+        before_the_rule(ctx, ctx.phone, fn -> reach(ctx, 201, explicit(ctx.phone, own)) end)
+
+      [to_the_api] =
+        Repo.all(
+          from(r in ReachGrant,
+            where: r.service_id == ^api and r.grantee_node_id == ^ctx.laptop,
+            select: r.id
+          )
+        )
+
+      settle()
+
+      assert [%{service_id: ^api, paths: [_, _]}, %{service_id: ^db, paths: [_, _]}] =
+               Enum.sort_by(OrgLinks.guest_services(), & &1.port)
+
+      assert [:explicit, :platform_default, :platform_default] =
+               OrgLinks.guest_held_paths() |> Enum.map(& &1.basis) |> Enum.sort()
+
+      # The consumer removes the server's service, revokes the laptop's path to
+      # the phone's and the path the phone holds.
+      for path <- ["services/#{db}", "reach/#{to_the_api}", "reach/#{held}"] do
+        call!(ctx.cred, :delete, "/networks/#{ctx.acme}/#{path}", 200, %{}, acting(ctx.ada))
+      end
+
+      assert [%{service_id: ^api, paths: [%{basis: :platform_default}]}] =
+               OrgLinks.guest_services()
+
+      assert [%{basis: :platform_default}, %{basis: :platform_default}] =
+               OrgLinks.guest_held_paths()
+
+      assert report() =~
+               "1 services on devices that are there by a link (1 approved), in 1 networks: " <>
+                 "1 paths to them, 1 drawn today"
+
+      assert report() =~
+               "2 paths held by devices that are there by a link, in 1 networks: 2 drawn today"
+    end
+
+    test "says of a relay that it is the network's selected exit", ctx do
+      relay = relay_before!(ctx)
+      api = put_before!(ctx, ctx.phone, 9090, %{kind: "api"})
+
+      assert [
+               %{service_id: ^api, selected_exit?: false},
+               %{service_id: ^relay, selected_exit?: false}
+             ] =
+               Enum.sort_by(OrgLinks.guest_services(), & &1.kind)
+
+      refute report() =~ "selected exit"
+
+      before_the_rule(ctx, ctx.server, fn -> exit!(ctx, 200, relay) end)
+
+      assert [
+               %{service_id: ^api, selected_exit?: false},
+               %{service_id: ^relay, selected_exit?: true}
+             ] =
+               Enum.sort_by(OrgLinks.guest_services(), & &1.kind)
+
+      assert report() =~
+               "    egress 8443, approved, the network's selected exit (service #{relay}): "
+
+      assert report() =~ "    api 9090, approved (service #{api}): "
+
+      assert report() =~
+               "2 services on devices that are there by a link " <>
+                 "(2 approved, 1 a network's selected exit), in 1 networks: "
+
+      # Another network's selection of a relay of its own is not this one's.
+      call!(ctx.cred, :delete, "/networks/#{ctx.acme}/exit", 200, %{}, acting(ctx.ada))
+      refute report() =~ "selected exit"
     end
 
     test "shows five paths of a service, and of a device, and counts the rest", ctx do
@@ -1116,12 +1721,12 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
         report() |> String.split("\n\n") |> Enum.map(&String.split(&1, "\n", trim: true))
 
       assert Enum.at(of_services, 3) =~
-               "api 9090, approved (service #{api}): 7 paths, 7 open today"
+               "api 9090, approved (service #{api}): 7 paths, 7 drawn today"
 
       assert Enum.count(of_services, &(&1 =~ ~r/^      explicit from /)) == 5
       assert Enum.at(of_services, -2) == "      and 2 more"
 
-      assert Enum.at(of_paths, 2) =~ "its place there active: 7 paths, 7 open today"
+      assert Enum.at(of_paths, 2) =~ "its place there active: 7 paths, 7 drawn today"
       assert Enum.count(of_paths, &(&1 =~ ~r/^    explicit to api 707\d on /)) == 5
       assert Enum.at(of_paths, -2) == "    and 2 more"
     end

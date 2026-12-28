@@ -481,14 +481,20 @@ defmodule Sixnet.Api.Policy do
          {:ok, service_id} <- exit_id(service_id),
          actor = in_network(actor, network),
          {:ok, exit} <- exit_view(actor, network),
-         {:ok, _exit} <-
-           if(exit.selected_service_id == service_id,
-             do: {:ok, exit},
-             else: Overlay.select_egress_service(actor, network, service_id)
-           ) do
+         {:ok, _exit} <- selected(actor, network, exit, service_id) do
       exit_view(actor, network)
     end
   end
+
+  # The exit already named is not written again. A relay on a node that is in
+  # the network by a link is refused as it is when it is first named, the
+  # stored selection included.
+  defp selected(actor, network, %{selected_service_id: service_id} = exit, service_id) do
+    with :ok <- Overlay.egress_service_reselectable(actor, network, service_id), do: {:ok, exit}
+  end
+
+  defp selected(actor, network, _exit, service_id),
+    do: Overlay.select_egress_service(actor, network, service_id)
 
   defp exit_id(nil), do: {:ok, nil}
   defp exit_id(id), do: Lookup.uuid(id)

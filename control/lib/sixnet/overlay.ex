@@ -1689,6 +1689,18 @@ defmodule Sixnet.Overlay do
   end
 
   @doc """
+  Whether the relay the organization's egress already leaves through may be
+  named again, if the actor may read that organization: `:ok`, or `{:error,
+  :service_not_selectable}`. It writes nothing. See
+  `Sixnet.Overlay.EgressSelection.reselectable/2`.
+  """
+  @spec egress_service_reselectable(Actor.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          :ok | {:error, term()}
+  def egress_service_reselectable(actor, %Network{id: org_id} = organization, service_id) do
+    with :ok <- reads(actor, organization), do: EgressSelection.reselectable(service_id, org_id)
+  end
+
+  @doc """
   Replaces the hosts an organization's egress traffic may reach, if the actor
   manages that organization. See
   `Sixnet.Overlay.EgressSelection.set_allowlist/3`.

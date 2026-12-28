@@ -78,6 +78,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
@@ -835,7 +836,8 @@ defmodule Sixnet.Overlay.OrgLinks do
 
   @typedoc """
   A service that stands on a device in an organization the device is in by a
-  link, and the paths to it that have not ended.
+  link, and the paths to it that have not ended. `selected_exit?`: whether it
+  is the relay that organization's exit is set to.
   """
   @type guest_service :: %{
           network: Network.t(),
@@ -847,6 +849,7 @@ defmodule Sixnet.Overlay.OrgLinks do
           kind: String.t(),
           port: pos_integer(),
           status: :declared | :approved,
+          selected_exit?: boolean(),
           paths: [guest_path()]
         }
 
@@ -869,10 +872,18 @@ defmodule Sixnet.Overlay.OrgLinks do
   service"), so none of these renders: this is what was written before the
   doors refused it. For `Sixnet.Release.link_guest_services_report/0`.
 
-  A path is `open?` where releases before the rule drew an edge for it: the
-  service approved, the device's place and the grantee's active, and the path
-  not lapsed at `now`. Those are the edges the first render under the rule
-  takes away.
+  A path is `open?` where releases before the rule could draw an edge for it:
+  the service approved, the device's place and the grantee's active, and the
+  path not lapsed at `now`. Those are the edges the first render under the
+  rule takes away. It reads those four facts and no others, so it is the most
+  that goes and may be more than was drawn: no edge was drawn, for one, where
+  a tenant's claim on the node at either end has lapsed, or while the
+  organization has no gateway.
+
+  A relay the organization's exit is set to is `selected_exit?`
+  (`Sixnet.Overlay.EgressSelection`): no node leaves through it from the
+  first render under the rule, and the selection stays as it was made until
+  the organization selects another relay or clears it.
 
   In the order of the organization's slug, then the device's label there, then
   the port; a service's paths by basis, then the grantee's label.
@@ -889,6 +900,10 @@ defmodule Sixnet.Overlay.OrgLinks do
         left_join: link in OrgLink,
         on: link.id == place.link_id,
         left_join: provider in assoc(link, :provider_org),
+        left_join: exit in OrgEgress,
+        on:
+          exit.organization_id == service.organization_id and
+            exit.selected_service_id == service.id,
         where: not is_nil(place.link_id) and service.status != :removed,
         select: %{
           network: network,
@@ -899,7 +914,8 @@ defmodule Sixnet.Overlay.OrgLinks do
           service_id: service.id,
           kind: service.kind,
           port: service.port,
-          status: service.status
+          status: service.status,
+          selected_exit?: not is_nil(exit.organization_id)
         }
       )
       |> Repo.all()
@@ -978,8 +994,9 @@ defmodule Sixnet.Overlay.OrgLinks do
   A path to a service that is itself on a device there by a link is left out:
   `guest_services/1` lists it under that service.
 
-  A path is `open?` where releases before the rule drew an edge for it: the
-  service approved, both places active and the path not lapsed at `now`.
+  A path is `open?` where releases before the rule could draw an edge for it:
+  the service approved, both places active and the path not lapsed at `now`.
+  It is the most that goes, as in `guest_services/1`.
 
   In the order of the organization's slug, then the device's label there, then
   the basis, the host's label and the port.
