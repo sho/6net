@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,8 +23,42 @@ import (
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
+// said is the gateway's output, with each piece of it shown to the test as
+// it is written.
+type said struct {
+	lockedBuffer
+	on func(string)
+}
+
+func (s *said) Write(p []byte) (int, error) {
+	s.on(string(p))
+	return s.lockedBuffer.Write(p)
+}
+
+// taken says whether something holds the state directory now.
+func taken(t *testing.T, dir string) bool {
+	t.Helper()
+	release, err := state.Occupy(dir)
+	if errors.Is(err, state.ErrBusy) {
+		return true
+	}
+	if err != nil {
+		t.Error(err)
+		return false
+	}
+	release()
+	return false
+}
+
 // A gateway that is serving holds its state directory, and lets it go when
 // it stops.
+//
+// It holds it for the whole life of its node, and of the door on that node:
+// the directory is taken before the node has joined, which is before the
+// inbound door is opened, and it is still held when the node has been closed
+// on the way out, which is after the door has closed its connections
+// (drain). A second gateway that found the directory free while the first
+// still had its node up would bring a second engine up on the same identity.
 func TestARunningGatewayHoldsItsStateDirectory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -64,7 +99,20 @@ func TestARunningGatewayHoldsItsStateDirectory(t *testing.T) {
 
 	stop, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
-	var stdout, stderr lockedBuffer
+	// "joined as" is said once the node is up and before the inbound door is
+	// opened on it.
+	var joined, heldAtJoin, closed, heldAtClose atomic.Bool
+	stdout := said{on: func(line string) {
+		if strings.Contains(line, "joined as") && !joined.Swap(true) {
+			heldAtJoin.Store(taken(t, store.Dir))
+		}
+	}}
+	nodeClosed = func() {
+		closed.Store(true)
+		heldAtClose.Store(taken(t, store.Dir))
+	}
+	defer func() { nodeClosed = func() {} }()
+	var stderr lockedBuffer
 	done := make(chan int, 1)
 	go func() { done <- run(stop, nil, &stdout, &stderr) }()
 	select {
@@ -91,8 +139,18 @@ func TestARunningGatewayHoldsItsStateDirectory(t *testing.T) {
 	default:
 	}
 
+	if !joined.Load() || !heldAtJoin.Load() {
+		t.Errorf("the gateway said it had joined: %v; with its directory held by then, before the inbound door was opened: %v", joined.Load(), heldAtJoin.Load())
+	}
+	if closed.Load() {
+		t.Error("the node of a gateway that is serving was closed")
+	}
+
 	cancelRun()
 	<-done
+	if !closed.Load() || !heldAtClose.Load() {
+		t.Errorf("the node was closed on the way out: %v; with the directory still held then: %v", closed.Load(), heldAtClose.Load())
+	}
 	if err := state.Exclusive(store.Dir, func(*state.Store) error { return nil }); err != nil {
 		t.Errorf("the directory of a gateway that stopped is still held: %v", err)
 	}

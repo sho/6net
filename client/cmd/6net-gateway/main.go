@@ -107,6 +107,10 @@ func drain(stop context.CancelFunc, listening <-chan struct{}, bound time.Durati
 	}
 }
 
+// nodeClosed is told when the gateway's node has been closed, on its way
+// out. A test looks at the state directory then, which must still be held.
+var nodeClosed = func() {}
+
 // run parses the command line and, unless it was asked only for help or the
 // version, runs the gateway until ctx ends or something stops it.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -188,7 +192,12 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		}
 		return complain(err)
 	}
-	defer node.Close()
+	// The node is closed while the directory is still held: the release above
+	// was deferred first, and runs last.
+	defer func() {
+		node.Close()
+		nodeClosed()
+	}()
 	say("%s joined as %s with %d address(es)", version.String(), cfg.Join.Hostname, len(addresses))
 
 	// This gateway reaches the control plane without the overlay, so its config
