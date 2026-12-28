@@ -1126,8 +1126,7 @@ included.
 
 For such a device `world` is each tenant's own reading of the stored documents,
 and nothing in it moves when another tenant's claim on the device lapses, is
-renewed, closes or is let go of, except the shape of its World's rules where
-the other tenant has a policy and this one has none (the third limit below):
+renewed, closes or is let go of:
 
 - `gateway` and `egress` in the config are the ones the tenant's own networks
   give the device now, in every revision, whichever tenant's gateway the device
