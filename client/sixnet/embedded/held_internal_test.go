@@ -1,0 +1,133 @@
+package embedded
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	internal "github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/sixnet/exitcodes"
+	"github.com/sho/6net/client/sixnet/state"
+)
+
+// identityIn writes an identity Rejoin would bring up.
+func identityIn(t *testing.T, dir string) {
+	t.Helper()
+	if err := (&internal.Store{Dir: dir}).SaveNode(internal.Node{
+		NodeID: "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", NodeCredential: "secret",
+		Origin: "https://control.example", HeadURL: "https://head.example", Hostname: "device",
+		GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, CAPEM: "ca",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Join and Rejoin on a state directory something else holds end busy, with
+// the exported error and the code a supervisor starts again on, and bring
+// no node up: there is no head here to bring one up against, and neither
+// gets as far as looking for one.
+func TestJoinAndRejoinOnAHeldStateDirectoryEndBusy(t *testing.T) {
+	for name, bring := range map[string]func(dir string) (*Node, error){
+		"Rejoin": func(dir string) (*Node, error) {
+			identityIn(t, dir)
+			node, _, err := Rejoin(t.Context(), Options{StateDir: dir})
+			return node, err
+		},
+		"Join": func(dir string) (*Node, error) {
+			node, _, err := Join(t.Context(), internal.Enrollment{
+				Origin: "https://control.example", EnrollmentID: "7a2d3e4f-5b6c-4d7e-9f8a-b2c3d4e5f6a7", PreauthKey: "key", Nonce: "nonce",
+				HeadURL: "https://head.example", ExpiresAt: "2999-01-01T00:00:00Z",
+				GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: "ca",
+			}, Options{StateDir: dir, Hostname: "device"})
+			return node, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(base, "state")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// The holder is a command that names the directory by its plain
+			// path, and the application names it through a link.
+			link := filepath.Join(base, "link")
+			if err := os.Symlink(dir, link); err != nil {
+				t.Fatal(err)
+			}
+			held := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- internal.Exclusive(dir, func(*internal.Store) error {
+					node, err := bring(link)
+					if node != nil {
+						node.Close()
+					}
+					close(held)
+					return err
+				})
+			}()
+			<-held
+			err = <-done
+			if !errors.Is(err, state.ErrBusy) {
+				t.Fatalf("%s = %v, want state.ErrBusy", name, err)
+			}
+			if code, typed := exitcodes.Of(err); !typed || code != 75 || exitcodes.Temporary != 75 {
+				t.Errorf("the exit code is %d (typed %v), want 75", code, typed)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, internal.TSNetDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("an engine's state was made in a directory that is held: %v", err)
+			}
+		})
+	}
+}
+
+// A node lets its state directory go when it is closed, once, and after its
+// engine is down. One that ended and closed itself before it was given the
+// directory to let go of lets it go as it is given it.
+func TestANodeLetsItsStateDirectoryGoWhenItCloses(t *testing.T) {
+	t.Run("closed after", func(t *testing.T) {
+		var order []string
+		n := &Node{closeFn: func() { order = append(order, "engine down") }}
+		n.holds(func() { order = append(order, "directory let go") })
+		if len(order) != 0 {
+			t.Fatalf("before Close: %v", order)
+		}
+		n.Close()
+		n.Close()
+		if len(order) != 2 || order[0] != "engine down" || order[1] != "directory let go" {
+			t.Errorf("Close did %v, want the engine down and then the directory let go, once", order)
+		}
+	})
+	t.Run("closed before", func(t *testing.T) {
+		released := 0
+		n := &Node{}
+		n.Close()
+		n.holds(func() { released++ })
+		if released != 1 {
+			t.Errorf("the directory was let go %d times by a node that had closed already, want once", released)
+		}
+	})
+	t.Run("with the lock itself", func(t *testing.T) {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := internal.Occupy(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := &Node{}
+		n.holds(release)
+		if err := internal.Exclusive(dir, func(*internal.Store) error { return nil }); !errors.Is(err, state.ErrBusy) {
+			t.Fatalf("with the node open, Exclusive = %v, want busy", err)
+		}
+		n.Close()
+		if err := internal.Exclusive(dir, func(*internal.Store) error { return nil }); err != nil {
+			t.Errorf("with the node closed, Exclusive = %v", err)
+		}
+	})
+}

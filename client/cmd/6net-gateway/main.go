@@ -129,6 +129,18 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		return complain(err)
 	}
 
+	// The state directory is this gateway's for as long as it runs, and is
+	// taken before the node comes up (state.Occupy). A second gateway
+	// started on the same directory, as by a deploy that starts the new
+	// container before the old one is gone, ends here with state.ErrBusy and
+	// the exit code Temporary, and does not bring a second engine up on the
+	// gateway's identity.
+	release, err := state.Occupy(cfg.Join.StateDir)
+	if err != nil {
+		return complain(err)
+	}
+	defer release()
+
 	store := &state.Store{Dir: cfg.Join.StateDir}
 	node, addresses, err := enroll.Join(ctx, cfg.Join, libraryLogger(verbose, stderr))
 	if err != nil {
