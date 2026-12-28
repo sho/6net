@@ -2,10 +2,12 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +15,11 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 // A gateway the test can take away, with the connections made to it counted
@@ -353,6 +359,12 @@ func TestOnlyAConnectionThatShouldHaveBeenThereIsMissed(t *testing.T) {
 			g.took(ep, true, at(90))
 			g.took(ep, false, at(90))
 		}, false},
+		{"the one found gone was replaced, and a second request needs another", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.took(ep, false, at(10))
+			g.learn(ep, nil, newConn, nil, at(10))
+			g.took(ep, false, at(11))
+		}, false},
 		{"this side closed what was kept, after a failure", func(g *liveGateway, ep *endpoint) {
 			g.putBack(ep, at(0))
 			g.learn(ep, context.DeadlineExceeded, keptConn, context.DeadlineExceeded, at(5))
@@ -441,6 +453,173 @@ func TestARequestItsCallerGaveUpSaysNothing(t *testing.T) {
 	}
 	if told := d.dropped(); len(told) != 0 {
 		t.Fatalf("a cancelled request said the gateway dropped its connections: %v", told)
+	}
+
+	// Nor does one given up before it had a connection say the gateway is
+	// away: the answer that follows on a new connection ends no poll.
+	holding.Store(false)
+	d.g.current.Load().client.CloseIdleConnections()
+	d.g.mu.Lock()
+	d.g.kept = nil
+	d.g.mu.Unlock()
+
+	already, stop := context.WithCancel(t.Context())
+	stop()
+	if err := post(already, d.g, "/overlay/self/presence"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("report = %v, want it cancelled", err)
+	}
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("an answer after a cancelled request said the gateway dropped its connections: %v", told)
+	}
+}
+
+// What was learnt about one gateway is not carried to the next.
+func TestMovingToAnotherGatewayForgetsWhatWasLearnt(t *testing.T) {
+	d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {})
+
+	d.away.Store(true)
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err == nil {
+		t.Fatal("a report was answered by a gateway that is away")
+	}
+	d.away.Store(false)
+
+	other, _ := testGateway(t, "fd06:6e7:0:2::1", 443, func(http.ResponseWriter, *http.Request) {})
+	next, err := d.g.prepare(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.g.publish(next)
+
+	d.g.mu.Lock()
+	away, kept := d.g.away, len(d.g.kept)
+	d.g.mu.Unlock()
+	if !away.IsZero() || kept != 0 {
+		t.Fatalf("after moving: away %s and %d kept, want neither", away, kept)
+	}
+}
+
+// Said once. The answer that says the gateway is back uses up what was known
+// of its going, and the next new connection says nothing.
+func TestTheGatewayComingBackIsSaidOnce(t *testing.T) {
+	d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {})
+	ep := d.g.current.Load()
+	now := time.Now()
+
+	d.g.learn(ep, nil, noConn, errors.New("refused"), now)
+	if before := d.g.learn(ep, nil, newConn, nil, now.Add(time.Second)); !before.Equal(now) {
+		t.Fatalf("the first answer on a new connection said %s, want %s", before, now)
+	}
+	if before := d.g.learn(ep, nil, newConn, nil, now.Add(2*time.Second)); !before.IsZero() {
+		t.Fatalf("the second said %s, want nothing", before)
+	}
+}
+
+// The daemon itself: its poll is waiting, one of its heartbeats is cut on a
+// kept connection, and the poll is asked again on a new one long before its
+// window would have closed.
+func TestTheDaemonAsksAgainWhenAHeartbeatIsCut(t *testing.T) {
+	const beta = "fd06:6e7:0:1::1"
+	grant := tsnode.ConfigGrant{Org: "beta", Address: "fd06:6e7:0:1::a"}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	node := tsnodetest.GatewayNode(t, ctx, []string{grant.Address}, []string{beta})
+	defer node.Close()
+	if _, err := node.AdoptAddresses(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	polls := make(chan string, 4)
+	beats := make(chan struct{}, 4)
+	var cutting atomic.Bool
+
+	var gateway config.Gateway
+	gateway, server := testGateway(t, beta, 443, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == config.Path && !r.URL.Query().Has("since"):
+			_ = json.NewEncoder(w).Encode(config.Document{
+				RendererVersion: config.RendererVersion, Revision: 1, Gateway: gateway, Grants: []tsnode.ConfigGrant{grant},
+			})
+		case r.URL.Path == config.Path:
+			polls <- r.RemoteAddr
+			select {
+			case <-r.Context().Done():
+			case <-ctx.Done():
+			}
+		case r.URL.Path == report.Path && cutting.Load():
+			cut(t, w)
+			beats <- struct{}{}
+		case r.URL.Path == report.Path:
+			w.WriteHeader(http.StatusNoContent)
+			beats <- struct{}{}
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+
+	store := &state.Store{Dir: t.TempDir()}
+	id := state.Node{NodeID: "device", NodeCredential: "key", GatewayAddr: beta, GatewayPort: 443, CAPEM: gateway.CAPEM, LastRevision: 1}
+	if err := store.SaveNode(id); err != nil {
+		t.Fatal(err)
+	}
+	att := Attendance{
+		Session:  Session{Node: node},
+		Store:    store,
+		Identity: id,
+		Env:      enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + beta + "]:443")},
+	}
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+
+	ticks := make(chan time.Time, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, dial, reportTicks{presence: ticks})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	wait := func(why string, within time.Duration) string {
+		t.Helper()
+		select {
+		case from := <-polls:
+			return from
+		case err := <-done:
+			t.Fatalf("the daemon stopped: %v", err)
+		case <-time.After(within):
+			t.Fatalf("no poll within %s: %s", within, why)
+		}
+		return ""
+	}
+	beat := func() {
+		t.Helper()
+		ticks <- time.Now()
+		select {
+		case <-beats:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no heartbeat")
+		}
+	}
+
+	first := wait("the daemon's poll after its first document", 20*time.Second)
+
+	// One heartbeat answered, so there is a kept connection, and the next cut
+	// on it.
+	beat()
+	cutting.Store(true)
+	beat()
+
+	// The poll's window is thirty seconds. Five is the heartbeat's word.
+	second := wait("the poll is asked again when a heartbeat is cut", 5*time.Second)
+	if second == first {
+		t.Fatalf("the poll was asked again on the connection it was waiting on (%s)", first)
 	}
 }
 

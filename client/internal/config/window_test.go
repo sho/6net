@@ -155,7 +155,7 @@ func TestAnAbandonedAskIsAskedAgainAtOnce(t *testing.T) {
 	c.Log = func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
-		said = append(said, format)
+		said = append(said, fmt.Sprintf(format, args...))
 	}
 
 	running(t, c)
@@ -176,7 +176,7 @@ func TestAnAbandonedAskIsAskedAgainAtOnce(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(said) != 1 || said[0] != "%v" {
+	if len(said) != 1 || said[0] != ErrAbandoned.Error() {
 		t.Fatalf("log = %q, want the one line saying the ask was abandoned", said)
 	}
 }
