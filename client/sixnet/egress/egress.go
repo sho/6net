@@ -106,6 +106,9 @@ type RelayOptions struct {
 // The identity is kept.
 func RunRelay(ctx context.Context, opts RelayOptions) error {
 	env := opts.Env
+	// What is named if the node is to leave withdrawn connections open: the
+	// option of an Env that was handed in, the variable of one read here.
+	leftOpenBy := enroll.EnvLeaveWithdrawnOpen
 	if env == (Env{}) {
 		lookup := opts.LookupEnv
 		if lookup == nil {
@@ -116,6 +119,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		if err != nil {
 			return err
 		}
+		leftOpenBy = enroll.VarLeaveWithdrawnOpen
 	}
 	if env.Product == (product.ProductConfig{}) && opts.Product != (product.ProductConfig{}) {
 		env.Product = opts.Product
@@ -137,6 +141,12 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	}
 	defer release()
 
+	// Said before the node comes up, and once: a program that inherited the
+	// variable would otherwise run with closing off and no trace of it.
+	if env.LeaveWithdrawnOpen {
+		say(enroll.WithdrawnLeftOpen, leftOpenBy)
+	}
+
 	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
@@ -145,6 +155,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		}
 		return err
 	}
+	node.SayClosed(say)
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
@@ -298,11 +309,15 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	}
 
 	env := opts.Env
+	// As in RunRelay: what is named if the node is to leave withdrawn
+	// connections open.
+	leftOpenBy := enroll.EnvLeaveWithdrawnOpen
 	if env == (Env{}) {
 		env, err = enroll.ReadEnvOrRejoin(lookup)
 		if err != nil {
 			return err
 		}
+		leftOpenBy = enroll.VarLeaveWithdrawnOpen
 	}
 	if env.Product == (product.ProductConfig{}) && opts.Product != (product.ProductConfig{}) {
 		env.Product = opts.Product
@@ -324,6 +339,12 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	}
 	defer release()
 
+	// Said before the node comes up, and once: a program that inherited the
+	// variable would otherwise run with closing off and no trace of it.
+	if env.LeaveWithdrawnOpen {
+		say(enroll.WithdrawnLeftOpen, leftOpenBy)
+	}
+
 	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
@@ -332,6 +353,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		}
 		return err
 	}
+	node.SayClosed(say)
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
