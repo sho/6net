@@ -125,6 +125,12 @@ func drain(stop context.CancelFunc, leases func() int, linger time.Duration, lis
 	}
 }
 
+// leave is drain as the gateway runs it: with its own leases, the linger
+// their close is given, and the bound the inbound door is given.
+func leave(stop context.CancelFunc, leases *gateway.Lease, listening <-chan struct{}, say func(string, ...any)) {
+	drain(stop, leases.Stop, gateway.LeaseLinger, listening, gateway.InboundGrace+time.Second, say)
+}
+
 // nodeClosed is told when the gateway's node has been closed, on its way
 // out. A test looks at the state directory then, which must still be held.
 var nodeClosed = func() {}
@@ -295,7 +301,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 	// connections, before the node is closed (node.Close, deferred above,
 	// which runs after this). The state directory is let go last of all,
 	// after the node has closed.
-	defer drain(stop, leases.Stop, gateway.LeaseLinger, listening, gateway.InboundGrace+time.Second, say)
+	defer leave(stop, leases, listening, say)
 
 	// The outbound door is bound before the config loop starts so that an
 	// address already in use is a refusal at boot rather than a gateway that
