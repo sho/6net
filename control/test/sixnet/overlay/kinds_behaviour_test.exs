@@ -32,6 +32,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
+  import Sixnet.OverlayFixtures, only: [reach_refusal_fixture: 4]
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
@@ -517,6 +518,82 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     end
   end
 
+  # ── A refused edge into the port of a service ─────────────────────────────
+
+  # A node was refused at the port of an approved service of each kind. Where
+  # the node holds a path to it, the edge is open: it is off the list of
+  # refusals and its page says so. Where it holds none, the edge is listed.
+  # Whoever may allow an edge may allow each of these: a live service on the
+  # port takes that from nobody.
+  #
+  # Recorded as the code answered before a kind with no row was kept out of
+  # the open paths and off the Allow, which must move none of the nine.
+  @refused %{
+    "db" => %{gateway: :open, stranger: :listed},
+    "preview" => %{gateway: :open, stranger: :listed},
+    "egress" => %{gateway: :open, stranger: :listed},
+    "api" => %{gateway: :open, stranger: :listed},
+    "gateway" => %{gateway: :listed, stranger: :open},
+    "ssh" => %{gateway: :listed, stranger: :listed, sibling: :open},
+    "desk" => %{gateway: :listed, stranger: :listed, sibling: :open},
+    "vmrunner" => %{gateway: :open, stranger: :listed},
+    "site_runtime" => %{gateway: :open, stranger: :listed},
+    "api, on a person's device" => %{gateway: :open, stranger: :listed, sibling: :open}
+  }
+
+  for kind <- @services do
+    test "a refused edge into #{kind}: open to who holds a path, and anybody's to allow", ctx do
+      kind = unquote(kind)
+      %{id: id, node: node} = approved(ctx, kind)
+      %NodeService{port: port} = Repo.get!(NodeService, id)
+      as_person = acting(member!(ctx.credential, ctx.network))
+      owner = Repo.get!(Node, node).user_id
+
+      siblings =
+        if owner,
+          do:
+            Repo.all(from(n in Node, where: n.user_id == ^owner and n.id != ^node, select: n.id)),
+          else: []
+
+      sources =
+        [gateway: ctx.gateway, stranger: machine_node!(ctx.credential, ctx.network)] ++
+          for(sibling <- siblings, do: {:sibling, sibling})
+
+      place = fn node ->
+        NodeGrant
+        |> Repo.get_by!(node_id: node, organization_id: ctx.network)
+        |> Repo.preload(:organization)
+      end
+
+      edges =
+        for {name, from} <- sources do
+          refusal =
+            reach_refusal_fixture(Repo.get!(Node, node), place.(from), place.(node), port: port)
+
+          {name, refusal.id}
+        end
+
+      listed =
+        for %{"id" => id} <-
+              call!(ctx.credential, :get, "#{ctx.base}/refusals", 200, %{}, as_person)["refusals"],
+            do: id
+
+      answers =
+        Map.new(edges, fn {name, refusal} ->
+          path = "#{ctx.base}/refusals/#{refusal}"
+          page = call!(ctx.credential, :get, path, 200, %{}, as_person)
+          assert page["can_allow"] == true
+
+          case {refusal in listed, page["open"]} do
+            {false, %{"until" => nil}} -> {name, :open}
+            {true, nil} -> {name, :listed}
+          end
+        end)
+
+      assert answers == @refused[kind]
+    end
+  end
+
   # ── A kind with no row ────────────────────────────────────────────────────
 
   describe "a service of a kind this release has no row for" do
@@ -903,11 +980,18 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       [%{"id" => id}] = call!(credential, :get, "#{base}/services?kind=vmrunner", 200)["services"]
       assert asked_for(ctx, 7470) == {"allowed, acl_policy", "allowed, acl_policy"}
       assert opened(ctx, node, ctx.gateway) == [[0, 65_535]]
+      assert validated(ctx, [accept: 7470], ctx.gateway) == 200
 
       call!(credential, :put, "#{base}/services/#{id}/approval", 200)
       assert asked_for(ctx, 7470) == {"refused, port_not_declared", "allowed, platform_default"}
       assert opened(ctx, node, ctx.gateway) == [[0, 65_535]]
       assert opened(ctx, node, ctx.stranger) == [[0, 7469], [7471, 65_535]]
+
+      # The policy's own test is answered by the rule alone, with no path
+      # beside it: the gateway's rule still reaches the runner's door, and
+      # another machine's does not.
+      assert validated(ctx, [accept: 7470], ctx.gateway) == 200
+      assert validated(ctx, [accept: 7470], ctx.stranger) == 422
     end
 
     # Recorded, not endorsed. Until it is approved, a service of one of the

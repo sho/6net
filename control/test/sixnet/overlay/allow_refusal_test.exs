@@ -597,8 +597,13 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
       {:ok, _removed} =
         Services.remove(Actor.system(:test), Repo.get!(NodeService, service.id), "withdrawn")
 
-      assert {:ok, %{open: nil, kinds: [], withdrawn: %NodeService{kind: "printer"}}} =
-               Overlay.refusal_page(ctx.grace, from_the_mac.id)
+      assert {:ok,
+              %{
+                open: nil,
+                kinds: [],
+                edge: %{can_allow: true},
+                withdrawn: %NodeService{kind: "printer"}
+              }} = Overlay.refusal_page(ctx.grace, from_the_mac.id)
     end
 
     test "as the source, may be allowed into a person's api", ctx do
