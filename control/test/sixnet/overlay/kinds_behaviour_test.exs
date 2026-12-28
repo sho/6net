@@ -311,6 +311,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "200 declared",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "api, on a person's device" => %{
@@ -327,6 +328,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "200 declared",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "db" => %{
@@ -343,6 +345,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: "10.9.9.9:99",
+      withdrawn_then_a_desk_door_on_its_port: "200 declared",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "desk" => %{
@@ -359,6 +362,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "200 declared",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "egress" => %{
@@ -375,6 +379,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "200 declared",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "gateway" => %{
@@ -391,6 +396,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :it_holds_one_already,
       a_path_written_past_every_door: "it holds one already: allowed, platform_default",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "not withdrawn, 404",
       from_a_stranger_under_an_open_policy: "allowed, platform_default"
     },
     "preview" => %{
@@ -407,6 +413,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: "10.9.9.9:99",
+      withdrawn_then_a_desk_door_on_its_port: "422 kind_not_allowed",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "site_runtime" => %{
@@ -423,6 +430,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :gateway_only,
       a_path_written_past_every_door: "refused, grant_expired",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "409 port_taken",
       from_a_stranger_under_an_open_policy: "refused, port_not_declared"
     },
     "ssh" => %{
@@ -439,6 +447,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :active,
       a_path_written_past_every_door: "allowed, explicit",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "200 declared",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "vmrunner" => %{
@@ -455,6 +464,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       by_the_writers_own_door: :gateway_only,
       a_path_written_past_every_door: "refused, grant_expired",
       a_destination_written_past_every_door: nil,
+      withdrawn_then_a_desk_door_on_its_port: "409 port_taken",
       from_a_stranger_under_an_open_policy: "refused, port_not_declared"
     }
   }
@@ -554,18 +564,27 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
                by_the_writers_own_door: :gateway_only,
                a_path_written_past_every_door: "refused, grant_expired",
                from_a_stranger_under_an_open_policy: "refused, port_not_declared",
-               a_destination_written_past_every_door: nil
+               a_destination_written_past_every_door: nil,
+               withdrawn_then_a_desk_door_on_its_port: "409 port_taken"
              }
+    end
 
-      # The last question left it declared again and waiting. Approved once
-      # more, the policy that opens every port of every node still opens every
-      # port of this one but its own.
-      standing = paths(ctx, id, node)
-      call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
-      assert paths(ctx, id, node) == standing
+    test "a policy that opens every port opens every port of its node but its own", ctx do
+      %{id: id, node: node, peer: peer, sibling: sibling} = ctx
+
+      call!(ctx.credential, :put, "#{ctx.base}/policy", 200, %{
+        policy: ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:*"] } ] })
+      })
 
       for from <- [ctx.gateway, sibling, peer],
           do: assert("refused, " <> _reason = check(ctx, from, node, id))
+
+      # The port beside it, which nothing declared, is open to the tenant's
+      # own nodes by the same policy.
+      for from <- [sibling, peer] do
+        beside = "#{ctx.base}/check?from=#{from}&to=#{node}&port=9101"
+        assert %{"allowed" => true} = call!(ctx.credential, :get, beside, 200)
+      end
     end
 
     test "approved here, it is given no path, and its node's other services are", ctx do
@@ -897,7 +916,21 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         call!(ctx.credential, :get, service, 200)["destination"]
     }
 
-    before |> Map.merge(asked) |> Map.merge(under_a_policy) |> Map.merge(written)
+    # And withdrawn: whether the one declaration that may turn a withdrawn
+    # service into another kind, a Desk door on its port, may turn this one.
+    withdrawn = %{
+      withdrawn_then_a_desk_door_on_its_port:
+        case call(ctx.credential, :delete, service) do
+          %{status: 200} -> put(ctx, node, port, %{kind: "desk", rekind: true})
+          %{status: status} -> "not withdrawn, #{status}"
+        end
+    }
+
+    before
+    |> Map.merge(asked)
+    |> Map.merge(under_a_policy)
+    |> Map.merge(written)
+    |> Map.merge(withdrawn)
   end
 
   # What the API's own answer was made from: the two say the same today for
