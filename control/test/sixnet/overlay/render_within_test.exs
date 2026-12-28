@@ -109,6 +109,7 @@ defmodule Sixnet.Overlay.RenderWithinTest do
     # Another address's listener spares nothing here, and a rule to this one
     # from the spared address is one from it.
     assert cut([to], [], %{@b => [443, 9999]}) == []
+    assert cut([to], [], %{@gateway => [443], @b => [9999]}) == [listener]
     assert cut([rule(@gateway, @b, %{"ports" => [443]})], [], spared) == []
   end
 
