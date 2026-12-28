@@ -173,14 +173,25 @@ defmodule SixnetAccounts.Release do
 
       bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_account_sign_ins(0, "<account id>")'
 
-  The id is required. One that is nil, or is not an id, raises and cuts
-  nothing: a script that lost its account must not cut everyone.
+  The id is required, written as an id is: 36 characters, with its hyphens.
+  Anything else raises and cuts nothing: nil, an email address, or sixteen
+  characters that could be read as an id's raw bytes. A script that lost its
+  account must not cut everyone, and one that passed the wrong thing must not
+  be told it cut an account nobody named.
   """
   def cut_account_sign_ins(days, account_id) when is_integer(days) and days >= 0 do
-    if not is_binary(account_id),
-      do: raise(ArgumentError, "an account id is required, got: #{inspect(account_id)}")
+    account_id =
+      case is_binary(account_id) and byte_size(account_id) == 36 and Ecto.UUID.cast(account_id) do
+        {:ok, id} ->
+          id
 
-    account_id = Ecto.UUID.cast!(account_id)
+        _not_an_id ->
+          raise(
+            ArgumentError,
+            "an account id is required, written as an id, got: #{inspect(account_id)}"
+          )
+      end
+
     count = with_repo(fn -> DeviceExpiry.cut(days, account_id) end)
     IO.puts("cut: #{count} device(s) of #{account_id} now signed in for #{days} day(s) at most")
     count

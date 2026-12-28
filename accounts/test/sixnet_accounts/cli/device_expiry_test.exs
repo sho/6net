@@ -919,8 +919,13 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
         apply(SixnetAccounts.Release, :cut_account_sign_ins, [0, nil])
       end
 
-      assert_raise Ecto.CastError, fn ->
-        SixnetAccounts.Release.cut_account_sign_ins(0, "ada")
+      # Nor anything that is not an id as it is written: a name, an id with no
+      # hyphens, or sixteen characters, which are the length of an id's raw
+      # bytes and would be taken for an account nobody named.
+      for bad <- ["ada", "ada@example.com", String.replace(ada.id, "-", ""), "0123456789abcdef"] do
+        assert_raise ArgumentError, ~r/an account id is required, written as an id/, fn ->
+          SixnetAccounts.Release.cut_account_sign_ins(0, bad)
+        end
       end
 
       assert_raise FunctionClauseError, fn -> apply(DeviceExpiry, :cut, [0, nil]) end
