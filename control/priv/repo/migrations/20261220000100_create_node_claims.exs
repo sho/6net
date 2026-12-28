@@ -49,6 +49,9 @@ defmodule Sixnet.Repo.Migrations.CreateNodeClaims do
     # No writer may take the sequence number the backfill is about to use.
     execute "LOCK TABLE node_events IN SHARE ROW EXCLUSIVE MODE"
 
+    # `now() AT TIME ZONE 'UTC'`, because the columns are `timestamp without
+    # time zone` and mean UTC; a bare `now()` is stored in the session's zone.
+
     execute """
     WITH claims AS MATERIALIZED (
       SELECT gen_random_uuid() AS id,
@@ -83,14 +86,14 @@ defmodule Sixnet.Repo.Migrations.CreateNodeClaims do
                'case_runtime_id', case_runtime_id, 'enrollment_id', enrollment_id),
              '{"kind": "system", "display": "node_claims_backfill",
                "detail": {"source": "node_claims_backfill"}}'::jsonb,
-             'system', claimed_at, now()
+             'system', claimed_at, now() AT TIME ZONE 'UTC'
       FROM claims
     )
     INSERT INTO node_claims
       (id, node_id, tenant_id, name, machine_id, user_id, case_runtime_id, enrollment_id,
        claimed_at, ended_at, inserted_at, updated_at)
     SELECT id, node_id, tenant_id, name, machine_id, user_id, case_runtime_id, enrollment_id,
-           claimed_at, ended_at, now(), now()
+           claimed_at, ended_at, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
     FROM claims
     """
   end
