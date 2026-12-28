@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/accountscli"
 	"github.com/sho/6net/client/internal/state"
@@ -133,5 +137,90 @@ func TestLogoutDeletesNothingUnderANameThatCameToLeadElsewhereWhileTheServiceSto
 				t.Error("logout run again left the identity or the login")
 			}
 		})
+	}
+}
+
+// Whether the device was revoked is read in the directory that was opened.
+// A login the account no longer knows is finished here only for a device
+// this machine's own daemon recorded as revoked, and the note that the
+// account removed the device is then written into the directory that was
+// opened. Read by the directory's name, a directory put there while the
+// account answered, with a revoked device's record in it, had that note
+// written beside a device that is not revoked: logout run again on it would
+// have deleted the key of a device the account still has.
+func TestLogoutReadsWhetherTheDeviceWasRevokedInTheDirectoryItOpened(t *testing.T) {
+	seen := &events{}
+	a := &account{seen: seen, status: http.StatusUnauthorized}
+	accounts := a.server(t)
+	dir, _, _ := signedIn(t, accounts.URL)
+	moved := dir + ".moved"
+	a.during = func() {
+		mustDo(t, os.Rename(dir, moved))
+		mustDo(t, os.Mkdir(dir, 0o700))
+		decoy := &state.Store{Dir: dir}
+		mustDo(t, decoy.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "other", Origin: accounts.URL}))
+		mustDo(t, decoy.SaveStatus(state.Status{WrittenAt: time.Now(), State: state.StateRevoked}))
+	}
+	m := thisDirectory
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+
+	if code == 0 || seen.all() != "DELETE /cli/v1/device" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	for _, want := range []string{"the saved login has already ended", "Nothing was removed"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("logout did not say %q:\n%s", want, stderr)
+		}
+	}
+	creds, err := (&accountscli.AuthStore{Dir: moved}).Load()
+	if err != nil || creds.RemovedNodeID != "" {
+		t.Errorf("the directory that was opened has the login %v, %v: want it as it was, with nothing written down", creds, err)
+	}
+	if !(&state.Store{Dir: moved}).HoldsMachine() {
+		t.Error("the identity in the directory that was opened is gone")
+	}
+}
+
+// The key and the login are deleted under the directory's lock. A device
+// that something else is running, with no installed service to stop, is
+// busy: the account has removed it by then, which is written down, and
+// nothing is deleted. Run again once the directory is free, logout finishes
+// without asking the account.
+func TestLogoutDeletesNothingInADirectorySomethingElseHolds(t *testing.T) {
+	seen := &events{}
+	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+	dir, node, auth := signedIn(t, accounts.URL)
+
+	running, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	mustDo(t, err)
+	defer running.Close()
+	mustDo(t, unix.Flock(int(running.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+
+	m := noService
+	m.root = true
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+	if code == 0 || seen.all() != "DELETE /cli/v1/device" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if !strings.Contains(stderr, state.ErrBusy.Error()) {
+		t.Errorf("logout did not say the directory is in use:\n%s", stderr)
+	}
+	if !node.HoldsMachine() {
+		t.Error("the identity was deleted in a directory something else holds")
+	}
+	if creds, err := auth.Load(); err != nil || creds.RemovedNodeID != joinedNode {
+		t.Errorf("the login is %v, %v: want it kept, with the account's answer written down", creds, err)
+	}
+
+	mustDo(t, running.Close())
+	seen.list = nil
+	code, out, stderr = run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "" {
+		t.Fatalf("logout run again = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if node.HoldsMachine() || loggedIn(auth) {
+		t.Error("logout run again left the identity or the login")
 	}
 }
