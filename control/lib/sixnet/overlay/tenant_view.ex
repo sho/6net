@@ -33,6 +33,10 @@ defmodule Sixnet.Overlay.TenantView do
       dated when that change was stored. A numbered revision is asked for by
       that number. A change to `gateway` or `egress` alone is not counted, its
       own included, since those are not read from the stored document.
+    * **The shape of the World** is the first version's or the second's, and
+      it is the second's while any network the node is in has a policy: the
+      other tenant's among them. The tenant is shown every World in the
+      second's shape (`Sixnet.Overlay.Render.ranged/1`), which says the same.
     * **A document the tenant has no place in** is written for the other
       tenant alone, and whether one is written says whether the other's claim
       is live. So a revision counts for a tenant only if the tenant has a
@@ -81,6 +85,7 @@ defmodule Sixnet.Overlay.TenantView do
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Repo
@@ -170,7 +175,8 @@ defmodule Sixnet.Overlay.TenantView do
   # has no place in".
   defp worlds(revisions, own) do
     revisions
-    |> each(&world(&1, own))
+    |> Enum.map(&%{&1 | renderer_version: Render.world_v2_version()})
+    |> each(&(&1 |> world(own) |> Render.ranged()))
     |> Enum.drop_while(&(not placed?(&1, "addresses")))
     |> numbered()
   end

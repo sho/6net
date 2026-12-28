@@ -948,8 +948,15 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
         ours = fn address -> Enum.any?(prefixes, &String.starts_with?(address, &1)) end
 
         assert Enum.sort(world["addresses"]) == Enum.sort(addresses(tenant, laptop))
-        assert world["filters"] == Enum.filter(whole["filters"], &ours.(&1["src"]))
-        assert Enum.any?(world["filters"], &(8080 in &1["ports"]))
+
+        # Its own rules, each as the head has it. They are read in the one
+        # shape, of ranges, whichever the World was written in: that follows
+        # whether any network the device is in has a policy, the other
+        # tenant's among them.
+        ranged = Sixnet.Overlay.Render.ranged(whole)
+        assert world["filters"] == Enum.filter(ranged["filters"], &ours.(&1["src"]))
+        assert Enum.any?(world["filters"], &([8080, 8080] in &1["port_ranges"]))
+        assert Enum.any?(whole["filters"], &(8080 in &1["ports"]))
         assert Enum.sort(Enum.map(config["grants"], & &1["org_id"])) == Enum.sort(tenant.networks)
         assert [%{"port" => 8080}] = config["services"]
       end

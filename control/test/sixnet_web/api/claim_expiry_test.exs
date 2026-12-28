@@ -1130,6 +1130,11 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
         other = Map.fetch!(ctx, unquote(other))
         %{laptop: laptop} = ctx
         [_theirs, relay] = for tenant <- [moves, other], do: egress!(tenant, laptop)
+
+        # A policy in a network of the tenant that moves, and none in the
+        # other's. The device's World is written in another shape while any
+        # network it is in has one, so the shape follows that tenant's claim.
+        policy!(moves)
         home = hd(other.networks)
         %{"slug" => slug} = call!(other.credential, :get, "/networks/#{home}", 200)
 

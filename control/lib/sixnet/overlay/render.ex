@@ -380,6 +380,40 @@ defmodule Sixnet.Overlay.Render do
     })
   end
 
+  @doc """
+  A World of either version in the shape of the second: each rule's `ports` as
+  the `port_ranges` they are, and the version it then is.
+
+  Which version a World is written in is decided by whether any organization
+  the node is in has a policy, so it is not one tenant's to read off a node
+  another tenant has too (`Sixnet.Overlay.TenantView`). A rule the first
+  version writes is the rule `filters_v2_for/1` writes for the same paths.
+  """
+  @spec ranged(map()) :: map()
+  def ranged(%{} = world) do
+    world = Map.put(world, "renderer_version", @world_v2_version)
+
+    case world do
+      %{"filters" => rules} when is_list(rules) ->
+        %{world | "filters" => Enum.map(rules, &ranged_rule/1)}
+
+      _no_rules ->
+        world
+    end
+  end
+
+  defp ranged_rule(%{"ports" => ports} = rule) when is_list(ports) do
+    ranges =
+      ports
+      |> Enum.map(&{&1, &1})
+      |> Compiler.merge_port_ranges()
+      |> Enum.map(fn {first, last} -> [first, last] end)
+
+    rule |> Map.delete("ports") |> Map.put("port_ranges", ranges)
+  end
+
+  defp ranged_rule(rule), do: rule
+
   defp end_of?(rule, gone) do
     (List.wrap(rule["src"]) ++ List.wrap(rule["dst"]))
     |> Enum.any?(&(is_binary(&1) and hd(String.split(&1, "/")) in gone))

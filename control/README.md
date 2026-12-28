@@ -1085,6 +1085,10 @@ renewed, closes or is let go of:
 - `revision` and `at` count and date the changes to what this tenant is shown,
   from 1, and `?revision=` takes that number. A change to `gateway` or `egress`
   alone is not counted.
+- The World's rules are read in one shape, each with `port_ranges`, under
+  `renderer_version` 2, whichever shape the device was given. The device's
+  World is written in that shape only while a network it is in has a policy,
+  the other tenant's among them.
 - A revision counts only if the tenant has a place in it. So nothing from
   before the tenant had the device is counted or dated. And a tenant whose own
   claim has lapsed, or whose own networks have closed, reads the last config it
