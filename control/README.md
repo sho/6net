@@ -1168,7 +1168,7 @@ four words:
 | `gateway.status` | The network |
 |---|---|
 | `approved` | has its gateway. Nodes in it are rendered |
-| `declared` | has a gateway listener that is not approved. The job approves it within a minute |
+| `declared` | has a gateway listener that is not approved. Where it is the installation's gateway's, the job approves it within a minute; another node's is left for an operator |
 | `removed` | has no gateway listener, and a node that still holds a place in it had one that was removed. It stays so until the platform puts the listener back, and enrolments in it are 409 `no_gateway` meanwhile |
 | `none` | has no gateway listener and none was removed: there is no device in it yet, or the installation has no gateway, or the job has not reached it, which takes a minute at most |
 
