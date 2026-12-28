@@ -12,15 +12,15 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about twenty-five minutes
-on a Mac: about twelve for scenarios a to f, k to n and t
-(`--no-accounts`), of which t is about four, and about twelve for g to j and
-p to s (`--accounts`).
+and the relay and takes some minutes. Later runs take about twenty-seven minutes
+on a Mac: about fourteen for scenarios a to f, k to n, t and x
+(`--no-accounts`), of which t is about four and x a little over two, and about
+twelve for g to j and p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
-[wrong](#what-it-found) (none is, now). It exits 0 only if nothing failed.
+[wrong](#what-it-found) (scenario x is, now). It exits 0 only if nothing failed.
 
 A mark names the step that is expected to fail, and says what is wrong. The
 scenario is `XFAIL` only when it fails at that step. If it fails at another
@@ -48,7 +48,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n and t drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n, t and x drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -95,7 +95,8 @@ it in its form. The harness does that one step itself, and sends the form.
 Each scenario asserts on an HTTP request sent over the overlay from one device
 to another, and on the control plane's own view only where that is the point.
 In k and l one end of the request is a program on this machine that is no
-device: `curl`, or a listener.
+device: `curl`, or a listener. Scenario x asserts on connections it opens once
+and holds open, and not on requests.
 
 | | Scenario |
 |---|---|
@@ -119,6 +120,8 @@ device: `curl`, or a listener.
 | s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
 | t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. The control plane is restarted too, as a deploy of it during a replacement would: it comes back with the same two roots, still counts both devices as holding the staged one, and gives each device a configuration made after it. Every certificate from there on is signed by a control plane that read the new root's key back from its database. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs last |
 | u | One device, two tenants, and each tenant's claim on it lapses and is renewed in turn. A device the scripted tenant enrolled is added to a person's account, so the scripted tenant's claim is the older and the device's gateway is its. That claim lapses: the device is out of the scripted tenant's organisation, and its traffic in the person's goes on. The accounts tenant is asked what it is shown of the device (`GET /networks/N/nodes/ID/world`: its configuration and rules, with their revisions and times) before the lapse, during it and after the renewal, and the three answers must be the same to the byte. Then the other way round: the accounts tenant's claim lapses and is renewed, the device's traffic in the scripted tenant's organisation goes on, and the scripted tenant's three readings must be the same. The device's daemon runs throughout and ends holding both addresses. |
+
+| x | A connection that is open already when access to it is withdrawn. Two devices are each in two organisations. Five streams are opened and held, with a line each way every second: two between the devices in the first organisation, each on a path of its own, one between them in the second, and one from a program on this machine through a gateway lease into each organisation. First what must close nothing. The tenant gives its claim on the dialling device twenty seconds and renews it after ten; the control plane is stopped where it stands for thirty seconds, and then the head; and after the control plane's job that finds a claim due has had its minute, all five streams still flow and none has gone five seconds without a line. Then what must close a connection, within ten seconds and at both ends, with an error at each. A path is revoked while the other still joins the two devices: its stream is closed and no new connection is let in on the port, while the stream on the other path, the other organisation's, and both leases go on. The dialling device's person leaves the first organisation: the remaining stream there is closed, the same device's stream in the second organisation goes on, and its daemon keeps running. A service a lease is open to is removed: that lease's stream is closed, and the lease into the other organisation goes on. It is [marked](#what-it-found): no connection is closed today, and it fails at the first of those three |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -211,7 +214,8 @@ command itself, with `curl` and a listener beside it. The other scenarios are
 about what the overlay carries between two devices, and ask each device
 directly.
 
-So a device there is [`probe/main.go`](probe/main.go). It runs the same daemon
+So a device there is [`probe/main.go`](probe/main.go), with
+[`probe/streams.go`](probe/streams.go) beside it. It runs the same daemon
 as `6net serve --userspace` (`serve.Run` with `serve.Default`), and adds a
 unix socket through which the scenarios ask the node that daemon joined with
 to listen on an overlay address or to fetch from one. Joining, the exchange,
@@ -229,8 +233,8 @@ seconds. That was this harness's fault and looked like the product's.
 
 It is compiled into the client module with `go build -overlay`, as
 `client/cmd/6net-stackprobe`, so it uses the client's own packages and the
-engine `client/go.mod` pins. Nothing in `client/` is changed, and the file is
-in no build but this one. Scenario c also joins and revokes the `6net` command
+engine `client/go.mod` pins. Nothing in `client/` is changed, and the files
+are in no build but this one. Scenario c also joins and revokes the `6net` command
 itself.
 
 A device of the accounts tenant joins with the `6net login` command, which
@@ -246,6 +250,18 @@ uses it to see which root signed what the gateway serves.
 With `--answer ADDRESS --say TEXT` the probe is no device at all: it is the
 listener of scenario l, a program on this machine that answers `TEXT`.
 
+For scenario x the socket also has the device accept and open streams
+([`probe/streams.go`](probe/streams.go)). A stream is one TCP connection over
+the overlay that is held open: each end sends a line a second, and writes
+what it sees to a file of its own as it happens, which is the lines that
+arrived, the longest it went without one, and the first error of reading and
+of writing with the time of each. The files are how the scenario tells a
+stream that flows from one that has gone quiet with neither end told, and from
+one that was closed, and when. With `--lease FILE --name NAME --streams
+DIRECTORY` the probe is again no device: it is a program on this machine that
+asks the gateway for a lease to a device's service, as a tenant's own server
+does, and holds a stream through the address the gateway answers with.
+
 With `--leave` the probe withdraws the device in a state directory and stops:
 `sixnet.Client.Leave`, which is `6net leave` without the step that looks for
 the machine's installed service. With `--service-root DIR` as well it takes
@@ -260,7 +276,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f, k to n and t: no accounts service is built or started
+    stack/run --no-accounts         # a to f, k to n, t and x: no accounts service is built or started
     stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -315,6 +331,17 @@ listen on this machine only. The ports are thirteen in a row between 20000 and
 
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
+
+**A connection that is open when access to it is withdrawn is not closed
+(scenario x).** Withdrawing access stops new connections, which is what
+scenarios a, c, d, l and m hold. Nothing yet closes a connection that was open
+before. Ten seconds after its path is revoked, the scenario's stream still
+flows, and neither end has been told anything. The scenario fails there, at
+the first of its three withdrawals, so the two after it (the device's person
+leaving the organisation, and a leased service removed) are not reached in a
+run. Each was tried on a kept stack and fails as the first does: neither end
+of its stream is told within the ten seconds. The steps before, which are
+about what must not close a connection, run and pass on every run.
 
 **A device's open poll for its configuration can carry nothing until the
 client's own limit of 90 seconds (scenarios t and s).** The control plane
