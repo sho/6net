@@ -965,6 +965,14 @@ How a network is doing, under the same path:
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
 | `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it |
 
+`world` answers a `world` and a `config`, each with its own `revision`. The two
+are separate counts, so a config's number, from `config.revision` or from
+`stale_config_revisions[].latest` in `health`, is not a World's number.
+`?revision=N` takes a World's number, and is 404 for one the World has not
+reached: for a device two tenants have, one that the reader's own count of
+its World has not reached (see [one device, two
+tenants](#one-device-two-tenants)).
+
 ### Live traffic
 
 `GET /traffic/live` is a `text/event-stream`:
