@@ -395,6 +395,18 @@ func TestAnInstallOverAUnitThatDoesNotReadBack(t *testing.T) {
 		"linux: a directory from a variable, the service up": {goos: "linux", want: unread,
 			text: linux(func(_, _ string) string { return bin + "--state-dir ${STATE}" }),
 			says: []string{"names its --state-dir in a way that cannot be read for certain"}},
+		// Go's flag package reads `-state-dir` as `--state-dir`, and the
+		// daemon runs on the last: this one runs on the other directory.
+		"linux: the directory given, and another after it with one dash, the service up": {goos: "linux", want: unread,
+			text: linux(func(given, other string) string { return bin + "--state-dir " + given + " -state-dir " + other }),
+			says: []string{"names --state-dir 2 times"}},
+		"linux: the directory given, and another after it with one dash and =, the service up": {goos: "linux", want: unread,
+			text: linux(func(given, other string) string { return bin + "--state-dir=" + given + " -state-dir=" + other }),
+			says: []string{"names --state-dir 2 times"}},
+		"linux: one dash, the directory given": {goos: "linux", want: stages,
+			text: linux(func(given, _ string) string { return bin + "-state-dir " + given })},
+		"linux: one dash, another directory": {goos: "linux", want: elsewhere,
+			text: linux(func(_, other string) string { return bin + "-state-dir " + other })},
 		"linux: a flag that only starts like it, the service up": {goos: "linux", want: unread,
 			text: linux(func(given, _ string) string { return bin + "--state-dir-old " + given }),
 			says: []string{"names its --state-dir in a way that cannot be read for certain"}},
@@ -575,6 +587,23 @@ func TestAnInstallRefusesADaemonStartedOnAnotherDirectoryThanItsUnitNames(t *tes
 			},
 			refused: []string{"was started with another command, which names no one directory"},
 		},
+		"started with a command that names the directory, and another with one dash": {
+			process: func(given, other string) func(int) ([]string, error) {
+				return startedWith(bin, "serve", "--state-dir", given, "-state-dir", other)
+			},
+			refused: []string{"was started with another command, which names no one directory"},
+		},
+		"started on another directory, named with one dash": {
+			process: func(_, other string) func(int) ([]string, error) {
+				return startedWith(bin, "serve", "-state-dir="+other)
+			},
+			elsewhere: true, refused: []string{"the daemon that is running (process 4242) was started on "},
+		},
+		"started on the directory, named with one dash": {
+			process: func(given, _ string) func(int) ([]string, error) {
+				return startedWith(bin, "serve", "-state-dir", given)
+			},
+		},
 		"started on a path from wherever it was started": {
 			process: func(_, _ string) func(int) ([]string, error) {
 				return startedWith(bin, "serve", "--state-dir", "var/lib/6net")
@@ -691,16 +720,47 @@ func TestTheDirectoriesAUnitNames(t *testing.T) {
 		"an escape it does not read":  {"linux", `ExecStart=/b serve --state-dir /a\x20b`, nil, false},
 		"the flag as its own value":   {"linux", "ExecStart=/b serve --state-dir --state-dir", nil, false},
 
-		"a property list":                 {"darwin", plist("/b", "serve", "--state-dir", "/var/lib/x"), []string{"/var/lib/x"}, true},
-		"a property list, one word":       {"darwin", plist("/b", "serve", "--state-dir=/var/lib/x"), []string{"/var/lib/x"}, true},
-		"a property list, an entity":      {"darwin", plist("/b", "serve", "--state-dir", "/srv/a&amp;b"), []string{"/srv/a&b"}, true},
-		"a property list, none":           {"darwin", plist("/b", "run"), nil, true},
-		"a property list, twice":          {"darwin", plist("/b", "--state-dir", "/a", "--state-dir", "/c"), []string{"/a", "/c"}, true},
-		"a property list, nothing after":  {"darwin", plist("/b", "serve", "--state-dir"), nil, false},
-		"a property list, in a comment":   {"darwin", "<!-- --state-dir /old -->" + plist("/b", "serve", "--state-dir", "/a"), nil, false},
-		"a property list, in a key":       {"darwin", "<plist><dict><key>--state-dir</key><string>/a</string></dict></plist>", nil, false},
-		"a property list, not one":        {"darwin", "<plist><dict><string>--state-dir</string>", nil, false},
-		"a property list, a relative one": {"darwin", plist("/b", "serve", "--state-dir", "x"), nil, false},
+		// Go's flag package reads one dash as two, and the last one given
+		// is the one the daemon runs on.
+		"one dash":                {"linux", "ExecStart=/b serve -state-dir /A", []string{"/A"}, true},
+		"one dash, one word":      {"linux", "ExecStart=/b serve -state-dir=/A", []string{"/A"}, true},
+		"two dashes and then one": {"linux", "ExecStart=/b serve --state-dir /B -state-dir /A", []string{"/B", "/A"}, true},
+		"one dash and then two, as one word each":  {"linux", "ExecStart=/b serve -state-dir=/A --state-dir=/B", []string{"/A", "/B"}, true},
+		"one dash, in a comment as well":           {"linux", "# -state-dir /old\nExecStart=/b serve --state-dir /a", []string{"/old", "/a"}, true},
+		"one dash, nothing after it":               {"linux", "ExecStart=/b serve -state-dir", nil, false},
+		"one dash, a variable":                     {"linux", "ExecStart=/b serve -state-dir ${X}", nil, false},
+		"one dash, another flag that starts so":    {"linux", "ExecStart=/b serve -state-dir-old /a", nil, false},
+		"another flag that ends so":                {"linux", "ExecStart=/b install --source-state-dir /a", nil, false},
+		"three dashes":                             {"linux", "ExecStart=/b serve ---state-dir /a", nil, false},
+		"a directory with the flag's name in it":   {"linux", "ExecStart=/b serve --state-dir /srv/6net-state-dir", []string{"/srv/6net-state-dir"}, true},
+		"such a directory, as one word":            {"linux", "ExecStart=/b serve -state-dir=/srv/6net-state-dir/x", []string{"/srv/6net-state-dir/x"}, true},
+		"such a directory, and the flag in a note": {"linux", "# -state-dir\nExecStart=/b serve --state-dir /srv/6net-state-dir", nil, false},
+		"such a directory, quoted in part":         {"linux", `ExecStart=/b serve --state-dir "/srv/6net-state"-dir`, nil, false},
+		"a directory with the whole flag in it":    {"linux", "ExecStart=/b serve --state-dir /srv/a--state-dir", nil, false},
+		// The flag is counted in the text as it stands, and systemd takes
+		// the quotes away: a quoted flag is in a word and not in the count.
+		"a quoted flag, and a word that only has it": {"linux", `ExecStart=/b serve "--state"-dir /A x--state-dir`, nil, false},
+		"a quoted flag, and the flag with no value":  {"linux", `ExecStart=/b serve "--state"-dir /A --state-dir`, nil, false},
+		"a quoted flag, and a word with one dash":    {"linux", `ExecStart=/b serve "--state"-dir /A x-state-dir`, nil, false},
+		"a quoted flag, and one dash with no value":  {"linux", `ExecStart=/b serve "-state"-dir /A -state-dir`, nil, false},
+
+		"a property list":                     {"darwin", plist("/b", "serve", "--state-dir", "/var/lib/x"), []string{"/var/lib/x"}, true},
+		"a property list, one word":           {"darwin", plist("/b", "serve", "--state-dir=/var/lib/x"), []string{"/var/lib/x"}, true},
+		"a property list, an entity":          {"darwin", plist("/b", "serve", "--state-dir", "/srv/a&amp;b"), []string{"/srv/a&b"}, true},
+		"a property list, none":               {"darwin", plist("/b", "run"), nil, true},
+		"a property list, twice":              {"darwin", plist("/b", "--state-dir", "/a", "--state-dir", "/c"), []string{"/a", "/c"}, true},
+		"a property list, nothing after":      {"darwin", plist("/b", "serve", "--state-dir"), nil, false},
+		"a property list, in a comment":       {"darwin", "<!-- --state-dir /old -->" + plist("/b", "serve", "--state-dir", "/a"), nil, false},
+		"a property list, in a key":           {"darwin", "<plist><dict><key>--state-dir</key><string>/a</string></dict></plist>", nil, false},
+		"a property list, not one":            {"darwin", "<plist><dict><string>--state-dir</string>", nil, false},
+		"a property list, a relative one":     {"darwin", plist("/b", "serve", "--state-dir", "x"), nil, false},
+		"a property list, one dash":           {"darwin", plist("/b", "serve", "-state-dir", "/var/lib/x"), []string{"/var/lib/x"}, true},
+		"a property list, one dash, one word": {"darwin", plist("/b", "serve", "-state-dir=/var/lib/x"), []string{"/var/lib/x"}, true},
+		"a property list, two dashes and one": {"darwin", plist("/b", "serve", "--state-dir", "/B", "-state-dir", "/A"), []string{"/B", "/A"}, true},
+		"a property list, one dash in a note": {"darwin", "<!-- -state-dir /old -->" + plist("/b", "serve", "--state-dir", "/a"), nil, false},
+		"a property list, one dash, no value": {"darwin", plist("/b", "serve", "-state-dir"), nil, false},
+		"a property list, a word that has it": {"darwin", plist("/b", "serve", "x-state-dir", "/a"), nil, false},
+		"a property list, such a directory":   {"darwin", plist("/b", "serve", "--state-dir", "/srv/6net-state-dir"), []string{"/srv/6net-state-dir"}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dirs, certain := namedStateDirs(tc.goos, tc.text)

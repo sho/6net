@@ -21,6 +21,11 @@ var (
 	// file is and whether or not systemd has read it, or systemd has the
 	// unit as masked. The error names the mask and says what takes it away.
 	ErrUnitMasked = internal.ErrUnitMasked
+	// ErrUnitLeadsNowhere is an Install refused, before anything is written
+	// or stopped, because the first file by the unit's name that systemd
+	// would read is a link that leads nowhere: systemd enables no unit by
+	// that name while the link is there. The error names the link.
+	ErrUnitLeadsNowhere = internal.ErrUnitLeadsNowhere
 	// ErrUnitElsewhere is an Install with an enrollment to stage refused,
 	// before anything is written or stopped, because the service that is
 	// installed runs the daemon on another state directory than the one the

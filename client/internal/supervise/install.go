@@ -998,6 +998,12 @@ func (o Options) noDaemonWithoutUnit(unitPath string) error {
 // takes the same way.
 var ErrUnitMasked = errors.New("the unit is masked")
 
+// ErrUnitLeadsNowhere is an install refused because the first file by the
+// unit's name, along systemd's load path, is a link that leads nowhere:
+// systemd enables no unit by that name while the link is there. It is
+// refused before anything is written or stopped (notMasked).
+var ErrUnitLeadsNowhere = errors.New("the unit's name is a link that leads nowhere")
+
 // notMasked refuses an install over a unit that is masked on disk, before
 // anything is written.
 //
@@ -1023,9 +1029,24 @@ var ErrUnitMasked = errors.New("the unit is masked")
 // reload, it still has as loaded, until an install's own daemon-reload has it
 // read the mask, after the daemon was stopped and the identity discarded.
 // And a mask systemd has loaded stays loaded when its file is gone.
+//
+// A link that leads nowhere, as the first file by the unit's name, is refused
+// as well (ErrUnitLeadsNowhere). It is no mask, and no systemd enables a unit
+// by that name while it is there: an install over it stopped the daemon,
+// discarded the identity and staged the enrollment, and failed at the start
+// with nothing running, and so did the next one.
 func (o Options) notMasked(unitPath string) error {
 	unit := filepath.Base(unitPath)
-	mask, link := o.maskOnDisk(unit)
+	mask, link, nowhere := o.maskOnDisk(unit)
+	if nowhere != nil {
+		target, _ := os.Readlink(mask)
+		why := "nothing is there"
+		if !errors.Is(nowhere, fs.ErrNotExist) {
+			why = "it cannot be followed (" + errorOf(nowhere) + ")"
+		}
+		return fmt.Errorf("%w: %s is a link to %q, and %s. It is the first file by the name %s that systemd finds, and systemd enables no unit by that name while it is there: an install would stop what runs, and fail at the start. Nothing was written, and nothing was stopped. Remove %s and run `systemctl daemon-reload`, then run the install again",
+			ErrUnitLeadsNowhere, mask, target, why, unit, mask)
+	}
 	if mask == "" {
 		return nil
 	}
@@ -1048,12 +1069,19 @@ func (o Options) notMasked(unitPath string) error {
 // the unit's name: a unit in a directory systemd reads earlier outranks a
 // mask in a later one, and the other way about.
 //
-// A link that leads nowhere is passed over. systemd 239 passes over it too,
-// and takes the mask after it. A newer one (252, 257) stops at it and has no
-// unit by that name at all, whatever comes after: there the refusal of a
-// mask after it is one refusal early, and the install would have been
-// refused once systemd had read the unit and not found it.
-func (o Options) maskOnDisk(unit string) (path string, link bool) {
+// A link that leads nowhere ends the search too, and is neither: nowhere is
+// then why it could not be followed, and path is the link. What systemd makes
+// of one depends on the systemd. 239 passes over it when it loads the unit,
+// and takes what comes after; 252 and 257 stop at it and have no unit by that
+// name at all. Neither enables the unit (`Failed to lookup unit file state:
+// Invalid argument` from the one, `Unit file … does not exist` from the
+// others), so it is one answer for all of them, and what comes after the link
+// is not read.
+//
+// Under a root that is not this machine's, a link with an absolute target
+// that is not there is followed once more from that root, which is where a
+// systemd started in it would look.
+func (o Options) maskOnDisk(unit string) (path string, link bool, nowhere error) {
 	null, nullErr := os.Stat(os.DevNull)
 	for _, dir := range unitLoadPath {
 		path := filepath.Join(o.Root, dir, unit)
@@ -1063,22 +1091,36 @@ func (o Options) maskOnDisk(unit string) (path string, link bool) {
 		}
 		link := info.Mode()&fs.ModeSymlink != 0
 		if link {
-			if target, err := os.Readlink(path); err == nil && filepath.Clean(target) == os.DevNull {
-				return path, true
+			target, err := os.Readlink(path)
+			if err == nil && filepath.Clean(target) == os.DevNull {
+				return path, true, nil
 			}
-			if info, err = os.Stat(path); err != nil {
-				continue
+			if info, err = os.Stat(path); err != nil && o.Root != "" && filepath.IsAbs(target) {
+				info, err = os.Stat(filepath.Join(o.Root, target))
+			}
+			if err != nil {
+				return path, true, err
 			}
 		}
 		if nullErr == nil && os.SameFile(info, null) {
-			return path, link
+			return path, link, nil
 		}
 		if info.Mode().IsRegular() && info.Size() == 0 {
-			return path, link
+			return path, link, nil
 		}
-		return "", false
+		return "", false, nil
 	}
-	return "", false
+	return "", false, nil
+}
+
+// errorOf is an error from the file system without the call and the path it
+// was for: the path is said beside it.
+func errorOf(err error) string {
+	var perr *fs.PathError
+	if errors.As(err, &perr) {
+		return perr.Err.Error()
+	}
+	return err.Error()
 }
 
 // maskProperties is what systemd is asked about a unit before an install
@@ -1307,21 +1349,43 @@ func (o Options) startedOn(p platform, dir string) error {
 	return nil
 }
 
+// stateDirFlag reads one word of a command for the flag that names the state
+// directory. Go's flag package takes one dash for two, so `-state-dir` is the
+// same flag as `--state-dir`, and the daemon runs on the last one given. flag
+// is true when the word is the flag; dir is the directory when the word
+// carries it after `=`, and inline says that it does.
+func stateDirFlag(word string) (dir string, inline, flag bool) {
+	word, dashed := strings.CutPrefix(word, "-")
+	if !dashed {
+		return "", false, false
+	}
+	word = strings.TrimPrefix(word, "-")
+	if word == "state-dir" {
+		return "", false, true
+	}
+	if dir, ok := strings.CutPrefix(word, "state-dir="); ok {
+		return dir, true, true
+	}
+	return "", false, false
+}
+
 // startedStateDir is the one directory a daemon's command line names after
-// `--state-dir`, in either spelling, when it names exactly one and that is an
-// absolute path.
+// `--state-dir`, in any spelling (stateDirFlag), when it names exactly one
+// and that is an absolute path.
 func startedStateDir(argv []string) (string, bool) {
 	var dirs []string
 	for i := 0; i < len(argv); i++ {
-		switch {
-		case argv[i] == "--state-dir":
+		dir, inline, flag := stateDirFlag(argv[i])
+		if !flag {
+			continue
+		}
+		if !inline {
 			if i++; i >= len(argv) {
 				return "", false
 			}
-			dirs = append(dirs, argv[i])
-		case strings.HasPrefix(argv[i], "--state-dir="):
-			dirs = append(dirs, strings.TrimPrefix(argv[i], "--state-dir="))
+			dir = argv[i]
 		}
+		dirs = append(dirs, dir)
 	}
 	if len(dirs) != 1 || !filepath.IsAbs(dirs[0]) {
 		return "", false
@@ -1331,16 +1395,19 @@ func startedStateDir(argv []string) (string, bool) {
 
 // namedStateDirs reads the text of a unit that does not read back as one
 // this program wrote, for every directory it names after `--state-dir`, in
-// either spelling: the flag and the directory as two words, or as one with
-// `=` between.
+// any spelling: the flag and the directory as two words, or as one with `=`
+// between, and with one dash or two (stateDirFlag).
 //
-// certain is false when the text has a `--state-dir` that is not one of
+// certain is false when the text has a `-state-dir` that is not one of
 // those, or a directory after it that cannot be read for certain: one that is
 // not an absolute path, or has in it what the supervisor would put something
-// else for (a systemd specifier, a variable). Every `--state-dir` in the text
+// else for (a systemd specifier, a variable). Every `-state-dir` in the text
 // counts, wherever it stands, a comment included: a unit that says it twice
-// is one this does not claim to understand.
+// is one this does not claim to understand. The one place it may stand
+// besides is in the directory itself (`/srv/6net-state-dir`), where it is
+// counted with the flag that names it.
 func namedStateDirs(goos, text string) (dirs []string, certain bool) {
+	const flagName = "-state-dir"
 	var words [][]string
 	if goos == "darwin" {
 		strs, ok := plistStrings(text)
@@ -1351,7 +1418,7 @@ func namedStateDirs(goos, text string) (dirs []string, certain bool) {
 	} else {
 		// systemd joins a line that ends in a backslash to the next.
 		for _, line := range strings.Split(strings.ReplaceAll(text, "\\\n", " "), "\n") {
-			if !strings.Contains(line, "--state-dir") {
+			if !strings.Contains(line, flagName) {
 				continue
 			}
 			split, ok := systemdWords(line)
@@ -1364,18 +1431,16 @@ func namedStateDirs(goos, text string) (dirs []string, certain bool) {
 	found := 0
 	for _, line := range words {
 		for i := 0; i < len(line); i++ {
-			word := line[i]
-			var dir string
+			dir, inline, flag := stateDirFlag(line[i])
 			switch {
-			case word == "--state-dir":
+			case flag && !inline:
 				if i+1 >= len(line) {
 					return nil, false
 				}
 				i++
 				dir = line[i]
-			case strings.HasPrefix(word, "--state-dir="):
-				dir = strings.TrimPrefix(word, "--state-dir=")
-			case strings.Contains(word, "--state-dir"):
+			case flag:
+			case strings.Contains(line[i], flagName):
 				return nil, false
 			default:
 				continue
@@ -1387,15 +1452,16 @@ func namedStateDirs(goos, text string) (dirs []string, certain bool) {
 					return nil, false
 				}
 			}
-			if !filepath.IsAbs(dir) || strings.Contains(dir, "--state-dir") {
+			if !filepath.IsAbs(dir) || strings.Contains(dir, "-"+flagName) {
 				return nil, false
 			}
+			found += strings.Count(dir, flagName)
 			dirs = append(dirs, dir)
 		}
 	}
 	// One that is in the text and in no word that was read: in a key, a
 	// comment of a property list, an attribute.
-	if found != strings.Count(text, "--state-dir") {
+	if found != strings.Count(text, flagName) {
 		return nil, false
 	}
 	return dirs, true

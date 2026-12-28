@@ -319,22 +319,6 @@ func TestInstallRefusesAMaskOnDiskThatSystemdHasNotRead(t *testing.T) {
 			at: "/run/systemd/system.control/" + unit, mask: empty,
 			wants: []string{"is an empty file, and it is the first file by that name systemd finds"},
 		},
-		"an empty file in the run-time system.control, behind a link that leads nowhere": {
-			at: "/run/systemd/system.control/" + unit, mask: func(t *testing.T, path string) {
-				// /etc/systemd/system.control is read before it. A link
-				// there that leads nowhere is passed over, and does not end
-				// the search.
-				first := filepath.Join(strings.TrimSuffix(path, "/run/systemd/system.control/"+unit), "/etc/systemd/system.control", unit)
-				if err := os.MkdirAll(filepath.Dir(first), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink("/nowhere/that/is", first); err != nil {
-					t.Fatal(err)
-				}
-				empty(t, path)
-			},
-			wants: []string{"is an empty file, and it is the first file by that name systemd finds"},
-		},
 		"the unit's own file, emptied under the daemon": {
 			at: "/etc/systemd/system/" + unit, mask: func(t *testing.T, path string) {
 				if err := os.Truncate(path, 0); err != nil {
@@ -384,8 +368,7 @@ func TestInstallRefusesAMaskOnDiskThatSystemdHasNotRead(t *testing.T) {
 }
 
 // A mask is the first file by the unit's name along systemd's load path, and
-// no other: one that a unit in an earlier directory outranks masks nothing,
-// and neither does a link that leads nowhere, which is no unit to systemd.
+// no other: one that a unit in an earlier directory outranks masks nothing.
 func TestAMaskThatAUnitOutranksIsNoMask(t *testing.T) {
 	const unit = "6net-connector.service"
 	for name, plant := range map[string]func(t *testing.T, root string){
@@ -403,14 +386,6 @@ func TestAMaskThatAUnitOutranksIsNoMask(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(root, "usr/lib/systemd/system", unit), nil, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"a link to nothing in system.control": func(t *testing.T, root string) {
-			if err := os.MkdirAll(filepath.Join(root, "etc/systemd/system.control"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(filepath.Join(root, "nothing-here"), filepath.Join(root, "etc/systemd/system.control", unit)); err != nil {
 				t.Fatal(err)
 			}
 		},

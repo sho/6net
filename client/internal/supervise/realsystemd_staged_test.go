@@ -733,6 +733,126 @@ func TestRealSystemdInstallRefusesAMaskInSystemControlUnderARunningDaemon(t *tes
 	}
 }
 
+// A link that leads nowhere at the unit's name, in a directory systemd reads
+// before /etc, was passed over as no unit at all. An install with an
+// identity to discard went its whole way over one: the daemon stopped, the
+// identity discarded, the enrollment staged, and `enable --now` refused
+// (`Unit file 6net-connector.service does not exist` from systemd 252,
+// `Failed to lookup unit file state: Invalid argument` from 239), with
+// nothing running, and the same again from the next install. Whether or not
+// systemd was told to read its units, and with or without a unit in /etc.
+//
+// It is refused before anything is run, the refusal names the link, and the
+// same command goes through once the link is gone.
+func TestRealSystemdInstallRefusesALinkThatLeadsNowhereAtTheUnitsName(t *testing.T) {
+	const target = "/srv/sixnet-test-units/no-such-unit"
+	plant := func(t *testing.T) string {
+		t.Helper()
+		unmake := ifMadeHere(controlDir)
+		link := filepath.Join(controlDir, realUnit)
+		t.Cleanup(func() { os.Remove(link); unmake(); exec.Command("systemctl", "daemon-reload").Run() })
+		if err := os.MkdirAll(controlDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	refused := func(t *testing.T, err error, link string, runner *between) {
+		t.Helper()
+		plainFailure(t, err)
+		if !errors.Is(err, ErrUnitLeadsNowhere) || errors.Is(err, ErrUnitMasked) {
+			t.Fatalf("an install under a link to nothing in %s = %v, want ErrUnitLeadsNowhere", controlDir, err)
+		}
+		says(t, err, link+` is a link to "`+target+`", and nothing is there`, "Nothing was written, and nothing was stopped",
+			"Remove "+link+" and run `systemctl daemon-reload`, then run the install again")
+		if len(runner.lines) != 0 {
+			t.Errorf("the refused install ran %q", runner.lines)
+		}
+		if got, err := os.Readlink(link); err != nil || got != target {
+			t.Errorf("the link after the refused install: %q, %v", got, err)
+		}
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("something was put where the link leads: %v", err)
+		}
+	}
+	for name, reloaded := range map[string]bool{"under a running daemon, systemd told to read it": true, "under a running daemon, systemd not told": false} {
+		t.Run(name, func(t *testing.T) {
+			m := machine(t).served(t, false)
+			link := plant(t)
+			if reloaded {
+				reload(t)
+			}
+			// 239 passes over the link and has the unit in /etc; 252 and
+			// 257 have no unit by the name once they have read the link.
+			state := loadState(t)
+			if state != "loaded" && !(reloaded && state == "not-found") {
+				t.Fatalf("systemd has the unit as %q, and this case is about one it has as loaded, or as not found once it has read the link", state)
+			}
+			t.Logf("systemd has the unit as %q", state)
+			unit, err := os.ReadFile(m.unitPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, daemon := everything(t, m.dir), mainPID(t)
+
+			runner := &between{}
+			refused(t, m.install(t, runner), link, runner)
+			if got, err := os.ReadFile(m.unitPath); err != nil || string(got) != string(unit) {
+				t.Errorf("the unit after the refused install: %v", err)
+			}
+			if state := is(t, "active"); state != "active" {
+				t.Errorf("the service is %s, and its daemon was running: %s", state, systemdSays(t))
+			}
+			if got := mainPID(t); got != daemon {
+				t.Errorf("the daemon is process %s, and was %s before the refused install", got, daemon)
+			}
+			if everything(t, m.dir) != before {
+				t.Error("the state directory changed")
+			}
+			whole(t, m.dir, m.node)
+			m.recorded(t, "start [] "+identity)
+
+			// As the refusal says.
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			reload(t)
+			if err := m.install(t, &between{}); err != nil {
+				t.Fatalf("the same command with the link taken away: %v", err)
+			}
+			m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn, "start [] "+enrolmentAlone)
+		})
+	}
+	t.Run("a first install, with no unit in /etc", func(t *testing.T) {
+		m := machine(t)
+		link := plant(t)
+		reload(t)
+		t.Logf("systemd has the unit as %q", loadState(t))
+		before := everything(t, m.dir)
+
+		runner := &between{}
+		refused(t, m.install(t, runner), link, runner)
+		if _, err := os.Lstat(m.unitPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the unit was written: %v", err)
+		}
+		if everything(t, m.dir) != before {
+			t.Error("the state directory changed")
+		}
+		whole(t, m.dir, m.node)
+
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		reload(t)
+		if err := m.install(t, &between{}); err != nil {
+			t.Fatalf("the same command with the link taken away: %v", err)
+		}
+		m.recorded(t, "start [] enrollment.json")
+	})
+}
+
 // A mask made for this boot (`systemctl mask --runtime`) is in /run, and a
 // first install has no file in /etc to read: the unit it wrote there would
 // outrank the mask, and the service somebody masked would run. It is the
