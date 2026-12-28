@@ -42,6 +42,7 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Cli.DeviceAuthorization
   alias SixnetAccounts.Cli.DeviceExpiry
+  alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.RateLimit
@@ -508,27 +509,67 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   end
 
   defp redeem(row) do
-    result =
-      Repo.transact(fn ->
-        with {:ok, account} <- active(row.account_id, row.node_id),
-             {:ok, authorization} <- consume(row.id) do
-          Tokens.issue(account, authorization)
+    case others(row) do
+      {:ok, node_id, others} ->
+        result =
+          Repo.transact(fn ->
+            with {:ok, account} <- active(row.account_id, node_id, others),
+                 {:ok, authorization} <- consume(row.id) do
+              Tokens.issue(account, %{authorization | node_id: node_id}, others)
+            end
+          end)
+
+        # The login renewed its device's sign-in. The control API is told
+        # now, and by the minute's worker if it does not answer.
+        with {:ok, _token} <- result, true <- is_binary(node_id) do
+          DeviceExpiry.deliver(node_id)
         end
-      end)
 
-    # The login renewed its device's sign-in. The control API is told now,
-    # and by the minute's worker if it does not answer.
-    with {:ok, _token} <- result, node_id when is_binary(node_id) <- row.node_id do
-      DeviceExpiry.deliver(node_id)
+        case result do
+          # Another account's token was bound to the device in that moment.
+          # The login is approved still, and the CLI's next poll picks it up.
+          {:error, :taken} -> {:error, :authorization_pending}
+          other -> other
+        end
+
+      # The login is approved still, and the CLI's next poll asks again,
+      # until the login itself expires.
+      :unknown ->
+        {:error, :authorization_pending}
     end
-
-    result
   end
 
-  defp active(account_id, node_id) do
+  # The device the login's token is to be bound to, and the other accounts
+  # whose tokens on it are to be ended: their rows are taken with this
+  # account's, before any token's (`Tokens.lock_accounts/3`).
+  #
+  # A login from a device ends the tokens bound to it. One of them may be
+  # another account's, that had the node before, or that has it now while
+  # the row here still says it is this account's. So another account's token
+  # is ended only when the control API says, now, that the node is this
+  # account's. When it says it is not, the login is not from a device of the
+  # account's: its token is bound to none, and nothing is ended or renewed.
+  # When it does not answer, nothing is done yet.
+  defp others(%{node_id: nil}), do: {:ok, nil, []}
+
+  defp others(%{node_id: node_id, account_id: account_id}) do
+    case Tokens.holders(node_id) -- [account_id] do
+      [] ->
+        {:ok, node_id, []}
+
+      others ->
+        case Devices.owns?(%Account{id: account_id}, node_id) do
+          true -> {:ok, node_id, others}
+          false -> {:ok, nil, []}
+          :unknown -> :unknown
+        end
+    end
+  end
+
+  defp active(account_id, node_id, others) do
     lock = if node_id, do: &Accounts.lock_active_to_write/1, else: &Accounts.lock_active/1
 
-    case lock.(account_id) do
+    case Tokens.lock_accounts(account_id, others, lock) do
       {:ok, account} -> {:ok, account}
       {:error, :account_closed} -> {:error, :access_denied}
     end
