@@ -327,9 +327,13 @@ func TestMountsUnderWhereALinkLeadsAreCompared(t *testing.T) {
 	}
 	// Looked for where the link leads, by the path with no link in it: a
 	// place that cannot be walked there is an error, and is one only if it
-	// is looked for at all.
-	madeTree(t, root, "srv/keys/loop -> loop")
-	if got, err := apartAt(root, "/srv/a/6net", dir, mounts("/srv/keys/loop"), mounts()); !errors.Is(err, syscall.ELOOP) {
+	// is looked for at all. The link is not the key directory's name, whose
+	// own links are gone through and would find the loop by themselves.
+	madeTree(t, root, "srv/a/6net/certs -> ../../store", "srv/store/loop -> loop")
+	if got, err := apartAt(root, "/srv/a/6net", dir, mounts(), mounts()); err != nil || got != "" {
+		t.Fatalf("no mount under where the link leads: apartAt = %q, %v", got, err)
+	}
+	if got, err := apartAt(root, "/srv/a/6net", dir, mounts("/srv/store/loop"), mounts()); !errors.Is(err, syscall.ELOOP) {
 		t.Fatalf("a mount recorded under where the link leads was not looked at: apartAt = %q, %v", got, err)
 	}
 }
