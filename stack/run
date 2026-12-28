@@ -83,8 +83,10 @@ teardown() {
   if [ -n "$KEEP" ]; then
     say
     say "Kept, as asked: $RUN"
+    # By their pids as well as by the directory's name: the control plane and
+    # the relay are started with nothing on their command lines that names it.
     say "Its processes are still running. Stop them and remove it with:"
-    say "  pkill -f '${RUN}'; rm -rf '${RUN}'"
+    say "  kill \$(cat '${RUN}'/pids/*); pkill -f '${RUN}'; rm -rf '${RUN}'"
     exit "$code"
   fi
 
