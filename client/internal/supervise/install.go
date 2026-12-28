@@ -1370,7 +1370,7 @@ func sourceOwner(source string, info fs.FileInfo) (uint32, error) {
 		return 0, fmt.Errorf("supervise: refusing %s: it is not a directory (%v), and root reads only from the person's own", source, info.Mode().Type())
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return 0, fmt.Errorf("supervise: refusing %s: accounts other than its owner can write to it (%v)", source, info.Mode().Perm())
+		return 0, fmt.Errorf("supervise: refusing %s: accounts other than its owner can write to it (%s)", source, listed(info.Mode()))
 	}
 	return ownerOf(source, info)
 }

@@ -2296,7 +2296,8 @@ func TestInstallAsRootReadsOnlyThePersonsOwnStagedFile(t *testing.T) {
 		if err := os.Chmod(opts.SourceStateDir, 0o770); err != nil {
 			t.Fatal(err)
 		}
-		refused(t, opts, "accounts other than its owner can write to it")
+		// Shown as it is listed: a directory, and not a file with those bits.
+		refused(t, opts, "accounts other than its owner can write to it (drwxrwx---)")
 	})
 
 	t.Run("a FIFO is refused without blocking", func(t *testing.T) {
