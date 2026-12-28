@@ -12,9 +12,9 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about fifteen minutes on
+and the relay and takes some minutes. Later runs take about nineteen minutes on
 a Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
-about eight for g to j and p to r (`--accounts`).
+about twelve for g to j and p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
