@@ -16,7 +16,11 @@ defmodule SixnetAccounts.Repo.Migrations.KeepEnrolmentHoldsAsWindows do
   # (`SixnetAccounts.Control.Events`). The columns are to be dropped by a
   # later release.
   #
-  # A new table and one read of `accounts`: nothing in use is locked.
+  # A new table and one read of `accounts`. Making the table's reference to
+  # `accounts` takes a SHARE ROW EXCLUSIVE lock on `accounts` until the
+  # migration's transaction ends: reads go on, and writes to an account wait
+  # for it, which is the time the copy takes. Undoing it takes an ACCESS
+  # EXCLUSIVE lock on `accounts` for the drop.
   def up do
     create table(:enrolment_holds, primary_key: false) do
       add :id, :uuid, primary_key: true

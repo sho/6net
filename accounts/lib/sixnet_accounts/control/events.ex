@@ -84,15 +84,18 @@ defmodule SixnetAccounts.Control.Events do
   when that second time is done and the reader has read every event there is.
   Until then it holds whatever is seen to have registered in it.
 
-  One account's devices that the control API answers for with a failure are
-  that account's alone: its hold stays to be done, the reader says which
-  account in the log, and the others are gone on to.
+  One account's devices that the control API answers for with a failure, or
+  does not answer for, are that account's alone: its hold stays to be done,
+  the reader says which account in the log, and the others are gone on to.
 
   ## A hold the release before this one wrote
 
   Holds were once kept on the account's own row, and the release before this
   one still writes them there while this one is being put out. Before each
-  poll, one that is there and is no window yet is made one.
+  poll, one that is there and is no window yet is made one. That release
+  joins a new hold onto one on the row that has not been set against the
+  account's devices, so the row is told when the window made from it has
+  been.
 
   ## A claim that cannot be let go of
 
@@ -108,7 +111,9 @@ defmodule SixnetAccounts.Control.Events do
   removed, by anyone; the row is written as a new claim; the control API
   names the claim's enrolment, so that a removal can be asked for again; or
   the last window the claim was held by is deleted, after which the claim is
-  no longer one a hold removes.
+  no longer one a hold removes. That last does not take the mark from a
+  claim its owner has asked to have removed, where that was refused or is
+  still to be done.
 
   ## Locks
 
@@ -147,6 +152,7 @@ defmodule SixnetAccounts.Control.Events do
   alias SixnetAccounts.Control.Anchor
   alias SixnetAccounts.Control.Answer
   alias SixnetAccounts.Control.Client
+  alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Mailer
@@ -985,9 +991,11 @@ defmodule SixnetAccounts.Control.Events do
   # rows that are not in that list are taken as well, each to be read where
   # it has an address.
   #
-  # The control API answering for this account's devices with a failure is
-  # this account's, and the others are gone on to. No answer at all to the
-  # list is the control API's, and stops the poll as it always has.
+  # The control API answering for this account's devices with a failure, or
+  # not answering for them, is this account's, and the others are gone on
+  # to: it has just answered for the last event read (`Anchor`), so it is
+  # there. Before this, one network that gave no answer stopped every poll
+  # before it read an event.
   defp reassess(%Account{} = account, now, token) do
     personal = Orgs.personal(account)
 
@@ -1017,11 +1025,8 @@ defmodule SixnetAccounts.Control.Events do
             :skipped
         end
 
-      {:unknown, :failed} ->
+      {:unknown, _failed_or_no_answer} ->
         :skipped
-
-      {:unknown, :no_answer} ->
-        :unknown
 
       other ->
         other
@@ -1123,6 +1128,7 @@ defmodule SixnetAccounts.Control.Events do
       lock_owners([%{owner: account.id}])
       now = DateTime.utc_now()
       Repo.update_all(from(h in EnrolmentHold, where: h.id in ^ids), set: [assessed_at: now])
+      tell_row(account.id, ids, now)
 
       rows = rows(covered)
       new = Enum.reject(covered, &(standing(rows[&1.node_id], &1) in [:same, :taken]))
@@ -1142,6 +1148,27 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
+  # The release before this one keeps a hold on the account's own row, and
+  # joins a new hold onto one there that has not been set against the
+  # account's devices, however long ago it ended. While that release may
+  # still run, the row is told when the window made from it has been, so
+  # that it begins the next hold afresh as this one does.
+  defp tell_row(account_id, ids, now) do
+    made_from_it =
+      from(h in EnrolmentHold,
+        where: h.id in ^ids and h.account_id == parent_as(:account).id,
+        where: h.held_from == parent_as(:account).enrolment_hold_from,
+        where: h.held_until == parent_as(:account).enrolment_hold_until
+      )
+
+    Repo.update_all(
+      from(a in Account, as: :account, where: a.id == ^account_id and exists(made_from_it)),
+      set: [enrolment_hold_assessed_at: now]
+    )
+
+    :ok
+  end
+
   # Deletes the windows that are done with: over for a month, and set against
   # their account's devices since nothing more could register in them. The
   # reader has just read that there is no event left to read, so none about a
@@ -1149,7 +1176,9 @@ defmodule SixnetAccounts.Control.Events do
   #
   # A claim that one of them held, and that no window holds any more, is no
   # longer one a hold removes. The mark that said its removal was refused
-  # goes with the window.
+  # goes with the window, unless its owner has asked for it to be removed as
+  # well and that is refused or still to be done: the claim is then one that
+  # is to go and cannot, hold or no hold.
   defp prune do
     now = DateTime.utc_now()
     horizon = DateTime.add(now, -@kept_days, :day)
@@ -1187,18 +1216,24 @@ defmodule SixnetAccounts.Control.Events do
               from(d in Device,
                 where: d.account_id in ^owners and is_nil(d.removed_at),
                 where: not is_nil(d.removal_refused_at),
-                select: {d.node_id, d.account_id, d.registered_at}
+                select: {d.node_id, d.account_id, d.registered_at, d.enrollment_id}
               )
             )
 
+          asked = asked_for(owners)
+
           freed =
-            for {node_id, owner, at} <- marked,
+            for {node_id, owner, at, claim} <- marked,
                 within?(at, Map.get(going, owner, [])),
                 not within?(at, Map.get(left, owner, [])),
+                not asked?(asked, owner, node_id, claim),
                 do: node_id
 
           Repo.update_all(
-            from(d in Device, where: d.node_id in ^freed and not is_nil(d.removal_refused_at)),
+            from(d in Device,
+              where: d.node_id in ^freed and d.account_id in ^owners,
+              where: not is_nil(d.removal_refused_at)
+            ),
             set: [removal_refused_at: nil, updated_at: now]
           )
 
@@ -1208,6 +1243,32 @@ defmodule SixnetAccounts.Control.Events do
     end
 
     :ok
+  end
+
+  # The removals of devices that these accounts asked for themselves, and
+  # that were refused or are still to be done, each as its account, its node
+  # and the claim it names. One the reader asked for, for a hold, has no
+  # actor.
+  defp asked_for(owners) do
+    Repo.all(
+      from(c in Command,
+        where: c.kind == :remove_device and c.account_id in ^owners,
+        where: not is_nil(c.actor) and c.state in ^(Command.unfinished() ++ [:refused]),
+        select:
+          {c.account_id, fragment("?->>'node_id'", c.body),
+           fragment("?->>'enrollment_id'", c.body)}
+      )
+    )
+  end
+
+  # Whether one of them is a removal of this claim: it names the claim, or
+  # names none, or the row does not say which claim it is
+  # (`Commands.removing_device?/2`).
+  defp asked?(asked, owner, node_id, claim) do
+    Enum.any?(asked, fn {account, node, named} ->
+      account == owner and node == node_id and
+        (is_nil(named) or is_nil(claim) or named == claim)
+    end)
   end
 
   # Tells owners and an operator what was written, once it is committed.

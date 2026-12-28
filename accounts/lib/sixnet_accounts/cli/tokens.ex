@@ -367,10 +367,22 @@ defmodule SixnetAccounts.Cli.Tokens do
   That is a little after its last hold ends (`settle_seconds/0`), so that a
   device which joins as soon as it is allowed to is never taken for one that
   joined in the hold.
+
+  A hold the release before this one has written on the account's own row
+  counts from when it is written, before the events reader has made a
+  window of it.
   """
   @spec held_until(Account.t()) :: DateTime.t() | nil
   def held_until(%Account{id: id}) do
-    case Repo.one(from(h in EnrolmentHold, where: h.account_id == ^id, select: max(h.held_until))) do
+    windows =
+      Repo.one(from(h in EnrolmentHold, where: h.account_id == ^id, select: max(h.held_until)))
+
+    # One the release before this one wrote on the account's own row, while
+    # both run. It holds from when it is written, and not only from when the
+    # events reader has made a window of it.
+    row = Repo.one(from(a in Account, where: a.id == ^id, select: a.enrolment_hold_until))
+
+    case Enum.max(Enum.reject([windows, row], &is_nil/1), DateTime, fn -> nil end) do
       nil ->
         nil
 

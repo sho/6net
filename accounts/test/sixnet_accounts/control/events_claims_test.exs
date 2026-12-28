@@ -74,7 +74,8 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
   # feed; `finds!/2` sets what reading one node answers when that is to differ
   # from the list, which is a list read a moment too early.
   defp control! do
-    {:ok, world} = Agent.start_link(fn -> %{lists: %{}, finds: nil, news: [], fails: []} end)
+    {:ok, world} =
+      Agent.start_link(fn -> %{lists: %{}, finds: nil, news: [], fails: [], silent: []} end)
 
     ControlStub.answer_with(fn
       %{method: "GET", path: "/events", query: query} ->
@@ -102,9 +103,14 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
         end
 
       %{method: "GET", path: "/networks/" <> rest} = call ->
-        %{lists: lists, finds: finds, fails: fails} = Agent.get(world, & &1)
+        %{lists: lists, finds: finds, fails: fails, silent: silent} = Agent.get(world, & &1)
 
-        case String.split(rest, "/") do
+        [network | _more] = String.split(rest, "/")
+
+        case if(network in silent, do: :silent, else: String.split(rest, "/")) do
+          :silent ->
+            :no_answer
+
           [network, "nodes"] ->
             if network in fails,
               do: {500, %{error: "internal"}},
@@ -139,6 +145,9 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
 
   # The control API answers for this network's nodes with a failure.
   defp fails!(world, org), do: Agent.update(world, &%{&1 | fails: [org.id]})
+
+  # The control API gives no answer for this network's nodes.
+  defp silent!(world, org), do: Agent.update(world, &%{&1 | silent: [org.id]})
 
   describe "a hold that begins after its device was seen" do
     # The device joined with a key its token asked for, and was seen. Then
@@ -977,6 +986,40 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       assert [%{assessed_at: %DateTime{}}] = holds(ada)
     end
 
+    # No answer at all for Ada's network, while the events are answered for.
+    # It used to stop the poll before an event was read, every time.
+    test "that gives no answer is passed over too, and the events are read", %{
+      ada: ada,
+      personal: personal,
+      now: now,
+      grace: grace,
+      hers: hers,
+      tablet: tablet
+    } do
+      hold!(ada, DateTime.add(now, -120), DateTime.add(now, 480))
+      hold!(grace, DateTime.add(now, -120), DateTime.add(now, 480))
+
+      world = control!()
+      silent!(world, personal)
+      lists!(world, %{hers => [ControlStub.node(tablet, grace.id, "fd06:2::1")]})
+      cursor = State.get().cursor
+
+      for _poll <- 1..3 do
+        log = ExUnit.CaptureLog.capture_log(fn -> assert Events.poll(wait: 0) == :ok end)
+        assert log =~ ada.id
+      end
+
+      assert State.get().cursor == cursor + 1
+      assert removed() == [tablet]
+      assert [%{assessed_at: %DateTime{}}] = holds(grace)
+      # Hers is still to be done, and is not deleted undone.
+      assert [%{assessed_at: nil}] = holds(ada)
+
+      Agent.update(world, &%{&1 | silent: []})
+      assert Events.poll(wait: 0) == :ok
+      assert [%{assessed_at: %DateTime{}}] = holds(ada)
+    end
+
     # Her own network is answered for. Her device is in another organisation
     # only, and that is the one that fails.
     test "in another organisation is passed over as well", %{
@@ -1330,6 +1373,46 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       assert holds(ada) == []
       refute Repo.reload!(untimed).removal_refused_at
     end
+
+    # She asked for these to be removed herself, and each still cannot be:
+    # one removal was refused, one is waiting. A claim that names no time is
+    # inside every window, and one registered in the old window. Deleting
+    # the window does not make either a device that is to stay.
+    test "leaves the mark on a claim she asked to have removed, refused or still to be done", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      old_hold!(ada, now)
+      mark = [removal_refused_at: DateTime.add(now, -60)]
+      untimed = device!(ada, mark)
+      in_old = device!(ada, [registered_at: DateTime.add(now, -@month - 300)] ++ mark)
+      # Another, that only the reader was to remove, for the hold.
+      held = device!(ada, [registered_at: DateTime.add(now, -@month - 300)] ++ mark)
+
+      asked = fn device, actor, state ->
+        fn -> SixnetAccounts.Control.Commands.remove_device(personal, device, actor) end
+        |> command!()
+        |> Ecto.Changeset.change(state: state)
+        |> Repo.update!()
+      end
+
+      her = SixnetAccounts.Control.Commands.actor(ada)
+      asked.(untimed, her, :refused)
+      asked.(in_old, her, :waiting)
+      asked.(held, nil, :refused)
+
+      control!()
+      assert Events.poll(wait: 0) == :ok
+      assert holds(ada) == []
+
+      assert Repo.reload!(untimed).removal_refused_at
+      assert Repo.reload!(in_old).removal_refused_at
+      refute Repo.reload!(held).removal_refused_at
+
+      needing = for d <- Devices.list(ada, live: false), d.needs_attention, do: d.node_id
+      assert needing == [untimed.node_id]
+    end
   end
 
   describe "the mark on a device that could not be removed" do
@@ -1452,6 +1535,91 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       assert [%{held_from: ^from, held_until: ^until, assessed_at: %DateTime{}}] = holds(ada)
       assert removed() == [laptop]
       assert DateTime.compare(Tokens.held_until(ada), until) == :gt
+    end
+
+    # What the release before this one does when a token with a key out
+    # ends: its `hold/3`, as it is on `main`.
+    defp old_release_hold!(account, from, until) do
+      row = Repo.reload!(account)
+      earliest = fn a, b -> if DateTime.compare(a, b) == :gt, do: b, else: a end
+      latest = fn a, b -> if DateTime.compare(a, b) == :gt, do: a, else: b end
+
+      {from, until} =
+        if row.enrolment_hold_until &&
+             (is_nil(row.enrolment_hold_assessed_at) or
+                DateTime.compare(row.enrolment_hold_until, from) == :gt),
+           do:
+             {earliest.(row.enrolment_hold_from || from, from),
+              latest.(row.enrolment_hold_until, until)},
+           else: {from, until}
+
+      Repo.update_all(from(a in SixnetAccounts.Accounts.Account, where: a.id == ^account.id),
+        set: [
+          enrolment_hold_from: from,
+          enrolment_hold_until: until,
+          enrolment_hold_assessed_at: nil,
+          updated_at: DateTime.utc_now()
+        ]
+      )
+
+      Repo.reload!(account)
+    end
+
+    # The two releases take turns while this one is put out. The release
+    # before joins a new hold onto one on the row that it does not know to
+    # have been set against her devices, however old.
+    test "and the release before does not join its next hold onto one this reader has done", %{
+      ada: ada,
+      personal: personal,
+      now: now
+    } do
+      # It ended a token two hours ago, and this reader made a window of
+      # that and set it against her devices.
+      {from, until} = {DateTime.add(now, -7_300), DateTime.add(now, -6_700)}
+      old_release_hold!(ada, from, until)
+      world = control!()
+      assert Events.poll(wait: 0) == :ok
+      assert [%{held_from: ^from, held_until: ^until, assessed_at: %DateTime{}}] = holds(ada)
+      assert %DateTime{} = Repo.reload!(ada).enrolment_hold_assessed_at
+
+      # An hour ago, when she could enrol, a device of hers joined.
+      laptop = ControlStub.node_id_at(DateTime.add(now, -3_600))
+      lists!(world, %{personal => [ControlStub.node(laptop, ada.id, "fd06::1")]})
+      assert Events.poll(wait: 0) == :ok
+      assert mails() == ["laptop.ada joined 6net"]
+
+      # Now it ends another token, with a key asked for a minute ago.
+      {later_from, later_until} = {DateTime.add(now, -60), DateTime.add(now, 540)}
+      ada = old_release_hold!(ada, later_from, later_until)
+      assert ada.enrolment_hold_from == later_from
+
+      assert Events.poll(wait: 0) == :ok
+      assert Events.poll(wait: 0) == :ok
+
+      assert [%{held_from: ^from}, %{held_from: ^later_from, held_until: ^later_until}] =
+               holds(ada)
+
+      assert removed() == []
+      assert mails() == []
+      assert %Device{removed_at: nil} = Repo.get!(Device, laptop)
+    end
+
+    # The reader has not made a window of it yet, and the release before
+    # already refuses her an enrolment for it.
+    test "and one the reader has not taken up yet already keeps her from enrolling", %{
+      ada: ada,
+      now: now
+    } do
+      until = DateTime.add(now, 480)
+      ada = old_release_hold!(ada, DateTime.add(now, -120), until)
+      assert holds(ada) == []
+
+      assert Tokens.held_until(ada) == DateTime.add(until, Tokens.settle_seconds())
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      {_text, token} = cli_login!(ada)
+      assert {:error, {:held, _until}} = Enrolling.enrol(ada, token, "laptop", "a-key")
+      assert Repo.all(Enrolment) == []
     end
 
     test "but not one so old that its window would be gone", %{
