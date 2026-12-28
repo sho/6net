@@ -4,6 +4,11 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
+
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/netmap"
+	"tailscale.com/wgengine/filter"
 )
 
 // Seamed is a Node whose engine is the two functions given, as Up would have
@@ -18,6 +23,69 @@ func Seamed(
 	n := &Node{dial: dial, listen: listen, listeners: map[netip.Addr]net.Listener{}}
 	n.holdToRules(opts)
 	return n
+}
+
+// SeamedRule is one rule a SeamedRuled node is given: TCP from the one
+// address to the one port of the other. It is this package's own, so that a
+// test elsewhere says a rule without the engine's types.
+type SeamedRule struct {
+	From, To netip.Addr
+	Port     uint16
+}
+
+// SeamedRuled is Seamed with rules the caller gives it. What it answers
+// second gives the node other rules, as a map from its head would, and the
+// node reads them as it reads an engine's: when its stamp changes. It starts
+// with no rules at all.
+func SeamedRuled(
+	dial func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error),
+	listen func(network, addr string) (net.Listener, error),
+	opts Options,
+) (*Node, func(rules []SeamedRule) error) {
+	// One of these for each set of rules given, so its address is the stamp.
+	type given struct{ nm *netmap.NetworkMap }
+
+	var mu sync.Mutex
+	now := &given{nm: &netmap.NetworkMap{}}
+
+	n := &Node{
+		dial:      dial,
+		listen:    listen,
+		listeners: map[netip.Addr]net.Listener{},
+		peerMap: func(context.Context) (*netmap.NetworkMap, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return now.nm, nil
+		},
+		stamp: func() any {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	}
+	n.holdToRules(opts)
+
+	return n, func(rules []SeamedRule) error {
+		engines := make([]tailcfg.FilterRule, 0, len(rules))
+		for _, r := range rules {
+			engines = append(engines, tailcfg.FilterRule{
+				SrcIPs: []string{netip.PrefixFrom(r.From, r.From.BitLen()).String()},
+				DstPorts: []tailcfg.NetPortRange{{
+					IP:    netip.PrefixFrom(r.To, r.To.BitLen()).String(),
+					Ports: tailcfg.PortRange{First: r.Port, Last: r.Port},
+				}},
+				IPProto: []int{6},
+			})
+		}
+		matches, err := filter.MatchesFromFilterRules(engines)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		now = &given{nm: &netmap.NetworkMap{PacketFilter: matches}}
+		return nil
+	}
 }
 
 // Held says whether conn is a connection a node holds to its rules
