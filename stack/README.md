@@ -311,7 +311,40 @@ idle poll is not: in scenario t each device is given its next configuration
 when that poll times out, up to 90 seconds after the gateway is back. The
 device's log says so 92 seconds after the poll began (`config: pulling: ...
 context deadline exceeded`), and the configuration follows on the next ask.
-And when a sign-in lapses in the organisation
-whose gateway carries a device's poll, the poll is left on an address the
-device no longer holds: scenario s prints how long the device then waited for
-its configuration, and that has been 10 to 126 seconds.
+And when a device asks again between a sign-in's lapse and the configuration
+that says so (the next finding), it is refused, waits longer each time before
+it asks again (0.6, 1.9, 3.4, 6.3, 10.4 and then 31.1 seconds in one log),
+and the ask that falls after the configuration is written goes through the
+lapsed organisation's gateway, on a path that has just closed. Nothing
+answers it, and it ends at the client's 90 seconds. In one lapse of six on a
+kept stack the configuration was written at 16:10:01.204; the device had said
+at 16:09:32.5 that it would ask again in 31.1 seconds, by 16:10:20 no longer
+held its address there (`bad local address`), and applied the configuration
+at 16:11:34.300, 93 seconds after it was written. The other five, whose poll
+was open across the lapse, applied theirs 0.7 to 1.7 seconds after.
+
+**From the instant a sign-in lapses the control plane answers the device 401,
+up to a minute before it writes the configuration that takes the device out
+(scenario s).** A job that runs on the minute
+(`Sixnet.Overlay.ClaimExpirySweeper`) is what takes the device out of its
+person's organisation, so the configuration without the organisation is
+written 0 to 60 seconds after the lapse: 8 to 60 seconds in those six lapses,
+each in the second the job ran. Until then the device holds a configuration
+that names the organisation and its gateway, asks through that gateway, and
+is refused, though it is in another organisation throughout. Its log, for a
+sign-in that lapsed at 16:09:01:
+
+    16:09:03 error: config: the mothership answered 401 claim_expired; trying again in 582.312325ms
+    16:09:06 traffic: the mothership answered 401; kept 11 second(s) for the next
+    16:09:21 report: the mothership answered 401 to a heartbeat
+
+The requests are `GET /overlay/self/config`, `POST /overlay/self/traffic` and
+`POST /overlay/self/presence` to `https://[fd06:6e7:0:1:2::1]:443`, the
+gateway's address in the lapsed organisation. They are in the device's log
+only: the control plane's and the gateway's logs here record neither the
+requests nor the answers. Scenario s prints how long the device waited from
+the lapse for its configuration, which is both delays together: 8 to 62
+seconds in the runs without the second delay, and 126 to 153 in the four with
+it. One of the four is the lapse above. The other three were in CI (126, 134
+and 139), where no log is kept: there the cause is what the figure fits, not
+what a log says.
