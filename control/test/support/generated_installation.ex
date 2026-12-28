@@ -49,7 +49,8 @@ defmodule Sixnet.GeneratedInstallation do
 
   The other organizations name their gateways too: `waiting` and `closing`
   each by label, alias and range, and `side` both its own and `acme`'s, which
-  has a second place there and is a device like any other in it.
+  has a second place there: a machine of the platform's that is not `side`'s
+  gateway, so `side`'s policy gives nothing at it and nothing from it.
 
   ## `shared`
 
@@ -184,6 +185,7 @@ defmodule Sixnet.GeneratedInstallation do
       services: services,
       policies: policies,
       claims: Map.new(organizations, &{&1, Policies.claims_with_handles(&1)}),
+      platform_machines: Policies.platform_machines(organizations),
       links_by_org: Map.new(links, fn {id, context} -> {id, context.links_by_id} end),
       link_ceilings_by_org: Map.new(links, fn {id, context} -> {id, context.link_ceilings} end),
       now: now
@@ -660,7 +662,8 @@ defmodule Sixnet.GeneratedInstallation do
     policy!(tenant, id, %{
       "tagOwners" => %{"tag:side" => ["*"]},
       "acls" => [
-        # Another organization's gateway is a device like any other here.
+        # Another organization's gateway is a machine of the platform's that
+        # is not the gateway here: neither of these two rules gives anything.
         acl(["*"], ["#{bracketed(visiting)}:9300"], "tcp"),
         acl([visiting], ["tag:side:9301"], "tcp"),
         acl(

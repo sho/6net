@@ -778,14 +778,19 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
       doors!(one, ["door:9999"])
       assert ports_to(laptop, here, there) == [old.port]
       drawn_by_an_earlier_release!([laptop, old.node_id], here, there, 9999)
-      held = head_world(laptop)
       assert Enum.sort(ports_to(laptop, here, there)) == Enum.sort([old.port, 9999])
       assert [%{"name" => "sixnet.internal"}] = records.(laptop)
 
+      # The node that had the listener is now a machine of the platform's
+      # that is not the gateway here, and a policy gives nothing at one. So
+      # the port the policy asks for goes at once, though the policy still
+      # asks for it, and the listener's port is what is kept.
       {:ok, _removed} = Services.remove(Actor.system(:test), old, "moved")
       run_jobs()
       assert outcome(laptop) == :awaiting_gateway
-      assert head_world(laptop) == held
+      assert ports_to(laptop, here, there) == [old.port]
+      assert ports_to(old.node_id, here, there) == [old.port]
+      assert [%{"name" => "sixnet.internal"}] = records.(laptop)
 
       assert Repo.get_by!(NodeGrant, node_id: old.node_id, organization_id: second).status ==
                :active

@@ -43,9 +43,12 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.Policy.Tester
+  alias Sixnet.Overlay.Policy.Warnings
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderWorker
@@ -212,6 +215,160 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
   defp codes(answer), do: Enum.map(answer["warnings"], &{&1["code"], &1["path"]})
 
+  # ── The compiler's callers ────────────────────────────────────────────────
+
+  # The functions of the compiler's that read which nodes are the platform's
+  # machines.
+  @readers ~w(compile compile_exports naming_the_gateway naming_platform_machines
+              machines_beside_the_gateway)a
+
+  # Every call of one of them in `lib`, outside the compiler: the module and
+  # the function the call is in, and the function called. A function that
+  # calls one twice is here twice.
+  @calls [
+    {Render, :compile_policy_edges, :compile},
+    {Policies, :validate, :compile},
+    {Tester, :run_one, :compile},
+    {Warnings, :check_platform_machines, :naming_platform_machines},
+    {Warnings, :check_gateway, :naming_the_gateway},
+    {OrgLinks, :compute_provider_exports, :compile_exports},
+    {Policies, :gateway_report, :compile},
+    {Policies, :gateway_report, :compile},
+    {Policies, :gateway_report, :naming_the_gateway},
+    {Policies, :machine_report, :machines_beside_the_gateway},
+    {Policies, :machine_report, :compile},
+    {Policies, :machine_report, :compile},
+    {Policies, :machine_report, :naming_platform_machines}
+  ]
+
+  # The same, read from the source: a call written `Compiler.name(`, or the
+  # function captured as `&Compiler.name/n`, on a line that is not a comment.
+  defp calls_in_source do
+    names = Enum.map_join(@readers, "|", &Atom.to_string/1)
+    call = Regex.compile!("(?:Compiler\\.(#{names})\\()|(?:&[\\w.]*Compiler\\.(#{names})/)")
+
+    for file <- Path.wildcard("lib/**/*.ex"),
+        not String.ends_with?(file, "overlay/policy/compiler.ex"),
+        source = File.read!(file),
+        [_whole, module] = Regex.run(~r/^defmodule ([\w.]+) do/m, source),
+        {_function, _called} = found <- calls_in(source, call) do
+      Tuple.insert_at(found, 0, Module.concat([module]))
+    end
+  end
+
+  defp calls_in(source, call) do
+    {_function, found} =
+      for line <- String.split(source, "\n"), reduce: {nil, []} do
+        {function, found} ->
+          function =
+            case Regex.run(~r/^\s+defp? ([a-z_0-9]+[?!]?)/, line) do
+              [_whole, name] -> String.to_atom(name)
+              nil -> function
+            end
+
+          here =
+            if String.trim_leading(line) |> String.starts_with?("#") do
+              []
+            else
+              for [_whole | names] <- Regex.scan(call, line),
+                  name <- names,
+                  name != "",
+                  do: {function, String.to_atom(name)}
+            end
+
+          {function, found ++ here}
+      end
+
+    found
+  end
+
+  # What each call of one of those functions was handed as the platform's
+  # machines while `through` ran, in the order they were called: `:known`,
+  # the machines of the organization; `:none`, an empty set; `:missing`.
+  defp handed(through, tenant, known) do
+    test = self()
+    # A process is not sent the trace of its own calls, so another keeps them.
+    tracer = spawn_link(fn -> keep_calls(test, []) end)
+    Code.ensure_loaded!(Compiler)
+
+    targets =
+      for {name, arity} <- Compiler.__info__(:functions),
+          name in @readers,
+          do: {Compiler, name, arity}
+
+    for target <- targets, do: assert(:erlang.trace_pattern(target, true, []) == 1)
+    :erlang.trace(self(), true, [:call, {:tracer, tracer}])
+
+    try do
+      through.()
+    after
+      :erlang.trace(self(), false, [:call])
+      for target <- targets, do: :erlang.trace_pattern(target, false, [])
+    end
+
+    delivery = :erlang.trace_delivered(self())
+    assert_receive {:trace_delivered, _pid, ^delivery}
+    send(tracer, :calls)
+    assert_receive {:calls, calls}
+
+    of_other = Policies.platform_machines([tenant.network | other_networks(tenant)])
+
+    for {name, opts} <- calls do
+      fact =
+        case opts do
+          %{platform_machines: ^known} ->
+            :known
+
+          %{platform_machines: set} ->
+            cond do
+              MapSet.size(set) == 0 -> :none
+              set in Map.values(of_other) -> :elsewhere
+              true -> :other
+            end
+
+          _none ->
+            :missing
+        end
+
+      {name, fact}
+    end
+  end
+
+  defp other_networks(tenant) do
+    Repo.all(from(network in Network, where: network.id != ^tenant.network, select: network.id))
+  end
+
+  defp keep_calls(test, calls) do
+    receive do
+      {:trace, _pid, :call, {Compiler, name, arguments}} ->
+        keep_calls(test, [{name, List.last(arguments)} | calls])
+
+      :calls ->
+        send(test, {:calls, Enum.reverse(calls)})
+    end
+  end
+
+  # A provider's export of its whole range to a network that takes the link.
+  # The network that took it.
+  defp export!(%{credential: credential, network: provider} = tenant, old) do
+    consumer = network!(credential)
+    :ok = place_gateway!(credential, consumer)
+    slug = fn network -> Repo.get!(Network, network).slug end
+
+    policy!(tenant, old, %{
+      exports: [%{to: slug.(consumer), dst: [range(tenant)], ip: ["tcp:#{@door}"]}]
+    })
+
+    %{"token" => token} =
+      call!(credential, :post, "/networks/#{provider}/links", 201, %{
+        consumer_slug: slug.(consumer)
+      })
+
+    call!(credential, :post, "/networks/#{consumer}/links/accept", 200, %{token: token})
+    run_jobs()
+    consumer
+  end
+
   # ── The rule ──────────────────────────────────────────────────────────────
 
   describe "the node a move took the gateway from, which keeps its place in the network" do
@@ -370,6 +527,50 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
              ]
     end
 
+    # No door of a tenant's gives a person a claim on the platform's machine.
+    # The row is made here, and by it the person's handle, `autogroup:member`
+    # and `autogroup:self` would each count the machine among that person's
+    # devices.
+    test "claimed by a person of the network is none of that person's devices to a rule",
+         %{one: one, old: old} do
+      move!(one)
+      handle = "p#{System.unique_integer([:positive])}@example.com"
+      person = %{label: "Person", handle: handle}
+      call!(one.credential, :put, "/people/#{one.person}", 200, person)
+
+      Repo.insert!(%NodeClaim{
+        id: UUIDv7.generate(),
+        node_id: old,
+        tenant_id: Repo.get!(Network, one.network).tenant_id,
+        user_id: one.person,
+        name: "was",
+        claimed_at: DateTime.utc_now()
+      })
+
+      by_handle = %{acls: [rule(handle, "*:#{@door}")]}
+      assert codes(policy!(one, old, by_handle)) == []
+      assert at_both_ends(one, one.laptop, one.server) == @the_door
+      assert at_both_ends(one, old, one.server) == @nothing
+
+      to_members = %{acls: [rule("*", "autogroup:member:#{@door}")]}
+      assert codes(policy!(one, old, to_members)) == []
+      assert at_both_ends(one, one.server, one.laptop) == @the_door
+      assert at_both_ends(one, one.server, old) == @nothing
+
+      from_members = %{acls: [rule("autogroup:member", "*:#{@door}")]}
+      assert codes(policy!(one, old, from_members)) == []
+      assert at_both_ends(one, one.laptop, one.server) == @the_door
+      assert at_both_ends(one, old, one.server) == @nothing
+
+      # The person's own devices to each other: the machine is not one.
+      second = join!(one)
+      own = %{acls: [rule("autogroup:member", "autogroup:self:#{@door}")]}
+      assert codes(policy!(one, old, own)) == []
+      assert at_both_ends(one, one.laptop, second) == @the_door
+      assert at_both_ends(one, one.laptop, old) == @nothing
+      assert at_both_ends(one, old, one.laptop) == @nothing
+    end
+
     test "leaves a rule from the gateway the network has now as it was", %{one: one, old: old} do
       new = move!(one)
       answer = policy!(one, old, %{acls: [rule(label(one, new), "*:#{@door}")]})
@@ -474,22 +675,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
     test "a provider's export leaves it out", %{one: one, old: old} do
       move!(one)
-      %{credential: credential, network: provider} = one
-      consumer = network!(credential)
-      :ok = place_gateway!(credential, consumer)
-      slug = fn network -> Repo.get!(Network, network).slug end
-
-      policy!(one, old, %{
-        exports: [%{to: slug.(consumer), dst: [range(one)], ip: ["tcp:#{@door}"]}]
-      })
-
-      %{"token" => token} =
-        call!(credential, :post, "/networks/#{provider}/links", 201, %{
-          consumer_slug: slug.(consumer)
-        })
-
-      call!(credential, :post, "/networks/#{consumer}/links/accept", 200, %{token: token})
-      run_jobs()
+      consumer = export!(one, old)
 
       guests =
         Repo.all(
@@ -543,6 +729,103 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert_raise KeyError, fn -> Render.filters_v2_for(inputs) end
       with_fact = Map.put(inputs, :platform_machines, Policies.platform_machines([one.network]))
       assert Render.filters_v2_for(with_fact) == []
+    end
+  end
+
+  describe "every call in `lib` of the compiler's functions that read the fact" do
+    # The compiler refuses a caller that hands it no `:platform_machines`, so a
+    # caller that forgot would raise where it runs: a render's job would fail
+    # and be retried, and the node keep the World it has. These two tests are
+    # so that it is met here first. The first runs every call there is through
+    # the door it is behind, with a machine in the network, and looks at what
+    # the compiler was handed. The second finds the calls in the source, and
+    # fails for one the first does not list.
+    test "each is behind a door, and through it hands the machines of the organization",
+         %{one: one, old: old} do
+      new = move!(one)
+      laptop = label(one, one.laptop)
+      known = Policies.platform_machines_of(one.network)
+      assert known == MapSet.new([old, new])
+
+      written = %{
+        acls: [rule("*", "*:*")],
+        tests: [%{src: laptop, proto: "tcp", deny: ["was:#{@door}"]}]
+      }
+
+      # Each door: the calls it is the way to, what it does, and what the
+      # compiler must have been handed while it did.
+      once = &(&1 == [compile: :known])
+
+      doors = [
+        {"a render", [{Render, :compile_policy_edges, :compile}],
+         fn -> assert :ok = perform_job(RenderWorker, %{"node_id" => one.laptop}) end, once},
+        {"the map", [{Render, :compile_policy_edges, :compile}],
+         fn -> call!(one.credential, :get, "/networks/#{one.network}/map", 200) end, once},
+        {"a check", [{Render, :compile_policy_edges, :compile}],
+         fn -> asked(one, one.laptop, one.server) end, once},
+        # The policy's own test compiles it once, and the write once more.
+        {"a policy written, with a test of its own",
+         [
+           {Policies, :validate, :compile},
+           {Tester, :run_one, :compile},
+           {Warnings, :check_platform_machines, :naming_platform_machines},
+           {Warnings, :check_gateway, :naming_the_gateway}
+         ], fn -> policy!(one, old, written) end,
+         &(Enum.sort(&1) ==
+             [
+               compile: :known,
+               compile: :known,
+               naming_platform_machines: :known,
+               naming_the_gateway: :known
+             ])},
+        # The export is behind a policy's write and a link taken, and renders
+        # follow it, the other network's among them: every call was handed
+        # its organization's machines, and one of them compiled the export.
+        {"an export", [{OrgLinks, :compute_provider_exports, :compile_exports}],
+         fn -> export!(one, old) end,
+         &({:compile_exports, :known} in &1 and
+             Enum.all?(&1, fn {_called, fact} -> fact in [:known, :elsewhere] end))},
+        # Of the gateway alone: it compiles as if there were no such machine,
+        # and says so by handing an empty set. Two policies are stored.
+        {"the gateway's report",
+         [
+           {Policies, :gateway_report, :compile},
+           {Policies, :gateway_report, :compile},
+           {Policies, :gateway_report, :naming_the_gateway}
+         ], fn -> Policies.gateway_report() end,
+         &(Enum.frequencies(&1) == %{{:compile, :none} => 4, {:naming_the_gateway, :none} => 2})},
+        # Each policy compiled with its organization's machines, and once more
+        # with none, which is the comparison.
+        {"the machine's report",
+         [
+           {Policies, :machine_report, :machines_beside_the_gateway},
+           {Policies, :machine_report, :compile},
+           {Policies, :machine_report, :compile},
+           {Policies, :machine_report, :naming_platform_machines}
+         ], fn -> Policies.platform_machine_report() end,
+         &(&1 ==
+             for fact <- [:known, :elsewhere],
+                 call <- [
+                   machines_beside_the_gateway: fact,
+                   compile: fact,
+                   compile: :none,
+                   naming_platform_machines: fact
+                 ] do
+               call
+             end)}
+      ]
+
+      for {door, _calls, through, as_expected?} <- doors do
+        handed = handed(through, one, known)
+        assert as_expected?.(handed), "#{door} handed the compiler #{inspect(handed)}"
+      end
+
+      behind = Enum.flat_map(doors, fn {_door, calls, _through, _expected} -> calls end)
+      assert Enum.sort(Enum.uniq(behind)) == Enum.sort(Enum.uniq(@calls))
+    end
+
+    test "there is no other in the source" do
+      assert Enum.sort(calls_in_source()) == Enum.sort(@calls)
     end
   end
 

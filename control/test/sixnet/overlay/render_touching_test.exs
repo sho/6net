@@ -65,12 +65,14 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
 
       touched = same!(installation, input, whole)
 
-      # Not an empty agreement: most nodes have rules, a node with a place in
-      # two organizations has rules at both addresses, and so has the gateway
-      # that is named.
+      # Not an empty agreement: most nodes have rules, and a node with a place
+      # in two organizations has rules at both addresses. The gateway that is
+      # named has them at one: where it is the gateway. At its second place,
+      # in `side`, it is a machine of the platform's that is not the gateway
+      # there, and `side`'s policy gives nothing at it or from it.
       assert map_size(touched) > div(length(installation.nodes), 2)
       assert Enum.any?(touched, fn {_node, ends} -> MapSet.size(ends) > 1 end)
-      assert MapSet.size(Map.fetch!(touched, installation.gateway_node)) > 1
+      assert MapSet.size(Map.fetch!(touched, installation.gateway_node)) == 1
 
       installation.later.()
       later = GeneratedInstallation.policy_input()
@@ -241,6 +243,7 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
       grants: Enum.filter(input.grants, &(&1.organization_id == organization)),
       services: Enum.filter(input.services, &(&1.organization_id == organization)),
       claims: Map.fetch!(input.claims, organization),
+      platform_machines: Map.fetch!(input.platform_machines, organization),
       links_by_id: Map.fetch!(input.links_by_org, organization),
       link_ceilings: Map.fetch!(input.link_ceilings_by_org, organization)
     }
