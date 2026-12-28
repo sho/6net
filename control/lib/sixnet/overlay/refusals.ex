@@ -7,11 +7,12 @@ defmodule Sixnet.Overlay.Refusals do
   addresses are read as numbers — `:inet.parse_ipv6strict_address/1`, then
   `Sixnet.Overlay.Prefix.locate/1`, then the active grant at that host
   index — so every spelling of one address is one machine. An edge is kept
-  only when both ends are active grants in **one** organization and the
-  reporting node is the end its `side` names: the destination whose filter
-  dropped the SYN, or the source that had no path. Anything else is dropped
-  and logged at debug, which is how a node cannot write into a tenant it is
-  not in, nor speak for two other machines. The reason is
+  only when both ends are active grants in **one** organization, neither is
+  a device whose claim has lapsed, and the reporting node is the end its
+  `side` names: the destination whose filter dropped the SYN, or the source
+  that had no path. Anything else is dropped and logged at debug, which is
+  how a node cannot write into a tenant it is not in, nor speak for two
+  other machines. The reason is
   `Sixnet.Overlay.Inspection.check/4`'s, from the same filters the nodes
   enforce; an edge `check/4` allows now is `:stale_filter` — the node's
   filter had not caught up.
@@ -167,7 +168,8 @@ defmodule Sixnet.Overlay.Refusals do
     with {:ok, source} <- place(edge.source_address),
          {:ok, destination} <- place(edge.destination_address),
          :ok <- one_organization(source, destination),
-         :ok <- reporters_end(reporter, edge.side, source, destination) do
+         :ok <- reporters_end(reporter, edge.side, source, destination),
+         {:ok, reason} <- reason(source, destination, edge.port) do
       {:ok,
        %{
          organization_id: source.organization_id,
@@ -183,7 +185,7 @@ defmodule Sixnet.Overlay.Refusals do
          count: edge.count,
          first_seen_at: edge.first_seen_at,
          last_seen_at: edge.last_seen_at,
-         reason: reason(source, destination, edge.port)
+         reason: reason
        }}
     else
       {:drop, why} -> {:drop, why, edge}
@@ -230,14 +232,23 @@ defmodule Sixnet.Overlay.Refusals do
   # `check/4` rebuilds the organization's filters on every call, so a batch
   # pays that per edge; accepted for v1, where a node sends at most 256 edges
   # a minute.
+  #
+  # A device whose claim has lapsed is out of its tenant's networks with its
+  # grant left `active` (`Sixnet.Overlay.ClaimExpiry`), so `place/1` finds it
+  # and `check/4` answers `:claim_expired`. That is no path a person can
+  # allow, and `edges/1` lists only edges between machines in the network, so
+  # the edge is dropped as one to a machine with no grant is.
   defp reason(%NodeGrant{} = source, %NodeGrant{} = destination, port) do
     case Inspection.check(source.organization, source.node_id, destination.node_id, port) do
       {:allowed, _detail} ->
-        :stale_filter
+        {:ok, :stale_filter}
 
       {:denied, %{reason: reason}}
       when reason in [:no_grant, :port_not_declared, :grant_expired] ->
-        reason
+        {:ok, reason}
+
+      {:denied, %{reason: :claim_expired}} ->
+        {:drop, "an end's claim has lapsed, and it is out of the network"}
     end
   end
 

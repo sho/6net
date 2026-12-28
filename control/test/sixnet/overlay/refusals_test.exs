@@ -11,6 +11,7 @@ defmodule Sixnet.Overlay.RefusalsTest do
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.ReachRefusal
   alias Sixnet.Overlay.Refusals
 
@@ -160,6 +161,31 @@ defmodule Sixnet.Overlay.RefusalsTest do
 
     assert rows() |> Enum.sort_by(& &1.port) |> Enum.map(&{&1.port, &1.reason}) ==
              [{22, :stale_filter}, {8080, :port_not_declared}]
+  end
+
+  test "an edge with an end whose claim has lapsed is dropped, and the rest of its batch recorded",
+       ctx do
+    mac = grant_address_string(ctx.mac_grant)
+    ryzen = grant_address_string(ctx.ryzen_grant)
+    {studio, studio_grant} = user_node_fixture(ctx.scope, name: "studio")
+    studio_address = grant_address_string(studio_grant)
+
+    tenant = NodeClaims.tenant_of(ctx.scope.network_id)
+    past = DateTime.add(DateTime.utc_now(), -60, :second)
+
+    assert {:ok, _claim} =
+             Overlay.set_claim_expiry(ctx.scope, ctx.mac, tenant, past, shorten: true)
+
+    # The lapsed device as the source, reported by the other end.
+    assert {:ok, %{recorded: 1, dropped: 1}} =
+             Refusals.record(ctx.ryzen, batch([edge(mac, ryzen), edge(studio_address, ryzen)]))
+
+    # And as the destination, reported by the source that had no path.
+    assert {:ok, %{recorded: 0, dropped: 1}} =
+             Refusals.record(ctx.ryzen, batch([edge(ryzen, mac, %{side: :source})]))
+
+    assert [%ReachRefusal{source_node_id: source, reason: :no_grant}] = rows()
+    assert source == studio.id
   end
 
   test "more than 256 edges is refused whole", ctx do
