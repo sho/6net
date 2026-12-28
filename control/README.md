@@ -1270,10 +1270,13 @@ nothing has ended:
   path with the expiry of its own it had. It is still in `GET /nodes`, with
   `claim_lapsed` true.
 
-The lapse is taken from the device's World within a minute or so of the
-time: a job every minute records the claims that have come due, by the
-database's clock, and has the device and every node of those networks
-rendered again. A recorded lapse stays one until the claim is renewed,
+The lapse is taken from the device's World at the time, as soon as the job
+queue gets to it: a job for the claim's own deadline records the lapse, by
+the database's clock, and has the device and every node of those networks
+rendered again. A job every minute gives each claim that falls due in the
+minute to come its job, and records any lapse that has come due and is not
+recorded, so a lapse whose own job was lost or late waits a minute or so, as
+every lapse once did. A recorded lapse stays one until the claim is renewed,
 whatever a machine's clock says. It does not wait for anything in another
 tenant's networks: a device that cannot be rendered whole, because another
 network it is in has no gateway for the moment, is still written without

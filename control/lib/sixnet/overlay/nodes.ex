@@ -38,6 +38,7 @@ defmodule Sixnet.Overlay.Nodes do
   alias Sixnet.Ledger
   alias Sixnet.Overlay.CA
   alias Sixnet.Overlay.ClaimExpiry
+  alias Sixnet.Overlay.ClaimLapseWorker
   alias Sixnet.Overlay.DerpRevocations
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
@@ -93,10 +94,12 @@ defmodule Sixnet.Overlay.Nodes do
 
         at = DateTime.utc_now()
 
-        append(actor, node_id, [
+        actor
+        |> append(node_id, [
           %{kind: "enrolled", payload: payload, occurred_at: at},
           %{kind: "claimed", payload: claimed_payload(attrs), occurred_at: at}
         ])
+        |> lapse_at_deadline(attrs[:claim_expires_at])
       end
     end)
   end
@@ -126,7 +129,9 @@ defmodule Sixnet.Overlay.Nodes do
            :ok <- active(node_id),
            :ok <- shareable(node_id),
            nil <- NodeClaims.live_for(node_id, tenant_id) do
-        append(actor, node_id, [%{kind: "claimed", payload: payload}], tenant_id)
+        actor
+        |> append(node_id, [%{kind: "claimed", payload: payload}], tenant_id)
+        |> lapse_at_deadline(attrs[:claim_expires_at])
       else
         %NodeClaim{} -> {:error, :already_claimed}
         {:error, reason} -> {:error, reason}
@@ -355,9 +360,25 @@ defmodule Sixnet.Overlay.Nodes do
     # dropped the device. Nothing else would render that peer again, since the
     # sweep finds nothing due and no ledger says the peer is behind.
     with {:ok, _node} <- append(actor, node_id, [event], claim.tenant_id),
-         :ok <- render_tenant_places(claim),
-         do: {:ok, Repo.get!(NodeClaim, claim.id)}
+         :ok <- render_tenant_places(claim) do
+      moved = Repo.get!(NodeClaim, claim.id)
+      ClaimLapseWorker.schedule(moved)
+      {:ok, moved}
+    end
   end
+
+  # A claim made with an expiry is given the job that records its lapse, if
+  # the deadline is nearer than the sweep looks ahead
+  # (`Sixnet.Overlay.ClaimLapseWorker`). A claim with none costs nothing here.
+  defp lapse_at_deadline(appended, nil), do: appended
+
+  defp lapse_at_deadline({:ok, %Node{id: node_id}} = appended, %DateTime{}) do
+    now = ClaimExpiry.clock()
+    for claim <- NodeClaims.live(node_id), do: ClaimLapseWorker.schedule(claim, now)
+    appended
+  end
+
+  defp lapse_at_deadline(refused, %DateTime{}), do: refused
 
   # Every node of the tenant's networks this device has a place in: each of
   # them may hold a path to it or from it.

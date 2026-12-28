@@ -1,7 +1,8 @@
 defmodule Sixnet.Overlay.ClaimExpirySweeper do
   @moduledoc """
   Every minute: records the claims whose expiry has passed, and has the
-  documents they change rendered again.
+  documents they change rendered again. And schedules the lapse of each
+  claim that falls due in the minute to come, for its own deadline.
 
   A claim is lapsed from the instant its `expires_at` passes
   (`Sixnet.Overlay.ClaimExpiry`), and a document rendered after that
@@ -30,6 +31,15 @@ defmodule Sixnet.Overlay.ClaimExpirySweeper do
 
   The database's (`Sixnet.Overlay.ClaimExpiry.clock/0`), which is the one a
   render is judged by.
+
+  ## A lapse is recorded at its deadline, and here if it was not
+
+  A minute is a long time for a device that is refused from the instant its
+  claim lapses and has no configuration that says why. So each pass also
+  looks ahead: every claim that falls due before the next pass is given a
+  job for its own deadline (`Sixnet.Overlay.ClaimLapseWorker`), which
+  records the lapse then. The pass is what finds a claim whose job was lost,
+  late or never scheduled, and records that lapse as it always did.
   """
 
   use Oban.Worker,
@@ -39,6 +49,7 @@ defmodule Sixnet.Overlay.ClaimExpirySweeper do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay.ClaimExpiry
+  alias Sixnet.Overlay.ClaimLapseWorker
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.Nodes
 
@@ -71,6 +82,9 @@ defmodule Sixnet.Overlay.ClaimExpirySweeper do
 
   @impl Oban.Worker
   def perform(%Oban.Job{}) do
+    # The look ahead first: a pass with a great many lapses to record takes
+    # a while, and the claims that fall due meanwhile have their jobs by then.
+    {:ok, _counts} = ClaimLapseWorker.look_ahead()
     {:ok, _counts} = sweep()
     :ok
   end
