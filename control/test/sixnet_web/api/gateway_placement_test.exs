@@ -207,20 +207,28 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
       assert status(credential, network) == "approved"
     end
 
-    test "leaves a network with nothing in it, a closed one, and one that has its gateway",
+    test "leaves a network with nothing in it, one whose only place has ended, a closed one, " <>
+           "and one that has its gateway",
          %{credential: credential} do
       served = served!(credential)
       empty = network!(credential)
+
+      left = network!(credential)
+      gone = machine_node!(credential, left)
+      call!(credential, :delete, "/networks/#{left}/nodes/#{gone}", 200)
+      run_jobs()
+      assert %NodeGrant{status: status} = place_of(%{id: gone}, left)
+      assert status != :active
 
       closed = network!(credential)
       machine_node!(credential, closed)
       call!(credential, :put, "/networks/#{closed}/closure", 200)
       run_jobs()
 
-      before = Enum.map([served, empty, closed], &facts/1)
+      before = Enum.map([served, empty, left, closed], &facts/1)
       assert Grants.networks_without_gateway() == []
       assert pass() == ""
-      assert Enum.map([served, empty, closed], &facts/1) == before
+      assert Enum.map([served, empty, left, closed], &facts/1) == before
     end
 
     test "with nothing to do asks three questions, whatever the number of networks, and " <>
