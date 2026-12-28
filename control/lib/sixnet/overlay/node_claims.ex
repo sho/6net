@@ -236,6 +236,34 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc """
+  Everyone that has ever claimed the node: each tenant's id once, and nil
+  once where a claim has no tenant. Their claims may have ended.
+  """
+  @spec claimants(Ecto.UUID.t()) :: [tenant_id()]
+  def claimants(node_id) do
+    Repo.all(
+      from(claim in NodeClaim,
+        where: claim.node_id == ^node_id,
+        distinct: true,
+        select: claim.tenant_id
+      )
+    )
+  end
+
+  @doc "The nodes more than one has ever claimed, as `claimants/1` counts them."
+  @spec shared() :: [Ecto.UUID.t()]
+  def shared do
+    Repo.all(
+      from(claim in NodeClaim,
+        group_by: claim.node_id,
+        having: fragment("count(DISTINCT coalesce(?::text, ''))", claim.tenant_id) > 1,
+        order_by: claim.node_id,
+        select: claim.node_id
+      )
+    )
+  end
+
   @doc "Those of these nodes a tenant other than this one has ever claimed, in one read."
   @spec others([Ecto.UUID.t()], tenant_id()) :: MapSet.t(Ecto.UUID.t())
   def others(node_ids, tenant_id) do

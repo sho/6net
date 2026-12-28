@@ -3,10 +3,11 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f and m drive it as
+# The control plane has two tenants here. Scenarios a to f, m and t drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
-# mail, and each of their devices joins with `6net login`.
+# mail, and each of their devices joins with `6net login`. Scenarios p to s
+# are about one device that both tenants hold.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
 # that this file asks to listen and to fetch.
@@ -22,24 +23,29 @@ title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login leaves, and its person's other device stays"
 title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
+title_p="a device on 6net is added to a second tenant's organisation, in either order, and each tenant takes it back alone"
+title_q="a device added to a second organisation while its daemon runs is told of it at once"
+title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
+title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
+title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j"
+WITH_ACCOUNTS="g h i j p q r s"
 
-# Scenarios that wait for a pull request to merge are in README.md, under
-# "Planned", with what each needs. One is added by writing its scenario_<letter>
-# and title_<letter> here and putting the letter in ORDER. What they will use
-# is here already: two tenants (`TENANT=accounts api ...` asks the control plane
-# as the second), a person's browser (signs_in, page, submit), a device of
-# theirs (logs_in, account), and the control plane's own commands
-# (control_eval in stack/run).
+# A scenario is added by writing its scenario_<letter> and title_<letter> here
+# and putting the letter in ORDER. What one can use is here already: two
+# tenants (`TENANT=accounts api ...` asks the control plane as the second), a
+# person's browser (signs_in, page, submit), a device of theirs (logs_in,
+# account), and the control plane's own commands (control_eval in stack/run).
 
 # A scenario that fails because the product is wrong is named here with the
 # evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
 # is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix. There is none
-# now.
+# the run when it passes, so the line is removed with the fix. README.md has
+# each one under "What it found".
+known_q="a device added while its daemon runs is given its new configuration only when its poll for it times out, 50 to 90 s later; reported on T-1059, 2026-12-28"
+known_r="6net join takes an enrolment whose origin is not the one the device holds for another 6net installation, and refuses it; reported on T-1059, 2026-12-28"
 
 # ---------------------------------------------------------------------------
 
@@ -101,7 +107,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme t-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -237,6 +243,21 @@ blocked() {
     [ "$SECONDS" -lt "$deadline" ] || fail "$1: $2 still reaches [$4]:$5"
   done
   ok "$1"
+}
+
+# closes WHAT FROM FROM-ADDRESS TO-ADDRESS PORT: waits, two and a half minutes
+# at most, for a path that answers to stop answering. $took is then how many
+# seconds it was.
+closes() {
+  local began=$SECONDS deadline=$((SECONDS + 150))
+  until
+    fetch "$2" "$3" "$4" "$5" 2s > /dev/null
+    [ "$(cat "$RUN/fetch.status")" = 502 ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s after $1, $2 still reaches [$4]:$5"
+    sleep 1
+  done
+  took=$((SECONDS - began))
 }
 
 # share OWNER-DEVICE NETWORK PORT TO-DEVICE: declares and approves a service on
@@ -388,21 +409,12 @@ account() {
   SIXNET_STATE_DIR=$RUN/dev/$name "$RUN/bin/6net" "$@"
 }
 
-# logs_in DEVICE WHO: `6net login` on a new device. It prints a link and a
-# code. The person opens the link in the browser they are signed in with, which
-# fills the code in, checks it is the one their terminal shows, and approves.
-# The command then enrols the device and joins. Then the device's
-# daemon is started on the identity that left, as `6net serve` would be, and
-# waited for. $took is then how many seconds it was from the command to that.
-logs_in() {
-  local name=$1 who=$2 log=$RUN/log/login-$1.log pid status code=0 began=$SECONDS deadline=$((SECONDS + 30))
-  mkdir -m 700 "$RUN/dev/$name"
-  (
-    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
-    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name"
-  ) > "$log" 2>&1 &
-  pid=$!
-  echo "$pid" > "$RUN/pids/dev-$name"
+# approves WHO DEVICE LOG PID: the person's side of a `6net login` that is
+# running as PID and writing to LOG. It prints a link and a code. The person
+# opens the link in the browser they are signed in with, which fills the code
+# in, checks it is the one their terminal shows, and approves.
+approves() {
+  local who=$1 name=$2 log=$3 pid=$4 status deadline=$((SECONDS + 30))
   until grep -q '^Code: ' "$log"; do
     kill -0 "$pid" 2> /dev/null ||
       fail "6net login stopped before it showed a code: $(tail -n 1 "$log" | cut -c1-260)"
@@ -426,6 +438,24 @@ logs_in() {
   field "$who" id || fail "the page that asks to approve names no login"
   status=$(submit "$who" /device/approve "id@$RUN/web/$who.id")
   [ "$status" = 200 ] || fail "approving the login answered $status"
+}
+
+# logs_in DEVICE WHO: `6net login` on a new device. It prints a link and a
+# code. The person opens the link in the browser they are signed in with, which
+# fills the code in, checks it is the one their terminal shows, and approves.
+# The command then enrols the device and joins. Then the device's
+# daemon is started on the identity that left, as `6net serve` would be, and
+# waited for. $took is then how many seconds it was from the command to that.
+logs_in() {
+  local name=$1 who=$2 log=$RUN/log/login-$1.log pid code=0 began=$SECONDS deadline
+  mkdir -m 700 "$RUN/dev/$name"
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
+    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name"
+  ) > "$log" 2>&1 &
+  pid=$!
+  echo "$pid" > "$RUN/pids/dev-$name"
+  approves "$who" "$name" "$log" "$pid"
 
   # Two minutes and more: a device waits that long for the gateway's
   # certificate to name a new organisation.
@@ -452,6 +482,76 @@ held() { # DEVICE: the one address a device of a person with one organisation ho
 
 personal() { # DEVICE: the slug of its person's own organisation
   account "$1" orgs --json | jq -er '.orgs[] | select(.personal) | .slug'
+}
+
+# logs_in_again DEVICE WHO [ARGUMENT...]: `6net login` on a device that is on
+# 6net already. The person approves in their browser as for a new device.
+# Where the device is the person's already, that renews its sign-in. Where
+# another tenant enrolled it, the command then asks whoever is at the machine
+# whether to add it to the account. Nobody is, so it is --yes or nothing. What
+# it said is left in $RUN/log/add-DEVICE.log and how it ended in $code.
+logs_in_again() {
+  local name=$1 who=$2 log=$RUN/log/add-$1.log pid
+  shift 2
+  [ -e "$RUN/dev/$name/node.json" ] || fail "$name is not on 6net, so it cannot be added to anything"
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
+    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name" "$@" < /dev/null
+  ) > "$log" 2>&1 &
+  pid=$!
+  approves "$who" "$name" "$log" "$pid"
+  code=0
+  wait "$pid" || code=$?
+}
+
+# knows DEVICE COUNT: the device's daemon has been given a configuration that
+# names that many organisations. It is what `6net status` shows, and a device
+# dials from an address only once its configuration names it. $took is then
+# how many seconds that was.
+knows() {
+  local began=$SECONDS deadline=$((SECONDS + ${3:-150})) got
+  until
+    got=$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -r '.organizations | length')
+    [ "$got" = "$2" ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$((SECONDS - began)) s on, $1's configuration names $got organisation(s) and not $2"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+# joins_too DEVICE FILE ORIGIN [ARGUMENT...]: `6net join` with another
+# organisation's enrolment, on a device that is on 6net already, naming that
+# origin. Nobody is at the machine.
+# What it said is left in $RUN/log/add-DEVICE.log and how it ended in $code.
+# --userspace changes nothing for a device that has an identity, and one that
+# had none would join in this process and claim nothing of the machine's.
+joins_too() {
+  local name=$1 file=$2 origin=$3
+  shift 3
+  [ -e "$RUN/dev/$name/node.json" ] || fail "$name is not on 6net, so it cannot be added to anything"
+  code=0
+  TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name \
+    "$RUN/bin/6net" join --userspace --origin "$origin" --file "$file" "$@" \
+    < /dev/null > "$RUN/log/add-$name.log" 2>&1 || code=$?
+}
+
+# holds DEVICE ADDRESS...: the device holds exactly these addresses. Waited
+# for: an address comes and goes with the next document the device is given.
+holds() {
+  local name=$1 want got deadline=$((SECONDS + 60))
+  shift
+  want=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+  until
+    got=$(probe "$name" http://probe/addresses 2> /dev/null | jq -r '.[]' 2> /dev/null | sort | tr '\n' ' ')
+    [ "$got" = "$want" ]
+  do
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+      fail "$name's daemon stopped: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "$name holds ${got:-nothing}, and not $want"
+    sleep 0.5
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -664,14 +764,26 @@ scenario_f() {
 
   # Organisations made faster than the gateway fetches for. It says when it
   # makes one wait, and a device enrolled into that one waits with it.
-  local n=0 last cyd waits
+  #
+  # Each is made once the gateway has fetched for the one before. Made without
+  # looking, several can reach the gateway together and cost it one fetch
+  # between them, and then it is never asked for one more than it allows.
+  local n=0 last cyd waits fetched deadline
   waits=$(grep -c "fetching the next at" "$RUN/log/gateway.log" || true)
   until [ "$(grep -c "fetching the next at" "$RUN/log/gateway.log")" -gt "$waits" ]; do
     n=$((n + 1))
-    [ "$n" -le 8 ] || fail "the gateway fetched a certificate at once for each of $((n + 1)) organisations made in a row"
+    fetched=$(grep -c "certificate issued (an address" "$RUN/log/gateway.log" || true)
+    [ "$n" -le 8 ] ||
+      fail "the gateway made none of $((n + 1)) organisations made in a row wait: it has fetched $fetched certificate(s) for a new address"
     last=$(network "f-more-$n")
     place_gateway "$last"
-    sleep 2
+    deadline=$((SECONDS + 30))
+    until [ "$(grep -c "certificate issued (an address" "$RUN/log/gateway.log")" -gt "$fetched" ] ||
+      [ "$(grep -c "fetching the next at" "$RUN/log/gateway.log")" -gt "$waits" ]; do
+      [ "$SECONDS" -lt "$deadline" ] ||
+        fail "30 s after organisation $((n + 2)) was made, the gateway has neither fetched a certificate for it nor said it is making it wait"
+      sleep 0.2
+    done
   done
   cyd=$(person f-cyd "$last")
   device f3 "$last" "$cyd"
@@ -844,7 +956,7 @@ claim() {
 }
 
 scenario_m() {
-  local net ada bob a b node pid at began deadline lapsed
+  local net ada bob a b node pid at deadline lapsed
   net=$(net m-acme)
   ada=$(person m-ada "$net")
   bob=$(person m-bob "$net")
@@ -870,15 +982,8 @@ scenario_m() {
   [ "$(claim "$node")" = "$at false" ] || fail "the claim was given $at and is $(claim "$node")"
   ok "the tenant says its claim on the device lapses in 20 seconds"
 
-  began=$SECONDS deadline=$((SECONDS + 150))
-  until
-    fetch m1 "$a" "$b" 8080 2s > /dev/null
-    [ "$(cat "$RUN/fetch.status")" = 502 ]
-  do
-    [ "$SECONDS" -lt "$deadline" ] || fail "150 s after the claim was to lapse the device still reaches the port"
-    sleep 1
-  done
-  lapsed=$((SECONDS - began - 20))
+  closes "the claim was given 20 seconds" m1 "$a" "$b" 8080
+  lapsed=$((took - 20))
   blocked "$lapsed s after the time, the device reaches nothing" m1 "$a" "$b" 8080
   blocked "and nothing reaches it" m2 "$b" "$a" 8081
 
@@ -909,6 +1014,610 @@ scenario_m() {
   ok "with the address it had, the same paths, and the daemon that never stopped"
 }
 
+scenario_p() {
+  local net ada bob cy a b c a2 c2 slug node1 node3 pid1 pid3 status
+  net=$(net p-acme)
+  ada=$(person p-ada "$net")
+  bob=$(person p-bob "$net")
+  cy=$(person p-cy "$net")
+  device p1 "$net" "$ada"
+  device p2 "$net" "$bob"
+  a=$(address p1 "$net")
+  b=$(address p2 "$net")
+  node1=$(node p1)
+  pid1=$(cat "$RUN/pids/dev-p1")
+  listen p2 "$b" 8080
+  listen p2 "$b" 8081
+  listen p1 "$a" 8082
+  share p2 "$net" 8080 p1 > /dev/null
+  share p1 "$net" 8082 p2 > /dev/null
+  reaches "before: a device of the scripted tenant reaches its peer" p1 "$a" p2 "$b" 8080
+  reaches "and is reached by it" p2 "$b" p1 "$a" 8082
+
+  signs_in p-pat
+  logs_in p3 p-pat
+  c=$(held p3)
+  slug=$(personal p3)
+  node3=$(node p3)
+  pid3=$(cat "$RUN/pids/dev-p3")
+  listen p3 "$c" 8080
+  account p3 share 8080 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  TENANT=accounts api GET "/nodes/$node1" > /dev/null
+  [ "$(cat "$RUN/api.status")" = 404 ] ||
+    fail "before it was added, the accounts tenant was answered $(cat "$RUN/api.status") for the scripted tenant's device"
+
+  # One order: enrolled by an organisation, then added to a person's account
+  # with `6net login`, while its daemon runs. Nobody is at the machine to be
+  # asked, so without --yes it is not added, and the login it made is ended.
+  logs_in_again p1 p-pat
+  [ "$code" = 2 ] || fail "6net login without --yes, with nobody to ask, ended with exit code $code: $(tail -n 1 "$RUN/log/add-p1.log" | cut -c1-260)"
+  grep -q 'pass --yes to agree' "$RUN/log/add-p1.log" || fail "6net login did not say that it needs --yes"
+  grep -q 'the new login was ended' "$RUN/log/add-p1.log" || fail "6net login did not end the login nobody agreed to"
+  [ ! -e "$RUN/dev/p1/auth.json" ] || fail "a login nobody agreed to was written down"
+  holds p1 "$a"
+  ok "6net login on a device another tenant enrolled, with nobody to ask and no --yes: not added, and the login is ended"
+
+  logs_in_again p1 p-pat --yes
+  [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-p1.log" | cut -c1-260)"
+  grep -q "This machine ($node1) was added to the account as p1 and keeps what it already belonged to" "$RUN/log/add-p1.log" ||
+    fail "6net login did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p1.log" | cut -c1-400)"
+  grep -q "($slug)" "$RUN/log/add-p1.log" || fail "6net login did not name the organisation the machine would be added to"
+  [ "$(jq -r .node_id "$RUN/dev/p1/node.json")" = "$node1" ] || fail "the device's identity changed"
+  kill -0 "$pid1" 2> /dev/null || fail "the device's daemon stopped"
+  a2=$(account p1 devices --json | jq -er --arg n "$node1" '.devices[] | select(.node_id == $n and .this_device) | .addresses[0].address') ||
+    fail "6net devices does not list the machine as this device of the account"
+  holds p1 "$a" "$a2"
+  [ "${a2%:*}" = "${c%:*}" ] || fail "the address it gained, $a2, is not in the person's organisation, where $c is"
+  ok "with --yes it is added as the device it is: the same node and daemon, $a as before and now $a2 in $slug"
+  TENANT=accounts api_ok GET "/nodes/$node1" > /dev/null
+  ok "the control plane now tells both tenants about the device"
+  knows p1 2
+  note "its daemon was given the configuration that names both ${took}s later (scenario q is about how long that is)"
+  reaches "it reaches the person's other device, from its address there" p1 "$a2" p3 "$c" 8080
+  reaches "and still reaches its peer in the organisation that enrolled it" p1 "$a" p2 "$b" 8080
+  blocked "that peer and the person's other device share nothing, and reach nothing" p2 "$b" "$c" 8080
+
+  # The other order: joined with `6net login`, then given an organisation's
+  # enrolment with `6net join`. The origin named is the one the device holds
+  # already, the accounts service's. Scenario r names the organisation's.
+  api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "p3"}' > "$RUN/dev/p3.second"
+  joins_too p3 "$RUN/dev/p3.second" "$ACCOUNTS"
+  [ "$code" = 2 ] || fail "6net join without --yes, with nobody to ask, ended with exit code $code: $(tail -n 1 "$RUN/log/add-p3.log" | cut -c1-260)"
+  grep -q 'this machine is on 6net already' "$RUN/log/add-p3.log" && grep -q 'pass --yes to agree' "$RUN/log/add-p3.log" ||
+    fail "6net join did not say that the machine is on 6net and that it needs --yes"
+  holds p3 "$c"
+  ok "6net join on a device that logged in, with nobody to ask and no --yes: not added"
+
+  joins_too p3 "$RUN/dev/p3.second" "$ACCOUNTS" --yes
+  [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-p3.log" | cut -c1-260)"
+  grep -q "This machine ($node3) was added to network $net. It keeps what it already belonged to" "$RUN/log/add-p3.log" ||
+    fail "6net join did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p3.log" | cut -c1-400)"
+  [ "$(jq -r .node_id "$RUN/dev/p3/node.json")" = "$node3" ] || fail "the device's identity changed"
+  kill -0 "$pid3" 2> /dev/null || fail "the device's daemon stopped"
+  c2=$(address p3 "$net")
+  holds p3 "$c" "$c2"
+  ok "with --yes the enrolment the refusal left unused adds it: the same node and daemon, $c as before and now $c2"
+  knows p3 2
+  note "its daemon was given the configuration that names both ${took}s later"
+  share p2 "$net" 8081 p3 > /dev/null
+  reaches "it reaches a peer in the organisation it was added to, from its address there" p3 "$c2" p2 "$b" 8081
+  reaches "and is still reached in the person's own" p1 "$a2" p3 "$c" 8080
+
+  # `6net leave` removes a device everywhere. On one that more than one tenant
+  # holds it asks first, and with nobody to ask it refuses, before it looks at
+  # the machine's installed service. It is the one place the command itself is
+  # run, and only where the run was told the machine has no 6net of its own:
+  # were this check to fail, the command would go on to that service.
+  if [ "${STACK_LEAVE_COMMAND:-}" = 1 ]; then
+    status=0
+    SIXNET_STATE_DIR=$RUN/dev/p1 "$RUN/bin/6net" leave < /dev/null > "$RUN/log/leave-p1.log" 2>&1 || status=$?
+    [ "$status" = 2 ] || fail "6net leave without --yes, with nobody to ask, ended with exit code $status: $(tail -n 1 "$RUN/log/leave-p1.log" | cut -c1-260)"
+    grep -q 'This machine was added to 6net 2 times' "$RUN/log/leave-p1.log" &&
+      grep -q 'Nothing was removed: there is no terminal to ask on. Pass --yes' "$RUN/log/leave-p1.log" ||
+      fail "6net leave did not say what the machine belongs to and that nothing was removed: $(tail -n 3 "$RUN/log/leave-p1.log" | cut -c1-400)"
+    [ "$(jq -r .node_id "$RUN/dev/p1/node.json")" = "$node1" ] || fail "6net leave refused, and the identity is gone"
+    kill -0 "$pid1" 2> /dev/null || fail "6net leave refused, and the device's daemon stopped"
+    holds p1 "$a" "$a2"
+    ok "6net leave on it, with nobody to ask and no --yes: refuses, says what it was added to, and removes nothing"
+  else
+    note "6net leave refusing without --yes was not run: this machine may have a 6net of its own (STACK_LEAVE_COMMAND=1 runs it)"
+  fi
+
+  # Each tenant takes back what it gave, and only that. First the tenant that
+  # enrolled the first device.
+  api_ok DELETE "/nodes/$node1" > /dev/null
+  holds p1 "$a2"
+  kill -0 "$pid1" 2> /dev/null || fail "the device's daemon stopped when one tenant released it"
+  node_named "$net" p1 > /dev/null && fail "the scripted tenant released the device, and still lists it as active"
+  [ "$(client_state p1)" = live ] || fail "released by one tenant, 6net status says $(client_state p1)"
+  blocked "released by the tenant that enrolled it, it is out of that organisation" p2 "$b" "$a" 8082
+  reaches "and is still in the person's, on the address it had there" p1 "$a2" p3 "$c" 8080
+  [ "$(account p3 devices --json | jq --arg n "$node1" '[.devices[] | select(.node_id == $n and (.removing | not))] | length')" = 1 ] ||
+    fail "the account no longer lists the device the other tenant released"
+  knows p1 1
+  ok "its daemon never stopped, 6net status says live and names the one organisation, and the account still lists it"
+
+  # Then the person, on their home page, the device that logged in first.
+  [ "$(page p-pat /)" = 200 ] || fail "the home page did not load"
+  status=$(submit p-pat "/devices/$node3/remove")
+  [ "$status" = 302 ] || fail "removing the device answered $status"
+  holds p3 "$c2"
+  kill -0 "$pid3" 2> /dev/null || fail "the device's daemon stopped when the person removed it from their account"
+  reaches "removed from the person's account, it is still in the organisation it was added to" p3 "$c2" p2 "$b" 8081
+  unlisted p-pat p3 p1
+  [ "$(client_state p3)" = live ] || fail "removed from the account, 6net status says $(client_state p3)"
+  knows p3 1
+  ok "its daemon never stopped, 6net status says live and names the one organisation, and the home page and 6net devices no longer list it"
+}
+
+scenario_q() {
+  local net ada a node
+  net=$(net q-acme)
+  ada=$(person q-ada "$net")
+  device q1 "$net" "$ada"
+  a=$(address q1 "$net")
+  node=$(node q1)
+  signs_in q-quin
+  logs_in q2 q-quin
+  logs_in_again q1 q-quin --yes
+  [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-q1.log" | cut -c1-260)"
+  ok "a device an organisation enrolled is added to a person's account while its daemon runs"
+
+  # The control plane writes the device's new configuration as it is added,
+  # and a device's poll for it is answered within a second of a change.
+  knows q1 2 30
+  ok "its daemon was given the configuration that names both organisations ${took}s later"
+}
+
+scenario_r() {
+  local net cy node
+  net=$(net r-acme)
+  cy=$(person r-cy "$net")
+  signs_in r-rae
+  logs_in r1 r-rae
+  node=$(node r1)
+
+  # The organisation's administrator hands over an enrolment and the origin
+  # that goes with it, as for a device that is new. Here that origin is the
+  # control plane's own, and the one the device holds is the accounts
+  # service's: two tenants of one 6net.
+  api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "r1"}' > "$RUN/dev/r1.second"
+  joins_too r1 "$RUN/dev/r1.second" "$CONTROL" --yes
+  [ "$code" = 0 ] ||
+    fail "6net join --origin $CONTROL --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-r1.log" | cut -c1-260)"
+  holds r1 "$(held r1)" "$(address r1 "$net")"
+  ok "a device that logged in is added with an organisation's enrolment and the organisation's origin"
+}
+
+# sign_in_until DEVICE TIME: the device's sign-in, moved to lapse at TIME. A
+# sign-in lasts a whole number of days (DEVICE_SIGN_IN_DAYS), which no run can
+# wait out, so this is the one place the harness writes what a service keeps:
+# the time in the accounts service's row for the device, marked as not sent
+# yet, and the control plane's claim left with no expiry. That is a device
+# from before there was any expiry, as accounts' own end-to-end test makes
+# one. What follows is the services' own doing.
+sign_in_until() {
+  TENANT=accounts api_ok PUT "/nodes/$(node "$1")/claim-expiry" '{"expires_at": null}' > /dev/null
+  NODE=$(node "$1") LAPSES=$2 accounts_run bin/sixnet_accounts eval '
+    Application.load(:sixnet_accounts)
+    {:ok, 1, _started} =
+      Ecto.Migrator.with_repo(SixnetAccounts.Repo, fn repo ->
+        repo.query!(
+          "UPDATE devices SET sign_in_expires_at = ($1::text)::timestamptz AT TIME ZONE $2, " <>
+            "sign_in_expiry_send = $3 WHERE node_id = $4 AND removed_at IS NULL",
+          [System.fetch_env!("LAPSES"), "UTC", "set", Ecto.UUID.dump!(System.fetch_env!("NODE"))]
+        ).num_rows
+      end)' > "$RUN/log/sign-in-$1.log" 2>&1 ||
+    fail "the device's sign-in could not be moved: $(tail -n 1 "$RUN/log/sign-in-$1.log" | cut -c1-260)"
+}
+
+# sign_in DEVICE: what the control plane holds for the accounts service's
+# claim on the device: the days it has left, to a hundredth, and whether it
+# has lapsed.
+sign_in() {
+  TENANT=accounts api_ok GET "/nodes/$(node "$1")" | jq -er '
+    "\((.claim_expires_at | sub("\\.[0-9]+Z$"; "Z") | fromdate) - now | . / 864 | round / 100) \(.claim_lapsed)"'
+}
+
+# listed DEVICE BY: whether BY's `6net devices` says DEVICE's sign-in has expired
+listed() {
+  account "$2" devices --json | jq -er --arg n "$(node "$1")" '.devices[] | select(.node_id == $n) | .expired // false'
+}
+
+scenario_s() {
+  local net bob cy a b c a2 slug node pid at began deadline sent
+  signs_in s-sam
+  logs_in s1 s-sam
+  logs_in s2 s-sam
+  a=$(held s1)
+  b=$(held s2)
+  slug=$(personal s1)
+  node=$(node s1)
+  pid=$(cat "$RUN/pids/dev-s1")
+  listen s2 "$b" 8080
+  listen s1 "$a" 8081
+  account s2 share 8080 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  account s1 share 8081 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  reaches "before: the device reaches its person's other device" s1 "$a" s2 "$b" 8080
+  reaches "and is reached by it" s2 "$b" s1 "$a" 8081
+
+  # Its other organisation is the scripted tenant's, which gives its claim no
+  # expiry.
+  net=$(net s-acme)
+  bob=$(person s-bob "$net")
+  cy=$(person s-cy "$net")
+  device s3 "$net" "$bob"
+  c=$(address s3 "$net")
+  api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "s1"}' > "$RUN/dev/s1.second"
+  joins_too s1 "$RUN/dev/s1.second" "$ACCOUNTS" --yes
+  [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
+  a2=$(address s1 "$net")
+  holds s1 "$a" "$a2"
+  knows s1 2
+  listen s3 "$c" 8080
+  listen s1 "$a2" 8082
+  share s3 "$net" 8080 s1 > /dev/null
+  share s1 "$net" 8082 s3 > /dev/null
+  reaches "it is added to an organisation of the scripted tenant's, and reaches a peer there" s1 "$a2" s3 "$c" 8080
+  reaches "and is reached by it" s3 "$c" s1 "$a2" 8082
+  reaches "and still reaches its person's other device" s1 "$a" s2 "$b" 8080
+
+  [ "$(sign_in s1)" = "180 false" ] ||
+    fail "the accounts service's claim on the device has $(sign_in s1) (days left, lapsed), and not 180 days"
+  [ "$(claim "$node")" = "null false" ] || fail "the scripted tenant's claim on the device is $(claim "$node")"
+  [ "$(listed s1 s2)" = false ] || fail "6net devices says the sign-in has expired already"
+  ok "the sign-in it joined with lasts 180 days at the control plane, and the scripted tenant's claim has no expiry"
+
+  at=$(jq -rn 'now + 70 | todate')
+  sign_in_until s1 "$at"
+  account s1 orgs > /dev/null 2> "$RUN/log/orgs-s1.log" ||
+    fail "before its sign-in lapsed the device's saved login was refused: $(head -c 260 "$RUN/log/orgs-s1.log")"
+  began=$SECONDS deadline=$((SECONDS + 68))
+  until [ "$(TENANT=accounts claim "$node" | cut -d' ' -f1)" = "$at" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "the accounts service did not tell the control plane when the sign-in lapses: its claim is $(TENANT=accounts claim "$node")"
+    sleep 1
+  done
+  sent=$((SECONDS - began))
+  ok "the sign-in is set to lapse in 70 seconds, and the accounts service tells the control plane ${sent}s later"
+
+  # From that instant the accounts service refuses the login the device saved.
+  until [ "$(jq -rn --arg t "$at" 'now >= ($t | fromdate)')" = true ]; do sleep 0.5; done
+  code=0
+  account s1 orgs > "$RUN/log/orgs-s1.log" 2>&1 || code=$?
+  [ "$code" != 0 ] || fail "the accounts service still answers the device's saved login after its sign-in lapsed"
+  grep -q "this device's sign-in has expired; sign in again with \`6net login\`" "$RUN/log/orgs-s1.log" ||
+    fail "6net orgs does not say the sign-in has expired: $(head -c 260 "$RUN/log/orgs-s1.log")"
+  ok "at that time 6net orgs on the device is refused (exit $code), and says to sign in again with 6net login"
+
+  # The paths close with the next document each end is given, which the
+  # control plane writes within a minute. The two ends are not given theirs
+  # together.
+  began=$SECONDS
+  closes "its sign-in lapsed" s1 "$a" "$b" 8080
+  blocked "${took}s after, the device reaches nothing in its person's organisation" s1 "$a" "$b" 8080
+  closes "its sign-in lapsed" s2 "$b" "$a" 8081
+  blocked "and $((SECONDS - began))s after, nothing there reaches it" s2 "$b" "$a" 8081
+  holds s1 "$a2"
+  reaches "in its other organisation it reaches its peer as before" s1 "$a2" s3 "$c" 8080
+  reaches "and is reached by it" s3 "$c" s1 "$a2" 8082
+  [ "$(TENANT=accounts claim "$node")" = "$at true" ] ||
+    fail "the control plane has the accounts service's claim as $(TENANT=accounts claim "$node")"
+  [ "$(claim "$node")" = "null false" ] || fail "the scripted tenant's claim on the device is $(claim "$node")"
+
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped when its sign-in lapsed"
+  deadline=$((SECONDS + 60))
+  until [ "$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/s1" | jq -r '[.sign_in_expired[]?.org] | join(" ")')" = "$slug" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "6net status does not say the sign-in to $slug has expired: $("$RUN/bin/6net" status --json --state-dir "$RUN/dev/s1" | head -c 300)"
+    sleep 1
+  done
+  knows s1 1
+  note "its daemon was given the configuration without the organisation $((SECONDS - began))s after the sign-in lapsed"
+  [ "$(listed s1 s2)" = true ] || fail "6net devices on the person's other device does not say the sign-in has expired"
+  [ "$(page s-sam /)" = 200 ] || fail "the home page did not load"
+  grep -q "Sign-in expired. Run 6net login on this device to bring it back." "$RUN/web/s-sam.page" ||
+    fail "the home page does not say the device's sign-in has expired"
+  ok "its daemon keeps running; 6net status, 6net devices and the person's home page each say the sign-in has expired"
+
+  # Renewed the way each of them says: 6net login on the device, approved in
+  # the person's browser. There is nothing to agree to, so no --yes.
+  logs_in_again s1 s-sam
+  [ "$code" = 0 ] || fail "6net login ended with exit code $code: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
+  grep -q "(device $node rebound)" "$RUN/log/add-s1.log" ||
+    fail "6net login does not say the device is the one it was: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
+  began=$SECONDS deadline=$((SECONDS + 70))
+  until [ "$(sign_in s1)" = "180 false" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "70 s after 6net login the accounts service's claim has $(sign_in s1) (days left, lapsed)"
+    sleep 1
+  done
+  ok "6net login on the device renews it: $((SECONDS - began))s later the control plane holds 180 days again"
+
+  holds s1 "$a" "$a2"
+  knows s1 2 30
+  reaches "the device reaches its person's other device again" s1 "$a" s2 "$b" 8080
+  reaches "and is reached again" s2 "$b" s1 "$a" 8081
+  reaches "and its other organisation is as it was" s1 "$a2" s3 "$c" 8080
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
+  account s1 orgs > /dev/null 2> "$RUN/log/orgs-s1.log" ||
+    fail "after 6net login the device's login is refused: $(head -c 260 "$RUN/log/orgs-s1.log")"
+  [ "$(listed s1 s2)" = false ] || fail "6net devices still says the sign-in has expired"
+  deadline=$((SECONDS + 60))
+  until [ "$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/s1" | jq -r '.sign_in_expired | length')" = 0 ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "6net status still says a sign-in has expired"
+    sleep 1
+  done
+  ok "with the addresses it had and the daemon that never stopped; 6net orgs answers, and nothing says expired"
+}
+
+# ---------------------------------------------------------------------------
+# The certificate authority's root. What an operator runs is a command of the
+# control plane's release (control/README.md, "Replacing the certificate
+# authority's root"), and so is what this runs.
+
+# ca COMMAND: runs it, and leaves what it printed in $RUN/ca.out
+ca() { control_eval "Sixnet.Release.$1" > "$RUN/ca.out" 2>&1; }
+
+# root STATE: the sha256 of the root in that state, as ca_status prints it
+root() {
+  ca "ca_status()" || fail "ca_status failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  sed -n "s/^  $1 .* sha256 \([0-9a-f]\{64\}\) .*/\1/p" "$RUN/ca.out"
+}
+
+# behind STATE: the nodes the last ca_status lists under the root in that
+# state: those that do not hold a root nodes are told to trust, or have not
+# dropped one that is retired.
+behind() {
+  awk -v at="($1): " '
+    /^[^ ]/ { on = index($0, at) > 0; next }
+    on && $1 == "node" { print $2 }' "$RUN/ca.out"
+}
+
+# trusts DEVICE: the sha256 of each root the device keeps for the gateway, as
+# its own state says, in the order it keeps them
+trusts() {
+  local pem='' line out=''
+  while IFS= read -r line; do
+    pem+=$line$'\n'
+    case $line in
+      *"END CERTIFICATE"*)
+        out+=" $(printf '%s' "$pem" | openssl x509 -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')"
+        pem=''
+        ;;
+    esac
+  done < <(jq -r '.ca_pem // empty' "$RUN/dev/$1/node.json")
+  echo "${out# }"
+}
+
+# revision DEVICE: the revision of the configuration its daemon applied last
+revision() { jq -er .last_revision "$RUN/dev/$1/node.json"; }
+
+# serves DEVICE ROOT: whether the certificate the gateway serves the device
+# verifies under that root alone. The root's certificate is the control
+# plane's word for it (ca_certificate), and the handshake is the device's.
+serves() {
+  local file=$RUN/root-$2.pem gateway from
+  [ -s "$file" ] || control_eval "Sixnet.Release.ca_certificate(\"$2\")" > "$file" 2> "$RUN/log/ca-certificate.log" ||
+    fail "ca_certificate failed: $(tail -n 2 "$RUN/log/ca-certificate.log" | cut -c1-260)"
+  gateway=$(jq -er '"[\(.gateway_addr)]:\(.gateway_port)"' "$RUN/dev/$1/node.json")
+  from=$(probe "$1" http://probe/addresses | jq -er '.[0]')
+  [ "$(probe "$1" -o "$RUN/verify.body" -w '%{http_code}' -X POST -H 'content-type: application/x-pem-file' --data-binary "@$file" \
+    "http://probe/verify?from=$(jq -rn --arg v "$from" '$v | @uri')&to=$(jq -rn --arg v "$gateway" '$v | @uri')")" = 200 ] &&
+    [ "$(cat "$RUN/verify.body")" = "$2" ]
+}
+
+# told ROOTS STATE DEVICE...: waits, two and a half minutes at most, until each
+# device keeps exactly those roots and ca_status lists none of them under the
+# root in that state. $took is then how many seconds it was.
+told() {
+  local want=$1 state=$2 began=$SECONDS deadline=$((SECONDS + 150)) name listed pending
+  shift 2
+  while :; do
+    pending=''
+    for name in "$@"; do
+      [ "$(trusts "$name")" = "$want" ] || pending="$name keeps $(trusts "$name" | cut -c1-140)"
+    done
+    if [ -z "$pending" ]; then
+      ca "ca_status()" || fail "ca_status failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+      listed=$(behind "$state")
+      for name in "$@"; do
+        case " $(echo $listed) " in *" $(node "$name") "*) pending="ca_status lists $name under the $state root" ;; esac
+      done
+    fi
+    [ -n "$pending" ] || break
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s on, $pending"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+# restart_gateway: stops the gateway and starts it again on the identity it
+# keeps. It asks for a certificate as it starts.
+restart_gateway() {
+  local pid served deadline=$((SECONDS + 20))
+  pid=$(cat "$RUN/pids/gateway")
+  served=$(grep -c 'gateway: serving' "$RUN/log/gateway.log")
+  kill -TERM "$pid"
+  while kill -0 "$pid" 2> /dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not stop when told to"
+    sleep 0.2
+  done
+  launch_gateway
+  deadline=$((SECONDS + 60))
+  until [ "$(grep -c 'gateway: serving' "$RUN/log/gateway.log")" -gt "$served" ]; do
+    kill -0 "$(cat "$RUN/pids/gateway")" 2> /dev/null ||
+      fail "the gateway stopped as it started again: $(tail -n 1 "$RUN/log/gateway.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not serve again within a minute"
+    sleep 0.5
+  done
+}
+
+# restart_control: stops the control plane and starts it again, as a deploy of
+# it does. It comes back with its database and the settings it had.
+restart_control() {
+  local pid deadline=$((SECONDS + 30))
+  pid=$(cat "$RUN/pids/control")
+  kill -TERM "$pid"
+  while kill -0 "$pid" 2> /dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the control plane did not stop when told to"
+    sleep 0.2
+  done
+  launch_control
+  deadline=$((SECONDS + 60))
+  until http_ok "$CONTROL/healthz"; do
+    kill -0 "$(cat "$RUN/pids/control")" 2> /dev/null ||
+      fail "the control plane stopped as it started again: $(tail -n 1 "$RUN/log/control.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "the control plane did not answer again within a minute"
+    sleep 0.5
+  done
+}
+
+# both_share PORT-OF-T1 PORT-OF-T2 SECONDS: each of scenario t's two devices
+# shares a new port with the other, which changes its own configuration, and
+# both are given theirs within that long. $took is then how many seconds it
+# was.
+both_share() {
+  local net one two began=$SECONDS deadline=$((SECONDS + $3))
+  net=$(net t-acme)
+  one=$(revision t1)
+  two=$(revision t2)
+  listen t1 "$(address t1 "$net")" "$1"
+  listen t2 "$(address t2 "$net")" "$2"
+  share t1 "$net" "$1" t2 > /dev/null
+  share t2 "$net" "$2" t1 > /dev/null
+  until [ "$(revision t1)" -gt "$one" ] && [ "$(revision t2)" -gt "$two" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$3 s on, a change to each device's configuration has not reached both: t1 is at revision $(revision t1) and was at $one, t2 at $(revision t2) and was at $two"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+scenario_t() {
+  local net ada bob cy a b c old new pid both others deadline
+  net=$(net t-acme)
+  ada=$(person t-ada "$net")
+  bob=$(person t-bob "$net")
+  cy=$(person t-cy "$net")
+  device t1 "$net" "$ada"
+  device t2 "$net" "$bob"
+  a=$(address t1 "$net")
+  b=$(address t2 "$net")
+  pid=$(cat "$RUN/pids/dev-t1")
+  listen t2 "$b" 8080
+  listen t1 "$a" 8081
+  share t2 "$net" 8080 t1 > /dev/null
+  share t1 "$net" 8081 t2 > /dev/null
+  reaches "before: each device reaches a port the other shares" t1 "$a" t2 "$b" 8080
+  reaches "and is reached" t2 "$b" t1 "$a" 8081
+  old=$(root issuing)
+  [ -n "$old" ] || fail "ca_status names no root that issues: $(head -c 300 "$RUN/ca.out")"
+  [ -z "$(root staged)$(root superseded)" ] || fail "a rotation is under way already: $(head -c 300 "$RUN/ca.out")"
+  [ "$(trusts t1)" = "$old" ] || fail "t1 keeps $(trusts t1), and the root that issues is $old"
+  [ "$(trusts t2)" = "$old" ] || fail "t2 keeps $(trusts t2), and the root that issues is $old"
+  serves t1 "$old" || fail "the gateway's certificate does not verify under the root that issues: $(head -c 200 "$RUN/verify.body")"
+  ok "one root: each device keeps it alone, and the certificate the gateway serves verifies under it"
+
+  # 1 and 2. Stage, and wait until every node holds it.
+  ca "ca_stage()" || fail "ca_stage failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  new=$(sed -n 's/^staged .*, sha256 \([0-9a-f]\{64\}\)$/\1/p' "$RUN/ca.out")
+  [ -n "$new" ] || fail "ca_stage did not name the root it staged: $(head -c 300 "$RUN/ca.out")"
+  both="$old $new"
+  told "$both" staged t1 t2
+  ok "a second root is staged: ${took}s later each device keeps both, and ca_status counts each as holding it"
+  serves t1 "$old" || fail "staging changed the certificate the gateway serves: $(head -c 200 "$RUN/verify.body")"
+  ! serves t1 "$new" || fail "the gateway serves a certificate under a root that signs nothing yet"
+  reaches "the gateway's certificate is still the old root's, and the devices' paths answer" t1 "$a" t2 "$b" 8080
+
+  # One device is restarted here. What it keeps on disk is what it comes back
+  # with, and it has to say so again before it is counted.
+  stops t2
+  resume t2
+  holds t2 "$b"
+  listen t2 "$b" 8080
+  [ "$(trusts t2)" = "$both" ] || fail "restarted, t2 keeps $(trusts t2)"
+  reaches "one device is restarted: it comes back keeping both roots, and its path answers" t1 "$a" t2 "$b" 8080
+  told "$both" staged t1 t2
+  ok "and ${took}s later ca_status counts it as holding the staged root again"
+
+  # The control plane is restarted here too. A planned replacement takes days,
+  # and a deploy of the control plane falls inside them. All it has of the
+  # rotation afterwards is what it wrote down: the staged root, its key, and
+  # which devices said they hold it. Every certificate from here on is signed
+  # by a control plane that read that key back.
+  restart_control
+  [ "$(root issuing) $(root staged)" = "$both" ] || fail "restarted, the control plane's roots are: $(head -c 400 "$RUN/ca.out")"
+  [ -z "$(behind staged | grep -x -e "$(node t1)" -e "$(node t2)")" ] ||
+    fail "restarted, the control plane no longer counts a device as holding the staged root: $(head -c 400 "$RUN/ca.out")"
+  serves t1 "$old" || fail "the control plane's restart changed the certificate the gateway serves: $(head -c 200 "$RUN/verify.body")"
+  ok "the control plane is restarted: it has the same two roots, and still counts both devices as holding the staged one"
+  both_share 8086 8087 150
+  ok "and ${took}s later both devices have been given a configuration made after it"
+
+  # 3. Activate. A planned replacement waits fifteen minutes from the stage,
+  # for a device that is part-way through joining. No run can, so this one is
+  # forced past that wait, and what it must not be forced past is a device.
+  ! ca "ca_activate(\"$new\")" || fail "ca_activate moved issuance less than fifteen minutes after the stage: $(head -c 300 "$RUN/ca.out")"
+  grep -q "Nothing was changed" "$RUN/ca.out" || fail "ca_activate refused without saying nothing was changed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  [ "$(root issuing)" = "$old" ] || fail "the refused ca_activate moved issuance"
+  ! ca "ca_retire(\"$old\")" || fail "ca_retire retired the root that issues"
+  ca "ca_activate(\"$new\", force: true)" || fail "ca_activate with force failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  ! grep -q "node $(node t1) \|node $(node t2) " "$RUN/ca.out" ||
+    fail "ca_activate was forced past a device that held the root: $(grep 'does not hold it' "$RUN/ca.out" | cut -c1-260)"
+  others=$(grep -c "does not hold it" "$RUN/ca.out" || true)
+  [ "$(root issuing) $(root superseded)" = "$new $old" ] || fail "after ca_activate the roots are: $(head -c 400 "$RUN/ca.out")"
+  ok "issuance moves to the new root: refused first, then forced past the fifteen minutes a planned one waits and $others device(s) of earlier scenarios that are switched off, and past neither of these two"
+  serves t1 "$old" || fail "the gateway changed certificate before it was restarted: $(head -c 200 "$RUN/verify.body")"
+  ! ca "ca_retire(\"$old\")" || fail "ca_retire retired the old root while the gateway still serves its certificate"
+  ok "the gateway serves the certificate it had, and the old root cannot be retired while it does"
+
+  # 4 and 5. Restart the gateway, and check what it serves against the new
+  # root alone.
+  restart_gateway
+  deadline=$((SECONDS + 60))
+  until serves t1 "$new"; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "a minute after it restarted the gateway's certificate does not verify under the new root: $(head -c 200 "$RUN/verify.body")"
+    sleep 1
+  done
+  ! serves t1 "$old" || fail "the gateway's certificate still verifies under the old root alone"
+  serves t2 "$new" || fail "the device that was restarted cannot verify the gateway's certificate: $(head -c 200 "$RUN/verify.body")"
+  ok "restarted, the gateway serves a certificate that verifies under the new root alone, to both devices"
+
+  # A change to each device's configuration now reaches it through that
+  # certificate. Each had a poll open through the gateway as it stopped, and
+  # asks again when that poll reaches the client's own limit of 90 seconds.
+  both_share 8082 8083 150
+  ok "a port each device shares now is in the configuration it is given through that certificate, ${took}s later"
+  reaches "and answers the other" t2 "$b" t1 "$a" 8082
+  reaches "as do the paths they had" t1 "$a" t2 "$b" 8080
+
+  # 7 and 8. Retire the old root.
+  ca "ca_retire(\"$old\")" || fail "ca_retire failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  told "$new" retired t1 t2
+  [ "$(root issuing) $(root retired)" = "$new $old" ] || fail "after ca_retire the roots are: $(head -c 400 "$RUN/ca.out")"
+  ok "the old root is retired: ${took}s later each device keeps the new one alone, and ca_status has each as having dropped the old"
+  both_share 8084 8085 30
+  reaches "a port each shares after the retirement is in its configuration ${took}s later, and answers the other" t1 "$a" t2 "$b" 8085
+  kill -0 "$pid" 2> /dev/null || fail "the first device's daemon stopped"
+  [ "$(cat "$RUN/pids/dev-t1")" = "$pid" ] || fail "the first device's daemon was started again"
+  ok "the first device's daemon ran throughout"
+
+  # The restarted device once more, and a device that is new.
+  stops t2
+  resume t2
+  holds t2 "$b"
+  listen t2 "$b" 8080
+  [ "$(trusts t2)" = "$new" ] || fail "restarted again, t2 keeps $(trusts t2)"
+  reaches "restarted again, the other device comes back on the new root alone" t1 "$a" t2 "$b" 8080
+  device t3 "$net" "$cy"
+  c=$(address t3 "$net")
+  [ "$(trusts t3)" = "$new" ] || fail "a device enrolled after the retirement keeps $(trusts t3)"
+  share t2 "$net" 8080 t3 > /dev/null
+  reaches "a device enrolled after the retirement joins, keeps the new root alone, and reaches its peer" t3 "$c" t2 "$b" 8080
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -922,7 +1631,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m g h i j"
+ORDER="f a b c d e m g h i j p q r s t"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=

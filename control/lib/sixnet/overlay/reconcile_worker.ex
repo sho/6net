@@ -15,11 +15,12 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   Every minute because master §4 measures a revocation in seconds: a minute is
   the longest a lost render may leave a filter standing.
 
-  Enqueueing is free of duplicates — `RenderWorker`'s unique key coalesces a
-  node already queued — so a pass that finds the same node twice in a row
-  queues one job, and a node the outbox already queued costs this nothing. The
-  whole batch goes in one `Oban.insert_all/2`; see
-  `Sixnet.Overlay.RenderWorker.enqueue/1` for why that is safe here.
+  Enqueueing is free of duplicates — a pass runs outside any transaction, so
+  `Sixnet.Overlay.RenderWorker.enqueue/1` joins a render already waiting for
+  the node — so a pass that finds the same node twice in a row queues one job,
+  and a node the outbox already queued costs this nothing. The one waiting
+  job it does not join is one a running render has already cancelled, which
+  would never run. The rest of the batch goes in one `Oban.insert_all/2`.
 
   One question the ledgers cannot answer is asked beside it: whether a
   computer's own node still has the World its computer's state calls for
@@ -119,33 +120,39 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   #
   # COUPLING: `oban_jobs_overlay_node_id_idx` is a PARTIAL expression index on
   # `((args->>'node_id'), id DESC)` whose predicate is
-  # `worker = 'Sixnet.Overlay.RenderWorker'`. Three things below are what
-  # let Postgres read it, and none of them is decoration:
+  # `worker = 'Sixnet.Overlay.RenderWorker'` (migration 20261229000110). Three
+  # things below are what let Postgres read it, and none of them is
+  # decoration:
   #
   #   * the `job.worker ==` clause — a partial index is only read when the
   #     query provably implies its predicate, and without this clause this
   #     becomes a sequential scan of every job the installation has ever run,
-  #     once a minute. The worker name is a bound PARAMETER here, not a
-  #     literal, so the implication is proved on a CUSTOM plan, where the
-  #     parameter's value is known at planning time. Postgres only replaces a
-  #     custom plan with a generic one when the generic one is not more
-  #     expensive, and a generic plan here loses the index and with it the
-  #     whole point — so it stays custom. Spell the worker as a literal in a
-  #     `fragment/1` if that ever stops being true;
+  #     once a minute. The worker's name is a LITERAL here and not a bound
+  #     parameter, so the implication is proved on a generic plan as well as
+  #     on a custom one, and does not rest on which of the two Postgres
+  #     chooses for a prepared statement;
   #   * `distinct` and `order_by` leading on `args->>'node_id'` ASC, which is
-  #     the index's first column, so the groups are walked rather than sorted;
+  #     the index's first column, so the planner may walk the groups rather
+  #     than sort them;
   #   * `id` DESC second, which is the index's second column, so the first row
-  #     of each group is that node's newest job and no sort is needed at all.
+  #     of each group is that node's newest job.
   #
-  # Changing any of the three means reading the migration
-  # (20260829032154_index_oban_jobs_overlay_node_id.exs) first.
+  # What it buys is that the lookup reads the render jobs of the nodes in the
+  # batch and not every job in the table. It does read all of those, newest
+  # and older: for a batch of hundreds of nodes the planner fetches them
+  # through the index and sorts them, 13 ms against 0.3 s without the index
+  # over 55,000 jobs, and 0.3 s against 1.3 s over 550,000.
+  #
+  # Changing any of the three means reading the migration first.
+  # `Sixnet.Overlay.ReconcileWorkerTest` plans this statement as it is sent
+  # and fails if it stops reading the index.
   defp recently_discarded([], _now), do: MapSet.new()
 
   defp recently_discarded(node_ids, now) do
     cutoff = DateTime.add(now, -@discard_ceiling_seconds, :second)
 
     from(job in Oban.Job,
-      where: job.worker == ^inspect(RenderWorker),
+      where: job.worker == "Sixnet.Overlay.RenderWorker",
       where: fragment("?->>'node_id'", job.args) in ^node_ids,
       distinct: [asc: fragment("?->>'node_id'", job.args)],
       order_by: [asc: fragment("?->>'node_id'", job.args), desc: job.id],

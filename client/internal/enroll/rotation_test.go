@@ -115,6 +115,11 @@ func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
 	applied := make(chan error, 16)
 	record := records(store)
 	configs := config.New(base, node, store, hop)
+	// Rendered before the node asks for anything. A gateway starts with a
+	// document of its own, and a node whose first poll got in ahead of this
+	// one would take that on and never be handed this: every revision the
+	// test goes on to name would then be one the node passed over.
+	first := gateway.Render(old)
 	go func() {
 		_ = configs.Run(ctx, func(document *config.Document) error {
 			err := record(document)
@@ -132,7 +137,6 @@ func TestADocumentWithoutReadableRootsCostsARestartNothing(t *testing.T) {
 			return nil
 		}
 	}
-	first := gateway.Render(old)
 	if err := next(); err != nil {
 		t.Fatalf("applying the first document: %v", err)
 	}
