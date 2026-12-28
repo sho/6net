@@ -32,6 +32,12 @@ defmodule Sixnet.Overlay.OwnerReach do
   original stream, through the idempotent core of
   `Sixnet.Overlay.ReachGrants.grant_same_owner/4`.
 
+  Each end's place there must be the machine's own. One that is there by a
+  link (`NodeGrant.link_id`) is given no path there and takes no service there
+  (docs/policy.md, "Links between organisations"), so it is neither end of a
+  path derived here, even beside its owner's own machines in that
+  organization.
+
   ## Locks
 
   Both functions read across two ledgers — the grants of the person's other
@@ -154,6 +160,8 @@ defmodule Sixnet.Overlay.OwnerReach do
       where: host_grant.organization_id == ^service.organization_id,
       where: grantee_grant.organization_id == ^service.organization_id,
       where: host_grant.status == :active and grantee_grant.status == :active,
+      # Neither place a link's: see the moduledoc.
+      where: is_nil(host_grant.link_id) and is_nil(grantee_grant.link_id),
       # Insertion order, the id breaking a tie, so a failure partway through
       # is reproducible rather than a property of the scan.
       order_by: [asc: grantee.inserted_at, asc: grantee.id],
@@ -162,9 +170,10 @@ defmodule Sixnet.Overlay.OwnerReach do
   end
 
   # The grant's node, when it is a person's active node and the grant (read
-  # fresh, not from the caller's struct) is still active. `nil` otherwise.
+  # fresh, not from the caller's struct) is still active and the node's own.
+  # `nil` otherwise.
   defp person_node_with_active_grant(grant_id) do
-    with %NodeGrant{status: :active, organization_id: org_id} = grant <-
+    with %NodeGrant{status: :active, link_id: nil, organization_id: org_id} = grant <-
            Repo.get(NodeGrant, grant_id),
          %Node{status: :active, user_id: owner_id} = node when is_binary(owner_id) <-
            Node |> Repo.get!(grant.node_id) |> NodeClaims.seen_in(org_id) do
@@ -194,6 +203,7 @@ defmodule Sixnet.Overlay.OwnerReach do
         where: ^Kinds.where_for_owners_devices(kinds()),
         where: host_claim.user_id == ^owner_id and host.id != ^node_id,
         where: host.status == :active and host_grant.status == :active,
+        where: is_nil(host_grant.link_id),
         order_by: [asc: host.inserted_at, asc: host.id, asc: service.port, asc: service.id]
       )
     )

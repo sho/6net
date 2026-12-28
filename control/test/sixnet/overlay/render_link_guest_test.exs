@@ -2,12 +2,13 @@ defmodule Sixnet.Overlay.RenderLinkGuestTest do
   @moduledoc """
   `Sixnet.Overlay.Render`, "A device that is there by a link takes no
   service": a service of an organization on a node whose place in that
-  organization is a link's renders nowhere, whatever rows stand.
+  organization is a link's renders nowhere, and nor does a path that node
+  holds there, whatever rows stand.
 
-  From structs, as `Sixnet.Overlay.RenderTest` is, so each of the four places
-  the rule is asked is reached with rows no writer makes any more. Every test
-  renders the same rows twice, with the host's place its own and with it a
-  link's, so that what is taken away is the link's doing and nothing else's.
+  From structs, as `Sixnet.Overlay.RenderTest` is, so each place the rule is
+  asked is reached with rows no writer makes any more. Every test renders the
+  same rows twice, with the host's place its own and with it a link's, so
+  that what is taken away is the link's doing and nothing else's.
   """
 
   use ExUnit.Case, async: true
@@ -153,14 +154,17 @@ defmodule Sixnet.Overlay.RenderLinkGuestTest do
                &{&1["src"], &1["dst"]}
              )
 
-    # A link's place: nothing is admitted to it by a path. What it holds
-    # itself, to the consumer's gateway, is not a service on it and stays.
-    assert filters(by_link, by_link.host) == [rule(@host_at, @gateway_at, [443])]
-    assert filters(by_link, by_link.laptop) == [rule(@laptop_at, @gateway_at, [443])]
-    assert filters(by_link, by_link.gateway) == to_the_door
+    assert filters(own, own.gateway) ==
+             Enum.sort_by(
+               [rule(@gateway_at, @host_at, [8080, 8443]) | to_the_door],
+               &{&1["src"], &1["dst"]}
+             )
 
-    assert filters(by_link, by_link.gateway) ==
-             Enum.reject(filters(own, own.gateway), &(&1["dst"] == "#{@host_at}/128"))
+    # A link's place: nothing is admitted to it by a path, and the path it
+    # holds itself, to the consumer's gateway, draws nothing either.
+    assert filters(by_link, by_link.host) == []
+    assert filters(by_link, by_link.laptop) == [rule(@laptop_at, @gateway_at, [443])]
+    assert filters(by_link, by_link.gateway) == [rule(@laptop_at, @gateway_at, [443])]
   end
 
   test "the filter builder that `check` asks draws none either" do
@@ -208,20 +212,65 @@ defmodule Sixnet.Overlay.RenderLinkGuestTest do
     assert config(by_link, by_link.laptop)["egress"] == nil
   end
 
-  test "a node that is there by a link still reaches what it holds a path to" do
-    # The rule is about services on the node, not paths it holds: the
-    # provider's own services on it, in its own organization, and a service of
-    # the consumer's it was given a path to, are drawn as they were.
-    rows = rows(@link)
-    own = service("own-api", rows.laptop, rows.acme, :api, 7070)
+  test "a path a node holds where it is by a link draws no edge, at either end" do
+    # The same rows with a service of the consumer's own on the laptop, and a
+    # path to it that the host holds.
+    with_a_path = fn link_id ->
+      rows = rows(link_id)
+      own = service("own-api", rows.laptop, rows.acme, :api, 7070)
 
-    rows = %{
-      rows
-      | services: [own | rows.services],
-        paths: [path(rows.host, own, %{basis: :explicit, expires_at: @later}) | rows.paths]
-    }
+      %{
+        rows
+        | services: [own | rows.services],
+          paths: [path(rows.host, own, %{basis: :explicit, expires_at: @later}) | rows.paths]
+      }
+    end
 
-    assert rule(@host_at, @laptop_at, [7070]) in filters(rows, rows.host)
-    assert rule(@host_at, @laptop_at, [7070]) in filters(rows, rows.laptop)
+    own = with_a_path.(nil)
+    assert rule(@host_at, @laptop_at, [7070]) in filters(own, own.host)
+    assert rule(@host_at, @laptop_at, [7070]) in filters(own, own.laptop)
+
+    by_link = with_a_path.(@link)
+    from_host = &Enum.filter(&1, fn rule -> rule["src"] == "#{@host_at}/128" end)
+    assert from_host.(filters(by_link, by_link.host)) == []
+    assert from_host.(filters(by_link, by_link.laptop)) == []
+    assert from_host.(filters(by_link, by_link.gateway)) == []
+
+    # Nor in the filters `check` asks.
+    for {rows, drawn} <- [{own, [[443], [7070]]}, {by_link, []}] do
+      filters =
+        Render.filters_for(%{
+          reach_grants: rows.paths,
+          grants: rows.grants,
+          services: rows.services,
+          now: @now
+        })
+
+      assert filters |> from_host.() |> Enum.map(& &1["ports"]) |> Enum.sort() == drawn
+    end
+  end
+
+  test "no service is leasable to a gateway where the gateway is by a link" do
+    # One node is the gateway of its own organization and holds a place in a
+    # second, with a path there to a service of the second's.
+    leasable = fn link_id ->
+      rows = rows(nil)
+      beta = %Network{id: "org-beta", slug: "beta", overlay_prefix: Prefix.for_index(0x10001)}
+      desk = device("desk")
+      api = service("beta-api", desk, beta, :api, 9090)
+
+      rows = %{
+        rows
+        | nodes: [desk | rows.nodes],
+          grants: [place(desk, beta, 1), place(rows.gateway, beta, 2, link_id) | rows.grants],
+          services: [api | rows.services],
+          paths: [path(rows.gateway, api, %{basis: :explicit, expires_at: @later}) | rows.paths]
+      }
+
+      Enum.map(config(rows, rows.gateway)["leasable"], & &1["id"])
+    end
+
+    assert "svc-beta-api" in leasable.(nil)
+    refute "svc-beta-api" in leasable.(@link)
   end
 end

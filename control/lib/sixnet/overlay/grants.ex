@@ -401,6 +401,14 @@ defmodule Sixnet.Overlay.Grants do
   second by `Sixnet.Overlay.Nodes.revoke/3`, and re-deriving is not how
   either comes back — a grant comes back through `ensure/4`'s `reactivated`,
   which derives afresh once the grant is active again.
+
+  Nor does a place that is a link's (`NodeGrant.link_id`). A device that is in
+  an organization by a link is given no path there and takes no service there
+  (docs/policy.md, "Links between organisations"), so it gets no path to the
+  gateway and the gateway none to it, whichever of the callers asks: a place
+  brought back by `ensure/4`, or the gateway's approval, which derives every
+  active grant in the organization. `Sixnet.Overlay.ReachGrants` would refuse
+  such a path; a derivation has other paths to open and must not stop at one.
   """
   @spec derive_platform_defaults(term(), NodeGrant.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
@@ -408,6 +416,11 @@ defmodule Sixnet.Overlay.Grants do
 
   def derive_platform_defaults(_actor, %NodeGrant{status: status}, _opts) when status != :active,
     do: {:ok, []}
+
+  # A place that is a link's: see the doc above.
+  def derive_platform_defaults(_actor, %NodeGrant{link_id: link_id}, _opts)
+      when not is_nil(link_id),
+      do: {:ok, []}
 
   def derive_platform_defaults(actor, %NodeGrant{} = grant, opts) do
     AfterCommit.transact(fn ->

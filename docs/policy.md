@@ -250,7 +250,9 @@ the consumer's policy does not open it.
 A device that is there by a link takes no service in the consumer: none can
 be declared or approved on it there, and allowing a refused connection to it
 opens nothing. A service would be reached by paths of the consumer's own
-making, which the provider's export does not bound.
+making, which the provider's export does not bound. Nor is it given a path to
+anything in the consumer, the consumer's gateway included: none is opened for
+it, and allowing a connection it was refused opens nothing.
 
 Either organisation may revoke the link, with `6net link revoke`, and the
 provider may change or remove its export. Either ends the access. A device

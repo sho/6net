@@ -165,11 +165,17 @@ defmodule Sixnet.Overlay.Render do
       listen for it (`own_services/3`);
     * selected as the organization's relay, it is no node's `egress`.
 
-  `Sixnet.Overlay.Services` and `Sixnet.Overlay.Refusals` refuse to write
-  such a service. This is the same rule asked of the rows in hand, for one
-  written before those doors refused it or by a writer that goes round them:
-  the row stays as it is and renders nothing, so a link that is revoked and
-  made again, or an export that changes, brings nothing of it back.
+  And the link goes one way: the provider's devices are given nothing in the
+  consumer. So a path that such a node holds there draws no edge either
+  (`edge/4`), to the organization's gateway or to anything else, and no
+  service is leasable to it (`leasable?/4`).
+
+  `Sixnet.Overlay.Services`, `Sixnet.Overlay.Refusals` and
+  `Sixnet.Overlay.ReachGrants` refuse to write such a service or such a
+  path. This is the same rule asked of the rows in hand, for one written
+  before those doors refused it or by a writer that goes round them: the row
+  stays as it is and renders nothing, so a link that is revoked and made
+  again, or an export that changes, brings nothing of it back.
   `Sixnet.Release.link_guest_services_report/0` lists the rows.
 
   What the policy and the export allow is untouched: that is a compiled edge,
@@ -1030,10 +1036,11 @@ defmodule Sixnet.Overlay.Render do
     src = fetch_grant!(grants_by_place, reach.grantee_node_id, service.organization_id)
     dst = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
 
-    # `not by_link?(dst)`: see the moduledoc, "A device that is there by a
+    # Neither end by a link: see the moduledoc, "A device that is there by a
     # link takes no service".
     if service.status == :approved and src.status == :active and dst.status == :active and
-         not by_link?(dst) and permitted_source?(service, reach, gateways) do
+         not by_link?(dst) and not by_link?(src) and
+         permitted_source?(service, reach, gateways) do
       [{"#{address(src)}/128", "#{address(dst)}/128", service.port}]
     else
       []
@@ -1150,16 +1157,17 @@ defmodule Sixnet.Overlay.Render do
   # (`Sixnet.Overlay.Nodes.revoke/3`), so the fourth condition can only
   # disagree with the other three where something has gone wrong; a lease is
   # what this list authorises, and it is the list to be paranoid on. For the
-  # same reason the host's place must be its own and not a link's, which is
+  # same reason each end's place must be its own and not a link's, which is
   # `edge/4`'s too (the moduledoc, "A device that is there by a link takes no
   # service").
   defp leasable?(%NodeService{} = service, node_id, grants_by_place, nodes_by_id) do
     host = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
+    holder = fetch_grant!(grants_by_place, node_id, service.organization_id)
 
     service.status == :approved and
       fetch_node!(nodes_by_id, service.node_id).status == :active and
       host.status == :active and not by_link?(host) and
-      fetch_grant!(grants_by_place, node_id, service.organization_id).status == :active
+      holder.status == :active and not by_link?(holder)
   end
 
   # One service, as both lists spell it. `address` is the HOST's address in the
