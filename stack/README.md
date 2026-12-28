@@ -379,7 +379,7 @@ registered. The control plane answers the head 600 times a minute and refuses
 it after that. On a Mac a whole `--no-accounts` run, with 26 nodes registered
 by its end, asked 1083 times in its busiest minute and was refused 857 times.
 The harness therefore removes a scenario's devices as the next begins, which
-mends nothing: the same run then asks 405 times in its busiest minute and is
+mends nothing: the same run then asks 183 times in its busiest minute and is
 not refused. The `HEAD` line at the end of a run says how near it came.
 
 **A connection that is open when access to it is withdrawn is not closed
