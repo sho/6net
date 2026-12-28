@@ -47,9 +47,7 @@ func TestThisNodesOwnAddressIsRefused(t *testing.T) {
 	if got := node.dials(); len(got) != 0 {
 		t.Fatalf("the node dialled %v", got)
 	}
-	if said := log.all(); !strings.Contains(said, "refused "+own+": it is this device's own address") {
-		t.Fatalf("the refusal does not say why:\n%s", said)
-	}
+	says(t, log, "refused "+own+": it is this device's own address")
 	// A peer beside it still answers.
 	conn, err := through(t, "tcp", address, "", peer)
 	if err != nil {
@@ -67,9 +65,7 @@ func TestPortZeroIsRefusedBeforeTheNodeIsAsked(t *testing.T) {
 	if got := node.dials(); len(got) != 0 {
 		t.Fatalf("the node was asked for %v", got)
 	}
-	if said := log.all(); !strings.Contains(said, "refused "+target+": port 0 is no port") {
-		t.Fatalf("the refusal does not say why:\n%s", said)
-	}
+	says(t, log, "refused "+target+": port 0 is no port")
 }
 
 // small is a proxy on a loopback port with limits a test can wait out.
@@ -85,6 +81,20 @@ func small(t *testing.T, limit int, handshake time.Duration) (string, *overlay, 
 }
 
 // silent connects and says nothing.
+// says waits for the log to hold what. The proxy writes a line about a client
+// a moment after it has answered or closed it, so a client that has its
+// answer cannot yet read the line.
+func says(t *testing.T, log *lines, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(log.all(), what) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the proxy did not say %q:\n%s", what, log.all())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func silent(t *testing.T, address string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", address)
@@ -116,9 +126,7 @@ func TestOnlySoManyClientsAreHeldAtOnce(t *testing.T) {
 	if !closedWithin(silent(t, address), 5*time.Second) {
 		t.Fatal("a connection past the limit was kept")
 	}
-	if said := log.all(); !strings.Contains(said, "closed a new connection: 3 are open already") {
-		t.Fatalf("the proxy did not say that it is full:\n%s", said)
-	}
+	says(t, log, "closed a new connection: 3 are open already")
 
 	// One leaves, and there is room for one.
 	_ = held[0].Close()

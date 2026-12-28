@@ -74,6 +74,18 @@ func (n *carrying) WhoIs(_ context.Context, remote netip.AddrPort, _ netip.Addr)
 	return tsnode.Peer{Name: "a peer", Addresses: []netip.Addr{remote.Addr()}}, nil
 }
 
+func (n *carrying) dials() []netip.AddrPort {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]netip.AddrPort(nil), n.dialled...)
+}
+
+func (n *carrying) whoWasAsked() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.asked
+}
+
 func (n *carrying) bound() []netip.AddrPort {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -147,8 +159,8 @@ func TestTheProxyIsStartedAndLeavesThroughTheNodesDialPeer(t *testing.T) {
 	if got := viaProxy(t, m.proxy.Port(), target); got != "a peer at [fd06:6e7:0:1::9]:8080\n" {
 		t.Fatalf("through the proxy: %q", got)
 	}
-	if node.dialled[0] != target {
-		t.Fatalf("the node dialled %v", node.dialled)
+	if dialled := node.dials(); len(dialled) != 1 || dialled[0] != target {
+		t.Fatalf("the node dialled %v", dialled)
 	}
 
 	port := m.proxy.Port()
@@ -219,8 +231,8 @@ func TestSharedPortsAreCarriedOnlyWithForwardShares(t *testing.T) {
 		t.Fatalf("through the share: %q, %v", said, err)
 	}
 	// The head was asked who the peer is before it was let in.
-	if node.asked != 1 {
-		t.Fatalf("the node was asked who the peer is %d times, want once", node.asked)
+	if asked := node.whoWasAsked(); asked != 1 {
+		t.Fatalf("the node was asked who the peer is %d times, want once", asked)
 	}
 
 	with.stop()
