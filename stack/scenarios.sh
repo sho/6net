@@ -564,9 +564,9 @@ holds() {
 # itself and not the probe, so that what carries a program's traffic is the
 # client and nothing of the harness's.
 
-# serves NAME [ARGUMENTS...]: starts `6net serve --userspace` with them, on
+# daemon NAME [ARGUMENTS...]: starts `6net serve --userspace` with them, on
 # the device's state directory.
-serves() {
+daemon() {
   local name=$1
   shift
   grep -c 'config rev [0-9]* applied' "$RUN/log/dev-$name.log" > "$RUN/dev/$name.applied" 2>/dev/null || true
@@ -603,7 +603,7 @@ client() {
   "$RUN/bin/6net" join --stage --userspace --origin "$CONTROL" --state-dir "$RUN/dev/$name" \
     --file "$RUN/dev/$name.enrollment" > "$RUN/log/dev-$name.log" 2>&1 ||
     fail "6net join --stage refused the enrolment: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
-  serves "$name" "$@"
+  daemon "$name" "$@"
   up "$name"
 }
 
@@ -1079,7 +1079,7 @@ scenario_k() {
   stops k1
   socket=$RUN/dev/k1.socks
   secret socks-k1 24
-  serves k1 --socks5 "unix:$socket" --socks5-password-file "$RUN/secrets/socks-k1"
+  daemon k1 --socks5 "unix:$socket" --socks5-password-file "$RUN/secrets/socks-k1"
   up k1
   mode=$(stat -c %a "$socket" 2> /dev/null || stat -f %Lp "$socket")
   [ -S "$socket" ] && [ "$mode" = 600 ] || fail "the proxy's socket has mode $mode, not 600"
@@ -1131,7 +1131,7 @@ scenario_l() {
   # The same device without --forward-shares: the share and the path are
   # still there, and nothing on the machine can hear them.
   stops l1
-  serves l1
+  daemon l1
   up l1
   blocked "without --forward-shares the same share reaches nothing" l2 "$b" "$a" "$port"
 }
