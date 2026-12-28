@@ -18,6 +18,7 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.Services
 
   setup do
     stub_head!()
@@ -51,6 +52,31 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
   end
 
   defp a_year, do: DateTime.add(DateTime.utc_now(), 365, :day)
+
+  # What a later release leaves: the service declared again as a kind of that
+  # release's own, and approved.
+  defp a_later_release_declares(%NodeService{} = service, word) do
+    declared = %{
+      "node_id" => service.node_id,
+      "organization_id" => service.organization_id,
+      "kind" => word,
+      "port" => service.port,
+      "destination" => nil,
+      "desk_machine_id" => nil
+    }
+
+    {:ok, _appended, %NodeService{kind: ^word, status: :approved}} =
+      Ledger.append_now_projected(
+        Repo,
+        NodeServiceEvent.ledger_spec(),
+        service.id,
+        Actor.system(:test, network_id: service.organization_id),
+        [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}],
+        organization_id: service.organization_id
+      )
+
+    :ok
+  end
 
   defp member(scope) do
     user = user_fixture()
@@ -488,27 +514,7 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
       {:ok, %{service: service}} =
         Overlay.declare_own_service(ctx.grace, ctx.ryzen.id, %{kind: :api, port: 2222})
 
-      # What a later release leaves: the service declared again as a kind of
-      # that release's own, and approved.
-      declared = %{
-        "node_id" => ctx.ryzen.id,
-        "organization_id" => service.organization_id,
-        "kind" => "printer",
-        "port" => 2222,
-        "destination" => nil,
-        "desk_machine_id" => nil
-      }
-
-      {:ok, _appended, %NodeService{kind: "printer", status: :approved}} =
-        Ledger.append_now_projected(
-          Repo,
-          NodeServiceEvent.ledger_spec(),
-          service.id,
-          Actor.system(:test, network_id: service.organization_id),
-          [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}],
-          organization_id: service.organization_id
-        )
-
+      a_later_release_declares(service, "printer")
       paths = Repo.aggregate(ReachGrant, :count)
       choice = %{reach: :this_machine, kind: :api, expires_at: a_year()}
 
@@ -518,23 +524,81 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
       assert {:error, :not_for_gateway} =
                Overlay.allow_refusal(ctx.grace, from_the_gateway.id, choice)
 
-      # Nor is the person's own other machine. That Allow derives the owner's
-      # paths, finds none to derive for such a kind, and writes nothing.
+      # Nor is the person's own other machine, nor a server: nobody reaches
+      # such a kind, so no Allow opens its port and nothing is written.
       from_the_mac = reach_refusal_fixture(ctx.ryzen, ctx.mac_grant, ctx.ryzen_grant, port: 2222)
 
-      assert {:ok, %{service: %NodeService{kind: "printer"}}} =
-               Overlay.allow_refusal(ctx.grace, from_the_mac.id, %{
-                 reach: :all_my_machines,
-                 kind: :api
-               })
+      from_a_server =
+        reach_refusal_fixture(ctx.ryzen, ctx.server_grant, ctx.ryzen_grant, port: 2222)
+
+      for {refusal, choice} <- [
+            {from_the_mac, %{reach: :all_my_machines, kind: :api}},
+            {from_the_mac, %{reach: :all_my_machines, kind: :ssh}},
+            {from_a_server, choice}
+          ] do
+        assert {:error, :not_allowable} = Overlay.allow_refusal(ctx.grace, refusal.id, choice)
+      end
 
       assert Repo.aggregate(ReachGrant, :count) == paths
-      assert %NodeService{kind: "printer"} = Repo.get!(NodeService, service.id)
+      assert %NodeService{kind: "printer", status: :approved} = Repo.get!(NodeService, service.id)
 
       for from <- [ctx.gateway.node, ctx.mac] do
         assert {:denied, _} =
                  Inspection.check(network_of(ctx.grace), from.id, ctx.ryzen.id, 2222)
       end
+    end
+
+    # The paths an approval derived stand as rows when a later release turns
+    # the service into a kind of its own. They render nowhere and `check`
+    # refuses them, so the list and the page must not say the port is open.
+    test "as the source, and the owner's other machine: a path that stands to a kind this " <>
+           "release has no row for is not an open one",
+         ctx do
+      {:ok, %{service: service}} =
+        Overlay.declare_own_service(ctx.grace, ctx.ryzen.id, %{kind: :api, port: 2222})
+
+      from_the_gateway =
+        reach_refusal_fixture(ctx.ryzen, ctx.gateway.grant, ctx.ryzen_grant, port: 2222)
+
+      from_the_mac = reach_refusal_fixture(ctx.ryzen, ctx.mac_grant, ctx.ryzen_grant, port: 2222)
+      refused = [from_the_gateway.id, from_the_mac.id]
+
+      listed = fn ->
+        {:ok, edges} = Overlay.refused_edges(ctx.grace)
+        for %{id: id} = edge <- edges, id in refused, do: edge
+      end
+
+      # An api: each has its path, so neither edge is listed, and each page
+      # says it is open.
+      assert listed.() == []
+
+      for id <- refused do
+        assert {:ok, %{open: %{until: nil}, service: %NodeService{kind: :api}}} =
+                 Overlay.refusal_page(ctx.grace, id)
+      end
+
+      a_later_release_declares(service, "printer")
+
+      assert [%{can_allow: false}, %{can_allow: false}] = listed.()
+      assert Enum.sort(for(%{id: id} <- listed.(), do: id)) == Enum.sort(refused)
+
+      for id <- refused do
+        assert {:ok,
+                %{
+                  open: nil,
+                  kinds: [],
+                  proposed_kind: nil,
+                  edge: %{can_allow: false},
+                  service: %NodeService{kind: "printer"}
+                }} = Overlay.refusal_page(ctx.grace, id)
+      end
+
+      # Withdrawn, the port is a port again and takes what any port takes.
+      {:ok, _removed} =
+        Services.remove(Actor.system(:test), Repo.get!(NodeService, service.id), "withdrawn")
+
+      assert {:ok, %{open: nil, kinds: [], withdrawn: %NodeService{kind: "printer"}}} =
+               Overlay.refusal_page(ctx.grace, from_the_mac.id)
     end
 
     test "as the source, may be allowed into a person's api", ctx do
