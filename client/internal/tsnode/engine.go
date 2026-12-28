@@ -72,6 +72,7 @@ import (
 	"runtime"
 
 	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/sysenv"
 
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
@@ -112,12 +113,34 @@ var ErrNeedsRoot = errors.New("interface mode needs root")
 // may have left behind, exactly as the engine's own start does: the system
 // resolver configuration, and no firewall or policy routing (see the file
 // comment). It is what `cleanup --interface` runs after the daemon stops,
-// from systemd's ExecStopPost and from leave. It needs root, as the
-// configuration it restores is root's.
+// from systemd's ExecStopPost, by hand, and from uninstall, leave and
+// logout, which run that command. It needs root, as the configuration it
+// restores is root's.
+//
+// It makes this process's environment the program's own and leaves it so
+// (sysenv.Fix): it is the whole of a command, and is not for a program that
+// has more to do afterwards in the environment it was started in. The
+// daemon does not come through here. Its start runs cleanUp below in the
+// environment its supervisor gave it, and its stop is the engine closing.
 func CleanUp(logf logger.Logf, p product.ProductConfig) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("tsnode: %w: the system resolver is root's", ErrNeedsRoot)
 	}
+	return restore(logf, p)
+}
+
+// restore is CleanUp for whoever may run it.
+//
+// The cleanup is upstream's, and upstream finds the system's resolver
+// commands (resolvconf, systemctl) through the process's PATH and starts
+// them with the process's whole environment, with no way to hand it
+// another. Root's PATH and environment may be ones root did not choose
+// (`sudo -E`, a sudo with no secure_path), and a resolvconf put first in
+// that PATH would be run as root. So the environment is made this program's
+// own before anything is looked for or started, and before anything else in
+// this process is.
+func restore(logf logger.Logf, p product.ProductConfig) error {
+	sysenv.Fix()
 	if logf == nil {
 		logf = logger.Discard
 	}

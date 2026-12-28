@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/sho/6net/client/internal/sysenv"
 )
 
 // These are what `6net update` asks of the supervisor. An update changes one
@@ -21,16 +23,9 @@ import (
 // environment root did not choose.
 
 // toolDirs are the directories a supervisor's or the system's own command is
-// run from, in the order they are looked in. Each is one only root can put a
-// program in.
-//
-// The last is where NixOS has them, which has no /usr/bin to speak of:
-// /run/current-system is a link the system's activation makes, as root, in
-// /run, which is root's and which nobody else can write in, and it leads
-// into /nix/store, which is mounted read-only and written only by the Nix
-// daemon. On any other system there is no such path, and only root could
-// make one.
-var toolDirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin"}
+// run from, in the order they are looked in: sysenv.Dirs, which says why
+// each is one only root can put a program in.
+var toolDirs = sysenv.Dirs
 
 // findTool is the absolute path of a supervisor's or a package manager's
 // command: the first of the system's own directories that holds it. A name
@@ -60,15 +55,8 @@ func tool(name string) string {
 }
 
 // toolEnv is the environment every such command is run with: this program's
-// own, and nothing of the one it was started in. systemctl and busctl take
-// the bus they talk to from DBUS_SYSTEM_BUS_ADDRESS and a good deal else from
-// SYSTEMD_* variables, so an environment somebody else arranged could have
-// them ask another manager than the machine's, as surely as a PATH could
-// have another program answer. The locale is fixed too: what they print is
-// compared with what was recorded from them in that one.
-func toolEnv() []string {
-	return []string{"PATH=" + strings.Join(toolDirs, ":"), "LC_ALL=C"}
-}
+// own, and nothing of the one it was started in (sysenv.Env).
+func toolEnv() []string { return sysenv.Env() }
 
 // Tool is tool, for the updater's own questions of a package manager.
 func Tool(name string) string { return tool(name) }

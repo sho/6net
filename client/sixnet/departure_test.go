@@ -122,7 +122,7 @@ func TestADepartureLeavesOnlyWhatItFirstLookedAt(t *testing.T) {
 		d := Client{Dir: m.dir}.Depart()
 		defer d.Close()
 		device(t, m, m.dir, "device-other")
-		untouched(t, m, d.Leave(t.Context()), "it was none that could be read, and is now device-other")
+		untouched(t, m, d.Leave(t.Context()), "was not there when this command began, and is there now", "Run leave again")
 		holds(t, m.dir, "device-other")
 	})
 
