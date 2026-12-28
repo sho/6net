@@ -758,13 +758,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
           address: "fd06:1::1"
         })
 
-        ada
-        |> Ecto.Changeset.change(
-          enrolment_hold_from: DateTime.add(now, -120),
-          enrolment_hold_until: DateTime.add(now, 480),
-          enrolment_hold_assessed_at: nil
-        )
-        |> Repo.update!()
+        hold!(ada, DateTime.add(now, -120), DateTime.add(now, 480))
 
         at = DateTime.add(now, @period)
         expiry = if unquote(given), do: DateTime.to_iso8601(at)
@@ -780,7 +774,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
         end)
 
         assert Events.poll(wait: 0) == :ok
-        assert Repo.reload!(ada).enrolment_hold_assessed_at
+        assert [%{assessed_at: %DateTime{}}] = holds(ada)
 
         device = Repo.get!(Device, id)
         assert device.enrollment_id == ControlStub.claim_of(id)

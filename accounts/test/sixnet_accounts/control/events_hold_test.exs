@@ -23,14 +23,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     # (events_claims_test.exs), so what these tests see is the page.
     now = DateTime.utc_now()
 
-    ada =
-      ada
-      |> Ecto.Changeset.change(
-        enrolment_hold_from: DateTime.add(now, -3_600),
-        enrolment_hold_until: DateTime.add(now, 3_600),
-        enrolment_hold_assessed_at: now
-      )
-      |> Repo.update!()
+    ada = hold!(ada, DateTime.add(now, -3_600), DateTime.add(now, 3_600), assessed_at: now)
 
     %{ada: ada, personal: Repo.reload!(personal), now: now}
   end
@@ -227,9 +220,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
       personal: personal,
       now: now
     } do
-      ada
-      |> Ecto.Changeset.change(enrolment_hold_from: nil, enrolment_hold_until: nil)
-      |> Repo.update!()
+      unhold!(ada)
 
       removed_at = DateTime.add(now, -1_800)
       was_hers = device!(ada, name: "old.ada", removed_at: removed_at)
@@ -360,9 +351,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     personal: personal,
     now: now
   } do
-    ada
-    |> Ecto.Changeset.change(enrolment_hold_from: nil, enrolment_hold_until: nil)
-    |> Repo.update!()
+    unhold!(ada)
 
     laptop = node_id_at(DateTime.add(now, -60))
     control(personal, [ControlStub.node(laptop, ada.id, "fd06::1")])
@@ -428,9 +417,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
       |> DateTime.truncate(:millisecond)
       |> DateTime.add(999, :microsecond)
 
-    ada
-    |> Ecto.Changeset.change(enrolment_hold_from: from, enrolment_hold_until: until)
-    |> Repo.update!()
+    ada |> unhold!() |> hold!(from, until, assessed_at: now)
 
     same_ms = node_id_at(from)
     early = node_id_at(DateTime.add(from, -3))
@@ -453,10 +440,7 @@ defmodule SixnetAccounts.Control.EventsHoldTest do
     personal: personal,
     now: now
   } do
-    ada =
-      ada
-      |> Ecto.Changeset.change(enrolment_hold_from: nil, enrolment_hold_until: nil)
-      |> Repo.update!()
+    ada = unhold!(ada)
 
     # The key was asked for half a minute ago; a device joined with it twenty
     # seconds ago and has not bound the token, whose event is still on its

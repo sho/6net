@@ -6,6 +6,7 @@ defmodule SixnetAccounts.Fixtures do
 
   alias SixnetAccounts.Accounts
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.EnrolmentHold
   alias SixnetAccounts.Cli.DeviceAuth
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Commands
@@ -143,6 +144,34 @@ defmodule SixnetAccounts.Fixtures do
     )
 
     %{device | sign_in_expiry_send: send}
+  end
+
+  @doc """
+  A window in which the account's enrolling is held, beside any it has:
+  what ending a CLI token with a key out writes.
+  """
+  def hold!(%Account{id: id} = account, from, until, fields \\ []) do
+    Repo.insert!(
+      struct!(%EnrolmentHold{account_id: id, held_from: from, held_until: until}, fields)
+    )
+
+    account
+  end
+
+  @doc "The account's holds, the earliest first."
+  def holds(%Account{id: id}) do
+    Repo.all(
+      from(h in EnrolmentHold,
+        where: h.account_id == ^id,
+        order_by: [h.held_from, h.inserted_at, h.id]
+      )
+    )
+  end
+
+  @doc "Takes every hold off the account."
+  def unhold!(%Account{id: id} = account) do
+    Repo.delete_all(from(h in EnrolmentHold, where: h.account_id == ^id))
+    account
   end
 
   def share!(org, account, fields \\ []) do

@@ -63,8 +63,9 @@ defmodule SixnetAccounts.Control.Client do
 
   defp admit(false), do: State.admit()
 
+  # A report reads. It does not make the state row or record the tenant.
   defp admit(true) do
-    with {:error, reason} <- State.check_tenant(), do: {:error, {:paused, reason}}
+    with {:error, reason} <- State.compare_tenant(), do: {:error, {:paused, reason}}
   end
 
   @doc """

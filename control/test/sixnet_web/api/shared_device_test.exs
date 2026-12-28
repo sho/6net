@@ -293,10 +293,12 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert when_one == claimed_at(one, laptop)
 
       # The node's id says when it first registered, and only the tenant that
-      # enrolled it then may read its own time as that.
+      # enrolled it then may read its own time as that. The id and the claim
+      # each read the clock for themselves, so the two can be a moment apart
+      # in either order.
       {:ok, <<ms::48, _rest::bits>>} = Ecto.UUID.dump(laptop.id)
       first = DateTime.from_unix!(ms, :millisecond)
-      assert DateTime.diff(when_one, first, :millisecond) in 0..5_000
+      assert DateTime.diff(when_one, first, :millisecond) in -1_000..5_000
 
       Process.sleep(5)
       attach!(ctx)
@@ -594,6 +596,222 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       request = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
       gateway = Repo.get!(Node, ctx.gateway)
       assert {:error, :refused} = Overlay.attach_node(gateway, request)
+    end
+  end
+
+  describe "a device asks what an enrolment is for" do
+    defp describe_it(laptop, material),
+      do:
+        as_device(
+          laptop,
+          :post,
+          "/overlay/enroll/describe",
+          Map.take(material, ~w(enrollment_id nonce))
+        )
+
+    test "and is told the network, in the control plane's words, and uses nothing", ctx do
+      material = mint!(ctx.two)
+      network = Repo.get!(Network, hd(ctx.two.networks))
+      claims = Repo.aggregate(NodeClaim, :count)
+      events = events(ctx.laptop)
+      recorded = Repo.aggregate(EnrollmentEvent, :count)
+      _ = head_calls()
+
+      # Her own network first, then the other she belongs to, by name.
+      [home, other] = for id <- ctx.two.networks, do: Repo.get!(Network, id)
+
+      answer = %{
+        "enrollment_id" => material["enrollment_id"],
+        "network_id" => network.id,
+        "network_name" => network.name,
+        "network_slug" => network.slug,
+        "person" => true,
+        "networks" => [
+          %{"id" => home.id, "name" => home.name, "slug" => home.slug},
+          %{"id" => other.id, "name" => other.name, "slug" => other.slug}
+        ]
+      }
+
+      # Tests log from `warning` up, and this is written at `info`.
+      Logger.put_module_level(Sixnet.Overlay.EnrollmentFlow, :info)
+      on_exit(fn -> Logger.delete_module_level(Sixnet.Overlay.EnrollmentFlow) end)
+
+      log =
+        capture_log([level: :info], fn ->
+          assert {200, ^answer} = describe_it(ctx.laptop, material)
+          assert {200, ^answer} = describe_it(ctx.laptop, material)
+        end)
+
+      Logger.delete_module_level(Sixnet.Overlay.EnrollmentFlow)
+
+      # Each answer is on record, with who asked, and nothing secret.
+      assert log =~ "overlay describe answered"
+      assert log =~ material["enrollment_id"]
+      assert log =~ ctx.laptop.id
+      refute log =~ material["nonce"]
+      run_jobs()
+
+      # Nothing came of asking, twice.
+      assert Repo.aggregate(NodeClaim, :count) == claims
+      assert events(ctx.laptop) == events
+      assert Repo.aggregate(EnrollmentEvent, :count) == recorded
+      assert head_calls() == []
+      assert live_claims(ctx.laptop) == [ctx.one.id]
+      assert addresses(ctx.two, ctx.laptop) == []
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
+
+      # And the enrolment is as good as it was.
+      assert {200, %{"network_id" => joined}} = attach(ctx.laptop, material)
+      assert joined == network.id
+    end
+
+    # What it is told is what presenting the enrolment then does: an address
+    # in each network named, and in no other.
+    test "and is told every network the enrolment would put it in", ctx do
+      material = mint!(ctx.two)
+      assert {200, %{"networks" => named, "person" => true}} = describe_it(ctx.laptop, material)
+
+      assert {200, _attached} = attach(ctx.laptop, material)
+      run_jobs()
+
+      granted =
+        for network <- ctx.two.networks,
+            %{"nodes" => nodes} =
+              call!(ctx.two.credential, :get, "/networks/#{network}/nodes", 200),
+            Enum.any?(nodes, &(&1["node_id"] == ctx.laptop.id and is_binary(&1["address"]))),
+            do: network
+
+      assert length(granted) == 2
+      assert Enum.sort(Enum.map(named, & &1["id"])) == Enum.sort(granted)
+      assert hd(named)["id"] == hd(ctx.two.networks)
+
+      # Nothing of the tenant it is in already, nor the platform's own.
+      refute Enum.any?(named, &(&1["id"] in ctx.one.networks))
+      refute Enum.any?(named, &(&1["id"] == Network.platform_id()))
+    end
+
+    # One she joins later reaches the device too, which is why the answer
+    # says the enrolment is a person's.
+    test "and a network its person joins before it is presented is named as well", ctx do
+      material = mint!(ctx.two)
+      third = network!(ctx.two.credential)
+      call!(ctx.two.credential, :put, "/networks/#{third}/members/#{ctx.two.person}", 200)
+
+      assert {200, %{"networks" => named}} = describe_it(ctx.laptop, material)
+      assert third in Enum.map(named, & &1["id"])
+      assert length(named) == 3
+    end
+
+    test "and is told nothing without the nonce, or about no enrolment", ctx do
+      material = mint!(ctx.two)
+      wrong = %{material | "nonce" => mint!(ctx.two)["nonce"]}
+      unknown = %{material | "enrollment_id" => UUIDv7.generate()}
+
+      for body <- [wrong, unknown] do
+        capture_log(fn ->
+          assert {403, %{"error" => "refused"} = refusal} = describe_it(ctx.laptop, body)
+          assert map_size(refusal) == 1
+        end)
+      end
+
+      for body <- [%{}, %{"nonce" => "x"}, %{"enrollment_id" => "x", "nonce" => "y"}],
+          do: assert({422, %{"error" => "invalid_request"}} = describe_it(ctx.laptop, body))
+
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
+    end
+
+    test "and not with the nonce alone, or as another device, or once revoked", ctx do
+      material = mint!(ctx.two)
+      other = join_laptop!(ctx.one)
+
+      for credential <- [nil, "wrong", other.credential] do
+        capture_log(fn ->
+          assert {401, _error} = describe_it(%{ctx.laptop | credential: credential}, material)
+        end)
+      end
+
+      revoke!(ctx.one, ctx.laptop)
+
+      capture_log(fn ->
+        assert {status, body} = describe_it(ctx.laptop, material)
+        assert status in [401, 403]
+        refute is_map(body) and Map.has_key?(body, "network_name")
+      end)
+    end
+
+    # An enrolment's string outlives its use. It is not a lasting key to what
+    # its person belongs to: once the attach could not take it, asking about
+    # it is answered as asking about nothing is, and writes nothing.
+    defp refuse_described(laptop, material) do
+      unknown = %{material | "enrollment_id" => UUIDv7.generate()}
+      events = Repo.aggregate(EnrollmentEvent, :count)
+      state = Repo.get!(Enrollment, material["enrollment_id"]).state
+
+      capture_log(fn ->
+        assert {403, refusal} = describe_it(laptop, material)
+        assert {403, ^refusal} = describe_it(laptop, unknown)
+        assert refusal == %{"error" => "refused"}
+      end)
+
+      assert Repo.aggregate(EnrollmentEvent, :count) == events
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == state
+    end
+
+    test "and is told nothing of one another device has used, which is not told on", ctx do
+      material = attach!(ctx)
+      other = join_laptop!(ctx.one)
+
+      # Her person has joined another network since it was used.
+      third = network!(ctx.two.credential)
+      call!(ctx.two.credential, :put, "/networks/#{third}/members/#{ctx.two.person}", 200)
+
+      # Asking is not presenting: the enrolment stands until it is presented.
+      refuse_described(other, material)
+      refute Repo.get!(Enrollment, material["enrollment_id"]).state == :compromised
+
+      capture_log(fn ->
+        assert {403, %{"error" => "compromised"}} = attach(other, material)
+      end)
+    end
+
+    test "nor of one it used itself, or one a device joined with", ctx do
+      refuse_described(ctx.laptop, attach!(ctx))
+
+      registered = mint!(ctx.two)
+      register!(registered)
+      run_jobs()
+      refuse_described(ctx.laptop, registered)
+    end
+
+    test "nor of one that has expired", ctx do
+      material = mint!(ctx.two)
+      assert {200, _described} = describe_it(ctx.laptop, material)
+
+      Repo.update_all(
+        from(e in Enrollment, where: e.id == ^material["enrollment_id"]),
+        set: [preauth_expires_at: DateTime.add(DateTime.utc_now(), -1)]
+      )
+
+      refuse_described(ctx.laptop, material)
+    end
+
+    test "nor of the platform's, or of a computer's machine's", ctx do
+      computer = machine!(ctx.two.credential, hd(ctx.two.networks))
+      Repo.update_all(from(s in Subject, where: s.id == ^computer), set: [computer_id: computer])
+      gateway = Repo.get!(Node, ctx.gateway).machine_id
+
+      for {network, machine} <- [
+            {Network.platform_id(), gateway},
+            {hd(ctx.two.networks), computer}
+          ] do
+        actor = Actor.system(:test, network_id: network)
+        owner = %{machine_id: machine, nonce_hash: Credentials.hash(machine)}
+        {:ok, minted} = Overlay.mint_enrollment(actor, owner)
+        until = DateTime.add(DateTime.utc_now(), 600)
+        {:ok, _issued} = Overlay.issue_enrollment(actor, minted, "pak-#{minted.id}", until)
+
+        refuse_described(ctx.laptop, %{"enrollment_id" => minted.id, "nonce" => machine})
+      end
     end
   end
 
