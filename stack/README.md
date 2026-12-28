@@ -72,14 +72,13 @@ certificate as the only one this one process trusts. It is Erlang's own
 setting. No trust store of the machine is touched, and nothing in `accounts/`
 is changed or configured in a way a deployment could not be.
 
-Two things are not as a person would do them:
+The accounts service is told where it is with `BASE_URL`, so the link in a
+mail and the link `6net login` prints are opened as they were written, and it
+listens on this machine only (`BIND_IP`).
 
-- **The link in the mail is not opened as it stands.** The accounts service
-  writes every link as `https://PHX_HOST` on port 443, whatever port it
-  listens on. The harness takes the token from the link and sends it to
-  `/login/email`, the form the link's page sends it to.
-- **No page's JavaScript runs.** The link's page reads the token from the
-  link with a script, and the harness does that part itself.
+One thing is not as a person would do it: **no page's JavaScript runs.** The
+page a sign-in link opens reads the token from the link with a script and puts
+it in its form. The harness does that one step itself, and sends the form.
 
 ## What it proves
 
@@ -226,13 +225,11 @@ named in `STACK_ACCOUNTS_DATABASE_URL`. Both databases must be empty at the
 start: the accounts service stops talking to a control plane that is not the
 one it began with.
 
-While it runs, the control plane's main listener, the accounts service and the
-relay accept connections on every interface, because that is how each release
-binds. The control plane and the relay are
-behind secrets made for the run. The accounts service is a sign-in page: it
-will mail a link to anyone who asks, and the mail goes nowhere but the run's
-directory. The mail server listens on this machine only. The ports are eleven
-in a row between 20000 and 29000, chosen where nothing is listening.
+While it runs, the control plane's main listener and the relay accept
+connections on every interface, because that is how each release binds. Both
+are behind secrets made for the run. The accounts service and the mail server
+listen on this machine only. The ports are eleven in a row between 20000 and
+29000, chosen where nothing is listening.
 
 ## What it found
 
