@@ -1,0 +1,35 @@
+put_again | {404, %{"error" => "not_found"}}
+naming_an_install | {404, %{"error" => "not_found"}}
+row_then | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+naming_what_is_no_install | {404, %{"error" => "not_found"}}
+naming_another_install | {404, %{"error" => "not_found"}}
+row_after_another_install | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+events_after_another_install | ["declared", "approved"]
+with_the_doors_word | {404, %{"error" => "not_found"}}
+with_the_doors_word_and_install | {404, %{"error" => "not_found"}}
+row_after_the_doors_word | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+approving_at_once | {404, %{"error" => "not_found"}}
+approving_with_a_word_that_is_no_flag | {404, %{"error" => "not_found"}}
+over_it_as_an_api | {404, %{"error" => "not_found"}}
+over_it_as_a_door | {404, %{"error" => "not_found"}}
+over_it_as_a_runner | {404, %{"error" => "not_found"}}
+over_it_as_a_runner_approving | {404, %{"error" => "not_found"}}
+over_it_as_the_sites_service | {404, %{"error" => "not_found"}}
+approved_by_a_call | {404, %{"error" => "not_found"}}
+lease_request | 404
+heartbeat_claims_it | {422, %{"detail" => %{"kind" => "gateway"}, "error" => "kind_refused"}, [gateway: :approved, gateway: :approved]}
+heartbeat_claims_a_runner_beside_it | {422, %{"detail" => %{"kind" => "vmrunner"}, "error" => "kind_refused"}, []}
+withdrawn_as_a_door_by_another_install | {:error, {:kind_mismatch, %{kind: :gateway}}}
+stale_off_another_port | {:error, :not_stale}
+row_after_stale | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+withdrawn_as_a_door | {:error, {:kind_mismatch, %{kind: :gateway}}}
+row_after_the_door_closed | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+withdrawn_by_a_call | {404, %{"error" => "not_found"}}
+approved_once_withdrawn | {404, %{"error" => "not_found"}}
+as_an_api_once_withdrawn | {404, %{"error" => "not_found"}}
+as_an_api_rekinding_once_withdrawn | {404, %{"error" => "not_found"}}
+row_after_rekinding | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+as_a_door_once_withdrawn | {404, %{"error" => "not_found"}}
+as_itself_once_withdrawn | {404, %{"error" => "not_found"}}
+row_at_the_end | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+events_at_the_end | ["declared", "approved"]
