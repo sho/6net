@@ -10,12 +10,12 @@ defmodule SixnetAccounts.Accounts.Account do
   (`SixnetAccounts.Accounts.Closing`). `close_reason` says whether it was
   deleted, and is erased once closed, or disabled, and keeps its address.
 
-  `enrolment_hold_from` and `enrolment_hold_until` are the window in which a
-  CLI token that was ended may still have join material out. The account
-  cannot enrol until it is over, and a device that registered in it is
-  removed (`SixnetAccounts.Cli.Tokens`). `enrolment_hold_assessed_at` is when
-  the devices the account already had were set against that window, and nil
-  while that is still to do (`SixnetAccounts.Control.Events`).
+  `enrolment_hold_from`, `enrolment_hold_until` and
+  `enrolment_hold_assessed_at` are where an account's one enrolment hold
+  used to be kept. Holds are rows of `SixnetAccounts.Accounts.EnrolmentHold`
+  now. Nothing writes these, and the only thing that reads them is the events
+  reader, taking up a hold that the release before this one wrote after its
+  holds were copied (`SixnetAccounts.Control.Events`).
 
   `enrolment_hold_historical_from` and `enrolment_hold_historical_until` are a
   hold that was over before devices were set against holds at all. It is not

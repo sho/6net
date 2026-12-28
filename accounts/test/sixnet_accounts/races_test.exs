@@ -316,13 +316,7 @@ defmodule SixnetAccounts.RacesTest do
     laptop = ControlStub.node_id_at(DateTime.add(now, -20))
     device!(ada, node_id: laptop, enrollment_id: UUIDv7.generate(), registered_at: now)
 
-    ada
-    |> Ecto.Changeset.change(
-      enrolment_hold_from: DateTime.add(now, -120),
-      enrolment_hold_until: DateTime.add(now, 480),
-      enrolment_hold_assessed_at: now
-    )
-    |> Repo.update!()
+    hold!(ada, DateTime.add(now, -120), DateTime.add(now, 480), assessed_at: now)
 
     listed = ControlStub.node(laptop, ada.id, "fd06::1")
 
@@ -378,12 +372,73 @@ defmodule SixnetAccounts.RacesTest do
     reader = Task.async(fn -> SixnetAccounts.Control.Events.poll(wait: 0) end)
 
     # Until the reader is waiting for a lock: the organisation's.
-    waiting = fn ->
-      %{rows: [[count]]} = Repo.query!("SELECT count(*) FROM pg_locks WHERE NOT granted")
-      count > 0
-    end
+    assert Enum.any?(1..200, fn _try -> waiting_here?() or (Process.sleep(25) && false) end)
 
-    assert Enum.any?(1..200, fn _try -> waiting.() or (Process.sleep(25) && false) end)
+    send(worker.pid, :go)
+    assert Task.await(worker, 10_000) == {:ok, 1}
+    assert Task.await(reader, 10_000) == :ok
+
+    assert [%{kind: :remove_device}] =
+             Repo.all(from(c in Command, where: c.kind == :remove_device))
+  end
+
+  # The same, where a hold is set against the devices its account already
+  # has: the claim is written, and removed, before any page is read.
+  test "a hold set against an account's devices takes the organisation before a device's row" do
+    ControlStub.answer_with(fn _call -> :ok end)
+    ada = account!("ada@example.com")
+    personal = request_network!(ada)
+    assert Lanes.deliver(personal.id) == :done
+    now = DateTime.utc_now()
+
+    # The node is hers by an earlier enrolment, and is listed by a later one,
+    # made in a hold her devices have not been set against.
+    laptop = ControlStub.node_id_at(DateTime.add(now, -20))
+    device!(ada, node_id: laptop, enrollment_id: UUIDv7.generate(), registered_at: now)
+    hold!(ada, DateTime.add(now, -120), DateTime.add(now, 480))
+    listed = ControlStub.node(laptop, ada.id, "fd06::1")
+
+    # The feed is silent: what is written is written for the hold.
+    ControlStub.answer_with(fn
+      %{method: "GET", path: "/events", query: query} ->
+        state = SixnetAccounts.Control.State.get()
+        events = if query =~ "&limit=1", do: [state.anchor], else: []
+        {200, %{events: events, cursor: state.cursor}}
+
+      %{method: "GET", path: "/networks/" <> rest} = call ->
+        case String.split(rest, "/") do
+          [_network, "nodes"] -> {200, %{nodes: [listed]}}
+          [_network, "nodes", ^laptop] -> {200, listed}
+          _other -> ControlStub.success(call)
+        end
+
+      call ->
+        ControlStub.success(call)
+    end)
+
+    test = self()
+
+    worker =
+      Task.async(fn ->
+        Repo.transact(fn ->
+          Orgs.lock(personal.id)
+          send(test, :organisation_held)
+          receive do: (:go -> :ok)
+          Repo.query!("SET LOCAL lock_timeout = '3s'")
+
+          {rows, _none} =
+            Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^laptop),
+              set: [updated_at: DateTime.utc_now()]
+            )
+
+          {:ok, rows}
+        end)
+      end)
+
+    assert_receive :organisation_held, 5_000
+    reader = Task.async(fn -> SixnetAccounts.Control.Events.poll(wait: 0) end)
+
+    assert Enum.any?(1..200, fn _try -> waiting_here?() or (Process.sleep(25) && false) end)
 
     send(worker.pid, :go)
     assert Task.await(worker, 10_000) == {:ok, 1}

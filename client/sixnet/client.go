@@ -8,9 +8,9 @@ import (
 	"io"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"time"
 
+	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
@@ -154,32 +154,10 @@ func (c Client) store() *state.Store {
 	return &state.Store{Dir: dir}
 }
 
-// Exclusive ownership covers staging, the entire session and leave. Lock the
-// directory itself so unlinking state never lets another writer slip in.
+// Exclusive ownership covers staging, the entire session and leave
+// (state.Exclusive).
 func (c Client) exclusive(fn func(*state.Store) error) error {
-	store := c.store()
-	if !filepath.IsAbs(store.Dir) || filepath.Clean(store.Dir) == "/" {
-		return errors.New("use an absolute, dedicated state directory")
-	}
-	if err := os.MkdirAll(store.Dir, 0711); err != nil {
-		return err
-	}
-	d, err := os.OpenFile(store.Dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
-		return err
-	}
-	if int(stat.Uid) != os.Geteuid() || stat.Mode&0022 != 0 {
-		return errors.New("state directory must be owned by the running account and writable only by it")
-	}
-	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return errors.New("device state busy, stop the running daemon first")
-	}
-	return fn(store)
+	return state.Exclusive(c.store().Dir, fn)
 }
 
 // Stage saves enrollment for a later Run. A fresh join must never replace a
@@ -197,6 +175,54 @@ func (c Client) Stage(e Enrollment) error {
 		}
 		return store.SaveEnrollment(e)
 	})
+}
+
+// AttachResult is a device given to a second tenant.
+type AttachResult struct {
+	NodeID    string
+	NetworkID string
+	// Daemon reports that the running daemon presented the enrollment, and not
+	// this call.
+	Daemon bool
+}
+
+// Attach gives this device, which is on 6net already, to the tenant an
+// enrollment was minted by. The device keeps its key, its credential and every
+// address it has, and gains one in each network the enrollment grants.
+//
+// Calling it is the consent, and nodeID is what is consented to: the node the
+// caller means to add, as Status reports it. The enrollment is used only while
+// the state directory still holds that node. Nothing else in this package
+// attaches. Stage refuses a device that is joined, and Run only ever presents
+// an enrollment to a device that has no identity yet. An enrollment for a
+// different 6net installation, one that does not name its gateway's
+// certificate and port, or one past its expiry, is refused without being
+// presented.
+//
+// When a daemon holds the state directory the enrollment is left for it in a
+// private file and its answer is waited for, for about a minute. When none
+// does, the node is brought up in userspace for the length of the call. One
+// call at a time works on a state directory. A second is refused while the
+// first is waiting.
+func (c Client) Attach(ctx context.Context, nodeID string, e Enrollment) (AttachResult, error) {
+	return c.attach(ctx, nodeID, e, attach.Default(c.Log))
+}
+
+func (c Client) attach(ctx context.Context, nodeID string, e Enrollment, deps attach.Deps) (AttachResult, error) {
+	// A product that embeds the client may hand over an enrollment with no
+	// origin, as an unattended install does: the node keeps its own.
+	if err := validateEnrollment(e, false); err != nil {
+		return AttachResult{}, err
+	}
+	result, err := attach.Run(ctx, attach.Options{
+		Product:    c.Product,
+		Dir:        c.store().Dir,
+		NodeID:     nodeID,
+		Enrollment: e,
+		Via:        state.ViaEnrollment,
+		Log:        c.Log,
+	}, deps)
+	return AttachResult(result), err
 }
 
 // Run joins or reconnects and blocks until cancellation or fatal refusal.

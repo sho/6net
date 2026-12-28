@@ -1,0 +1,586 @@
+// Package attach gives a device that is on 6net already to a second tenant,
+// without the device leaving anything.
+//
+// A device is one node: one key, one credential, an address in each network
+// that has it. A second tenant's enrolment is therefore not joined with. It is
+// presented over the overlay by the node itself (enroll.Attach), and the
+// process that can do that is whichever one holds the node's session.
+//
+//   - When nothing holds the state directory, this process takes it, brings
+//     the node up on its stored identity for as long as the call takes, and
+//     presents the enrolment itself.
+//   - When a daemon holds it, the enrolment is left for the daemon in a private
+//     file and the daemon's answer is waited for, for a bounded time (Watcher is
+//     the daemon's half).
+//
+// Nothing in this package decides that a device should be attached. Run is
+// reached from a command a person typed and agreed to; the daemon presents
+// only what the owner of its state directory left for it, and joins nothing on
+// its own account.
+package attach
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os/user"
+	"strconv"
+	"time"
+
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/state"
+)
+
+// DefaultWait is how long a running daemon is given to take an enrolment and
+// say what happened. The daemon looks once a second and its one attempt is
+// bounded at thirty, so this covers an attempt that used all of its time.
+const DefaultWait = 60 * time.Second
+
+// MaxWait is the longest a command waits for a daemon, whatever it was asked
+// for. A daemon holds a handoff to it: one that says its command waits longer
+// was not left by a command, and is not presented.
+const MaxWait = 5 * time.Minute
+
+// handoffMargin is how long past a command's own wait its handoff may still
+// be taken: the moment between a wait ending and the handoff being taken back.
+// A daemon that finds it later than that finds nobody waiting.
+const handoffMargin = 5 * time.Second
+
+// Options are one attach.
+type Options struct {
+	Product product.ProductConfig
+	// Dir is the state directory of the node being attached.
+	Dir string
+	// NodeID is the node the caller means to add: the one a person was shown
+	// and agreed to. The enrolment is used only while the state directory
+	// still holds that node.
+	NodeID     string
+	Enrollment state.Enrollment
+	// Via is how the claim is recorded: state.ViaLogin or state.ViaEnrollment.
+	Via string
+	// Confirm is asked once the control plane has said what the enrolment is
+	// for, and before the enrolment is spent. An error ends the attach with
+	// nothing spent, and so does a control plane that cannot say: Confirm is
+	// never asked about an enrolment nothing is known of. Nil asks the control
+	// plane nothing and goes straight on: the caller already knows what it is
+	// adding the node to.
+	Confirm func(Description) error
+	// Wait bounds each wait for a running daemon. Zero is DefaultWait, and
+	// MaxWait is the most.
+	Wait time.Duration
+	// Log is where the session narrates itself. Nil is silence.
+	Log func(format string, args ...any)
+}
+
+// Description is what the control plane says an enrolment is for: everything
+// a person agrees to by adding the machine with it.
+type Description struct {
+	// NetworkID, NetworkName and NetworkSlug are the organisation the
+	// enrolment was made in.
+	NetworkID   string
+	NetworkName string
+	NetworkSlug string
+	// Person reports an enrolment that is a person's. The machine then goes
+	// wherever that person belongs, now and later.
+	Person bool
+	// Networks is every network the machine would be put in now, the
+	// enrolment's own among them.
+	Networks []Network
+}
+
+// Network is one network a description names.
+type Network struct {
+	ID   string
+	Name string
+	Slug string
+}
+
+// Result is a device given to a second tenant.
+type Result struct {
+	NodeID    string
+	NetworkID string
+	// Daemon reports that the running daemon presented the enrolment.
+	Daemon bool
+}
+
+// Deps is the network and the clock, behind func fields.
+type Deps struct {
+	// Session brings the node up on its stored identity and answers its hop to
+	// the gateway. Only the path with no daemon reaches it.
+	Session func(ctx context.Context, env enroll.Env, identity state.Node) (base string, client overlayhttp.Client, closeSession func(), err error)
+	// Now is the clock. Nil is time.Now.
+	Now func() time.Time
+	// Poll is how often the daemon's answer is looked for. Zero is 250ms.
+	Poll time.Duration
+	// Owner reports a state directory that is another account's. Nil is
+	// state.OwnedByAnother.
+	Owner func(dir string) error
+}
+
+// Default is the real network.
+func Default(logf func(string, ...any)) Deps {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	return Deps{
+		Session: func(ctx context.Context, env enroll.Env, identity state.Node) (string, overlayhttp.Client, func(), error) {
+			node, addresses, err := enroll.Join(ctx, env, logf)
+			if err != nil {
+				return "", nil, nil, err
+			}
+			base, client, err := enroll.Mothership(env, identity, node, addresses)
+			if err != nil {
+				node.Close()
+				return "", nil, nil, err
+			}
+			return base, client, func() {
+				client.CloseIdleConnections()
+				node.Close()
+			}, nil
+		},
+	}
+}
+
+func (d Deps) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+// ErrNotTaken reports that no daemon took the enrolment in time and that it
+// was withdrawn. It was not presented, so it is not spent.
+var ErrNotTaken = errors.New("the running 6net daemon did not take the enrolment in time, and it was not spent; if the daemon is older than this command, restart it and try again")
+
+// ErrUnsettled reports that the enrolment went to the daemon and nothing came
+// back that says what happened to it.
+var ErrUnsettled = errors.New("the running 6net daemon took the enrolment and has not said what happened, so the enrolment may have been spent; check `6net status`, and run the same command again with the same enrolment to find out")
+
+var errNotOnNet = errors.New("this machine is not on 6net yet, so there is nothing to add an organisation to; join with the enrolment instead")
+
+// Run gives the node in opts.Dir to the tenant opts.Enrollment was minted by.
+//
+// One Run at a time works on a state directory. It holds the directory's
+// attach lock from before it writes anything until it has its answer, so a
+// second command neither replaces what the first left for the daemon nor takes
+// the answer meant for it. The second is told to wait.
+func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
+	if opts.Via != state.ViaLogin && opts.Via != state.ViaEnrollment {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("an attach must say how the claim is made"))
+	}
+	if opts.Enrollment.Nonce == "" || enroll.Plain(opts.Enrollment.EnrollmentID, opts.Enrollment.Nonce) == "" {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("incomplete enrolment"))
+	}
+	if enroll.Plain(opts.NodeID, opts.Enrollment.Nonce) == "" {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("an attach must name the node it is adding"))
+	}
+	if err := enroll.Unexpired(opts.Enrollment, deps.now()); err != nil {
+		return Result{}, err
+	}
+
+	store := &state.Store{Dir: opts.Dir}
+	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
+	}
+	// Before anything is written: a file this account left in another's
+	// directory is not one a daemon there acts on, and a lock this account
+	// made there is one its owner could not open.
+	owner := deps.Owner
+	if owner == nil {
+		owner = state.OwnedByAnother
+	}
+	if err := owner(opts.Dir); err != nil {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
+	}
+	// The lock is the first thing written, and it is made inside the directory
+	// it checked, so the answer above cannot have changed under it.
+	release, err := store.LockAttach()
+	var other *state.OtherOwnerError
+	switch {
+	case errors.Is(err, state.ErrAttachBusy):
+		return Result{}, exitcodes.Wrap(exitcodes.Temporary, err)
+	case errors.As(err, &other), errors.Is(err, state.ErrLinkedDir):
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
+	case err != nil:
+		return Result{}, err
+	}
+	defer release()
+
+	var result Result
+	err = state.Exclusive(opts.Dir, func(store *state.Store) error {
+		var err error
+		result, err = inline(ctx, store, opts, deps)
+		return err
+	})
+	if !errors.Is(err, state.ErrBusy) {
+		return result, err
+	}
+	return handoff(ctx, store, opts, deps)
+}
+
+// inline is the path with no daemon: this process holds the state directory.
+func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {
+	identity, err := store.LoadNode()
+	if state.IsNotEnrolled(err) {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	// Before the node is brought up for it: none of these needs the network.
+	if identity.NodeID != opts.NodeID {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
+	}
+	if err := enroll.SameInstallation(identity, opts.Enrollment); err != nil {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, err)
+	}
+
+	env, err := enroll.EnvFromNode(identity, enroll.EnrollmentOptions{StateDir: store.Dir})
+	if err != nil {
+		return Result{}, err
+	}
+	if !env.GatewayAddr.IsValid() {
+		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("this machine has no gateway on record to reach 6net through; start it once (`6net serve`) and try again"))
+	}
+	env.Product = opts.Product
+
+	if deps.Session == nil {
+		return Result{}, errors.New("attach: no way to bring the node up")
+	}
+	base, client, closeSession, err := deps.Session(ctx, env, identity)
+	if err != nil {
+		return Result{}, fmt.Errorf("bringing this machine up on 6net to add the organisation: %w", err)
+	}
+	defer closeSession()
+
+	if opts.Confirm != nil {
+		described, err := enroll.Describe(ctx, client, base, identity, opts.Enrollment)
+		switch {
+		case errors.Is(err, enroll.ErrNoDescription):
+			// Nothing to put to a person, so nothing is put to them.
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, err)
+		case err != nil:
+			return Result{}, err
+		}
+		description := Description{
+			NetworkID: described.NetworkID, NetworkName: described.NetworkName, NetworkSlug: described.NetworkSlug,
+			Person: described.Person,
+		}
+		for _, network := range described.Networks {
+			description.Networks = append(description.Networks, Network(network))
+		}
+		if err := opts.Confirm(description); err != nil {
+			return Result{}, err
+		}
+	}
+
+	attached, err := enroll.Spend(ctx, client, base, store, identity, opts.NodeID, opts.Enrollment, opts.Via, deps.now())
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{NodeID: attached.NodeID, NetworkID: attached.NetworkID}, nil
+}
+
+// handoff is the path with a daemon: the enrolment is left for it, and its
+// answer waited for. With a question to ask first, it goes to the daemon
+// twice: once to be described, which spends nothing, and once to be presented.
+func handoff(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {
+	// This command holds the attach lock, so whatever is here was left by one
+	// that stopped: an offer it never left, a handoff nobody is waiting on, an
+	// answer nobody will read. None of it is this command's, and the handoff
+	// was not presented.
+	if err := store.DiscardStaleOffers(); err != nil {
+		return Result{}, err
+	}
+	if orphan, err := store.WithdrawAttach(); err != nil {
+		return Result{}, err
+	} else if orphan && opts.Log != nil {
+		opts.Log("an enrolment a command left for the daemon and did not wait for was withdrawn, unspent")
+	}
+
+	if opts.Confirm != nil {
+		outcome, err := exchange(ctx, store, opts, deps, state.AttachKindDescribe)
+		if err != nil {
+			return Result{}, err
+		}
+		var description Description
+		switch outcome.Result {
+		case state.AttachDescribed:
+			description, err = descriptionOf(outcome, opts.Enrollment.Nonce)
+			if err != nil {
+				return Result{}, err
+			}
+		case state.AttachUndescribed:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrNoDescription)
+		case state.AttachFailed:
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf(
+				"the running 6net daemon could not ask 6net what the enrolment is for (%s); the enrolment was not spent",
+				known(outcome.Reason),
+			))
+		default:
+			return settled(outcome)
+		}
+		if err := opts.Confirm(description); err != nil {
+			return Result{}, err
+		}
+		// The question may have taken a person a while.
+		if err := enroll.Unexpired(opts.Enrollment, deps.now()); err != nil {
+			return Result{}, err
+		}
+	}
+
+	outcome, err := exchange(ctx, store, opts, deps, state.AttachKindPresent)
+	if err != nil {
+		return Result{}, err
+	}
+	return settled(outcome)
+}
+
+// descriptionOf reads a description out of the daemon's answer. The answer is a
+// file, so it is held to what the control plane's own must be: it says whether
+// the enrolment is a person's and names every network, the enrolment's own
+// among them, or it is not a description.
+func descriptionOf(outcome state.AttachOutcome, nonce string) (Description, error) {
+	description := Description{
+		NetworkID:   enroll.Plain(outcome.NetworkID, nonce),
+		NetworkName: enroll.Label(outcome.NetworkName, nonce),
+		NetworkSlug: enroll.Label(outcome.NetworkSlug, nonce),
+		Person:      outcome.Person,
+	}
+	home := false
+	for _, network := range outcome.Networks {
+		id := enroll.Plain(network.ID, nonce)
+		if id == "" {
+			return Description{}, exitcodes.Wrap(exitcodes.Temporary, enroll.ErrDescription)
+		}
+		home = home || id == description.NetworkID
+		description.Networks = append(description.Networks, Network{
+			ID: id, Name: enroll.Label(network.Name, nonce), Slug: enroll.Label(network.Slug, nonce),
+		})
+	}
+	if description.NetworkID == "" || !home || (!description.Person && len(description.Networks) != 1) {
+		return Description{}, exitcodes.Wrap(exitcodes.Temporary, enroll.ErrDescription)
+	}
+	return description, nil
+}
+
+// Owned reports, as an error that says what to do about it, a state directory
+// this account must not write in: one that is another account's, or that a
+// symbolic link stands in for. A caller that is about to write something of
+// its own there, before Run would, asks first.
+func Owned(dir string) error {
+	if err := state.OwnedByAnother(dir); err != nil {
+		return exitcodes.Wrap(exitcodes.Usage, otherAccount(err))
+	}
+	return nil
+}
+
+// otherAccount says what to do about a state directory that is another
+// account's: the daemon's own, where it runs as a service user.
+func otherAccount(err error) error {
+	var other *state.OtherOwnerError
+	if !errors.As(err, &other) {
+		if errors.Is(err, state.ErrLinkedDir) {
+			return fmt.Errorf("%w. Nothing was added and nothing was used", err)
+		}
+		return err
+	}
+	account := "#" + strconv.Itoa(other.UID)
+	if found, err := user.LookupId(strconv.Itoa(other.UID)); err == nil && found.Username != "" {
+		account = found.Username
+	}
+	return fmt.Errorf("this machine's 6net state (%s) belongs to the account %s, which is not the one this command is running as, "+
+		"so nothing can be left there for 6net to act on. Run the same command as that account: `sudo -u '%s' 6net ...`, "+
+		"with an enrollment file given on standard input (`-`) if that account cannot read it: "+
+		"it asks on the terminal, and where there is none it needs --yes. "+
+		"Nothing was added and nothing was used", other.Dir, account, account)
+}
+
+// exchange leaves one request for the daemon and waits for its answer.
+func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, kind string) (state.AttachOutcome, error) {
+	id, err := requestID()
+	if err != nil {
+		return state.AttachOutcome{}, err
+	}
+	// An answer to an earlier question is not an answer to this one.
+	if err := store.ClearAttachOutcome(); err != nil {
+		return state.AttachOutcome{}, err
+	}
+	wait := opts.Wait
+	if wait <= 0 {
+		wait = DefaultWait
+	}
+	if wait > MaxWait {
+		wait = MaxWait
+	}
+	request := state.AttachRequest{
+		ID: id, Kind: kind, NodeID: opts.NodeID, Via: opts.Via,
+		NotAfter:   deps.now().Add(wait + handoffMargin).UTC().Format(time.RFC3339),
+		Enrollment: opts.Enrollment.ForAttach(),
+	}
+	if err := store.OfferAttach(request); err != nil {
+		if errors.Is(err, state.ErrAttachPending) {
+			return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, state.ErrAttachBusy)
+		}
+		return state.AttachOutcome{}, err
+	}
+
+	poll := deps.Poll
+	if poll <= 0 {
+		poll = 250 * time.Millisecond
+	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-tick.C:
+			outcome, err := store.LoadAttachOutcome()
+			if err != nil || outcome.ID != id {
+				continue
+			}
+			if err := store.ClearAttachOutcome(); err != nil && opts.Log != nil {
+				opts.Log("could not remove the daemon's answer: %v", err)
+			}
+			return outcome, nil
+
+		case <-deadline.C:
+			return unanswered(store, id, kind, nil)
+
+		case <-ctx.Done():
+			return unanswered(store, id, kind, ctx.Err())
+		}
+	}
+}
+
+// unanswered ends a wait that got no answer. Taking the handoff back is what
+// tells the two cases apart: if it was still there, nothing acted on it.
+func unanswered(store *state.Store, id, kind string, cause error) (state.AttachOutcome, error) {
+	withdrawn, err := store.WithdrawAttach()
+	if err != nil {
+		return state.AttachOutcome{}, fmt.Errorf("%w (%v)", ErrUnsettled, err)
+	}
+	if withdrawn {
+		if cause != nil {
+			return state.AttachOutcome{}, fmt.Errorf("stopped before the running 6net daemon took the enrolment, and it was not spent: %w", cause)
+		}
+		return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, ErrNotTaken)
+	}
+	// Taken between the last look and the withdrawal: the answer may be a
+	// moment behind it.
+	if outcome, err := store.LoadAttachOutcome(); err == nil && outcome.ID == id {
+		_ = store.ClearAttachOutcome()
+		return outcome, nil
+	}
+	if kind == state.AttachKindDescribe {
+		return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the running 6net daemon took the question about the enrolment and has not answered; the enrolment was not spent, try again"))
+	}
+	return state.AttachOutcome{}, exitcodes.Wrap(exitcodes.Temporary, ErrUnsettled)
+}
+
+// settled turns the daemon's answer into this call's.
+func settled(outcome state.AttachOutcome) (Result, error) {
+	switch outcome.Result {
+	case state.AttachAttached:
+		return Result{NodeID: outcome.NodeID, NetworkID: outcome.NetworkID, Daemon: true}, nil
+
+	case state.AttachRefused:
+		refused := &enroll.AttachError{StatusCode: outcome.Status, Reason: outcome.Reason}
+		switch {
+		case outcome.Reason == reasonCapver:
+			return Result{}, exitcodes.Wrap(exitcodes.CapverTooOld, errors.New("the running 6net daemon is too old for this 6net; upgrade it. Nothing was added and the enrolment was not used"))
+		case outcome.Status == 401:
+			// As the path with no daemon answers it: not a refusal of the
+			// enrolment, which nothing looked at.
+			return Result{}, refused
+		case outcome.Status == 403:
+			return Result{}, exitcodes.Wrap(exitcodes.EnrollRefused, refused)
+		default:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, refused)
+		}
+
+	case state.AttachDiscarded:
+		switch outcome.Reason {
+		case reasonExpired:
+			return Result{}, exitcodes.Wrap(exitcodes.MaterialExpired, enroll.ErrAttachExpired)
+		case reasonOtherInstallation:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherInstallation)
+		case reasonUnchecked:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrUncheckedInstallation)
+		case reasonOtherCertificates:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherCertificates)
+		case reasonOtherIdentity:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
+		case reasonLate:
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the running 6net daemon came to the enrolment after this command had stopped waiting for it, and did not present it; it was not spent, try again"))
+		case reasonDaemonStarted:
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the 6net daemon was starting and did not take up the enrolment that was waiting for it; it was not spent, try again"))
+		default:
+			return Result{}, fmt.Errorf("the running 6net daemon would not present the enrolment (%s); it was not spent", known(outcome.Reason))
+		}
+
+	default:
+		return Result{}, exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf(
+			"the running 6net daemon presented the enrolment and got no answer that settles it (%s), so the enrolment may have been spent; run the same command again with the same enrolment",
+			known(outcome.Reason),
+		))
+	}
+}
+
+// The words a daemon gives for an enrolment it would not, or could not,
+// present. The control plane's own words are enroll.AttachError's.
+const (
+	reasonExpired           = "expired"
+	reasonOtherInstallation = "other_installation"
+	reasonUnchecked         = "installation_unchecked"
+	reasonOtherCertificates = "other_certificates"
+	reasonLate              = "handoff_late"
+	reasonDaemonStarted     = "daemon_started"
+	reasonUnsupported       = "attach_unsupported"
+	reasonBadDescription    = "description_unreadable"
+	reasonOtherIdentity     = "identity_changed"
+	reasonNoDescription     = "no_description"
+	reasonInvalid           = "invalid_request"
+	reasonNoIdentity        = "no_identity"
+	reasonState             = "state_not_writable"
+	reasonCapver            = "capver_too_old"
+	reasonUnreachable       = "unreachable"
+	reasonUnanswered        = "no_answer"
+)
+
+// known keeps what is printed to the words above and the control plane's: the
+// outcome is a file, and a file can say anything.
+func known(reason string) string {
+	switch reason {
+	case reasonExpired, reasonOtherInstallation, reasonUnchecked, reasonOtherCertificates, reasonOtherIdentity, reasonNoDescription,
+		reasonLate, reasonDaemonStarted, reasonUnsupported, reasonBadDescription,
+		reasonInvalid, reasonNoIdentity, reasonState,
+		reasonCapver, reasonUnreachable, reasonUnanswered,
+		"refused", "compromised", "already_claimed", "organization_closed",
+		"unknown_peer", "no_overlay_peer", "ambiguous_peer", "peer_unverified",
+		"no_credential", "bad_credential", "node_revoked":
+		return reason
+	default:
+		return "no reason given"
+	}
+}
+
+// requestID is a random UUID: the one shape of identifier the daemon copies
+// into its answer.
+func requestID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("attach: %w", err)
+	}
+	raw[6] = raw[6]&0x0f | 0x40
+	raw[8] = raw[8]&0x3f | 0x80
+	text := hex.EncodeToString(raw[:])
+	return text[0:8] + "-" + text[8:12] + "-" + text[12:16] + "-" + text[16:20] + "-" + text[20:], nil
+}

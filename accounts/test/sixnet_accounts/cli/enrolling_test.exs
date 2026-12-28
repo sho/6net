@@ -243,9 +243,7 @@ defmodule SixnetAccounts.Cli.EnrollingTest do
   } do
     until = DateTime.add(DateTime.utc_now(), 300)
 
-    ada
-    |> Ecto.Changeset.change(enrolment_hold_from: DateTime.utc_now(), enrolment_hold_until: until)
-    |> Repo.update!()
+    hold!(ada, DateTime.utc_now(), until)
 
     padded = DateTime.add(until, 2 * Devices.skew_seconds() + 1)
     assert {:error, {:held, ^padded}} = enrol(ada, token)
@@ -260,11 +258,7 @@ defmodule SixnetAccounts.Cli.EnrollingTest do
     skew = Devices.skew_seconds()
     from = DateTime.add(DateTime.utc_now(), -600)
 
-    hold = fn until ->
-      ada
-      |> Ecto.Changeset.change(enrolment_hold_from: from, enrolment_hold_until: until)
-      |> Repo.update!()
-    end
+    hold = fn until -> ada |> unhold!() |> hold!(from, until) end
 
     # Over by our clock, but a device registering now could still be removed.
     until = DateTime.add(DateTime.utc_now(), -(skew + 1))
@@ -306,10 +300,9 @@ defmodule SixnetAccounts.Cli.EnrollingTest do
     {:ok, %{"enrollment" => %{"expires_at" => expires_at}}} = enrol(ada, token)
     assert :ok = Tokens.revoke(ada, token.id)
 
-    ada = Repo.reload!(ada)
     {:ok, expires_at, _offset} = DateTime.from_iso8601(expires_at)
-    assert DateTime.compare(ada.enrolment_hold_until, expires_at) == :eq
-    assert ada.enrolment_hold_from
+    assert [%{held_from: %DateTime{}, held_until: until}] = holds(ada)
+    assert DateTime.compare(until, expires_at) == :eq
 
     {_text, again} = cli_login!(ada)
     assert {:error, {:held, _until}} = enrol(ada, again)

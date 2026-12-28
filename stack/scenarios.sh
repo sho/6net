@@ -3,8 +3,8 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f drive it as the
-# first, a script with a credential, over /api/v1. Scenarios g to j go through
+# The control plane has two tenants here. Scenarios a to f and m drive it as
+# the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`.
 #
@@ -21,6 +21,7 @@ title_g="a person signs in, and their devices join with 6net login and reach eac
 title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login leaves, and its person's other device stays"
+title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -100,7 +101,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -317,13 +318,18 @@ unlisted() {
 # loaded last. Nothing a person holds is put on a command line: a form's
 # values are read from files.
 
-page() { # WHO PATH: loads the page, and prints its status
-  curl -sS --max-time 30 -c "$RUN/web/$1.jar" -b "$RUN/web/$1.jar" -o "$RUN/web/$1.page" \
-    -w '%{http_code}' "$ACCOUNTS$2"
+# page WHO PATH-OR-ADDRESS [CURL-ARGUMENTS...]: loads the page, and prints
+# its status.
+page() {
+  local who=$1 url=$2
+  shift 2
+  case $url in http://* | https://*) ;; *) url=$ACCOUNTS$url ;; esac
+  curl -sS --max-time 30 -c "$RUN/web/$who.jar" -b "$RUN/web/$who.jar" -o "$RUN/web/$who.page" \
+    -w '%{http_code}' "$@" "$url"
 }
 
-field() { # WHO NAME: the hidden field of that name in the page, kept in $RUN/web/WHO.NAME
-  sed -n "s/.*name=\"$2\" value=\"\([^\"]*\)\".*/\1/p" "$RUN/web/$1.page" | head -n 1 | tr -d '\n' \
+field() { # WHO NAME: what the field of that name in the page holds, kept in $RUN/web/WHO.NAME
+  sed -n "s/.*name=\"$2\"[^>]* value=\"\([^\"]*\)\".*/\1/p" "$RUN/web/$1.page" | head -n 1 | tr -d '\n' \
     > "$RUN/web/$1.$2"
   [ -s "$RUN/web/$1.$2" ]
 }
@@ -342,12 +348,12 @@ submit() {
 }
 
 # signs_in WHO: the person asks for a sign-in link for WHO@stack.test, the
-# accounts service mails it, and they use it. The link in the mail is not
-# opened as it stands: the accounts service writes every link as https on
-# port 443, whatever port it listens on, so the token is taken from the link
-# and sent to the same form the link's page sends it to.
+# accounts service mails it, and they open it and press the button on its
+# page. That page reads the token from the link with a script and puts it in
+# its form. No script runs here, so that one step is done for it: the token
+# is taken from the link and sent with the page's form.
 signs_in() {
-  local who=$1 mail=$RUN/mail/in/$1@stack.test deadline=$((SECONDS + 30)) status
+  local who=$1 mail=$RUN/mail/in/$1@stack.test deadline=$((SECONDS + 30)) status link
   rm -f "$mail"
   [ "$(page "$who" /login)" = 200 ] || fail "the sign-in page did not load"
   status=$(submit "$who" /login "email=$who@stack.test" "return_to=")
@@ -356,9 +362,15 @@ signs_in() {
     [ "$SECONDS" -lt "$deadline" ] || fail "no sign-in mail came for $who@stack.test"
     sleep 0.2
   done
-  sed -n 's|.*/login/email#t=\([^[:space:]]*\).*|\1|p' "$mail" | head -n 1 | tr -d '\n' > "$RUN/web/$who.token"
-  [ -s "$RUN/web/$who.token" ] || fail "the mail to $who@stack.test holds no sign-in link"
-  [ "$(page "$who" /login/email)" = 200 ] || fail "the page a sign-in link opens did not load"
+
+  # The link, without what follows the #: a browser sends that part to nobody.
+  link=$(sed -n 's|^\(https\{0,1\}://[^[:space:]#]*\)#t=.*|\1|p' "$mail" | head -n 1)
+  [ "$link" = "$ACCOUNTS/login/email" ] ||
+    fail "the link in the mail goes to ${link:-nowhere}, and the accounts service is at $ACCOUNTS"
+  sed -n 's|^https\{0,1\}://[^[:space:]#]*#t=\([^[:space:]]*\).*|\1|p' "$mail" | head -n 1 | tr -d '\n' \
+    > "$RUN/web/$who.token"
+  [ -s "$RUN/web/$who.token" ] || fail "the link in the mail holds no token"
+  [ "$(page "$who" "$link")" = 200 ] || fail "the link in the mail did not open"
   status=$(submit "$who" /login/email "token@$RUN/web/$who.token")
   [ "$status" = 302 ] || fail "using the sign-in link answered $status"
   [ "$(page "$who" /)" = 200 ] || fail "signed in, the home page answered otherwise"
@@ -371,14 +383,15 @@ account() {
   shift
   case $1 in
     login | orgs | devices | share | unshare) ;;
-    *) fail "the harness does not run 6net $1: it is not known to leave the machine's own install alone" ;;
+    *) fail "the harness does not run 6net $1: it may act on the machine's own 6net service" ;;
   esac
   SIXNET_STATE_DIR=$RUN/dev/$name "$RUN/bin/6net" "$@"
 }
 
-# logs_in DEVICE WHO: `6net login` on a new device. It shows a code, the
-# person enters it at /device in the browser they are signed in with and
-# approves, and the command enrols the device and joins. Then the device's
+# logs_in DEVICE WHO: `6net login` on a new device. It prints a link and a
+# code. The person opens the link in the browser they are signed in with, which
+# fills the code in, checks it is the one their terminal shows, and approves.
+# The command then enrols the device and joins. Then the device's
 # daemon is started on the identity that left, as `6net serve` would be, and
 # waited for. $took is then how many seconds it was from the command to that.
 logs_in() {
@@ -396,9 +409,17 @@ logs_in() {
     [ "$SECONDS" -lt "$deadline" ] || fail "6net login showed no code"
     sleep 0.2
   done
-  sed -n 's/^Code: //p' "$log" | head -n 1 | tr -d '\n' > "$RUN/web/$who.user_code"
+  sed -n 's/^Code: //p' "$log" | head -n 1 | tr -d '\n' > "$RUN/web/$who.code"
+  grep -qx "  $ACCOUNTS/device" "$log" ||
+    fail "6net login does not send the person to the accounts service at $ACCOUNTS/device"
+  grep -q "^Direct link: $ACCOUNTS/device?user_code=" "$log" ||
+    fail "6net login prints no link to $ACCOUNTS/device with the code in it"
 
-  [ "$(page "$who" /device)" = 200 ] || fail "the page that asks for the code did not load"
+  # The link with the code in it. The code goes to curl in a file.
+  [ "$(page "$who" /device -G --data-urlencode "user_code@$RUN/web/$who.code")" = 200 ] ||
+    fail "the link 6net login printed did not open"
+  field "$who" user_code && cmp -s "$RUN/web/$who.user_code" "$RUN/web/$who.code" ||
+    fail "the page the link opens does not show the code the terminal shows"
   status=$(submit "$who" /device "user_code@$RUN/web/$who.user_code")
   [ "$status" = 200 ] || fail "entering the code answered $status"
   grep -q "<dd>$name</dd>" "$RUN/web/$who.page" || fail "the page that asks to approve does not name the device"
@@ -815,6 +836,79 @@ scenario_j() {
   ok "the person's other device is still listed, still live, and still holds $a"
 }
 
+# claim NODE: the tenant's claim on the device as the control plane has it,
+# as "<when it lapses, to the second, or null> <whether it has>".
+claim() {
+  api_ok GET "/nodes/$1" |
+    jq -er '"\(.claim_expires_at | if . then sub("\\.[0-9]+Z$"; "Z") else . end) \(.claim_lapsed)"'
+}
+
+scenario_m() {
+  local net ada bob a b node pid at began deadline lapsed
+  net=$(net m-acme)
+  ada=$(person m-ada "$net")
+  bob=$(person m-bob "$net")
+  device m1 "$net" "$ada"
+  device m2 "$net" "$bob"
+  a=$(address m1 "$net")
+  b=$(address m2 "$net")
+  node=$(node m1)
+  pid=$(cat "$RUN/pids/dev-m1")
+  listen m2 "$b" 8080
+  listen m1 "$a" 8081
+  share m2 "$net" 8080 m1 > /dev/null
+  share m1 "$net" 8081 m2 > /dev/null
+  reaches "the device reaches a port shared with it" m1 "$a" m2 "$b" 8080
+  reaches "and a port it shares is reached" m2 "$b" m1 "$a" 8081
+  [ "$(claim "$node")" = "null false" ] || fail "a claim nobody gave an expiry is $(claim "$node")"
+
+  # A claim with no expiry counts as the latest there is, so giving it one
+  # shortens it. Then nothing more is asked of the control plane: the time
+  # passes, and its job, which runs every minute, finds the claim due.
+  at=$(jq -rn 'now + 20 | todate')
+  api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
+  [ "$(claim "$node")" = "$at false" ] || fail "the claim was given $at and is $(claim "$node")"
+  ok "the tenant says its claim on the device lapses in 20 seconds"
+
+  began=$SECONDS deadline=$((SECONDS + 150))
+  until
+    fetch m1 "$a" "$b" 8080 2s > /dev/null
+    [ "$(cat "$RUN/fetch.status")" = 502 ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s after the claim was to lapse the device still reaches the port"
+    sleep 1
+  done
+  lapsed=$((SECONDS - began - 20))
+  blocked "$lapsed s after the time, the device reaches nothing" m1 "$a" "$b" 8080
+  blocked "and nothing reaches it" m2 "$b" "$a" 8081
+
+  [ "$(claim "$node")" = "$at true" ] || fail "the control plane has the claim as $(claim "$node")"
+  api_ok GET "/networks/$net/nodes" | jq -e --arg n "$node" '.nodes[] | select(.node_id == $n) | .claim_lapsed' > /dev/null ||
+    fail "the network's list does not have the device with its claim lapsed"
+  api_ok GET "/networks/$net/check?from=$node&to=$(node m2)&port=8080" > "$RUN/check.json"
+  [ "$(jq -r '"\(.allowed) \(.reason)"' "$RUN/check.json")" = "false claim_expired" ] ||
+    fail "asked whether the device may reach the port, the control plane says $(head -c 200 "$RUN/check.json")"
+  ok "the control plane still lists the device, with its claim lapsed, and says why it reaches nothing"
+
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped when its claim lapsed"
+  deadline=$((SECONDS + 60))
+  until [ "$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/m1" | jq -r '.sign_in_expired | length')" = 1 ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "6net status does not say the sign-in has expired: $("$RUN/bin/6net" status --json --state-dir "$RUN/dev/m1" | head -c 300)"
+    sleep 1
+  done
+  ok "its daemon keeps running, and 6net status says its sign-in to the organisation has expired"
+
+  # Renewed: null is never.
+  api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
+  [ "$(claim "$node")" = "null false" ] || fail "the renewed claim is $(claim "$node")"
+  reaches "renewed, the device reaches the port again" m1 "$a" m2 "$b" 8080
+  reaches "and is reached again" m2 "$b" m1 "$a" 8081
+  [ "$(address m1 "$net")" = "$a" ] || fail "the device came back with $(address m1 "$net"), not $a"
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
+  ok "with the address it had, the same paths, and the daemon that never stopped"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -828,7 +922,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e g h i j"
+ORDER="f a b c d e m g h i j"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
