@@ -12,6 +12,12 @@
 // The doors the command does have, --socks5 and --forward-shares, are tested
 // with the command itself and not with this (scenarios k and l).
 //
+// It holds the state directory for as long as it runs, as the daemon does
+// (sixnet.Client.Run). That lock is how a `6net` command tells that a daemon
+// is running: `6net login` on a device that is on 6net already leaves the
+// enrolment for the daemon to present when the directory is held, and brings
+// the node up a second time itself when it is not.
+//
 // It is not part of the client. stack/run compiles it into the client module
 // with `go build -overlay`, so it is built against whichever client and
 // engine are under test and nothing in client/ is touched.
@@ -42,6 +48,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/serve"
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/sixnet"
 )
@@ -114,7 +121,9 @@ func run(ctx context.Context) int {
 	go control.Serve(listener)
 	defer control.Close()
 
-	return fail(serve.Run(ctx, serve.Options{StateDir: dir, Hostname: hostname, Product: p}, deps))
+	return fail(state.Exclusive(dir, func(store *state.Store) error {
+		return serve.Run(ctx, serve.Options{StateDir: store.Dir, Hostname: hostname, Product: p}, deps)
+	}))
 }
 
 // withdraw is `6net leave` without its first step, which is about the

@@ -502,7 +502,7 @@ func loginAttach(
 		return fmt.Errorf("logged in, but this machine was not added to the account: %w", err)
 	}
 
-	if err := client.BindDevice(ctx, result.NodeID); err != nil {
+	if err := bindAfterAttach(ctx, client, result.NodeID, stderr, deps); err != nil {
 		return fmt.Errorf("this machine was added to the account as %s, but binding the CLI token failed (%w); run `6net login` again to bind", terminal.Text(result.NodeID), err)
 	}
 	creds.NodeID = result.NodeID
