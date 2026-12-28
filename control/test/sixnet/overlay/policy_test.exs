@@ -278,6 +278,274 @@ defmodule Sixnet.Overlay.PolicyTest do
     end
   end
 
+  describe "Compiler: no rule opens anything at the gateway" do
+    setup do
+      org = org_fixture(1)
+      [gateway, laptop, server] = for _node <- 1..3, do: UUIDv7.generate()
+
+      grants = [
+        %{grant_fixture(org, gateway, 1, "gateway") | tags: ["tag:edge"]},
+        grant_fixture(org, laptop, 2, "laptop"),
+        %{grant_fixture(org, server, 3, "server") | tags: ["tag:edge"]}
+      ]
+
+      raw = """
+      {
+        "groups": { "group:edge": ["gateway"] },
+        "hosts": { "door": "fd06:6e7:0:1::1", "all": "fd06:6e7:0:1::/80" },
+        "tagOwners": { "tag:edge": ["*"] },
+        "acls": [
+          { "action": "accept", "proto": "tcp", "src": ["laptop"],
+            "dst": ["tag:edge:1", "group:edge:2", "door:3", "all:4", "gateway:5",
+                    "[fd06:6e7:0:1::1]:6", "[fd06:6e7:0:1::/80]:7"] },
+          { "action": "accept", "proto": "tcp", "src": ["gateway"], "dst": ["server:22"] }
+        ],
+        "grants": [ { "src": ["laptop"], "dst": ["door", "server"], "ip": ["tcp:8"] } ]
+      }
+      """
+
+      {:ok, decoded} = HuJSON.parse(raw)
+      {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
+
+      listener = fn status ->
+        %NodeService{
+          id: UUIDv7.generate(),
+          node_id: gateway,
+          organization_id: org.id,
+          kind: :gateway,
+          port: 443,
+          status: status
+        }
+      end
+
+      compiled = fn status, opts ->
+        Compiler.compile(
+          parsed,
+          Map.merge(%{grants: grants, services: [listener.(status)]}, opts)
+        )
+      end
+
+      named = fn status ->
+        Compiler.naming_the_gateway(parsed, %{grants: grants, services: [listener.(status)]})
+      end
+
+      %{compiled: compiled, named: named, grants: grants, parsed: parsed, listener: listener}
+    end
+
+    @gateway "fd06:6e7:0:1::1/128"
+    @laptop "fd06:6e7:0:1::2/128"
+    @server "fd06:6e7:0:1::3/128"
+
+    # The ports the laptop is given at an address.
+    defp given(edges, to),
+      do: for({@laptop, ^to, 6, {port, port}} <- edges, uniq: true, do: port) |> Enum.sort()
+
+    for status <- [:declared, :approved] do
+      test "by a tag, a group, an alias, a range, its label or its address, while its listener " <>
+             "is #{status}",
+           %{compiled: compiled} do
+        edges = compiled.(unquote(status), %{})
+
+        # Nothing at the gateway. At the server, every port that an entry
+        # naming it too asks for: the tag, the two ranges, the grant.
+        assert given(edges, @gateway) == []
+        assert given(edges, @server) == [1, 4, 7, 8]
+      end
+    end
+
+    # A rule from the gateway is not this rule's business.
+    test "and a rule whose source is the gateway is compiled as it was", %{compiled: compiled} do
+      for status <- [:declared, :approved] do
+        assert {@gateway, @server, 6, {22, 22}} in compiled.(status, %{})
+      end
+    end
+
+    # What a rule from the gateway is given that no other source is, a port
+    # only the gateway may reach, it is given as the gateway whose listener is
+    # approved. A node whose listener is only declared is kept out of every
+    # destination by this rule and is given nothing by it.
+    test "and a rule from a gateway that is only declared is not given a port that is the " <>
+           "gateway's alone",
+         ctx do
+      [_gateway, _laptop, server] = Enum.map(ctx.grants, & &1.node_id)
+
+      runner = %NodeService{
+        id: UUIDv7.generate(),
+        node_id: server,
+        organization_id: hd(ctx.grants).organization_id,
+        kind: :vmrunner,
+        port: 22,
+        status: :approved
+      }
+
+      from_gateway = fn status ->
+        ctx.parsed
+        |> Compiler.compile(%{grants: ctx.grants, services: [ctx.listener.(status), runner]})
+        |> Enum.filter(&match?({@gateway, @server, 6, {22, 22}}, &1))
+      end
+
+      assert from_gateway.(:approved) == [{@gateway, @server, 6, {22, 22}}]
+      assert from_gateway.(:declared) == []
+    end
+
+    # An export leaves the gateway out as a rule does, from the moment its
+    # listener is declared.
+    test "an export that names it exports nothing of it, while its listener is declared or " <>
+           "approved",
+         ctx do
+      [gateway, laptop, server] = Enum.map(ctx.grants, & &1.node_id)
+      org = hd(ctx.grants).organization
+
+      {:ok, decoded} =
+        HuJSON.parse("""
+        {
+          "tagOwners": { "tag:edge": ["*"] },
+          "exports": [
+            { "to": "consumer", "ip": ["tcp:8"],
+              "dst": ["gateway", "tag:edge", "fd06:6e7:0:1::1", "fd06:6e7:0:1::/80"] }
+          ]
+        }
+        """)
+
+      {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
+
+      exported = fn status ->
+        parsed
+        |> Compiler.compile_exports("consumer", %{
+          grants: ctx.grants,
+          services: [ctx.listener.(status)]
+        })
+        |> Map.keys()
+        |> Enum.sort()
+      end
+
+      others = Enum.sort([laptop, server])
+
+      assert exported.(:declared) == others
+      assert exported.(:approved) == others
+      assert exported.(:removed) == Enum.sort([gateway | others])
+    end
+
+    test "once its listener is removed the node is a node like any other", ctx do
+      assert given(ctx.compiled.(:removed, %{}), @gateway) == [1, 2, 3, 4, 5, 6, 7, 8]
+      assert ctx.named.(:removed) == []
+    end
+
+    # What the report compiles against: as releases before the rule did. An
+    # approved gateway was given what a rule asked for by any name but `*`,
+    # and one that was only declared was no gateway at all.
+    test "`:gateway_as_named` compiles as releases before the rule did", %{compiled: compiled} do
+      for status <- [:declared, :approved] do
+        before = compiled.(status, %{gateway_as_named: true})
+        assert given(before, @gateway) == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert given(before, @server) == [1, 4, 7, 8]
+        assert before -- compiled.(status, %{}) == Enum.filter(before, &(elem(&1, 1) == @gateway))
+        assert compiled.(status, %{}) -- before == []
+      end
+    end
+
+    # To those releases a node whose listener was only declared was no
+    # gateway, and `*` reached it as it reached any node. The report does not
+    # ask for that, since it compiles a network as it is rendered, but the
+    # option is what they did and not what the report asks.
+    test "`:gateway_as_named` has `*` reach a node whose gateway listener is only declared",
+         ctx do
+      org = hd(ctx.grants).organization
+
+      {:ok, decoded} =
+        HuJSON.parse(~s({ "acls": [ { "action": "accept", "proto": "tcp",
+                           "src": ["laptop"], "dst": ["*:9"] } ] }))
+
+      {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
+
+      at_gateway = fn status, opts ->
+        parsed
+        |> Compiler.compile(
+          Map.merge(%{grants: ctx.grants, services: [ctx.listener.(status)]}, opts)
+        )
+        |> given(@gateway)
+      end
+
+      assert at_gateway.(:declared, %{gateway_as_named: true}) == [9]
+      assert at_gateway.(:approved, %{gateway_as_named: true}) == []
+      assert at_gateway.(:declared, %{}) == []
+      assert at_gateway.(:approved, %{}) == []
+    end
+
+    test "`naming_the_gateway/2` lists each entry that names it, with what a destination loses",
+         %{named: named} do
+      for status <- [:declared, :approved] do
+        lost = fn port -> [{@laptop, @gateway, 6, {port, port}}] end
+
+        assert named.(status) == [
+                 %{
+                   path: "$.acls[0].dst[0]",
+                   selector: "tag:edge",
+                   side: :dst,
+                   others: 1,
+                   at_gateway: lost.(1)
+                 },
+                 %{
+                   path: "$.acls[0].dst[1]",
+                   selector: "group:edge",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(2)
+                 },
+                 %{
+                   path: "$.acls[0].dst[2]",
+                   selector: "door",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(3)
+                 },
+                 %{
+                   path: "$.acls[0].dst[3]",
+                   selector: "all",
+                   side: :dst,
+                   others: 2,
+                   at_gateway: lost.(4)
+                 },
+                 %{
+                   path: "$.acls[0].dst[4]",
+                   selector: "gateway",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(5)
+                 },
+                 %{
+                   path: "$.acls[0].dst[5]",
+                   selector: "fd06:6e7:0:1::1/128",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(6)
+                 },
+                 %{
+                   path: "$.acls[0].dst[6]",
+                   selector: "fd06:6e7:0:1::/80",
+                   side: :dst,
+                   others: 2,
+                   at_gateway: lost.(7)
+                 },
+                 %{
+                   path: "$.acls[1].src[0]",
+                   selector: "gateway",
+                   side: :src,
+                   others: 0,
+                   at_gateway: []
+                 },
+                 %{
+                   path: "$.grants[0].dst[0]",
+                   selector: "door",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(8)
+                 }
+               ]
+      end
+    end
+  end
+
   describe "Tester.run/3" do
     test "passes and fails inline tests including synthetic users/hosts before devices enroll" do
       org = org_fixture(1)
