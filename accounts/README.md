@@ -96,7 +96,7 @@ Optional settings:
 | `PORT` | 4010 | Where it listens, without TLS. Cookies need HTTPS, so TLS must end at a proxy in front |
 | `BIND_IP` | every interface | The address it listens on, such as `127.0.0.1` for a proxy on the same machine. The service does not start with one that is not an address |
 | `BASE_URL` | `https://PHX_HOST` | Where people reach this service, in place of `PHX_HOST`, for one that is not on port 443 or is tried on this machine: https, or http on a loopback host, such as `http://localhost:4010`. Every link begins with it. The service does not start with one that is not valid |
-| `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **Without it everyone behind the proxy counts as one caller, and the sign-in limits soon refuse them all** |
+| `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **It must be set when the service is behind a proxy. Without it everyone behind the proxy counts as one caller: the sign-in limits soon refuse them all, and one request a minute stops every device from leaving ("A device that leaves")** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
 | `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. See [below](#when-a-devices-sign-in-lapses) |
@@ -122,7 +122,7 @@ Optional settings:
 | `device_expiry_undelivered` | The control API has not confirmed when some devices' sign-in lapses: `failed` were tried this minute and not confirmed, `waiting` are still to confirm, `lapsed` of those have lapsed here and are still in their networks there. See [When a device's sign-in lapses](#when-a-devices-sign-in-lapses) |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
-| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it |
+| `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it. The device stops being shown as needing attention when it is removed, when the control API names the enrolment, or when the last hold it joined in is deleted, unless its owner has asked for it to be removed as well |
 | `no_room_for_network` | The control API has no prefix left for this tenant, or for any |
 | `new_networks_today`, `networks_ever_made` | A limit on networks is near, or reached |
 
@@ -142,17 +142,32 @@ control plane's route of the same name at `CONTROL_URL`.
 - **What comes back is the control plane's answer**, its status and body
   unchanged: `200 {"status":"revoked"}`, also for a device that was revoked
   already, such as one removed on the home page; `401` for a credential that
-  is not that node's. The device removes its identity only on the first.
+  is not that node's. The device removes its identity only on the first. It
+  is always sent on as JSON, with `X-Content-Type-Options: nosniff`, whatever
+  the control plane called it.
 - **When the control plane does not answer** within four seconds, or answers
   with a redirect, which is not followed, this service answers `503
   revocation_unavailable`. The device removes nothing, and `leave` can be run
-  again.
+  again. The same when what answered was not an answer of the control
+  plane's: not `application/json`, compressed, or more than 4096 bytes. This
+  is the address people sign in at, and a page served from it would be read
+  as this service's. An answer is not asked for compressed and is not
+  unpacked, and no more than 4096 bytes of one are read, so it cannot be made
+  to take more room here than it took on the way.
 - **It is the node's request, not this service's.** It is sent without
-  `CONTROL_CREDENTIAL`, it is passed on while the service is paused, and it
-  writes nothing here. The device goes from its owner's home page and from
-  `6net devices` when the control API's events say so, as after any other
-  change. The login the device had is not ended by this, here or on the
-  device: `6net logout` ends it, before `leave` or after.
+  `CONTROL_CREDENTIAL`, and it writes nothing here. The device goes from its
+  owner's home page and from `6net devices` when the control API's events
+  say so, as after any other change. The login the device had is not ended
+  by this, here or on the device: `6net logout` ends it, before `leave` or
+  after.
+- **While the service is paused, for whatever reason, nothing is passed
+  on.** A pause says that what answers at `CONTROL_URL` is not known to be
+  the control plane as this service left it, and a host that is not the
+  control plane can answer in any of the ways that pause: with something not
+  recognised, by refusing the credential, by not finding what this service
+  knows of. So a node's credential is not sent there. The device is answered
+  `503 revocation_unavailable` with `Retry-After: 300`, removes nothing, and
+  can leave once an operator has looked and resumed the service.
 - **Nobody is signed in, and nothing is checked here.** This service cannot
   check a node credential: only the control plane holds what it is checked
   against. A node of another tenant that calls this route gains nothing it
@@ -163,12 +178,31 @@ control plane's route of the same name at `CONTROL_URL`.
   the parameter is filtered, and a failed request is logged by its kind
   alone.
 - **One caller is passed on ten times in ten minutes**, then answered `429`
-  with `Retry-After`. The control plane counts these by the address they come
-  from, thirty a minute, and every one passed on comes from this service's
-  address. So all the devices leaving through this service share that
-  thirty, and more than that in a minute are answered `429` by the control
-  plane and can leave a minute later. `TRUSTED_PROXY` must be set for callers
-  to be told apart.
+  with `Retry-After`. That count is this service's, and it is of every
+  request, since nothing here can tell a right credential from a wrong one.
+  A caller is an IPv4 address or an IPv6 `/64`.
+- **So a stranger who shares a device's address can stop it leaving.**
+  Anybody behind the same NAT, or in the same `/64`, who sends this route
+  one request a minute, with any body of the right shape, keeps that count
+  used up, and a device at that address is answered `429` for as long as it
+  goes on. The device removes nothing and can run `leave` again, from
+  another network if need be. This is so with `TRUSTED_PROXY` set
+  correctly; without it, it is so for everybody at once (below). Counting
+  only the requests whose credential fails, as the control plane does, would
+  mean passing every stranger's request on, and is not done.
+- **The control plane counts only withdrawals whose credential failed**,
+  thirty a minute for the address they come from, and every one passed on
+  comes from this service's address. So what fails through this service
+  shares that thirty and is answered `429` in place of `401` once it is
+  spent; a device with its credential is not counted there and is not
+  refused for it (`control/README.md`, "The origin a device holds").
+- **`TRUSTED_PROXY` must be set when this service is behind a proxy**, as it
+  is wherever TLS ends in front of it. Without it every request comes from
+  the proxy's address, so everyone is one caller and shares one count of ten
+  in ten minutes: a single request a minute, from anybody, with any body of
+  the right shape, keeps that count full, and every device that leaves
+  through this service is answered `429` for as long as it goes on. With it
+  a caller is the address the proxy saw, an IPv4 address or an IPv6 `/64`.
 
 `6net logout` is the other way a signed-in device goes, and is this service's
 own: it takes the device out of the account with the CLI token
@@ -295,12 +329,38 @@ an interim limit, not a bound:
   delivery.
 - There is no hard bound when polling is unhealthy: while the reader is not
   running, or the control API does not answer, nothing is removed.
+- One account whose devices the control API answers for with a failure, or
+  does not answer for while it answers for the events, is passed over,
+  logged by its id, and tried again on the next poll. The other accounts'
+  holds are judged all the same, and the events are read.
 - A removal waits behind anything unfinished in its owner's personal lane.
   Commands in a lane are delivered strictly in order, so one that is waiting
   or being retried ahead of it holds it back, and a stopped lane
   (`lane_stopped`) holds it until an operator has looked.
 
 `removal_late` sounds when a removal has not taken effect for over a minute.
+
+An account can be held more than once, and each hold is a window of its own
+(`enrolment_holds`), written once and never changed. The account may enrol
+again when the last of them is over. A device that registered in any of them
+is removed, whenever it is first seen, and a device the account added between
+two holds, when it could enrol, is left alone.
+
+A window is set against the account's devices as soon as it begins, and once
+more when it is over and nothing more can register in it. It is deleted 30
+days after it ended, by a poll that found no event left to read, once that
+second time is done.
+
+The migration that makes the table copies the hold each account has on its
+own row, where there used to be one. It leaves the columns as they are: the
+release before this one still reads and writes them while this one is put
+out. A hold it writes there after the migration has run is taken up as a
+window by the events reader at its next poll, and keeps the account from
+enrolling from the moment it is written. The reader also writes on the row
+when it has set that window against the account's devices, which is what
+the release before goes by when it begins the next hold. The columns are to
+be dropped by a later release. Rolling the migration back drops the table,
+and the holds made since with it.
 
 ## Devices that joined in an enrolment hold before holds were enforced
 

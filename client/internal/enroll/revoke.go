@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sho/6net/client/internal/origin"
@@ -58,6 +60,16 @@ func RevokeNode(ctx context.Context, store *state.Store) error {
 		return errors.New("Couldn't confirm with the control service that this machine left the network. Nothing was removed from this machine. Check the connection and run leave again.")
 	}
 	defer response.Body.Close()
+	// Withdrawals are counted by the address they come from, and a 429 is that
+	// count. Two services send one, and what is said has to be so for both.
+	// The accounts service counts every request, so a machine with a good
+	// credential is refused when others at its address have been asking. The
+	// control plane counts only requests whose credential failed, so there it
+	// is this machine's credential, or somebody else's, that has been failing.
+	// Either way the connection is fine: checking it would help nobody.
+	if response.StatusCode == http.StatusTooManyRequests {
+		return errors.New("Requests to leave from this network address are being refused for now, and this one was not taken. Nothing was removed from this machine. Run leave again in " + waitFor(response.Header.Get("Retry-After")) + ". If it is refused again after that, this machine's credential may no longer be accepted: ask an admin to remove this machine in control.")
+	}
 	if response.StatusCode != http.StatusOK {
 		return errors.New("the control service did not confirm that this machine left the network. Nothing was removed from this machine. Check the connection and run leave again.")
 	}
@@ -69,4 +81,16 @@ func RevokeNode(ctx context.Context, store *state.Store) error {
 		return errors.New("the control service did not confirm that this machine left the network. Nothing was removed from this machine. Check the connection and run leave again.")
 	}
 	return nil
+}
+
+// waitFor is how long a refusal said to wait, in words: a minute, unless it
+// named a longer time in whole seconds, and never more than an hour, which is
+// longer than any count of withdrawals is kept.
+func waitFor(retryAfter string) string {
+	seconds, err := strconv.Atoi(strings.TrimSpace(retryAfter))
+	if err != nil || seconds <= 60 {
+		return "a minute"
+	}
+	minutes := (min(seconds, 3600) + 59) / 60
+	return strconv.Itoa(minutes) + " minutes"
 }
