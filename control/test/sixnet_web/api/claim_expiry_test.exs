@@ -925,6 +925,85 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       [current | numbered]
     end
 
+    # A claim records how many Worlds and configs the device had stored when
+    # it was made, in its event and on its row. That count is the first
+    # tenant's activity, so it is nobody's to read: not the second's at its
+    # own claim, nor the first's of the second's.
+    test "tells neither tenant what a claim counted stored, in any answer", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+
+      assert [{nil, nil}, {world, config}] =
+               Repo.all(
+                 from(claim in NodeClaim,
+                   where: claim.node_id == ^laptop.id,
+                   order_by: claim.claimed_at,
+                   select: {claim.stored_world, claim.stored_config}
+                 )
+               )
+
+      assert world > 0 and config > 0
+
+      assert [%{"stored" => %{"world" => ^world, "config" => ^config}}] =
+               Repo.all(
+                 from(event in NodeEvent,
+                   where: event.node_id == ^laptop.id and event.kind == "claimed",
+                   where: fragment("? \\? 'stored'", event.payload),
+                   select: event.payload
+                 )
+               )
+
+      # A third claim's own answer to the device, and to the tenant that minted it.
+      three = tenant!("https://three.example")
+      minted = mint!(three, %{label: "third", claim_expires_in: 30 * @day})
+      material = Map.take(minted, ~w(enrollment_id nonce))
+
+      assert {200, attached} =
+               as_device(laptop, hd(one.networks), :post, "/overlay/enroll/attach", material)
+
+      run_jobs()
+
+      answers =
+        for tenant <- [one, two, three],
+            network <- tenant.networks,
+            path <- [
+              "/nodes/#{laptop.id}",
+              "/networks/#{network}",
+              "/networks/#{network}/nodes",
+              "/networks/#{network}/nodes/#{laptop.id}",
+              "/networks/#{network}/nodes/#{laptop.id}/world",
+              "/networks/#{network}/nodes/#{laptop.id}/world?revision=1",
+              "/networks/#{network}/map",
+              "/networks/#{network}/health",
+              "/networks/#{network}/timeline?limit=200",
+              "/networks/#{network}/timeline?limit=200&node_id=#{laptop.id}",
+              "/events?after=0&limit=500"
+            ] do
+          {path, tenant.credential |> call(:get, path) |> response(200)}
+        end
+
+      enrollment = "/enrollments/#{minted["enrollment_id"]}"
+
+      answers =
+        [
+          {"the attach", Jason.encode!(attached)},
+          {"the mint", Jason.encode!(minted)},
+          {enrollment, three.credential |> call(:get, enrollment) |> response(200)}
+          | answers
+        ]
+
+      for {path, text} <- answers do
+        refute text =~ "stored", "#{path} has a key or a word of what was stored"
+      end
+
+      # The timeline tells the claim, and of it only this.
+      timeline = "/networks/#{hd(two.networks)}/timeline?limit=200&node_id=#{laptop.id}"
+      %{"events" => events} = call!(two.credential, :get, timeline, 200)
+      assert [claimed] = Enum.filter(events, &(&1["type"] == "claimed"))
+
+      assert claimed |> Map.keys() |> Enum.sort() ==
+               ~w(actor at causation_id correlation_id event_id ledger subject type)
+    end
+
     for {lapsed, other} <- [{:one, :two}, {:two, :one}] do
       test "that lapses with #{lapsed} tells #{other} nothing of it, in any document or list",
            ctx do
