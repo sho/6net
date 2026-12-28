@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# stack/selftest: the rules run_scenarios applies to a scenario's outcome,
+# tried on scenarios made up here. No stack is started and nothing is built:
+# it takes a second or two, and runs before the stack does in CI.
+#
+# What it holds is in the names of the cases below. The one that matters most:
+# a scenario marked as expected to fail counts as expected only when it fails
+# at the step its mark names. Before that rule a mark hid whatever else went
+# wrong in its scenario, the harness's own mistakes among them.
+set -euo pipefail
+umask 077
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/6net-stack-selftest.XXXXXX")
+trap 'rm -rf "$RUN"' EXIT
+mkdir "$RUN/pids"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'stack: %s\n' "$*" >&2; exit 1; }
+
+# shellcheck source=scenarios.sh
+. "$HERE/scenarios.sh"
+
+# The made-up scenarios need no organisations.
+prepare_networks() { :; }
+
+title_x="a made-up scenario"
+title_y="another made-up scenario"
+
+passes() { ok "a step that passes"; }
+shut() { ok "a step that passes"; fail "the door is shut, 12 s after it was opened"; }
+other() { fail "the window is open"; }
+silent() { ok "a step that passes"; false; }
+
+failures=0
+
+# try NAME WANTED-EXIT WANTED-LINE -- ORDER, then VAR=VALUE... for the marks:
+# runs run_scenarios over the made-up scenarios, and holds its exit code and
+# one line of what it printed.
+try() {
+  local name=$1 code_wanted=$2 line_wanted=$3 order=$5 out code=0
+  shift 5
+  out=$(
+    ORDER=$order
+    for mark in "$@"; do eval "$mark"; done
+    run_scenarios 2>&1
+  ) || code=$?
+  if [ "$code" = "$code_wanted" ] && printf '%s\n' "$out" | grep -qF -- "$line_wanted"; then
+    printf '   ok  %s\n' "$name"
+    return
+  fi
+  failures=$((failures + 1))
+  printf '   NO  %s\n' "$name"
+  printf '       wanted exit %s and a line with: %s\n' "$code_wanted" "$line_wanted"
+  printf '       exit %s, and it printed:\n' "$code"
+  printf '%s\n' "$out" | sed 's/^/         /'
+}
+
+say "the outcome of a scenario"
+
+scenario_x() { passes; }
+try "a scenario that passes is PASS, and the run passes" \
+  0 "PASS  x  a made-up scenario" -- x
+
+scenario_x() { shut; }
+try "a scenario that fails is FAIL, and the run fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+try "marked, and failing at the step its mark names: XFAIL, and the run passes" \
+  0 "XFAIL x  a made-up scenario (expected: doors do not open, see the README)" -- x \
+  'known_x_step="the door is shut"' 'known_x="doors do not open, see the README"'
+
+scenario_x() { other; }
+try "marked, and failing at another step: FAIL, and the run fails" \
+  1 "FAIL  x  a made-up scenario (not the failure known_x expects, which is at: the door is shut)" -- x \
+  'known_x_step="the door is shut"' 'known_x="doors do not open, see the README"'
+
+scenario_x() { silent; }
+try "marked, and stopping with no step saying why: FAIL, and the run fails" \
+  1 "FAIL  x  a made-up scenario (it stopped with no step saying why, and known_x expects: the door is shut)" -- x \
+  'known_x_step="the door is shut"' 'known_x="doors do not open, see the README"'
+
+scenario_x() { passes; }
+try "marked, and passing: FAIL, and the run fails, so the mark goes with the fix" \
+  1 "FAIL  x  a made-up scenario (it passes now: remove known_x, which says: doors do not open, see the README)" -- x \
+  'known_x_step="the door is shut"' 'known_x="doors do not open, see the README"'
+
+say
+say "what a mark is"
+
+scenario_x() { shut; }
+try "a mark that names no step is refused before the scenario runs" \
+  1 "stack: known_x has no known_x_step" -- x \
+  'known_x="doors do not open, see the README"'
+
+try "a step with nothing said of what is wrong is refused too" \
+  1 "stack: known_x_step has no known_x" -- x \
+  'known_x_step="the door is shut"'
+
+try "the step is read as it stands, not as a pattern: one written as a pattern matches nothing" \
+  1 "FAIL  x  a made-up scenario (not the failure known_x expects" -- x \
+  'known_x_step="the door is shut, * s after"' 'known_x="doors do not open, see the README"'
+
+try "and any part of what the step said will do" \
+  0 "XFAIL x  a made-up scenario" -- x \
+  'known_x_step="12 s after it was opened"' 'known_x="doors do not open, see the README"'
+
+say
+say "one scenario after another"
+
+scenario_x() { shut; }
+scenario_y() { silent; }
+try "what an earlier scenario's step said is not taken for a later one's" \
+  1 "FAIL  y  another made-up scenario (it stopped with no step saying why" -- "x y" \
+  'known_y_step="the door is shut"' 'known_y="doors do not open, see the README"'
+
+scenario_y() { shut; }
+try "a marked scenario that fails as expected does not hide another's failure" \
+  1 "FAIL  x  a made-up scenario" -- "x y" \
+  'known_y_step="the door is shut"' 'known_y="doors do not open, see the README"'
+
+say
+if [ "$failures" != 0 ]; then
+  say "$failures of the harness's own rules do not hold"
+  exit 1
+fi
+say "the harness's own rules hold"

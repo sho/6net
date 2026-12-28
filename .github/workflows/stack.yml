@@ -83,6 +83,10 @@ jobs:
             stack-${{ runner.os }}-${{ matrix.half }}-
             stack-${{ runner.os }}-
 
+      # The runner's own rules, on made-up scenarios: what counts as an
+      # expected failure and what does not. No stack, a second or two.
+      - run: stack/selftest
+
       - run: stack/run "--$HALF" ${HEAD_REF:+--head-ref "$HEAD_REF"}
         env:
           HALF: ${{ matrix.half }}
