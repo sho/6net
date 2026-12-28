@@ -7,6 +7,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
@@ -243,6 +244,35 @@ defmodule Sixnet.Release do
   defp line(name, values) do
     String.pad_trailing(name, 28) <>
       Enum.map_join(values, &(&1 |> to_string() |> String.pad_leading(10)))
+  end
+
+  @doc """
+  Numbers every device more than one tenant has claimed whose numbers are not
+  complete (`Sixnet.Overlay.TenantRevisions`). Run it once when the release
+  that first has the tables is deployed, and before that release takes
+  writes where that can be done:
+
+      bin/sixnet eval 'Sixnet.Release.fill_tenant_revisions()'
+
+  It prints counts and nothing of any device. It is safe to run again, and
+  while the service runs: a device that is complete is left as it is, and
+  each device is filled in a transaction of its own under the render lock,
+  so a render of it waits for that one device.
+
+  A device it has not reached is read from its stored revisions meanwhile,
+  to the same answer, and the first render that writes for it fills it then.
+  That render reads the device's whole stored history under the render lock,
+  which every other render waits on. Running this first is what keeps that
+  out of the renders.
+  """
+  def fill_tenant_revisions do
+    {:ok, %{devices: devices, filled: filled, rows: rows}} =
+      with_services(fn -> {:ok, TenantRevisions.fill_all()} end)
+
+    IO.puts(
+      "#{devices} devices are claimed by more than one tenant: " <>
+        "filled #{filled} (#{rows} rows), #{devices - filled} were complete"
+    )
   end
 
   @doc """

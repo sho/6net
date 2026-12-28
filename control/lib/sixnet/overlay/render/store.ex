@@ -4,6 +4,13 @@ defmodule Sixnet.Overlay.Render.Store do
   `overlay_changes` and `overlay_render_marks`, and the only place the
   compaction horizon is decided.
 
+  A World or config stored for a device more than one tenant has claimed is
+  also numbered for each of those tenants, in the same transaction:
+  `put_world/4` and `put_config/4` call
+  `Sixnet.Overlay.TenantRevisions.record/3`, which writes
+  `overlay_tenant_revisions` and `overlay_tenant_revision_marks`. So a stored
+  revision and a tenant's number for it commit together or not at all.
+
   `Sixnet.Overlay.Render` renders; this stores. The renderer is pure —
   documents in, JSON out, no queries — and everything that needs to know how
   those documents are *numbered* is here, so the numbering rule has one home
@@ -104,6 +111,7 @@ defmodule Sixnet.Overlay.Render.Store do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.RenderMark
+  alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.AfterCommit
   alias Sixnet.Events
@@ -254,6 +262,7 @@ defmodule Sixnet.Overlay.Render.Store do
                  world_revision: revision
                })
              ) do
+        :ok = TenantRevisions.record(repo, :world, world)
         announce(seq)
         {:ok, {world, change}}
       end
@@ -358,6 +367,7 @@ defmodule Sixnet.Overlay.Render.Store do
                renderer_version,
                rendered
              ) do
+        :ok = TenantRevisions.record(repo, :config, written)
         announce_config(node_id)
         {:ok, written}
       end
@@ -536,11 +546,26 @@ defmodule Sixnet.Overlay.Render.Store do
   has not moved in a year still has to have one to serve.
 
   **Nothing calls this, and nothing may until one thing is done.** A tenant
-  reads a device another tenant has too by numbers of its own, which
-  `Sixnet.Overlay.TenantView` counts from the stored revisions by position.
-  Deleting the old ones renumbers the rest for that tenant, and how far they
-  moved says how many of the other tenant's changes went. That numbering must
-  come from stored facts that survive pruning before retention is switched on.
+  reads a device another tenant has too by numbers of its own. The numbers
+  and their times are stored facts now (`Sixnet.Overlay.TenantRevisions`),
+  and deleting a stored revision moves none of them. But the documents are
+  not: each of a tenant's rows names the stored revision its document is cut
+  from when it is read. So this would have to keep every stored revision a
+  row names, which this does not do:
+
+    * A tenant's newest is not always the node's latest. Deleting it leaves
+      the tenant reading nothing where it had a document, and the next append
+      with nothing to compare a new revision with.
+    * A tenant's older numbers would read as not found, where a node one
+      tenant has loses its old revisions too. Which of a tenant's numbers
+      were gone would follow the other tenant's writes, though: a revision
+      is kept for being the latest, and the other tenant's change ends that.
+    * A fill (`Sixnet.Overlay.TenantRevisions.fill/4`) counts from every
+      stored revision, and would number a pruned history from what is left.
+      So no device may be left to fill once revisions have been deleted.
+
+  Before retention is switched on, either this keeps what the rows name and
+  nothing is left unfilled, or the rows hold the documents.
   """
   @spec prune_revisions(Ecto.Repo.t(), DateTime.t()) ::
           {:ok, %{world_revisions: non_neg_integer(), node_config_revisions: non_neg_integer()}}

@@ -35,9 +35,17 @@ defmodule Sixnet.DataCase do
 
   @doc """
   Sets up the sandbox based on the test tags.
+
+  A test may hold its connection for two minutes. One that needs longer says
+  how long with `@tag ownership_timeout: milliseconds`, beside its `:timeout`.
   """
   def setup_sandbox(tags) do
-    pid = Ecto.Adapters.SQL.Sandbox.start_owner!(Sixnet.Repo, shared: not tags[:async])
+    held =
+      if tags[:ownership_timeout], do: [ownership_timeout: tags[:ownership_timeout]], else: []
+
+    pid =
+      Ecto.Adapters.SQL.Sandbox.start_owner!(Sixnet.Repo, [shared: not tags[:async]] ++ held)
+
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
   end
 

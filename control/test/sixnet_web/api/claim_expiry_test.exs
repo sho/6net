@@ -14,6 +14,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
+  import ExUnit.CaptureIO
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Ledger
@@ -34,8 +35,11 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.TenantRevision
+  alias Sixnet.Overlay.TenantRevisionMark
   alias Sixnet.Overlay.TenantView
   alias Sixnet.Overlay.WorldRevision
+  alias Sixnet.Release
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias SixnetWeb.OverlayRouter
@@ -814,6 +818,35 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
     defp open?(tenant, laptop),
       do: allowed?(tenant, hd(tenant.networks), laptop.id, tenant.server, 8080)
 
+    test "always has a list of the tenant's places in a config it reads, and never an empty one",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      three = tenant!("https://three.example")
+
+      # Every config the tenant can read: the newest and each numbered one.
+      places = fn tenant ->
+        for {200, %{"config" => %{"rendered" => rendered}}} <- readable(tenant, laptop) do
+          assert [_place | _rest] = rendered["grants"]
+          length(rendered["grants"])
+        end
+      end
+
+      steps = [
+        fn -> lapse!(two, laptop) end,
+        fn -> lapse!(one, laptop) end,
+        fn -> renew!(two, laptop) end,
+        fn -> renew!(one, laptop) end,
+        fn -> attach!(three, laptop, hd(one.networks), %{label: "work"}) end
+      ]
+
+      for step <- [fn -> :ok end | steps] do
+        step.()
+        for tenant <- [one, two], do: assert(places.(tenant) != [])
+      end
+
+      assert places.(three) != []
+    end
+
     for {lapsed, other} <- [{:one, :two}, {:two, :one}] do
       test "is out of #{lapsed}'s networks when its claim lapses, and not #{other}'s", ctx do
         lapsed = Map.fetch!(ctx, unquote(lapsed))
@@ -1104,9 +1137,40 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       {conn.status, Jason.decode!(conn.resp_body)}
     end
 
+    # In a test every revision is stored in the one transaction, so they all
+    # have its time, and a time that moved would not show. This gives each
+    # stored revision of the device a time of its own, by its number, and each
+    # of a tenant's rows the time of the stored revision it names, which is
+    # the time it was written with.
+    defp restamp!(laptop, rows? \\ true) do
+      for {table, document, offset} <- [
+            {"world_revisions", "world", 0},
+            {"node_config_revisions", "config", 30}
+          ] do
+        Repo.query!(
+          "UPDATE #{table} SET at = timestamptz '2026-01-01 00:00:00Z' " <>
+            "+ make_interval(secs => revision * 60 + $2) WHERE node_id = $1",
+          [Ecto.UUID.dump!(laptop.id), offset]
+        )
+
+        rows? &&
+          Repo.query!(
+            "UPDATE overlay_tenant_revisions AS mine SET at = stored.at FROM #{table} AS stored " <>
+              "WHERE mine.node_id = $1 AND mine.document = $2 " <>
+              "AND stored.node_id = mine.node_id AND stored.revision = mine.stored_revision",
+            [Ecto.UUID.dump!(laptop.id), document]
+          )
+      end
+
+      :ok
+    end
+
     # All a tenant can read of the device's documents: the newest, and each
-    # numbered one up to two past the newest, found or not.
-    defp readable(tenant, laptop) do
+    # numbered one up to two past the newest, found or not. Each with the
+    # time it was stored, which `restamp!/1` makes its own.
+    defp readable(tenant, laptop, opts \\ []) do
+      if Keyword.get(opts, :restamp, true), do: restamp!(laptop)
+
       {200, %{"world" => %{"revision" => worlds}, "config" => %{"revision" => configs}}} =
         current = world(tenant, laptop)
 
@@ -1122,6 +1186,19 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
     defp health(tenant),
       do: call!(tenant.credential, :get, "/networks/#{hd(tenant.networks)}/health", 200)
+
+    # Every config the device has so far was stored at this time, and each
+    # tenant's own revisions of it with it.
+    defp aged!(laptop, at) do
+      Repo.update_all(from(row in NodeConfigRevision, where: row.node_id == ^laptop.id),
+        set: [at: at]
+      )
+
+      Repo.update_all(
+        from(row in TenantRevision, where: row.node_id == ^laptop.id and row.document == :config),
+        set: [at: at]
+      )
+    end
 
     for {moves, other} <- [{:one, :two}, {:two, :one}] do
       test "reads the same to #{other}, numbers and all, whatever #{moves}'s claim on it does",
@@ -1230,9 +1307,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       ago = &DateTime.add(DateTime.utc_now(), -&1, :second)
 
       # Every config so far is two hours old, and the device was seen an hour ago.
-      Repo.update_all(from(row in NodeConfigRevision, where: row.node_id == ^laptop.id),
-        set: [at: ago.(7_200)]
-      )
+      aged!(laptop, ago.(7_200))
 
       Sixnet.OverlayFixtures.presence_fixture(Repo.get!(Node, laptop.id))
 
@@ -1393,20 +1468,18 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       laptop
     end
 
-    # What a tenant can read of a device that says how its own claim on it
-    # stands: both documents' numbers and how many places each has, whether
-    # it is told where it lapsed, the node, and the path check.
+    # All a tenant can read of a device that says how its own claim on it
+    # stands: both documents whole, by every number it has, the node, and
+    # the path check.
     defp standing_of(tenant, laptop) do
-      {200, %{"world" => world, "config" => config}} = world(tenant, laptop)
+      [{200, %{"world" => world, "config" => config}} | numbered] = readable(tenant, laptop)
 
       %{
-        config: config["revision"],
-        grants: length(config["rendered"]["grants"]),
-        told_where?: Map.has_key?(config["rendered"], "lapsed"),
-        world: world["revision"],
-        addresses: length(world["rendered"]["addresses"]),
-        claim_lapsed: node(tenant, laptop)["claim_lapsed"],
-        open?: open?(tenant, laptop)
+        world: world,
+        config: config,
+        numbered: numbered,
+        node: node(tenant, laptop),
+        check: check(tenant, hd(tenant.networks), laptop.id, tenant.server, 8080)
       }
     end
 
@@ -1432,8 +1505,10 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
         columns = [live: ctx.laptop, lapsed: gone, never: alone]
         before = for {column, laptop} <- columns, do: {column, standing_of(reader, laptop)}
 
-        for {_column, %{grants: grants, addresses: addresses, open?: open?}} <- before do
-          assert {grants, addresses, open?} == {2, 2, true}
+        for {column, was} <- before do
+          assert %{"allowed" => true} = was.check, "#{column}"
+          assert length(was.config["rendered"]["grants"]) == 2, "#{column}"
+          assert length(was.world["rendered"]["addresses"]) == 2, "#{column}"
         end
 
         case unquote(left) do
@@ -1447,25 +1522,62 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
             run_jobs()
         end
 
-        # Its World is written without its addresses in every column, and its
-        # config is the one it had: no new number, its places, no list.
         for {column, laptop} <- columns do
           was = Keyword.fetch!(before, column)
+          now = standing_of(reader, laptop)
+          number = was.world["revision"]
 
-          assert standing_of(reader, laptop) == %{
-                   config: was.config,
-                   grants: 2,
-                   told_where?: false,
-                   world: was.world + 1,
-                   addresses: 0,
-                   claim_lapsed: unquote(left) == :lapse,
-                   # The check reads a closed network's paths as they stand.
-                   open?: unquote(left) == :close
-                 },
+          # Its World is the one it had, written again without its places:
+          # the next number, a time of its own, and nothing else different.
+          assert now.world["revision"] == number + 1, "#{column}"
+          assert now.world["at"] > was.world["at"], "#{column}"
+
+          assert now.world["rendered"] ==
+                   Map.merge(was.world["rendered"], %{
+                     "addresses" => [],
+                     "dns" => [],
+                     "filters" => [],
+                     "names" => [],
+                     "revision" => number + 1
+                   }),
                  "#{column}"
+
+          # Its config is the one it had, whole: the number, the time, its
+          # places, and no list of where it lapsed. And so is every numbered
+          # answer it could read before.
+          #
+          # But for `gateway`, which tells a device another tenant has ever
+          # claimed from one that is alone. The first is shown the gateway its
+          # own networks give it now, and with no live place that is none. The
+          # second is shown the config it was last given, which has one. It
+          # does not tell the other tenant's claim live from lapsed.
+          as_now = if column == :never, do: & &1, else: &without_gateway/1
+          assert now.config == as_now.(was.config), "#{column}"
+
+          assert Enum.take(now.numbered, number) ==
+                   was.numbered
+                   |> Enum.take(number)
+                   |> Enum.map(fn {200, read} -> {200, Map.update!(read, "config", as_now)} end),
+                 "#{column}"
+
+          # The node says which it was, and the check why nothing passes.
+          {changed, reason} =
+            case unquote(left) do
+              :lapse -> {%{"claim_lapsed" => true}, "claim_expired"}
+              :close -> {%{"control_closed" => true}, "network_closed"}
+            end
+
+          assert Map.delete(now.node, "claim_expires_at") ==
+                   was.node |> Map.merge(changed) |> Map.delete("claim_expires_at"),
+                 "#{column}"
+
+          assert now.check == %{"allowed" => false, "reason" => reason}, "#{column}"
         end
       end
     end
+
+    defp without_gateway(nil), do: nil
+    defp without_gateway(config), do: put_in(config, ["rendered", "gateway"], nil)
 
     # The second tenant's first revision is the first it has a place in. What
     # the device was given before is the first tenant's history: its places,
@@ -1507,7 +1619,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert {200, %{"world" => %{"revision" => 1}, "config" => %{"revision" => 1}}} =
                world(three, old)
 
-      for {200, %{"world" => world, "config" => config}} <- readable(three, old) do
+      for {200, %{"world" => world, "config" => config}} <- readable(three, old, restamp: false) do
         for document <- [world, config], document do
           {:ok, at, 0} = DateTime.from_iso8601(document["at"])
           assert DateTime.diff(at, long_ago, :second) > 39 * @day
@@ -1564,52 +1676,458 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
     # Config revisions of the device that differ in nothing but the version
     # of the node's software they name, written after the ones it has.
-    defp configs!(laptop, versions) do
-      latest = latest(NodeConfigRevision, laptop)
+    ## A tenant's own numbers, kept (`Sixnet.Overlay.TenantRevisions`)
 
-      rows =
-        for {version, index} <- Enum.with_index(versions, 1) do
-          update = Map.put(latest.rendered["update"], "latest_version", version)
-
-          %{
-            node_id: laptop.id,
-            revision: latest.revision + index,
-            renderer_version: latest.renderer_version,
-            rendered: %{
-              latest.rendered
-              | "revision" => latest.revision + index,
-                "update" => update
-            }
-          }
-        end
-
-      Repo.insert_all(NodeConfigRevision, rows)
+    # Every number kept for the device, each tenant's and each document's in
+    # order, with the times `restamp!/1` gives them.
+    defp numbers(laptop) do
+      restamp!(laptop)
+      kept(laptop)
     end
 
-    test "is numbered within the newest of its stored revisions, and no further back", ctx do
-      %{two: two, laptop: laptop} = ctx
-      bound = TenantView.history()
+    defp kept(laptop) do
+      Repo.all(
+        from(row in TenantRevision,
+          where: row.node_id == ^laptop.id,
+          order_by: [row.tenant_id, row.document, row.number],
+          select: map(row, [:tenant_id, :document, :number, :stored_revision, :at])
+        )
+      )
+    end
 
-      # Read by number without a World of that number, which the API has
-      # none of here and answers 404 for.
-      version = fn tenant, number ->
-        config = TenantView.own(laptop.id, tenant.id, number).config
-        config && config.rendered["update"]["latest_version"]
+    # The stored revision of each document the device's numbers go through,
+    # and the newest it has stored.
+    defp through(laptop) do
+      Map.new(
+        Repo.all(
+          from(mark in TenantRevisionMark,
+            where: mark.node_id == ^laptop.id,
+            select: {mark.document, mark.through}
+          )
+        )
+      )
+    end
+
+    defp stored_through(laptop) do
+      for {document, schema} <- [world: WorldRevision, config: NodeConfigRevision], into: %{} do
+        {document,
+         Repo.aggregate(from(row in schema, where: row.node_id == ^laptop.id), :max, :revision)}
+      end
+    end
+
+    defp complete?(laptop), do: through(laptop) == stored_through(laptop)
+
+    # The device as one with a history from before its numbers were kept.
+    defp forget!(laptop) do
+      for schema <- [TenantRevision, TenantRevisionMark],
+          do: Repo.delete_all(from(row in schema, where: row.node_id == ^laptop.id))
+
+      :ok
+    end
+
+    # What a release from before the numbers leaves of the writes since
+    # `marks`: the stored revisions, with no number kept for them and no mark
+    # moved.
+    defp old_release!(laptop, marks) do
+      for {document, through} <- marks do
+        Repo.delete_all(
+          from(row in TenantRevision,
+            where: row.node_id == ^laptop.id and row.document == ^document,
+            where: row.stored_revision > ^through
+          )
+        )
+
+        Repo.update_all(
+          from(mark in TenantRevisionMark,
+            where: mark.node_id == ^laptop.id and mark.document == ^document
+          ),
+          set: [through: through]
+        )
       end
 
-      # As many as are read, each one a change to this tenant: they are all
-      # of its revisions, and the ones from before are not read.
-      configs!(laptop, for(number <- 1..bound, do: "1.0.#{number}"))
-      assert {200, %{"config" => %{"revision" => ^bound}}} = world(two, laptop)
-      assert version.(two, 1) == "1.0.1"
-      assert version.(two, bound) == "1.0.#{bound}"
+      :ok
+    end
 
-      # One more, and the oldest of those is read no longer.
-      configs!(laptop, ["1.0.#{bound + 1}"])
-      assert {200, %{"config" => %{"revision" => ^bound}}} = world(two, laptop)
-      assert version.(two, 1) == "1.0.2"
-      assert version.(two, bound) == "1.0.#{bound + 1}"
-      assert version.(two, bound + 1) == nil
+    # The device was last heard from before any of its revisions were stored,
+    # as `restamp!/1` dates them: `health` then lists it as behind, with the
+    # tenant's own number and time for its newest config.
+    defp unseen!(laptop) do
+      Sixnet.OverlayFixtures.presence_fixture(Repo.get!(Node, laptop.id))
+
+      Repo.update_all(from(row in NodePresence, where: row.node_id == ^laptop.id),
+        set: [last_seen_at: ~U[2025-12-01 00:00:00.000000Z]]
+      )
+    end
+
+    defp stale(tenant), do: health(tenant)["stale_config_revisions"]
+
+    # Changes of each tenant's own and of the other's, a few of each.
+    defp history!(%{one: one, two: two, laptop: laptop}) do
+      lapse!(one, laptop)
+      renew!(one, laptop)
+      service!(two.credential, hd(two.networks), laptop.id, 9000)
+      run_jobs()
+      lapse!(two, laptop)
+      renew!(two, laptop)
+      service!(one.credential, hd(one.networks), laptop.id, 9100)
+      run_jobs()
+    end
+
+    # What `fun` writes to the database, as the statements it sends.
+    defp writes(fun) do
+      test = self()
+      handler = {__MODULE__, :writes, System.unique_integer([:positive])}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if self() == test and query =~ ~r/^\s*(INSERT|UPDATE|DELETE)\b/i,
+            do: send(test, {handler, query})
+        end,
+        nil
+      )
+
+      result = fun.()
+      :telemetry.detach(handler)
+      {result, drained(handler, [])}
+    end
+
+    defp drained(handler, statements) do
+      receive do
+        {^handler, statement} -> drained(handler, [statement | statements])
+      after
+        0 -> Enum.reverse(statements)
+      end
+    end
+
+    test "is numbered the same as it is written, by the release command, by the first write, and with nothing kept",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      history!(ctx)
+      unseen!(laptop)
+
+      # Both documents by every number, and what `health` says it is behind.
+      read = fn -> for tenant <- [one, two], do: {readable(tenant, laptop), stale(tenant)} end
+
+      # As it was written: each stored revision numbered as it was stored.
+      appended = numbers(laptop)
+      assert Enum.count(appended, &(&1.number > 1)) > 4
+      assert complete?(laptop)
+      answers = read.()
+
+      for {[{200, %{"config" => config}} | _numbered], behind} <- answers do
+        assert [%{"node_id" => node_id, "latest" => latest, "rendered_at" => at}] = behind
+        assert {node_id, latest, at} == {laptop.id, config["revision"], config["at"]}
+      end
+
+      # With nothing kept, as for a history from before the numbers: counted
+      # from the stored revisions, to the same answers, and reading keeps none.
+      forget!(laptop)
+      assert read.() == answers
+      assert numbers(laptop) == []
+      assert through(laptop) == %{}
+
+      # The release command, which says how many and nothing of the device.
+      said = capture_io(fn -> Release.fill_tenant_revisions() end)
+      assert said =~ "1 devices are claimed by more than one tenant"
+      assert said =~ "filled 1 (#{length(appended)} rows), 0 were complete"
+      refute said =~ laptop.id
+      assert numbers(laptop) == appended
+      assert complete?(laptop)
+      assert read.() == answers
+
+      # Again, and it fills none.
+      assert capture_io(fn -> Release.fill_tenant_revisions() end) =~
+               "filled 0 (0 rows), 1 were complete"
+
+      assert numbers(laptop) == appended
+
+      # The first write to a device with nothing kept: all that went before
+      # it is numbered as it was, and the write itself after.
+      forget!(laptop)
+      newest = stored_through(laptop)
+      service!(two.credential, hd(two.networks), laptop.id, 9200)
+      run_jobs()
+      assert complete?(laptop)
+      filled = numbers(laptop)
+      {before, since} = Enum.split_with(filled, &(&1.stored_revision <= newest[&1.document]))
+      assert before == appended
+
+      assert Enum.sort(for row <- since, do: {row.tenant_id, row.document}) ==
+               Enum.sort([{two.id, :world}, {two.id, :config}])
+
+      # Which is what the stored revisions give for all of it, and the
+      # release command.
+      answers = read.()
+      forget!(laptop)
+      assert read.() == answers
+      capture_io(fn -> Release.fill_tenant_revisions() end)
+      assert numbers(laptop) == filled
+    end
+
+    test "that a release from before the numbers wrote to reads as if this one had, and is numbered again by the next write",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      history!(ctx)
+      unseen!(laptop)
+      read = fn -> for tenant <- [one, two], do: readable(tenant, laptop) end
+      marks = through(laptop)
+      before = numbers(laptop)
+
+      # A change of each tenant's own, as this release writes it: what an
+      # unbroken history reads.
+      for {tenant, port} <- [{one, 9300}, {two, 9200}] do
+        service!(tenant.credential, hd(tenant.networks), laptop.id, port)
+        run_jobs()
+      end
+
+      unbroken = numbers(laptop)
+      assert length(unbroken) > length(before)
+      answers = read.()
+      behind = for tenant <- [one, two], do: stale(tenant)
+      assert [[_listed], [_too]] = behind
+
+      # The same two writes as a release from before the numbers makes them.
+      old_release!(laptop, marks)
+      refute complete?(laptop)
+      assert numbers(laptop) == before
+
+      # Read as the unbroken history is, and nothing is written by reading.
+      restamp!(laptop)
+
+      {read_behind, statements} =
+        writes(fn ->
+          {for(tenant <- [one, two], do: readable(tenant, laptop, restamp: false)),
+           for(tenant <- [one, two], do: stale(tenant))}
+        end)
+
+      assert read_behind == {answers, behind}
+      assert statements == []
+      assert kept(laptop) == before
+      assert through(laptop) == marks
+
+      # The next write finds the numbers behind, and writes them all again:
+      # those of the unbroken history, and its own.
+      newest = stored_through(laptop)
+      service!(two.credential, hd(two.networks), laptop.id, 9400)
+      run_jobs()
+      assert complete?(laptop)
+      repaired = numbers(laptop)
+      {old, since} = Enum.split_with(repaired, &(&1.stored_revision <= newest[&1.document]))
+      assert old == unbroken
+
+      assert Enum.sort(for row <- since, do: {row.tenant_id, row.document}) ==
+               Enum.sort([{two.id, :world}, {two.id, :config}])
+
+      # The first tenant reads what it read, and the second every number it
+      # had as it was: both documents up to the fewer, and the Worlds past it.
+      [was_one, [current | was_two]] = answers
+      [now_one, [_current | now_two]] = read.()
+      assert now_one == was_one
+
+      {200, %{"world" => %{"revision" => worlds}, "config" => %{"revision" => configs}}} = current
+      both = min(worlds, configs)
+      assert both > 2
+      assert Enum.take(now_two, both) == Enum.take(was_two, both)
+      worlds_of = &for({200, %{"world" => world}} <- &1, do: world)
+      assert Enum.take(worlds_of.(now_two), worlds) == Enum.take(worlds_of.(was_two), worlds)
+    end
+
+    test "dates each of a tenant's numbers by the revision it was stored as", ctx do
+      %{two: two, laptop: laptop} = ctx
+      history!(ctx)
+
+      stored = fn ->
+        for {document, schema} <- [world: WorldRevision, config: NodeConfigRevision],
+            row <- Repo.all(from(row in schema, where: row.node_id == ^laptop.id)),
+            into: %{},
+            do: {{document, row.revision}, row.at}
+      end
+
+      # Filled: each stored revision has a time of its own, and no number yet.
+      forget!(laptop)
+      restamp!(laptop, false)
+      capture_io(fn -> Release.fill_tenant_revisions() end)
+      times = stored.()
+      filled = kept(laptop)
+      assert length(Enum.uniq_by(filled, & &1.at)) > 4
+      for row <- filled, do: assert(row.at == times[{row.document, row.stored_revision}])
+
+      # Appended: the new number has the time of the revision just stored,
+      # which is none of theirs.
+      service!(two.credential, hd(two.networks), laptop.id, 9200)
+      run_jobs()
+      assert [_world, _config] = new = kept(laptop) -- filled
+
+      for row <- new do
+        assert row.stored_revision == stored_through(laptop)[row.document]
+        assert row.at == stored.()[{row.document, row.stored_revision}]
+        refute row.at in Map.values(times)
+      end
+    end
+
+    test "reads on from the numbers and times its first tenant had: once a second claims it, before anything is written, and after the second lets it go",
+         ctx do
+      %{one: one} = ctx
+      three = tenant!("https://three.example")
+      old = join!(one, %{label: "old", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: old.id, service_id: one.web, expires_at: in_an_hour()})
+      service!(one.credential, hd(one.networks), old.id, 9000)
+      run_jobs()
+
+      # One tenant's alone: read by its stored numbers, and none is kept.
+      refute TenantView.shared?(old.id, one.id)
+      alone = readable(one, old)
+      assert kept(old) == []
+      assert through(old) == %{}
+
+      # Claimed by a second, and nothing stored since: counted from its
+      # stored revisions.
+      stored = written(old)
+      material = Map.take(mint!(three, %{label: "work"}), ~w(enrollment_id nonce))
+
+      assert {200, _attached} =
+               as_device(old, hd(one.networks), :post, "/overlay/enroll/attach", material)
+
+      assert TenantView.shared?(old.id, one.id)
+      assert written(old) == stored
+      # The numbers and the times are those it had alone, and each of its
+      # places names the sign-in address the document does, as the enrolling
+      # tenant reads them of a device two tenants have.
+      between = readable(one, old)
+      assert between == originated(alone)
+      refute between == alone
+      assert kept(old) == []
+
+      # The first write: its numbers are kept from then, to the same answers.
+      run_jobs()
+      assert written(old) != stored
+      assert complete?(old)
+      assert Enum.any?(numbers(old), &(&1.tenant_id == one.id))
+      assert readable(one, old) == between
+
+      # The second lets it go: the first still reads by its kept numbers,
+      # which go on from where they were at its next change.
+      call!(three.credential, :delete, "/nodes/#{old.id}", 200, %{reason: "left"})
+      run_jobs()
+      assert complete?(old)
+      assert readable(one, old) == between
+      [{200, %{"config" => %{"revision" => configs}}} | _numbered] = between
+      service!(one.credential, hd(one.networks), old.id, 9100)
+      run_jobs()
+      assert complete?(old)
+      assert {200, %{"config" => %{"revision" => next}}} = world(one, old)
+      assert next == configs + 1
+      assert Enum.take(tl(readable(one, old)), configs) == Enum.take(tl(between), configs)
+    end
+
+    # Each answer with the config's own `origin` on each of its places.
+    defp originated(answers) do
+      for answer <- answers do
+        case answer do
+          {200, %{"config" => %{"rendered" => %{"origin" => origin, "grants" => grants}}} = body} ->
+            grants = Enum.map(grants, &Map.put(&1, "origin", origin))
+            {200, put_in(body, ["config", "rendered", "grants"], grants)}
+
+          other ->
+            other
+        end
+      end
+    end
+
+    # The answers a tenant is given for the device: the newest, and these
+    # numbers.
+    defp sampled(tenant, laptop) do
+      restamp!(laptop)
+
+      {200, %{"world" => %{"revision" => worlds}, "config" => %{"revision" => configs}}} =
+        current = world(tenant, laptop)
+
+      numbers = Enum.uniq([1, 2, div(configs, 2), configs - 1, configs, worlds, configs + 1])
+      [current | for(number <- numbers, number > 0, do: world(tenant, laptop, number))]
+    end
+
+    # A tenant that changes a device two hundred times can do it in seconds.
+    # What it reads must then still not move with the other tenant's claim.
+    for {reader, moves} <- [{:one, :two}, {:two, :one}] do
+      test "reads the same to #{reader} once it has changed it two hundred times itself, whatever #{moves}'s claim then does",
+           ctx do
+        reader = Map.fetch!(ctx, unquote(reader))
+        moves = Map.fetch!(ctx, unquote(moves))
+        %{laptop: laptop} = ctx
+        home = hd(reader.networks)
+
+        for port <- 9001..9110 do
+          id = service!(reader.credential, home, laptop.id, port)
+          run_jobs()
+          call!(reader.credential, :delete, "/networks/#{home}/services/#{id}", 200)
+          run_jobs()
+        end
+
+        [_worlds, configs] = written(laptop)
+        assert configs > 220
+        before = sampled(reader, laptop)
+        [{200, %{"config" => %{"revision" => own}}} | _numbered] = before
+        assert own > 220
+        seen = health(reader)["stale_config_revisions"]
+
+        for step <- [&lapse!/2, &renew!/2, &lapse!/2, &renew!/2] do
+          step.(moves, laptop)
+          assert written(laptop) |> List.last() > configs
+          assert sampled(reader, laptop) == before
+          assert health(reader)["stale_config_revisions"] == seen
+        end
+      end
+    end
+
+    # However many revisions the other tenant's changes have stored: past the
+    # two hundred a read once went back, and well past them.
+    for {reader, moves, past} <- [{:two, :one, 1_050}, {:one, :two, 220}] do
+      @tag timeout: 900_000, ownership_timeout: 900_000
+      test "reads the same to #{reader}, is not behind to it and costs it the same, #{past} revisions of #{moves}'s lapses and renewals on",
+           ctx do
+        reader = Map.fetch!(ctx, unquote(reader))
+        moves = Map.fetch!(ctx, unquote(moves))
+        %{laptop: laptop} = ctx
+        past = unquote(past)
+
+        # The device was last seen an hour ago, after every config so far.
+        ago = &DateTime.add(DateTime.utc_now(), -&1, :second)
+        Sixnet.OverlayFixtures.presence_fixture(Repo.get!(Node, laptop.id))
+
+        Repo.update_all(from(row in NodePresence, where: row.node_id == ^laptop.id),
+          set: [last_seen_at: ago.(3_600)]
+        )
+
+        before = sampled(reader, laptop)
+        {seen, health_cost} = queries(fn -> health(reader)["stale_config_revisions"] end)
+        assert seen == []
+        {_read, cost} = queries(fn -> world(reader, laptop) end)
+
+        same! = fn ->
+          assert sampled(reader, laptop) == before
+
+          assert queries(fn -> health(reader)["stale_config_revisions"] end) ==
+                   {seen, health_cost}
+
+          assert {_read, ^cost} = queries(fn -> world(reader, laptop) end)
+        end
+
+        Stream.repeatedly(fn ->
+          lapse!(moves, laptop)
+          renew!(moves, laptop)
+          least = laptop |> written() |> Enum.min()
+          # Each cycle around the two hundredth revision and the last, and
+          # every twentieth between.
+          if least in 190..230 or least > past - 20 or rem(least, 40) < 4, do: same!.()
+          least
+        end)
+        |> Enum.find(&(&1 > past))
+
+        same!.()
+        assert complete?(laptop)
+      end
     end
 
     defp queries(fun) do
@@ -1642,11 +2160,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
     # other tenant has too.
     defp behind!(tenant, laptop) do
       ago = &DateTime.add(DateTime.utc_now(), -&1, :second)
-
-      Repo.update_all(from(row in NodeConfigRevision, where: row.node_id == ^laptop.id),
-        set: [at: ago.(7_200)]
-      )
-
+      aged!(laptop, ago.(7_200))
       Sixnet.OverlayFixtures.presence_fixture(Repo.get!(Node, laptop.id))
 
       Repo.update_all(from(row in NodePresence, where: row.node_id == ^laptop.id),
