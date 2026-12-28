@@ -143,7 +143,17 @@ defmodule Sixnet.Api.Inspection do
   defp timeline_node(tenant, network, id),
     do: with({:ok, node} <- Lookup.past_node(tenant, network, id), do: {:ok, node.id})
 
-  @doc "Whether `from` may reach `to` on `port`, and by which path or why not."
+  @doc """
+  Whether `from` may reach `to` on `port`, and by which path or why not.
+
+  A closed network carries nothing: the renderer leaves its paths out of every
+  document (`Sixnet.Overlay.RenderWorker`, "A closed organization"), while its
+  grants, services and policy stay as they were for a reopening. So between
+  two of its nodes the answer is `network_closed` whatever those rows would
+  permit, and it is the rows' answer again once the network is reopened. A
+  request that cannot be read, and an end that is not the network's, are
+  answered as in an open one.
+  """
   @spec check(Tenant.t(), term(), map()) :: {:ok, map()} | error()
   def check(tenant, network_id, %{"from" => from, "to" => to, "port" => port} = params)
       when is_binary(from) and is_binary(to) do
@@ -152,14 +162,17 @@ defmodule Sixnet.Api.Inspection do
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, port} <- positive(port, 65_535) do
       case Overlay.check(network, from, to, port, proto) do
-        {:allowed, path} ->
-          {:ok, path |> Map.take([:reach_grant_id, :basis, :service]) |> Map.put(:allowed, true)}
-
         {:denied, %{reason: :invalid_proto}} ->
           {:error, :invalid}
 
         {:denied, %{reason: :cross_org}} ->
           {:ok, %{allowed: false, reason: :not_in_network}}
+
+        _path_or_refusal when not is_nil(network.closed_at) ->
+          {:ok, %{allowed: false, reason: :network_closed}}
+
+        {:allowed, path} ->
+          {:ok, path |> Map.take([:reach_grant_id, :basis, :service]) |> Map.put(:allowed, true)}
 
         {:denied, %{reason: reason}} ->
           {:ok, %{allowed: false, reason: reason}}
