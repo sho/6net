@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1730,4 +1731,136 @@ func BenchmarkMapChangedEveryFlowItsOwn(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A connection the node's rules admitted, as its dial began or as it was
+// held, is never said to be one they have not admitted.
+func TestADialledConnectionThatWasAdmittedIsNotSaidToBeUnadmitted(t *testing.T) {
+	s, clock := record()
+	var said []string
+	s.say = func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+	s.learn(rules(t, rule(peer+"/128", 9301, 9301, device+"/128")))
+
+	s.holdDialled(&stub{}, fl(device, peer, 9301), false) // admitted as it is held
+	s.holdDialled(&stub{}, fl(device, peer, 9302), true)  // admitted as its dial began, and not since
+	for range 5 {
+		clock.pass(Unadmitted)
+		s.sweep()
+	}
+	for _, line := range said {
+		if contains(line, "not admitted") {
+			t.Fatalf("said of a connection the rules admitted: %q", line)
+		}
+	}
+}
+
+// A connection its holder closed while the record's rules were older than
+// the engine's has left the record: the reading that comes next asks nothing
+// about it, counts nothing and says nothing.
+func TestAConnectionClosedBeforeItWasAskedAboutIsNeverAsked(t *testing.T) {
+	s, clock, mark := stamped()
+	var said []string
+	s.say = func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+	none := rules(t, rule(peer+"/128", 9302, 9302, device+"/128"))
+	s.take(reading{rules: none, under: 1})
+	*mark = 2
+
+	conn := &stub{}
+	held := s.hold(conn, fl(peer, device, 9301))
+	held.Close()
+	s.take(reading{rules: none, under: 2, same: true})
+	clock.pass(Grace)
+	s.sweep()
+	if len(said) != 0 {
+		t.Fatalf("said of a connection its holder had closed: %q", said)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.open)+len(s.waiting)+len(s.unasked) != 0 {
+		t.Fatalf("the record still has it: open %d, waiting %d, unasked %d", len(s.open), len(s.waiting), len(s.unasked))
+	}
+}
+
+// A reading that succeeds ends a run of failures: a few more that fail after
+// it are not said, since they are not Unread running.
+func TestAReadingThatSucceedsEndsTheRunOfFailures(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		calls int
+		said  []string
+	)
+	// Three fail and one succeeds, three times over; then there is no map,
+	// which is no failure.
+	current := func(context.Context) (*netmap.NetworkMap, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		switch {
+		case calls > 12:
+			return nil, nil
+		case calls%4 == 0:
+			return &netmap.NetworkMap{}, nil
+		}
+		return nil, errors.New("the bus is shut")
+	}
+	say := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		said = append(said, fmt.Sprintf(format, args...))
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	passed := 0
+	go polled(time.Millisecond, current, nil, say)(ctx, func(reading) {
+		mu.Lock()
+		defer mu.Unlock()
+		passed++
+	})
+	settle(t, "every reading is made", func() bool { mu.Lock(); defer mu.Unlock(); return calls > 20 })
+	mu.Lock()
+	defer mu.Unlock()
+	if passed != 3 {
+		t.Fatalf("%d readings were passed on, and three succeeded", passed)
+	}
+	if len(said) != 0 {
+		t.Fatalf("said, though no %d readings failed running: %q", Unread, said)
+	}
+}
+
+// The record of a node is given the node's stamp: a node whose engine has a
+// filter newer than the rules the record read closes nothing by the older
+// ones.
+func TestANodesRecordKnowsWhenItsEngineHasNewerRules(t *testing.T) {
+	var mark atomic.Int64
+	mark.Store(1)
+	var fails atomic.Bool
+	none := rules(t, rule(peer+"/128", 9302, 9302, device+"/128"))
+	n := &Node{
+		listeners: map[netip.Addr]net.Listener{},
+		stamp:     func() any { return mark.Load() },
+		peerMap: func(context.Context) (*netmap.NetworkMap, error) {
+			if fails.Load() {
+				return nil, errors.New("the bus is shut")
+			}
+			return &netmap.NetworkMap{PacketFilter: none}, nil
+		},
+	}
+	n.holdToRules(Options{})
+	defer n.Close()
+	settle(t, "the record reads the node's rules", func() bool {
+		n.standing.mu.Lock()
+		defer n.standing.mu.Unlock()
+		return n.standing.admits != nil
+	})
+
+	fails.Store(true)
+	mark.Store(2) // the engine has a newer filter, and the map cannot be read
+	conn := &stub{}
+	n.standing.hold(conn, fl(peer, device, 9301))
+	time.Sleep(Grace + 1500*time.Millisecond)
+	if conn.isClosed() {
+		t.Fatal("closed by rules older than the engine's: the record does not know what the engine has")
+	}
+	fails.Store(false)
+	settle(t, "closed once the rules are read and do not admit it", conn.isClosed)
 }
