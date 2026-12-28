@@ -327,6 +327,20 @@ defmodule SixnetAccounts.Cli.Devices do
   request, that it is this one's. When the control API does not answer
   (`:unknown`), or says the node is nobody's or somebody else's
   (`:not_found`), nothing is ended.
+
+  ## A node the account has, that its network does not list yet
+
+  A machine that was on 6net already is the account's as soon as the control
+  API accepts its attach, and is listed in the personal network only once
+  the job that gives it an address there has run. A binding asked for in
+  between is `:not_listed_yet`, which the CLI is told to ask again, and not
+  `:not_found`, which is a refusal (`awaited/2`).
+
+  The two are told apart by the account's own claim and nothing else. The
+  control API is asked for the node by itself, and the answer is used only
+  when it says the node is this account's, live and in force. A node that is
+  another account's, was this account's once, or is nobody's is answered
+  `:not_found` as before, whatever else the control API said of it.
   """
   @spec bind(Account.t(), CliToken.t(), term()) ::
           {:ok, :bound | :already_bound}
@@ -335,6 +349,7 @@ defmodule SixnetAccounts.Cli.Devices do
              | :already_joined
              | :not_enrolled
              | :not_found
+             | :not_listed_yet
              | :unknown
              | :too_early
              | :bound_elsewhere
@@ -344,7 +359,7 @@ defmodule SixnetAccounts.Cli.Devices do
     with {:ok, node_id} <- cast(node_id),
          :ok <- unbound(token, node_id),
          {:ok, enrolled_at} <- enrolled_at(token),
-         {:ok, node} <- read_node(Orgs.personal(account).id, node_id),
+         {:ok, node} <- listed(account, node_id),
          true <- owner(node) == account.id || {:error, :not_found},
          {:ok, registered} <- registered_at(node) |> or_error(:unknown),
          true <- registered_since?(registered, enrolled_at) || {:error, :too_early} do
@@ -359,6 +374,56 @@ defmodule SixnetAccounts.Cli.Devices do
     case Ecto.UUID.cast(id) do
       {:ok, id} -> {:ok, id}
       :error -> {:error, :invalid_node}
+    end
+  end
+
+  # The node as the personal network lists it. One it does not list is asked
+  # after once more, by itself, to say whether asking again is any use.
+  defp listed(%Account{} = account, node_id) do
+    with {:error, :not_found} <- read_node(Orgs.personal(account).id, node_id),
+         do: {:error, awaited(account, node_id)}
+  end
+
+  # Why the personal network does not list the node: `:not_listed_yet` when
+  # the account has it and its address is still to come, `:not_found` when
+  # there is nothing to wait for, and `:unknown` when the control API does
+  # not say.
+  #
+  # `GET /nodes/N` answers for a node the tenant has or had, in any network
+  # or none, with whose it is by the tenant's own claim. That tenant is every
+  # account here, so the answer may be about somebody else's device. Only one
+  # thing in it is used: that the claim is this account's, the node and the
+  # claim are live, and the claim has not lapsed. Every other answer for a
+  # node, whoever has it, is the `:not_found` that no node at all is, so a
+  # caller learns of a node only that it is their own.
+  #
+  # A lapsed claim's device has lost its addresses and gets them back by
+  # signing in again, not by waiting; one whose networks are all closed gets
+  # none. Neither is waited for. A field the control API leaves out is not
+  # taken for the answer that waits.
+  defp awaited(%Account{id: account_id}, node_id) do
+    case Client.call(%{method: :get, path: "/nodes/#{node_id}"}, timeout_ms: @read_ms) do
+      {:ok,
+       %Answer{
+         status: 200,
+         body: %{
+           "id" => ^node_id,
+           "status" => "active",
+           "owner" => %{"kind" => "user", "id" => ^account_id},
+           "claim_lapsed" => false,
+           "control_closed" => false
+         }
+       }} ->
+        :not_listed_yet
+
+      {:ok, %Answer{status: 200, body: %{"id" => ^node_id}}} ->
+        :not_found
+
+      {:ok, %Answer{status: 404, error: "not_found"}} ->
+        :not_found
+
+      _other ->
+        :unknown
     end
   end
 

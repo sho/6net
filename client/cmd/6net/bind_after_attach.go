@@ -32,20 +32,28 @@ const bindWaiting = "Waiting for the account's network to give this machine its 
 // claims the device for the account and queues the jobs that give it an
 // address in the account's network. The accounts service binds a login only
 // to a device it can read in that network, which lists the devices holding
-// an address there, so until those jobs have run it answers 404 not_found. A
-// first join never meets that, since the device cannot say anything until it
-// has its address; a machine that was on 6net already can, at once.
+// an address there. Until those jobs have run it answers 503 retry, and an
+// accounts service from before it could tell answers 404 not_found, which is
+// also what it says of a device that is another account's. A first join
+// never meets either, since the device cannot say anything until it has its
+// address; a machine that was on 6net already can, at once.
 //
-// So that answer, and no other, is asked again for as long as bindWaits adds
-// up to, and only here: a first join's bind and a later login's are not
-// tried again, because nothing they wait on is still to come. A device that
-// is another account's is answered the same way and never changes, which is
-// why the waiting ends: the last answer is returned as it is.
+// So those two answers, and no other, are asked again for as long as
+// bindWaits adds up to, and only here: a first join's bind and a later
+// login's are not waited for, because nothing they wait on is still to come.
+// The waiting ends because a device that is another account's never changes:
+// the last answer is returned as it is.
+//
+// Each try is one ask, and the waits are bindWaits whatever wait the answer
+// names: ten asks and thirty seconds in all, for either answer or any mix of
+// the two. BindDevice's own three asks for a 503 retry would add four seconds
+// to every try, and the wait an answer names is the service's guess for any
+// caller, where the usual wait here is under a second.
 func bindAfterAttach(ctx context.Context, client *accountscli.Client, nodeID string, stderr io.Writer, deps accountDeps) error {
 	var waited time.Duration
 	said := false
 	for try := 0; ; try++ {
-		err := client.BindDevice(ctx, nodeID)
+		err := client.BindDeviceOnce(ctx, nodeID)
 		if !notListedYet(err) || try == len(bindWaits) {
 			return err
 		}
@@ -60,11 +68,22 @@ func bindAfterAttach(ctx context.Context, client *accountscli.Client, nodeID str
 	}
 }
 
-// notListedYet is the accounts service saying it cannot read the device in
-// the account's network.
+// notListedYet is the accounts service saying that the account's network
+// does not list the device, or not yet: 503 retry from a service that tells
+// the two apart, which is also what it says when the control plane did not
+// answer it, and 404 not_found from one that does not.
 func notListedYet(err error) bool {
 	var apiErr *accountscli.APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound && apiErr.Code == "not_found"
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound:
+		return apiErr.Code == "not_found"
+	case http.StatusServiceUnavailable:
+		return apiErr.Code == "retry"
+	}
+	return false
 }
 
 // sleep waits, and stops waiting when the command is cancelled.

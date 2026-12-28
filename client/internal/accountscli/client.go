@@ -645,18 +645,13 @@ func ValidateEnrollment(e state.Enrollment, now time.Time) error {
 	return err
 }
 
-// BindDevice calls PUT /cli/v1/device to bind this CLI token to nodeID.
+// BindDevice calls PUT /cli/v1/device to bind this CLI token to nodeID. An
+// answer of 503 retry is asked again after the wait it names, three asks in
+// all.
 func (c *Client) BindDevice(ctx context.Context, nodeID string) error {
-	req := struct {
-		NodeID string `json:"node_id"`
-	}{NodeID: nodeID}
-	var resp struct {
-		NodeID string `json:"node_id"`
-	}
-
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		err := c.doJSON(ctx, http.MethodPut, "/cli/v1/device", true, nil, req, &resp, http.StatusOK)
+		err := c.BindDeviceOnce(ctx, nodeID)
 		if err == nil {
 			return nil
 		}
@@ -677,6 +672,18 @@ func (c *Client) BindDevice(ctx context.Context, nodeID string) error {
 		return err
 	}
 	return nil
+}
+
+// BindDeviceOnce is BindDevice asked a single time, whatever the answer: for
+// a caller that asks again by times of its own.
+func (c *Client) BindDeviceOnce(ctx context.Context, nodeID string) error {
+	req := struct {
+		NodeID string `json:"node_id"`
+	}{NodeID: nodeID}
+	var resp struct {
+		NodeID string `json:"node_id"`
+	}
+	return c.doJSON(ctx, http.MethodPut, "/cli/v1/device", true, nil, req, &resp, http.StatusOK)
 }
 
 type DeviceAddress struct {
