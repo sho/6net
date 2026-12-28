@@ -183,9 +183,10 @@ type Options struct {
 	// is /proc/<pid>/root.
 	Seen func(pid int, dir string) (os.FileInfo, error)
 	// Apart answers the first place inside the state directory where a
-	// running process has something else mounted than is found here, or ""
-	// for none. Nil is /proc/<pid>/mountinfo and /proc/<pid>/root, or
-	// nothing at all when Seen stands in for /proc.
+	// running process has something else than is found here, under a mount
+	// or at the end of a link, or "" for none. Nil is /proc/<pid>/mountinfo
+	// and /proc/<pid>/root, or nothing at all when Seen stands in for
+	// /proc.
 	Apart func(pid int, dir string) (string, error)
 	// Held is the state directory in hand, open, as the system knows it
 	// (state.Store.Info): its device and inode. When it is set, the unit's

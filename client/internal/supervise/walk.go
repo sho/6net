@@ -39,7 +39,23 @@ const maxLinks = 40
 // The caller closes what is answered. An error that is fs.ErrNotExist is a
 // path that leads to nothing for that process. Any other is a path that
 // could not be walked: a loop, a link that could not be read.
-func followUnder(root *os.File, name string) (string, *os.File, error) {
+func followUnder(root *os.File, name string) (at string, led *os.File, err error) {
+	if walked != nil {
+		defer func() {
+			if err == nil {
+				walked(at)
+			}
+		}()
+	}
+	return follow(root, name)
+}
+
+// walked is told of every walk that ended on something, after it has ended
+// and before its caller looks at what it ended on. Nothing sets it but a
+// test, which changes the path then, as something else on the machine could.
+var walked func(at string)
+
+func follow(root *os.File, name string) (string, *os.File, error) {
 	// The directories gone into below the root, each open, and their names.
 	var dirs []*os.File
 	var names []string

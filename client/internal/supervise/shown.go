@@ -816,8 +816,8 @@ func seenUnder(root, dir string) (os.FileInfo, error) {
 }
 
 // apart is the first place inside the state directory where the daemon has
-// something else than is found here: Options.Apart, or what /proc says of
-// both (apartFor). With Options.Seen standing in for /proc and no
+// something else than is found here, under a mount or at the end of a link:
+// Options.Apart, or what /proc says of both (apartFor). With Options.Seen standing in for /proc and no
 // Options.Apart there is nothing to ask, and nothing is apart.
 func (o Options) apart(pid int, dir string) (string, error) {
 	if o.Apart != nil {
@@ -893,8 +893,11 @@ func (o Options) seesAsNamed(pid int, dir, restart string) error {
 // ordinary unit on the right directory while its daemon runs on another
 // device's identity. So wherever the daemon, or this command, has a mount
 // inside the directory, both must find one and the same thing there (apart).
-// A difference is a refusal for every directory, as a directory that
-// differs is.
+// And a name in the directory that is a link leads out of it, to a place
+// where the daemon may have had something else mounted: each link in the
+// directory, and in its key directory, must lead both to one and the same
+// thing (linksApart). A difference is a refusal for every directory, as a
+// directory that differs is.
 //
 // Who may not read the daemon's mounts is treated as seesAsNamed treats who
 // may not look at its root: for root it is not knowing, and a refusal.
@@ -904,12 +907,12 @@ func (o Options) sameInside(pid int, dir, restart string) error {
 		if !o.root() && errors.Is(err, fs.ErrPermission) {
 			return nil
 		}
-		return fmt.Errorf("the service is running (process %d), and what is mounted in the state directory %s for that process cannot be read, so whether it holds there what is found here cannot be told: %w. Run this again; %s", pid, dir, err, lowerFirst(restart))
+		return fmt.Errorf("the service is running (process %d), and what is mounted in the state directory %s for that process, or where a link in it leads for it, cannot be read, so whether it holds there what is found here cannot be told: %w. Run this again; %s", pid, dir, err, lowerFirst(restart))
 	}
 	if differs == "" {
 		return nil
 	}
-	return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) has something else at %s in it than is found there here: systemd mounted something of the daemon's own over it (a setting such as BindPaths) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, filepath.Join(dir, differs), restart)
+	return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) has something else at %s in it than is found there here: systemd mounted something of the daemon's own over it, or, where it is a link, over what it leads to (a setting such as BindPaths), which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, filepath.Join(dir, differs), restart)
 }
 
 func lowerFirst(s string) string {

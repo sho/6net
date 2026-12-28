@@ -287,17 +287,25 @@ func apartFor(pid int, dir string) (string, error) {
 // through a link would otherwise have no mount under the name it gives, on
 // either side, and whatever is mounted in the directory would not be seen.
 func apartUnder(theirRoot, dir, theirList, ourList string) (string, error) {
+	return apartAt(theirRoot, dir, dir, theirList, ourList)
+}
+
+// apartAt is apartUnder for a directory the process names theirs and this
+// command names ours. On a machine they are one name. A test, which has no
+// second file system to be the process's, gives this command the name the
+// directory has from outside the root it made.
+func apartAt(theirRoot, theirs, ours, theirList, ourList string) (string, error) {
 	root, err := os.Open(theirRoot)
 	if err != nil {
 		return "", err
 	}
 	defer root.Close()
-	theirDir, led, err := followUnder(root, dir)
+	theirDir, led, err := followUnder(root, theirs)
 	if err != nil {
 		return "", err
 	}
 	led.Close()
-	ourDir, err := filepath.EvalSymlinks(dir)
+	ourDir, err := filepath.EvalSymlinks(ours)
 	if err != nil {
 		return "", err
 	}
