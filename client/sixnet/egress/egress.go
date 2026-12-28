@@ -126,6 +126,17 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		say = func(string, ...any) {}
 	}
 
+	// The state directory is this node's for as long as the node is up, and
+	// is taken before it comes up: a second program on the same directory is
+	// a second engine on one identity, and a command that changes the
+	// identity must find it in use (state.Occupy). One that is held ends
+	// this with state.ErrBusy and the exit code Temporary.
+	release, err := state.Occupy(env.StateDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
@@ -301,6 +312,17 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	if say == nil {
 		say = func(string, ...any) {}
 	}
+
+	// The state directory is this node's for as long as the node is up, and
+	// is taken before it comes up: a second program on the same directory is
+	// a second engine on one identity, and a command that changes the
+	// identity must find it in use (state.Occupy). One that is held ends
+	// this with state.ErrBusy and the exit code Temporary.
+	release, err := state.Occupy(env.StateDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)

@@ -38,6 +38,12 @@ func IsNoStatus(err error) bool { return errors.Is(err, ErrNoStatus) }
 // StateRevoked is Status.State once this device has been revoked.
 const StateRevoked = "revoked"
 
+// StateNoPlace is Status.State while the daemon runs and the head gives this
+// device no overlay address: it has no place in any organization, and waits
+// for one. The daemon writes it again as it waits, so its age says whether a
+// daemon is still waiting.
+const StateNoPlace = "no_place"
+
 // Status is what the daemon was doing the last time it said so: the document it
 // holds, the path it holds it over, and the instant it wrote that down.
 //
@@ -48,8 +54,9 @@ type Status struct {
 	WrittenAt time.Time `json:"written_at"`
 	Revision  int64     `json:"revision"`
 
-	// State is StateRevoked in the last snapshot a revoked device writes, and
-	// empty in every snapshot of a running one.
+	// State is StateRevoked in the last snapshot a revoked device writes,
+	// StateNoPlace in those of a daemon that waits for a place, and empty in
+	// every snapshot of one that has a place.
 	State string `json:"state,omitempty"`
 
 	// UnheardSince is when the first of the heartbeats the mothership has not
@@ -96,6 +103,14 @@ type Status struct {
 	// SignInExpired is the organizations the document says a lapsed sign-in
 	// has taken this node out of. They are not in Organizations.
 	SignInExpired []ExpiredSignIn `json:"sign_in_expired,omitempty"`
+
+	// Had is the organizations this node was in when it last had a place,
+	// each with when the sign-in that held it there lapses. Only a snapshot
+	// that says the node has no place (StateNoPlace) carries it: the node
+	// holds no address in any of them, so they are not in Organizations, and
+	// it is still theirs, which is what `leave` asks about and what says,
+	// once a sign-in's time has passed, why the node has no place.
+	Had []HadOrg `json:"had_organizations,omitempty"`
 
 	// Egress is the relay this node's organization selected, and nil where it
 	// selected none. A node with no egress does not fall back to anything, so
@@ -165,12 +180,22 @@ type ExpiredSignIn struct {
 	Since time.Time `json:"since"`
 }
 
+// HadOrg is one organization a node with no place was last in.
+type HadOrg struct {
+	Org string `json:"org"`
+	// SignInExpiresAt is OrgStatus.SignInExpiresAt as the node last held it.
+	SignInExpiresAt time.Time `json:"sign_in_expires_at,omitzero"`
+}
+
 // ExpiredSignIns is every organization the sign-in has lapsed in at now, each
-// once: those whose expiry has passed, then those the document listed.
+// once: those whose expiry has passed, then those the document listed. The
+// organizations a node with no place was last in are read as the ones it is
+// in are, so a sign-in that lapses after the node lost its place is found the
+// next time this is asked.
 func (s Status) ExpiredSignIns(now time.Time) []ExpiredSignIn {
 	var expired []ExpiredSignIn
 	seen := map[string]bool{}
-	for _, org := range s.Organizations {
+	for _, org := range s.had() {
 		if at := org.SignInExpiresAt; !at.IsZero() && !now.Before(at) && !seen[org.Org] {
 			seen[org.Org] = true
 			expired = append(expired, ExpiredSignIn{Org: org.Org, Since: at})
@@ -183,6 +208,52 @@ func (s Status) ExpiredSignIns(now time.Time) []ExpiredSignIn {
 		}
 	}
 	return expired
+}
+
+// had is the organizations the snapshot says this node is in, or, in one that
+// says it has no place, was last in: each once, with its sign-in's expiry.
+func (s Status) had() []HadOrg {
+	had := make([]HadOrg, 0, len(s.Organizations)+len(s.Had))
+	seen := map[string]bool{}
+	for _, org := range s.Organizations {
+		if !seen[org.Org] {
+			seen[org.Org] = true
+			had = append(had, HadOrg{Org: org.Org, SignInExpiresAt: org.SignInExpiresAt})
+		}
+	}
+	for _, org := range s.Had {
+		if !seen[org.Org] {
+			seen[org.Org] = true
+			had = append(had, org)
+		}
+	}
+	return had
+}
+
+// Holders is every organization the snapshot knows this device to be held
+// by, each once: the ones it is in, the ones it was last in where it has no
+// place now, and the ones a lapsed sign-in has taken it out of. A lapse and a
+// lost place remove nothing: the device is still each one's, and comes back
+// to it as it was. A snapshot that says the device was revoked names none.
+func (s Status) Holders() []string {
+	if s.State == StateRevoked {
+		return nil
+	}
+	var holders []string
+	seen := map[string]bool{}
+	for _, org := range s.had() {
+		if !seen[org.Org] {
+			seen[org.Org] = true
+			holders = append(holders, org.Org)
+		}
+	}
+	for _, lapsed := range s.SignInExpired {
+		if !seen[lapsed.Org] {
+			seen[lapsed.Org] = true
+			holders = append(holders, lapsed.Org)
+		}
+	}
+	return holders
 }
 
 // ServiceStatus is one listener the mothership has recorded for this node.
@@ -240,11 +311,49 @@ func (s *Store) MarkRevoked(now time.Time, connector string) error {
 	return s.SaveStatus(marked)
 }
 
+// MarkNoPlace replaces the snapshot with one that says this device has no
+// place in any organization at now, and that its daemon is waiting for one. It
+// drops what the device does not have: its addresses, its places in
+// organizations, its services and peers. It keeps the revision and the name,
+// and which organizations the device was last in with the time each one's
+// sign-in lapses (Had), because the device is still theirs. The sign-ins that
+// have lapsed at now are worked out again from those each time the mark is
+// written, so one whose time passes while the daemon waits is said then.
+// ClearNoPlace removes the mark once the device has a place.
+//
+// Without an identity it writes nothing, as MarkRevoked does not.
+func (s *Store) MarkNoPlace(now time.Time, connector string) error {
+	if _, err := s.LoadNode(); IsNotEnrolled(err) {
+		return nil
+	}
+	marked := Status{Revision: NoRevision, State: StateNoPlace, WrittenAt: now, Connector: connector}
+	if last, err := s.LoadStatus(); err == nil {
+		marked.Revision, marked.Name = last.Revision, last.Name
+		marked.Had = last.had()
+		marked.SignInExpired = last.ExpiredSignIns(now)
+	}
+	return s.SaveStatus(marked)
+}
+
 // ClearRevoked removes the mark of a device that is being served again. Serve
 // does not need it, because its next snapshot replaces the mark; an embedded
 // node writes no snapshots.
 func (s *Store) ClearRevoked() error {
 	if last, err := s.LoadStatus(); err != nil || last.State != StateRevoked {
+		return nil
+	}
+	if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", statusFile, err)
+	}
+	return nil
+}
+
+// ClearNoPlace removes the mark of a device that has been given a place. The
+// daemon's next snapshot would replace it, but that is written once a config
+// has been applied, and an embedded node writes none: until then the mark would
+// say of a device that holds an address that it has none.
+func (s *Store) ClearNoPlace() error {
+	if last, err := s.LoadStatus(); err != nil || last.State != StateNoPlace {
 		return nil
 	}
 	if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {

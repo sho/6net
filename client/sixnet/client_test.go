@@ -189,7 +189,7 @@ func TestClientRunAllowsUnattendedEmptyOriginAndRejectsMalformedOrigin(t *testin
 
 	var joined bool
 	deps := serve.Deps{
-		Join: func(_ context.Context, env enroll.Env) (serve.Session, error) {
+		Join: func(_ context.Context, env enroll.Env, _ func(context.Context) bool) (serve.Session, error) {
 			joined = true
 			if env.Origin != "" || env.EnrollmentID != e.EnrollmentID {
 				t.Errorf("unexpected join env: %v", env)
@@ -302,7 +302,7 @@ func TestClientRunEndsWhenTheHeadNoLongerHoldsTheNode(t *testing.T) {
 // much as the command's, which has neither option.
 func TestClientRunRefusesForwardSharesWithAForwardOrARelay(t *testing.T) {
 	deps := serve.Deps{
-		Join: func(context.Context, enroll.Env) (serve.Session, error) {
+		Join: func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
 			t.Error("the node was joined")
 			return serve.Session{}, errors.New("joined")
 		},

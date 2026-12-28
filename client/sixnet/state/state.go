@@ -19,6 +19,34 @@ var (
 	ErrNotEnrolled  = internal.ErrNotEnrolled
 	ErrNoEnrollment = internal.ErrNoEnrollment
 	ErrNoStatus     = internal.ErrNoStatus
+
+	// ErrBusy is a state directory that something else holds: another
+	// program that is running the device in it, or a command that is
+	// changing its identity. Everything that brings a node up on a state
+	// directory takes the directory first and keeps it until the node is
+	// down (sixnet.Client.Run, join.Run, egress.RunRelay, egress.RunProxy,
+	// embedded.Join and embedded.Rejoin, and the gateway), so two of them
+	// never run one identity at once, and each answers a directory that is
+	// taken with this (errors.Is). Nothing waits for the directory.
+	//
+	// The error they answer with also carries the exit code
+	// exitcodes.Temporary (exitcodes.Of), which is what the 6net binaries
+	// exit with. What an application does with it is the application's:
+	// say that the device is already running, or try again later.
+	//
+	// An application that holds the directory itself, for an embedded node
+	// it has not closed, gets the same error from a second Join or Rejoin,
+	// and the error says that the holder is this same program: a node that
+	// ended holds its directory until Close.
+	ErrBusy = internal.ErrBusy
+
+	// ErrNoLocks is a state directory on a file system that does not take
+	// the lock, so that whether it is held cannot be told. It is not
+	// ErrBusy, and trying again does not help: the error carries the exit
+	// code exitcodes.Usage (exitcodes.Of), which the 6net binaries exit
+	// with and which the unit `6net install` writes does not start the
+	// daemon again on. An application says so to its operator and stops.
+	ErrNoLocks = internal.ErrNoLocks
 )
 
 type (
