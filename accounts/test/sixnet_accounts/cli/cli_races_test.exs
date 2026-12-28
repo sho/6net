@@ -4,7 +4,6 @@ defmodule SixnetAccounts.Cli.RacesTest do
   use SixnetAccounts.DataCase, async: false
 
   alias SixnetAccounts.Accounts
-  alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceAuth
