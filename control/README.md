@@ -1276,8 +1276,11 @@ the database's clock, and has the device and every node of those networks
 rendered again. A job every minute gives each claim that falls due in the
 minute to come its job, and records any lapse that has come due and is not
 recorded, so a lapse whose own job was lost or late waits a minute or so, as
-every lapse once did. A recorded lapse stays one until the claim is renewed,
-whatever a machine's clock says. It does not wait for anything in another
+every lapse once did. When more than a thousand claims fall due inside the
+minute or so that job looks ahead, the soonest thousand lapse at their
+deadline and the rest within the minute, as before. A recorded lapse stays
+one until the claim is renewed, whatever a machine's clock says. It does not
+wait for anything in another
 tenant's networks: a device that cannot be rendered whole, because another
 network it is in has no gateway for the moment, is still written without
 what it lost. That is so too for a closed network and a removed device.

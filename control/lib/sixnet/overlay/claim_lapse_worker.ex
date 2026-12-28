@@ -22,6 +22,11 @@ defmodule Sixnet.Overlay.ClaimLapseWorker do
   the jobs waiting are the claims that lapse in the next minute or so,
   however many claims with an expiry there are.
 
+  A pass gives jobs to the `most/0` claims that fall due soonest and to no
+  more. When more than a thousand claims fall due inside the look ahead, the
+  soonest thousand lapse at their deadline and the rest within the minute,
+  by the sweep, as every lapse did before there was this job.
+
   ## One for a claim and a deadline
 
   A job is unique by the claim and the deadline while it waits or runs, so a
@@ -75,13 +80,20 @@ defmodule Sixnet.Overlay.ClaimLapseWorker do
   # How many times a job released early is run before it is given up on.
   @tries 5
 
-  # How many claims a look ahead reads at a time, and how many times.
+  # How many claims a look ahead reads at a time, and how many in all. A
+  # pass that gave every claim its job would, for ten thousand on one
+  # deadline, outlast the minute to the next pass and hold the queue's
+  # workers ahead of the renders for about two more.
   @batch 500
-  @rounds 20
+  @most 1_000
 
   @doc "How many seconds ahead of its deadline a claim is given its job."
   @spec ahead() :: pos_integer()
   def ahead, do: @ahead
+
+  @doc "How many claims one look ahead gives a job, the soonest due first."
+  @spec most() :: pos_integer()
+  def most, do: @most
 
   @doc "How many times a job released before its deadline is run."
   @spec tries() :: pos_integer()
@@ -121,26 +133,29 @@ defmodule Sixnet.Overlay.ClaimLapseWorker do
   Schedules a job for every claim that falls due within `ahead/0` seconds of
   `now`, and reports how many it scheduled: `{:ok, %{scheduled: n}}`.
 
-  `batch` claims at a time, soonest first, twenty times at most. What that
-  does not reach is due at the sweep, as it was.
+  `batch` claims at a time, soonest first, and `most/0` in all, those whose
+  job is already waiting among them. What that does not reach is due at the
+  sweep, as it was.
   """
   @spec look_ahead() :: {:ok, %{scheduled: non_neg_integer()}}
   @spec look_ahead(DateTime.t()) :: {:ok, %{scheduled: non_neg_integer()}}
   @spec look_ahead(DateTime.t(), pos_integer()) :: {:ok, %{scheduled: non_neg_integer()}}
   def look_ahead(now \\ ClaimExpiry.clock(), batch \\ @batch) do
     until = DateTime.add(now, @ahead, :second)
-    {:ok, %{scheduled: look_ahead(now, until, nil, batch, @rounds, 0)}}
+    {:ok, %{scheduled: look_ahead(now, until, nil, batch, @most, 0)}}
   end
 
+  # `left` is how many more claims the pass may read.
   defp look_ahead(_now, _until, _last, _batch, 0, total), do: total
 
-  defp look_ahead(now, until, last, batch, rounds, total) do
-    claims = coming(now, until, last, batch)
+  defp look_ahead(now, until, last, batch, left, total) do
+    limit = min(batch, left)
+    claims = coming(now, until, last, limit)
     waiting = waiting(claims)
     total = total + Enum.count(claims, &(key(&1) not in waiting and schedule(&1, now)))
 
-    if length(claims) == batch,
-      do: look_ahead(now, until, List.last(claims), batch, rounds - 1, total),
+    if length(claims) == limit,
+      do: look_ahead(now, until, List.last(claims), batch, left - limit, total),
       else: total
   end
 

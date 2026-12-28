@@ -805,6 +805,75 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       for laptop <- laptops, do: assert(said(laptop, "claim_lapsed") == 0)
     end
 
+    test "is given no job by a pass that finds a thousand due sooner, and is recorded by the sweep",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: @day})
+      Repo.delete_all(Oban.Job)
+      assert ClaimLapseWorker.most() == 1_000
+
+      # The pass is one of half a minute ago, so that what it looked ahead to
+      # is due by now. This claim fell due five seconds ago.
+      now = DateTime.utc_now()
+      pass = DateTime.add(now, -30, :second)
+      last = DateTime.add(now, -5, :second)
+      %{id: id} = mine = claim(one, laptop)
+      Repo.update_all(from(c in NodeClaim, where: c.id == ^id), set: [expires_at: last])
+
+      # A thousand more fall due before it, as rows: the device as a thousand
+      # other tenants would each have claimed it. The last of them is due at
+      # the same instant as this one and comes before it by its id.
+      stamp = %{inserted_at: now, updated_at: now}
+
+      tenants =
+        for n <- 1..1_000 do
+          Map.merge(stamp, %{
+            id: Ecto.UUID.generate(),
+            name: "tenant #{n} of #{id}",
+            secret_hash: <<0>>
+          })
+        end
+
+      assert {1_000, nil} = Repo.insert_all(Sixnet.Tenants.Tenant, tenants)
+
+      sooner =
+        for {tenant, n} <- Enum.with_index(tenants, 1) do
+          Map.merge(stamp, %{
+            id:
+              if(n == 1_000,
+                do: "00000000-0000-0000-0000-000000000000",
+                else: Ecto.UUID.generate()
+              ),
+            node_id: mine.node_id,
+            tenant_id: tenant.id,
+            user_id: mine.user_id,
+            name: "laptop",
+            claimed_at: mine.claimed_at,
+            expires_at: if(n == 1_000, do: last, else: DateTime.add(last, -n, :millisecond))
+          })
+        end
+
+      assert {1_000, nil} = Repo.insert_all(NodeClaim, sooner)
+
+      assert {:ok, %{scheduled: 1_000}} = ClaimLapseWorker.look_ahead(pass)
+      scheduled = for {claim, _deadline} <- lapse_jobs(), do: claim
+      assert length(scheduled) == 1_000
+      assert Enum.sort(scheduled) == Enum.sort(for c <- sooner, do: c.id)
+      refute id in scheduled
+
+      # A pass again gives it none either: the thousand before it are the
+      # thousand the pass reads, their jobs waiting or not, and however many
+      # at a time.
+      assert {:ok, %{scheduled: 0}} = ClaimLapseWorker.look_ahead(pass, 300)
+      refute id in for({claim, _deadline} <- lapse_jobs(), do: claim)
+
+      # The rows go the way they came, and the sweep finds the one claim due.
+      Repo.delete_all(from(c in NodeClaim, where: c.id in ^for(c <- sooner, do: c.id)))
+      assert said(laptop, "claim_lapsed") == 0
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      assert %{lapsed_at: %DateTime{}} = claim(one, laptop)
+      assert said(laptop, "claim_lapsed") == 1
+    end
+
     test "is looked ahead for by the sweeper's job", %{one: one} do
       laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
       Repo.delete_all(Oban.Job)
