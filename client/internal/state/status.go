@@ -38,6 +38,12 @@ func IsNoStatus(err error) bool { return errors.Is(err, ErrNoStatus) }
 // StateRevoked is Status.State once this device has been revoked.
 const StateRevoked = "revoked"
 
+// StateNoPlace is Status.State while the daemon runs and the head gives this
+// device no overlay address: it has no place in any organization, and waits
+// for one. The daemon writes it again as it waits, so its age says whether a
+// daemon is still waiting.
+const StateNoPlace = "no_place"
+
 // Status is what the daemon was doing the last time it said so: the document it
 // holds, the path it holds it over, and the instant it wrote that down.
 //
@@ -48,8 +54,9 @@ type Status struct {
 	WrittenAt time.Time `json:"written_at"`
 	Revision  int64     `json:"revision"`
 
-	// State is StateRevoked in the last snapshot a revoked device writes, and
-	// empty in every snapshot of a running one.
+	// State is StateRevoked in the last snapshot a revoked device writes,
+	// StateNoPlace in those of a daemon that waits for a place, and empty in
+	// every snapshot of one that has a place.
 	State string `json:"state,omitempty"`
 
 	// UnheardSince is when the first of the heartbeats the mothership has not
@@ -236,6 +243,25 @@ func (s *Store) MarkRevoked(now time.Time, connector string) error {
 	// A snapshot that is missing or cannot be read is no reason not to mark.
 	if last, err := s.LoadStatus(); err == nil {
 		marked.Revision, marked.Name = last.Revision, last.Name
+	}
+	return s.SaveStatus(marked)
+}
+
+// MarkNoPlace replaces the snapshot with one that says this device has no
+// place in any organization at now, and that its daemon is waiting for one. It
+// keeps the revision, the name and the sign-ins that have lapsed, and drops
+// what the device does not have: its addresses, organizations, services and
+// peers. The daemon's next snapshot, once it has a place, replaces it.
+//
+// Without an identity it writes nothing, as MarkRevoked does not.
+func (s *Store) MarkNoPlace(now time.Time, connector string) error {
+	if _, err := s.LoadNode(); IsNotEnrolled(err) {
+		return nil
+	}
+	marked := Status{Revision: NoRevision, State: StateNoPlace, WrittenAt: now, Connector: connector}
+	if last, err := s.LoadStatus(); err == nil {
+		marked.Revision, marked.Name = last.Revision, last.Name
+		marked.SignInExpired = last.ExpiredSignIns(now)
 	}
 	return s.SaveStatus(marked)
 }

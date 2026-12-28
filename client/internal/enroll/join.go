@@ -36,6 +36,20 @@ import (
 //
 // The returned Node owns its tsnet server; Close shuts the whole node down.
 func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+	return JoinOrWait(ctx, env, logf, nil)
+}
+
+// JoinOrWait is Join for a node that waits where the head gives it no overlay
+// address, which is a device with no place in any organization, instead of
+// failing with tsnode.ErrNoAddress. Only the daemon does: a command that joins
+// for a moment has nobody to wait for.
+//
+// noAddress is tsnode.Options.NoAddress: it says so, waits, and answers false
+// to give up. A nil one is Join. The wait ends too when the head removes the
+// node, with what Join answers a removed node.
+func JoinOrWait(
+	ctx context.Context, env Env, logf func(string, ...any), noAddress func(context.Context) bool,
+) (*tsnode.Node, []netip.Addr, error) {
 	node, err := tsnode.Up(ctx, tsnode.Options{
 		Product: env.Product, ControlURL: env.HeadURL,
 		AuthKey:   env.PreauthKey,
@@ -43,6 +57,7 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 		Dir:       filepath.Join(env.StateDir, state.TSNetDir),
 		Ephemeral: env.Ephemeral,
 		Interface: env.Interface,
+		NoAddress: noAddress,
 		Logf:      logf,
 	})
 	if err != nil {
@@ -50,12 +65,39 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 	}
 
 	addresses, err := node.AdoptAddresses(ctx)
+	if noAddress != nil && errors.Is(err, tsnode.ErrNoAddress) {
+		// Interface mode, which comes up with no address. Userspace mode has
+		// done its waiting in Up.
+		addresses, err = awaitAddresses(ctx, node, noAddress)
+	}
 	if err != nil {
 		node.Close()
 		return nil, nil, err
 	}
 
 	return node, addresses, nil
+}
+
+// awaitAddresses asks a node that is up for its addresses until it has one,
+// noAddress gives up, or the head removes the node.
+func awaitAddresses(
+	ctx context.Context, node *tsnode.Node, noAddress func(context.Context) bool,
+) ([]netip.Addr, error) {
+	ctx, stop := node.UntilRevoked(ctx)
+	defer stop()
+
+	for {
+		if !noAddress(ctx) {
+			if errors.Is(context.Cause(ctx), tsnode.ErrNodeRevoked) {
+				return nil, upRefusal(fmt.Errorf("tsnode: joining: %w", tsnode.ErrNodeRevoked))
+			}
+			return nil, fmt.Errorf("tsnode: %w", tsnode.ErrNoAddress)
+		}
+		addresses, err := node.AdoptAddresses(ctx)
+		if !errors.Is(err, tsnode.ErrNoAddress) {
+			return addresses, err
+		}
+	}
 }
 
 // upRefusal names the exit code for the refusals Up can make that a

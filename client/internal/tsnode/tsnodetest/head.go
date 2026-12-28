@@ -175,6 +175,23 @@ func (h *Head) Answer(fn http.HandlerFunc) {
 // organization. The node is still the head's, and its poll is answered.
 func (h *Head) NoAddress() { h.noAddress.Store(true) }
 
+// Address undoes NoAddress: the head sends its node a netmap with its address
+// on the poll the node is holding, as the real head does when a node is given
+// a place. It fails the test where the node holds no poll to be answered on.
+func (h *Head) Address(t *testing.T) {
+	t.Helper()
+	h.noAddress.Store(false)
+	for _, node := range h.control.AllNodes() {
+		netmap, err := h.control.MapResponse(&tailcfg.MapRequest{NodeKey: node.Key})
+		if err != nil || netmap == nil {
+			t.Fatalf("the head has no netmap for its node: %v", err)
+		}
+		if !h.control.AddRawMapResponse(node.Key, netmap) {
+			t.Fatal("the node holds no poll for the head to answer")
+		}
+	}
+}
+
 // queueNoAddress has testcontrol make the netmap it would send and sends it
 // without the addresses. Once it has been given a netmap to send, testcontrol
 // sends that node no other of its own, so none with an address follows.

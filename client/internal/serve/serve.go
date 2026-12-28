@@ -41,6 +41,7 @@ import (
 	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/version"
 )
 
 // DefaultEgressPort is the port a server offers its egress relay on unless
@@ -115,8 +116,10 @@ type Attendance struct {
 // worth testing, and none of it needs an overlay. What is behind these three is
 // the part that does; Default fills them with the real thing.
 type Deps struct {
-	// Join brings this node up on the overlay. enroll.Join, outside the tests.
-	Join func(ctx context.Context, env enroll.Env) (Session, error)
+	// Join brings this node up on the overlay. enroll.JoinOrWait, outside the
+	// tests: noAddress is asked each time the head gives the node no address,
+	// and the join goes on waiting for one while it answers true.
+	Join func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error)
 
 	// Exchange trades the enrollment's nonce for this node's identity and
 	// writes it down. Only the first-start door reaches it.
@@ -129,6 +132,10 @@ type Deps struct {
 
 	// Log is where serve says what it is doing. Nil is silence.
 	Log func(format string, args ...any)
+
+	// NoPlaceLook is how long a daemon the head gives no address waits before
+	// it looks again. Zero is NoPlaceLook, the constant.
+	NoPlaceLook time.Duration
 }
 
 // Run is `connector serve`: one node, held on the overlay until ctx ends.
@@ -165,17 +172,23 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	env.Product = opts.Product
 	env.Interface = opts.Interface
 
-	session, err := deps.Join(ctx, env)
+	waiting := &placeless{store: store, opts: opts, logf: logf, every: deps.NoPlaceLook}
+	session, err := deps.Join(ctx, env, waiting.look)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, logf)
 		}
-		if errors.Is(err, tsnode.ErrNoAddress) {
-			return signInLapsed(store, opts, time.Now(), err)
+		if waiting.said && ctx.Err() != nil && !errors.Is(err, tsnode.ErrNodeRevoked) {
+			// Stopped while it waited for a place: a clean stop, as it is of
+			// a daemon that has one.
+			return nil
 		}
 		return err
 	}
 	defer session.close()
+	if waiting.said {
+		logf("this device has a place again")
+	}
 	logf("joined as %s with %d address(es)", env.Hostname, len(session.Addresses))
 
 	// The head takes the overlay away before the config channel can say the
@@ -219,38 +232,96 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	return err
 }
 
-// signInLapsed says why a start found this node in no organization, where the
-// last status it wrote does: its sign-in has lapsed in every one it was in.
-// The head only gives it no address. The error is still retryable, so the
-// supervisor's next start brings the node back once somebody has signed in.
-//
-// With no status, or an organization in it whose sign-in stands, the lapse
-// does not explain the empty map, and the cause is returned as it came.
-func signInLapsed(store *state.Store, opts Options, now time.Time, cause error) error {
-	last, err := store.LoadStatus()
-	if err != nil {
-		return cause
+// NoPlaceLook is how long a daemon the head gives no address waits before it
+// looks again, where Deps.NoPlaceLook is zero. A look reads what the engine
+// already holds and sends the head nothing: the engine keeps the one poll of
+// the head that a running node keeps, and the head's next netmap is what gives
+// the address. So the wait costs the head and the control plane no more than
+// a device that lost its place while it ran, and the device is on the overlay
+// within this long of being given one.
+const NoPlaceLook = 5 * time.Second
+
+// noPlaceMark is how often a waiting daemon writes down that it still waits:
+// the heartbeat's interval, which is how often one with a place writes.
+const noPlaceMark = 30 * time.Second
+
+// placeless is a daemon the head gives no overlay address: a device with no
+// place in any organization. It does not stop. It says what it knows of why,
+// in the log and in status.json, and looks again until it is given a place,
+// it is stopped, or the head removes it.
+type placeless struct {
+	store *state.Store
+	opts  Options
+	logf  func(string, ...any)
+	every time.Duration
+	// now is the clock, and nil the real one.
+	now func() time.Time
+
+	said   bool
+	marked time.Time
+}
+
+// look is tsnode.Options.NoAddress: called each time the engine is found with
+// no address, it says so once, keeps status.json's word fresh, and waits. It
+// answers false when the daemon is stopped.
+func (p *placeless) look(ctx context.Context) bool {
+	now := time.Now
+	if p.now != nil {
+		now = p.now
 	}
-	expired := last.ExpiredSignIns(now)
-	if len(expired) == 0 {
-		return cause
+	if !p.said {
+		p.said = true
+		p.logf("%s", noPlace(p.store, p.opts, now()))
 	}
-	lapsed := map[string]bool{}
-	names := make([]string, 0, len(expired))
-	for _, e := range expired {
-		lapsed[e.Org] = true
-		names = append(names, e.Org)
-	}
-	for _, org := range last.Organizations {
-		if !lapsed[org.Org] {
-			return cause
+	if at := now(); p.marked.IsZero() || at.Sub(p.marked) >= noPlaceMark {
+		p.marked = at
+		if err := p.store.MarkNoPlace(at, version.Connector); err != nil {
+			p.logf("could not write down that this device has no place: %v", err)
 		}
 	}
-	return fmt.Errorf(
-		"this device's sign-in to %s has expired, so it is in no organization. "+
-			"Nothing was removed. Run `%s login` on it to sign in again: %w",
-		strings.Join(names, ", "), opts.Product.Resolve().Name, cause,
-	)
+
+	every := p.every
+	if every <= 0 {
+		every = NoPlaceLook
+	}
+	wait := time.NewTimer(every)
+	defer wait.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-wait.C:
+		return true
+	}
+}
+
+// noPlace says what a daemon knows of a head that gives it no address. The
+// head only gives it none, so all it knows for certain is that it has no place
+// in any organization. Where the last status it wrote has a sign-in that has
+// lapsed, it says that too and what to do about it: that is what `login` puts
+// right, whatever else ended.
+func noPlace(store *state.Store, opts Options, now time.Time) string {
+	said := "this device has no place in any organization. "
+	if lapsed := signInLapsed(store, now); len(lapsed) > 0 {
+		said += fmt.Sprintf(
+			"Its sign-in to %s has expired: run `%s login` on it to sign in again. ",
+			strings.Join(lapsed, ", "), opts.Product.Resolve().Name,
+		)
+	}
+	return said + "Nothing was removed from it. It is waiting, and connects by itself once it has a place"
+}
+
+// signInLapsed is the organizations the last status says this device's
+// sign-in has lapsed in, at now.
+func signInLapsed(store *state.Store, now time.Time) []string {
+	last, err := store.LoadStatus()
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, lapsed := range last.ExpiredSignIns(now) {
+		names = append(names, lapsed.Org)
+	}
+	return names
 }
 
 // door decides how this start gets onto the overlay: on the identity it already

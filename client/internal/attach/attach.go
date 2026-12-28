@@ -500,6 +500,11 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 			// As the path with no daemon answers it: not a refusal of the
 			// enrolment, which nothing looked at.
 			return Result{}, refused
+		case refused.Busy():
+			// Nothing is wrong with the command or the enrolment: 6net was
+			// busy every time the daemon asked, and the same command works
+			// when it is not.
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, refused)
 		case outcome.Status == 403:
 			return Result{}, exitcodes.Wrap(exitcodes.EnrollRefused, refused)
 		default:
@@ -565,7 +570,7 @@ func known(reason string) string {
 		reasonCapver, reasonUnreachable, reasonUnanswered,
 		"refused", "compromised", "already_claimed", "organization_closed",
 		"unknown_peer", "no_overlay_peer", "ambiguous_peer", "peer_unverified",
-		"no_credential", "bad_credential", "node_revoked":
+		"no_credential", "bad_credential", "node_revoked", "retry":
 		return reason
 	default:
 		return "no reason given"

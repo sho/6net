@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,12 +257,11 @@ func TestRunMarksARevokedDeviceAndKeepsItsState(t *testing.T) {
 	}
 }
 
-// A device in one organization whose sign-in lapsed is given no address by the
-// head. Started again, it says so and what to do, where it used to say only
-// that the netmap was empty. It is still retryable, so the supervisor brings
-// it back once somebody has signed in, and nothing it holds is touched.
-func TestRunSaysASignInLapsedWhenTheHeadGivesItNoAddress(t *testing.T) {
-	empty := fmt.Errorf("tsnode: %w, so it holds no grant anywhere", tsnode.ErrNoAddress)
+// A device with no place in any organization is given no address by the head.
+// Its daemon does not stop: it says what it knows of why, where a start used
+// to fail with only that the netmap was empty, writes that down for `status`,
+// and goes on once the head gives it an address. Nothing it holds is touched.
+func TestRunWaitsForAPlaceWhenTheHeadGivesItNoAddress(t *testing.T) {
 	past, ahead := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 
 	for name, c := range map[string]struct {
@@ -282,6 +283,7 @@ func TestRunSaysASignInLapsedWhenTheHeadGivesItNoAddress(t *testing.T) {
 				{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: past},
 				{Org: "widgets", Address: "fd06:6e7:0:2::a", SignInExpiresAt: ahead},
 			}},
+			lapsed: []string{"acme"},
 		},
 		"no sign-in of its expires": {
 			status: &state.Status{Organizations: []state.OrgStatus{{Org: "acme", Address: "fd06:6e7:0:1::a"}}},
@@ -291,39 +293,139 @@ func TestRunSaysASignInLapsedWhenTheHeadGivesItNoAddress(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := enrolledStore(t)
 			if c.status != nil {
-				c.status.WrittenAt, c.status.Revision = past, 7
+				c.status.WrittenAt, c.status.Revision, c.status.Name = past, 7, "relay-1.acme.6net.io"
 				if err := store.SaveStatus(*c.status); err != nil {
 					t.Fatal(err)
 				}
 			}
+			before, err := store.LoadNode()
+			if err != nil {
+				t.Fatal(err)
+			}
 
-			err := Run(context.Background(), Options{StateDir: store.Dir}, (&spy{join: empty}).deps())
+			var said []string
+			s := &spy{looks: 3}
+			deps := s.deps()
+			deps.NoPlaceLook = time.Millisecond
+			deps.Log = func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
 
-			if !errors.Is(err, tsnode.ErrNoAddress) {
-				t.Fatalf("Run = %v, want ErrNoAddress kept", err)
+			if err := Run(context.Background(), Options{StateDir: store.Dir}, deps); err != nil {
+				t.Fatalf("Run = %v, want it to wait and go on", err)
 			}
-			if code, fatal := exitcodes.Of(err); fatal {
-				t.Fatalf("Run = %v is fatal with %d, want it retryable", err, code)
+			if s.joins != 1 || s.asked != 3 || s.attended.Store == nil {
+				t.Fatalf("joined %d times, looked %d times, attended %v; want one join that looked three times and went on",
+					s.joins, s.asked, s.attended.Store != nil)
 			}
-			said := strings.Contains(err.Error(), "sign-in to "+strings.Join(c.lapsed, ", ")+" has expired") &&
-				strings.Contains(err.Error(), "login` on it to sign in again")
-			if said != (len(c.lapsed) > 0) {
-				t.Fatalf("Run = %q, lapsed %v", err, c.lapsed)
+
+			log := strings.Join(said, "\n")
+			if !strings.Contains(log, "this device has no place in any organization") {
+				t.Fatalf("said %q, want it to say the device has no place", log)
 			}
-			if c.status != nil {
-				if got, err := store.LoadStatus(); err != nil || got.State == state.StateRevoked || got.Revision != 7 {
-					t.Fatalf("status.json = %+v, %v; want it untouched", got, err)
-				}
+			lapse := strings.Contains(log, "sign-in to "+strings.Join(c.lapsed, ", ")+" has expired") &&
+				strings.Contains(log, "login` on it to sign in again")
+			if lapse != (len(c.lapsed) > 0) || strings.Contains(log, "sign-in") != (len(c.lapsed) > 0) {
+				t.Fatalf("said %q, lapsed %v", log, c.lapsed)
+			}
+			if strings.Count(log, "It is waiting") != 1 {
+				t.Fatalf("said %q, want the wait said once in three looks", log)
+			}
+			if !strings.Contains(log, "has a place again") {
+				t.Fatalf("said %q, want it to say it has a place again", log)
+			}
+
+			got, err := store.LoadStatus()
+			if err != nil || got.State != state.StateNoPlace || time.Since(got.WrittenAt) > time.Minute {
+				t.Fatalf("status.json = %+v, %v; want the wait written down", got, err)
+			}
+			if len(got.Organizations) != 0 || len(got.Addresses) != 0 {
+				t.Fatalf("status.json = %+v, want no organization and no address", got)
+			}
+			var names []string
+			for _, lapsed := range got.SignInExpired {
+				names = append(names, lapsed.Org)
+			}
+			if c.status != nil && (got.Revision != 7 || got.Name != "relay-1.acme.6net.io") {
+				t.Fatalf("status.json = %+v, want the revision and the name kept", got)
+			}
+			if !slices.Equal(names, c.lapsed) {
+				t.Fatalf("status.json lists the lapse in %v, want %v", names, c.lapsed)
+			}
+			if after, err := store.LoadNode(); err != nil || after != before {
+				t.Fatalf("node.json = %v, %v; want it untouched", after, err)
 			}
 		})
 	}
 }
 
+// A daemon that is stopped while it waits for a place stops cleanly, as one
+// with a place does: nothing failed.
+func TestRunStoppedWhileItWaitsForAPlaceIsACleanStop(t *testing.T) {
+	store := enrolledStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &spy{looks: 1 << 30, join: fmt.Errorf("tsnode: joining: %w", tsnode.ErrNoAddress)}
+	deps := s.deps()
+	deps.NoPlaceLook = time.Millisecond
+	base := deps.Join
+	deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
+		return base(ctx, env, func(ctx context.Context) bool {
+			if s.asked == 5 {
+				cancel()
+			}
+			return noAddress(ctx)
+		})
+	}
+
+	if err := Run(ctx, Options{StateDir: store.Dir}, deps); err != nil {
+		t.Fatalf("Run = %v, want a clean stop", err)
+	}
+	if s.attended.Store != nil {
+		t.Fatal("the daemon went on to serve with no place")
+	}
+	if got, err := store.LoadStatus(); err != nil || got.State != state.StateNoPlace {
+		t.Fatalf("status.json = %+v, %v; want the wait left written down", got, err)
+	}
+}
+
+// A device the head removes while its daemon waits for a place is revoked, as
+// it is anywhere else: the daemon stops with the code a supervisor does not
+// start again on, and says so in status.json.
+func TestRunRevokedWhileItWaitsForAPlaceIsRevoked(t *testing.T) {
+	store := enrolledStore(t)
+	revoked := exitcodes.Wrap(exitcodes.EnrollRefused, tsnode.ErrNodeRevoked)
+	s := &spy{looks: 2, join: revoked}
+	deps := s.deps()
+	deps.NoPlaceLook = time.Millisecond
+
+	err := Run(context.Background(), Options{StateDir: store.Dir}, deps)
+
+	assertFatal(t, err, exitcodes.EnrollRefused, "revoked")
+	if got, err := store.LoadStatus(); err != nil || got.State != state.StateRevoked {
+		t.Fatalf("status.json = %+v, %v; want the revocation written over the wait", got, err)
+	}
+}
+
+// A join that fails with no address and was never asked to wait fails as it
+// did: the error is kept, and is one a supervisor starts again on.
+func TestRunKeepsAJoinThatGaveUpOnAnAddress(t *testing.T) {
+	store := enrolledStore(t)
+	empty := fmt.Errorf("tsnode: %w, so it holds no grant anywhere", tsnode.ErrNoAddress)
+
+	err := Run(context.Background(), Options{StateDir: store.Dir}, (&spy{join: empty}).deps())
+
+	if !errors.Is(err, tsnode.ErrNoAddress) {
+		t.Fatalf("Run = %v, want ErrNoAddress kept", err)
+	}
+	if code, fatal := exitcodes.Of(err); fatal {
+		t.Fatalf("Run = %v is fatal with %d, want it retryable", err, code)
+	}
+}
+
 // The same through the library, against a head that holds the node and gives
-// it no address: the join itself fails there, before any address is asked for,
-// and the start still says whose sign-in lapsed.
-func TestRunSaysASignInLapsedOnARealJoinTheHeadGivesNoAddress(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+// it no address: the engine stays up and holds its poll of the head, the
+// daemon says whose sign-in lapsed and waits, and when the head gives the node
+// its address on that poll the daemon goes on by itself.
+func TestRunWaitsOnARealJoinTheHeadGivesNoAddressUntilItGivesOne(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	head := tsnodetest.NewHead(t)
 	dir := t.TempDir()
@@ -345,17 +447,65 @@ func TestRunSaysASignInLapsedOnARealJoinTheHeadGivesNoAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := Run(ctx, Options{StateDir: dir}, Default(nil))
+	var mu sync.Mutex
+	var said []string
+	waiting := make(chan struct{})
+	deps := Default(func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		mu.Lock()
+		defer mu.Unlock()
+		said = append(said, line)
+		if strings.Contains(line, "It is waiting") {
+			close(waiting)
+		}
+	})
+	deps.NoPlaceLook = 50 * time.Millisecond
+	var attended []netip.Addr
+	deps.Attend = func(_ context.Context, _ Options, a Attendance) error {
+		attended = a.Session.Addresses
+		return nil
+	}
 
-	if !errors.Is(err, tsnode.ErrNoAddress) {
-		t.Fatalf("Run = %v, want ErrNoAddress", err)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, Options{StateDir: dir}, deps) }()
+
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("Run = %v before it said it was waiting", err)
+	case <-ctx.Done():
+		t.Fatal("the daemon never said it was waiting")
 	}
-	if code, fatal := exitcodes.Of(err); fatal {
-		t.Fatalf("Run = %v is fatal with %d, want it retryable", err, code)
+	// It goes on waiting, and has written so down.
+	select {
+	case err := <-done:
+		t.Fatalf("Run = %v while the head gave it no address", err)
+	case <-time.After(time.Second):
 	}
-	for _, want := range []string{"sign-in to acme has expired", "login` on it to sign in again"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("Run = %q, want it to say %q", err, want)
+	if got, err := store.LoadStatus(); err != nil || got.State != state.StateNoPlace ||
+		len(got.SignInExpired) != 1 || got.SignInExpired[0].Org != "acme" {
+		t.Fatalf("status.json = %+v, %v; want the wait and the lapse written down", got, err)
+	}
+
+	head.Address(t)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run = %v, want it to go on once it had an address", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the daemon did not go on when the head gave it an address")
+	}
+	if len(attended) == 0 {
+		t.Fatal("the daemon went on with no address")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	log := strings.Join(said, "\n")
+	for _, want := range []string{"sign-in to acme has expired", "login` on it to sign in again", "has a place again"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("said %q, want it to say %q", log, want)
 		}
 	}
 }
@@ -470,13 +620,23 @@ type spy struct {
 	attended  Attendance
 	attend    error
 	join      error
+	// looks is how many times the head gives the node no address before it
+	// gives it one. A join that waits asks noAddress that many times, and
+	// fails with join where noAddress gives up.
+	looks int
+	asked int
 }
 
 func (s *spy) deps() Deps {
 	return Deps{
-		Join: func(_ context.Context, env enroll.Env) (Session, error) {
+		Join: func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
 			s.joins++
 			s.joined = env
+			for ; s.asked < s.looks; s.asked++ {
+				if !noAddress(ctx) {
+					return Session{}, s.join
+				}
+			}
 			return Session{}, s.join
 		},
 		Exchange: func(_ context.Context, env enroll.Env, store *state.Store, _ Session) (state.Node, error) {

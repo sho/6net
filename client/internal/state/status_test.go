@@ -173,6 +173,75 @@ func TestMarkRevokedNeedsAnIdentity(t *testing.T) {
 	}
 }
 
+// A device that has not exchanged has no node.json, and nothing to say of.
+func TestMarkNoPlaceNeedsAnIdentity(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	if err := store.MarkNoPlace(time.Now(), "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadStatus(); !IsNoStatus(err) {
+		t.Fatalf("LoadStatus = %v, want no status", err)
+	}
+}
+
+// The mark keeps the revision, the name and the sign-ins that have lapsed by
+// now, and drops what a device with no place does not have. The next snapshot
+// a daemon with a place writes replaces it, and it is no revocation.
+func TestMarkNoPlace(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	if err := store.SaveNode(Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// With no snapshot before it.
+	if err := store.MarkNoPlace(now, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadStatus()
+	if err != nil || got.State != StateNoPlace || got.Revision != NoRevision || got.Connector != "1.0.0" ||
+		!got.WrittenAt.Equal(now) || len(got.SignInExpired) != 0 {
+		t.Fatalf("status = %+v, %v", got, err)
+	}
+
+	past, ahead := now.Add(-time.Hour), now.Add(time.Hour)
+	if err := store.SaveStatus(Status{
+		WrittenAt: past, Revision: 3, Name: "cedar.acme.6net.io", Addresses: []string{"fd06:6e7:0:1::a"},
+		Organizations: []OrgStatus{
+			{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: past},
+			{Org: "widgets", Address: "fd06:6e7:0:2::a", SignInExpiresAt: ahead},
+		},
+		SignInExpired: []ExpiredSignIn{{Org: "northwind", Since: past}},
+		Services:      []ServiceStatus{{Kind: "ssh", Org: "acme", Port: 22, State: "approved"}},
+		PeerPaths:     []PeerPath{{Address: "fd06:6e7:0:1::b", Path: "direct"}},
+		Egress:        &EgressStatus{Org: "acme"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkNoPlace(now, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.LoadStatus()
+	if err != nil || got.State != StateNoPlace || got.Revision != 3 || got.Name != "cedar.acme.6net.io" {
+		t.Fatalf("status = %+v, %v", got, err)
+	}
+	if len(got.Organizations) != 0 || len(got.Addresses) != 0 || len(got.Services) != 0 ||
+		len(got.PeerPaths) != 0 || got.Egress != nil {
+		t.Fatalf("status = %+v, want nothing of a place the device does not have", got)
+	}
+	if len(got.SignInExpired) != 2 || got.SignInExpired[0].Org != "acme" || got.SignInExpired[1].Org != "northwind" {
+		t.Fatalf("status lists the lapse as %+v, want acme and northwind and not widgets", got.SignInExpired)
+	}
+
+	// It is not a revocation: ClearRevoked leaves it.
+	if err := store.ClearRevoked(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.LoadStatus(); err != nil || got.State != StateNoPlace {
+		t.Fatalf("ClearRevoked removed the mark: %+v, %v", got, err)
+	}
+}
+
 func TestMarkRevokedAndClearRevoked(t *testing.T) {
 	store := &Store{Dir: t.TempDir()}
 	if err := store.SaveNode(Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {

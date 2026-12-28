@@ -60,6 +60,9 @@ func (e *AttachError) Error() string {
 		}
 	}
 	switch e.Reason {
+	case "retry":
+		return fmt.Sprintf("6net was busy and did not take the enrolment, each of the %d times this machine asked. "+
+			"Nothing was added and the enrolment was not used; run the same command again", attachTries)
 	case "refused":
 		return "this enrolment cannot be used here: it may already have been used, have expired, or be for something else. Nothing was added"
 	case "compromised":
@@ -81,8 +84,12 @@ func (e *AttachError) Error() string {
 // the enrolment gave this device to nobody. A 401 and a 426 are among them:
 // both are answered before the attach is reached, by whatever stands in front
 // of it, so nothing was presented to anything that could spend it. A transport
-// failure or a 5xx settles nothing.
+// failure or a 5xx settles nothing, but for one: a 503 with the word `retry`
+// is the control plane saying it wrote nothing down (Busy).
 func (e *AttachError) Definite() bool {
+	if e.Busy() {
+		return true
+	}
 	switch e.StatusCode {
 	case http.StatusForbidden, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest,
 		http.StatusUnauthorized, http.StatusUpgradeRequired:
@@ -90,6 +97,13 @@ func (e *AttachError) Definite() bool {
 	default:
 		return e.Unsupported()
 	}
+}
+
+// Busy reports the control plane's 503 `retry`: the attach could not be done
+// in its time, nothing was written and the enrolment is unspent, so the same
+// attach may be sent again. Attach sends it again itself, a few times.
+func (e *AttachError) Busy() bool {
+	return e.StatusCode == http.StatusServiceUnavailable && e.Reason == "retry"
 }
 
 // Unsupported reports a control plane with no attach at all: one from before
@@ -257,8 +271,13 @@ func Unexpired(e state.Enrollment, now time.Time) error {
 // decides to attach. That is the caller's, and a caller reaches this only on
 // a person's say-so.
 //
-// One attempt. Asking again with the same enrolment answers the same, so a
-// lost response can be retried by whoever still holds the material.
+// One attempt, unless the control plane answers that it is busy (503 `retry`):
+// it wrote nothing then and the enrolment is unspent, so the attach is sent
+// again after the time its Retry-After names, attachTries times in all, and
+// the last such answer is returned as one to try again on (exitcodes.Temporary).
+// Any other answer is returned from the first attempt. Asking again with the same enrolment answers the
+// same, so a lost response can be retried by whoever still holds the
+// material.
 func Attach(ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment) (Attached, error) {
 	if e.EnrollmentID == "" || e.Nonce == "" {
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, errors.New("incomplete enrolment"))
@@ -267,16 +286,65 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, state.ErrNotEnrolled)
 	}
 
+	for try := 1; ; try++ {
+		attached, pause, err := attachOnce(ctx, client, base, identity, e)
+		var busy *AttachError
+		if !errors.As(err, &busy) || !busy.Busy() {
+			return attached, err
+		}
+		if try == attachTries {
+			// Nothing is wrong with the enrolment or the command: the same
+			// one works when the control plane is not busy.
+			return Attached{}, exitcodes.Wrap(exitcodes.Temporary, err)
+		}
+		wait := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return Attached{}, err
+		case <-wait.C:
+		}
+	}
+}
+
+const (
+	// attachTries is how many times one Attach presents an enrolment to a
+	// control plane that answers each time that it is busy: once, and three
+	// times more. The control plane waits five seconds before it says so, so
+	// the whole of it is under half a minute, inside the minute a command
+	// waits for the daemon (attach.DefaultWait).
+	attachTries = 4
+	// attachPause is how long Attach waits before it asks again where the
+	// answer's Retry-After is missing or unreadable, and attachPauseMost the
+	// longest it waits whatever the answer says.
+	attachPause     = time.Second
+	attachPauseMost = 5 * time.Second
+)
+
+// retryAfter is how long a busy answer asks to be left alone: its Retry-After
+// in whole seconds, no longer than attachPauseMost, and attachPause where it
+// does not say. A date there is not read: the control plane sends seconds.
+func retryAfter(response *http.Response) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After")))
+	if err != nil || seconds < 0 {
+		return attachPause
+	}
+	return min(time.Duration(seconds)*time.Second, attachPauseMost)
+}
+
+// attachOnce presents the enrolment once. pause is how long a busy answer
+// asked to be left alone, and zero with any other.
+func attachOnce(ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment) (_ Attached, pause time.Duration, _ error) {
 	ctx, cancel := context.WithTimeout(ctx, exchangeTimeout)
 	defer cancel()
 
 	body, err := json.Marshal(map[string]string{"enrollment_id": e.EnrollmentID, "nonce": e.Nonce})
 	if err != nil {
-		return Attached{}, errors.New("enroll: encoding the attach")
+		return Attached{}, 0, errors.New("enroll: encoding the attach")
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, base+AttachPath, bytes.NewReader(body))
 	if err != nil {
-		return Attached{}, errors.New("enroll: building the attach")
+		return Attached{}, 0, errors.New("enroll: building the attach")
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
@@ -286,7 +354,7 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 	response, err := client.Do(request)
 	if err != nil {
 		// A transport error names the URL and never the body or a header.
-		return Attached{}, fmt.Errorf("enroll: attaching at %s: %w", base+AttachPath, err)
+		return Attached{}, 0, fmt.Errorf("enroll: attaching at %s: %w", base+AttachPath, err)
 	}
 	defer response.Body.Close()
 
@@ -297,29 +365,33 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 		var answer Attached
 		raw, err := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
 		if err != nil || json.Unmarshal(raw, &answer) != nil || Plain(answer.NetworkID, e.Nonce) == "" {
-			return Attached{}, ErrAttachAnswer
+			return Attached{}, 0, ErrAttachAnswer
 		}
 		if answer.NodeID != identity.NodeID {
-			return Attached{}, fmt.Errorf("%w: it names a different node than this one", ErrAttachAnswer)
+			return Attached{}, 0, fmt.Errorf("%w: it names a different node than this one", ErrAttachAnswer)
 		}
-		return answer, nil
+		return answer, 0, nil
 
 	case http.StatusForbidden:
-		return Attached{}, exitcodes.Wrap(exitcodes.EnrollRefused, attachRefusal(response))
+		return Attached{}, 0, exitcodes.Wrap(exitcodes.EnrollRefused, attachRefusal(response))
 
 	case http.StatusUpgradeRequired:
-		return Attached{}, exitcodes.Wrap(exitcodes.CapverTooOld, tooOld(response))
+		return Attached{}, 0, exitcodes.Wrap(exitcodes.CapverTooOld, tooOld(response))
 
 	case http.StatusConflict, http.StatusUnprocessableEntity, http.StatusBadRequest:
-		return Attached{}, exitcodes.Wrap(exitcodes.Usage, attachRefusal(response))
+		return Attached{}, 0, exitcodes.Wrap(exitcodes.Usage, attachRefusal(response))
 
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		// No attach here at all. Whatever the body says is not a reason this
 		// connector knows, so none of it is kept.
-		return Attached{}, exitcodes.Wrap(exitcodes.Usage, &AttachError{StatusCode: response.StatusCode})
+		return Attached{}, 0, exitcodes.Wrap(exitcodes.Usage, &AttachError{StatusCode: response.StatusCode})
 
 	default:
-		return Attached{}, attachRefusal(response)
+		refused := attachRefusal(response)
+		if refused.Busy() {
+			return Attached{}, retryAfter(response), refused
+		}
+		return Attached{}, 0, refused
 	}
 }
 
@@ -353,7 +425,7 @@ func attachRefusal(response *http.Response) *AttachError {
 	switch body.Error {
 	case "refused", "compromised", "already_claimed", "organization_closed", "invalid_request",
 		"unknown_peer", "no_overlay_peer", "ambiguous_peer", "peer_unverified",
-		"no_credential", "bad_credential", "node_revoked":
+		"no_credential", "bad_credential", "node_revoked", "retry":
 		return &AttachError{StatusCode: response.StatusCode, Reason: body.Error}
 	default:
 		return &AttachError{StatusCode: response.StatusCode}
