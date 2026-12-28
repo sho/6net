@@ -73,10 +73,41 @@ func (s *Store) Lock() error {
 	if s.held == nil {
 		return errors.New("the state directory is not held")
 	}
-	if err := unix.Flock(int(s.held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return ErrBusy
+	return lock(s.held, unix.LOCK_EX)
+}
+
+// Free reports whether nothing holds the lock on the directory a held store
+// is on, and takes nothing: the lock is tried, shared, and let go at once.
+// A program that is running the device there holds it for as long as it
+// runs, so a directory that is free is one no such program is on, whatever
+// else says one is. It is for a command that is about to stop a service on
+// the strength of names, and wants the one thing a name cannot fake.
+//
+// The try is shared so that two commands asking at once do not each find
+// the other. For the moment it lasts, a program that is starting on the
+// directory finds it held and ends busy, as it would beside the command's
+// own lock a moment later.
+func (s *Store) Free() (bool, error) {
+	if s.held == nil {
+		return false, errors.New("the state directory is not held")
 	}
-	return nil
+	// A descriptor of its own: a lock belongs to the open file, and letting
+	// a shared one go on the store's own would let go of a lock the store
+	// took (Lock).
+	d, err := openat(int(s.held.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return false, err
+	}
+	f := os.NewFile(uintptr(d), s.held.Name())
+	defer f.Close()
+	switch err := lock(f, unix.LOCK_SH); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrBusy):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // Close lets go of the directory a held store is on. A store that holds
