@@ -1193,14 +1193,22 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
     # stored revision of the device a time of its own, by its number, and each
     # of a tenant's rows the time of the stored revision it names, which is
     # the time it was written with.
+    #
+    # Only a row that does not have that time yet is written. A test is one
+    # transaction, in which nothing is vacuumed, so writing every row again on
+    # each call leaves a dead copy of each behind: a thousand revisions
+    # restamped a hundred times had these statements reading a hundred
+    # thousand, and the last of them ran past the fifteen seconds a query
+    # gets.
     defp restamp!(laptop, rows? \\ true) do
       for {table, document, offset} <- [
             {"world_revisions", "world", 0},
             {"node_config_revisions", "config", 30}
           ] do
+        its = "timestamptz '2026-01-01 00:00:00Z' + make_interval(secs => revision * 60 + $2)"
+
         Repo.query!(
-          "UPDATE #{table} SET at = timestamptz '2026-01-01 00:00:00Z' " <>
-            "+ make_interval(secs => revision * 60 + $2) WHERE node_id = $1",
+          "UPDATE #{table} SET at = #{its} WHERE node_id = $1 AND at IS DISTINCT FROM #{its}",
           [Ecto.UUID.dump!(laptop.id), offset]
         )
 
@@ -1208,7 +1216,8 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
           Repo.query!(
             "UPDATE overlay_tenant_revisions AS mine SET at = stored.at FROM #{table} AS stored " <>
               "WHERE mine.node_id = $1 AND mine.document = $2 " <>
-              "AND stored.node_id = mine.node_id AND stored.revision = mine.stored_revision",
+              "AND stored.node_id = mine.node_id AND stored.revision = mine.stored_revision " <>
+              "AND mine.at IS DISTINCT FROM stored.at",
             [Ecto.UUID.dump!(laptop.id), document]
           )
       end
@@ -2134,7 +2143,14 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
     # However many revisions the other tenant's changes have stored: past the
     # two hundred a read once went back, and well past them.
+    #
+    # The one that goes to 1,050 takes about three minutes, so it is tagged
+    # `:long` and left out of the default run (`test_helper.exs`). Run it
+    # after a change to how a tenant's revisions are kept or read:
+    #
+    #     mix test --only long test/sixnet_web/api/claim_expiry_test.exs
     for {reader, moves, past} <- [{:two, :one, 1_050}, {:one, :two, 220}] do
+      if past > 500, do: @tag(:long)
       @tag timeout: 900_000, ownership_timeout: 900_000
       test "reads the same to #{reader}, is not behind to it and costs it the same, #{past} revisions of #{moves}'s lapses and renewals on",
            ctx do
