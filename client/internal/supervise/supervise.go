@@ -23,6 +23,7 @@ package supervise
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/sho/6net/client/internal/product"
 )
@@ -36,6 +37,15 @@ type Unit struct {
 	BinaryPath string
 	// StateDir is the absolute path passed to `serve --state-dir`.
 	StateDir string
+	// StateDirFound is the state directory as the system finds it, with the
+	// symbolic links in its path followed, where that is another path than
+	// StateDir. Install fills it in. It is not written into a unit: it
+	// decides whether a systemd service can be given a /tmp of its own.
+	StateDirFound string
+	// TmpFound is where /tmp and /var/tmp lead, for each that is a symbolic
+	// link to somewhere else. Install fills it in, and it is not written
+	// into a unit either: a private /tmp is mounted where the link leads.
+	TmpFound []string
 	// Label names the service — the launchd Label, and the identifier the
 	// systemd description and the log file names carry.
 	Label string
@@ -48,6 +58,22 @@ type Unit struct {
 	// and pointing the machine's DNS at the overlay is root's work, so the unit
 	// gives up the hardening that would forbid it.
 	Interface bool
+}
+
+// stateInTmp reports whether the state directory is in /tmp or /var/tmp, as
+// it is named or as it is found, and as they are named or where they lead.
+// systemd gives a service with PrivateTmp its own of both, and a daemon
+// whose state is kept there would then be started on a directory with
+// nothing in it.
+func (u Unit) stateInTmp() bool {
+	for _, dir := range []string{u.StateDir, u.StateDirFound} {
+		for _, tmp := range slices.Concat(privateTmp, u.TmpFound) {
+			if dir != "" && within(dir, tmp) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // validate refuses a Unit that would render a unit file the supervisor
@@ -70,6 +96,12 @@ func (u Unit) validate() error {
 		if f.abs && !filepath.IsAbs(f.value) {
 			return fmt.Errorf("supervise: %s must be an absolute path, got %q", f.name, f.value)
 		}
+	}
+	// The daemon makes the path plain before it uses it, so a unit written
+	// with any other would name a directory by a path nothing else knows it
+	// by (state.ErrUncleanDir). Install makes it plain before it gets here.
+	if filepath.Clean(u.StateDir) != u.StateDir {
+		return fmt.Errorf("supervise: StateDir must be a plain path, with no `.` or `..`, no doubled slash and no slash at its end, got %q", u.StateDir)
 	}
 	return nil
 }

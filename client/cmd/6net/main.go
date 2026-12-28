@@ -181,6 +181,10 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	if !filepath.IsAbs(p.StateDir) || filepath.Clean(p.StateDir) == "/" {
 		return errors.New("use an absolute, dedicated state directory")
 	}
+	// Made plain here, once, and the same path from here on: the directory
+	// that is locked, the one the files are in and the one the service is
+	// asked about (state.ErrUncleanDir).
+	p.StateDir = filepath.Clean(p.StateDir)
 	svc := sixnet.Service{Product: p, Output: stderr}
 	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares}
 	switch cmd {
@@ -211,16 +215,36 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	case "leave":
 		// Before the service is touched: a person who says no has changed
 		// nothing.
-		if err := confirmLeave(&state.Store{Dir: p.StateDir}, yes, in, stderr, deps); err != nil {
+		// The state directory is opened once, here, and what is asked about,
+		// withdrawn and deleted is what was opened: the service below may
+		// take a while to stop, and the directory's name may lead somewhere
+		// else by the end of it (sixnet.Departure).
+		c.Log = log.New(out, "", 0).Printf
+		departure := c.Depart()
+		defer departure.Close()
+		if deps.Departing != nil {
+			deps.Departing()
+		}
+		if err := confirmLeave(departure.Store(), yes, in, stderr, deps); err != nil {
 			return err
 		}
-		if deps.serviceInstalled(svc) {
-			if err := deps.uninstallService(ctx, svc); err != nil {
-				return err
-			}
+		// The installed service goes only when it runs this state directory.
+		// One that runs another identity's is not this device's, and leaving
+		// from a directory of one's own then needs no root.
+		// It is asked about the directory that is open, and not about what
+		// that directory's name has come to lead to while a person was
+		// being asked (sixnet.Service.Of).
+		uninstalled, err := sixnet.Release(ctx, departure, installed{deps: deps, svc: svc.Of(departure)}, stderr)
+		if err != nil {
+			return err
 		}
-		c.Log = log.New(out, "", 0).Printf
-		return c.Leave(ctx)
+		if err := departure.Leave(ctx); err != nil && uninstalled {
+			// The service is gone, and "nothing was removed" is no longer so.
+			return sixnet.Unfinished(err)
+		} else if err != nil {
+			return err
+		}
+		return nil
 	}
 	// A device that is on 6net already does not join again. It is added to the
 	// enrollment's organization as the device it is, and only on a person's

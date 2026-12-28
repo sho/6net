@@ -1,0 +1,17 @@
+RootDirectory=
+RootImage=
+DynamicUser=no
+PAMName=
+InaccessiblePaths=
+PrivateTmp=no
+PrivateDevices=no
+ProtectKernelModules=no
+ProtectHome=no
+BindPaths=[unprintable]
+BindReadOnlyPaths=[unprintable]
+TemporaryFileSystem=[unprintable]
+Names=6net-connector.service
+LoadState=not-found
+FragmentPath=
+DropInPaths=
+NeedDaemonReload=no
