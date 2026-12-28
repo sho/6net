@@ -48,6 +48,10 @@ defmodule SixnetAccounts.Control.State do
     end
   end
 
+  @doc "The one row as it is, or an empty one where there is none. Writes nothing."
+  @spec read() :: t()
+  def read, do: Repo.get(__MODULE__, 1) || %__MODULE__{id: 1}
+
   @spec paused?() :: boolean()
   def paused?, do: get().paused_at != nil
 
@@ -83,6 +87,22 @@ defmodule SixnetAccounts.Control.State do
 
       :error ->
         {:error, "the credential is missing or malformed"}
+    end
+  end
+
+  @doc """
+  Compares the tenant our credential names with the one recorded, and writes
+  nothing: where none is recorded yet, or there is no row, there is nothing
+  for the credential to differ from. It is for an operator's report, which
+  only reads.
+  """
+  @spec compare_tenant() :: :ok | {:error, String.t()}
+  def compare_tenant do
+    case {Client.tenant_id(), read()} do
+      {:error, _row} -> {:error, "the credential is missing or malformed"}
+      {{:ok, _ours}, %{tenant_id: nil}} -> :ok
+      {{:ok, ours}, %{tenant_id: ours}} -> :ok
+      {{:ok, _ours}, _another} -> {:error, "the credential names another tenant"}
     end
   end
 
