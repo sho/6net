@@ -12,9 +12,9 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
-about four for g to j (`--accounts`).
+and the relay and takes some minutes. Later runs take about fifteen minutes on
+a Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
+about eight for g to j and p to r (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -49,12 +49,15 @@ The control plane has two tenants, each made with
   set to.
 - **The accounts tenant** is the accounts service, which is given the second
   credential as its `CONTROL_CREDENTIAL`. The tenant's `login_origin` is the
-  accounts service's address. Scenarios g to j never use that credential to
-  change anything: a person signs in, and their devices join with
-  `6net login`.
+  accounts service's address. Scenarios g to j and p to r never use that
+  credential to change anything: a person signs in, and their devices join
+  with `6net login`.
+
+Scenarios p to r are about a device that both tenants hold: one that joined
+through either and was then added by the other.
 
 The accounts service and the mail server are built and started only when a
-scenario from g to j is to run.
+scenario that signs a person in is to run: g to j and p to r.
 
 ## Signing in
 
@@ -98,19 +101,27 @@ to another, and on the control plane's own view only where that is the point.
 | i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live. The removed device then leaves, with no login left to it, and its identity is gone |
 | j | Two devices of one person join with `6net login`, and one leaves. The origin it holds is the accounts service, which passes its withdrawal on to the control plane. Its identity is gone, the home page and `6net devices` stop listing it without the accounts service having been told by anything but the control plane's events, and the person's other device is still listed, still live and still holds its address |
 | m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
+| p | One device, two tenants, in either order. A device an organisation enrolled is added to a person's account with `6net login`, and a device that logged in is added with an organisation's enrolment and `6net join`, each while its daemon runs. Without `--yes` and with nobody to ask, neither is added: the login just approved is ended, and the enrolment is left unused and is the one that then adds the device. Added, each is the same node and the same daemon, keeps its address and gains one, and reaches a peer in each organisation from its address there; two peers that share no organisation reach nothing. `6net leave` on such a device, with nobody to ask and no `--yes`, refuses, says what the device was added to and removes nothing (in CI only: see below). Then each tenant takes back what it gave: the organisation releases the first device and the person removes the second on their home page. Each stays in the other's organisation on the address it had, its daemon never stops, and `6net status` says `live` |
+| q | **Expected to fail.** A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute. See "What it found" |
+| r | **Expected to fail.** A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives. See "What it found" |
+
+Scenario p runs `6net leave` itself, once, where it must refuse. The harness
+runs that command nowhere else, because it begins with the machine's installed
+6net service and the machine may be a 6net device. So that one check runs only
+when `STACK_LEAVE_COMMAND=1` says the machine has no 6net of its own, which the
+workflow sets; without it the scenario says that the check was not run.
 
 Scenario c ends with a device of the scripted tenant leaving, at the control
 plane itself.
 
 ### Planned
 
-These wait for a pull request, and are not built: the branches are still
-changing. The two tenants, a person's browser and `6net login` are what they
-need, and are here.
+These are not built yet. What they waited for has merged, and the two
+tenants, a person's browser, `6net login` and a device that both tenants hold
+(scenario p) are what they need, and are here.
 
 | Scenario | Waits for |
 |---|---|
-| Attach in both orders: a device that joined through one tenant is added to an organisation of the other, first a scripted device to the accounts tenant and then the reverse. It holds an address in each and reaches a peer in each. Then each tenant removes it in turn, and the other's address and traffic stay | #82 (#75 has merged) |
 | A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it. Scenario m is the lapse and the renewal by one tenant | #82, for a device in two tenants (#79, #81 and #84 have merged) |
 | The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | Nothing: #80 has merged. Not built yet |
 
@@ -137,13 +148,13 @@ ten without.
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
   removing a device. Not GitHub or passkeys, invitations, shared
   organisations, `6net policy`, `tag` or `link`, or closing an account.
-- **No `6net leave` or `6net logout` command.** Both begin with the machine's
-  installed 6net service, and the machine a stack runs on may be a 6net
-  device. With a service installed they [refuse a device kept in another
-  directory](#what-it-found), as every device of a stack is. The probe calls
-  what `6net leave` calls after that step. `6net logout` is not run at all.
-- **No device in two tenants.** A device shared by two tenants
-  (`/overlay/enroll/attach`) is [planned](#planned).
+- **No `6net leave` or `6net logout` command that removes anything.** Both
+  begin with the machine's installed 6net service, and the machine a stack
+  runs on may be a 6net device. With a service installed they [refuse a device
+  kept in another directory](#what-it-found), as every device of a stack is.
+  The probe calls what `6net leave` calls after that step. The command itself
+  runs once, in CI, where it must refuse before that step (scenario p).
+  `6net logout` is not run at all.
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
 
 ## The probe
@@ -181,7 +192,7 @@ the machine's installed service.
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
     stack/run --no-accounts         # a to f and m: no accounts service is built or started
-    stack/run --accounts            # g to j: the scenarios that sign a person in
+    stack/run --accounts            # g to j and p to r: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
 `--client-ref` is for a change to the client or its engine: a branch that
@@ -193,8 +204,8 @@ In CI, [`.github/workflows/stack.yml`](../.github/workflows/stack.yml) runs it
 on each pull request that touches `client/`, `control/`, `accounts/` or
 `stack/`, and by hand, where a head revision can be given. It runs as two jobs
 side by side, `--no-accounts` and `--accounts`, each with a PostgreSQL of its
-own. The first run of each took about eight minutes, and with its builds
-cached about six for `--no-accounts` and about four for `--accounts`.
+own. With its builds cached, `--no-accounts` takes about seven minutes and
+`--accounts` about ten.
 
 ## Bumping the lock
 
@@ -249,3 +260,31 @@ in a container with a unit installed for another directory; `logout` is read
 in the code (`client/cmd/6net/account.go`). A second identity kept in another
 directory, as every device of a stack is, cannot be withdrawn with either
 command on such a machine.
+
+**A device added to a second organisation while its daemon runs learns of it
+late (scenario q).** The control plane writes the device's new configuration
+as it is added, and the head gives the device its new address within a
+second. The daemon applies that configuration 50 to 90 seconds later: when
+its poll for it, which was open as the device was added, reaches the client's
+own limit of 90 seconds and is asked again. Until then `6net status` names
+one organisation, and the device will not dial from its new address, since
+its configuration does not grant it. A change made through the first
+organisation in that time is not delivered either, and one made after the
+poll is asked again arrives within a second, so it is the open poll that
+stops carrying anything, and not the control plane that fails to say. The
+gateway's rules for the device's first address are unchanged by the attach.
+Restarting the daemon gives it the configuration at once. Seen on every
+attach here, in both orders. What stops that one connection is not found.
+
+**`6net join` refuses an organisation's enrolment on a device that logged in,
+when given the organisation's origin (scenario r).** A device that joined
+with `6net login` holds the accounts service's origin. An organisation of
+another tenant gives its enrolment with its own origin, as for a new device.
+`6net join --origin` with that origin answers "this enrolment is for a
+different 6net installation than the one this machine is on" and exits 2,
+before anything is presented: the client compares the origin the device
+holds with the one the command names (`client/internal/enroll/attach.go`,
+`SameInstallation`), and two tenants of one 6net have two. Named with the
+origin the device already holds, the same enrolment is taken, which is how
+scenario p adds its second device. The other order has no such check to
+meet: `6net login` names no origin for the enrolment it brings.

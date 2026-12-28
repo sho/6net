@@ -6,7 +6,8 @@
 # The control plane has two tenants here. Scenarios a to f and m drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
-# mail, and each of their devices joins with `6net login`.
+# mail, and each of their devices joins with `6net login`. Scenarios p to r
+# are about one device that both tenants hold.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
 # that this file asks to listen and to fetch.
@@ -22,10 +23,13 @@ title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login leaves, and its person's other device stays"
 title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
+title_p="a device on 6net is added to a second tenant's organisation, in either order, and each tenant takes it back alone"
+title_q="a device added to a second organisation while its daemon runs is told of it at once"
+title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j"
+WITH_ACCOUNTS="g h i j p q r"
 
 # Scenarios that wait for a pull request to merge are in README.md, under
 # "Planned", with what each needs. One is added by writing its scenario_<letter>
@@ -38,8 +42,10 @@ WITH_ACCOUNTS="g h i j"
 # A scenario that fails because the product is wrong is named here with the
 # evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
 # is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix. There is none
-# now.
+# the run when it passes, so the line is removed with the fix. README.md has
+# each one under "What it found".
+known_q="a device added while its daemon runs is given its new configuration only when its poll for it times out, 50 to 90 s later; reported on T-1059, 2026-12-28"
+known_r="6net join takes an enrolment whose origin is not the one the device holds for another 6net installation, and refuses it; reported on T-1059, 2026-12-28"
 
 # ---------------------------------------------------------------------------
 
@@ -101,7 +107,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -388,21 +394,12 @@ account() {
   SIXNET_STATE_DIR=$RUN/dev/$name "$RUN/bin/6net" "$@"
 }
 
-# logs_in DEVICE WHO: `6net login` on a new device. It prints a link and a
-# code. The person opens the link in the browser they are signed in with, which
-# fills the code in, checks it is the one their terminal shows, and approves.
-# The command then enrols the device and joins. Then the device's
-# daemon is started on the identity that left, as `6net serve` would be, and
-# waited for. $took is then how many seconds it was from the command to that.
-logs_in() {
-  local name=$1 who=$2 log=$RUN/log/login-$1.log pid status code=0 began=$SECONDS deadline=$((SECONDS + 30))
-  mkdir -m 700 "$RUN/dev/$name"
-  (
-    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
-    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name"
-  ) > "$log" 2>&1 &
-  pid=$!
-  echo "$pid" > "$RUN/pids/dev-$name"
+# approves WHO DEVICE LOG PID: the person's side of a `6net login` that is
+# running as PID and writing to LOG. It prints a link and a code. The person
+# opens the link in the browser they are signed in with, which fills the code
+# in, checks it is the one their terminal shows, and approves.
+approves() {
+  local who=$1 name=$2 log=$3 pid=$4 status deadline=$((SECONDS + 30))
   until grep -q '^Code: ' "$log"; do
     kill -0 "$pid" 2> /dev/null ||
       fail "6net login stopped before it showed a code: $(tail -n 1 "$log" | cut -c1-260)"
@@ -426,6 +423,24 @@ logs_in() {
   field "$who" id || fail "the page that asks to approve names no login"
   status=$(submit "$who" /device/approve "id@$RUN/web/$who.id")
   [ "$status" = 200 ] || fail "approving the login answered $status"
+}
+
+# logs_in DEVICE WHO: `6net login` on a new device. It prints a link and a
+# code. The person opens the link in the browser they are signed in with, which
+# fills the code in, checks it is the one their terminal shows, and approves.
+# The command then enrols the device and joins. Then the device's
+# daemon is started on the identity that left, as `6net serve` would be, and
+# waited for. $took is then how many seconds it was from the command to that.
+logs_in() {
+  local name=$1 who=$2 log=$RUN/log/login-$1.log pid code=0 began=$SECONDS deadline
+  mkdir -m 700 "$RUN/dev/$name"
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
+    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name"
+  ) > "$log" 2>&1 &
+  pid=$!
+  echo "$pid" > "$RUN/pids/dev-$name"
+  approves "$who" "$name" "$log" "$pid"
 
   # Two minutes and more: a device waits that long for the gateway's
   # certificate to name a new organisation.
@@ -452,6 +467,75 @@ held() { # DEVICE: the one address a device of a person with one organisation ho
 
 personal() { # DEVICE: the slug of its person's own organisation
   account "$1" orgs --json | jq -er '.orgs[] | select(.personal) | .slug'
+}
+
+# adds DEVICE WHO [ARGUMENT...]: `6net login` on a device that is on 6net
+# already and is no device of the person's: another tenant enrolled it. The
+# person approves in their browser as for a new device, and the command then
+# asks whoever is at the machine. Nobody is, so it is --yes or nothing. What
+# it said is left in $RUN/log/add-DEVICE.log and how it ended in $code.
+adds() {
+  local name=$1 who=$2 log=$RUN/log/add-$1.log pid
+  shift 2
+  [ -e "$RUN/dev/$name/node.json" ] || fail "$name is not on 6net, so it cannot be added to anything"
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name
+    exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name" "$@" < /dev/null
+  ) > "$log" 2>&1 &
+  pid=$!
+  approves "$who" "$name" "$log" "$pid"
+  code=0
+  wait "$pid" || code=$?
+}
+
+# knows DEVICE COUNT: the device's daemon has been given a configuration that
+# names that many organisations. It is what `6net status` shows, and a device
+# dials from an address only once its configuration names it. $took is then
+# how many seconds that was.
+knows() {
+  local began=$SECONDS deadline=$((SECONDS + ${3:-150})) got
+  until
+    got=$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -r '.organizations | length')
+    [ "$got" = "$2" ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$((SECONDS - began)) s on, $1's configuration names $got organisation(s) and not $2"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+# joins_too DEVICE FILE ORIGIN [ARGUMENT...]: `6net join` with another
+# organisation's enrolment, on a device that is on 6net already, naming that
+# origin. Nobody is at the machine.
+# What it said is left in $RUN/log/add-DEVICE.log and how it ended in $code.
+# --userspace changes nothing for a device that has an identity, and one that
+# had none would join in this process and claim nothing of the machine's.
+joins_too() {
+  local name=$1 file=$2 origin=$3
+  shift 3
+  [ -e "$RUN/dev/$name/node.json" ] || fail "$name is not on 6net, so it cannot be added to anything"
+  code=0
+  TS_DEBUG_USE_DERP_HTTP=1 SIXNET_STATE_DIR=$RUN/dev/$name \
+    "$RUN/bin/6net" join --userspace --origin "$origin" --file "$file" "$@" \
+    < /dev/null > "$RUN/log/add-$name.log" 2>&1 || code=$?
+}
+
+# holds DEVICE ADDRESS...: the device holds exactly these addresses. Waited
+# for: an address comes and goes with the next document the device is given.
+holds() {
+  local name=$1 want got deadline=$((SECONDS + 60))
+  shift
+  want=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+  until
+    got=$(probe "$name" http://probe/addresses 2> /dev/null | jq -r '.[]' 2> /dev/null | sort | tr '\n' ' ')
+    [ "$got" = "$want" ]
+  do
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+      fail "$name's daemon stopped: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "$name holds ${got:-nothing}, and not $want"
+    sleep 0.5
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -921,6 +1005,181 @@ scenario_m() {
   ok "with the address it had, the same paths, and the daemon that never stopped"
 }
 
+scenario_p() {
+  local net ada bob cy a b c a2 c2 slug node1 node3 pid1 pid3 status
+  net=$(net p-acme)
+  ada=$(person p-ada "$net")
+  bob=$(person p-bob "$net")
+  cy=$(person p-cy "$net")
+  device p1 "$net" "$ada"
+  device p2 "$net" "$bob"
+  a=$(address p1 "$net")
+  b=$(address p2 "$net")
+  node1=$(node p1)
+  pid1=$(cat "$RUN/pids/dev-p1")
+  listen p2 "$b" 8080
+  listen p2 "$b" 8081
+  listen p1 "$a" 8082
+  share p2 "$net" 8080 p1 > /dev/null
+  share p1 "$net" 8082 p2 > /dev/null
+  reaches "before: a device of the scripted tenant reaches its peer" p1 "$a" p2 "$b" 8080
+  reaches "and is reached by it" p2 "$b" p1 "$a" 8082
+
+  signs_in p-pat
+  logs_in p3 p-pat
+  c=$(held p3)
+  slug=$(personal p3)
+  node3=$(node p3)
+  pid3=$(cat "$RUN/pids/dev-p3")
+  listen p3 "$c" 8080
+  account p3 share 8080 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  TENANT=accounts api GET "/nodes/$node1" > /dev/null
+  [ "$(cat "$RUN/api.status")" = 404 ] ||
+    fail "before it was added, the accounts tenant was answered $(cat "$RUN/api.status") for the scripted tenant's device"
+
+  # One order: enrolled by an organisation, then added to a person's account
+  # with `6net login`, while its daemon runs. Nobody is at the machine to be
+  # asked, so without --yes it is not added, and the login it made is ended.
+  adds p1 p-pat
+  [ "$code" = 2 ] || fail "6net login without --yes, with nobody to ask, ended with exit code $code: $(tail -n 1 "$RUN/log/add-p1.log" | cut -c1-260)"
+  grep -q 'pass --yes to agree' "$RUN/log/add-p1.log" || fail "6net login did not say that it needs --yes"
+  grep -q 'the new login was ended' "$RUN/log/add-p1.log" || fail "6net login did not end the login nobody agreed to"
+  [ ! -e "$RUN/dev/p1/auth.json" ] || fail "a login nobody agreed to was written down"
+  holds p1 "$a"
+  ok "6net login on a device another tenant enrolled, with nobody to ask and no --yes: not added, and the login is ended"
+
+  adds p1 p-pat --yes
+  [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-p1.log" | cut -c1-260)"
+  grep -q "This machine ($node1) was added to the account as p1 and keeps what it already belonged to" "$RUN/log/add-p1.log" ||
+    fail "6net login did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p1.log" | cut -c1-400)"
+  grep -q "($slug)" "$RUN/log/add-p1.log" || fail "6net login did not name the organisation the machine would be added to"
+  [ "$(jq -r .node_id "$RUN/dev/p1/node.json")" = "$node1" ] || fail "the device's identity changed"
+  kill -0 "$pid1" 2> /dev/null || fail "the device's daemon stopped"
+  a2=$(account p1 devices --json | jq -er --arg n "$node1" '.devices[] | select(.node_id == $n and .this_device) | .addresses[0].address') ||
+    fail "6net devices does not list the machine as this device of the account"
+  holds p1 "$a" "$a2"
+  [ "${a2%:*}" = "${c%:*}" ] || fail "the address it gained, $a2, is not in the person's organisation, where $c is"
+  ok "with --yes it is added as the device it is: the same node and daemon, $a as before and now $a2 in $slug"
+  TENANT=accounts api_ok GET "/nodes/$node1" > /dev/null
+  ok "the control plane now tells both tenants about the device"
+  knows p1 2
+  note "its daemon was given the configuration that names both ${took}s later (scenario q is about how long that is)"
+  reaches "it reaches the person's other device, from its address there" p1 "$a2" p3 "$c" 8080
+  reaches "and still reaches its peer in the organisation that enrolled it" p1 "$a" p2 "$b" 8080
+  blocked "that peer and the person's other device share nothing, and reach nothing" p2 "$b" "$c" 8080
+
+  # The other order: joined with `6net login`, then given an organisation's
+  # enrolment with `6net join`. The origin named is the one the device holds
+  # already, the accounts service's. Scenario r names the organisation's.
+  api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "p3"}' > "$RUN/dev/p3.second"
+  joins_too p3 "$RUN/dev/p3.second" "$ACCOUNTS"
+  [ "$code" = 2 ] || fail "6net join without --yes, with nobody to ask, ended with exit code $code: $(tail -n 1 "$RUN/log/add-p3.log" | cut -c1-260)"
+  grep -q 'this machine is on 6net already' "$RUN/log/add-p3.log" && grep -q 'pass --yes to agree' "$RUN/log/add-p3.log" ||
+    fail "6net join did not say that the machine is on 6net and that it needs --yes"
+  holds p3 "$c"
+  ok "6net join on a device that logged in, with nobody to ask and no --yes: not added"
+
+  joins_too p3 "$RUN/dev/p3.second" "$ACCOUNTS" --yes
+  [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-p3.log" | cut -c1-260)"
+  grep -q "This machine ($node3) was added to network $net. It keeps what it already belonged to" "$RUN/log/add-p3.log" ||
+    fail "6net join did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p3.log" | cut -c1-400)"
+  [ "$(jq -r .node_id "$RUN/dev/p3/node.json")" = "$node3" ] || fail "the device's identity changed"
+  kill -0 "$pid3" 2> /dev/null || fail "the device's daemon stopped"
+  c2=$(address p3 "$net")
+  holds p3 "$c" "$c2"
+  ok "with --yes the enrolment the refusal left unused adds it: the same node and daemon, $c as before and now $c2"
+  knows p3 2
+  note "its daemon was given the configuration that names both ${took}s later"
+  share p2 "$net" 8081 p3 > /dev/null
+  reaches "it reaches a peer in the organisation it was added to, from its address there" p3 "$c2" p2 "$b" 8081
+  reaches "and is still reached in the person's own" p1 "$a2" p3 "$c" 8080
+
+  # `6net leave` removes a device everywhere. On one that more than one tenant
+  # holds it asks first, and with nobody to ask it refuses, before it looks at
+  # the machine's installed service. It is the one place the command itself is
+  # run, and only where the run was told the machine has no 6net of its own:
+  # were this check to fail, the command would go on to that service.
+  if [ "${STACK_LEAVE_COMMAND:-}" = 1 ]; then
+    status=0
+    SIXNET_STATE_DIR=$RUN/dev/p1 "$RUN/bin/6net" leave < /dev/null > "$RUN/log/leave-p1.log" 2>&1 || status=$?
+    [ "$status" = 2 ] || fail "6net leave without --yes, with nobody to ask, ended with exit code $status: $(tail -n 1 "$RUN/log/leave-p1.log" | cut -c1-260)"
+    grep -q 'This machine was added to 6net 2 times' "$RUN/log/leave-p1.log" &&
+      grep -q 'Nothing was removed: there is no terminal to ask on. Pass --yes' "$RUN/log/leave-p1.log" ||
+      fail "6net leave did not say what the machine belongs to and that nothing was removed: $(tail -n 3 "$RUN/log/leave-p1.log" | cut -c1-400)"
+    [ "$(jq -r .node_id "$RUN/dev/p1/node.json")" = "$node1" ] || fail "6net leave refused, and the identity is gone"
+    kill -0 "$pid1" 2> /dev/null || fail "6net leave refused, and the device's daemon stopped"
+    holds p1 "$a" "$a2"
+    ok "6net leave on it, with nobody to ask and no --yes: refuses, says what it was added to, and removes nothing"
+  else
+    note "6net leave refusing without --yes was not run: this machine may have a 6net of its own (STACK_LEAVE_COMMAND=1 runs it)"
+  fi
+
+  # Each tenant takes back what it gave, and only that. First the tenant that
+  # enrolled the first device.
+  api_ok DELETE "/nodes/$node1" > /dev/null
+  holds p1 "$a2"
+  kill -0 "$pid1" 2> /dev/null || fail "the device's daemon stopped when one tenant released it"
+  node_named "$net" p1 > /dev/null && fail "the scripted tenant released the device, and still lists it as active"
+  [ "$(client_state p1)" = live ] || fail "released by one tenant, 6net status says $(client_state p1)"
+  blocked "released by the tenant that enrolled it, it is out of that organisation" p2 "$b" "$a" 8082
+  reaches "and is still in the person's, on the address it had there" p1 "$a2" p3 "$c" 8080
+  [ "$(account p3 devices --json | jq --arg n "$node1" '[.devices[] | select(.node_id == $n and (.removing | not))] | length')" = 1 ] ||
+    fail "the account no longer lists the device the other tenant released"
+  knows p1 1
+  ok "its daemon never stopped, 6net status says live and names the one organisation, and the account still lists it"
+
+  # Then the person, on their home page, the device that logged in first.
+  [ "$(page p-pat /)" = 200 ] || fail "the home page did not load"
+  status=$(submit p-pat "/devices/$node3/remove")
+  [ "$status" = 302 ] || fail "removing the device answered $status"
+  holds p3 "$c2"
+  kill -0 "$pid3" 2> /dev/null || fail "the device's daemon stopped when the person removed it from their account"
+  reaches "removed from the person's account, it is still in the organisation it was added to" p3 "$c2" p2 "$b" 8081
+  unlisted p-pat p3 p1
+  [ "$(client_state p3)" = live ] || fail "removed from the account, 6net status says $(client_state p3)"
+  knows p3 1
+  ok "its daemon never stopped, 6net status says live and names the one organisation, and the home page and 6net devices no longer list it"
+}
+
+scenario_q() {
+  local net ada a node
+  net=$(net q-acme)
+  ada=$(person q-ada "$net")
+  device q1 "$net" "$ada"
+  a=$(address q1 "$net")
+  node=$(node q1)
+  signs_in q-quin
+  logs_in q2 q-quin
+  adds q1 q-quin --yes
+  [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-q1.log" | cut -c1-260)"
+  ok "a device an organisation enrolled is added to a person's account while its daemon runs"
+
+  # The control plane writes the device's new configuration as it is added,
+  # and a device's poll for it is answered within a second of a change.
+  knows q1 2 30
+  ok "its daemon was given the configuration that names both organisations ${took}s later"
+}
+
+scenario_r() {
+  local net cy node
+  net=$(net r-acme)
+  cy=$(person r-cy "$net")
+  signs_in r-rae
+  logs_in r1 r-rae
+  node=$(node r1)
+
+  # The organisation's administrator hands over an enrolment and the origin
+  # that goes with it, as for a device that is new. Here that origin is the
+  # control plane's own, and the one the device holds is the accounts
+  # service's: two tenants of one 6net.
+  api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "r1"}' > "$RUN/dev/r1.second"
+  joins_too r1 "$RUN/dev/r1.second" "$CONTROL" --yes
+  [ "$code" = 0 ] ||
+    fail "6net join --origin $CONTROL --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-r1.log" | cut -c1-260)"
+  holds r1 "$(held r1)" "$(address r1 "$net")"
+  ok "a device that logged in is added with an organisation's enrolment and the organisation's origin"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -934,7 +1193,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m g h i j"
+ORDER="f a b c d e m g h i j p q r"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
