@@ -101,6 +101,8 @@ func TestAReportCutOnAKeptConnectionSaysTheGatewayDroppedItsConnections(t *testi
 	var cutting atomic.Bool
 	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
 		if cutting.Load() {
+			// A while after it was sent, so the two moments can be told apart.
+			time.Sleep(200 * time.Millisecond)
 			cut(t, w)
 		}
 	})
@@ -117,11 +119,12 @@ func TestAReportCutOnAKeptConnectionSaysTheGatewayDroppedItsConnections(t *testi
 	if err := post(t.Context(), d.g, "/overlay/self/presence"); err == nil {
 		t.Fatal("a report on a cut connection was answered")
 	}
-	after := time.Now()
 
+	// The moment the report was sent, and not the one it failed at: a poll
+	// sent in between is not waiting on a connection from before.
 	told := d.dropped()
-	if len(told) != 1 || told[0].Before(before) || told[0].After(after) {
-		t.Fatalf("told %v, want once, with the moment the report failed (%s to %s)", told, before, after)
+	if len(told) != 1 || told[0].Before(before) || told[0].After(before.Add(100*time.Millisecond)) {
+		t.Fatalf("told %v, want once, with the moment the report was sent (%s)", told, before)
 	}
 	if got := d.dials.Load(); got != 1 {
 		t.Fatalf("%d connections made, want the one kept from the first report", got)
@@ -215,7 +218,7 @@ func TestAGatewayThatWasAwayAndIsBackDroppedTheConnectionsFromBefore(t *testing.
 	}
 	told := d.dropped()
 	if len(told) != 1 || told[0].Before(before) || told[0].After(after) {
-		t.Fatalf("told %v, want once, with the moment the gateway was first away (%s to %s)", told, before, after)
+		t.Fatalf("told %v, want once, with the moment the first report it did not answer was sent (%s to %s)", told, before, after)
 	}
 
 	// Said once: the next answer, on the connection kept since, says nothing.
@@ -379,11 +382,11 @@ func TestAGatewayThatStillAnswersOnAKeptConnectionDroppedNothing(t *testing.T) {
 
 	d.g.putBack(ep, now)
 	d.g.took(ep, false, now)
-	d.g.learn(ep, nil, keptConn, nil, now)
-	d.g.learn(ep, nil, newConn, nil, now)
-
-	if told := d.dropped(); len(told) != 0 {
-		t.Fatalf("told %v, want nothing", told)
+	if before := d.g.learn(ep, nil, keptConn, nil, now); !before.IsZero() {
+		t.Fatalf("an answer on a kept connection said connections were dropped at %s", before)
+	}
+	if before := d.g.learn(ep, nil, newConn, nil, now); !before.IsZero() {
+		t.Fatalf("the next new connection said connections were dropped at %s", before)
 	}
 }
 
@@ -401,7 +404,9 @@ func TestAnotherGatewaysConnectionsSayNothing(t *testing.T) {
 	now := time.Now()
 	d.g.putBack(probe, now)
 	d.g.took(probe, false, now)
-	d.g.learn(probe, nil, noConn, errors.New("refused"), now)
+	if before := d.g.learn(probe, nil, noConn, errors.New("refused"), now); !before.IsZero() {
+		t.Fatalf("another gateway's failure said connections were dropped at %s", before)
+	}
 	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
 		t.Fatal(err)
 	}
@@ -436,6 +441,104 @@ func TestARequestItsCallerGaveUpSaysNothing(t *testing.T) {
 	}
 	if told := d.dropped(); len(told) != 0 {
 		t.Fatalf("a cancelled request said the gateway dropped its connections: %v", told)
+	}
+}
+
+// A poll sent after the report that was cut is not waiting on a connection
+// from before the gateway went, and is left to be answered.
+func TestAPollSentAfterTheReportThatWasCutIsLeftAlone(t *testing.T) {
+	polls := make(chan struct{}, 4)
+	arrived := make(chan struct{}, 1)
+	var cutting atomic.Bool
+	now := make(chan struct{})
+	release := make(chan struct{})
+
+	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == config.Path:
+			polls <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		case cutting.Load():
+			arrived <- struct{}{}
+			<-now
+			cut(t, w)
+		}
+	})
+	t.Cleanup(func() { close(release) })
+
+	configs := config.New(d.g.current.Load().base.String(), state.Node{}, nil, d.g)
+	configs.MinPoll = time.Hour
+	d.g.dropped = configs.Abandon
+
+	// A report on a kept connection, sent and not yet cut.
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	cutting.Store(true)
+	failed := make(chan error, 1)
+	go func() { failed <- post(t.Context(), d.g, "/overlay/self/presence") }()
+	<-arrived
+
+	// The poll is sent after it.
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = configs.Run(ctx, func(*config.Document) error { return nil })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	select {
+	case <-polls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no poll")
+	}
+
+	close(now)
+	if err := <-failed; err == nil {
+		t.Fatal("a report on a cut connection was answered")
+	}
+
+	select {
+	case <-polls:
+		t.Fatal("a poll sent after the report that was cut was ended and asked again")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// The poll's own answer, on a new connection after the gateway was away, is
+// not a reason to end it: it is the poll, and it has its answer.
+func TestThePollsOwnAnswerEndsNoPoll(t *testing.T) {
+	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotModified)
+	})
+	configs := config.New(d.g.current.Load().base.String(), state.Node{}, nil, d.g)
+
+	d.away.Store(true)
+	if _, err := configs.Pull(t.Context()); err == nil {
+		t.Fatal("a poll was answered by a gateway that is away")
+	}
+
+	d.away.Store(false)
+	if _, err := configs.Pull(t.Context()); !errors.Is(err, config.ErrUnchanged) {
+		t.Fatalf("Pull = %v, want the gateway's answer", err)
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("the poll's own answer said to end the poll: %v", told)
+	}
+
+	// And what it learnt was used up: the next report, on the connection the
+	// poll left, says nothing either.
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("told %v, want nothing", told)
 	}
 }
 

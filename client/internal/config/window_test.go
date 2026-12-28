@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sho/6net/client/internal/overlayhttp"
 )
 
 // held is a mothership that holds every ask open until the node gives it up
@@ -254,5 +258,83 @@ func TestAnAnsweredAskIsNotAbandoned(t *testing.T) {
 	doc, err := c.Pull(t.Context())
 	if err != nil || doc.Revision != 7 {
 		t.Fatalf("Pull = %v, %v; want the document it was already being sent", doc, err)
+	}
+}
+
+// telling is a way to the gateway that says something to the client as each
+// answer comes back, before the client has seen it: where the daemon's own
+// tells the poll what a request found.
+type telling struct {
+	overlayhttp.Hop
+	tell func()
+}
+
+func (h telling) Do(r *http.Request) (*http.Response, error) {
+	response, err := h.Hop.Do(r)
+	h.tell()
+	return response, err
+}
+
+// An ask given up in the instant its answer began to arrive has an answer
+// that can no longer be read. It is asked again like any other given up, and
+// is not a failure to wait out.
+func TestAnAskGivenUpAsItsAnswerArrivesIsAskedAgainAndNotFailed(t *testing.T) {
+	var asks atomic.Int32
+	c := client(t, store(t), func(w http.ResponseWriter, r *http.Request) {
+		asks.Add(1)
+		if r.URL.Query().Has("since") {
+			<-r.Context().Done()
+			return
+		}
+		writeJSON(t, w, http.StatusOK, document(7))
+	})
+	c.MinPoll, c.retry.base = time.Hour, time.Hour
+
+	var told atomic.Bool
+	c.http = telling{Hop: c.http, tell: func() {
+		if told.CompareAndSwap(false, true) {
+			c.Abandon(time.Now())
+		}
+	}}
+
+	var mu sync.Mutex
+	var said []string
+	c.Log = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		said = append(said, fmt.Sprintf(format, args...))
+	}
+
+	applied := make(chan int64, 4)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c.Run(ctx, func(doc *Document) error {
+			applied <- doc.Revision
+			return nil
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case revision := <-applied:
+		if revision != 7 {
+			t.Fatalf("applied revision %d, want 7", revision)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the document was not applied: the ask given up was waited out as a failure")
+	}
+	if got := asks.Load(); got < 2 {
+		t.Fatalf("%d asks, want the one given up and the one that was answered", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(said) != 1 || said[0] != ErrAbandoned.Error() {
+		t.Fatalf("log = %q, want the one line saying the ask was given up", said)
 	}
 }

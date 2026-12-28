@@ -175,6 +175,7 @@ func (g *liveGateway) publish(next *endpoint) {
 // others learn from: see learn.
 func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 	ep := g.current.Load()
+	sent := time.Now()
 
 	// The last connection the request was given. The transport tries a
 	// request it can safely repeat a second time itself when a kept
@@ -195,7 +196,13 @@ func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 	req := r.Clone(ctx)
 	req.URL.Scheme, req.URL.Host, req.Host = ep.base.Scheme, ep.base.Host, ep.base.Host
 	response, err := ep.client.Do(req)
-	g.learn(ep, r.Context().Err(), conn.Load(), err, time.Now())
+
+	// The poll's own outcome ends no poll. There is one, and it has just been
+	// answered or has failed; what it learnt still stands for the next.
+	before := g.learn(ep, r.Context().Err(), conn.Load(), err, sent)
+	if !before.IsZero() && g.dropped != nil && r.URL.Path != config.Path {
+		g.dropped(before)
+	}
 	return response, err
 }
 
@@ -257,8 +264,12 @@ func (g *liveGateway) took(ep *endpoint, reused bool, now time.Time) int32 {
 //     was gone (took). The connections from before it went are gone; one
 //     made since is not.
 //
-// Either way the poll is told (dropped), with the moment the gateway was seen
-// to drop them. A request that ran out of its own time says less: the gateway
+// Either way learn answers a moment, for the poll to be told (dropped), and
+// otherwise the zero time. The moment is when the request that found out was
+// sent, and not when it failed: a poll sent before then may be waiting on a
+// connection the gateway forgot, and one sent since went out after the gateway
+// had gone, so it is refused in its turn or was made on a new connection. A
+// request that ran out of its own time says less: the gateway
 // may be gone, or the mothership behind it slow, and a slow mothership is not
 // helped by another poll. So it ends no poll, now or when it is next answered.
 //
@@ -270,9 +281,9 @@ func (g *liveGateway) took(ep *endpoint, reused bool, now time.Time) int32 {
 //
 // A request its caller cancelled says nothing, and neither does one made
 // through a gateway this node has since moved off.
-func (g *liveGateway) learn(ep *endpoint, gave error, conn int32, err error, now time.Time) {
+func (g *liveGateway) learn(ep *endpoint, gave error, conn int32, err error, sent time.Time) time.Time {
 	if errors.Is(gave, context.Canceled) || g.current.Load().client != ep.client {
-		return
+		return time.Time{}
 	}
 
 	var before time.Time
@@ -287,10 +298,10 @@ func (g *liveGateway) learn(ep *endpoint, gave error, conn int32, err error, now
 		g.away = time.Time{}
 	case conn == noConn:
 		if g.away.IsZero() {
-			g.away = now
+			g.away = sent
 		}
 	case conn == keptConn && gave == nil:
-		before = now
+		before = sent
 	}
 	if err != nil {
 		g.kept = nil
@@ -300,9 +311,7 @@ func (g *liveGateway) learn(ep *endpoint, gave error, conn int32, err error, now
 	if err != nil {
 		ep.client.CloseIdleConnections()
 	}
-	if !before.IsZero() && g.dropped != nil {
-		g.dropped(before)
-	}
+	return before
 }
 
 // Trust names the roots of the endpoint in use: what the next request is

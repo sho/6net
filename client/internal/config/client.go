@@ -299,15 +299,20 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	c.asking(give)
 	response, err := c.http.Do(request)
 	c.answered()
-	if err != nil {
-		// Given up, and not failed: only an ask that ended because Abandon
-		// ended it. One that failed by itself is a failure whatever was said
-		// about its connection afterwards.
-		if context.Cause(ctx) == ErrAbandoned &&
-			(errors.Is(err, context.Canceled) || errors.Is(err, ErrAbandoned)) {
-			return nil, ErrAbandoned
-		}
 
+	// Given up, and not failed: an ask that ended because Abandon ended it,
+	// or one whose answer began to arrive in the instant it did, which can no
+	// longer be read. One that failed by itself is a failure whatever was said
+	// about its connection afterwards.
+	if context.Cause(ctx) == ErrAbandoned &&
+		(err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrAbandoned)) {
+		if response != nil {
+			response.Body.Close()
+		}
+		return nil, ErrAbandoned
+	}
+
+	if err != nil {
 		// A transport failure is the overlay being unreachable, which is the
 		// thing the backoff exists for.
 		return nil, fmt.Errorf("config: pulling: %w", err)
@@ -336,9 +341,9 @@ func (c *Client) answered() {
 // that way fail: another request reset on a connection kept from before, or
 // answered on a new connection after one could not be made. A gateway that
 // dropped one connection dropped them all, and the poll is the one that cannot
-// find out for itself (see pollWindow). `before` is when the way was seen to
-// fail: an ask sent since then went out on a connection made since then, and
-// is left alone.
+// find out for itself (see pollWindow). `before` is when the request that
+// found out was sent: an ask sent since then is left alone, because it went
+// out after the gateway had gone and finds out as that request did.
 //
 // It does nothing between asks, to an ask that has been answered, or within
 // abandonGap of the last ask it ended, so the most it adds is one ask in that
