@@ -359,6 +359,11 @@ func TestOnlyAConnectionThatShouldHaveBeenThereIsMissed(t *testing.T) {
 			g.took(ep, true, at(90))
 			g.took(ep, false, at(90))
 		}, false},
+		{"two were kept, the older is old and the newer is gone", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.putBack(ep, at(50))
+			g.took(ep, false, at(70))
+		}, true},
 		{"the one found gone was replaced, and a second request needs another", func(g *liveGateway, ep *endpoint) {
 			g.putBack(ep, at(0))
 			g.took(ep, false, at(10))
@@ -413,9 +418,28 @@ func TestAnotherGatewaysConnectionsSayNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// One connection is kept to the gateway the node is on. A request to the
+	// other, on a new connection, is not one that found it gone.
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool {
+		d.g.mu.Lock()
+		defer d.g.mu.Unlock()
+		return len(d.g.kept) == 1
+	}, "the connection to the node's own gateway was not kept")
+
 	now := time.Now()
 	d.g.putBack(probe, now)
-	d.g.took(probe, false, now)
+	if kind := d.g.took(probe, false, now); kind != noConn {
+		t.Fatalf("another gateway's connection counted as kind %d", kind)
+	}
+	d.g.mu.Lock()
+	kept, away := len(d.g.kept), d.g.away
+	d.g.mu.Unlock()
+	if kept != 1 || !away.IsZero() {
+		t.Fatalf("after another gateway's connections: %d kept and away at %s, want the 1 kept and no time", kept, away)
+	}
 	if before := d.g.learn(probe, nil, noConn, errors.New("refused"), now); !before.IsZero() {
 		t.Fatalf("another gateway's failure said connections were dropped at %s", before)
 	}
@@ -425,6 +449,45 @@ func TestAnotherGatewaysConnectionsSayNothing(t *testing.T) {
 
 	if told := d.dropped(); len(told) != 0 {
 		t.Fatalf("told %v, want nothing", told)
+	}
+}
+
+// The node keeps two idle connections to a gateway and closes a third. Only
+// the two are there for a later request, so only the two are counted: a third
+// counted would be missed by the next request to need a new connection, and a
+// gateway that never went away would be taken for one that had.
+func TestAConnectionTheNodeCouldNotKeepIsNotCounted(t *testing.T) {
+	arrived := make(chan struct{}, 3)
+	release := make(chan struct{})
+	d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {
+		arrived <- struct{}{}
+		<-release
+	})
+
+	failed := make(chan error, 3)
+	for range 3 {
+		go func() { failed <- post(t.Context(), d.g, "/overlay/self/presence") }()
+	}
+	for range 3 {
+		<-arrived
+	}
+	close(release)
+	for range 3 {
+		if err := <-failed; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A connection goes back to the pool after its request has returned.
+	kept := func() int {
+		d.g.mu.Lock()
+		defer d.g.mu.Unlock()
+		return len(d.g.kept)
+	}
+	until(t, func() bool { return kept() >= 2 }, "two connections were not kept")
+	time.Sleep(100 * time.Millisecond)
+	if got := kept(); got != 2 {
+		t.Fatalf("%d connections counted as kept, want the 2 the node keeps", got)
 	}
 }
 
