@@ -1870,12 +1870,16 @@ a device removed.
   lease to, which the control plane gives the gateway itself. When the
   service a lease was made to has been out of that directory for three
   seconds running, the gateway closes the lease at both ends, the service's
-  end first, and says one line. Out of the directory means removed, no
-  longer approved, on a path that has ended, or now at another address or
-  port. A service that is back inside three seconds keeps its leases, as it
-  keeps a device's connection. Each end sees its stream end (EOF, then an
-  error on its next write); a close of the gateway's does not say why. This
-  does not wait for the head: on the stack a lease was closed 3.1 seconds
+  end first. Out of the directory means removed, no longer approved, on a
+  path that has ended, or now at another address or port. A service that is
+  back inside three seconds keeps its leases, as it keeps a device's
+  connection. Each end sees its stream end (EOF, then an error on its next
+  write) and is not told why: whoever consumes a lease cannot tell this
+  close from the service hanging up. The reason is in the gateway's log,
+  one line for each lease: `gateway: closed the lease to [address]:port
+  from address in org (node service id): the service was withdrawn, and has
+  been out of this gateway's directory for 3s`. This does not wait for the
+  head: on the stack a lease was closed 3.1 seconds
   after its service was removed with the head stopped, where the gateway's
   node, which learns its rules from the head, closed it 33 seconds after,
   the head having been away for 20. What cannot be read changes nothing: a
@@ -1884,6 +1888,11 @@ a device removed.
   lease the gateway's node closes by its own rules is closed towards its
   caller at once too, and gives up its slot, whether or not the caller hangs
   up.
+- **A far end that is gone and not withdrawn.** None of this notices a host
+  that has gone away with its access intact. With a lease's far host killed
+  for good, neither the caller nor the gateway was told anything for the 900
+  seconds it was watched. Such a lease ends when its caller closes it, when
+  the service is withdrawn, or when the gateway stops.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.

@@ -2304,45 +2304,73 @@ told_why() {
     fail "neither end of the stream $1 was told that access to it was withdrawn: $(ends "$1")"
 }
 
-# lease_closed_why NAME: why a stream through a gateway lease ended is said
-# where somebody can read it. Two nodes hold a lease's connection across the
-# overlay, the gateway that dialled it and the device that accepted it, and
-# each closes it by its own rules, a grace after its own map lost the rule.
-# Which is first is not for a scenario to say. When the device is, its
-# program is told why, as told_why has it. When the gateway is, both ends
-# read the end of the stream and no more: the program that asked for the
-# lease has a plain connection to the gateway, which nothing is said over,
-# and the device's program reads the gateway's close before its own node
-# closes anything. Then the gateway's own log is where the reason is: it says
-# that it closed the connection, from its own address to the device's address
-# and port, because access to it was withdrawn. So either will do, and a
-# stream that ended with neither is a failure: an end told why, or that line
-# of the gateway's, for this connection and no other. The addresses and the
-# port are the ones the listening end has for the connection. Three seconds
-# are given for the gateway's line, which is written after the close
-# (GATEWAY_LINE_WAIT, for the harness's own test, which waits for nothing).
+# lease_closed_why NAME SERVICE [directory]: why a stream through a gateway
+# lease ended is said where somebody can read it. SERVICE is the node service
+# the lease was to. Three things close a lease whose service is withdrawn,
+# and which is first is not for a scenario to say:
+#
+#   - the device's node, a grace after its own map lost the rule. Its program
+#     is then told why, as told_why has it;
+#   - the gateway, a grace after the service left its directory, which is the
+#     control plane's word to it. It says which lease it closed, by the
+#     address and port it was to, the address it was from and the node
+#     service, and that the service was withdrawn;
+#   - the gateway's node, a grace after its own map lost the rule. It says
+#     that it closed the connection, from its own address to the device's
+#     address and port, because access to it was withdrawn.
+#
+# When either of the gateway's is first, both ends read the end of the stream
+# and no more: the program that asked for the lease has a plain connection to
+# the gateway, which nothing is said over, and the device's program reads the
+# gateway's close before its own node closes anything. Then the gateway's log
+# is where the reason is. So any of the three will do, and a stream that
+# ended with none is a failure: an end told why, or a line of the gateway's
+# for this connection and no other. The addresses and the port are the ones
+# the listening end has for the connection.
+#
+# With "directory" only the gateway's line about the lease will do: for a
+# service removed while no node can be given other rules, where the
+# directory is the one thing that can have closed it.
+#
+# Three seconds are given for the gateway's line, which is written after the
+# close (GATEWAY_LINE_WAIT, for the harness's own test, which waits for
+# nothing).
 lease_closed_why() {
-  local line deadline=$((SECONDS + ${GATEWAY_LINE_WAIT:-3}))
-  line=$(jq -er '
+  local service=$2 by=${3:-} node lease said deadline=$((SECONDS + ${GATEWAY_LINE_WAIT:-3}))
+  node=$(jq -er '
     def parts: capture("^\\[(?<address>[0-9a-f:]+)\\]:(?<port>[0-9]+)$");
     (.remote | parts) as $from | (.local | parts) as $to |
     "closed the connection from \($from.address) to \($to.address) port \($to.port): access to it was withdrawn"' \
-    "$RUN/streams/$1.listen.json" 2> /dev/null) ||
+    "$RUN/streams/$1.listen.json" 2> /dev/null) &&
+    lease=$(jq -er '
+      def parts: capture("^\\[(?<address>[0-9a-f:]+)\\]:(?<port>[0-9]+)$");
+      (.remote | parts) as $from | (.local | parts) as $to |
+      "closed the lease to [\($to.address)]:\($to.port) from \($from.address) in "' \
+      "$RUN/streams/$1.listen.json" 2> /dev/null) ||
     fail "the listening end of the stream $1 does not say which connection it was: $(ends "$1")"
   while :; do
-    if jq -es 'any(.[]; [(.read_err // ""), (.write_err // "")] | any(contains("access to it was withdrawn")))' \
+    if [ -z "$by" ] && jq -es 'any(.[]; [(.read_err // ""), (.write_err // "")] | any(contains("access to it was withdrawn")))' \
       "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1; then
       ok "an end of the stream $1 was told that access to it was withdrawn"
       return
     fi
-    if grep -qF -- "$line" "$RUN/log/gateway.log" 2> /dev/null; then
-      ok "neither end of the stream $1 was told why it ended, and the gateway said why: $line"
+    said=$(grep -F -- "$lease" "$RUN/log/gateway.log" 2> /dev/null |
+      grep -F -m 1 -- "(node service $service): the service was withdrawn") || said=
+    if [ -n "$said" ]; then
+      ok "neither end of the stream $1 was told why it ended, and the gateway said which lease it closed and why: $(printf '%s' "$said" | cut -c1-300)"
+      return
+    fi
+    if [ -z "$by" ] && grep -qF -- "$node" "$RUN/log/gateway.log" 2> /dev/null; then
+      ok "neither end of the stream $1 was told why it ended, and the gateway said why: $node"
       return
     fi
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.5
   done
-  fail "neither end of the stream $1 was told that access to it was withdrawn, and the gateway did not say that it closed it for that: $(ends "$1"); the line looked for in the gateway's log: $line"
+  if [ -n "$by" ]; then
+    fail "the gateway did not say that it closed the lease of the stream $1 because its service was withdrawn: $(ends "$1"); the line looked for in the gateway's log: $lease… (node service $service): the service was withdrawn"
+  fi
+  fail "neither end of the stream $1 was told that access to it was withdrawn, and the gateway did not say that it closed it for that: $(ends "$1"); the lines looked for in the gateway's log: $lease… (node service $service): the service was withdrawn; or $node"
 }
 
 # received NAME: how many lines the listening end of the stream has had.
@@ -2507,22 +2535,25 @@ scenario_x() {
   kill -0 "$(cat "$RUN/pids/dev-x1")" 2> /dev/null || fail "the device's daemon stopped when its person left one of its two organisations"
 
   # A service a lease is open to is removed. The device that had it is still
-  # the gateway's peer, through its other services. The gateway and the
-  # device each close the connection, and who is first changes what the two
-  # ends read: lease_closed_why has what is asked whichever it is.
+  # the gateway's peer, through its other services. The head is running, so
+  # three things close the lease, the gateway by its directory, the gateway's
+  # node and the device's node, and who is first changes what the two ends
+  # read: lease_closed_why has what is asked whichever it is.
   withdrawn=$(clock)
   api_ok DELETE "/networks/$north/services/$service" > /dev/null
   severed "after the service it was leased to was removed" lease-north
-  lease_closed_why lease-north
+  lease_closed_why lease-north "$service"
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
 
   # The gateway's directory is the control plane's word to the gateway, and
   # not the head's. With the head stopped where it stands no node's rules
   # change, and the service the other lease is open to is removed: the lease
-  # is closed all the same, and the stream between the two devices there,
-  # which nothing was taken from, goes on.
+  # is closed all the same, by the gateway alone, which says which lease it
+  # closed and why; and the stream between the two devices there, which
+  # nothing was taken from, goes on.
   removed_unheard "$south" "$south_service"
   severed "after the service it was leased to was removed while the head was stopped" lease-south
+  lease_closed_why lease-south "$south_service" directory
   flows "the stream between the two devices in that organisation goes on" two
 }
 
