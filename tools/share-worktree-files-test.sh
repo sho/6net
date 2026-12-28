@@ -67,6 +67,64 @@ mk; "$PY" "$SCRIPT" --main > /dev/null 2>&1; ok "bare --main is a usage error" '
 rnd 5000 > "$T/wts/a/f"; cp "$T/wts/a/f" "$T/wts/b/f"; run "$T/wts/a" "$T/wts/b" > /dev/null
 ok "a later-named worktree can be the reference" '[ "$(off "$T/wts/a/f")" = "$(off "$T/wts/b/f")" ]'
 
+# A reference that gains and loses an attribute while the script runs never passes it on.
+mk; for i in $(seq 1 30); do rnd 20000 > "$T/main/r$i"; done
+"$PY" -c '
+import ctypes, sys
+libc = ctypes.CDLL("libc.dylib")
+files = [f.encode() for f in sys.argv[1:]]
+while True:
+    for f in files: libc.setxattr(f, b"user.note", b"x", 1, 0, 0)
+    for f in files: libc.removexattr(f, b"user.note", 0)
+' "$T"/main/r* & toggler=$!
+imported=0; sharedn=0
+for round in $(seq 1 60); do
+  cp -X "$T"/main/r* "$T/wts/a/"; out=$(run "$T/wts/a" | tail -1); sharedn=$((sharedn + $(echo "$out" | sed 's/.*shared \([0-9]*\) files.*/\1/')))
+  imported=$((imported + $(xattr "$T"/wts/a/r* | grep -c user.note))); rm "$T"/wts/a/r*
+done
+kill $toggler; wait $toggler 2>/dev/null
+ok "attribute never taken from a changing reference ($imported in $sharedn files shared)" '[ $imported = 0 ] && [ $sharedn -gt 100 ]'
+
+# The same with an immutable flag, which would also make the staged clone hard to remove.
+mk; for i in $(seq 1 30); do rnd 20000 > "$T/main/r$i"; done
+"$PY" -c '
+import os, stat, sys
+while True:
+    for f in sys.argv[1:]: os.chflags(f, stat.UF_IMMUTABLE)
+    for f in sys.argv[1:]: os.chflags(f, 0)
+' "$T"/main/r* & toggler=$!
+flagged=0; sharedn=0; n0=$(ls -d "${TMPDIR:-/tmp}"/share-worktree-files-* 2>/dev/null | wc -l)
+for round in $(seq 1 60); do
+  cp -X "$T"/main/r* "$T/wts/a/"; chflags nouchg "$T"/wts/a/r*; out=$(run "$T/wts/a" | tail -1); sharedn=$((sharedn + $(echo "$out" | sed 's/.*shared \([0-9]*\) files.*/\1/')))
+  flagged=$((flagged + $(stat -f %f "$T"/wts/a/r* | grep -c -v '^0$'))); chflags nouchg "$T"/wts/a/r*; rm "$T"/wts/a/r*
+done
+kill $toggler; wait $toggler 2>/dev/null; chflags nouchg "$T"/main/r*
+ok "flag never taken from a changing reference ($flagged in $sharedn files shared)" '[ $flagged = 0 ] && [ $sharedn -gt 100 ]'
+ok "no staging directory left behind" '[ "$(ls -d "${TMPDIR:-/tmp}"/share-worktree-files-* 2>/dev/null | wc -l)" = "$n0" ]'
+
+# An access list that cannot be read is not taken for no access list. While it is
+# in place the file cannot be looked at, so the inode is compared once it is off.
+mk; rnd 5000 > "$T/main/f"; cp -X "$T/main/f" "$T/wts/a/f"; i=$(stat -f %i "$T/wts/a/f"); chmod +a "everyone deny readsecurity" "$T/wts/a/f"
+run "$T/wts/a" > /dev/null; chmod -N "$T/wts/a/f"
+ok "file with an unreadable ACL left alone" '[ "$(stat -f %i "$T/wts/a/f")" = "$i" ]'
+
+# With $TMPDIR inside the worktree, clones are staged beside the worktree instead.
+mk; rnd 5000 > "$T/main/f"; cp -X "$T/main/f" "$T/wts/a/f"; mkdir "$T/wts/a/tmp"
+TMPDIR="$T/wts/a/tmp" run "$T/wts/a" > /dev/null
+ok "shared with TMPDIR inside the worktree" '[ "$(off "$T/wts/a/f")" = "$(off "$T/main/f")" ]'
+ok "nothing staged in or beside the worktree" '[ -z "$(ls -A "$T/wts/a/tmp")" ] && [ -z "$(find "$T" -name ".share-*")" ]'
+
+# A staging place that gives new files an access list passes none on.
+mk; rnd 5000 > "$T/main/f"; cp -X "$T/main/f" "$T/wts/a/f"; mkdir "$T/staging"; chmod +a "everyone deny execute,file_inherit,directory_inherit" "$T/staging"
+TMPDIR="$T/staging" run "$T/wts/a" > /dev/null; ok "no inherited ACL on the file" '! ls -le "$T/wts/a/f" | grep -q deny'
+chmod -N "$T/staging"; rm -rf "$T/staging"
+
+# Few descriptors and deep directories: no crash, nothing harmed.
+mk; d="$T/wts/a"; m="$T/main"; for i in $(seq 1 48); do d="$d/d"; m="$m/d"; done; mkdir -p "$d" "$m"; rnd 5000 > "$m/f"; cp -X "$m/f" "$d/f"; rnd 5000 > "$T/main/top"; cp -X "$T/main/top" "$T/wts/a/top"
+( ulimit -n 32; run "$T/wts/a" > "$T/../few.$$" 2>&1 ); code=$?
+ok "few descriptors (exit $code)" '[ $code -le 1 ] && cmp -s "$m/f" "$d/f" && cmp -s "$T/main/top" "$T/wts/a/top" && ! grep -q Traceback "$T/../few.$$"'
+rm -f "$T/../few.$$"
+
 # SIGTERM part-way ends the run with nothing staged and nothing half replaced.
 mk; rnd 300000 > "$T/main/big1"; for i in $(seq 2 4000); do cp "$T/main/big1" "$T/main/big$i"; done; cp "$T"/main/big* "$T/wts/a/"
 n0=$(ls -d "${TMPDIR:-/tmp}"/share-worktree-files-* 2>/dev/null | wc -l); "$PY" "$SCRIPT" --main "$T/main" "$T/wts/a" > "$T/../term.$$" & pid=$!; sleep 0.5; kill -TERM $pid; wait $pid; code=$?

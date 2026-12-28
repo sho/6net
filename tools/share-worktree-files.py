@@ -45,9 +45,10 @@ Usage: share-worktree-files.py [--main DIR] WORKTREE...
 """
 import collections
 import ctypes
+import errno
 import fcntl
 import os
-import shutil
+import resource
 import signal
 import stat
 import struct
@@ -75,6 +76,7 @@ def load_libc():
     libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
     libc.acl_get_fd_np.restype = ctypes.c_void_p
     libc.acl_free.argtypes = [ctypes.c_void_p]
+    libc.fchflags.argtypes = [ctypes.c_int, ctypes.c_uint]
 
 
 def device_offset(fd):
@@ -98,11 +100,13 @@ def has_other_metadata(fd, info):
         names = {name for name in buffer.raw[:size].split(b"\0") if name}
         if not names <= ALLOWED_XATTRS:
             return True
+    ctypes.set_errno(0)
     acl = libc.acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
     if acl:
         libc.acl_free(acl)
         return True
-    return False
+    # No list is ENOENT. Any other answer means the list could not be read.
+    return ctypes.get_errno() != errno.ENOENT
 
 
 def same_bytes(fd_a, fd_b, size):
@@ -165,27 +169,39 @@ def neighbours(worktree, main_dir, limit=3):
 
 
 class Sharer:
-    def __init__(self, staging):
+    def __init__(self, staging, stopped):
         self.staging = staging
-        self.staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+        self.staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.staged = 0
-        self.stopped_by = None  # the signal that asked the run to end
+        self.stopped = stopped  # the signals that asked the run to end
         self.counts = collections.Counter()
         self.saved = 0
 
     def close(self):
-        os.close(self.staging_fd)
+        """Remove what is still staged, and the directory if it is still the one made."""
+        try:
+            for name in os.listdir(self.staging_fd):
+                try:
+                    self.discard(name)
+                except OSError:
+                    pass
+            if os.path.samestat(os.fstat(self.staging_fd), os.lstat(self.staging)):
+                os.rmdir(self.staging)
+        except OSError:
+            print("share-worktree-files: could not remove %s" % self.staging, file=sys.stderr)
+        finally:
+            os.close(self.staging_fd)
 
     def worktree(self, worktree, references):
         """Share what can be shared in one worktree. Returns (files, bytes) shared."""
         count = size = 0
         for directory, subdirs, names, dir_fd in os.fwalk(worktree):
-            subdirs[:] = [d for d in subdirs if d.lower() not in SKIP_NAMES]
+            subdirs[:] = [d for d in subdirs if d.casefold() not in SKIP_NAMES]
             rel_dir = os.path.relpath(directory, worktree)
             for name in names:
-                if self.stopped_by is not None:
+                if self.stopped:
                     return count, size
-                if name.lower() in SKIP_NAMES:
+                if name.casefold() in SKIP_NAMES:
                     continue
                 result, file_size = self.file(dir_fd, name, os.path.normpath(os.path.join(rel_dir, name)), references)
                 self.counts[result] += 1
@@ -213,6 +229,18 @@ class Sharer:
         finally:
             os.close(fd)
 
+    def discard(self, staged_name):
+        """Remove a staged clone, one that took an immutable flag from its original too."""
+        try:
+            os.unlink(staged_name, dir_fd=self.staging_fd)
+        except PermissionError:
+            fd = os.open(staged_name, OPEN_FLAGS, dir_fd=self.staging_fd)
+            try:
+                libc.fchflags(fd, 0)
+            finally:
+                os.close(fd)
+            os.unlink(staged_name, dir_fd=self.staging_fd)
+
     def from_reference(self, original, dir_fd, name, fd, before, offset):
         """Replace the file with a clone of `original` if the two are identical."""
         source, there = open_regular(original)
@@ -235,8 +263,15 @@ class Sharer:
                 return "differs"
             staged_name = candidate
             clone = os.open(staged_name, OPEN_FLAGS, dir_fd=self.staging_fd)
-            # The clone is compared, not `original`, which may be changing.
-            if not same_bytes(clone, fd, before.st_size):
+            # Everything is checked on the clone, which nothing else can reach.
+            # `original` may have changed since it was looked at above.
+            cloned = os.fstat(clone)
+            if (
+                not stat.S_ISREG(cloned.st_mode) or cloned.st_size != before.st_size
+                or (cloned.st_uid, cloned.st_gid) != (before.st_uid, before.st_gid)
+                or has_other_metadata(clone, cloned)
+                or not same_bytes(clone, fd, before.st_size)
+            ):
                 return "differs"
             os.fchmod(clone, stat.S_IMODE(before.st_mode))
             os.utime(clone, ns=(before.st_atime_ns, before.st_mtime_ns))
@@ -246,25 +281,55 @@ class Sharer:
                 return "raced"
             if identity(now) != identity(before) or identity(os.fstat(fd)) != identity(before):
                 return "raced"
+            staged = os.lstat(staged_name, dir_fd=self.staging_fd)
+            if (staged.st_dev, staged.st_ino) != (cloned.st_dev, cloned.st_ino):
+                return "differs"  # not the clone that was checked
             os.rename(staged_name, name, src_dir_fd=self.staging_fd, dst_dir_fd=dir_fd)
             staged_name = None
             return "shared"
         finally:
             if clone is not None:
                 os.close(clone)
-            if staged_name is not None:
-                os.unlink(staged_name, dir_fd=self.staging_fd)
             os.close(source)
+            if staged_name is not None:
+                self.discard(staged_name)
 
 
-def staging_directory(worktree):
-    """A private directory on the worktree's volume, outside every checkout."""
-    device = os.stat(worktree).st_dev
-    staging = tempfile.mkdtemp(prefix="share-worktree-files-")
-    if os.stat(staging).st_dev == device:
-        return staging
-    os.rmdir(staging)
-    return tempfile.mkdtemp(prefix=".share-worktree-files-", dir=os.path.dirname(worktree))
+def inside(path, checkout):
+    """True if `path` is `checkout` or lies under it."""
+    while True:
+        try:
+            if os.path.samefile(path, checkout):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
+def staging_directory(worktrees, main_dir):
+    """A private directory on the worktrees' volume and outside every checkout, or None."""
+    device = os.stat(worktrees[0]).st_dev
+    places = [
+        (os.path.realpath(tempfile.gettempdir()), "share-worktree-files-"),
+        (os.path.dirname(worktrees[0]), ".share-worktree-files-"),
+    ]
+    for parent, prefix in places:
+        if os.stat(parent).st_dev != device:
+            continue
+        if any(inside(parent, checkout) for checkout in worktrees + [main_dir]):
+            continue
+        return tempfile.mkdtemp(prefix=prefix, dir=parent)
+    return None
+
+
+def same_checkout(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False  # one of them has gone
 
 
 def usage(message):
@@ -300,31 +365,47 @@ def main(argv):
     if not worktrees:
         return
 
-    staging = staging_directory(worktrees[0])
-    sharer = Sharer(staging)
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+        if soft < wanted:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (ValueError, OSError):
+        pass
+
+    stopped = []
 
     def stop(signum, frame):
         # Finish the file in hand, then leave: nothing is half replaced.
-        sharer.stopped_by = signum
+        stopped.append(signum)
 
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, stop)
+
+    staging = staging_directory(worktrees, main_dir)
+    if staging is None:
+        print("share-worktree-files: no place on the worktree's volume to stage clones outside the checkouts", file=sys.stderr)
+        sys.exit(1)
+    sharer = Sharer(staging, stopped)
+    failed = False
     try:
         for index, worktree in enumerate(worktrees):
-            if sharer.stopped_by is not None:
+            if stopped:
                 break
             references = [main_dir]
             for other in neighbours(worktree, main_dir) + worktrees[:index]:
-                if not any(os.path.samefile(other, r) for r in references):
+                if not any(same_checkout(other, r) for r in references):
                     references.append(other)
-            count, size = sharer.worktree(worktree, references)
+            try:
+                count, size = sharer.worktree(worktree, references)
+            except OSError as error:
+                print("share-worktree-files: stopped part-way through %s: %s" % (worktree, error), file=sys.stderr)
+                failed = True
+                continue
             if count and len(worktrees) > 1:
                 print("%s: shared %d files, %.0f MB" % (os.path.basename(worktree), count, size / 2**20), flush=True)
     finally:
         sharer.close()
-        shutil.rmtree(staging, ignore_errors=True)
-        if os.path.lexists(staging):
-            print("share-worktree-files: could not remove %s" % staging, file=sys.stderr)
 
     print(
         "share-worktree-files: shared %d files (%.0f MB), %d already sharing blocks, "
@@ -334,8 +415,10 @@ def main(argv):
             sharer.counts["own"], sharer.counts["skipped"], sharer.counts["raced"],
         )
     )
-    if sharer.stopped_by is not None:
-        sys.exit(128 + sharer.stopped_by)
+    if stopped:
+        sys.exit(128 + stopped[0])
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
