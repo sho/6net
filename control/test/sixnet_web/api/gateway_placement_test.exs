@@ -25,6 +25,7 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
   alias Sixnet.Overlay.GatewayPlacementWorker
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
@@ -483,6 +484,17 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
       refute agree.()
       pass()
       assert agree.()
+
+      # An approved listener is not the whole of the render's question: its
+      # node's claim has to be a machine of the platform's, and live. Made
+      # here by ending the claim where it is stored.
+      claim = from(claim in NodeClaim, where: claim.node_id == ^gateway.id)
+      Repo.update_all(claim, set: [ended_at: DateTime.utc_now()])
+      assert listener(network).status == :approved
+      refute agree.()
+      Repo.update_all(claim, set: [ended_at: nil])
+      assert agree.()
+
       :ok = remove!(network)
       refute agree.()
       {:ok, _ended} = Grants.deactivate(actor(network), place_of(gateway, network), "moved")
