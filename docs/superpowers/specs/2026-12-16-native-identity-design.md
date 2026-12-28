@@ -810,7 +810,9 @@ step is one `UPDATE` that names the state it leaves and requires
 
 ### What a CLI token can do
 
-A token ends after 90 days unused, and can be ended from the account page.
+A token bound to a device its account has lasts as long as that device's
+sign-in, and ends 90 days after the sign-in lapses. Any other token ends after
+90 days unused. Either can be ended from the account page.
 
 **It belongs to one device.** `cli_tokens.node_id` is set once and never
 changes, and a token still without one an hour after its issue ends:

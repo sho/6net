@@ -625,6 +625,8 @@ func TestDaemon_TheHandoffHasADeadlineAndNoKey(t *testing.T) {
 
 	const wait = 300 * time.Millisecond
 	started, brought := time.Now(), enrollment()
+	// Brought with an origin, as `6net join --origin` brings one.
+	brought.Origin = "https://control.example"
 	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: brought, Via: state.ViaEnrollment, Wait: wait}, Deps{Poll: 10 * time.Millisecond})
 	if !errors.Is(err, ErrUnsettled) {
 		t.Fatalf("run = %v, want %v", err, ErrUnsettled)
@@ -633,6 +635,9 @@ func TestDaemon_TheHandoffHasADeadlineAndNoKey(t *testing.T) {
 
 	if bytes.Contains(got.raw, []byte(preauth)) || bytes.Contains(got.raw, []byte("fd06:6e7:0:2::1")) {
 		t.Fatal("the handoff holds the pre-auth key or the gateway's address, which an attach does not use")
+	}
+	if bytes.Contains(got.raw, []byte("origin")) || bytes.Contains(got.raw, []byte("control.example")) {
+		t.Fatalf("the handoff names an origin, which an attach does not use and an older daemon would compare: %s", bytes.ReplaceAll(got.raw, []byte(nonce), []byte("NONCE")))
 	}
 	want := brought.ForAttach()
 	if got.request.Enrollment != want || got.request.Enrollment.Nonce != nonce {

@@ -30,12 +30,15 @@ func TestHandoffLeavesOutWhatAnAttachDoesNotUse(t *testing.T) {
 
 	raw, err := os.ReadFile(filepath.Join(s.Dir, attachFile))
 	must(t, err)
-	for _, absent := range []string{"preauth-secret", "fd06:6e7:0:2::1"} {
+	// Nor the origin, which is for a first join too: the node keeps its own.
+	// A daemon from before this compares one it is handed with the node's
+	// and discards the handoff when they differ; handed none, it does not.
+	for _, absent := range []string{"preauth-secret", "fd06:6e7:0:2::1", "https://control.example", `"origin"`} {
 		if strings.Contains(string(raw), absent) {
 			t.Fatalf("the handoff holds %q, which an attach does not use", absent)
 		}
 	}
-	for _, present := range []string{testNonce, `"e1"`, "2999-01-01T00:00:00Z", "2999-01-01T00:01:05Z", "https://head.example", "https://control.example", "the gateway's certificates", "443"} {
+	for _, present := range []string{testNonce, `"e1"`, "2999-01-01T00:00:00Z", "2999-01-01T00:01:05Z", "https://head.example", "the gateway's certificates", "443"} {
 		if !strings.Contains(string(raw), present) {
 			t.Fatalf("the handoff does not hold %q", present)
 		}
@@ -45,7 +48,7 @@ func TestHandoffLeavesOutWhatAnAttachDoesNotUse(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("take = %t, %v", found, err)
 	}
-	if got.Enrollment.PreauthKey != "" || got.Enrollment.GatewayAddr != "" {
+	if got.Enrollment.PreauthKey != "" || got.Enrollment.GatewayAddr != "" || got.Enrollment.Origin != "" {
 		t.Fatalf("taken = %+v", got)
 	}
 }

@@ -99,7 +99,7 @@ Optional settings:
 | `TRUSTED_PROXY` | none | The proxies whose `X-Forwarded-For` is believed, as addresses or ranges separated by commas. **It must be set when the service is behind a proxy. Without it everyone behind the proxy counts as one caller: the sign-in limits soon refuse them all, and one request a minute stops every device from leaving ("A device that leaves")** |
 | `NEW_NETWORKS_PER_DAY` | 500 | How many networks may be made in a day. Further ones are refused until the next |
 | `MAX_NETWORKS` | 20000 | The tenant's limit in `control/`, for the alarms on the way to it. It does not change that limit |
-| `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. See [below](#when-a-devices-sign-in-lapses) |
+| `DEVICE_SIGN_IN_DAYS` | 180 | How long a device stays signed in after `6net login`. Lowering it does not shorten a sign-in already given: a device keeps the later time it has until that is nearer than the new period. To cut sign-ins down on purpose, see [Cutting sign-ins down](#cutting-sign-ins-down). See [below](#when-a-devices-sign-in-lapses) |
 | `POOL_SIZE` | 10 | Database connections |
 | `ECTO_IPV6` | false | Reach the database over IPv6 |
 
@@ -120,6 +120,7 @@ Optional settings:
 |---|---|
 | `control_paused` | Nothing is sent to the control API. See below |
 | `device_expiry_undelivered` | The control API has not confirmed when some devices' sign-in lapses: `failed` were tried this minute and not confirmed, `waiting` are still to confirm, `lapsed` of those have lapsed here and are still in their networks there. See [When a device's sign-in lapses](#when-a-devices-sign-in-lapses) |
+| `device_expiry_not_shortened` | The control API holds a later expiry for the device `node_id` than this service does, and answered that it did not bring it down when asked: it kept the later time, holds none, or refused. Nothing this service does leaves it so, so something else moved the claim. The device's token is refused here at the time kept here, and it stays in its networks there until the later one. It sounds once for a device, and again only after the control API has confirmed that device's expiry since. It is asked again each minute meanwhile. A call that got no answer does not sound it: that is `device_expiry_undelivered`, and the next answer decides. See [Telling the control API](#telling-the-control-api) |
 | `lane_stopped` | The control API refused a command in a way that sending it again will not cure. What follows for that one organisation or account waits; the others go on |
 | `removal_late` | Somebody's removal has not taken effect for over a minute, so they may still have access |
 | `device_removal_needs_attention` | A device was to be removed and was not, because the control API did not say which enrolment made the account's claim on it. That is a `control/` older than this service needs: a claim is let go of by its enrolment and in no other way. The device still has its addresses, and its owner sees it as needing attention on their devices page and in `6net devices`. It sounds once for a claim that a hold was to remove, and each time its owner asks for the removal. Deploy `control/` first: a hold then removes the device when it is next listed, and its owner can remove it. The device stops being shown as needing attention when it is removed, when the control API names the enrolment, or when the last hold it joined in is deleted, unless its owner has asked for it to be removed as well |
@@ -293,15 +294,31 @@ addresses, and what it shared. The login's token replaces the one the device
 had, as it always has. A login needs no token, so a lapsed device can always
 make one. A token that is bound to no device does not lapse.
 
-A token still ends by itself after 90 days unused, as it did before
-(`SixnetAccounts.Cli.Tokens`), and only the `6net` account commands use it:
-a device that is joined and running uses none. So a device left running, with
-no `6net` command run on it for 90 days, stays in its networks until its
-sign-in lapses, while its token has ended: every account command answers 401
-`unauthorized`, and says to run `6net login`. That includes `6net logout`. The
-exception above is for a token that is otherwise live; an ended token is
-nobody's credentials, lapsed device or not. `6net login` gives the device a
-new token and the full period again.
+A login never moves the time earlier. Where the period has been lowered since
+the device last signed in, and the time it has is later than a full period
+from now, the login leaves that time as it is and tells the control API
+nothing. The device is given the shorter period at the first login at which
+that is the later time.
+
+The device's token has that one deadline too. A token bound to a device its
+account has does not end by going unused (`SixnetAccounts.Cli.Tokens`), so a
+device left running, with no `6net` command run on it for months, can still
+run them, `6net logout` among them, until its sign-in lapses. The token is
+ended by a login on the device, by the device's removal, and with its
+account.
+
+A lapsed device's token does not last for ever. For 90 days after the lapse
+it is still a token, refused `device_expired` and good for `6net logout`.
+After that it has ended, as any token unused for 90 days has, and answers
+`unauthorized`. `6net login` on the device gives it a new one at any time.
+
+A token bound to a node its account has no device for still ends after 90
+days unused: the device was removed where its tokens were not ended, has
+become another account's, or has not been seen yet. Such a token has no
+sign-in to go by. Once ended it is nobody's credentials, and every account
+command answers 401 `unauthorized`, `6net logout` too, lapsed device or not.
+A token that has ended stays ended: before a device that was removed is
+written as claimed again, the tokens bound to it that had ended are revoked.
 
 The time is kept here, on the device's row, and is in force here at once. The
 home page and `GET /cli/v1/devices` say when each device's sign-in lapses, or
@@ -311,13 +328,93 @@ that it has.
 
 What is sent is the instant itself, never a length of time, so one that
 arrives late lapses the claim when it was always going to, and one that has
-already passed lapses it at once. It is sent at the login and then every
-minute until the control API **answers with a time at or after it**. Any
-other answer, or none, leaves it to be sent again: an answer of no expiry is
-not a confirmation. A renewal only ever moves a claim's expiry later, so one
-that arrives late or twice changes nothing. A first expiry, for a device that
-has never had one confirmed, is sent to take effect only if the claim has
-none, so it cannot replace a renewal made since.
+already passed lapses it at once. It is sent by a job the login queues, and
+then every minute, until the control API **answers with that time**. Any other answer,
+or none, leaves it to be sent again: an answer of no expiry is not a
+confirmation. A renewal only ever moves a claim's expiry later, so one
+that arrives twice changes nothing. One that arrives late changes nothing
+either, unless the time was cut in between: then it puts the claim back up,
+which is a limit under [Cutting sign-ins down](#cutting-sign-ins-down). A
+first expiry, for a device that has never had one confirmed, is sent to take
+effect only if the claim has none, so it cannot replace a renewal made since.
+
+An answer with a later time means the claim is not where this service last
+had it confirmed: something else moved it, or a call of this service's own
+that got no answer arrived after a cut. A login here never moves a time
+earlier. The claim is then brought down to the time kept here: the same call with `shorten`, logged with
+the device's node id. If the control API answers that it keeps the later
+time, holds none or refuses, `ALARM device_expiry_not_shortened` is logged
+with the node id, once for that device (`devices.sign_in_shorten_refused_at`),
+until the control API has confirmed its expiry. A call that got no answer is
+not that: it is counted in `device_expiry_undelivered`, and the next pass
+asks again. This is looked for only when there is a time to send, which is at
+a login that moves the time, for a first expiry, and after
+[a cut](#cutting-sign-ins-down): a claim moved later between two logins is
+not found until then.
+
+A login does not wait for the control API and makes no call to it for this.
+It queues a job, in the transaction that issues its token, and the job tells
+the control API once the login has committed. A login that is not from a
+device of the account's renews nothing and queues none: its token is bound
+to no device, because it named none, or one that is not the account's by the
+time the login is picked up. At most two such jobs run at once (the
+`sign_ins` queue), and the minute's pass delivers one device at a time. Each
+holds a database connection while the control API answers. So a control API
+that does not answer holds three of an instance's connections for this and
+no more: two jobs and the pass.
+
+So there is a moment in which the person is signed in and the claim is not
+renewed yet. `6net login` says it is logged in, and its token works here at
+once. If the device's sign-in had lapsed, the device is still out of its
+networks: `6net serve` on it is still answered 401 `claim_expired` by its
+gateway, which it takes for a refusal to try again after, and does, by
+itself. That lasts until the job's call is answered, which is as long as the
+call takes, or until the next minute's pass if it got no answer, and for as
+long as the control API is down.
+
+What the person sees then depends on whether `6net serve` was running. One
+that is running keeps asking for as long as it runs. It waits a second after
+the first refusal and doubles the wait up to a ceiling of 60 seconds, each
+wait jittered (`client/internal/config/backoff.go`). So a device that has
+been out for a while can stay out for up to a minute after its claim is
+renewed. One that is started in that moment does not wait: it exits, saying
+that the device's sign-in has expired and to run `6net login`
+(`client/internal/serve/serve.go`), and is back only when whatever supervises
+it starts it again.
+
+The one thing a login can wait for is a delivery of the same device that has
+been answered once and is making its second call: that delivery has written
+the device's row, and the login's renewal of the row waits for it, for one
+call of five seconds at the most.
+
+Its account's other logins wait with it. The login that waits holds a
+database connection and its account's row, and each other login of that
+account picked up meanwhile waits for the row, holding a connection of its
+own. Measured with a control API that does not answer: 12 logins of one
+account polled at once were all answered in 5.29 to 5.49 seconds, and
+`/readyz` took up to 5,140 ms meanwhile. It takes two things together. A
+delivery of the device that makes a second call, which is one after
+[a cut](#cutting-sign-ins-down) or of a first expiry. And about nine polls
+of that one account's logins in the same five seconds, which with it hold
+all ten of the instance's connections. Other accounts' logins do not wait
+for the row, only for a connection.
+
+One device's expiry is delivered by one process at a time. A call that
+shortens must not arrive after a login's renewal, which it would undo, so a
+delivery takes a lock of the device's and sends what the row says under it.
+One that finds the lock taken does not wait and sends nothing: a login's job
+tries again a few seconds later, and the minute's pass goes on to the next
+device. A delivery never raises into what called it: one that fails, or runs
+past the fifteen seconds a transaction may take, is logged and counted as
+not confirmed.
+
+The lock covers calls that were answered. A call that got no answer within
+its five seconds may still reach the control API later, after the lock is
+free. Neither kind of call is harmless then. A shorten that arrives after a
+login's renewal brings the claim down to the time before it. A renewal that
+arrives after a cut puts the claim back up, and so does an earlier cut's
+shorten after a harder cut. See the limits under
+[Cutting sign-ins down](#cutting-sign-ins-down).
 
 One delivery is two calls at most. A call that got no answer is made again
 under the same idempotency key, so the control API knows it for the same
@@ -327,11 +424,91 @@ new key and is answered from the claim as it is by then.
 
 Each minute's pass tries every device that waits, oldest first, and one that
 is refused goes to the back: no answer stops the pass or keeps another device
-from its turn. A pass that leaves any unconfirmed after trying, or finds any
+from its turn. A device whose delivery another process is making is passed
+over and counted apart: it is that delivery's to confirm, and still waits
+if it does not. A pass that leaves any unconfirmed after trying, or finds any
 that has lapsed here unconfirmed, logs `ALARM device_expiry_undelivered` at
 error level with the counts, and `/readyz` carries the same two numbers.
 Until it is confirmed, such a device is refused here and is still in its
 networks there.
+
+### Cutting sign-ins down
+
+A login never moves a sign-in earlier, and lowering `DEVICE_SIGN_IN_DAYS`
+does not either. After a compromise, an operator can:
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_sign_ins(7)'
+
+Every device whose sign-in runs later than 7 days from now is given that
+time, in one statement, and the number of devices is printed. `0` lapses
+every device now. That is every account's devices. For one account's there
+is another command, which takes the account's id and raises, cutting
+nothing, if it is given none:
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_account_sign_ins(0, "<account id>")'
+
+This cuts people off earlier than the date they were shown, on purpose. The
+new time is in force here at once: a device's token is refused from it. The
+running service tells the control API within a minute or so, and asks it to
+shorten each claim; until that is confirmed the claim there still holds the
+later time. A person brings a device back with `6net login` on it, for the
+full period, as after any lapse. It can be run while the service is up, and
+again.
+
+What it does not do:
+
+- **It does not reach every token.** A cut moves the sign-in of devices. A
+  token that is not bound to a device yet, which is one under an hour old
+  that has not enrolled, has no device to go by and still works. So does a
+  token bound to a node this service has no live device row for. To end
+  those, the account signs out everywhere on its account page, which ends
+  every token and session it has.
+- **A cut for one account does not reach its token on a device that is
+  another account's now.** It has no need to: such a token is ended when the
+  device becomes the other account's, and
+  `SixnetAccounts.Release.end_left_tokens/0` ends those left from before
+  that was so.
+- **A call that got no answer can still arrive, and leave the claim earlier
+  there than here.** If the pass's shorten after a cut gets no answer, the
+  person then logs in on the device and that renewal is confirmed, and the
+  shorten reaches the control API after all, the claim there is at the cut
+  time while this service shows the login's time, with nothing left to send
+  and no alarm. The device is then out of its networks earlier than it is
+  told, until its next login.
+- **Or later there than here, which undoes the cut.** In two ways:
+  - A login's renewal gets no answer. The operator cuts, and the pass's
+    shorten is confirmed. Then the renewal arrives, and the control API
+    takes it, because it is later than the time it holds. The claim there
+    runs a full period from that login, and this service says the cut time.
+  - A cut's shorten gets no answer. The operator cuts harder, and that
+    shorten is confirmed. Then the first one arrives, and the control API
+    takes it too: a call with `shorten` moves a claim later as well as
+    earlier. This service says the harder cut's time, and the claim there is
+    at the first cut's.
+
+  Either way the device's token is refused here from the cut time, and the
+  device stays in its networks until the later one, which is what a cut is
+  there to prevent. Nothing here finds it: nothing waits to be sent, so the
+  pass sends nothing, `/readyz` counts nothing and no alarm sounds. It lasts
+  until the device's time is next sent, which is at its next login or at a
+  cut that reaches it.
+
+  What an operator can do about it today is cut again to **fewer** days. That
+  writes every device whose time here is later than the new one and sends
+  each, and a delivery that is answered with a later time has the claim
+  shortened. Cutting again to the same number of days does nothing: no
+  device runs later than it here, so none is written or sent. And after a
+  cut to `0` there are no fewer days. The time here has passed, no cut
+  reaches the device, and nothing in this service brings its claim down. The
+  claim then has to be set at the control API by hand, with the call this
+  service makes: `PUT /api/v1/nodes/<id>/claim-expiry` with
+  `{"expires_at": "<the time here>", "shorten": true}`. Which devices need
+  it is found by comparing `devices.sign_in_expires_at` with each node's
+  `claim_expires_at` in the control API's node list. Nothing does that
+  comparison.
+- **Neither is prevented.** That needs every delivery to name the time it
+  saw the claim hold, a renewal as well as a shorten, and the control API
+  to apply it only if the claim still holds that time. It is not built.
 
 ### Deploying it
 
@@ -346,6 +523,12 @@ any row an instance of the release before writes while the two run side by
 side. No device can be without one. The minute's job then tells the control
 API of each. Changing `DEVICE_SIGN_IN_DAYS` afterwards changes what later
 logins and new devices are given, and nothing already given.
+
+Do not run [a cut](#cutting-sign-ins-down) until every instance is on this
+release. The pass of the release before takes an answer with a later time
+for a confirmation and clears the device's row. So a cut that such an
+instance's pass delivers can be marked sent with no shorten made, and the
+claim keeps the later time with nothing left to send.
 
 It is two migrations, so that devices can be read and written while it runs.
 The first adds the columns and a check that is not yet validated, and holds

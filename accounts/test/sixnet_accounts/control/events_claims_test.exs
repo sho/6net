@@ -1502,6 +1502,42 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       hers_untouched(context)
     end
 
+    # Dead by disuse, as this service reads it: his device's sign-in lapsed
+    # longer ago than an unused token is given, and the token has not been
+    # used since. Two things could end it as the node is written as hers:
+    # the revoking of tokens that had ended by themselves, and the ending of
+    # a token left on a node that is another account's now. The first does,
+    # and the second then finds none. So it is ended once and nobody is told
+    # of it. His enrolling is not held, as it is not for any token that ends
+    # by going unused: the key here is one no such token could have asked
+    # for, and is there to show which of the two ended it.
+    test "and dead by disuse already is revoked once as the node is written as hers, with no hold",
+         %{ada: ada, bob: bob, node: node} = context do
+      his = bound!(bob, node, key: true)
+      long_ago = DateTime.add(DateTime.utc_now(), -100 * 86_400)
+      age(his, [:inserted_at, :last_used_at], 100 * 86_400)
+
+      Repo.update_all(from(d in Device, where: d.node_id == ^node),
+        set: [sign_in_expires_at: long_ago]
+      )
+
+      refute Tokens.live?(his.id)
+
+      assert Events.poll(wait: 0) == :ok
+      assert %{revoked_at: %DateTime{} = ended} = Repo.reload!(his)
+      assert Repo.all(EnrolmentHold) == []
+      assert sent() == [{ada.email, "laptop.ada joined 6net"}]
+
+      # The next poll has nothing left to end, to hold, or to say.
+      assert Events.poll(wait: 0) == :ok
+      assert Repo.reload!(his).revoked_at == ended
+      assert Repo.all(EnrolmentHold) == []
+      assert sent() == []
+
+      assert {:ok, :bound} = Devices.bind(ada, context.hers, node)
+      hers_untouched(context)
+    end
+
     test "and long unused does not keep her from binding", %{bob: bob, node: node} = context do
       his = bound!(bob, node)
       age(his, [:inserted_at, :last_used_at], 100 * 86_400)
