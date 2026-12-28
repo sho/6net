@@ -1872,9 +1872,15 @@ a device removed.
   service a lease was made to has been out of that directory for three
   seconds running, the gateway closes the lease at both ends, the service's
   end first. Out of the directory means removed, no longer approved, on a
-  path that has ended, or now at another address or port. A service that is
+  path that has ended, now at another address or port, or in an organisation
+  the gateway holds no address in any more. A service that is
   back inside three seconds keeps its leases, as it keeps a device's
-  connection. Each end sees its stream end (EOF, then an error on its next
+  connection. The three seconds are counted from when the service left, for
+  a lease whose caller has not connected yet as well: a caller that connects
+  inside them is carried, and closed three seconds after the service left
+  unless it is back; one that comes later finds nothing listening, nothing
+  is dialled for it, and the gateway's line says `closed a lease nobody had
+  connected to yet, to [address]:port` and the rest as below. Each end sees its stream end (EOF, then an error on its next
   write) and is not told why: whoever consumes a lease cannot tell this
   close from the service hanging up. The reason is in the gateway's log,
   one line for each lease: `gateway: closed the lease to [address]:port

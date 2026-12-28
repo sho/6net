@@ -23,10 +23,15 @@ import (
 //
 // **A lease is closed when its service has been out of the directory for
 // DirectoryGrace running**: no entry with its id, or one that is not approved, or
-// one that now resolves to another address, port or source. An entry that
-// comes back inside that time closes nothing, which is what the node's own
-// rule does with a rule that is taken away and put back (tsnode.Grace), and
-// the two are the same length so that neither closes what the other keeps.
+// one that now resolves to another address, port or source, or to none
+// because this gateway holds no grant in its organization. The time is
+// counted from when the service left, whether the lease's caller has
+// connected by then or not: a lease is in the gateway's hands from the
+// moment it is asked for, and one whose caller comes after the time is over
+// is not dialled. An entry that comes back inside that time closes nothing,
+// which is what the node's own rule does with a rule that is taken away and
+// put back (tsnode.Grace), and the two are the same length so that neither
+// closes what the other keeps.
 //
 // **What cannot be read is no change, never a withdrawal.** A document that
 // could not be had, an error, a timeout: none of them reaches Apply, and the
@@ -65,17 +70,22 @@ type Keeper interface {
 	Changed(f func())
 }
 
-// carried is one lease from its caller's connection on.
+// carried is one lease, from the moment it is asked for.
 type carried struct {
 	id     string
 	target Target
-	client net.Conn
 
-	// stop ends the onward dial, if it is still being made.
-	stop context.CancelFunc
+	// listener is where the lease's caller connects. It is closed when the
+	// caller has connected, when the lease's time is up, and when the gateway
+	// closes the lease.
+	listener net.Listener
 
 	// What follows is the Lease's, under its mu.
 
+	// client is the caller's connection, once the caller has connected, and
+	// stop ends the onward dial made for it, if it is still being made.
+	client net.Conn
+	stop   context.CancelFunc
 	// upstream is the onward connection, once there is one.
 	upstream net.Conn
 	// gone is when the directory was first found not to keep this lease,
@@ -85,27 +95,51 @@ type carried struct {
 	closed bool
 }
 
-// carry puts a lease's connection in the gateway's hands. It answers false
-// when the gateway is stopping, and the lease is then not carried at all.
-func (l *Lease) carry(id string, target Target, client net.Conn, stop context.CancelFunc) (*carried, bool) {
-	c := &carried{id: id, target: target, client: client, stop: stop}
+// awaits puts a lease that was asked for in the gateway's hands, with the
+// listener its caller is to connect to. It answers false when the gateway is
+// stopping, and the lease is then not held at all.
+//
+// The lease is held to the directory from here on, connected or not, so the
+// grace of a lease whose service leaves before its caller connects is counted
+// from when the service left.
+func (l *Lease) awaits(id string, target Target, listener net.Listener) (*carried, bool) {
+	c := &carried{id: id, target: target, listener: listener}
 
 	l.mu.Lock()
 	if l.stopped {
 		l.mu.Unlock()
 		return nil, false
 	}
-	if l.open == nil {
-		l.open = map[*carried]struct{}{}
+	if l.leases == nil {
+		l.leases = map[*carried]struct{}{}
 	}
-	l.open[c] = struct{}{}
+	l.leases[c] = struct{}{}
 	l.mu.Unlock()
 
-	// The directory may have changed between the lease being asked for and
-	// its caller connecting, which is up to the lease's whole life apart.
+	// The directory may have changed since it was asked about this lease.
 	l.settle()
 
 	return c, true
+}
+
+// carry gives a lease its caller's connection. It answers false when the
+// lease is not to be carried: the gateway is stopping, or the gateway closed
+// the lease before its caller connected, or its service has been out of the
+// directory for the whole of the grace by now. Nothing is dialled for it then.
+func (l *Lease) carry(c *carried, client net.Conn, stop context.CancelFunc) bool {
+	l.mu.Lock()
+	if l.stopped || c.closed {
+		l.mu.Unlock()
+		return false
+	}
+	c.client, c.stop = client, stop
+	l.mu.Unlock()
+
+	// The timer looks at the moment a grace is over and not before, and a
+	// caller may connect in between.
+	l.settle()
+
+	return !l.closedByGateway(c)
 }
 
 // onward gives a carried lease its onward connection. It answers false when
@@ -126,7 +160,7 @@ func (l *Lease) onward(c *carried, upstream net.Conn) bool {
 func (l *Lease) drop(c *carried) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.open, c)
+	delete(l.leases, c)
 }
 
 // closedByGateway reports whether the gateway closed this lease itself.
@@ -136,12 +170,14 @@ func (l *Lease) closedByGateway(c *carried) bool {
 	return c.closed
 }
 
-// settle holds every open lease to the directory as it is now: a lease the
-// directory keeps is kept, one it has not kept for the whole of Grace is
-// closed, and one in between is looked at again when its time is up.
+// settle holds every lease to the directory as it is now, whether its caller
+// has connected or not: a lease the directory keeps is kept, one it has not
+// kept for the whole of Grace is closed, and one in between is looked at
+// again when its time is up.
 //
-// It is called when the directory changes, when a lease begins, and by its
-// own timer, and it is the same whichever called it.
+// It is called when the directory changes, when a lease is asked for, when
+// its caller connects, and by its own timer, and it is the same whichever
+// called it.
 func (l *Lease) settle() {
 	keeper, ok := l.directory.(Keeper)
 	if !ok || l.LeaveWithdrawnOpen {
@@ -155,7 +191,7 @@ func (l *Lease) settle() {
 	)
 
 	l.mu.Lock()
-	for c := range l.open {
+	for c := range l.leases {
 		if c.closed {
 			continue
 		}
@@ -184,44 +220,57 @@ func (l *Lease) settle() {
 	l.mu.Unlock()
 
 	for _, c := range left {
-		if l.sever(c) {
-			// Which lease, and why: this line is the only place the reason
-			// is said. Both ends of a lease the gateway closes read the end
-			// of the stream and nothing more.
-			l.logf("gateway: closed the lease to %s from %s in %s (node service %s): the service was withdrawn, "+
-				"and has been out of this gateway's directory for %s",
-				c.target.Dest, c.target.Source, c.target.Org, c.id, l.Grace)
+		closed, connected := l.sever(c)
+		if !closed {
+			continue
 		}
+		// Which lease, and why: this line is the only place the reason is
+		// said. Both ends of a lease the gateway closes read the end of the
+		// stream and nothing more, and a caller that comes for a lease closed
+		// before it connected finds nothing listening.
+		which := "the lease"
+		if !connected {
+			which = "a lease nobody had connected to yet,"
+		}
+		l.logf("gateway: closed %s to %s from %s in %s (node service %s): the service was withdrawn, "+
+			"and has been out of this gateway's directory for %s",
+			which, c.target.Dest, c.target.Source, c.target.Org, c.id, l.Grace)
 	}
 }
 
-// sever closes a lease at both ends, the far end first. It answers whether
-// this call was the one that closed it.
+// sever closes a lease: its listener, and both ends of its connection if its
+// caller has connected, the far end first. It answers whether this call was
+// the one that closed it, and whether its caller had connected.
 //
 // The far end first because its close goes through the node, and at a stop
 // the node is the next thing to go. The caller is told with a close of the
 // gateway's writing half, which it reads as the end of the stream, and then
 // the connection is closed, which also ends the copy that was reading it.
-func (l *Lease) sever(c *carried) bool {
+func (l *Lease) sever(c *carried) (closed, connected bool) {
 	l.mu.Lock()
-	if _, open := l.open[c]; !open || c.closed {
+	if _, held := l.leases[c]; !held || c.closed {
 		l.mu.Unlock()
-		return false
+		return false, false
 	}
 	c.closed = true
-	upstream := c.upstream
+	client, stop, upstream := c.client, c.stop, c.upstream
 	l.mu.Unlock()
 
-	c.stop()
+	_ = c.listener.Close()
+	if client == nil {
+		return true, false
+	}
+
+	stop()
 	if upstream != nil {
 		_ = upstream.Close()
 	}
-	if half, ok := c.client.(interface{ CloseWrite() error }); ok {
+	if half, ok := client.(interface{ CloseWrite() error }); ok {
 		_ = half.CloseWrite()
 	}
-	_ = c.client.Close()
+	_ = client.Close()
 
-	return true
+	return true, true
 }
 
 // Stop closes every lease that is open, and every listener of a lease nobody
@@ -234,54 +283,23 @@ func (l *Lease) sever(c *carried) bool {
 func (l *Lease) Stop() int {
 	l.mu.Lock()
 	l.stopped = true
-	open := make([]*carried, 0, len(l.open))
-	for c := range l.open {
-		open = append(open, c)
-	}
-	unused := make([]net.Listener, 0, len(l.unused))
-	for listener := range l.unused {
-		unused = append(unused, listener)
+	held := make([]*carried, 0, len(l.leases))
+	for c := range l.leases {
+		held = append(held, c)
 	}
 	l.mu.Unlock()
 
-	for _, listener := range unused {
-		_ = listener.Close()
-	}
-
-	closed := 0
-	for _, c := range open {
-		if l.sever(c) {
-			closed++
+	open := 0
+	for _, c := range held {
+		if closed, connected := l.sever(c); closed && connected {
+			open++
 		}
 	}
-	if closed > 0 {
-		l.logf("gateway: %d lease(s) were open when this gateway began to stop, and were closed at both ends", closed)
+	if open > 0 {
+		l.logf("gateway: %d lease(s) were open when this gateway began to stop, and were closed at both ends", open)
 	}
 
-	return closed
-}
-
-// awaits records the listener of a lease nobody has connected to yet, so a
-// stop can close it. It answers false when the gateway is stopping.
-func (l *Lease) awaits(listener net.Listener) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.stopped {
-		return false
-	}
-	if l.unused == nil {
-		l.unused = map[net.Listener]struct{}{}
-	}
-	l.unused[listener] = struct{}{}
-	return true
-}
-
-// awaited forgets a lease's listener, which has accepted or expired.
-func (l *Lease) awaited(listener net.Listener) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.unused, listener)
+	return open
 }
 
 // withdrawn reports whether a copy ended because the gateway's node closed
