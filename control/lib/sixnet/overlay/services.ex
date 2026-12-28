@@ -1328,6 +1328,8 @@ defmodule Sixnet.Overlay.Services do
       node_id: state.node_id,
       organization_id: state.organization_id,
       kind: state.kind,
+      reach: state.reach,
+      carry: state.carry,
       port: state.port,
       destination: state.destination,
       status: state.status,

@@ -128,6 +128,15 @@ lock every render takes, with thirty minutes for each of its queries. A
 device that fails is rolled back and named, with the database's words or the
 error's name, and the rest are still filled.
 
+A device that is being given to a second tenant waits for that lock too
+(`POST /overlay/enroll/attach`). It waits five seconds, and is then told to
+try again: 503 `retry`, with nothing written and its enrolment unused. So
+run the command when no device is being attached, which before the release
+takes writes is so. Run later, an attach that meets a device whose fill
+takes more than five seconds has to be sent again. The command's queries
+are not given less time for that: a device it could not finish is the one
+only it can fill.
+
 Run it **after the migration and before this release takes writes**, where
 that can be done. If it is not run first, nothing is wrong and nothing is
 shown that should not be: such a device is read from all its stored
@@ -157,6 +166,33 @@ once more when the last old instance is gone, or leave it to the next write.
 Rolling the release back needs nothing: the tables are left, and unread.
 Rolling the migration back drops them, and the numbers with them; they are
 filled again from the stored revisions the next time this release runs.
+Numbers filled again can differ from the ones that were dropped, and be
+lower. They are counted from the stored revisions that are left, by this
+release's rule, so what has been pruned since, or was numbered by a rule
+before this one, is not counted as it was.
+
+Migration `20261229000210` adds two columns to `node_claims`, `stored_world`
+and `stored_config`, both null in every row there is: it rewrites none. It
+sorts after the migration that creates the tables above, so rolling it back
+leaves them. A claim on a device that is already on the network records in
+the two columns the numbers of the device's newest stored World and config,
+which is where the enrolling tenant's stored numbers end (see [One device,
+two tenants](#one-device-two-tenants)). They are a projection of the claim's
+event. Rolled back and migrated again, the columns are null until the node's
+events are next folded, which writes them again from the events.
+
+A claim that records those numbers takes the render lock, as a render does,
+and holds it to the end of its transaction. Under it are the claim's event
+and rows and then the rest of the attach: the enrolment is spent, the
+device's grants are queued and the person's access is reconciled. Every
+render in the installation waits that long. It is the last lock that
+transaction waits for. The claim waits five seconds for it, behind a render
+or the fill command above, and is then refused: the attach answers 503
+`retry`, and nothing is written.
+
+A claim made before this release, or by an instance of the release before
+while one still runs, recorded no numbers and took no such lock. It is read
+by the time it was made.
 
 ### Rolling back to this release from a later one
 
@@ -248,9 +284,10 @@ and then see how far it has got:
 The report counts the nodes whose newest World names each region, and lists
 each node that does not have the configured map, with why. A node with a
 render queued will catch up. A node whose network has no gateway, or that has
-no place in any network, is not rendered at all, so its stored World keeps the
-map it had until that changes. Nothing is served to such a node meanwhile, and
-the report will go on listing it: do not wait for it. Run both in the service's
+no place in any network, is not rendered whole: it is written the World it
+has less what has ended, so its stored World keeps the map it had until that
+changes. The head goes on serving it that World, and the report will go on
+listing it: do not wait for it. Run both in the service's
 container: they read its settings. The head serves its own relay map to a node
 whose World carries none, so keep the head's map naming the same regions.
 
@@ -374,6 +411,26 @@ The command does whichever step is due, so it is safe to run again:
 
 There is no more to do for other networks: each is given the gateway with its
 first enrolment.
+
+While a network has no gateway, a node in it is given no new documents, since
+both name the gateway. That holds for every network the node is in: a device
+in two waits for either's. It goes on with the World it has, less what has
+ended since. A path that is revoked or runs out, a listener that is removed,
+a policy that is edited, a tag that is taken off, a link that is revoked, a
+claim that lapses and a network that closes are each taken out of the World
+of a node that waits, as they are out of one that does not: the port, the
+rule when no port of it is left, and the address and the name where the node
+has lost its place. Two things stay as the node holds them until the gateway
+is back, for as long as the node that has or had the gateway's listener keeps
+its place in the network: the platform's name there, and the way to that
+listener's port. Nothing else that led to the gateway's address is kept for
+being to it. Nothing is put in. A path that is granted while the node
+waits, one that ended and is granted again among them, is in its World when
+the gateway is there and the node is rendered whole, and not before.
+
+A node that is left with no place in any network, and is not removed, stays
+registered with the head. The World it had is written once more with no
+address, no name and no rule in it.
 
 ## Replacing the certificate authority's root
 
@@ -985,6 +1042,14 @@ How a network is doing, under the same path:
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
 | `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it |
 
+`world` answers a `world` and a `config`, each with its own `revision`. The two
+are separate counts, so a config's number, from `config.revision` or from
+`stale_config_revisions[].latest` in `health`, is not a World's number.
+`?revision=N` takes a World's number, and is 404 for one the World has not
+reached: for a device two tenants have, one that the reader's own count of
+its World has not reached (see [one device, two
+tenants](#one-device-two-tenants)).
+
 ### Live traffic
 
 `GET /traffic/live` is a `text/event-stream`:
@@ -1055,7 +1120,8 @@ heartbeat. Only a tenant's own machine may, in its own network, and not one that
 is a computer's.
 
 1. Find it with `GET /services?kind=vmrunner`. It is `declared` and carries
-   nothing.
+   nothing. From then on no policy opens its port to the network's other
+   machines, approved or not.
 2. Approve it with `PUT /services/:service_id/approval`. The gateway then has a
    path to it and nothing else can: `POST /reach` to it is 409 `gateway_only`.
 3. Before each connection, ask `GET /services/:service_id/lease-request`.
@@ -1120,6 +1186,7 @@ lost, send the same call again. Otherwise the answer is an `error`:
 | 409 | `already_claimed` | The tenant has this device already. Revoke it there first |
 | 409 | `organization_closed` | The network is closed |
 | 422 | `invalid_request` | The body is not an `enrollment_id` and a `nonce` |
+| 503 | `retry` | The device's documents were being written, and the claim waited five seconds for them. Nothing was written and the enrolment is unused: send the same call again. `Retry-After` is 1 |
 
 Before it sends that, the device may ask what the enrolment is for, so that
 its person can be told before agreeing: `POST /overlay/enroll/describe` with
@@ -1146,17 +1213,48 @@ included.
 
 For such a device `world` is each tenant's own reading of the stored documents,
 and nothing in it moves when another tenant's claim on the device lapses, is
-renewed, closes or is let go of, except the shape of its World's rules where
-the other tenant has a policy and this one has none (the third limit below):
+renewed, closes or is let go of:
 
 - `gateway` and `egress` in the config are the ones the tenant's own networks
   give the device now, in every revision, whichever tenant's gateway the device
   itself uses. Both are null where those networks alone would give it no config.
   Reading them writes nothing: the gateway's `ca_pem` is null until a render
   has made the root.
-- `revision` and `at` count and date the changes to what this tenant is shown,
-  from 1, and `?revision=` takes that number. A change to `gateway` or `egress`
-  alone is not counted.
+- `revision` and `at` number and date the changes to what this tenant is shown,
+  and `?revision=` takes that number. A change to `gateway` or `egress` alone
+  is not counted, nor is a change of the World's shape alone.
+- What was stored when another tenant first claimed the device keeps its
+  stored number and time, whatever it changed, for the tenant that enrolled
+  the device. So that tenant reads on from the numbers and times it had, and
+  each number it could read before a second tenant claimed the device still
+  reads the same World or config. The rule above applies to everything stored
+  after that claim, whether or not the second tenant is ever written into the
+  device's documents. It applies from 1 for a tenant that came to the device
+  later, which reads nothing of what was stored before it came.
+- Where that line falls is a fact the claim records: the numbers of the
+  device's newest stored World and config, read under the render lock in the
+  claim's own transaction. Where more tenants than one have claimed the
+  device since, it is the least their claims recorded, of Worlds and of
+  configs each. No time is compared for a claim that recorded its numbers:
+  not to place a revision before it or after, nor to say which claim came
+  first, nor which enrolled the device, which is the claim that recorded
+  nothing. So the line does not move with a clock, and a revision is stored
+  either before the claim counts or after the claim is there. A second
+  tenant's claim so holds the render lock from its count to the end of its
+  transaction.
+- A claim made before this was recorded has no such numbers. Its line is by
+  date, the revision's `at` against when the claim was made, and among such
+  claims the earliest by date is the first. That is asked of every revision
+  stored for such a device, as it is stored, and again when the device's
+  numbers are counted from its stored history. The two are different clocks,
+  so a revision stored within their difference of the claim can fall on the
+  wrong side.
+- The World's rules are read in one shape, each with `port_ranges`, under
+  `renderer_version` 2, whichever shape the device was given, in every
+  revision. Ports next to each other are one range: `ports: [22, 8080, 8081,
+  8082]` reads `port_ranges: [[22, 22], [8080, 8082]]`. The device's World is
+  written in that shape only while a network it is in has a policy, the other
+  tenant's among them.
 - A revision counts only if the tenant has a place in it. So nothing from
   before the tenant had the device is counted or dated. And a tenant whose own
   claim has lapsed, or whose own networks have closed, reads the last config it
@@ -1196,23 +1294,32 @@ What this reading does not do:
   out: a change to the tenant's `gateway` or `egress` alone takes no number
   there and takes one on a device it has alone, `gateway` is null in every
   revision while the tenant's own networks have no gateway, the enrolling
-  tenant's grants carry `origin`, and the read is slower. The numbers do not
-  say it by where they start: the first tenant reads on from the numbers and
-  times it had when a second attaches, and the second counts from 1 as it
-  would for a new device. A tenant can also ask by letting its own claim lapse, or closing its
-  own networks: it then reads `gateway: null` on a device another tenant has
+  tenant's grants carry `origin`, and the read is slower. The shape of the
+  World says it too. A tenant with no policy in the device's networks reads
+  rules with `ports` under `renderer_version` 1 on a device it has alone, and
+  rules with `port_ranges` under 2 on one another tenant has ever claimed, in
+  every revision, those from before the other came included. And putting or
+  removing a policy that changes no rule takes a number on a device it has
+  alone, and none from the instant another tenant claims it. So a tenant can
+  tell that another tenant has, or has had, a claim on a device it enrolled,
+  from the instant of that claim: by the shape of the World, and by whether
+  a change of shape alone takes a number. Where the tenant has a sign-in
+  address it need not ask: each of its places in the config carries `origin`
+  from that instant. None of these says anything later of the other's claim:
+  not when it was first written into the device, nor whether it has lapsed,
+  been renewed or been let go. The numbers do not say it by where they
+  start: the first tenant reads on from the numbers and times it had when a
+  second attaches, and the second counts from 1 as it would for a new
+  device, whatever was stored before it came. A
+  tenant can also ask by letting its own claim lapse, or closing its own
+  networks: it then reads `gateway: null` on a device another tenant has
   ever claimed, and the stored gateway on one it has alone. That says the
   device is or was shared, and not whether the other's claim is live. Hiding
   all of this needs one way of reading every device, which this is not.
-- **It does not hide a change in the shape of the World.** A World is written
-  with `port_ranges`, under `renderer_version` 2, while any network the device
-  is in has a policy, and with `ports`, under 1, when none does. So where the
-  other tenant has a policy and this one has none, this tenant's rules change
-  shape, under a new number, when the other's claim lapses and when it is
-  renewed.
 - **One tenant's gateway can hold back another tenant's paths.** A device is
   given no new documents while any network it is in has no gateway, whichever
-  tenant's. Only what it has lost is written meanwhile. So while the second
+  tenant's. Only what it has lost is written meanwhile, a path that ended
+  among it. So while the second
   tenant's gateway is away, a change the first tenant makes is not in the
   device's World, nor in what the first tenant reads of it, until that
   gateway is back. A lapse shows it most: a peer of the first tenant's lapses

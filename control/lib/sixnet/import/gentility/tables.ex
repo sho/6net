@@ -109,7 +109,9 @@ defmodule Sixnet.Import.Gentility.Tables do
             enums(Overlay.NodeService, [:status]),
             "kind",
             Enum.map(Overlay.NodeService.kinds(), &Atom.to_string/1)
-          )
+          ),
+        # Null for every kind the source can hold, which are the nine.
+        added_columns: ["reach", "carry"]
       ),
       ledger("node_service_events", Overlay.NodeServiceEvent, [
         organization(),

@@ -804,7 +804,10 @@ defmodule Sixnet.Overlay.Inspection do
   Ordering is by `occurred_at`, the one timestamp all six ledgers carry — a
   merged feed spanning ledgers cannot use any single ledger's `org_seq`, and
   `node_events` has none anyway (it is the one overlay ledger with no
-  organization column). Payload bodies are **not** flattened: each entry names
+  organization column). Events of one instant in one ledger are told the
+  later written first, by `seq` and then by id, so that two reads of the same
+  events tell them in the same order; across ledgers they keep the order the
+  ledgers are listed in below. Payload bodies are **not** flattened: each entry names
   its ledger, its event id and its subject, and `net_world` / `net_reach` answer
   the detail.
 
@@ -1019,7 +1022,7 @@ defmodule Sixnet.Overlay.Inspection do
   defp scope_recent(query, q_opts) do
     query
     |> maybe_before(q_opts.before)
-    |> order_by([event], desc: event.occurred_at)
+    |> order_by([event], desc: event.occurred_at, desc: event.seq, desc: event.id)
     |> limit(^q_opts.limit)
   end
 

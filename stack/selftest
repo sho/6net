@@ -124,6 +124,50 @@ try "a marked scenario that fails as expected does not hide another's failure" \
   'known_y_step="the door is shut"' 'known_y="doors do not open, see the README"'
 
 say
+say "what a scenario leaves behind"
+
+# A made-up control plane: it writes down what it is asked and answers 200.
+mkdir "$RUN/dev" "$RUN/secrets" "$RUN/log"
+: > "$RUN/secrets/tenant-stack.header"
+api() {
+  echo "$1 $2" >> "$RUN/api.calls"
+  echo 200 > "$RUN/api.status"
+}
+
+scenario_x() {
+  echo node-of-x > "$RUN/dev/x1.node"
+  passes
+}
+scenario_y() {
+  [ ! -e "$RUN/dev/x1.node" ] || fail "the earlier scenario's device is still there"
+  grep -qx "DELETE /nodes/node-of-x" "$RUN/api.calls" || fail "the control plane was not asked to remove it"
+  echo node-of-y > "$RUN/dev/y1.node"
+  passes
+}
+try "a device a scenario leaves is removed at the control plane as the next begins" \
+  0 "PASS  y  another made-up scenario" -- "x y"
+if [ "$(cat "$RUN/dev/y1.node" 2> /dev/null)" = node-of-y ] && ! grep -q node-of-y "$RUN/api.calls"; then
+  printf '   ok  %s\n' "and the last scenario's device stays, for a stack that is kept"
+else
+  failures=$((failures + 1))
+  printf '   NO  %s\n' "and the last scenario's device stays, for a stack that is kept"
+fi
+rm -f "$RUN"/dev/*.node
+
+cat > "$RUN/log/control.log" << 'LOG'
+09:00:01.000 request_id=A [info] GET /overlay/head/world/1
+09:00:01.001 request_id=A [info] Sent 200 in 1ms
+09:01:01.000 request_id=B [info] GET /overlay/head/world/2
+09:01:01.001 request_id=B [info] Sent 429 in 1ms
+09:01:02.000 request_id=C [info] GET /overlay/head/changes
+09:01:03.000 request_id=D [info] POST /api/v1/networks
+09:01:03.001 request_id=D [info] Sent 429 in 1ms
+LOG
+scenario_x() { passes; }
+try "a run ends with what the head asked: its busiest minute, and how often it was refused, and nobody else's refusals" \
+  0 "HEAD  asked the control plane 3 times: 2 in its busiest minute, of the 600 a minute it is answered, and 1 refused" -- x
+
+say
 if [ "$failures" != 0 ]; then
   say "$failures of the harness's own rules do not hold"
   exit 1

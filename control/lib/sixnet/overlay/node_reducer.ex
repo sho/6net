@@ -238,7 +238,9 @@ defmodule Sixnet.Overlay.NodeReducer do
       claimed_at: at,
       ended_at: nil,
       expires_at: datetime(payload["expires_at"]),
-      lapsed_at: nil
+      lapsed_at: nil,
+      stored_world: get_in(payload, ["stored", "world"]),
+      stored_config: get_in(payload, ["stored", "config"])
     }
   end
 
