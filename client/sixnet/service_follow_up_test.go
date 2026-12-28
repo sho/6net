@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/sho/6net/client/internal/sysenv"
+
+	"github.com/sho/6net/client/internal/state"
 )
 
 // An uninstall is root's, with whatever PATH and environment root was
@@ -200,5 +202,58 @@ func TestLeaveOfADirectoryThatIsNotThereMakesNone(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "enrollment.json")); statErr != nil {
 		t.Errorf("the directory that appeared was emptied: %v", statErr)
+	}
+}
+
+// A logout holds its directory as a leave does, with no departure: the
+// service is asked about the directory that is open (On), by device and
+// inode, and not about what its name has come to lead to.
+func TestAServiceAskedOnAnOpenDirectoryIsNotAskedByItsName(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			root, base := t.TempDir(), t.TempDir()
+			a, b := filepath.Join(base, "a", "6net"), filepath.Join(base, "b", "6net")
+			deviceIn(t, a, "https://control.example", "device-a")
+			deviceIn(t, b, "https://control.example", "device-b")
+			unitFor(t, goos, root, a)
+
+			held, err := state.Hold(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			opened, err := held.Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(base, "b"), filepath.Join(base, "moved")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(base, "a"), filepath.Join(base, "b")); err != nil {
+				t.Fatal(err)
+			}
+			// By the name, the service is this directory's now.
+			if got, err := serviceOn(b).loaded(root).supervises(goos, root); err != nil || !got {
+				t.Fatalf("by the name: supervises = %t, %v (the test set up nothing)", got, err)
+			}
+			// On what was opened, it is not.
+			if got, err := serviceOn(b).loaded(root).On(opened).supervises(goos, root); err != nil || got {
+				t.Fatalf("on the open directory: supervises = %t, %v", got, err)
+			}
+			// And the other way about: the service's own directory, open,
+			// under a name that has come to lead to another.
+			own, err := state.Hold(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer own.Close()
+			theirs, err := own.Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := serviceOn(filepath.Join(base, "moved", "6net")).loaded(root).On(theirs).supervises(goos, root); err != nil || !got {
+				t.Fatalf("the service's own directory, open, asked under another's name: supervises = %t, %v", got, err)
+			}
+		})
 	}
 }

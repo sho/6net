@@ -63,8 +63,17 @@ func (s Service) Of(d *Departure) Service {
 	return s
 }
 
-// Held is the open directory the service is asked about, when Of gave it
-// one.
+// On is the service asked about a state directory that is held open, as
+// the system knows it (state.Store.Info), for a command that holds one
+// without a departure: `logout`, which asks whether the service is this
+// directory's, waits on the account, and only then removes it.
+func (s Service) On(held os.FileInfo) Service {
+	s.held, s.absent = held, false
+	return s
+}
+
+// Held is the open directory the service is asked about, when Of or On gave
+// it one.
 func (s Service) Held() os.FileInfo { return s.held }
 
 func (s Service) Installed() bool {

@@ -1216,11 +1216,10 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	}
 
 	authStore := &accountscli.AuthStore{Dir: p.StateDir}
-	nodeStore := &state.Store{Dir: p.StateDir}
 
 	creds, err := authStore.Load()
 	if errors.Is(err, accountscli.ErrNotLoggedIn) {
-		if nodeStore.HoldsMachine() {
+		if (&state.Store{Dir: p.StateDir}).HoldsMachine() {
 			return errors.New("no saved account login found, but local device identity exists; nothing was removed (use `6net leave` to revoke a standalone device)")
 		}
 		fmt.Fprintln(out, "Already logged out.")
@@ -1239,11 +1238,22 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// afterwards, any of those would leave a login ended, or a device removed
 	// from the account, with nothing here to show for it. A link earlier in
 	// the path is followed.
-	held, err := state.OpenFit(p.StateDir)
+	//
+	// Everything the command then reads of the device, asks the machine's
+	// service about, and deletes is the directory that was opened, and not
+	// whatever its name leads to at the time (state.Hold), as it is for
+	// `leave`: the identity, who else the device was given to, whether it was
+	// revoked, and whether the service is this directory's.
+	nodeStore, err := state.Hold(p.StateDir)
 	if err != nil {
 		return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 	}
-	defer held.Close()
+	defer nodeStore.Close()
+	held := nodeStore.Directory()
+	opened, err := nodeStore.Info()
+	if err != nil {
+		return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
+	}
 	// The login is deleted from the directory that was checked, by way of it
 	// and not by its name: the account may be a long time answering, and the
 	// name may lead to somebody else's directory, and their login, by then.
@@ -1284,8 +1294,10 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// whatever would stop this command afterwards is found now: a unit that
 	// cannot be read, and a service to remove without being root. The service
 	// is this machine's and may run another identity's directory, in which
-	// case it is nothing to do with this logout and is left as it is.
-	svc := sixnet.Service{Product: p, Output: stderr}
+	// case it is nothing to do with this logout and is left as it is. It is
+	// asked about the directory that is open, by device and inode
+	// (sixnet.Service.On), here and when it is removed.
+	svc := sixnet.Service{Product: p, Output: stderr}.On(opened)
 	supervised := false
 	if hasLocalNode {
 		if supervised, err = deps.serviceSupervises(svc); err != nil {
@@ -1346,8 +1358,10 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		// ended and nothing written down, which is handled above.
 		_ = authStore.SaveIn(held, creds)
 	}
-	// What is done to the device from here on goes by the directory's name. A
-	// name that has come to lead to another directory is not followed there.
+	// What is done to the device from here on is done in the directory that
+	// is open. A name that has come to lead to another directory is not
+	// followed there, and the directory that is open is not emptied under a
+	// name that no longer leads to it.
 	if hasLocalNode && !state.SameDir(held, p.StateDir) {
 		if resp.Removed != "" {
 			return fmt.Errorf("the state directory, %s, was replaced by another while your account was being asked. Your account removed device %s, and nothing was removed on this machine. Run `6net logout` again on the directory that holds the device", p.StateDir, terminal.Text(resp.Removed))
@@ -1417,8 +1431,23 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		fmt.Fprintln(stderr, "The installed service runs on another state directory, and is left as it is.")
 	}
 
+	// The directory that was opened is locked, and emptied through what was
+	// opened. Its name is asked about first: a name that has come to lead to
+	// another directory, while the service was being stopped, is not followed
+	// there, and the directory that is held is not emptied under a name that
+	// no longer leads to it.
 	keptAfterAll := false
-	if err := exclusiveStateDir(p.StateDir, func(store *state.Store) error {
+	if err := func(store *state.Store) error {
+		if err := store.Lock(); err != nil {
+			return err
+		}
+		if err := store.Held(); err != nil {
+			was := ""
+			if stopped {
+				was = " The system service was removed."
+			}
+			return fmt.Errorf("%w, as the system service was being seen to. Your account removed device %s.%s The device's key and the login were kept, in the directory this command opened. Run `6net logout` again on the directory that holds the device", err, terminal.Text(resp.Removed), was)
+		}
 		if cur, loadErr := store.LoadNode(); loadErr == nil && cur.NodeID != resp.Removed {
 			return clearLogin()
 		}
@@ -1436,7 +1465,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 			return err
 		}
 		return clearLogin()
-	}); err != nil {
+	}(nodeStore); err != nil {
 		return finish(err)
 	}
 	if keptAfterAll {
