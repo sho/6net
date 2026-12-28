@@ -1204,11 +1204,13 @@ defmodule Sixnet.Overlay do
        `{:error, :kind_mismatch}`, so an Allow never approves a listener
        nobody asked it for. When the source is the organization's gateway
        and the service is of a kind the gateway is given no path to
-       (`Sixnet.Overlay.Kinds.for_gateway?/1`: `ssh`, `desk`, and a kind this
-       release has no row for), it is `{:error, :not_for_gateway}` and nothing
-       is kept: the gateway reaches a person's `api`, never their `ssh`. From
-       any other source, a live service of a kind with no row is
-       `{:error, :not_allowable}`: nobody reaches it;
+       (`Sixnet.Overlay.Kinds.for_gateway?/1`: `ssh`, `desk`, and a service
+       of a kind this release has no row for unless it carries a `reach` the
+       gateway is in), it is `{:error, :not_for_gateway}` and nothing is
+       kept: the gateway reaches a person's `api`, never their `ssh`. From
+       any other source, a live service nobody reaches
+       (`Sixnet.Overlay.Refusals.reached_by_nobody?/1`) is
+       `{:error, :not_allowable}`;
     2. approved, when the caller manages the organization — otherwise it
        waits for an admin, as every service a member declares does;
     3. the path: `:this_machine` is an `explicit` grant from the source
@@ -1320,7 +1322,8 @@ defmodule Sixnet.Overlay do
   end
 
   # The gateway reaches a person's `api`, never what is theirs alone (`ssh`,
-  # `desk`), nor a kind this release has no row for
+  # `desk`), nor a service of a kind this release has no row for unless it
+  # carries a `reach` the gateway is in
   # (`Sixnet.Overlay.Kinds.for_gateway?/1`). Asked of the service the Allow lands
   # on, not of the kind picked: an approved `ssh` already on the port is used
   # as it is, whatever kind the person chose.
@@ -1333,8 +1336,9 @@ defmodule Sixnet.Overlay do
     end
   end
 
-  # A service of a kind this release has no row for is reached by nobody, so
-  # no Allow opens its port, from whatever machine and with whatever reach.
+  # A service of a kind this release has no row for, carrying no `reach`
+  # somebody is in, is reached by nobody, so no Allow opens its port, from
+  # whatever machine and with whatever reach.
   # The same refusal as a destination no Allow lands on, and nothing is kept.
   defp reached_by_somebody(%NodeService{} = service) do
     if Refusals.reached_by_nobody?(service), do: {:error, :not_allowable}, else: :ok

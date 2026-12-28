@@ -90,18 +90,21 @@ defmodule Sixnet.Overlay.NodeService do
   The services a policy has to be compiled against, as a condition on the
   query's first binding.
 
-  Every approved one, as before. And a declared one whose kind this release has
-  no row for: `Sixnet.Overlay.Policy.Compiler` keeps every rule off its port,
-  a rule whose source is the gateway among them, which it can only do for a
-  row it was handed. A declared service of one of
-  the nine closes nothing, so it is left out as it always was.
+  Every approved one. And a declared one whose kind is not one the table says
+  is for others (`Sixnet.Overlay.Kinds.for_others/0`): the gateway's own two
+  kinds, `vmrunner` and `site_runtime`, and a kind this release has no row
+  for, whatever it carries. `Sixnet.Overlay.Policy.Compiler` asks each
+  whether it is for others and keeps a rule off the port of one that is not,
+  before it is approved as after, which it can only do for a row it was
+  handed. A declared service of a kind in the table that is for others closes
+  nothing, so it is left out.
   """
   @spec read_by_policy() :: Ecto.Query.dynamic_expr()
   def read_by_policy do
     dynamic(
       [service],
       service.status == :approved or
-        (service.status == :declared and service.kind not in ^Kinds.names())
+        (service.status == :declared and service.kind not in ^Kinds.for_others())
     )
   end
 
@@ -109,6 +112,12 @@ defmodule Sixnet.Overlay.NodeService do
     # One of `kinds/0` as an atom, or the word itself when a later release
     # wrote a kind this one has no row for (`Sixnet.Overlay.Kinds`).
     field :kind, Kinds.Type
+    # Who reaches it and what its node may do with it, for a kind that is not
+    # one of `kinds/0`: the words its `declared` event carried. Null for one of
+    # `kinds/0`, which the table answers for. Read through
+    # `Sixnet.Overlay.Kinds.reach/1` and `forwardable?/1`, never directly.
+    field :reach, :string
+    field :carry, :string
     field :port, :integer
     field :destination, :string
     field :status, Ecto.Enum, values: @statuses, default: :declared
@@ -131,6 +140,8 @@ defmodule Sixnet.Overlay.NodeService do
       :node_id,
       :organization_id,
       :kind,
+      :reach,
+      :carry,
       :port,
       :destination,
       :status,

@@ -15,8 +15,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       intersected with the provider organization's `exports` ceiling.
     * Gateway-only service ports (`site_runtime`, `vmrunner`) are subtracted
       from every non-gateway source edge, and so is the port of a service
-      whose kind this release has no row for, approved or only declared
-      (`closed_to_policy?/1`).
+      whose kind this release has no row for; each from the moment the
+      service is declared, approved or not (`closed_to_policy?/1`).
   """
 
   alias Sixnet.Overlay.Kinds
@@ -168,19 +168,20 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
   # Whether a rule is kept off this service's port.
   #
-  # Approved, a service that is not for others: the gateway's own two kinds,
-  # and a kind this release has no row for.
+  # A service that is not for others: the gateway's own two kinds, `vmrunner`
+  # and `site_runtime`; a service of a kind with no row that says it is the
+  # gateway's alone; and one of such a kind that carries no answer this
+  # release knows. Declared or approved, the answer is the same: what is the
+  # gateway's alone does not wait for somebody to approve it, and a runner's
+  # door that its heartbeat has declared is not a port like any other in the
+  # meantime.
   #
-  # Declared and not yet approved, only the kind with no row. Nothing here
-  # knows who it was meant for, so it is closed in every state a service can be
-  # in, and a later release's word is never opened by an earlier one's policy.
-  # One of the nine is as it was: until it is approved its port is a port like
-  # any other, which `Sixnet.Overlay.KindsBehaviourTest` records for `vmrunner`.
+  # A declared service that is for others closes nothing either way: its port
+  # is a port, and a policy opens it as it opens any.
   #
   # Removed, there is no service, and the port is a port again for every kind.
-  defp closed_to_policy?(%{status: :approved} = service), do: not Kinds.for_others?(service)
-  defp closed_to_policy?(%{status: :declared} = service), do: Kinds.reach(service) == :closed
   defp closed_to_policy?(%{status: :removed}), do: false
+  defp closed_to_policy?(service), do: not Kinds.for_others?(service)
 
   # Whether a rule is kept off this service's port when its source is the
   # gateway too.
@@ -188,8 +189,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # A rule that names the gateway as its source is given every port it asks
   # for: that is how the gateway reaches what is the gateway's alone, and the
   # ports `closed_to_policy?/1` keeps from everybody else are not kept from
-  # it. A service whose kind has no row is the exception. It is reached by
-  # nobody, the gateway included, in every state but removed.
+  # it. A service nobody reaches is the exception (`Kinds.reach/1` is
+  # `:closed`: of a kind with no row, carrying no `reach` this release knows).
+  # It is kept from the gateway too, in every state but removed. One that says
+  # who reaches it is as the kind in the table with the same answer is: the
+  # gateway's rule is given its port.
   defp closed_to_the_gateway?(%{status: :removed}), do: false
   defp closed_to_the_gateway?(service), do: Kinds.reach(service) == :closed
 

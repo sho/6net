@@ -198,6 +198,63 @@ defmodule Sixnet.Overlay.KindsTest do
     end
   end
 
+  describe "a service of a word with no row, by the answers it carries" do
+    defp carrying(reach, carry, kind \\ "printer"), do: %{kind: kind, reach: reach, carry: carry}
+
+    test "is reached as its reach says, and by nobody when that is no word known here" do
+      for {word, reach, gateway?, others?} <- [
+            {"open", :open, true, true},
+            {"owner", :owner, false, true},
+            {"gateway", :gateway, true, false},
+            {"closed", :closed, false, false},
+            {"team", :closed, false, false},
+            {"OPEN", :closed, false, false},
+            {"", :closed, false, false},
+            {nil, :closed, false, false},
+            {:open, :closed, false, false},
+            {7, :closed, false, false}
+          ],
+          carry <- ["none", "socket", nil] do
+        service = carrying(word, carry)
+        assert Kinds.reach(service) == reach
+        assert Kinds.for_gateway?(service) == gateway?
+        assert Kinds.for_others?(service) == others?
+      end
+    end
+
+    test "is carried only as a socket that is the gateway's alone" do
+      for reach <- ["open", "owner", "gateway", "team", nil],
+          carry <- ["socket", "none", "pipe", "SOCKET", "", nil, :socket] do
+        assert Kinds.forwardable?(carrying(reach, carry)) ==
+                 (reach == "gateway" and carry == "socket")
+      end
+    end
+
+    test "is nothing a kind in the table reads: the table answers for those" do
+      for kind <- Kinds.names(),
+          reach <- ["open", "owner", "gateway", "team", nil],
+          carry <- ["socket", "none", nil] do
+        service = carrying(reach, carry, kind)
+        assert Kinds.reach(service) == Kinds.reach(kind)
+        assert Kinds.forwardable?(service) == Kinds.forwardable?(kind)
+        assert Kinds.for_gateway?(service) == Kinds.for_gateway?(kind)
+        assert Kinds.for_others?(service) == Kinds.for_others?(kind)
+      end
+    end
+
+    test "a declaration leaves a kind in the table none, and any other the words it says" do
+      said = %{"reach" => "open", "carry" => "socket"}
+
+      for kind <- Kinds.names(), do: assert(Kinds.copied(kind, said) == {nil, nil})
+
+      assert Kinds.copied("printer", said) == {"open", "socket"}
+      assert Kinds.copied("printer", %{}) == {nil, nil}
+      assert Kinds.copied("printer", %{"reach" => "team"}) == {"team", nil}
+      assert Kinds.copied("printer", %{"reach" => 7, "carry" => ["socket"]}) == {nil, nil}
+      assert Kinds.copied("printer", %{"reach" => :open, "carry" => %{}}) == {nil, nil}
+    end
+  end
+
   describe "the column" do
     test "holds a known kind as its atom and any other word as itself" do
       for kind <- @all, word = Atom.to_string(kind) do

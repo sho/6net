@@ -1099,7 +1099,8 @@ heartbeat. Only a tenant's own machine may, in its own network, and not one that
 is a computer's.
 
 1. Find it with `GET /services?kind=vmrunner`. It is `declared` and carries
-   nothing.
+   nothing. From then on no policy opens its port to the network's other
+   machines, approved or not.
 2. Approve it with `PUT /services/:service_id/approval`. The gateway then has a
    path to it and nothing else can: `POST /reach` to it is 409 `gateway_only`.
 3. Before each connection, ask `GET /services/:service_id/lease-request`.
