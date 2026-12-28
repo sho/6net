@@ -797,12 +797,41 @@ daemon inside its own root and for the command, and the two must come to one
 and the same thing, by device and inode; where they come to a directory, the
 mounts under it are compared as the state directory's own are. The same is
 done one level down, for the links in the key directory (`tailscale`,
-wherever that name leads). A link that leads nowhere for both is no refusal.
-One that leads somewhere for one and nowhere for the other is, and so is one
-the daemon cannot follow in its own root (a loop, a directory on the way
-that cannot be searched). The refusal names the link:
+wherever that name leads). A link that leads nowhere for both (its target is
+not there) is no refusal. One that leads somewhere for one and nowhere for
+the other is, and so is one that cannot be followed, for the daemon in its
+own root or for the command: a loop, a path that goes through a file, a
+directory on the way that cannot be searched, a link in `/proc` (below).
 
-    the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) has something else at /var/lib/6net/node.json in it than is found there here: systemd mounted something of the daemon's own over it, or, where it is a link, over what it leads to (a setting such as BindPaths), which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+A link can lead the daemon elsewhere with nothing stale at all. The unit
+`install` writes has `PrivateTmp`, so a link into `/tmp` or `/var/tmp` leads
+the daemon into a `/tmp` of its own; and a link to a directory that has such
+a place under it (`/`, `/var`, `/run`, where systemd mounts things for each
+service) leads to a directory that holds something else for the daemon than
+for everybody. Those are refused as well, and no restart clears them, so the
+refusal for a link does not blame the unit. It says that it is a link, which
+one (quoted, since a link's name is somebody's to choose), and what clears
+it. For a link that leads the two apart:
+
+    the state directory /var/lib/6net has a link in it, "/var/lib/6net/node.json", and it leads the daemon that is running (process 812) to something else than it leads this command. Where a link leads is another place for the daemon wherever the unit gives the daemon a view of its own: PrivateTmp, for a link into /tmp or /var/tmp, and what systemd mounts for a service, for a link to a directory with such a place under it (/, /var, /run). A restart changes none of that. Put the file or the directory itself in the state directory in place of the link, or lead the link to a place the daemon and everybody see alike, or stop the service (`systemctl stop 6net-connector`, as root), and run this again. If the unit was changed and loaded after that daemon was started (a setting such as BindPaths taken out of it) and the service was not restarted, that is the cause instead, and a restart clears it: restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+
+Where the difference is under a directory the link leads to, it names that
+place too (`: what the daemon has at "/var/lib/6net/certs/tmp" is not what
+is found there here`). For a link that cannot be followed:
+
+    the service is running (process 812), and the state directory /var/lib/6net has a link in it, "/var/lib/6net/node.json", that cannot be followed as that process follows it, so whether it leads the daemon where it leads this command cannot be told: open /proc/812/root/srv/ids/file: not a directory. A restart does not change that. Put the file or the directory itself in the state directory in place of the link, or lead the link by a path that can be followed (with no loop in it, through no file, and through nothing in /proc but a process's root), or stop the service (`systemctl stop 6net-connector`, as root), and run this again
+
+A link in `/proc` is one that cannot be followed. The links there (`self`,
+`cwd`, `exe`, the open files under `fd`) are not paths: each leads whoever
+follows it to something of their own, and what a command reads from one is
+the command's. With `node.json -> /proc/self/cwd/node.json` the daemon runs
+the identity in its own working directory, and the link's text, read by a
+command, names the command's process and the command's working directory.
+So a link found in `/proc` is not followed at all, and a state directory
+with such a link in it, or a unit that names its state directory through
+one, is refused while the service runs. Two are followed: `/proc/self/root`,
+which is the daemon's own root, and `root` in a process's directory
+(`/proc/1/root`), of which more below.
 
 The daemon's side of each of these looks is a walk by open directories, one
 part of the path at a time from the daemon's root, and what is compared is
@@ -817,26 +846,33 @@ that was replaced after the daemon opened its files: a daemon takes its
 directory and reads its identity when it starts, and a file or a link put in
 the place of one afterwards is what both find by the name from then on. No
 look at names can see that one. The lock a daemon keeps on its directory
-would, and it is not asked yet (below).
+(below) sees a directory that was put in the place of the daemon's own, and
+not this: the directory is still the one the daemon holds.
 
 A unit that names its state directory through another process's root in
 `/proc` (`/srv/link/6net`, where `/srv/link` leads to `/proc/1/root/srv/a`)
-is refused more than it need be. The link `root` in a process's directory
-there is not a path: the kernel takes whoever follows it to that process's
-file system, past anything mounted for the follower. A daemon so named is on
-the directory everybody sees, whatever was bound over it for the daemon. The
-command follows the link as text, from the daemon's own root, and so comes
-to what was bound there for the daemon: while such a setting is stale it
-refuses, though the daemon is on the directory the command found. Through
-`/proc/self/root`, which is the daemon's own root, the daemon is where the
-command looks, and the refusal is the one it should be. With nothing stale
-either passes, and a restart clears both. That refusal is not needed, and is
-accepted.
+is refused more than it need be, and so is a state directory with a link in
+it that goes through one (`node.json -> /proc/1/root/srv/ids/node.json`).
+The link `root` in a process's directory there is not a path: the kernel
+takes whoever follows it to that process's file system, past anything
+mounted for the follower. A daemon so named is on the directory everybody
+sees, whatever was bound over it for the daemon. The command follows the
+link as text, from the daemon's own root, and so comes to what was bound
+there for the daemon: while such a setting is stale it refuses, though the
+daemon is on the directory the command found, and a link through it to a
+place the unit gives the daemon its own of (`/tmp`, or a directory with such
+a place under it) is refused with nothing stale, as any link there is.
+Through `/proc/self/root`, which is the daemon's own root, the daemon is
+where the command looks, and the refusal is the one it should be. With
+nothing stale and nothing of the daemon's own where it leads, either passes.
+That refusal is not needed, and is accepted.
 
-Where root cannot look at the process that way, where the name cannot be
-followed in the daemon's root (a loop of links, a link that cannot be read),
-or where the daemon's mounts cannot be read, that is not knowing, and a
-refusal that says so and says to restart the service. An ordinary account is never let look at root's
+Where root cannot look at the process that way, where the name the unit
+gives cannot be followed in the daemon's root (a loop of links, a link that
+cannot be read), or where the daemon's mounts cannot be read, that is not
+knowing, and a refusal that says so and says to restart the service. A unit
+that names its directory through a link in `/proc` is told that a restart
+does not change that, and to stop the service or install it on another path. An ordinary account is never let look at root's
 process (`/proc/<pid>/root` is the process owner's and root's to read), so
 for it nothing is compared, and it is not refused for that: only root can
 stop or remove the service, which is the harm in getting this wrong, and
@@ -1093,8 +1129,9 @@ anywhere. It keeps the directory open from that check on, and everything
 after goes by the open directory and not by its name, as it does for `leave`
 (below). The device is read from it, and so is who else the device was given
 to and whether it was revoked. Whether the installed service is this
-directory's is asked of it, by device and inode, when the question is put
-and when the service is removed. What it writes down of the account's answer
+directory's is asked of it, by device and inode and by its lock (below),
+when the question is put and when the service is removed. What it writes
+down of the account's answer
 goes into it, and the key and the login are deleted in it, under its lock.
 The name is looked at twice. Once the account has answered: with a device, a
 name that leads somewhere else by then stops the command, which says what
@@ -1123,13 +1160,32 @@ directory when it starts and keeps it, and the name is followed again when
 the command asks. A directory moved away after the daemon started, with
 another moved or copied under its name, or one bound over on a root mount
 the daemon shares with the rest of the machine, is where the name leads for
-the daemon's root as for everybody's, and is not seen: `leave` then stops a
-daemon that is on another directory than the one it goes on to withdraw, or
-leaves one alone that is on the directory in hand, and says that the
-directory's name leads elsewhere now and that the device is busy. What would
-see it is the lock a daemon keeps on its directory for as long as it runs: an
-open directory whose lock is free while the service has a process is not the
-one that process is on. That is not asked yet. What the withdrawal would
+the daemon's root as for everybody's, and no look at names sees it. The
+lock does. A daemon takes the lock on its state directory before it does
+anything else and keeps it until it ends, so on Linux a service that has a
+process is asked for that as well, by `leave` and by `logout`, when they
+decide whether the service is this directory's and again when they remove
+it: the lock on the open directory is tried, shared, and let go at once.
+Held, the daemon is on the directory in hand. Free, and still free three
+seconds later with the service's process still there (a daemon that systemd
+has only just started takes its lock a moment after), the daemon is on
+another directory than the one in hand. The command then says so, with the
+process and the directory the unit names, exits 1, and stops, removes and
+withdraws nothing. A service with no process is not asked, and is removed
+as its unit says. macOS does not ask.
+
+The other way round, with the directory in hand moved away from under the
+unit's name while its daemon runs on it, the service is left as it is, the
+command says that the directory's name leads elsewhere now, and the
+withdrawal ends busy: the daemon holds the directory.
+
+One arrangement leaves nothing for names or the lock to find. Another
+device's files are bound over the daemon's own inside its directory, the
+service is restarted, and the mounts are taken away. The daemon is then on
+the directory in hand, holds its lock, and runs the other device, which it
+read while the mounts were there. `leave` withdraws the device whose files
+are in the directory and stops that daemon. It takes root to arrange, and
+is accepted. What the withdrawal would
 refuse is looked for in it. The lock is
 taken on it, the identity that is withdrawn is read from it, and what is
 deleted is deleted in it; nothing is written in it, and a handoff to a
@@ -1214,6 +1270,142 @@ written is the last of these when no daemon is running to record the
 revocation: the account has removed the device, nothing here says so, and
 `logout` run again does not finish by itself. It offers the same two ways
 on.
+
+### One program on a state directory
+
+A state directory holds one device, and one program at a time runs it or
+changes it. Each of these takes the directory's lock before its node comes
+up and keeps it until it returns: `6net serve` (`sixnet.Client.Run`),
+`join.Run`, `egress.RunRelay`, `egress.RunProxy`, `6net-gateway`, and
+`embedded.Join` and `embedded.Rejoin`, which keep it until the application
+calls `Close` on the node. Each command that changes
+the identity takes it while it works: `join`, `leave`, `logout`, and `login`
+when it adds the device. Before, the daemon and the commands took it, and a
+relay, a proxy, a gateway or an embedded node started on a directory in use
+brought a second node up on the same key.
+
+An embedded node that ends does not let the directory go by ending. A node
+that was revoked closes itself, and the directory is free after that. One
+that ended for any other reason, its config channel refused for one, tells
+the application (`Options.OnEnded`, `Node.Ended`) and holds the directory
+until the application calls `Close`. So an application that calls `Rejoin`
+from `OnEnded` without closing the node that ended gets `state.ErrBusy`,
+where it used to get a second engine on the same key. The error says that
+the holder is this same program. Call `Close` on the node that ended, then
+`Rejoin`.
+
+Nothing waits for the lock. A directory that is held has one answer
+everywhere: an error that is `state.ErrBusy`
+(`github.com/sho/6net/client/sixnet/state`), for which `exitcodes.Of` gives
+75, `Temporary`.
+
+| Started on a directory that is held | Ends with |
+| --- | --- |
+| `6net serve`, `6net daemon` | Exit 75. It was 1. |
+| `6net leave`, `6net logout`, `6net join --stage`, a first `6net join` | Exit 75. It was 1. |
+| `6net join` and `6net login` adding a device that is on 6net already | The enrollment is left for the daemon that holds the directory. When what holds it takes none, exit 75 after about five seconds ([below](#one-device-more-than-one-organization)). |
+| `6net-gateway` | Exit 75. |
+| `Client.Run`, `Client.Stage`, `Client.Leave`, `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin` | An error for which `errors.Is(err, state.ErrBusy)` holds and `exitcodes.Of(err)` is 75. What to do with it is the caller's. |
+
+75 is none of the codes that mean do not start again (2, 3, 4 and 5), so a
+supervisor with `Restart=on-failure` starts the program again and finds the
+directory free once whatever held it is gone.
+
+`logout` takes the lock before it asks the account, so one that ends busy
+has asked the account nothing and removed nothing, here or there: run it
+again when the directory is free. It used to ask first, and a busy directory
+then left the device removed from the account with its key kept. Two cases
+are apart from that:
+
+- A logout that keeps the device's key, because another organization may
+  hold it, deletes the login and nothing else. It takes no lock and is not
+  busy beside the daemon that runs the device.
+- Where the installed service runs the directory, the service's daemon is
+  what holds the lock, and the service is stopped only after the account
+  has answered. So that logout asks first, removes the service, and then
+  takes the lock. Something else taking the directory in the moment after
+  the service stops still ends it busy with the device removed; it says so,
+  and run again it finishes without asking.
+
+What only reads a directory takes no lock and is refused by none: `6net
+status`, `Client.Status`, `Client.Diagnostics`, and a program that reads the
+daemon's files.
+
+For a program that embeds the client it is the lock alone. The daemon and
+the commands refuse a state directory named by a relative path or through a
+symbolic link, one that is another account's, and one its group may write
+in. `join.Run`, the two `egress` modes, `embedded` and `6net-gateway` refuse
+none of those: they start where they always started, make the directory if
+it is not there, and hold it. The lock is on the directory itself, whatever
+name led to it, so a `6net` command that names the same directory another
+way finds it in use.
+
+The lock is `flock` on the directory. A file system that does not take one,
+or a sandbox that refuses the call, answers `state.ErrNoLocks`, which says
+so and says to keep the state directory on a local file system. It is not
+read as busy. It carries exit code 2, `Usage`: where the state directory is
+kept is the operator's, and it is as wrong on the next start as on this one.
+`6net serve`, the commands and `6net-gateway` end with 2. The unit `6net
+install` writes does not start the daemon again on 2, and a container's
+restart policy should end on it as it does on the gateway's other refusals.
+launchd has no such list, and starts the daemon again after its throttle
+interval, as it does for every refusal. Before, the daemon ended with 1 and
+was started again every two seconds to find the same file system, and a
+gateway, a relay, a proxy or an embedded node took no lock and ran there.
+They do not start there now.
+
+A daemon with an interface takes a second lock before this one, on
+`/var/run/6net-interface.lock`: one for the whole machine and not one for
+each state directory, since the host's routes and its resolver have one
+owner. It answers by the same rule, that a refusal is not started again and
+busy is:
+
+| The interface's lock | The error | Exit | It was |
+| --- | --- | --- | --- |
+| held by another daemon that has the interface | `sixnet.ErrInterfaceBusy` | 75, `Temporary`: started again, and free once that daemon stops | untyped, 1 |
+| on a file system, or under a sandbox, that refuses `flock` | `state.ErrNoLocks` | 2, `Usage`: not started again by the unit | untyped, "another connector owns the system interface", 1 |
+| cannot be opened: a link at its name, `/var/run` not writable | says so | 2, `Usage` | the system's bare error, 1 |
+| anything else the system says | the system's error | 1 | untyped, "another connector owns the system interface", 1 |
+
+`ErrInterfaceBusy` still says "another connector owns the system interface",
+and goes on to name the file and what to do. So where the system refuses
+`flock` for every file, a daemon with an interface now ends with 2 at this
+lock, as it would have at the state directory's.
+
+Another product's service installed on the machine ("another connector owns
+this host, uninstall it before switching products") is exit 2 as well, from
+the daemon and from `6net install`, `6net join` and `cleanup --interface`.
+It was 1.
+
+A program that embeds the client gets the same error from `embedded.Join`,
+`embedded.Rejoin`, `join.Run`, `egress.RunRelay` and `egress.RunProxy`:
+`errors.Is(err, state.ErrNoLocks)` holds and `exitcodes.Of(err)` gives 2.
+It should not try again. It says so to its operator and stops, or ends with
+that code under a supervisor that does not start it again on 2.
+
+Anything else the system answers a lock with is the system's own error, with
+no exit code.
+
+What the lock does not see:
+
+- A lock another program took with `fcntl` (`lockf`, Java's `FileLock`,
+  Python's `fcntl.lockf`). Linux keeps the two kinds apart, so neither stops
+  the other there. macOS sees it.
+- An overlay file system's upper directory and the same directory in the
+  merged view are two directories to the kernel. A program that locks one is
+  not seen by a program that names the other.
+- A directory that is deleted and made again under the same name while a
+  program runs on it. The lock is on the directory that was opened, and the
+  new one is another directory, which nothing holds.
+
+A command that finds the directory held by a daemon leaves its enrollment
+for the daemon ([below](#one-device-more-than-one-organization)). The daemon
+says that it takes them with a second lock, on `.watch.lock` in the state
+directory, which it holds for as long as it holds the directory. The file
+is empty, and stays when the daemon is gone and after `leave`, as
+`.attach.lock` does. Nothing
+else that runs a node takes enrollments this way, and an embedded
+application adds an organization itself, with `(*embedded.Node).Attach`.
 
 ### Userspace mode
 
@@ -1426,6 +1618,28 @@ The one given (https://control.example) is not used.`
   comes from in front of the attach: a credential 6net does not accept (401)
   or a client too old for it (426). Nothing was presented, the command says
   the enrollment was not used, and no claim is left.
+- **A 6net that is busy is asked again.** The control plane answers the
+  attach `503 retry`, with `Retry-After`, when it could not do it in its time
+  (five seconds). It has written nothing then, and the enrollment is unspent.
+  The attach is sent again after the seconds `Retry-After` names (one where
+  it names none, five at most), four times at most, and all of it, every ask
+  and every wait between them, inside 30 seconds: the time a single ask
+  always had. Another ask is sent only while at least ten of those seconds
+  would be left for it, so with answers that take five seconds and ask for
+  five more it is three asks in 25 seconds. If every one is answered `503
+  retry` the command stops and says that 6net was busy each time this machine
+  asked, that nothing was added and the enrollment was not used, and to run
+  the same command again. It exits 75 (try again), and no claim is left on
+  record. Where the daemon presents the enrollment, those 30 seconds and the
+  second it takes to find the file are inside the minute the command waits
+  for it, so a control plane that was busy every time is reported as that,
+  and never as an enrollment that may have been spent. Only that status with
+  that word is asked again: any other answer is the attach's, from the ask it
+  came to. An ask the 30 seconds run out on was sent and not answered, and is
+  reported as any unanswered attach is. A client from before
+  this took the answer as a failure that may have spent the enrollment, did
+  not ask again, and said to run the command again; that worked, the
+  enrollment being unspent.
 - **With the daemon running** the command leaves the enrollment for the daemon
   in a private file in the state directory (`attach.json`, mode `0600`), and
   waits up to a minute for its answer. The file holds the enrollment's id,
@@ -1434,16 +1648,31 @@ The one given (https://control.example) is not used.`
   once and deletes it before using it, and does nothing with one it reads
   after that time, or with one that claims a longer wait than any command has
   (five minutes). A daemon that starts and finds one waiting discards it
-  unused, and a command still waiting is told to try again. If the wait runs
+  unused, and a command still waiting is told to try again. A daemon that is
+  [waiting for a place](#when-a-device-has-no-place-in-any-organization)
+  discards each one as it finds it, within a second: the device has no
+  address on 6net to present an enrollment from. The command says that the
+  machine has no place in any organization, that nothing was added and the
+  enrollment was not used, and exits 2, not 75: the same command answers the
+  same until the device has a place. If the wait runs
   out the command says which of
   two things happened: nothing took the enrollment, so it is unspent, or the
   daemon took it and has not answered, so it may be spent. One command at a
-  time does this on a state directory, and a second is told to wait. A daemon
-  older than this feature never takes the file. Restart the daemon after
-  upgrading. A command that is interrupted takes its file back. One that is
+  time does this on a state directory, and a second is told to wait. A
+  command that is interrupted takes its file back. One that is
   killed outright cannot, and if the daemon has stopped too the file stays,
   private to the account that already holds the device's credential, until the
   next command or the next daemon start removes it unused.
+- **With the directory in use by something that takes no enrollments** the
+  command leaves none. That is an application that runs the device itself,
+  a relay or a proxy, another command part of the way through, or a daemon
+  older than the lock that says a daemon takes them
+  ([above](#one-program-on-a-state-directory)). The command waits about five
+  seconds, in case a daemon is starting or a command is finishing, and then
+  says that the state directory is in use by a program that does not take
+  enrollments, that nothing was added and that the enrollment was not
+  spent, and exits 75. Stop that program, or restart the older daemon after
+  upgrading, and run the command again.
 - **With no daemon running** the command brings the node up in userspace for
   the length of the call.
 - **Run it as the account the state directory belongs to.** On Linux the
@@ -1555,6 +1784,120 @@ a new enrollment, or with `6net login`. That is so however the device joined:
 a device that signed in and was removed from its account has no login left
 for `6net logout` to use, and `leave` needs none.
 
+### When access to an open connection is withdrawn
+
+Withdrawing access stops new connections. It also ends a connection that is
+open already, when the client holds it: one a port forward, a share, the
+SOCKS5 proxy, an egress relay or proxy, a gateway lease's onward connection
+or a program using the library opened or accepted over the overlay.
+
+Each end decides for itself, by the one question a new connection is asked:
+would the node's own rules, as the head last gave them, admit a connection
+from this source address to this destination address and port now? When no
+rule has admitted an open connection for three seconds running, the node
+closes it. Every way of withdrawing access comes to that: a path revoked or
+past its expiry, a share or a service removed, a policy rule taken away, a
+person leaving an organization, an organization closed, a claim that lapsed,
+a device removed.
+
+- **How soon.** Within ten seconds of the control plane recording the
+  withdrawal, at each end that runs this client. On the stack it took between
+  3.6 and 6.1 seconds. A claim's lapse is recorded at its time by a job of
+  the control plane, or within a minute if that job was lost, and on the
+  stack its connections were closed between 5.1 and 6 seconds after the
+  claim's time; a path's expiry is recorded by a job that runs every minute.
+  A device that is removed stops within fifteen seconds, and its own
+  connections end with it. Other changes to a node's rules do not put a
+  close off, however many: with its rules changed every 10 to 300
+  milliseconds, a node closed a connection between 4 and 5.2 seconds after
+  the rule that admitted it went.
+- **What a program sees.** At the end that closes, the read that was waiting
+  and every read and write after it fail with an error that says so:
+  `tsnode: the connection was closed: access to it was withdrawn (from A to B
+  port P)`, which is `sixnet.ErrWithdrawn` (`embedded.ErrWithdrawn`) to
+  `errors.Is`. The far end sees the connection end (EOF, then an error on its
+  next write) while the two nodes are still peers, and closes its own end by
+  the same rule within the same time. The node says one line for each
+  connection it closes.
+- **Through a gateway lease.** Two nodes hold a lease's onward connection:
+  the gateway, which dialled it, and the device, which accepted it. Each
+  closes it by its own rules, and either can be first. The program that asked
+  for the lease is not told why: its connection is to the gateway, and it
+  reads the end of the stream (EOF). The program on the device is told, as
+  above, when its own node closes first. When the gateway does, that program
+  too may read a plain end of stream and nothing more, and the gateway's log
+  says why: `closed the connection from <the gateway's address> to <the
+  device's address> port <port>: access to it was withdrawn`. On the stack,
+  with neither held back, the two closed within the same instant, both said
+  their line, and the device's program read the gateway's close first in nine
+  runs of nine.
+- **What is left alone.** A connection another rule still admits. Another
+  organization's connections on the same device. A claim that is renewed
+  before its time. And anything that is not a withdrawal: while the head or
+  the control plane cannot be reached, a node keeps the rules it was last
+  given and every connection they admit. A connection that goes quiet in such
+  an outage carries on when it is over, and delivers what was written to it
+  meanwhile. A rule that is taken away and put back inside three seconds
+  closes nothing. On a node whose rules are changing all the while, that is
+  three seconds less the time the node takes to read its rules once, which
+  was under 0.2 seconds on a loaded machine: such a node closes on the rules
+  it has just read, and does not wait for them to stand still.
+- **What the dialling end does not close.** A connection a node dialled is
+  held to its rules from the first time they admit it, asked as the dial
+  begins and as it returns: until then the far end's rules let it in, and
+  the node's own map with the rule may not have come (a gateway is asked for
+  a lease the moment a service is approved). Two connections are therefore
+  not closed by the end that dialled them. One is dialled after the dialling
+  node learned of a withdrawal and accepted by a far end that had not yet
+  learned. The other is opened under a grant that was given and withdrawn
+  again before the dialling node had read it; a node reads its rules within
+  about a second of a change. The far end closes each by its own rules when
+  it learns, and an older client at the far end leaves it open, as before.
+  That holds for a gateway's onward connection and for the SOCKS5 proxy,
+  which dial for somebody else: what their node's rules admitted and then
+  stopped admitting is closed as everywhere. A node says one line for a
+  connection it dialled that its rules have not admitted after ten seconds,
+  and leaves it open.
+- **A node's own addresses.** A connection from one of a node's own
+  addresses to another, or to the same one, is left alone. No rule admits
+  it, and none is asked for it: the node carries it itself.
+- **Rules that cannot be read.** A node counts nothing and closes nothing
+  while it cannot read the rules its engine has in force. After five
+  readings that fail running it says so, and says when they can be read
+  again.
+- **Closed is closed.** A connection closed for a withdrawal does not come
+  back when access does, and nothing written to it after it was closed is
+  delivered. A program opens a new one.
+- **An older client at the other end** closes nothing itself. It sees the
+  connection end if the two nodes are still peers, and otherwise hears
+  nothing more, as before.
+- **Interface mode.** A connection another program on the machine holds over
+  the overlay interface is that program's, and this does not close it.
+
+To go back to leaving such connections open, without another build: set
+`OVERLAY_LEAVE_WITHDRAWN_OPEN=1` for `6net serve` (and `6net join`, which
+starts the same daemon), for `6net-gateway`, and for anything that reads the
+`OVERLAY_*` variables (`sixnet/join`, `sixnet/egress`), or set
+`LeaveWithdrawnOpen` on `sixnet.Client`, on `embedded.Options`, or on the
+`Env` given to `join.Run`, `egress.RunRelay` or `egress.RunProxy`. A program
+that reads the variable refuses to start on a value that is neither `1` nor
+`0`. `6net`, `6net-gateway`, `join.Run`, `egress.RunRelay` and
+`egress.RunProxy` each say one line as they start when their node is to
+leave such connections open, the three library ones to their `Log` and
+before the node comes up: `OVERLAY_LEAVE_WITHDRAWN_OPEN is set: a connection
+that is open when access to it is withdrawn is left open`, or the same of
+`Env.LeaveWithdrawnOpen` where they were handed an `Env` and did not read
+the variable. So a relay that inherits the variable says so. A program that
+sets `LeaveWithdrawnOpen` on `sixnet.Client` or on `embedded.Options` itself
+is said nothing by the library.
+
+A node's own channel to its gateway, where it asks for its configuration and
+reports, is never closed by any of this, at the node or at the gateway. That
+channel is the gateway's address and port and nothing else. The HTTP client
+a Lifecycle extension is handed (`Binding.HTTP`) is made for that gateway: a
+request made with it to any other overlay address goes by a connection that
+is held to the node's rules like any other, where before it was not.
+
 ### When a device's sign-in expires
 
 A device that joined with `6net login` stays signed in for a period the
@@ -1572,10 +1915,9 @@ addresses. `6net login` on the device brings it back as it was.
 - The config channel answers `401 claim_expired` from that organization. The
   daemon waits it out, and asks another organization's gateway if the device
   is in one.
-- A daemon started again while the device is in no organization stops with
-  ``this device's sign-in to <organization> has expired … Run `6net login` on
-  it to sign in again``. It exits as for any failure a restart may cure, so
-  a supervisor brings it back once somebody has signed in.
+- A daemon started again while the device is in no organization does not
+  stop. It waits, and says so with the organizations its sign-in has lapsed
+  in (see "When a device has no place in any organization" below).
 - `6net status` lists each organization by name under `sign-in expired`, and
   before that shows `signed in until …` beside each. A service or relay of an
   organization in that list reads `sign-in expired` in place of the state the
@@ -1588,6 +1930,97 @@ addresses. `6net login` on the device brings it back as it was.
 
 A device joined with `6net join`, a server's or a gateway's, has no sign-in
 and none of this applies to it.
+
+### When a device has no place in any organization
+
+A device is given no overlay address while it has no place in any
+organization: its sign-in has lapsed in every one it was in, or its last
+place was ended (a membership ended, access taken away) without the device
+being removed. Nothing on the device is removed, and it is not revoked.
+
+A daemon that is running when that happens keeps running, with no address,
+and `6net status` goes on showing the last snapshot it wrote, with its age: it
+has no address to ask the control plane from. A daemon that is started then
+waits: it does not exit. It logs once what it knows,
+
+    this device has no place in any organization. Its sign-in to <organization>
+    has expired: run `6net login` on it to sign in again. Nothing was removed
+    from it. It is waiting, and connects by itself once it has a place
+
+with the middle sentence only where its last status has a sign-in that has
+lapsed, which is all it can know of why: the head gives it no address and no
+reason. `6net status` says `no place in any organization` and
+`status.json` and `6net status --json` have `"state":"no_place"`, with the
+lapsed sign-ins under `sign_in_expired` and no organization, address, service
+or peer. The daemon writes that again every 30 seconds, so a status older than
+90 seconds is marked stale as a live one is. It takes the word back the moment
+it has a place: `6net status` then says `joined`, and `live` once the first
+config document is in.
+
+`status.json` also keeps, under `had_organizations`, each organization the
+device was in when it last had a place, with the time its sign-in there
+lapses (`sign_in_expires_at`) and no address. The device is still theirs:
+losing a place removes nothing. Two things read it:
+
+- The lapsed sign-ins are worked out again from it each time the daemon
+  writes, every 30 seconds. A sign-in whose time passes while the daemon
+  waits (the device's clock was behind, or the place went for another reason
+  first) is under `sign_in_expired` from the next write, `6net status` then
+  says to run `6net login`, and the daemon logs once
+  ``this device's sign-in to <organization> has expired: run `6net login` on
+  it to sign in again``.
+- `6net leave` counts them. A device that more than one organization holds
+  is removed everywhere only on a person's say-so or with `--yes`, and an
+  organization holds it while its sign-in there has lapsed and while the
+  device has no place. `leave` counts the organizations the device is in,
+  the ones under `sign_in_expired` and the ones under `had_organizations`,
+  each once, and where the device is out of some it says so: `This machine
+  belongs to 2 organizations, and is out of 2 of them for now`. Before this a
+  running daemon's `sign_in_expired` was not counted either.
+
+A client older than this one (`v0.3.3` and before) knows neither the state
+nor the list: its `6net status` shows a waiting daemon's file as `live`, with
+`organizations: none granted`.
+
+While it waits the daemon keeps the engine up, and with it the one poll of the
+head that a running device holds. It looks every 5 seconds at what the engine
+already holds, which sends nothing to the head or the control plane, so a
+waiting device costs them no more than a running one that lost its place. Once
+the device is given a place the head's next answer on that poll carries the
+address, and the daemon goes on from there by itself, within those 5 seconds:
+no restart, and no `6net` command on the device unless it is `6net login` to
+renew a sign-in. A device the head removes while it waits is revoked as
+anywhere else (exit 3). Stopping a waiting daemon is a clean stop (exit 0).
+
+A daemon from before this stopped at such a start with exit 1 and `the netmap
+gave this node no overlay address`, some seconds in. Exit 1 is one the systemd
+unit starts again from, two seconds later, so the unit went round for as long
+as the device had no place, and where nothing supervised the daemon it stayed
+down until somebody started it.
+
+Only a daemon that has its identity waits. Three things do not:
+
+- **A first start.** A device that has an enrollment to spend and no identity
+  yet, under the service or as `6net join` or `6net serve` in the foreground,
+  stops as before when the head gives it no address: exit 1, which the unit
+  starts again from, and exit 4 (`this enrollment expired`) once the
+  enrollment's ten minutes are over, which it does not. Nothing is written to
+  `status.json`. A wait there would let the enrollment run out under a daemon
+  with nothing to show for it.
+- **A command that joins the overlay itself for a moment** still stops with
+  that error.
+- **`6net update`.** A daemon that waits is one that came up and stayed up:
+  it writes its status as often as one with a place does, so an update that
+  restarts it into a wait is kept, and not rolled back because the device has
+  no place.
+
+A waiting daemon holds the state directory as a running one does
+([above](#one-program-on-a-state-directory)): a second daemon or a command
+that needs the directory is answered `state.ErrBusy`, exit 75, and
+`.watch.lock` is held, so a command that would add the device to an
+organization leaves its enrollment for the daemon and is answered within a
+second that the device has no place (exit 2, nothing spent). The command
+holds `.attach.lock` until it has that answer and no longer.
 
 ### When 6net replaces its gateway's root
 
@@ -1661,6 +2094,7 @@ else comes from the environment:
 | `OVERLAY_INGRESS_SECRET` | Shared with the control plane. Required. |
 | `OVERLAY_LEASE_ADDR` | Lease API bind, e.g. `0.0.0.0:8079`. Never an overlay address. Required. |
 | `OVERLAY_PREAUTH_KEY`, `OVERLAY_ENROLLMENT_ID`, `OVERLAY_NONCE` | First boot only. |
+| `OVERLAY_LEAVE_WITHDRAWN_OPEN` | `1` leaves a connection open when access to it is withdrawn, as gateways before this did. Unset or `0` closes it ([below](#when-access-to-an-open-connection-is-withdrawn)). Anything else is refused at boot. |
 
 The image runs as `nobody` (uid/gid 65534). Mount a **named** volume at
 `/var/lib/6net-gateway`, for example
@@ -1671,13 +2105,31 @@ boot the gateway restarts from it, and the three one-shot variables can be
 unset. A bind mount, or a volume created before this image existed, must be
 `chown 65534:65534` first.
 
-Exit code 2 is fatal. It means a variable is missing or malformed, or the
+Exit code 2 is fatal. It means a variable is missing or malformed, the
 control plane refused the boot-time certificate fetch with a 401 because the two
-do not hold the same `OVERLAY_INGRESS_SECRET`. Exit code 3 is fatal too. It
+do not hold the same `OVERLAY_INGRESS_SECRET`, or the volume is on a file
+system that does not take locks
+([one program on a state directory](#one-program-on-a-state-directory)). Exit code 3 is fatal too. It
 includes a gateway that was revoked, which is learned as
 [above](#when-a-device-is-revoked): its volume is kept, and a new enrollment
 needs an empty one. Exit code 75 is retryable. Use a bounded `on-failure`
 restart policy.
+
+The gateway holds its state directory for as long as it runs
+([one program on a state directory](#one-program-on-a-state-directory)). A
+second gateway started on the same volume exits 75 at once and brings no
+node up, so start the new container only once the old one is gone. Under a
+restart policy of `on-failure:10`, a container that is started while
+another holds the volume exits busy ten times and then stays down: start it
+again when the volume is free.
+
+Told to stop, with SIGTERM or SIGINT, the gateway closes every connection
+devices hold to it before it closes its node. A request in flight has a second
+to finish. After that its connection is closed, so the device is told the
+gateway has gone and asks again, and does not wait for its own request to run
+out. The stop takes about a second while a device is connected and two at
+most, and a second signal changes nothing. A stop timeout of ten seconds,
+which is Docker's default, is enough.
 
 ## Embed the client
 
@@ -1701,6 +2153,13 @@ return client.Run(ctx)
 On subsequent starts call Run directly. Context cancellation closes the
 session. Status, Diagnostics, Revoke and Leave use the same state directory.
 
+One program at a time runs a state directory
+([above](#one-program-on-a-state-directory)). Run, `join.Run`, the `egress`
+modes and `embedded.Join` and `Rejoin` end with an error that is
+`state.ErrBusy` when another program holds theirs, before they bring a node
+up. An embedded node holds its directory until it is closed: close one
+before bringing another up on the same directory.
+
 A device that is already joined is given to a second organization with
 `client.Attach(ctx, nodeID, enrollment)`. It keeps its key and its addresses.
 Stage refuses a joined device and Run never spends an enrollment on one, so
@@ -1712,6 +2171,12 @@ holds that node. An embedded node does the same with
 nothing about the enrollment first, so the caller must know what it is: one
 that is a person's puts the node in every organization that person belongs
 to, and in any they join later.
+
+While a device that has its identity has no place in any organization Run
+does not return: it waits for one, and the status is `sixnet.StateNoPlace`
+("When a device has no place in any organization"). A first Run, which has an
+enrollment staged and no identity yet, does not wait: given no address it
+returns the error it always did, and the status stays `enrolled`.
 
 Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
 status is then `sixnet.StateRevoked`. The state directory is kept:

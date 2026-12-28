@@ -40,6 +40,15 @@ const DefaultSustain = 20 * time.Second
 // running is the same process it was when the first was seen. A daemon that
 // was started again in between starts the count again.
 //
+// A daemon whose device has no place in any organization counts as one that
+// stays up. It has joined nothing and applied no document; it writes that it
+// waits (state.StateNoPlace) when it starts and every 30 seconds after, as
+// the other writes its status, and the same rule is put to those writes. It
+// runs want and goes on running it, the update did not take the device's
+// place away, and going back to the binary before would not give it one. A
+// status that says the device was revoked is never counted: the daemon that
+// wrote it has ended, and does not go on.
+//
 // The time between the two is measured twice: by the times the daemon wrote
 // in its status, and by this process's own clock between seeing the first
 // and seeing the second. The first alone would let whoever writes the file,
@@ -63,6 +72,8 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 	)
 	for {
 		last, err := w.Store.LoadStatus()
+		// A waiting daemon's mark is a status like another here; only a
+		// revoked device's is left out.
 		if err == nil && last.Connector == want && last.WrittenAt.After(since) && last.State != state.StateRevoked {
 			seen = true
 			if first.IsZero() || !last.WrittenAt.Before(first.Add(sustain)) {

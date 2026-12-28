@@ -46,7 +46,7 @@ func TestARootIsReplacedUnderTheDaemon(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Interface: true}, attendance, t.Logf, gateway.Dial, reportTicks{})
+		done <- runDaemon(ctx, Options{Interface: true}, attendance, t.Logf, always(gateway.Dial), reportTicks{})
 	}()
 
 	gateway.Walk(t, old, next)
@@ -68,7 +68,7 @@ func TestAFailoverProbeNamesTheRootsItIsVerifiedWith(t *testing.T) {
 	root := rotationtest.NewRoot(t, "root")
 	gateway := rotationtest.NewGateway(t, "[fd06:6e7:0:2::1]:443", nil, root)
 
-	g := &liveGateway{dial: gateway.Dial}
+	g := &liveGateway{dialTo: always(gateway.Dial)}
 	ep, err := g.prepare(config.Gateway{Address: gateway.Address.Addr().String(), Port: 443, CAPEM: root.PEM})
 	if err != nil {
 		t.Fatal(err)

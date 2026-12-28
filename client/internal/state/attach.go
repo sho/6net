@@ -151,6 +151,88 @@ func (s *Store) LockAttach() (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
+// watchLockFile is the lock a program holds for as long as it takes
+// handoffs: the daemon, while its watcher runs.
+const watchLockFile = ".watch.lock"
+
+// LockWatch takes the lock that says a program on this directory takes
+// handoffs, and is kept for as long as it does. The daemon takes it as soon
+// as it has the directory and keeps it until it lets the directory go
+// (sixnet.Client.Run), so that an enrolment left while its node is still
+// coming up is taken when it is up.
+//
+// The directory's own lock says that something is running the device, and
+// not what. A command that finds the directory held leaves an enrolment for
+// the daemon to present, and waits. Left for a program that runs the device
+// and never looks, an application that embeds the client or a relay, it
+// would wait out its whole time and then say a daemon did not answer. So
+// whatever does look says so with this, and a command asks before it leaves
+// anything (Watched).
+//
+// It is taken by a program that holds the directory, so nothing else wants
+// it for more than the moment a command's look lasts, and it waits out that
+// moment.
+func (s *Store) LockWatch() (release func(), err error) {
+	// In the directory that is held, where one is: the file is then in the
+	// directory this program has locked, whatever its name leads to.
+	dir := s.held
+	if dir == nil {
+		opened, err := openOwned(s.Dir)
+		if err != nil {
+			return nil, err
+		}
+		defer opened.Close()
+		dir = opened
+	}
+	fd, err := unix.Openat(int(dir.Fd()), watchLockFile, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, filePerm)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", watchLockFile, err)
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(s.Dir, watchLockFile))
+	for tries := 0; ; tries++ {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if err == unix.EINTR || (err == unix.EWOULDBLOCK && tries < 100) {
+			// A command is looking. Its look is over in a moment.
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		f.Close()
+		return nil, fmt.Errorf("locking %s: %w", watchLockFile, err)
+	}
+}
+
+// Watched reports whether a program that takes handoffs is running on this
+// directory: whether LockWatch is held. It takes nothing and makes nothing.
+// A directory with no such lock file has never had such a program.
+func (s *Store) Watched() (bool, error) {
+	f, err := os.OpenFile(filepath.Join(s.Dir, watchLockFile), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	for {
+		// Shared, so that two commands looking at once do not each take the
+		// other for a daemon.
+		err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+		switch err {
+		case nil:
+			return false, nil
+		case unix.EINTR:
+			continue
+		case unix.EWOULDBLOCK:
+			return true, nil
+		default:
+			return false, fmt.Errorf("looking at %s: %w", watchLockFile, err)
+		}
+	}
+}
+
 // How an attach ended.
 const (
 	// AttachAttached: the control plane gave this device to the enrolment's

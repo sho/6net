@@ -23,7 +23,6 @@ import (
 	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
-	"golang.org/x/sys/unix"
 )
 
 type ProductConfig = product.ProductConfig
@@ -49,6 +48,12 @@ const (
 	StateJoined      StatusState = status.Joined
 	StateLive        StatusState = status.Live
 	StateUnreadable  StatusState = status.Unreadable
+
+	// StateNoPlace is the state of a device that has its identity, whose
+	// daemon is running and has no place in any organization. The daemon
+	// waits for one. A first start, which has no identity yet, does not wait,
+	// and its state stays StateEnrolled.
+	StateNoPlace StatusState = status.NoPlace
 
 	// StateRevoked is the state of a device whose daemon learned that it was
 	// revoked and stopped. Its state directory is left as it was.
@@ -140,6 +145,13 @@ type Client struct {
 	Dir, Hostname string
 	Interface     bool
 	Lifecycle     Lifecycle
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is, which is what the client did before it closed
+	// them. False, the default, closes it within a few seconds of the node
+	// being told. It reaches the connections this process holds over the
+	// overlay; with Interface, another program's connection on the
+	// interface is that program's, and is not closed either way.
+	LeaveWithdrawnOpen bool
 	// EgressPort explicitly opts a userspace server into offering a relay.
 	EgressPort int
 	// Forward carries a single server-declared forwardable service to a local
@@ -286,16 +298,24 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 			return exitcodes.Wrap(exitcodes.Usage, errors.New("system interface requires root"))
 		}
 		// One host route and DNS owner, even across distinct state directories.
-		lock, err := os.OpenFile("/var/run/6net-interface.lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+		release, err := holdInterface(interfaceLockPath)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
-		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			return errors.New("another connector owns the system interface")
-		}
+		defer release()
 	}
 	return c.exclusive(func(store *state.Store) error {
+		// This is the program that takes an enrolment a command leaves in
+		// the directory (attach.Watcher, once the node is up), and it says
+		// so for as long as it holds the directory: a command leaves one
+		// only for a program that does (state.Store.LockWatch). Not being
+		// able to say it stops nothing here. A command then leaves nothing
+		// and says why.
+		if release, err := store.LockWatch(); err == nil {
+			defer release()
+		} else if c.Log != nil {
+			c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
+		}
 		if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 			if e, err := store.LoadEnrollment(); err == nil {
 				// Unattended supervise.Install stages OVERLAY_* enrollments with an
@@ -320,6 +340,7 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 			Socks5:        proxy,
 			ForwardShares: c.ForwardShares,
 		}
+		opts.LeaveWithdrawnOpen = c.LeaveWithdrawnOpen
 		return serve.Run(ctx, opts, deps)
 	})
 }

@@ -41,6 +41,11 @@ defmodule Sixnet.Overlay.NodeClaim do
     field :ended_at, :utc_datetime_usec
     field :expires_at, :utc_datetime_usec
     field :lapsed_at, :utc_datetime_usec
+    # The node's newest stored World and config when the claim was made, for
+    # a claim on a node that was already on the network. See
+    # `Sixnet.Overlay.Nodes.claim/3`.
+    field :stored_world, :integer
+    field :stored_config, :integer
 
     belongs_to :node, Node
     belongs_to :tenant, Tenant
@@ -64,7 +69,9 @@ defmodule Sixnet.Overlay.NodeClaim do
     :claimed_at,
     :ended_at,
     :expires_at,
-    :lapsed_at
+    :lapsed_at,
+    :stored_world,
+    :stored_config
   ]
 
   @doc false

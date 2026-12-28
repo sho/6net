@@ -75,6 +75,23 @@ type Options struct {
 	// a netstack, reachable only from inside this process. See upInterface.
 	Interface bool
 
+	// NoAddress, where it is set, makes a node the head gives no overlay
+	// address wait for one instead of failing with ErrNoAddress. It is called
+	// each time the engine is found running with no address, to say so and to
+	// wait before the next look, and answers false to give up. The engine
+	// stays up between looks, so the wait costs the head the one poll a
+	// running node holds and nothing more: each look is local.
+	//
+	// It is asked in userspace mode only. Interface mode comes up without an
+	// address, and whoever asks it for its addresses does the waiting.
+	NoAddress func(ctx context.Context) bool
+
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is, which is what every release before this one did.
+	// By default the node closes it (standing.go). It is the way back for
+	// whoever embeds the node and cannot replace the binary quickly.
+	LeaveWithdrawnOpen bool
+
 	// Logf is where tsnet's own chatter goes. Nil is silence, which is what a
 	// connector wants unless someone asked for the noise.
 	Logf func(format string, args ...any)
@@ -208,8 +225,23 @@ func forgetNetmap(dir string) error {
 // for it too.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
+	node, err := up(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	// Either way up, and before anybody has the node.
+	node.holdToRules(opts)
+	return node, nil
+}
+
+// interfaceUp is upInterface, where a test can stand in for it: the real one
+// needs root and a TUN.
+var interfaceUp = upInterface
+
+// up is Up, with the node not yet holding its connections to its rules.
+func up(ctx context.Context, opts Options) (*Node, error) {
 	if opts.Interface {
-		return upInterface(ctx, opts)
+		return interfaceUp(ctx, opts)
 	}
 	if err := checkJoin(opts); err != nil {
 		return nil, err
@@ -253,7 +285,17 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 
 	// Up blocks until the node is Running and the netmap has arrived, which is
 	// exactly the point at which its addresses are known.
-	if _, err := srv.Up(ctx); err != nil {
+	_, err := srv.Up(ctx)
+	// A node that waits for an address asks again. The library's Up has
+	// started the engine and left it running, so asking again reads what the
+	// engine holds now and sends the head nothing.
+	for opts.NoAddress != nil && err != nil && err.Error() == upWithNoAddress {
+		if !opts.NoAddress(ctx) {
+			break
+		}
+		_, err = srv.Up(ctx)
+	}
+	if err != nil {
 		srv.Close()
 
 		// The channel is closed before the context is cancelled, so an Up that

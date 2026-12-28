@@ -537,6 +537,15 @@ defmodule SixnetWeb.OverlayRouter do
   defp attached(conn, {:error, reason}) when reason in [:already_claimed, :organization_closed],
     do: json(conn, 409, %{error: reason})
 
+  # The claim waited five seconds for the render lock and did not have it
+  # (`Sixnet.Overlay.Nodes.claim/3`). Nothing was written and the enrolment
+  # is unspent: the same attach is good again.
+  defp attached(conn, {:error, :render_busy}) do
+    conn
+    |> put_resp_header("retry-after", "1")
+    |> json(503, %{error: :retry})
+  end
+
   # The capver the request was ADMITTED under, not the one the body claims.
   # Both are the node speaking, but only one of them was checked against the
   # floor, and recording the other would put a version in the row that this

@@ -76,7 +76,7 @@ func TestAttachIsTheOnlyWayAJoinedDeviceGainsAnOrganization(t *testing.T) {
 		}
 		reached := errors.New("reached the session")
 		err := c.run(t.Context(), serve.Deps{
-			Join: func(_ context.Context, env enroll.Env) (serve.Session, error) {
+			Join: func(_ context.Context, env enroll.Env, _ func(context.Context) bool) (serve.Session, error) {
 				if env.Nonce != "" || env.PreauthKey != "" || env.EnrollmentID != "" {
 					t.Error("a reconnect carried enrollment material")
 				}

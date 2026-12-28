@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/sho/6net/client/internal/attach"
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -187,6 +188,16 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	p.StateDir = filepath.Clean(p.StateDir)
 	svc := sixnet.Service{Product: p, Output: stderr}
 	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares}
+	// The daemon's way back to how it was before it closed connections whose
+	// access was withdrawn, without another build. Read before anything is
+	// done, so that a mistyped value starts nothing.
+	if cmd == "serve" || cmd == "daemon" || cmd == "join" {
+		leave, err := enroll.LeaveWithdrawnOpen(os.LookupEnv)
+		if err != nil {
+			return err
+		}
+		c.LeaveWithdrawnOpen = leave
+	}
 	switch cmd {
 	case "version":
 		fmt.Fprintln(out, version.String())
@@ -307,6 +318,9 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		}
 	}
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
+	if c.LeaveWithdrawnOpen {
+		logger.Printf(enroll.WithdrawnLeftOpen, enroll.VarLeaveWithdrawnOpen)
+	}
 	debug := os.Getenv(p.NetDebugEnv) == "1"
 	c.Log = func(format string, args ...any) {
 		if debug || !strings.HasPrefix(format, "overlay: ") {
@@ -483,20 +497,29 @@ func networkLabel(n attach.Network) string {
 // more is removed only on somebody's say-so: a person at a terminal is asked,
 // and anything else must pass --yes. A script that means to destroy a shared
 // identity says so. A device counts as shared when the record of who it was
-// added to names more than one, when the last config document it was given
-// names more than one organization, or when the record cannot be read or
-// holds a claim that was never confirmed.
+// added to names more than one, when what the daemon last wrote down names
+// more than one organization that holds it, or when the record cannot be read
+// or holds a claim that was never confirmed. An organization holds the device
+// while its sign-in there has lapsed and while the device has no place: both
+// take the device off the network and remove nothing (state.Status.Holders).
 func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, deps accountDeps) error {
 	node, err := store.LoadNode()
 	if err != nil {
 		// Nothing exchanged, or nothing readable: leave says what it always has.
 		return nil
 	}
-	// What the daemon last wrote down of the config document. A device that
-	// has been revoked is nobody's any more, whatever an older snapshot said.
-	organizations := 0
+	// What the daemon last wrote down. A device that has been revoked is
+	// nobody's any more, whatever an older snapshot said.
+	organizations, out := 0, 0
 	if last, statusErr := store.LoadStatus(); statusErr == nil && last.State != state.StateRevoked {
-		organizations = len(last.Organizations)
+		organizations = len(last.Holders())
+		out = organizations - len(last.Organizations)
+	}
+	// "is in" is said only of a device that has its place in every one.
+	among := fmt.Sprintf("This machine is in %d organizations", organizations)
+	if out > 0 {
+		among = fmt.Sprintf("This machine belongs to %d organizations, and is out of %d of them for now "+
+			"(a sign-in that expired, or a place it lost; nothing was removed from any)", organizations, out)
 	}
 	claims, err := store.LoadClaims(node.NodeID)
 	unconfirmed := false
@@ -520,11 +543,11 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 	var what string
 	switch {
 	case errors.Is(err, state.ErrNoClaims):
-		what = fmt.Sprintf("This machine is in %d organizations, and nothing here records who it was added to.", organizations)
+		what = among + ", and nothing here records who it was added to."
 	case err != nil:
 		what = "This machine may belong to more than one organization or account: the record of who it was added to cannot be read."
 	case len(claims) <= 1 && !unconfirmed:
-		what = fmt.Sprintf("This machine is in %d organizations.", organizations)
+		what = among + "."
 	default:
 		holders := make([]string, 0, len(claims))
 		for _, claim := range claims {

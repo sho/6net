@@ -42,6 +42,10 @@ const (
 	VarGatewayCA       = enroll.VarGatewayCA
 	VarExpiresAt       = enroll.VarExpiresAt
 	VarProxyPort       = enroll.VarProxyPort
+	// VarLeaveWithdrawnOpen, set to 1, leaves a connection that is open when
+	// access to it is withdrawn as it is. Every reader here reads it, and
+	// Env.LeaveWithdrawnOpen is the same thing for an Env made another way.
+	VarLeaveWithdrawnOpen = enroll.VarLeaveWithdrawnOpen
 )
 
 func Read() (Env, error)                                      { return enroll.Read() }
@@ -99,6 +103,9 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 	env := opts.Env
+	// What is named if the node is to leave withdrawn connections open: the
+	// option of an Env that was handed in, the variable of one read here.
+	leftOpenBy := enroll.EnvLeaveWithdrawnOpen
 	if env == (Env{}) {
 		lookup := opts.LookupEnv
 		if lookup == nil {
@@ -109,6 +116,7 @@ func Run(ctx context.Context, opts Options) error {
 		if err != nil {
 			return err
 		}
+		leftOpenBy = enroll.VarLeaveWithdrawnOpen
 	}
 	if opts.Forward != (forward.Spec{}) && env.Interface {
 		return exitcodes.Wrap(exitcodes.Usage, errors.New("--forward cannot be used with --interface: a forwarding node stays in userspace"))
@@ -122,6 +130,23 @@ func Run(ctx context.Context, opts Options) error {
 		say = func(string, ...any) {}
 	}
 
+	// The state directory is this node's for as long as the node is up, and
+	// is taken before it comes up: a second program on the same directory is
+	// a second engine on one identity, and a command that changes the
+	// identity must find it in use (state.Occupy). One that is held ends
+	// this with state.ErrBusy and the exit code Temporary.
+	release, err := state.Occupy(env.StateDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	// Said before the node comes up, and once: a program that inherited the
+	// variable would otherwise run with closing off and no trace of it.
+	if env.LeaveWithdrawnOpen {
+		say(enroll.WithdrawnLeftOpen, leftOpenBy)
+	}
+
 	store := &state.Store{Dir: env.StateDir}
 	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
 	if err != nil {
@@ -130,6 +155,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		return err
 	}
+	node.SayClosed(say)
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 

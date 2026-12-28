@@ -7,6 +7,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
   alias Sixnet.Tenants
@@ -261,6 +262,10 @@ defmodule Sixnet.Release do
   that one device. A device has thirty minutes. One that fails is rolled
   back and the rest are still filled.
 
+  A device being given to a second tenant waits for that lock too, five
+  seconds, and its attach is then answered 503 `retry` with nothing written.
+  So run this when no device is being attached.
+
   A device it has not reached is read from its stored revisions meanwhile,
   to the same answer, and the first render that writes for it fills both its
   documents then. That render reads the device's whole stored history under
@@ -313,6 +318,154 @@ defmodule Sixnet.Release do
 
     IO.puts("queued a render of #{queued} active nodes")
   end
+
+  @doc """
+  Says what the stored policies lose now that no policy opens anything at an
+  organization's gateway. Run it with the release that carries the rule,
+  before that release serves:
+
+      bin/sixnet eval 'Sixnet.Release.policy_gateway_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. It compiles each open organization's
+  stored policy twice, as releases before the rule did and as this one does,
+  against the organization as it is rendered, and prints, for each
+  organization with anything to say:
+
+      network <id> (<slug>), tenant <id>, policy revision <n>
+        loses at the gateway: <n> paths (port 443 there stays open: it is the gateway's own listener)
+          $.acls[0].dst[1] "fd06:6e7:0:1::1", which names nothing else
+            fd06:6e7:0:1::2/128 -> fd06:6e7:0:1::1/128 tcp 9999
+        names the gateway as a source, which is unchanged: <n> entries
+          $.acls[1].src[0] "gateway"
+
+  and one last line with the totals. At most five entries and five paths are
+  shown under each heading, with how many more there are.
+
+  An organization that loses a path has a policy that lets its devices reach
+  the platform's gateway on a port of the policy's choosing. From the first
+  render under this release the path is gone at both ends, and
+  `GET …/check` answers that it is refused. Tell the tenant before the deploy.
+  The gateway's own listener is a path the platform grants, and is untouched:
+  a range that is lost with that port inside it is lost but for that port.
+
+  Three lines are not losses. `the gateway's listener here is declared and not
+  approved` is a network no node of which is rendered until it is: what is
+  listed under it is what its first render would have opened, and nobody has
+  it today. `UNREAD` is a stored policy the compiler could not take: the
+  report says nothing of that organization, so read its policy by hand before
+  the deploy, and report it. `FAULT` is a path the rule would open: it only
+  takes away, so do not deploy, and report it.
+  """
+  def policy_gateway_report do
+    report = with_services(fn -> Policies.gateway_report() end)
+    IO.puts(Enum.join(policy_gateway_lines(report), "\n"))
+  end
+
+  @doc false
+  # The report as lines, for `policy_gateway_report/0` and for the test that a
+  # fault is printed: the rule only takes away, so no stored policy makes one.
+  @spec policy_gateway_lines(map()) :: [String.t()]
+  def policy_gateway_lines(%{read: read, organizations: organizations, unread: unread}) do
+    losing = Enum.count(organizations, &(&1.closed != []))
+    paths = organizations |> Enum.map(&length(&1.closed)) |> Enum.sum()
+    sources = Enum.count(organizations, &(&1.sources != []))
+    faults = organizations |> Enum.map(&length(&1.opened)) |> Enum.sum()
+
+    totals =
+      "#{read} policies read: #{losing} lose a path at the gateway (#{paths} paths), " <>
+        "#{sources} name the gateway as a source" <>
+        if(unread != [], do: ", #{length(unread)} UNREAD", else: "") <>
+        if(faults > 0, do: ", #{faults} FAULTS", else: "")
+
+    Enum.flat_map(organizations, &organization_lines/1) ++
+      Enum.map(unread, &unread_line/1) ++ [totals]
+  end
+
+  @shown 5
+
+  defp organization_lines(%{network: network} = report) do
+    [heading(network, report.revision)] ++
+      waiting(report.listener) ++
+      losses(report) ++
+      sources(report.sources) ++
+      Enum.map(report.opened, &("  FAULT: the rule would open " <> edge(&1)))
+  end
+
+  defp heading(network, revision) do
+    "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}, " <>
+      "policy revision #{revision}"
+  end
+
+  defp unread_line(%{network: network, revision: revision, error: error}) do
+    "UNREAD: " <> heading(network, revision) <> ": the compiler could not take it: " <> error
+  end
+
+  defp waiting(%{declared?: true}) do
+    [
+      "  the gateway's listener here is declared and not approved: no node in this network " <>
+        "is rendered until it is, so nobody has these paths today"
+    ]
+  end
+
+  defp waiting(_listener), do: []
+
+  defp losses(%{closed: [], destinations: []}), do: []
+
+  defp losses(%{closed: closed, destinations: destinations, listener: listener}) do
+    by_entry = Enum.flat_map(destinations, & &1.at_gateway)
+
+    ["  loses at the gateway: #{length(closed)} paths" <> kept(listener)] ++
+      shown(
+        destinations,
+        fn entry ->
+          ["    #{entry.path} #{inspect(entry.selector)}, #{beside(entry.others)}"] ++
+            shown(entry.at_gateway, &["      " <> edge(&1)], "      ")
+        end,
+        "    "
+      ) ++
+      shown(
+        closed -- by_entry,
+        &["    " <> edge(&1) <> ", by no entry that names the gateway"],
+        "    "
+      )
+  end
+
+  # The listener's own port is not a policy's to open or close. A range that
+  # is lost with it inside is printed whole, and this says what stays.
+  defp kept(%{port: port}),
+    do: " (port #{port} there stays open: it is the gateway's own listener)"
+
+  defp kept(nil), do: ""
+
+  defp sources([]), do: []
+
+  defp sources(entries) do
+    ["  names the gateway as a source, which is unchanged: #{length(entries)} entries"] ++
+      shown(entries, &["    #{&1.path} #{inspect(&1.selector)}"], "    ")
+  end
+
+  defp shown(items, lines, indent) do
+    more = length(items) - @shown
+
+    Enum.flat_map(Enum.take(items, @shown), lines) ++
+      if(more > 0, do: ["#{indent}and #{more} more"], else: [])
+  end
+
+  defp beside(0), do: "which names nothing else"
+  defp beside(1), do: "which names 1 other node too"
+  defp beside(others), do: "which names #{others} other nodes too"
+
+  defp edge({src, dst, proto, {first, last}}) do
+    ports = if first == last, do: "#{first}", else: "#{first}-#{last}"
+    "#{src} -> #{dst} #{protocol(proto)} #{ports}"
+  end
+
+  defp protocol(nil), do: "any protocol"
+  defp protocol(6), do: "tcp"
+  defp protocol(17), do: "udp"
+  defp protocol(58), do: "icmpv6"
+  defp protocol(number), do: "protocol #{number}"
 
   @doc """
   Queues a render of every active node. Run it after the relay settings

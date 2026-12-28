@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -30,11 +31,12 @@ func Default(log func(format string, args ...any)) Deps {
 	}
 
 	return Deps{
-		Join: func(ctx context.Context, env enroll.Env) (Session, error) {
-			node, addresses, err := enroll.Join(ctx, env, overlay(logf))
+		Join: func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
+			node, addresses, err := enroll.JoinOrWait(ctx, env, overlay(logf), noAddress)
 			if err != nil {
 				return Session{}, err
 			}
+			node.SayClosed(logf)
 			return Session{Node: node, Addresses: addresses, Close: node.Close}, nil
 		},
 
@@ -81,7 +83,15 @@ func overlay(logf func(string, ...any)) func(string, ...any) {
 //
 // It returns when ctx is cancelled or the config channel is refused fatally.
 func attend(ctx context.Context, opts Options, a Attendance, logf func(string, ...any)) error {
-	return runDaemon(ctx, opts, a, logf, enroll.Dialer(a.Session.Node), reportTicks{})
+	return runDaemon(ctx, opts, a, logf, gatewayDial(a.Session.Node), reportTicks{})
+}
+
+// gatewayDial is the dial for a client made for the gateway at an address:
+// that gateway is reached by the node's own channel to the platform, which is
+// not held to the node's rules, and anything else by a connection that is
+// (enroll.Dialer).
+func gatewayDial(node *tsnode.Node) func(netip.AddrPort) dialFunc {
+	return func(gateway netip.AddrPort) dialFunc { return enroll.Dialer(node, gateway) }
 }
 
 type reportTicks struct {
@@ -91,8 +101,8 @@ type reportTicks struct {
 	attach <-chan time.Time
 }
 
-func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string, ...any), dial dialFunc, ticks reportTicks) error {
-	g := &liveGateway{dial: dial}
+func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string, ...any), dialTo func(netip.AddrPort) dialFunc, ticks reportTicks) error {
+	g := &liveGateway{dialTo: dialTo}
 	initial, err := g.prepare(config.Gateway{Address: a.Env.GatewayAddr.Addr().String(), Port: int(a.Env.GatewayAddr.Port()), CAPEM: a.Identity.CAPEM})
 	if err != nil {
 		return exitcodes.Wrap(exitcodes.Usage, err)

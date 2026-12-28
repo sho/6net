@@ -36,26 +36,81 @@ import (
 //
 // The returned Node owns its tsnet server; Close shuts the whole node down.
 func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
-	node, err := tsnode.Up(ctx, tsnode.Options{
-		Product: env.Product, ControlURL: env.HeadURL,
-		AuthKey:   env.PreauthKey,
-		Hostname:  env.Hostname,
-		Dir:       filepath.Join(env.StateDir, state.TSNetDir),
-		Ephemeral: env.Ephemeral,
-		Interface: env.Interface,
-		Logf:      logf,
-	})
+	return JoinOrWait(ctx, env, logf, nil)
+}
+
+// up is tsnode.Up. A test puts an engine of its own here: one that comes up
+// with no address without failing is interface mode's, which needs root.
+var up = tsnode.Up
+
+// JoinOrWait is Join for a node that waits where the head gives it no overlay
+// address, which is a device with no place in any organization, instead of
+// failing with tsnode.ErrNoAddress. Only the daemon does: a command that joins
+// for a moment has nobody to wait for.
+//
+// noAddress is tsnode.Options.NoAddress: it says so, waits, and answers false
+// to give up. A nil one is Join. The wait ends too when the head removes the
+// node, with what Join answers a removed node.
+func JoinOrWait(
+	ctx context.Context, env Env, logf func(string, ...any), noAddress func(context.Context) bool,
+) (*tsnode.Node, []netip.Addr, error) {
+	node, err := up(ctx, options(env, logf, noAddress))
 	if err != nil {
 		return nil, nil, upRefusal(err)
 	}
 
 	addresses, err := node.AdoptAddresses(ctx)
+	if noAddress != nil && errors.Is(err, tsnode.ErrNoAddress) {
+		// Interface mode, which comes up with no address. Userspace mode has
+		// done its waiting in Up.
+		addresses, err = awaitAddresses(ctx, node, noAddress)
+	}
 	if err != nil {
 		node.Close()
 		return nil, nil, err
 	}
 
 	return node, addresses, nil
+}
+
+// awaitAddresses asks a node that is up for its addresses until it has one,
+// noAddress gives up, or the head removes the node.
+func awaitAddresses(
+	ctx context.Context, node *tsnode.Node, noAddress func(context.Context) bool,
+) ([]netip.Addr, error) {
+	ctx, stop := node.UntilRevoked(ctx)
+	defer stop()
+
+	for {
+		if !noAddress(ctx) {
+			if errors.Is(context.Cause(ctx), tsnode.ErrNodeRevoked) {
+				return nil, upRefusal(fmt.Errorf("tsnode: joining: %w", tsnode.ErrNodeRevoked))
+			}
+			return nil, fmt.Errorf("tsnode: %w", tsnode.ErrNoAddress)
+		}
+		addresses, err := node.AdoptAddresses(ctx)
+		if !errors.Is(err, tsnode.ErrNoAddress) {
+			return addresses, err
+		}
+	}
+}
+
+// options is what Join asks of tsnode.Up for env: everything about the node
+// that this start decides, on the path that waits for an address (noAddress)
+// as on the one that does not.
+func options(env Env, logf func(string, ...any), noAddress func(context.Context) bool) tsnode.Options {
+	return tsnode.Options{
+		Product: env.Product, ControlURL: env.HeadURL,
+		AuthKey:   env.PreauthKey,
+		Hostname:  env.Hostname,
+		Dir:       filepath.Join(env.StateDir, state.TSNetDir),
+		Ephemeral: env.Ephemeral,
+		Interface: env.Interface,
+		NoAddress: noAddress,
+		Logf:      logf,
+
+		LeaveWithdrawnOpen: env.LeaveWithdrawnOpen,
+	}
 }
 
 // upRefusal names the exit code for the refusals Up can make that a
@@ -125,16 +180,22 @@ func MarkRevoked(store *state.Store, logf func(string, ...any)) {
 	}
 }
 
-// Dialer is the dial every call to 6net is made through: the destination
-// decides the organization, and the source is pinned to this node's own
-// address in it.
+// Dialer is the dial every call to 6net is made through, for a client made
+// for the gateway at that address: the destination decides the organization,
+// and the source is pinned to this node's own address in it.
 //
 // Primary-source dialling is what this prevents. A node holding grants in two
 // organizations has one primary address, and a connection to the second
 // organization's gateway leaving from the first organization's address is
 // dropped by that gateway's packet filter with no error and an eight-second
 // timeout.
-func Dialer(node *tsnode.Node) func(context.Context, string, string) (net.Conn, error) {
+//
+// The connection to gateway is the node's own channel to the platform, and is
+// not held to the node's rules (tsnode.Node.DialGateway). A connection to any
+// other address is: the client this dial is under is handed to embedding
+// programs (serve.Binding.HTTP), and a request one of them makes with it to a
+// peer is a connection like any other the node opens.
+func Dialer(node *tsnode.Node, gateway netip.AddrPort) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		if network != "tcp" && network != "tcp4" && network != "tcp6" {
 			return nil, fmt.Errorf("enroll: the overlay carries tcp, not %q", network)
@@ -145,6 +206,12 @@ func Dialer(node *tsnode.Node) func(context.Context, string, string) (net.Conn, 
 			return nil, fmt.Errorf("enroll: %q is not an overlay address and port: %w", address, err)
 		}
 
+		// DialGateway and not DialInOrg for the gateway this dial was made
+		// for, and for nothing else: that one connection is never closed for
+		// want of a rule.
+		if dst == gateway {
+			return node.DialGateway(ctx, dst)
+		}
 		return node.DialInOrg(ctx, dst)
 	}
 }

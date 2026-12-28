@@ -13,10 +13,11 @@
 // with the command itself and not with this (scenarios k and l).
 //
 // It holds the state directory for as long as it runs, as the daemon does
-// (sixnet.Client.Run). That lock is how a `6net` command tells that a daemon
-// is running: `6net login` on a device that is on 6net already leaves the
-// enrolment for the daemon to present when the directory is held, and brings
-// the node up a second time itself when it is not.
+// (sixnet.Client.Run), and with it the lock that says a daemon takes
+// enrolments. Those are how a `6net` command tells that a daemon is running:
+// `6net login` on a device that is on 6net already leaves the enrolment for
+// the daemon to present when both are held, and brings the node up a second
+// time itself when the directory is free.
 //
 // It is not part of the client. stack/run compiles it, this file and
 // streams.go, into the client module with `go build -overlay`, so it is built
@@ -120,8 +121,12 @@ func run(ctx context.Context) int {
 	var node atomic.Pointer[tsnode.Node]
 	deps := serve.Default(logf)
 	join := deps.Join
-	deps.Join = func(ctx context.Context, env enroll.Env) (serve.Session, error) {
-		session, err := join(ctx, env)
+	deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (serve.Session, error) {
+		// And one thing the daemon has no flag for: a node told to leave a
+		// connection open when access to it is withdrawn, as a program that
+		// uses the library can tell it.
+		env.LeaveWithdrawnOpen = os.Getenv("STACK_LEAVE_WITHDRAWN_OPEN") == "1"
+		session, err := join(ctx, env, noAddress)
 		if err == nil {
 			node.Store(session.Node)
 		}
@@ -144,6 +149,18 @@ func run(ctx context.Context) int {
 	// `x/..` in it is then the directory beside x for the lock, the identity
 	// and the unit alike (scenario n starts a device by such a path).
 	return fail(state.Exclusive(p.Resolve().StateDir, func(store *state.Store) error {
+		// And it says that it takes an enrolment a command leaves, as the
+		// daemon does for as long as it holds the directory: a command
+		// leaves one only for a program that says so.
+		// A client older than that lock (--client-ref) has none to take,
+		// and its commands ask for none.
+		if watch, ok := any(store).(interface{ LockWatch() (func(), error) }); ok {
+			release, err := watch.LockWatch()
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		return serve.Run(ctx, serve.Options{StateDir: store.Dir, Hostname: hostname, Product: p}, deps)
 	}))
 }
