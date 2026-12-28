@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -117,6 +119,8 @@ func options(t *testing.T, goos string) Options {
 	t.Helper()
 	dir := t.TempDir()
 	return Options{
+		// A machine systemd started: `install` writes a unit on no other.
+		Booted:         func() bool { return true },
 		GOOS:           goos,
 		Root:           filepath.Join(dir, "root"),
 		BinaryPath:     "/usr/local/bin/6net",
@@ -1398,12 +1402,140 @@ func TestUninstallOnLinuxDisablesTheService(t *testing.T) {
 	if err := Uninstall(context.Background(), opts, runner); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	runner.wants(t, "systemctl disable --now 6net-connector")
+	runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
 
 	unit := filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
 	if _, err := os.Stat(unit); !os.IsNotExist(err) {
 		t.Fatalf("the unit survived the uninstall: %v", err)
 	}
+}
+
+// watching is a runner that is told of each command as it is run.
+type watching struct {
+	fakeRunner
+	saw func(argv []string)
+}
+
+func (w *watching) Run(ctx context.Context, name string, args ...string) error {
+	w.saw(append([]string{name}, args...))
+	return w.fakeRunner.Run(ctx, name, args...)
+}
+
+// systemd keeps a unit it has loaded until it reads its units again, and one
+// that had failed for longer: with the file gone and nothing reread, the name
+// still answers as a loaded service. So an uninstall has systemd reread, and
+// does it after the file is gone, which is the only order that drops it.
+func TestUninstallOnLinuxHasSystemdForgetTheUnit(t *testing.T) {
+	install := func(t *testing.T) (Options, string) {
+		t.Helper()
+		opts := options(t, "linux")
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		return opts, filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
+	}
+
+	t.Run("after the unit's file is removed", func(t *testing.T) {
+		opts, unit := install(t)
+		there := map[string]bool{}
+		runner := &watching{saw: func(argv []string) {
+			_, err := os.Stat(unit)
+			there[strings.Join(argv, " ")] = err == nil
+		}}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall: %v", err)
+		}
+		if !there["systemctl disable --now 6net-connector"] {
+			t.Error("the unit was removed before the service was stopped")
+		}
+		if gone, ran := there["systemctl daemon-reload"]; !ran || gone {
+			t.Errorf("systemd was told to reread while the unit was still there (ran %t)", ran)
+		}
+	})
+
+	t.Run("when the file was gone already", func(t *testing.T) {
+		// A run that removed the file and stopped before the reload, or a
+		// client from before it made one.
+		opts, unit := install(t)
+		if err := os.Remove(unit); err != nil {
+			t.Fatal(err)
+		}
+		runner := &fakeRunner{}
+		var out strings.Builder
+		opts.Out = &out
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall: %v", err)
+		}
+		// Nothing is stopped by its name when no file says what it runs.
+		runner.wants(t, "systemctl daemon-reload")
+		if !strings.Contains(out.String(), "no service is installed, so nothing was stopped") {
+			t.Errorf("an uninstall with no unit does not say so:\n%s", out.String())
+		}
+	})
+
+	t.Run("when the stop was refused", func(t *testing.T) {
+		opts, _ := install(t)
+		var out strings.Builder
+		opts.Out = &out
+		runner := &fakeRunner{fail: map[string]error{"systemctl": errors.New("Failed to connect to bus")}}
+		err := Uninstall(context.Background(), opts, runner)
+		var stop *StopError
+		if !errors.As(err, &stop) || len(stop.Failures) != 1 {
+			// The reload that failed is no stop that was refused: what a
+			// caller reads in a StopError is that a daemon may still run.
+			t.Fatalf("Uninstall = %v, want a StopError for the one stop", err)
+		}
+		runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
+		if got := strings.Count(out.String(), "note: "); got != 2 {
+			t.Errorf("%d notes, want one for the stop and one for the reload:\n%s", got, out.String())
+		}
+	})
+
+	t.Run("and a reload that fails by itself is a note", func(t *testing.T) {
+		opts, unit := install(t)
+		var out strings.Builder
+		opts.Out = &out
+		runner := &only{fails: "daemon-reload"}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall = %v, want the reload's failure passed over", err)
+		}
+		if !strings.Contains(out.String(), "note: ") || !strings.Contains(out.String(), "daemon-reload") {
+			t.Errorf("the failed reload was not said:\n%s", out.String())
+		}
+		if _, err := os.Stat(unit); !os.IsNotExist(err) {
+			t.Errorf("the unit survived: %v", err)
+		}
+	})
+
+	t.Run("launchd has nothing to reread", func(t *testing.T) {
+		opts := options(t, "darwin")
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		runner := &fakeRunner{loaded: true}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall: %v", err)
+		}
+		runner.wants(t, "launchctl bootout system/io.6net.connector")
+	})
+}
+
+// only is a runner that fails the commands with one word among theirs.
+type only struct {
+	fakeRunner
+	fails string
+}
+
+func (o *only) Run(ctx context.Context, name string, args ...string) error {
+	if err := o.fakeRunner.Run(ctx, name, args...); err != nil {
+		return err
+	}
+	if slices.Contains(args, o.fails) {
+		return fmt.Errorf("%s %s: exit status 1", name, strings.Join(args, " "))
+	}
+	return nil
 }
 
 // The launchd label is reverse-DNS and the systemd unit name is not; the
@@ -2184,5 +2316,358 @@ func TestCheckPlacementRefusesADirectoryAnotherAccountOwns(t *testing.T) {
 	err := CheckPlacement(filepath.Join(t.TempDir(), "bin", "6net"))
 	if err == nil || !strings.Contains(err.Error(), "refusing to place the binary under") {
 		t.Fatalf("CheckPlacement under the test's directory = %v, want a refusal", err)
+	}
+}
+
+// A path the supervisor's unit cannot hold, or will not start a program from,
+// is refused by install before anything is written or run: the unit is
+// rendered first.
+func TestInstallRefusesAPathTheUnitCannotHold(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos string
+		set        func(*Options)
+		wants      []string
+	}{
+		{"a line break in the state directory", "linux", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "new\nline") }, []string{"the state directory", "line break"}},
+		{"a line break in the log directory", "linux", func(o *Options) { o.LogDir = filepath.Join(filepath.Dir(o.LogDir), "cr\rhere") }, []string{"the log directory", "line break"}},
+		{"a quote in the binary's path", "linux", func(o *Options) { o.BinaryPath = `/opt/"six"/6net` }, []string{"the binary's path", `a double quote (")`}},
+		{"an apostrophe in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/it's/6net" }, []string{"the binary's path", "a single quote (')"}},
+		{"a backslash in the binary's path", "linux", func(o *Options) { o.BinaryPath = `/opt/back\slash/6net` }, []string{"the binary's path", `a backslash (\)`}},
+		{"a dollar sign in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/$x/6net" }, []string{"the binary's path", "a dollar sign ($)"}},
+		{"a tab in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/tab\there/6net" }, []string{"the binary's path", `a control character ('\t')`}},
+		{"a quote in the path the binary is placed at", "linux", func(o *Options) { o.BinaryPath, o.PlaceBinary = "", "/opt/it's/6net" }, []string{"the binary's path", "a single quote (')"}},
+		{"a state directory that is not UTF-8", "linux", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "not\xffutf8") }, []string{"the state directory", "is not UTF-8"}},
+		{"a log directory that is not UTF-8", "linux", func(o *Options) { o.LogDir = filepath.Join(filepath.Dir(o.LogDir), "half\xe3\x83") }, []string{"the log directory", "is not UTF-8"}},
+		{"a binary's path that is not UTF-8", "linux", func(o *Options) { o.BinaryPath = "/opt/not\xffutf8/6net" }, []string{"the binary's path", "is not UTF-8"}},
+		{"a line break in the state directory", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "new\nline") }, []string{"the state directory", `a control character in it ('\n')`}},
+		{"a tab in the state directory", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "tab\there") }, []string{"the state directory", `a control character in it ('\t')`}},
+		{"a state directory that is not UTF-8", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "not\xffutf8") }, []string{"the state directory", "is not UTF-8"}},
+		{"a control character in the binary's path", "darwin", func(o *Options) { o.BinaryPath = "/opt/one\x01/6net" }, []string{"the binary's path", `a control character in it ('\x01')`}},
+		{"a log directory that is not UTF-8", "darwin", func(o *Options) { o.LogDir = filepath.Join(filepath.Dir(o.LogDir), "half\xe3\x83") }, []string{"the log directory", "is not UTF-8"}},
+	} {
+		t.Run(tc.goos+", "+tc.name, func(t *testing.T) {
+			opts := options(t, tc.goos)
+			tc.set(&opts)
+			seedEnrollment(t, opts.SourceStateDir)
+			runner := &fakeRunner{}
+
+			err := Install(context.Background(), opts, runner)
+			if err == nil {
+				t.Fatal("Install = nil, want a refusal")
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not say %q: %v", want, err)
+				}
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("Install refused, and ran %v", runner.calls)
+			}
+			for _, path := range []string{opts.Root, opts.StateDir, opts.LogDir} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("Install refused, and %q is there: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+// Install writes the state directory into the unit by its plain path, however
+// it was handed one: that is the path the daemon keeps its identity by, and
+// the one a unit is read back as.
+func TestInstallWritesTheStateDirectoryByItsPlainPath(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			opts := options(t, goos)
+			plain := opts.StateDir
+			opts.StateDir = filepath.Dir(plain) + "/./x/../" + filepath.Base(plain) + "/"
+			opts.SourceStateDir = filepath.Dir(opts.SourceStateDir) + "//" + filepath.Base(opts.SourceStateDir) + "/."
+			seedEnrollment(t, filepath.Clean(opts.SourceStateDir))
+
+			if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("Install = %v", err)
+			}
+			got, err := UnitStateDir(asLoaded(opts))
+			if err != nil || got != plain {
+				t.Fatalf("the unit names %q, %v: want %q", got, err, plain)
+			}
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(plain), "x")); err == nil {
+				t.Fatal("install made the directory the path went through")
+			}
+			if _, err := os.Stat(filepath.Join(plain, "enrollment.json")); err != nil {
+				t.Fatalf("the enrollment was not handed to %s: %v", plain, err)
+			}
+		})
+	}
+}
+
+// The directory an install takes the enrollment out of is a state directory
+// too, and is a plain path as any other is.
+func TestSourceStateDirIsAPlainPath(t *testing.T) {
+	opts := Options{GOOS: "linux", StateDir: "/var/lib/6net", SourceStateDir: "/home/alice//.config/x/../6net/"}
+	got, err := sourceStateDir(opts.withDefaults())
+	if err != nil || got != "/home/alice/.config/6net" {
+		t.Fatalf("sourceStateDir = %q, %v, want /home/alice/.config/6net", got, err)
+	}
+}
+
+// An install on a state directory in /tmp writes a unit with no private
+// /tmp, says so, and the unit reads back as that directory. One anywhere
+// else keeps its private /tmp and is told nothing.
+func TestInstallOnAStateDirectoryInTmpSaysTheServiceHasNoPrivateTmp(t *testing.T) {
+	inTmp, err := os.MkdirTemp("/tmp", "sixnet-supervise-test-")
+	if err != nil {
+		t.Skipf("no /tmp to make a directory in: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(inTmp) })
+	elsewhere := t.TempDir()
+	if within(elsewhere, "/tmp") || within(elsewhere, "/var/tmp") {
+		// Where the tests' own directories are in /tmp, the root's is too.
+		elsewhere = ""
+	}
+	const says = "the service runs without a private /tmp"
+
+	for _, tc := range []struct {
+		name, goos, dir string
+		told            bool
+	}{
+		{"linux, in /tmp", "linux", filepath.Join(inTmp, "state"), true},
+		{"linux, elsewhere", "linux", elsewhere, false},
+		{"darwin, in /tmp", "darwin", filepath.Join(inTmp, "state-darwin"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.dir == "" {
+				t.Skip("this machine keeps its temporary directories in /tmp")
+			}
+			opts := options(t, tc.goos)
+			opts.StateDir = filepath.Join(tc.dir, "6net")
+			var out bytes.Buffer
+			opts.Out = &out
+			seedEnrollment(t, opts.SourceStateDir)
+
+			if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("Install = %v", err)
+			}
+			if got := strings.Contains(out.String(), says); got != tc.told {
+				t.Fatalf("told %t, want %t:\n%s", got, tc.told, out.String())
+			}
+			if tc.told && !strings.Contains(out.String(), opts.StateDir) {
+				t.Fatalf("the line does not name the state directory:\n%s", out.String())
+			}
+			p, err := platformFor(opts.withDefaults())
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit, err := os.ReadFile(p.unitPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.goos == "linux" && strings.Contains(string(unit), "\nPrivateTmp=") == tc.told {
+				t.Fatalf("PrivateTmp in the unit: %t\n%s", !tc.told, unit)
+			}
+			if got, err := UnitStateDir(asLoaded(opts)); err != nil || got != opts.StateDir {
+				t.Fatalf("the unit reads back as %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// A unit a client before this one wrote for a state directory in /tmp has a
+// private /tmp in it, and its daemon keeps nothing in the directory it
+// names. It is refused, the refusal says to install again, and that puts it
+// right.
+func TestAUnitWithAPrivateTmpOverItsStateDirectoryIsRefusedUntilInstalledAgain(t *testing.T) {
+	inTmp, err := os.MkdirTemp("/tmp", "sixnet-supervise-test-")
+	if err != nil {
+		t.Skipf("no /tmp to make a directory in: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(inTmp) })
+	opts := options(t, "linux")
+	opts.StateDir = filepath.Join(inTmp, "6net")
+	opts.Interface = true
+	seedEnrollment(t, opts.SourceStateDir)
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install = %v", err)
+	}
+	p, err := platformFor(opts.withDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(p.unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := strings.Replace(string(written), "NoNewPrivileges=true\n", "NoNewPrivileges=true\nPrivateTmp=true\n", 1)
+	if older == string(written) {
+		t.Fatalf("the unit has no NoNewPrivileges line to put PrivateTmp after:\n%s", written)
+	}
+	if err := os.WriteFile(p.unitPath, []byte(older), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := UnitStateDir(asLoaded(opts))
+	if err == nil {
+		t.Fatalf("UnitStateDir = %q for a unit whose daemon has a /tmp of its own", got)
+	}
+	for _, want := range []string{"PrivateTmp=yes", opts.StateDir, p.unitPath, "`install` run again, as root, with this state directory writes the unit without PrivateTmp"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	if runs, err := RunsStateDir(asLoaded(opts)); runs || err == nil {
+		t.Fatalf("RunsStateDir = %t, %v", runs, err)
+	}
+
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install again = %v", err)
+	}
+	if got, err := UnitStateDir(asLoaded(opts)); err != nil || got != opts.StateDir {
+		t.Fatalf("after install again the unit reads back as %q, %v", got, err)
+	}
+}
+
+// A unit is rendered knowing where its state directory is found as well as
+// how it is named: a directory reached through a link into /tmp is in /tmp
+// for systemd, whatever its path says.
+func TestAUnitKnowsItsStateDirectoryThroughItsLinks(t *testing.T) {
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(target, "link")
+	if err := os.Mkdir(filepath.Join(target, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", link); err != nil {
+		t.Fatal(err)
+	}
+	opts := options(t, "linux")
+	opts.StateDir = filepath.Join(link, "6net")
+	u, err := opts.withDefaults().unit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(target, "real", "6net"); u.StateDir != opts.StateDir || u.StateDirFound != want {
+		t.Fatalf("the unit is for %q, found at %q: want it found at %q", u.StateDir, u.StateDirFound, want)
+	}
+	// And the renderer goes by where it is found.
+	u.StateDir, u.StateDirFound = "/srv/link/6net", "/var/tmp/real/6net"
+	text, err := RenderSystemd(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text, "PrivateTmp") {
+		t.Fatalf("a state directory found in /var/tmp was given a private one:\n%s", text)
+	}
+
+	opts.StateDir = filepath.Join(target, "real", "6net")
+	if u, err = opts.withDefaults().unit(); err != nil || u.StateDirFound != "" {
+		t.Fatalf("a directory with no link in its path is found at %q, %v", u.StateDirFound, err)
+	}
+}
+
+// And knowing where /tmp and /var/tmp lead, when either is itself a link: a
+// private /var/tmp is mounted where the link leads, so a state directory
+// there would be the daemon's own empty one. `install` writes that unit
+// without PrivateTmp, and says so, as it does for a directory named in /tmp,
+// and the unit it wrote reads back.
+func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
+	const says = "the service runs without a private /tmp"
+	// By names that are in no /tmp on any machine: the suite's own temporary
+	// directories are in /tmp on Linux, where every one of them is a
+	// directory the unit is right to give no private /tmp.
+	const base = "/sixnet-test-nowhere"
+	leads := filepath.Join(base, "realtmp")
+	for name, c := range map[string]struct {
+		dir     string
+		private bool
+	}{
+		"where /var/tmp leads":         {filepath.Join(leads, "6net"), false},
+		"the place it leads to itself": {leads, false},
+		"beside where it leads":        {filepath.Join(base, "realtmp.d", "6net"), true},
+		"above where it leads":         {base, true},
+		"somewhere else":               {filepath.Join(base, "lib", "6net"), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := options(t, "linux")
+			opts.Interface = true
+			opts.StateDir = c.dir
+			asked := map[string]bool{}
+			opts.Found = func(place string) string {
+				asked[place] = true
+				if place == "/var/tmp" {
+					return leads
+				}
+				return place
+			}
+			u, err := opts.withDefaults().unit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !asked["/tmp"] || !asked["/var/tmp"] {
+				t.Fatalf("asked where %v lead, and not about both /tmp and /var/tmp", asked)
+			}
+			unit, err := RenderSystemd(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(unit, "\nPrivateTmp=true\n"); got != c.private {
+				t.Fatalf("PrivateTmp written: %t, want %t\n%s", got, c.private, unit)
+			}
+		})
+	}
+
+	// And `install` itself, on a directory that is there: it asks where
+	// both lead, writes the unit without the setting, says so, and the unit
+	// reads back.
+	t.Run("install says so", func(t *testing.T) {
+		real, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := options(t, "linux")
+		opts.Interface = true
+		opts.StateDir = filepath.Join(real, "realtmp", "6net")
+		asked := map[string]bool{}
+		opts.Found = func(place string) string {
+			asked[place] = true
+			if place == "/var/tmp" {
+				return filepath.Join(real, "realtmp")
+			}
+			return place
+		}
+		var out strings.Builder
+		opts.Out = &out
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("Install = %v", err)
+		}
+		if !asked["/tmp"] || !asked["/var/tmp"] {
+			t.Fatalf("install asked where %v lead, and not about both /tmp and /var/tmp", asked)
+		}
+		p, err := platformFor(opts.withDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		unit, err := os.ReadFile(p.unitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(unit), "PrivateTmp") {
+			t.Fatalf("PrivateTmp written for a directory where /var/tmp leads:\n%s", unit)
+		}
+		if !strings.Contains(out.String(), says) {
+			t.Fatalf("not told that the service has no private /tmp:\n%s", out.String())
+		}
+		if got, err := UnitStateDir(asLoaded(opts)); err != nil || got != opts.StateDir {
+			t.Fatalf("the unit reads back as %q, %v", got, err)
+		}
+	})
+
+	// On a machine where neither is a link the unit knows of none.
+	opts := options(t, "linux")
+	opts.Found = func(place string) string { return place }
+	if u, err := opts.withDefaults().unit(); err != nil || len(u.TmpFound) != 0 {
+		t.Fatalf("TmpFound = %v, %v", u.TmpFound, err)
 	}
 }

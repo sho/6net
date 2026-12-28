@@ -24,9 +24,15 @@ func Default() ProductConfig {
 	}
 }
 
+// Resolve is the configuration as the client uses it: the default when none
+// was given, and the state directory as a plain path, which is the only kind
+// that names one (state.ErrUncleanDir).
 func (p ProductConfig) Resolve() ProductConfig {
 	if p == (ProductConfig{}) {
 		return Default()
+	}
+	if p.StateDir != "" {
+		p.StateDir = filepath.Clean(p.StateDir)
 	}
 	return p
 }
@@ -34,7 +40,7 @@ func (p ProductConfig) Resolve() ProductConfig {
 func (p ProductConfig) UserDir() string {
 	p = p.Resolve()
 	if dir := os.Getenv(p.StateDirEnv); dir != "" {
-		return dir
+		return filepath.Clean(dir)
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {

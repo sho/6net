@@ -3,7 +3,7 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f, k to m and t drive it as
+# The control plane has two tenants here. Scenarios a to f, k to n and t drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`. Scenarios p to s
@@ -28,6 +28,7 @@ title_j="a device that joined with 6net login leaves, and its person's other dev
 title_k="a device with no interface: a program on its machine reaches 6net through its proxy, and nothing else"
 title_l="a device with no interface: a port it shares reaches the program behind it"
 title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
+title_n="a device kept in a second state directory leaves, and the machine's installed service stays"
 title_p="a device on 6net is added to a second tenant's organisation, in either order, and each tenant takes it back alone"
 title_q="a device added to a second organisation while its daemon runs is told of it at once"
 title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
@@ -46,10 +47,17 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # account), and the control plane's own commands (control_eval in stack/run).
 
 # A scenario that fails because the product is wrong is named here with the
-# evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
-# is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix. README.md has
-# each one under "What it found".
+# evidence, in two lines:
+#
+#   known_<letter>_step="words of the step that fails"
+#   known_<letter>="what is wrong, and where it is reported"
+#
+# The first is a part of what that step says when it fails (the line that
+# begins NO), as it stands, with no pattern in it. The scenario is still run.
+# It counts as expected only while it fails at that step. It is a failure of
+# the run when it fails anywhere else, or stops without a step saying why,
+# because that is something else that is wrong; and when it passes, so the
+# lines are removed with the fix. README.md has each one under "What it found".
 
 # ---------------------------------------------------------------------------
 
@@ -64,7 +72,13 @@ seen() {
   printf '   !!  %s\n' "$*"
   printf '%s\n' "$*" >> "$RUN/seen"
 }
-fail() { printf '   NO  %s\n' "$*" >&2; exit 1; }
+# fail WHAT: the step that failed, said and kept, and the scenario ends.
+# run_scenarios reads what was kept to tell an expected failure from another.
+fail() {
+  printf '   NO  %s\n' "$*" >&2
+  printf '%s\n' "$*" > "$RUN/failed"
+  exit 1
+}
 uuid() { (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]'; }
 later() { jq -rn 'now + 3600 | todate'; }
 
@@ -111,7 +125,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme p-acme q-acme r-acme s-acme t-acme u-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -154,12 +168,17 @@ joined() { # DEVICE NETWORK
     [ "$(probe "$1" http://probe/addresses | jq length)" -ge 1 ]
 }
 
+# given NAME: the path the device's daemon is started with. It is the
+# device's directory, unless a scenario wrote another way of naming it in
+# dev/NAME.given.
+given() { cat "$RUN/dev/$1.given" 2> /dev/null || echo "$RUN/dev/$1"; }
+
 launch() { # NAME [VAR=VALUE...]: starts the device's daemon
   local name=$1
   shift
   (
     export TS_DEBUG_USE_DERP_HTTP=1 "$@"
-    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$name" --control "$RUN/dev/$name.sock" \
+    exec "$RUN/bin/stackprobe" --state-dir "$(given "$name")" --control "$RUN/dev/$name.sock" \
       --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name"
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
   echo $! > "$RUN/pids/dev-$name"
@@ -168,7 +187,7 @@ launch() { # NAME [VAR=VALUE...]: starts the device's daemon
 resume() { # NAME: starts the daemon of a device that has joined, on the identity it kept
   (
     export TS_DEBUG_USE_DERP_HTTP=1
-    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$1" --control "$RUN/dev/$1.sock"
+    exec "$RUN/bin/stackprobe" --state-dir "$(given "$1")" --control "$RUN/dev/$1.sock"
   ) >> "$RUN/log/dev-$1.log" 2>&1 &
   echo $! > "$RUN/pids/dev-$1"
 }
@@ -1258,6 +1277,128 @@ scenario_m() {
   ok "with the address it had, the same paths, and the daemon that never stopped"
 }
 
+# leaves_beside DEVICE ROOT [DIR LOG]: what `6net leave` does on a machine
+# whose installed 6net service is the unit under ROOT, a directory of the
+# run's that stands for /. The client reads the unit and decides what to do
+# about the service, and then withdraws the device. The probe uninstalls
+# nothing: where the client decides to, the probe refuses, and nothing is
+# withdrawn. DIR is the device's state directory by another path, and LOG the
+# name of that run's log.
+leaves_beside() {
+  "$RUN/bin/stackprobe" --leave --state-dir "${3:-$RUN/dev/$1}" --service-root "$2" \
+    > "$RUN/log/leave-${4:-$1}.log" 2>&1
+}
+
+scenario_n() {
+  local net kay root unit
+  net=$(net n-acme)
+  kay=$(person n-kay "$net")
+  device n1 "$net" "$kay"
+  stops n1
+  root=$RUN/root-n
+
+  # The service the machine has installed runs this device's own directory.
+  # Leaving has to stop it first, as it always has.
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir "$RUN/dev/n1" ||
+    fail "the unit 6net install writes could not be written"
+  unit=$(find "$root" -type f)
+  [ "$(echo "$unit" | wc -l)" -eq 1 ] && grep -q -- '--state-dir' "$unit" ||
+    fail "no unit was written under $root"
+  if leaves_beside n1 "$root"; then
+    fail "the service runs the device's own directory, and leave did not go to uninstall it"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-n1.log" ||
+    fail "leave stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-n1.log" | cut -c1-260)"
+  [ -e "$RUN/dev/n1/node.json" ] || fail "the uninstall did not happen, and the identity is gone"
+  node_named "$net" n1 > /dev/null || fail "the uninstall did not happen, and the device was revoked"
+  ok "a service installed on the device's own directory: leave goes to uninstall it, and withdraws nothing until it has"
+
+  # The same directory by another path, with a link on the way to it. Read as
+  # another directory, the device would be withdrawn and the service left
+  # behind, running nothing.
+  ln -s dev "$RUN/by-link"
+  if leaves_beside n1 "$root" "$RUN/by-link/n1" n1-by-link; then
+    fail "the device's directory was given by a path with a link in it, and leave took it for another"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-n1-by-link.log" ||
+    fail "leave by a path with a link in it stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-n1-by-link.log" | cut -c1-260)"
+  [ -e "$RUN/dev/n1/node.json" ] || fail "leave stopped at the uninstall, and the identity is gone"
+  node_named "$net" n1 > /dev/null || fail "leave stopped at the uninstall, and the device was revoked"
+  rm "$RUN/by-link"
+  ok "the same directory by a path with a symbolic link in it: it is still the service's, and nothing is withdrawn"
+
+  # A directory that is itself a link is one nothing is written through, so
+  # the device could not be withdrawn from it. That is said before the
+  # service is looked at, and not after it has been removed.
+  ln -s n1 "$RUN/dev/n1-link"
+  if leaves_beside n1-link "$root"; then
+    fail "the state directory was a symbolic link, and the device left through it"
+  fi
+  grep -q 'symbolic link' "$RUN/log/leave-n1-link.log" ||
+    fail "leave of a linked directory stopped, and not because it is one: $(tail -n 1 "$RUN/log/leave-n1-link.log" | cut -c1-260)"
+  grep -q 'would be uninstalled' "$RUN/log/leave-n1-link.log" &&
+    fail "leave of a linked directory went to uninstall the service before it refused"
+  [ -e "$RUN/dev/n1/node.json" ] || fail "a linked directory was refused, and the identity is gone"
+  node_named "$net" n1 > /dev/null || fail "a linked directory was refused, and the device was revoked"
+  rm "$RUN/dev/n1-link"
+  ok "a state directory that is itself a symbolic link: refused before the service is touched, and nothing is withdrawn"
+
+  # A second device, whose daemon is started by a path that is its directory
+  # with `x/..` in it, where x is a link. To the system that path leads
+  # somewhere else: `..` after a link is the directory above where the link
+  # leads. A state directory is not read that way. The path is made plain
+  # where it is taken, so the daemon's identity is in the directory beside
+  # x, and that is the directory a service on that path runs.
+  #
+  # The harness's daemon holds its directory as `6net serve` does, and takes
+  # it by the plain path: started on the path as given, it would be refused
+  # before it joined. There is no step here that shows `leave` refused as
+  # busy while that daemon runs; that is the client's own tests'.
+  local roundabout=$RUN/dev/x/../n2
+  mkdir -p "$RUN/far/sub"
+  ln -s "$RUN/far/sub" "$RUN/dev/x"
+  echo "$roundabout" > "$RUN/dev/n2.given"
+  device n2 "$net" "$kay"
+  [ -e "$RUN/dev/n2/node.json" ] || fail "a daemon started on $roundabout does not keep its identity in $RUN/dev/n2"
+  [ ! -e "$RUN/far/n2" ] || fail "a daemon started on $roundabout made $RUN/far/n2, where the link and .. lead"
+  node_named "$net" n2 > /dev/null || fail "a daemon started on $roundabout did not join as n2"
+  stops n2
+  # The unit install writes for that path names the plain one.
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir "$roundabout" ||
+    fail "the unit 6net install writes could not be written"
+  grep -q -- "$RUN/dev/n2" "$unit" || fail "the unit written for $roundabout does not name $RUN/dev/n2"
+  grep -q -- "$RUN/dev/x" "$unit" && fail "the unit written for $roundabout names the path as it was given"
+  # And it is this device's service, by either way of writing the path.
+  if leaves_beside n2 "$root"; then
+    fail "the service runs the second device's directory, and leave did not go to uninstall it"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-n2.log" ||
+    fail "leave of the second device stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-n2.log" | cut -c1-260)"
+  if leaves_beside n2 "$root" "$roundabout" n2-roundabout; then
+    fail "the service runs the second device's directory, and leave by the path it was started with did not go to uninstall it"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-n2-roundabout.log" ||
+    fail "leave by the path the daemon was started with stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-n2-roundabout.log" | cut -c1-260)"
+  [ -e "$RUN/dev/n2/node.json" ] || fail "leave stopped at the uninstall, and the second device's identity is gone"
+  node_named "$net" n2 > /dev/null || fail "leave stopped at the uninstall, and the second device was revoked"
+  [ ! -e "$RUN/far/n2" ] || fail "leave made $RUN/far/n2, where the link and .. lead"
+  rm "$RUN/dev/x"
+  ok "a daemon started by a path with .. after a link: its identity is in the plain path's directory, and a service on that path is its own"
+
+  # The machine's service runs another directory, as it does on a machine
+  # that is a 6net device itself and also keeps this one.
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir /var/lib/6net ||
+    fail "the unit 6net install writes could not be written"
+  cp "$unit" "$RUN/root-n.before"
+  leaves_beside n1 "$root" || fail "the device could not leave: $(tail -n 1 "$RUN/log/leave-n1.log" | cut -c1-260)"
+  grep -q 'another state directory' "$RUN/log/leave-n1.log" ||
+    fail "leave did not say that it left the installed service alone"
+  [ ! -e "$RUN/dev/n1/node.json" ] || fail "the device left, and its identity is still there"
+  node_named "$net" n1 > /dev/null && fail "the device left, and the control plane still lists it as active"
+  cmp -s "$unit" "$RUN/root-n.before" || fail "the installed service's unit was changed"
+  ok "a service installed on another directory: the device leaves, the control plane lists it no longer, and the service's unit is as it was"
+}
+
 scenario_p() {
   local net ada bob cy a b c a2 c2 slug node1 node3 pid1 pid3 status
   net=$(net p-acme)
@@ -2026,18 +2167,23 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e k l m g h i j p q r s u t"
+ORDER="f a b c d e k l m n g h i j p q r s u t"
 
 run_scenarios() { # "a,c" or nothing for all
-  local wanted=${1:-} id title known code failed=0 lines= prepared=
+  local wanted=${1:-} id title known step said code failed=0 lines= prepared=
   for id in $ORDER; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
     if [ "$id" != f ] && [ -z "$prepared" ]; then
       (prepare_networks "$wanted") || die "the scenarios' organisations could not be made"
       prepared=1
     fi
-    eval "title=\$title_$id known=\${known_$id:-}"
+    eval "title=\$title_$id known=\${known_$id:-} step=\${known_${id}_step:-}"
+    [ -z "$known" ] || [ -n "$step" ] ||
+      die "known_$id has no known_${id}_step: a mark names the step that is expected to fail"
+    [ -z "$step" ] || [ -n "$known" ] ||
+      die "known_${id}_step has no known_$id: a mark says what is wrong, and where it is reported"
     say "$id. $title"
+    rm -f "$RUN/failed"
     # In the background and waited for, so that a signal to this script is
     # acted on at once and not when the scenario ends.
     (
@@ -2049,13 +2195,27 @@ run_scenarios() { # "a,c" or nothing for all
     wait $! || code=$?
     rm -f "$RUN/pids/scenario"
     stop_devices
+    said=
+    [ ! -s "$RUN/failed" ] || said=$(cat "$RUN/failed")
     case "$code:${known:+known}" in
       0:) lines="$lines"$'\n'"PASS  $id  $title" ;;
       0:known)
         failed=1
         lines="$lines"$'\n'"FAIL  $id  $title (it passes now: remove known_$id, which says: $known)"
         ;;
-      *:known) lines="$lines"$'\n'"XFAIL $id  $title (expected: $known)" ;;
+      *:known)
+        case $said in
+          *"$step"*) lines="$lines"$'\n'"XFAIL $id  $title (expected: $known)" ;;
+          '')
+            failed=1
+            lines="$lines"$'\n'"FAIL  $id  $title (it stopped with no step saying why, and known_$id expects: $step)"
+            ;;
+          *)
+            failed=1
+            lines="$lines"$'\n'"FAIL  $id  $title (not the failure known_$id expects, which is at: $step)"
+            ;;
+        esac
+        ;;
       *)
         failed=1
         lines="$lines"$'\n'"FAIL  $id  $title"
