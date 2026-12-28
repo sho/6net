@@ -907,7 +907,7 @@ How a network is doing, under the same path:
 | Call | What it answers |
 |---|---|
 | `GET /map` | The nodes and the connections policy permits |
-| `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not |
+| `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not. In a closed network nothing may: between two of its nodes it is `allowed: false` with `reason` `network_closed`, until the network is reopened |
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only: 404 once it has let the node go |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
