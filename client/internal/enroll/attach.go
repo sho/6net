@@ -174,9 +174,9 @@ var ErrClaimNotRecorded = errors.New("enroll: could not write down the claim bef
 var ErrAttachExpired = errors.New("this enrolment has expired")
 
 // SameInstallation checks that an enrolment is for the 6net this node is on:
-// the same head, the same revocation origin where both name one, and gateway
-// certificates this node holds. Both must name the gateway's certificates and
-// a port. An enrolment that leaves them out is not taken to match.
+// the same head, and gateway certificates this node holds. Both must name the
+// gateway's certificates and a port. An enrolment that leaves them out is not
+// taken to match.
 //
 // The certificates are compared as the sets of certificates the two PEM texts
 // hold, not as text, and every one the enrolment names must be one the node
@@ -184,11 +184,16 @@ var ErrAttachExpired = errors.New("this enrolment has expired")
 // root. The gateway's address and port are not compared. They are the
 // gateway's in the enrolment's own network, which is by design not one this
 // node has yet.
+//
+// The origin is not compared either, and e.Origin is not read. It is no part
+// of an enrolment: it is what the person who brought the enrolment typed
+// beside it, and it is where a tenant's people sign in, so two tenants of one
+// 6net have two. A device that joined with `6net login` holds the accounts
+// service's, and an organization of another tenant hands its enrolment over
+// with its own. Adding a node that has its identity stores no origin and
+// sends nothing to one: the node keeps the one it has.
 func SameInstallation(node state.Node, e state.Enrollment) error {
 	if canonical(node.HeadURL) == "" || canonical(node.HeadURL) != canonical(e.HeadURL) {
-		return ErrOtherInstallation
-	}
-	if node.Origin != "" && e.Origin != "" && canonical(node.Origin) != canonical(e.Origin) {
 		return ErrOtherInstallation
 	}
 	ours, theirs := certificates(node.CAPEM), certificates(e.GatewayCA)

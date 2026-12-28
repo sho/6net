@@ -881,6 +881,7 @@ defmodule SixnetAccounts.Control.Events do
           do: node_id
 
     Repo.delete_all(from(a in DeviceAddress, where: a.node_id in ^moved))
+    :ok = Tokens.revoke_ended(Map.keys(owners))
 
     rows =
       for node <- nodes do
@@ -897,6 +898,7 @@ defmodule SixnetAccounts.Control.Events do
           sign_in_expires_at: node.expires_at || DeviceExpiry.lapses_at(now),
           sign_in_expiry_send: if(node.expires_at, do: nil, else: :set),
           removal_refused_at: nil,
+          sign_in_shorten_refused_at: nil,
           inserted_at: now,
           updated_at: now
         }
@@ -916,6 +918,7 @@ defmodule SixnetAccounts.Control.Events do
              :sign_in_expires_at,
              :sign_in_expiry_send,
              :removal_refused_at,
+             :sign_in_shorten_refused_at,
              :updated_at
            ]},
         conflict_target: :node_id,

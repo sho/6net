@@ -44,16 +44,27 @@ defmodule Sixnet.Overlay.TenantRevisions do
       history, as it would with no table. The answer is the one complete rows
       would give.
     * The next write to the device finds the mark is not at the revision
-      before its own, and `fill/3` writes the document's rows again from the
-      whole stored history, the new revision included, before the mark is
-      moved. `fill_all/0` does that for every such device at once, for an
-      operator to run when the tables are new.
+      before its own, and `fill/5` writes the rows of both its documents
+      again from the whole stored history, the new revision included, and
+      moves both marks. Both, whichever the write stored: a write of a World
+      alone would otherwise leave the config read from its whole history
+      until a config was next stored. `fill_all/0` does that for every such
+      device, each in a transaction of its own, for an operator to run when
+      the tables are new.
 
   Filling reads every stored revision of the document, inside the render
   transaction and so under the installation's one render lock. It happens
   once for a device. The rows a fill writes are the rows appending would have
   written, since both ask `Sixnet.Overlay.TenantView` the same question of
   the same documents.
+
+  A write does not fill a document with more stored revisions than
+  `fill_limit/0`. A query in a render has fifteen seconds, and a write that
+  ran past it would fail the render, for that device at every try. Such a
+  document keeps its mark behind and is read from its whole history, and each
+  write that finds it so logs a warning that names `fill_all/0`'s release
+  command, which fills a history of any length with thirty minutes for each
+  query.
 
   That holds because a tenant's cut of a stored document does not change
   with time. It is cut by the tenant's networks and by which tenant enrolled
@@ -76,8 +87,8 @@ defmodule Sixnet.Overlay.TenantRevisions do
   by a row: the document itself, which is cut from the stored revision when
   it is read; an append, which compares the new revision with the stored
   revision of the tenant's newest row; and a fill, which reads them all.
-  `Sixnet.Overlay.Render.Store.prune_revisions/2` says what that asks of
-  retention.
+  So `Sixnet.Overlay.Render.Store.prune_revisions/2` prunes nothing of a
+  node more than one tenant has ever claimed.
   """
 
   import Ecto.Query
@@ -90,6 +101,8 @@ defmodule Sixnet.Overlay.TenantRevisions do
   alias Sixnet.Overlay.TenantView
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Repo
+
+  require Logger
 
   @type document :: :world | :config
 
@@ -109,6 +122,17 @@ defmodule Sixnet.Overlay.TenantRevisions do
   # Rows in one insert. Each has six values, and a statement takes 65,535.
   @chunk 5_000
 
+  # The longest history a write fills. Measured on a laptop with documents of
+  # 1.3 and 1.9 kB: a write that fills took about 0.8 s at 5,000 stored
+  # revisions of each document and 6.5 s at 25,000, against the fifteen
+  # seconds a query gets. At this length a machine several times slower still
+  # finishes.
+  @fill_limit 5_000
+
+  # What the release command gives one device. It is no render, and waits for
+  # no caller.
+  @release_fill_ms :timer.minutes(30)
+
   ## Writing
 
   @doc """
@@ -125,13 +149,46 @@ defmodule Sixnet.Overlay.TenantRevisions do
         :ok
 
       tenants ->
-        if through(repo, node_id, document) == revision - 1,
-          do: append(repo, document, written, tenants),
-          else: fill(repo, node_id, document, tenants)
-
-        mark(repo, node_id, document, revision)
+        if through(repo, node_id, document) == revision - 1 do
+          append(repo, document, written, tenants)
+          mark(repo, node_id, document, revision)
+        else
+          catch_up(repo, node_id, tenants)
+        end
     end
   end
+
+  # The device has stored revisions nobody numbered. Both its documents are
+  # filled, and not only the one being written: a write of a World alone
+  # would leave the config behind, and the device read from its whole history
+  # until a config was next written.
+  #
+  # A document with more stored revisions than `@fill_limit` is left as it
+  # is, with its mark behind. Filling reads them all, in the render
+  # transaction and under the lock every render takes, and a query here gets
+  # fifteen seconds. It is read from its whole history, to the same answers,
+  # until an operator fills it.
+  defp catch_up(repo, node_id, tenants) do
+    for document <- @documents,
+        newest = newest_stored(repo, document, node_id),
+        through(repo, node_id, document) != newest do
+      if stored_count(repo, document, node_id) > @fill_limit do
+        Logger.warning(
+          "tenant revisions not filled in a render: the #{document} of node #{node_id} has " <>
+            "more than #{@fill_limit} stored revisions. It is read from all of them until " <>
+            "`Sixnet.Release.fill_tenant_revisions/0` is run."
+        )
+      else
+        fill(repo, node_id, document, tenants)
+        mark(repo, node_id, document, newest)
+      end
+    end
+
+    :ok
+  end
+
+  defp stored_count(repo, document, node_id),
+    do: repo.aggregate(from(row in schema(document), where: row.node_id == ^node_id), :count)
 
   # The tenants to number for: those that have ever claimed the node, where
   # more than one owner has. A claim with no tenant is an owner too, which is
@@ -187,15 +244,19 @@ defmodule Sixnet.Overlay.TenantRevisions do
   for these tenants, and returns how many. What was there is replaced.
 
   Inside a transaction that holds the render lock, like `record/3`, which
-  calls it. It moves no mark: its caller does.
+  calls it. It moves no mark: its caller does. `opts` go to each of its
+  queries, which is how the release command gives one longer than a render
+  has.
   """
-  @spec fill(Ecto.Repo.t(), Ecto.UUID.t(), document(), [Ecto.UUID.t()]) :: non_neg_integer()
-  def fill(repo, node_id, document, tenants) do
+  @spec fill(Ecto.Repo.t(), Ecto.UUID.t(), document(), [Ecto.UUID.t()], keyword()) ::
+          non_neg_integer()
+  def fill(repo, node_id, document, tenants, opts \\ []) do
     repo.delete_all(
-      from(row in TenantRevision, where: row.node_id == ^node_id and row.document == ^document)
+      from(row in TenantRevision, where: row.node_id == ^node_id and row.document == ^document),
+      opts
     )
 
-    history = repo |> history(document, [node_id]) |> Map.get(node_id, [])
+    history = repo |> history(document, [node_id], opts) |> Map.get(node_id, [])
 
     rows =
       for {tenant_id, cut} <- cuts(node_id, tenants),
@@ -203,7 +264,7 @@ defmodule Sixnet.Overlay.TenantRevisions do
         row(node_id, tenant_id, document, number, revision)
       end
 
-    rows |> Enum.chunk_every(@chunk) |> Enum.each(&repo.insert_all(TenantRevision, &1))
+    rows |> Enum.chunk_every(@chunk) |> Enum.each(&repo.insert_all(TenantRevision, &1, opts))
     length(rows)
   end
 
@@ -257,47 +318,63 @@ defmodule Sixnet.Overlay.TenantRevisions do
     )
   end
 
+  @doc "The most stored revisions of a document that a write fills. See the moduledoc."
+  @spec fill_limit() :: pos_integer()
+  def fill_limit, do: @fill_limit
+
   @doc """
   Fills every device that more than one tenant has claimed and whose rows are
-  not complete, and says how many devices there are, how many were filled and
-  how many rows that wrote. A device that is complete is left as it is, so a
-  second run fills none.
+  not complete, and says how many devices there are, how many were filled,
+  how many rows that wrote, and which devices could not be filled, each with
+  why. A device that is complete is left as it is, so a second run fills
+  none.
 
   Each device in a transaction of its own, under the render lock, so a render
-  of it waits and none is half numbered.
+  of it waits and none is half numbered. A history of any length is filled:
+  a device has thirty minutes, where a write gives up past `fill_limit/0`.
+  Every render in the installation waits that long, so a device with a very
+  long history is one to fill when little else is happening. A device that
+  fails is rolled back and reported, and the rest are still filled.
   """
   @spec fill_all() :: %{
           devices: non_neg_integer(),
           filled: non_neg_integer(),
-          rows: non_neg_integer()
+          rows: non_neg_integer(),
+          failed: [{Ecto.UUID.t(), String.t()}]
         }
   def fill_all do
     shared = NodeClaims.shared()
-
-    filled =
-      Enum.map(shared, fn node_id ->
-        {:ok, rows} =
-          Repo.transact(fn ->
-            Store.lock!(Repo)
-            tenants = tenants(node_id)
-            complete = complete(Repo, [node_id], @documents)
-
-            {:ok,
-             for document <- @documents, not MapSet.member?(complete, {node_id, document}) do
-               rows = fill(Repo, node_id, document, tenants)
-               mark(Repo, node_id, document, newest_stored(Repo, document, node_id))
-               rows
-             end}
-          end)
-
-        rows
-      end)
+    filled = Enum.map(shared, &{&1, fill_one(&1)})
 
     %{
       devices: length(shared),
-      filled: Enum.count(filled, &(&1 != [])),
-      rows: filled |> List.flatten() |> Enum.sum()
+      filled: Enum.count(filled, &match?({_node_id, {:ok, [_ | _]}}, &1)),
+      rows: Enum.sum(for {_node_id, {:ok, rows}} <- filled, count <- rows, do: count),
+      failed: for({node_id, {:error, why}} <- filled, do: {node_id, why})
     }
+  end
+
+  defp fill_one(node_id) do
+    Repo.transact(
+      fn ->
+        Store.lock!(Repo)
+        tenants = tenants(node_id)
+        complete = complete(Repo, [node_id], @documents)
+
+        {:ok,
+         for document <- @documents, not MapSet.member?(complete, {node_id, document}) do
+           rows = fill(Repo, node_id, document, tenants, timeout: @release_fill_ms)
+           mark(Repo, node_id, document, newest_stored(Repo, document, node_id))
+           rows
+         end}
+      end,
+      timeout: @release_fill_ms
+    )
+  rescue
+    # The database's own words, which name no document. Any other error by
+    # its name alone: its message may quote what it could not read.
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, Exception.message(error)}
+    error -> {:error, inspect(error.__struct__)}
   end
 
   defp newest_stored(repo, document, node_id) do
@@ -416,14 +493,15 @@ defmodule Sixnet.Overlay.TenantRevisions do
   first: what a device whose rows are not complete is counted from. It has no
   end, which is why it is not how a complete one is read.
   """
-  @spec history(Ecto.Repo.t(), document(), [Ecto.UUID.t()]) :: %{Ecto.UUID.t() => [stored()]}
-  def history(repo \\ Repo, document, node_ids) do
+  @spec history(Ecto.Repo.t(), document(), [Ecto.UUID.t()], keyword()) ::
+          %{Ecto.UUID.t() => [stored()]}
+  def history(repo \\ Repo, document, node_ids, opts \\ []) do
     from(row in schema(document),
       where: row.node_id in ^node_ids,
       order_by: [row.node_id, row.revision],
       select: {row.node_id, map(row, [:revision, :renderer_version, :rendered, :at])}
     )
-    |> repo.all()
+    |> repo.all(opts)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
   end
 

@@ -20,7 +20,7 @@ p to s (`--accounts`).
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
-[wrong](#what-it-found) (none is now). It exits 0 only if nothing failed, and
+[wrong](#what-it-found) (scenario q is, now). It exits 0 only if nothing failed, and
 an `XFAIL` scenario that passes is a failure: its mark is removed with the
 fix.
 
@@ -55,11 +55,11 @@ The control plane has two tenants, each made with
   with `6net login`. Scenario s uses it once, [to move a sign-in's
   time](#a-sign-in-that-runs-out).
 
-Scenarios p to s are about a device that both tenants hold: one that joined
+Scenarios p to s and u are about a device that both tenants hold: one that joined
 through either and was then added by the other.
 
 The accounts service and the mail server are built and started only when a
-scenario that signs a person in is to run: g to j and p to s.
+scenario that signs a person in is to run: g to j, p to s and u.
 
 ## Signing in
 
@@ -105,9 +105,10 @@ to another, and on the control plane's own view only where that is the point.
 | m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
 | p | One device, two tenants, in either order. A device an organisation enrolled is added to a person's account with `6net login`, and a device that logged in is added with an organisation's enrolment and `6net join`, each while its daemon runs. Without `--yes` and with nobody to ask, neither is added: the login just approved is ended, and the enrolment is left unused and is the one that then adds the device. Added, each is the same node and the same daemon, keeps its address and gains one, and reaches a peer in each organisation from its address there; two peers that share no organisation reach nothing. `6net leave` on such a device, with nobody to ask and no `--yes`, refuses, says what the device was added to and removes nothing (in CI only: see below). Then each tenant takes back what it gave: the organisation releases the first device and the person removes the second on their home page. Each stays in the other's organisation on the address it had, its daemon never stops, and `6net status` says `live` |
 | q | **Expected to fail.** A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute. See "What it found" |
-| r | **Expected to fail.** A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives. See "What it found" |
+| r | A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives, which is the control plane's and not the accounts service's that the device holds. It is not refused: the command says that the machine keeps the origin it has and that the one given is not used, and adds the device. It is the same node and the same daemon, holds the origin it held, keeps its address and gains one, and reaches a peer in the organisation from its address there |
 | s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
 | t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. The control plane is restarted too, as a deploy of it during a replacement would: it comes back with the same two roots, still counts both devices as holding the staged one, and gives each device a configuration made after it. Every certificate from there on is signed by a control plane that read the new root's key back from its database. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs last |
+| u | One device, two tenants, and each tenant's claim on it lapses and is renewed in turn. A device the scripted tenant enrolled is added to a person's account, so the scripted tenant's claim is the older and the device's gateway is its. That claim lapses: the device is out of the scripted tenant's organisation, and its traffic in the person's goes on. The accounts tenant is asked what it is shown of the device (`GET /networks/N/nodes/ID/world`: its configuration and rules, with their revisions and times) before the lapse, during it and after the renewal, and the three answers must be the same to the byte. Then the other way round: the accounts tenant's claim lapses and is renewed, the device's traffic in the scripted tenant's organisation goes on, and the scripted tenant's three readings must be the same. The device's daemon runs throughout and ends holding both addresses. |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -162,6 +163,16 @@ ten without.
   The probe calls what `6net leave` calls after that step. The command itself
   runs once, in CI, where it must refuse before that step (scenario p).
   `6net logout` is not run at all.
+- **Only one of the two ways a device is added to a second organisation.**
+  `6net login` and `6net join` on a device that is on 6net hand the enrolment
+  to the device's running daemon, or, with no daemon running, bring the node
+  up themselves for the length of the call. The probe's daemon takes no lock
+  on its state directory, as `6net serve` does, so the command finds no
+  daemon and takes the second way while the probe's daemon runs beside it
+  (`6net join` says so, "No 6net daemon is running here"; `6net login` takes
+  the same way and does not say it). Scenarios p, q, r and s add their
+  devices that way and no other. The handoff to a daemon is the client's own
+  tests' (`client/internal/attach`).
 - **Not all of a root's replacement.** Scenario t forces `ca_activate` past
   the fifteen minutes a planned replacement waits, since no run can wait
   them. The control plane is restarted once, between the stage and the
@@ -213,7 +224,7 @@ the machine's installed service.
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
     stack/run --no-accounts         # a to f, m and t: no accounts service is built or started
-    stack/run --accounts            # g to j and p to s: the scenarios that sign a person in
+    stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
 `--client-ref` is for a change to the client or its engine: a branch that
@@ -305,16 +316,3 @@ after the gateway is back. And when a sign-in lapses in the organisation
 whose gateway carries a device's poll, the poll is left on an address the
 device no longer holds: scenario s prints how long the device then waited for
 its configuration, and that has been 29 to 101 seconds.
-
-**`6net join` refuses an organisation's enrolment on a device that logged in,
-when given the organisation's origin (scenario r).** A device that joined
-with `6net login` holds the accounts service's origin. An organisation of
-another tenant gives its enrolment with its own origin, as for a new device.
-`6net join --origin` with that origin answers "this enrolment is for a
-different 6net installation than the one this machine is on" and exits 2,
-before anything is presented: the client compares the origin the device
-holds with the one the command names (`client/internal/enroll/attach.go`,
-`SameInstallation`), and two tenants of one 6net have two. Named with the
-origin the device already holds, the same enrolment is taken, which is how
-scenario p adds its second device. The other order has no such check to
-meet: `6net login` names no origin for the enrolment it brings.
