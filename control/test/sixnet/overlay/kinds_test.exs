@@ -130,7 +130,6 @@ defmodule Sixnet.Overlay.KindsTest do
     assert Services.user_kinds() == @user_kinds
     assert OwnerReach.kinds() == @user_kinds
     assert Services.server_kinds() == @server_kinds
-    assert OwnerReach.owner_only_kinds() == @owner_only_kinds
     assert Kinds.for_gateway() == @all -- @owner_only_kinds
 
     assert Enum.sort(for(kind <- @all, Kinds.reach(kind) == :gateway, do: kind)) ==

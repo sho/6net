@@ -39,9 +39,15 @@ defmodule Sixnet.Overlay.Kinds do
   this one has no row for. Such a service loads and folds, as a string where a
   known kind is an atom (`from_word/1`), and gets the closed answer to every
   question: `reach/1` is `:closed`, so no path to it is derived, granted,
-  opened by policy or rendered, not even the gateway's; nothing is carried;
-  nobody may declare it and it is never turned into another kind. Nothing in
-  this release writes one.
+  opened by policy or rendered, not even the gateway's, and not by a rule
+  that names the gateway as its source; a path that stands to it is not an
+  open one and no Allow opens its port; nothing is carried; nobody may declare
+  it and it is never turned into another kind. Nothing in this release writes
+  one.
+
+  That holds for what is rendered from now on. A World stored before this
+  release ran is as the release that stored it wrote it, until its node is
+  rendered again: `Sixnet.Release.rerender/0` follows a rollback.
 
   The atom is also the mark of a kind the control plane itself defines: a
   clause that matches `kind: :desk` can never match a word that arrived as
@@ -231,10 +237,6 @@ defmodule Sixnet.Overlay.Kinds do
   @doc "The kinds the gateway is given a path to, for a query."
   @spec for_gateway() :: [known()]
   def for_gateway, do: Enum.filter(@names, &for_gateway?/1)
-
-  @doc "The kinds the gateway is kept out of and other nodes are not."
-  @spec owner_only() :: [known()]
-  def owner_only, do: for({kind, %{reach: :owner}} <- @table, do: kind)
 
   @doc "The kind's one port, or nil."
   @spec port(known()) :: pos_integer() | nil

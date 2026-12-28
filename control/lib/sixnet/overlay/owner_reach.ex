@@ -7,10 +7,12 @@ defmodule Sixnet.Overlay.OwnerReach do
   approved service of `kinds/0` on that person's other active nodes, each end
   holding an active grant there. Nothing else follows from owning two
   machines: not a teammate's machine, not a server, not the platform's
-  gateway into `owner_only_kinds/0`
-  (`Sixnet.Overlay.Grants.derive_platform_defaults/3` leaves those out,
-  though it reaches every node's own `api`), and not the other direction
-  unless the other machine serves too.
+  gateway into `ssh` or `desk`, whose `reach` in `Sixnet.Overlay.Kinds` is
+  the owner's alone (`Sixnet.Overlay.Grants.derive_platform_defaults/3`
+  gives the gateway a path to the kinds of `Kinds.for_gateway/0` only, though
+  it reaches every node's own `api`), and not the other direction unless the
+  other machine serves too. `desk` is the Desk core's door for the phone app,
+  and is as private as `ssh`.
 
   The rule is rows, with basis `same_owner`, rather than a rule inside the
   renderer, because the renderer draws no implicit edges
@@ -47,7 +49,6 @@ defmodule Sixnet.Overlay.OwnerReach do
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
-  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
@@ -65,16 +66,6 @@ defmodule Sixnet.Overlay.OwnerReach do
   """
   @spec kinds() :: [atom()]
   def kinds, do: Services.user_kinds()
-
-  @doc """
-  The kinds only a person's own machines reach: never the platform's gateway,
-  which is their `reach` in `Sixnet.Overlay.Kinds`. `api` is not one,
-  because the gateway reaches every node's own `api`
-  (`Sixnet.Overlay.Grants.derive_platform_defaults/3`). `desk` is the Desk
-  core's door for the phone app, and is as private as `ssh`.
-  """
-  @spec owner_only_kinds() :: [atom()]
-  def owner_only_kinds, do: Kinds.owner_only()
 
   @doc """
   An approved service on a person's machine: a path to it from every other

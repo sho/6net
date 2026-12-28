@@ -374,13 +374,14 @@ defmodule Sixnet.Overlay.Grants do
     * this node → the organization's `gateway` listener, on the port that
       listener declares and no other;
     * the gateway → every **approved** service this node publishes in the org,
-      except the kinds `Sixnet.Overlay.OwnerReach.owner_only_kinds/0`
-      names (`ssh` and `desk`);
+      of a kind `Sixnet.Overlay.Kinds.for_gateway/0` names: every kind
+      of the nine but `ssh` and `desk`, and no kind this release has no row
+      for;
     * the gateway → this node's own `api` service, which is the second edge
       read for one particular kind.
 
-  Those kinds are the one exception to "the gateway reaches every approved
-  service". Such a service is a person's machine opened to that person's other
+  `ssh` and `desk` are the one exception among the nine to "the gateway
+  reaches every approved service". Such a service is a person's machine opened to that person's other
   machines alone (`same_owner`), and nothing inbound reaches a person's
   machine unless they turned it on for that reach (outpost design, decision
   2). They turned it on for their machines, not for the platform.
