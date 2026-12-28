@@ -158,6 +158,26 @@ Rolling the release back needs nothing: the tables are left, and unread.
 Rolling the migration back drops them, and the numbers with them; they are
 filled again from the stored revisions the next time this release runs.
 
+### Rolling back to this release from a later one
+
+A service's kind is stored as a word. A later release may write a word this
+one has no answers for. This release reads such a service, lists it with its
+word, and lets nobody reach it: no path to it is given or rendered, and no
+policy opens its port, from the moment it is declared until it is removed.
+
+That is true of everything rendered from then on. It is not true of the Worlds
+the later release stored. A node's World is rendered again when an event says
+something of its changed, and a change of release is no event, so a World that
+opened such a service's port stays open until its node is next rendered. After
+the rollback, once the service is running this release, render every node:
+
+    bin/sixnet eval 'Sixnet.Release.rerender()'
+
+It queues a render of every active node and the running service does them. A
+node whose World would not change gets no new revision, so it is safe to run
+again. Until a node's render is done, `GET /check` already answers by this
+release's rules, and the node's stored World is the later release's.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
