@@ -280,7 +280,17 @@ defmodule Sixnet.Overlay.RenderWorker do
     # announces that the change stream moved, and this frame is the outermost
     # one — the hint has to be flushed after THIS commit, not left on the
     # queue for whatever calls `AfterCommit` next.
-    result = AfterCommit.transact(fn -> render(node_id, job_id) end)
+    #
+    # The lock, then the jobs waiting behind this one, and only then the
+    # render, which reads its first row after both. `render/1` takes the lock
+    # again, which is free: advisory transaction locks are re-entrant.
+    result =
+      AfterCommit.transact(fn ->
+        Store.lock!(Repo)
+        absorb(node_id, job_id)
+        render(node_id)
+      end)
+
     {written, outcome} = report(result)
 
     :telemetry.execute(
@@ -408,6 +418,43 @@ defmodule Sixnet.Overlay.RenderWorker do
     )
   end
 
+  # Cancels every render of this node that is waiting, which the one that
+  # calls this is not: it is executing. `perform/1` calls it under the render
+  # lock and before the first row is read, and never after: a job seen here
+  # was committed before this statement, so every read below it sees that
+  # job's fact, and a job that commits later is not seen and keeps its own
+  # render. See "What a render absorbs" in the moduledoc.
+  #
+  # `SKIP LOCKED`, so this waits for nobody: a job a queue is fetching, or the
+  # stager is moving, is left to run. Two statements and not one `UPDATE` over
+  # a subquery, because the rows locked by the first cannot change before the
+  # second, and an `UPDATE` that had to wait would recheck only its own row.
+  defp absorb(node_id, job_id) do
+    waiting =
+      waiting()
+      |> where([job], node_id(job) == ^node_id)
+      |> select([job], job.id)
+      |> lock("FOR UPDATE SKIP LOCKED")
+
+    case Repo.all(waiting) do
+      [] ->
+        :ok
+
+      ids ->
+        absorbed_by = %{"absorbed_by" => job_id}
+
+        Repo.update_all(
+          from(job in Oban.Job,
+            where: job.id in ^ids,
+            update: [set: [meta: fragment("? || ?", job.meta, ^absorbed_by)]]
+          ),
+          set: [state: "cancelled", cancelled_at: DateTime.utc_now()]
+        )
+
+        :ok
+    end
+  end
+
   @doc """
   Queues a render of every node holding a live grant in the organization, in
   the caller's transaction. For a change to what the network carries that no
@@ -462,58 +509,20 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
-  # The lock first, then the jobs waiting behind this one, then the clock,
-  # then the first row. See the moduledoc for why the lock precedes the load;
-  # the clock is between the two because that is the only instant a watermark
-  # can honestly claim — everything that had committed by then is visible to
-  # every query below it, and nothing read below it can be older.
-  # `Store.clock/1` is the database's, and the same one the render's own
-  # liveness gate is judged against, so a path that expires mid-render expires
-  # by one clock rather than two.
-  defp render(node_id, job_id) do
+  # The lock first, then the clock, then the first row. See the moduledoc for
+  # why the lock precedes the load; the clock is between the two because that
+  # is the only instant a watermark can honestly claim — everything that had
+  # committed by then is visible to every query below it, and nothing read
+  # below it can be older. `Store.clock/1` is the database's, and the same one
+  # the render's own liveness gate is judged against, so a path that expires
+  # mid-render expires by one clock rather than two.
+  defp render(node_id) do
     Store.lock!(Repo)
-    absorb(node_id, job_id)
     rendered_at = Store.clock(Repo)
 
     with {:ok, written} <- documents(Repo.get!(Node, node_id), rendered_at),
          {:ok, _mark} <- Store.mark_rendered(Repo, node_id, rendered_at, outcome(written)) do
       {:ok, written}
-    end
-  end
-
-  # Cancels every render of this node that is waiting, which this one is not:
-  # it is executing. Before the first row is read and never after: a job seen
-  # here was committed before this statement, so every read below it sees
-  # that job's fact, and a job that commits later is not seen and keeps its
-  # own render. See "What a render absorbs" in the moduledoc.
-  #
-  # `SKIP LOCKED`, so this waits for nobody: a job a queue is fetching, or the
-  # stager is moving, is left to run. Two statements and not one `UPDATE` over
-  # a subquery, because the rows locked by the first cannot change before the
-  # second, and an `UPDATE` that had to wait would recheck only its own row.
-  defp absorb(node_id, job_id) do
-    waiting =
-      waiting()
-      |> where([job], node_id(job) == ^node_id)
-      |> select([job], job.id)
-      |> lock("FOR UPDATE SKIP LOCKED")
-
-    case Repo.all(waiting) do
-      [] ->
-        :ok
-
-      ids ->
-        absorbed_by = %{"absorbed_by" => job_id}
-
-        Repo.update_all(
-          from(job in Oban.Job,
-            where: job.id in ^ids,
-            update: [set: [meta: fragment("? || ?", job.meta, ^absorbed_by)]]
-          ),
-          set: [state: "cancelled", cancelled_at: DateTime.utc_now()]
-        )
-
-        :ok
     end
   end
 
