@@ -545,52 +545,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     test "a refused edge into #{kind}: open to who holds a path, and anybody's to allow", ctx do
       kind = unquote(kind)
       %{id: id, node: node} = approved(ctx, kind)
-      %NodeService{port: port} = Repo.get!(NodeService, id)
-      as_person = acting(member!(ctx.credential, ctx.network))
-      owner = Repo.get!(Node, node).user_id
 
-      siblings =
-        if owner,
-          do:
-            Repo.all(from(n in Node, where: n.user_id == ^owner and n.id != ^node, select: n.id)),
-          else: []
-
-      sources =
-        [gateway: ctx.gateway, stranger: machine_node!(ctx.credential, ctx.network)] ++
-          for(sibling <- siblings, do: {:sibling, sibling})
-
-      place = fn node ->
-        NodeGrant
-        |> Repo.get_by!(node_id: node, organization_id: ctx.network)
-        |> Repo.preload(:organization)
-      end
-
-      edges =
-        for {name, from} <- sources do
-          refusal =
-            reach_refusal_fixture(Repo.get!(Node, node), place.(from), place.(node), port: port)
-
-          {name, refusal.id}
-        end
-
-      listed =
-        for %{"id" => id} <-
-              call!(ctx.credential, :get, "#{ctx.base}/refusals", 200, %{}, as_person)["refusals"],
-            do: id
-
-      answers =
-        Map.new(edges, fn {name, refusal} ->
-          path = "#{ctx.base}/refusals/#{refusal}"
-          page = call!(ctx.credential, :get, path, 200, %{}, as_person)
-          assert page["can_allow"] == true
-
-          case {refusal in listed, page["open"]} do
-            {false, %{"until" => nil}} -> {name, :open}
-            {true, nil} -> {name, :listed}
-          end
-        end)
-
-      assert answers == @refused[kind]
+      assert refused(ctx, refused_at(ctx, id, node)) ==
+               Map.new(@refused[kind], fn {from, state} -> {from, {state, true}} end)
     end
   end
 
@@ -1044,6 +1001,156 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       assert {"allowed, acl_policy", _gateway} = asked_for(ctx, 9300)
       assert opened(ctx, ctx.node) == [[0, 65_535]]
     end
+
+    # A rule that names the gateway as its source is given the port of every
+    # service somebody reaches, as it is given the runner's door and a
+    # person's `ssh`. One that carries no `reach` this release knows is
+    # nobody's, and is kept from that rule too.
+    for {reach, ports, accepted, denied} <- [
+          {"open", [[0, 65_535]], 200, 422},
+          {"owner", [[0, 65_535]], 200, 422},
+          {"gateway", [[0, 65_535]], 200, 422},
+          {"team", [[0, 9299], [9301, 65_535]], 422, 200},
+          {nil, [[0, 9299], [9301, 65_535]], 422, 200}
+        ] do
+      test "reach #{inspect(reach)}: a rule that names the gateway " <>
+             if(accepted == 200, do: "opens its port to it", else: "does not open its port"),
+           ctx do
+        reach = unquote(reach)
+        node = machine_node!(ctx.credential, ctx.network)
+        ctx = Map.merge(ctx, %{node: node, stranger: machine_node!(ctx.credential, ctx.network)})
+        id = UUIDv7.generate()
+
+        call!(ctx.credential, :put, "#{ctx.base}/policy", 200, %{
+          policy:
+            Jason.encode!(%{
+              acls: [
+                %{action: "accept", src: [named(ctx, ctx.gateway, :address), "*"], dst: ["*:*"]}
+              ]
+            })
+        })
+
+        declared =
+          Map.merge(declaration(ctx, "printer", 9300), %{"reach" => reach, "carry" => "none"})
+
+        for event <- [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}] do
+          assert {"printer", _state} = a_later_release_writes(ctx, id, [event])
+
+          assert opened(ctx, node, ctx.gateway) == unquote(ports)
+          assert validated(ctx, [accept: 9300], ctx.gateway) == unquote(accepted)
+          assert validated(ctx, [deny: 9300], ctx.gateway) == unquote(denied)
+        end
+      end
+    end
+
+    # A refused edge into its port: open to who holds a path and anybody's to
+    # allow, as into the kind in the table that has the same answers.
+    for {reach, carry, twin, owner} <- [
+          {"open", "none", "api, on a person's device", :person},
+          {"owner", "none", "ssh", :person},
+          {"gateway", "socket", "vmrunner", :machine}
+        ] do
+      test "a refused edge into reach #{reach}, carry #{carry}: as into #{twin}", ctx do
+        {reach, carry, twin} = {unquote(reach), unquote(carry), unquote(twin)}
+        %{id: id, node: node} = of_its_own(ctx, "printer", reach, carry, unquote(owner))
+
+        assert refused(ctx, refused_at(ctx, id, node)) ==
+                 Map.new(@refused[twin], fn {from, state} -> {from, {state, true}} end)
+      end
+    end
+
+    for {reach, carry} <- [{"team", "none"}, {nil, "socket"}, {nil, nil}] do
+      test "a refused edge into reach #{inspect(reach)}, carry #{inspect(carry)}: " <>
+             "listed, and nobody's to allow",
+           ctx do
+        %{id: id, node: node} =
+          of_its_own(ctx, "printer", unquote(reach), unquote(carry), :person)
+
+        assert refused(ctx, refused_at(ctx, id, node)) ==
+                 %{
+                   gateway: {:listed, false},
+                   stranger: {:listed, false},
+                   sibling: {:listed, false}
+                 }
+      end
+    end
+
+    # What is the gateway's alone is somebody's. Its page offers what any
+    # port's does, and an Allow for another machine is refused as the
+    # gateway's alone and not as nobody's: for the runner's door, and for a
+    # service that carries the same answer.
+    test "a refused edge into the gateway's alone: the Allow is refused as the gateway's", ctx do
+      as_person = acting(member!(ctx.credential, ctx.network))
+
+      for made <- [
+            approved(ctx, "vmrunner"),
+            of_its_own(ctx, "printer", "gateway", "socket", :machine)
+          ] do
+        %{id: id, node: node} = made
+        path = "#{ctx.base}/refusals/#{refused_at(ctx, id, node)[:stranger]}"
+
+        assert %{"kinds" => ["api"], "can_allow" => true} =
+                 call!(ctx.credential, :get, path, 200, %{}, as_person)
+
+        body = %{
+          reach: "this_machine",
+          kind: "api",
+          expires_at: DateTime.add(DateTime.utc_now(), 3600, :second)
+        }
+
+        conn = call(ctx.credential, :post, path <> "/allow", body, as_person)
+        assert {conn.status, Jason.decode!(conn.resp_body)["error"]} == {409, "gateway_only"}
+      end
+    end
+
+    # The paths are rows, and a later declaration replaces the answers under
+    # them. A path is an open one, and its port anybody's to allow, for as
+    # long as the service says somebody reaches it.
+    test "a path that stands to it is an open one while it says who reaches it", ctx do
+      %{id: id, node: node} = of_its_own(ctx, "printer", "open", "none", :person)
+      edges = refused_at(ctx, id, node)
+      as_person = acting(member!(ctx.credential, ctx.network))
+
+      says = fn answers ->
+        declared = Map.merge(declaration(Map.put(ctx, :node, node), "printer", 9100), answers)
+        events = [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}]
+        assert a_later_release_writes(ctx, id, events) == {"printer", :approved}
+        refused(ctx, edges)
+      end
+
+      allow = fn ->
+        body = %{reach: "all_my_machines", kind: "api"}
+        path = "#{ctx.base}/refusals/#{edges[:sibling]}/allow"
+        conn = call(ctx.credential, :post, path, body, as_person)
+        {conn.status, Jason.decode!(conn.resp_body)["error"]}
+      end
+
+      standing = fn ->
+        Repo.aggregate(
+          from(r in ReachGrant, where: r.service_id == ^id and r.status == :active),
+          :count
+        )
+      end
+
+      assert %{sibling: {:open, true}, gateway: {:open, true}} = refused(ctx, edges)
+      paths = standing.()
+
+      for answers <- [%{}, %{"reach" => "team", "carry" => "none"}] do
+        assert says.(answers) ==
+                 %{
+                   gateway: {:listed, false},
+                   stranger: {:listed, false},
+                   sibling: {:listed, false}
+                 }
+
+        assert allow.() == {409, "not_allowable"}
+        assert standing.() == paths
+      end
+
+      assert %{sibling: {:open, true}} = says.(%{"reach" => "owner", "carry" => "none"})
+      assert allow.() == {200, nil}
+      assert standing.() == paths
+    end
   end
 
   describe "a policy that opens every port, and a service that is on one of them" do
@@ -1491,6 +1598,58 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       end
 
     {from_a_stranger, from_the_gateway}
+  end
+
+  # A refusal at the port of this service from each node that might hold a
+  # path to it: the gateway, a machine of the tenant's given none, and its
+  # owner's other device when it is a person's. By who was refused.
+  defp refused_at(ctx, id, node) do
+    %NodeService{port: port} = Repo.get!(NodeService, id)
+    owner = Repo.get!(Node, node).user_id
+
+    siblings =
+      if owner,
+        do: Repo.all(from(n in Node, where: n.user_id == ^owner and n.id != ^node, select: n.id)),
+        else: []
+
+    sources =
+      [gateway: ctx.gateway, stranger: machine_node!(ctx.credential, ctx.network)] ++
+        for(sibling <- siblings, do: {:sibling, sibling})
+
+    place = fn node ->
+      NodeGrant
+      |> Repo.get_by!(node_id: node, organization_id: ctx.network)
+      |> Repo.preload(:organization)
+    end
+
+    for {name, from} <- sources do
+      refusal =
+        reach_refusal_fixture(Repo.get!(Node, node), place.(from), place.(node), port: port)
+
+      {name, refusal.id}
+    end
+  end
+
+  # What a person of the tenant's reads of each of those edges: `:open` when
+  # it is off the list of refusals and its page says a path opens it,
+  # `:listed` when it is on the list and its page says none does; and whether
+  # the page offers them the Allow.
+  defp refused(ctx, edges) do
+    as_person = acting(member!(ctx.credential, ctx.network))
+
+    listed =
+      for %{"id" => id} <-
+            call!(ctx.credential, :get, "#{ctx.base}/refusals", 200, %{}, as_person)["refusals"],
+          do: id
+
+    Map.new(edges, fn {name, refusal} ->
+      page = call!(ctx.credential, :get, "#{ctx.base}/refusals/#{refusal}", 200, %{}, as_person)
+
+      case {refusal in listed, page["open"]} do
+        {false, %{"until" => nil}} -> {name, {:open, page["can_allow"]}}
+        {true, nil} -> {name, {:listed, page["can_allow"]}}
+      end
+    end)
   end
 
   # The ports of `ctx.node` that the World rendered for `reader` opens to

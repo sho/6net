@@ -325,15 +325,15 @@ defmodule Sixnet.Overlay.Kinds do
 
   @doc """
   `reach/1` being `:closed`, as a condition on a query whose first binding is
-  the service: a service of a kind with no row that carries no `reach`
-  somebody is in. Nobody reaches it.
+  the service: a service of a kind with no row that carries no `reach`, or a
+  word that is not one of the three. Nobody reaches it.
   """
   @spec where_closed() :: Ecto.Query.dynamic_expr()
   def where_closed do
     dynamic(
       [service],
       service.kind not in ^@names and
-        (is_nil(service.reach) or service.reach not in ["open", "owner", "gateway"])
+        (is_nil(service.reach) or service.reach not in ^Map.keys(@carried_reach))
     )
   end
 

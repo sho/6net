@@ -192,8 +192,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # A rule that names the gateway as its source is given every port it asks
   # for: that is how the gateway reaches what is the gateway's alone, and the
   # ports `closed_to_policy?/1` keeps from everybody else are not kept from
-  # it. A service whose kind has no row is the exception. It is reached by
-  # nobody, the gateway included, in every state but removed.
+  # it. A service nobody reaches is the exception (`Kinds.reach/1` is
+  # `:closed`: of a kind with no row, carrying no `reach` this release knows).
+  # It is kept from the gateway too, in every state but removed. One that says
+  # who reaches it is as the kind in the table with the same answer is: the
+  # gateway's rule is given its port.
   defp closed_to_the_gateway?(%{status: :removed}), do: false
   defp closed_to_the_gateway?(service), do: Kinds.reach(service) == :closed
 

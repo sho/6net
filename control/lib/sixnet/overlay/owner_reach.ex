@@ -47,6 +47,7 @@ defmodule Sixnet.Overlay.OwnerReach do
   import Ecto.Query
 
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant

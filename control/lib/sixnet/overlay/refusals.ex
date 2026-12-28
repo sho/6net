@@ -311,7 +311,7 @@ defmodule Sixnet.Overlay.Refusals do
   # the organization's slug, so a reader holding several organizations knows
   # whose allow page the edge is on. An edge into a withdrawn Desk door's port
   # is allowed by nobody: the door returns when its Desk restarts (T-241). Nor
-  # is one into a port that holds a service of a kind with no row.
+  # is one into a port that holds a service nobody reaches.
   defp view(edge, viewer, doors) do
     door? = MapSet.member?(doors, {edge.destination_node_id, edge.port})
 
@@ -322,14 +322,20 @@ defmodule Sixnet.Overlay.Refusals do
   end
 
   # Every port in an organization that no Allow opens, by node and port: a
-  # withdrawn Desk door's, and one that holds a live service whose kind has no
-  # row (`Sixnet.Overlay.Kinds`), which nobody reaches.
+  # withdrawn Desk door's, and one that holds a live service nobody reaches
+  # (`Sixnet.Overlay.Kinds.where_closed/0`): of a kind with no row, carrying
+  # no `reach` somebody is in.
   defp never_allowed(org_id) do
+    closed = Kinds.where_closed()
+
     from(service in NodeService,
       where: service.organization_id == ^org_id,
       where:
-        (service.kind == :desk and service.status == :removed) or
-          (service.status != :removed and service.kind not in ^Kinds.names()),
+        ^dynamic(
+          [service],
+          (service.kind == :desk and service.status == :removed) or
+            (service.status != :removed and ^closed)
+        ),
       select: {service.node_id, service.port}
     )
     |> Repo.all()
@@ -405,9 +411,10 @@ defmodule Sixnet.Overlay.Refusals do
   port (T-241), so it is the one kind offered. A withdrawn Desk door is
   offered nothing, and its edge's `can_allow` is false, here and in
   `edges/1`: it returns when its Desk restarts, and no Allow brings it back
-  sooner. So is a port whose live service is of a kind this release has no row
-  for (`reached_by_nobody?/1`): nobody reaches it, so no Allow opens it, and a
-  path that stands to it is not `open`.
+  sooner. So is a port whose live service nobody reaches
+  (`reached_by_nobody?/1`: of a kind this release has no row for, carrying no
+  `reach` somebody is in): no Allow opens it, and a path that stands to it is
+  not `open`.
   Read through `visible_edge/2`, so a viewer who may not see the edge is
   `:not_found` whatever became of its machines.
   """
@@ -473,8 +480,9 @@ defmodule Sixnet.Overlay.Refusals do
   end
 
   @doc """
-  Whether a service is of a kind this release has no row for, which nobody
-  reaches and no Allow opens. A port that holds none is not.
+  Whether nobody reaches a service, so that no Allow opens its port: one of a
+  kind this release has no row for that carries no `reach` somebody is in
+  (`Sixnet.Overlay.Kinds.reach/1`). A port that holds no service is not.
   """
   @spec reached_by_nobody?(NodeService.t() | nil) :: boolean()
   def reached_by_nobody?(nil), do: false
@@ -671,9 +679,10 @@ defmodule Sixnet.Overlay.Refusals do
   # an approved service — so the edge an Allow opened leaves the list, and
   # comes back when its path is revoked or lapses.
   #
-  # A path into a service whose kind has no row (`Sixnet.Overlay.Kinds`) opens
-  # nothing: it renders nowhere and `check` refuses it, so its edge stays
-  # listed and its page says it is shut.
+  # A path into a service nobody reaches (`Sixnet.Overlay.Kinds.reach/1`: of a
+  # kind with no row, carrying no `reach` somebody is in) opens nothing: it
+  # renders nowhere and `check` refuses it, so its edge stays listed and its
+  # page says it is shut.
   defp open_paths(org_id) do
     now = DateTime.utc_now()
 
@@ -684,11 +693,12 @@ defmodule Sixnet.Overlay.Refusals do
       where: is_nil(reach.expires_at) or reach.expires_at > ^now,
       where: service.status == :approved,
       select:
-        {{reach.grantee_node_id, service.node_id, service.port}, reach.expires_at, service.kind}
+        {{reach.grantee_node_id, service.node_id, service.port}, reach.expires_at,
+         %{kind: service.kind, reach: service.reach}}
     )
     |> Repo.all()
-    |> Enum.reject(fn {_key, _until, kind} -> Kinds.reach(kind) == :closed end)
-    |> Enum.reduce(%{}, fn {key, until, _kind}, open ->
+    |> Enum.reject(fn {_key, _until, service} -> Kinds.reach(service) == :closed end)
+    |> Enum.reduce(%{}, fn {key, until, _service}, open ->
       Map.update(open, key, %{until: until}, &%{until: later(&1.until, until)})
     end)
   end
