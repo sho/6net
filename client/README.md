@@ -1825,6 +1825,14 @@ restart policy of `on-failure:10`, a container that is started while
 another holds the volume exits busy ten times and then stays down: start it
 again when the volume is free.
 
+Told to stop, with SIGTERM or SIGINT, the gateway closes every connection
+devices hold to it before it closes its node. A request in flight has a second
+to finish. After that its connection is closed, so the device is told the
+gateway has gone and asks again, and does not wait for its own request to run
+out. The stop takes about a second while a device is connected and two at
+most, and a second signal changes nothing. A stop timeout of ten seconds,
+which is Docker's default, is enough.
+
 ## Embed the client
 
 Import `github.com/sho/6net/client/sixnet`. Use the same restricted tags
