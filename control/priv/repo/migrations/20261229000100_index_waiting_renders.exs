@@ -17,9 +17,12 @@ defmodule Sixnet.Repo.Migrations.IndexWaitingRenders do
   ## What it locks
 
   A plain `CREATE INDEX`, as Oban's own migrations use. It blocks inserts,
-  updates and deletes on `oban_jobs` while it builds, and reads go on. The
-  build took 10 to 14 ms over 55,000 jobs where it was measured, so a job
-  queued at that moment waits about that long.
+  updates and deletes on `oban_jobs` while it builds, and reads go on, so no
+  job is queued, started or completed for that long. It also has to wait for
+  every transaction that has written to `oban_jobs` and not yet ended, and
+  writers that arrive meanwhile queue behind it. The build took between 10
+  and 42 ms over 55,000 jobs in the two sets of measurements made of it, and
+  between 50 and 133 ms over 550,000.
   """
 
   use Ecto.Migration

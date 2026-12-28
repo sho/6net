@@ -42,10 +42,26 @@ defmodule Sixnet.Overlay.RenderWorker do
   So `enqueue/1` called inside a transaction joins only a waiting job that the
   same transaction queued, and otherwise inserts one. Each job carries the
   database's id for the transaction that queued it, `queued_in` in its `meta`,
-  which is how a second call in one transaction finds the first's. Called
-  outside a transaction it has nothing uncommitted, so any waiting job will
-  start after everything it knows of, and it joins that one. A job that is
-  `:executing` is joined by nobody: it has loaded its rows.
+  which is how a second call in one transaction finds the first's. A job that
+  is `:executing` is joined by nobody: it has loaded its rows.
+
+  Called outside a transaction it has nothing uncommitted, so a waiting job
+  that starts will start after everything the caller knows of, and it joins
+  one. But not every job that reads as waiting will start. A render that is
+  running has cancelled the jobs behind it and may not have committed yet:
+  to everyone else they still read as waiting, and that render may have read
+  its rows before the caller's fact committed. Such a job is locked by the
+  render that cancelled it, so the lookup takes `FOR KEY SHARE SKIP LOCKED`:
+  it passes over a job a render holds and a new one is inserted. It also
+  passes over a job a queue is fetching or the stager is moving at that
+  moment, which costs a render with nothing to write.
+
+  The sandbox hides this rule from an ordinary test. There every
+  `Repo.transaction` of a test runs inside the one transaction the sandbox
+  opened, so two of them report one transaction id and the second joins the
+  first's job, as if they were one. Only the tests that commit on connections
+  of their own, `Sixnet.Overlay.RenderOutboxConcurrencyTest`, exercise "a job
+  another transaction left waiting is not joined".
 
   The job is not unique in Oban's sense. Oban's unique insert answers with a
   job it did not insert in two cases, a waiting job it found and an insert it
@@ -62,8 +78,15 @@ defmodule Sixnet.Overlay.RenderWorker do
   One job per transaction is more jobs than there are renders to do. So a
   render, once it holds the lock and before it reads a row, cancels every
   other job that is waiting for its node. Each of those had committed before
-  the first row is read, so the rows carry its fact. A hundred facts queued
-  behind a busy queue cost one render.
+  the first row is read, so the rows carry its fact.
+
+  What that saves depends on the queue. A hundred facts queued while every
+  slot is busy cost one render. A burst that finds slots free costs about one
+  render a fact, because each job is started as it commits and a started job
+  is not cancelled. Twenty facts about one node, with five slots, came to 18
+  renders when they were written one after another, 15 when five were
+  written at once and 14 when all twenty were. The unique key cost as much:
+  19, 16 and 18.
 
   The cancellation is part of the render's transaction. A render that fails
   cancels nothing, and the jobs behind it run. A job that is `:executing` is
@@ -79,6 +102,16 @@ defmodule Sixnet.Overlay.RenderWorker do
   A node whose render raises is the costly case: every transaction's job has
   its own attempts, where one waiting job used to share them. The first
   render that succeeds cancels the rest, the ones waiting to retry included.
+
+  Oban's stager can put a cancelled job back. It moves jobs that are due from
+  `scheduled` and `retryable` to `available` with an update that waits for a
+  locked row and does not look at the row again once it has it
+  (`Oban.Engines.Basic.stage_jobs/3`). If it meets a job a render has
+  cancelled and not yet committed, it waits for that render and then makes
+  the job `available`, with `cancelled_at` and `absorbed_by` still on it. The
+  job runs, finds nothing to write, and ends `completed` with a cancel stamp.
+  No fact is lost by it. The cost is one render, a row that reads oddly, and
+  a stager that stages nothing for any queue until that render commits.
 
   ## One global lock, taken before the first row is read
 
@@ -328,7 +361,8 @@ defmodule Sixnet.Overlay.RenderWorker do
   or a new one. A job some other transaction left waiting is not joined,
   because a queue can start it before this transaction commits. Outside a
   transaction any waiting job is joined, and a new one inserted for a node
-  that has none. The moduledoc says why each is safe.
+  that has none or whose waiting job a running render holds. The moduledoc
+  says why each is safe.
 
   "Inside a transaction" is what the repository says of the connection the
   insert will use, `in_transaction?/0` of the Oban instance's repo. A caller
@@ -337,9 +371,9 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   ## The cost
 
-  Two statements whatever the number of nodes, and a third inside a
-  transaction: the transaction's id, the waiting jobs it may join, and one
-  `Oban.insert_all/2` for the rest.
+  The transaction's id, inside one; the waiting jobs it may join, in one
+  statement whatever the number of nodes; and one `Oban.insert_all/2` for
+  each thousand of the rest.
   """
   @spec enqueue([Ecto.UUID.t()]) :: {:ok, [Oban.Job.t()]}
   @spec enqueue([Ecto.UUID.t()], Oban.name()) :: {:ok, [Oban.Job.t()]}
@@ -376,25 +410,35 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp marker(queued_in), do: %{queued_in: queued_in}
 
   # The waiting job each node may be joined to, by node id: one this
-  # transaction queued, or outside a transaction any. The oldest, which is
-  # the first a queue takes.
+  # transaction queued, or outside a transaction any that nothing holds. The
+  # oldest, which is the first a queue takes.
+  #
+  # Outside a transaction a job a render holds is one that render has
+  # cancelled and not yet committed. It reads as waiting and will never run,
+  # so it is passed over and a job is inserted in its place. A transaction's
+  # own jobs are held by nobody: no other transaction can see them.
   defp joinable(repo, node_ids, queued_in) do
     waiting = waiting() |> where([job], node_id(job) in ^node_ids) |> order_by(desc: :id)
 
     waiting =
       if queued_in,
         do: where(waiting, [job], fragment("?->>'queued_in'", job.meta) == ^queued_in),
-        else: waiting
+        else: lock(waiting, "FOR KEY SHARE SKIP LOCKED")
 
     for job <- repo.all(waiting), into: %{} do
       {job.args["node_id"], %{job | conflict?: true}}
     end
   end
 
-  defp insert_all([], _oban), do: %{}
+  # Postgres takes 65,535 parameters in one statement and an insert sends
+  # nine for each job, so one statement holds 7,281 jobs and no more. A
+  # network or a fleet can be larger than that, and goes in by the thousand.
+  @insert_batch 1_000
 
   defp insert_all(changesets, oban) do
-    for job <- Oban.insert_all(oban, changesets), into: %{} do
+    for batch <- Enum.chunk_every(changesets, @insert_batch),
+        job <- Oban.insert_all(oban, batch),
+        into: %{} do
       {job.args["node_id"], job}
     end
   end
@@ -429,6 +473,12 @@ defmodule Sixnet.Overlay.RenderWorker do
   # stager is moving, is left to run. Two statements and not one `UPDATE` over
   # a subquery, because the rows locked by the first cannot change before the
   # second, and an `UPDATE` that had to wait would recheck only its own row.
+  #
+  # The update is written here and not `Oban.cancel_all_jobs/2`, which has no
+  # way to skip a locked row or to stamp `meta`. It sets what
+  # `Oban.Engines.Basic.cancel_all_jobs/2` sets, `state` and `cancelled_at`,
+  # as checked against Oban 2.24.2. It emits none of Oban's telemetry, and a
+  # waiting job has no running process to stop.
   defp absorb(node_id, job_id) do
     waiting =
       waiting()

@@ -600,6 +600,72 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
 
       assert Repo.get!(Oban.Job, inside.id).meta == %{"queued_in" => transaction}
     end
+
+    # Postgres takes 65,535 parameters in a statement and an insert sends nine
+    # a job, so 7,282 jobs in one statement is an error. A fleet is queued in
+    # one call by a root change, inside its transaction, and by the operator's
+    # re-render, outside one.
+    test "more nodes than one statement can carry are queued, and joined when asked again" do
+      clear_renders()
+
+      outside = for _ <- 1..8_000, do: Ecto.UUID.generate()
+      assert {:ok, jobs} = RenderWorker.enqueue(outside)
+      assert Enum.map(jobs, & &1.args["node_id"]) == outside
+      refute Enum.any?(jobs, & &1.conflict?)
+
+      assert {:ok, again} = RenderWorker.enqueue(outside)
+      assert Enum.map(again, & &1.id) == Enum.map(jobs, & &1.id)
+      assert Enum.all?(again, & &1.conflict?)
+
+      inside = for _ <- 1..8_000, do: Ecto.UUID.generate()
+
+      {:ok, {jobs, again}} =
+        Repo.transaction(fn ->
+          {:ok, jobs} = RenderWorker.enqueue(inside)
+          {:ok, again} = RenderWorker.enqueue(inside)
+          {jobs, again}
+        end)
+
+      assert Enum.map(jobs, & &1.args["node_id"]) == inside
+      refute Enum.any?(jobs, & &1.conflict?)
+      assert Enum.map(again, & &1.id) == Enum.map(jobs, & &1.id)
+      assert Enum.all?(again, & &1.conflict?)
+
+      assert render_jobs() == 16_000
+    end
+
+    # `Oban.insert_all/2` ignores a worker's unique key, so one put back would
+    # be inert here and fail nothing else. It would not be inert for a caller
+    # that inserted a render with `Oban.insert/1`: that insert would answer
+    # with a job it did not write, which is the defect.
+    test "the worker has no unique key" do
+      refute Keyword.has_key?(RenderWorker.__opts__(), :unique)
+    end
+
+    # What the sandbox hides. Every transaction of a sandboxed test is inside
+    # the one the sandbox opened, so they all carry its id, and a job the
+    # first left waiting is this transaction's own as far as `enqueue/1` can
+    # tell. `Sixnet.Overlay.RenderOutboxConcurrencyTest` commits on
+    # connections of its own, and is where "a job another transaction left
+    # waiting is not joined" is proved. Nothing in this file can prove it.
+    test "in the sandbox two transactions carry one id, so the second joins the first's job",
+         ctx do
+      clear_renders()
+
+      queue = fn ->
+        Repo.transaction(fn ->
+          {:ok, [job]} = RenderWorker.enqueue([ctx.laptop.id])
+          %{rows: [[transaction]]} = Repo.query!("SELECT pg_current_xact_id()::text")
+          {job, transaction}
+        end)
+      end
+
+      assert {:ok, {first, transaction}} = queue.()
+      assert {:ok, {second, ^transaction}} = queue.()
+
+      assert second.id == first.id
+      assert second.conflict?
+    end
   end
 
   describe "what a render absorbs" do
@@ -752,6 +818,11 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       refute outside =~ "queued_in"
       assert inside =~ "queued_in"
       assert cancel =~ "FOR UPDATE SKIP LOCKED"
+
+      # Outside a transaction the lookup passes over a job a render holds, and
+      # inside one it has no need to: its own jobs are held by nobody.
+      assert outside =~ "FOR KEY SHARE SKIP LOCKED"
+      refute inside =~ "FOR KEY SHARE"
 
       # The index is partial: the planner reads it only for a query that says,
       # in so many words, what its predicate says. A worker renamed, or a state

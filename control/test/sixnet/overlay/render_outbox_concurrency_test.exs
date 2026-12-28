@@ -20,7 +20,14 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
 
   A sandboxed test shares one connection and cannot hold one transaction open
   across another's commit, so this runs unsandboxed and deletes what it
-  committed. It also runs Oban's engine as a deployment does. Under
+  committed. This file is also the only place the rule itself is exercised.
+  In the sandbox every transaction of a test is inside the one the sandbox
+  opened and carries its id, so `enqueue/1` takes a job an earlier
+  transaction left waiting for its own and joins it. A change that broke "a
+  job another transaction left waiting is not joined" would fail here and
+  nowhere in the sandboxed suite.
+
+  It also runs Oban's engine as a deployment does. Under
   `testing: :manual` the engine leaves out the advisory lock a unique insert
   takes, and that lock is what made the second of two concurrent inserts
   insert nothing.
@@ -271,6 +278,66 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
       assert joined.id == waiting.id
       assert Enum.map(waiting(ctx.server), & &1.id) == [waiting.id]
     end
+
+    # A render that is running has cancelled the jobs behind it, and until it
+    # commits they read as waiting to everyone else. It may have read its
+    # rows before the caller's fact committed, so a caller answered with one
+    # of those jobs would be answered with a render that never happens.
+    test "a job a running render has cancelled is not joined, and one nothing holds is", ctx do
+      _first = service!(ctx, 20_030)
+      _second = service!(ctx, 20_031)
+      assert [first, second] = waiting(ctx.server)
+
+      # A queue starts the first. It takes the lock, cancels the second, reads
+      # every row and writes its mark, and stops there, uncommitted.
+      assert [job] = take(ctx.server, 1)
+      assert job.id == first.id
+      rendering = paused_after(~s(INSERT INTO "overlay_render_marks"), fn -> run(job) end)
+
+      assert Enum.map(waiting(ctx.server), & &1.id) == [second.id]
+
+      assert {:ok, [own]} = unboxed(fn -> RenderWorker.enqueue([ctx.server.id]) end)
+      refute own.id == second.id
+      refute own.conflict?
+
+      resume(rendering)
+
+      # The job the caller was answered with is the one that is left to run.
+      assert unboxed(fn -> Repo.get!(Oban.Job, second.id) end).state == "cancelled"
+      assert Enum.map(waiting(ctx.server), & &1.id) == [own.id]
+
+      # And a job nothing holds is joined, as before.
+      assert {:ok, [again]} = unboxed(fn -> RenderWorker.enqueue([ctx.server.id]) end)
+      assert again.id == own.id
+      assert again.conflict?
+    end
+
+    test "a job a queue starts between the lookup and its answer has read the caller's fact",
+         ctx do
+      service = service!(ctx, 20_032)
+      {:ok, service} = unboxed(fn -> Overlay.approve_service(ctx.scope, service, "ours") end)
+      render_everything(ctx)
+
+      # A fact is committed, and its render is waiting.
+      {:ok, _reach} = unboxed(fn -> grant(ctx, service) end)
+      assert [waiting] = waiting(ctx.server)
+      refute shows?(ctx, 20_032)
+
+      # A caller outside a transaction looks the waiting job up and stops.
+      joining =
+        paused_after(~s(SELECT o0."id"), fn ->
+          unboxed(fn -> RenderWorker.enqueue([ctx.server.id]) end)
+        end)
+
+      # A queue starts the job and finishes it before the caller is answered.
+      assert run_waiting(ctx.server) == 1
+
+      send(joining.pid, :resume)
+      assert {:ok, [joined]} = Task.await(joining, 20_000)
+      assert joined.id == waiting.id
+      assert unboxed(fn -> Repo.get!(Oban.Job, waiting.id) end).state == "completed"
+      assert shows?(ctx, 20_032)
+    end
   end
 
   describe "no transaction waits for another" do
@@ -307,7 +374,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
         end)
 
       assert outcomes == [:rendered]
-      assert length(leasable(ctx.server)) == 10
+      assert length(leasable(ctx.server, 20_010..20_019)) == 10
 
       oldest = first_id(ctx.server, 10)
 
@@ -352,6 +419,96 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
         assert run_waiting(ctx.server) == 1
         assert shows?(ctx, 20_020)
       end
+    end
+
+    # The other side of the same line: a fact that commits while a render
+    # holds the lock and has not yet cancelled is read by that render.
+    test "a fact that commits before a render's cancel is cancelled, and rendered by it", ctx do
+      service = service!(ctx, 20_022)
+      {:ok, service} = unboxed(fn -> Overlay.approve_service(ctx.scope, service, "ours") end)
+      render_everything(ctx)
+
+      _other = service!(ctx, 20_023)
+      assert [job] = take(ctx.server, 1)
+
+      rendering = paused_after("SELECT pg_advisory_xact_lock", fn -> run(job) end)
+
+      {:ok, _reach} = unboxed(fn -> grant(ctx, service) end)
+      assert [%Oban.Job{} = own] = waiting(ctx.server)
+
+      resume(rendering)
+
+      assert waiting(ctx.server) == []
+      assert unboxed(fn -> Repo.get!(Oban.Job, own.id) end).state == "cancelled"
+      assert shows?(ctx, 20_022)
+    end
+
+    test "a render killed after it cancelled the jobs behind it leaves them waiting", ctx do
+      _first = service!(ctx, 20_024)
+      _second = service!(ctx, 20_025)
+      assert [first, second] = waiting(ctx.server)
+      assert [job] = take(ctx.server, 1)
+
+      rendering = paused_after(~s(INSERT INTO "overlay_render_marks"), fn -> run(job) end)
+      Process.unlink(rendering.pid)
+      ref = Process.monitor(rendering.pid)
+      Process.exit(rendering.pid, :kill)
+      assert_receive {:DOWN, ^ref, _, _, :killed}, 5_000
+
+      # The cancel goes with the render's transaction, once the database has
+      # noticed the connection is gone. Until then the job is locked, and a
+      # queue passes over it. Then it is taken, and runs.
+      assert eventually(fn -> run_waiting(ctx.server) == 1 end)
+
+      assert unboxed(fn -> Repo.get!(Oban.Job, second.id) end).state == "completed"
+      assert unboxed(fn -> Repo.get!(Oban.Job, first.id) end).state == "executing"
+      assert length(leasable(ctx.server, 20_024..20_025)) == 2
+    end
+
+    # Not this worker's doing, and written down in its moduledoc: as of Oban
+    # 2.24.2 the stager's update waits for a locked row and then writes it
+    # without looking again. If this stops failing the way it does, the note
+    # there is out of date.
+    test "Oban's stager, held up by a render's cancel, puts the cancelled job back", ctx do
+      _first = service!(ctx, 20_026)
+      _second = service!(ctx, 20_027)
+      assert [first, second] = waiting(ctx.server)
+
+      # The second failed once and is due to be tried again.
+      unboxed(fn ->
+        Repo.query!(
+          "UPDATE oban_jobs SET state = 'retryable', attempt = 1, " <>
+            "scheduled_at = (now() AT TIME ZONE 'utc') - interval '1 second' WHERE id = $1",
+          [second.id]
+        )
+      end)
+
+      assert [job] = take(ctx.server, 1)
+      assert job.id == first.id
+      rendering = paused_after(~s(INSERT INTO "overlay_render_marks"), fn -> run(job) end)
+
+      staging =
+        Task.async(fn ->
+          unboxed(fn -> Oban.Engine.stage_jobs(Oban.config(Oban), Oban.Job, limit: 5_000) end)
+        end)
+
+      # It waits for the row the render has locked, and so for the render.
+      assert Task.yield(staging, 500) == nil
+      resume(rendering)
+      assert {:ok, staged} = Task.await(staging, 10_000)
+      assert second.id in Enum.map(staged, & &1.id)
+
+      assert %Oban.Job{state: "available", cancelled_at: %DateTime{}, meta: meta} =
+               unboxed(fn -> Repo.get!(Oban.Job, second.id) end)
+
+      assert meta["absorbed_by"] == first.id
+
+      # It runs, and has nothing to write: the render that cancelled it read
+      # its fact.
+      assert renders_of(ctx.server, fn -> assert run_waiting(ctx.server) == 1 end) ==
+               [:unchanged]
+
+      assert length(leasable(ctx.server, 20_026..20_027)) == 2
     end
   end
 
@@ -459,7 +616,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
   end
 
   # The services of the host its gateway may lease, from its newest config.
-  defp leasable(node) do
+  defp leasable(node, ports) do
     unboxed(fn ->
       Repo.one(
         from(c in NodeConfigRevision,
@@ -471,7 +628,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
       )
     end)
     |> Map.fetch!("services")
-    |> Enum.filter(&(&1["port"] in 20_010..20_019))
+    |> Enum.filter(&(&1["port"] in ports))
   end
 
   # ── The queue ─────────────────────────────────────────────────────────────
