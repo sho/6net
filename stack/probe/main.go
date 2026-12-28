@@ -113,10 +113,11 @@ func run(ctx context.Context) int {
 	return fail(serve.Run(ctx, serve.Options{StateDir: dir, Hostname: hostname, Product: p}, deps))
 }
 
-// withdraw is `6net leave` without its first step. That command uninstalls the
-// machine's own 6net service before it withdraws the device, whichever state
-// directory it was given, so the harness never runs it: the machine a stack
-// runs on may be a 6net device itself. This calls what the command calls next.
+// withdraw is `6net leave` without its first step, which is about the
+// machine's installed 6net service: the command uninstalls one that uses this
+// state directory, and stops there when one uses another. The machine a stack
+// runs on may be a 6net device, so the harness never runs the command. This
+// calls what the command calls next.
 func withdraw(ctx context.Context, dir string) int {
 	p := sixnet.DefaultProduct()
 	p.StateDir = dir
