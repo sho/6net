@@ -1094,6 +1094,9 @@ renewed, closes or is let go of:
   does. The tenant learns of its own lapse from `claim_lapsed` on the node and
   from `GET /check`. Its World is counted from the first with an address of its
   own, and reads empty after a lapse, as it does for any device.
+- Each of the enrolling tenant's `grants` has an `origin`, the document's own,
+  in every revision. The device's config has one there only while a second
+  tenant has it.
 - Only the newest 200 stored revisions of each document are read. A device
   with more is numbered within those, so its numbers start from the oldest of
   them and move down as older ones leave.
@@ -1118,6 +1121,12 @@ What this reading does not do:
   revision while the tenant's own networks have no gateway, and the read is
   slower. Hiding that needs one way of reading every device, which this is
   not.
+- **It does not hide a change in the shape of the World.** A World is written
+  with `port_ranges`, under `renderer_version` 2, while any network the device
+  is in has a policy, and with `ports`, under 1, when none does. So where the
+  other tenant has a policy and this one has none, this tenant's rules change
+  shape, under a new number, when the other's claim lapses and when it is
+  renewed.
 - **A tenant's own change can wait on the other tenant's gateway.** A device
   is given no new documents while any network it is in has no gateway, so a
   change made meanwhile is not in what the tenant reads until the other
