@@ -83,19 +83,33 @@ func underSignals(f func(context.Context) int) int {
 }
 
 // drain is the gateway's last step before its node is closed. It ends the
-// gateway's context, if nothing has yet, and waits for the inbound door to
-// have closed every connection it accepted (gateway.Listen), which takes it
-// gateway.InboundGrace at most.
+// gateway's context, if nothing has yet, closes the leases that are open
+// (leases, which answers how many there were), and waits for the inbound door
+// to have closed every connection it accepted (gateway.Listen), which takes
+// it gateway.InboundGrace at most.
 //
 // Closing the node first is what the gateway used to do. A device's poll, or
 // a report it was part-way through, then got neither an answer nor a close,
-// and the device found out when its own request ran out.
+// and the device found out when its own request ran out. A lease was worse
+// off: its caller was told at once, by the process ending, and the service at
+// the far end was told nothing and held its end until its own timers gave up.
+//
+// The leases are closed first, before the wait, because their close is a
+// packet the node has to send and the wait is the time it has to send it in.
+// Where a lease was open the node therefore stays up for linger at least,
+// door or no door; where none was, nothing is added to the stop.
 //
 // bound is a bound. A door that has not let go by then is logged and left,
 // and the node is closed under it as before: whatever sent SIGTERM has a
 // deadline of its own.
-func drain(stop context.CancelFunc, listening <-chan struct{}, bound time.Duration, say func(string, ...any)) {
+func drain(stop context.CancelFunc, leases func() int, linger time.Duration, listening <-chan struct{}, bound time.Duration, say func(string, ...any)) {
 	stop()
+
+	began := time.Now()
+	open := 0
+	if leases != nil {
+		open = leases()
+	}
 
 	timer := time.NewTimer(bound)
 	defer timer.Stop()
@@ -104,6 +118,10 @@ func drain(stop context.CancelFunc, listening <-chan struct{}, bound time.Durati
 	case <-listening:
 	case <-timer.C:
 		say("the inbound door still held connections %s after the gateway began to stop, and the node is closed under them", bound)
+	}
+
+	if open > 0 {
+		time.Sleep(linger - time.Since(began))
 	}
 }
 
@@ -266,20 +284,22 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		gateway.Listen(ctx, node, gatewayTLS(certs.GetCertificate), inbound, say)
 	}()
 
-	// Whichever way this function returns from here on, the inbound door
-	// closes its connections before the node is closed (node.Close, deferred
-	// above, which runs after this). The state directory is let go last of
-	// all, after the node has closed.
-	defer drain(stop, listening, gateway.InboundGrace+time.Second, say)
+	// The outbound door. One secret in the list today: this container holds a
+	// single OVERLAY_INGRESS_SECRET, and the list is what a rotation would
+	// grow.
+	services := &gateway.Services{}
+	leases := leaseDoor(cfg, services, node.DialBound, say)
 
-	// The outbound door. It is bound before the config loop starts so that an
+	// Whichever way this function returns from here on, the leases that are
+	// open are closed at both ends and the inbound door closes its
+	// connections, before the node is closed (node.Close, deferred above,
+	// which runs after this). The state directory is let go last of all,
+	// after the node has closed.
+	defer drain(stop, leases.Stop, gateway.LeaseLinger, listening, gateway.InboundGrace+time.Second, say)
+
+	// The outbound door is bound before the config loop starts so that an
 	// address already in use is a refusal at boot rather than a gateway that
 	// looked healthy and had no way onto the overlay.
-	//
-	// One secret in the list today: this container holds a single
-	// OVERLAY_INGRESS_SECRET, and the list is what a rotation would grow.
-	services := &gateway.Services{}
-	leases := gateway.NewLease([][]byte{cfg.Secret}, services, node.DialBound, say)
 
 	leaseListener, err := net.Listen("tcp", cfg.LeaseAddr.String())
 	if err != nil {
@@ -342,6 +362,15 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		return exitcodes.OK
 	}
 	return refuse(err)
+}
+
+// leaseDoor is the outbound door as this gateway was told to run it: a
+// gateway told to leave withdrawn connections open leaves a lease open whose
+// service has left its directory, too.
+func leaseDoor(cfg gateway.Config, directory gateway.Directory, dial gateway.Dialer, say func(string, ...any)) *gateway.Lease {
+	leases := gateway.NewLease([][]byte{cfg.Secret}, directory, dial, say)
+	leases.LeaveWithdrawnOpen = cfg.Join.LeaveWithdrawnOpen
+	return leases
 }
 
 // gatewayTLS is the inbound door's TLS configuration: TLS 1.3 only, and
