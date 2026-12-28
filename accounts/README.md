@@ -174,6 +174,43 @@ control plane's route of the same name at `CONTROL_URL`.
 own: it takes the device out of the account with the CLI token
 (`DELETE /cli/v1/device`), and leaves it on 6net for anybody else who has it.
 
+## A device that another account comes to have
+
+A machine is one device whoever has it, and the CLI token a login gave it
+stays bound to that device. When another account comes to have the device,
+the token the last account left bound to it is ended:
+
+- when the events say the device is the other account's, read again before
+  anything is ended on it;
+- when the other account's own token is bound to the device, or that
+  account signs in from the device. Either is done only on the control API's
+  answer, to that request, that the device is that account's. If it says the
+  device is nobody's or somebody else's, nothing is ended: a binding is
+  refused, and a login gives a token bound to no device and renews nothing,
+  which `6net login` reports as the machine not being bound to the account.
+  If the control API cannot be asked, nothing is ended either: a binding is
+  answered `unknown`, and a login waits, its poll answered
+  `authorization_pending` until the login itself expires.
+
+Removing a device on the web ends the remover's own token on it and nobody
+else's. Nothing kept here is taken as proof that a device is not somebody
+else's by now, so one account cannot end another's token, or hold its
+enrolling, by what this service last wrote down.
+
+Nobody is sent a mail about the token. The account that has the device now
+is told it joined, as for any device. The account that had it no longer sees
+the sign-in on its account page, nor the device on its home page once the
+events have been read.
+If the token had asked for a key that could still be used, its own account's
+enrolling is held as for any token that ends
+([below](#how-long-a-device-that-joined-in-an-enrolment-hold-stays)): that
+hold is set against that account's devices, and never against the device's
+new owner's.
+
+A device that is only gone, as after `6net leave`, has no new owner, and its
+token is left: `6net logout` ends it, or a login from the device, or going
+unused for 90 days.
+
 ## When a device's sign-in lapses
 
 A device a person joins stays signed in for `DEVICE_SIGN_IN_DAYS` from its

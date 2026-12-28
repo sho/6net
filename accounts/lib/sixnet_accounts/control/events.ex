@@ -50,9 +50,17 @@ defmodule SixnetAccounts.Control.Events do
   it: its addresses are deleted, in every organisation, in the transaction
   that changes its owner.
 
+  A CLI token of the last account's that is still bound to the node is ended
+  in that transaction too, so that it does not keep the account that has the
+  node now from binding its own (`SixnetAccounts.Cli.Devices`). The node is
+  read again first, and the token is ended on that later answer. If it had a
+  key out, its own account's enrolling is held: that window is the last
+  account's, and is set against that account's devices and nobody else's.
+
   A row is marked removed when the node is in none of its owner's
   organisations, read afresh, or when our own removal of that claim was
-  delivered (`SixnetAccounts.Control.Lanes`).
+  delivered (`SixnetAccounts.Control.Lanes`). A device that is only gone has
+  no new owner, and its owner's token is left as it is.
 
   ## A hold covers what was there already
 
@@ -121,6 +129,13 @@ defmodule SixnetAccounts.Control.Events do
   organisation's, in that order, and both are taken before any device's row
   is written: a lane's worker takes the organisation and then the device's
   row (`SixnetAccounts.Control.Lanes`).
+
+  Every account row a transaction takes is taken before anything else, in
+  the order of the accounts' ids: the owners whose devices are removed, and
+  the accounts whose tokens are ended. Then the personal organisations, in
+  the order of theirs, and then tokens' and devices' rows. Whatever else
+  ends a token of another account's takes the rows in the same order
+  (`SixnetAccounts.Cli.Tokens.lock_accounts/3`).
 
   ## One reader
 
@@ -288,8 +303,11 @@ defmodule SixnetAccounts.Control.Events do
          {:ok, lists, arrived, late} <- confirm(known_owners(lists)),
          {:ok, gone} <- gone_everywhere(lists) do
       held = MapSet.union(held(lists, arrived), late)
+      left = left_behind(Enum.filter(listed(lists), &(&1.node_id in arrived)))
 
-      case Repo.transact(fn -> write(events, from, token, lists, gone, arrived, held) end) do
+      case Repo.transact(fn ->
+             write(events, from, token, lists, gone, arrived, held, left)
+           end) do
         {:ok, told} ->
           tell(told)
           # Nothing more to read: no event about a device that registered in
@@ -429,11 +447,12 @@ defmodule SixnetAccounts.Control.Events do
   # The lists as they are to be written, and the nodes in them that are
   # claims new to their owner.
   #
-  # A node is read again when the row cannot say whether it is new, and when
+  # A node is read again when the row cannot say whether it is new, when
   # its owner's enrolling is held, since a device is about to be removed on
-  # what the answer says. The later answer is the one believed: gone, or not
-  # this owner's any more, the node is taken out of every list read; there,
-  # its claim is the one that answer names.
+  # what the answer says, and when another account's CLI token is bound to
+  # it, since that token is about to be ended on it. The later answer is the
+  # one believed: gone, or not this owner's any more, the node is taken out
+  # of every list read; there, its claim is the one that answer names.
   #
   # A live row that names no claim is not taken for a listed one that was
   # made in its owner's hold. Every claim made in a hold is removed when the
@@ -448,6 +467,7 @@ defmodule SixnetAccounts.Control.Events do
     nodes = listed(lists)
     rows = rows(nodes)
     holds = holds(nodes)
+    bound = MapSet.new(left_behind(nodes), &elem(&1, 0))
     org_of = for {org_id, in_org} <- lists, id <- Map.keys(in_org), into: %{}, do: {id, org_id}
     none = MapSet.new()
 
@@ -459,7 +479,8 @@ defmodule SixnetAccounts.Control.Events do
         settled?(row, node, standing, holds) ->
           {:cont, {:ok, lists, arrived, late}}
 
-        standing in [:ask, :taken, :same] or Map.has_key?(holds, node.owner) ->
+        standing in [:ask, :taken, :same] or Map.has_key?(holds, node.owner) or
+            node.node_id in bound ->
           case again(org_of[node.node_id], node) do
             {:ok, fresh} ->
               lists = replace_claim(lists, fresh)
@@ -646,7 +667,7 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
-  defp write(events, from, token, lists, gone, arrived, held) do
+  defp write(events, from, token, lists, gone, arrived, held, left) do
     ours =
       from(s in State,
         where: s.id == 1 and s.cursor == ^from and s.consumer_token == ^token,
@@ -656,7 +677,7 @@ defmodule SixnetAccounts.Control.Events do
     if Repo.exists?(ours) do
       now = DateTime.utc_now()
       {new, seen} = Enum.split_with(listed(lists), &(&1.node_id in arrived))
-      lock_owners(Enum.filter(new ++ seen, &(&1.node_id in held)))
+      lock_owners(Enum.filter(new ++ seen, &(&1.node_id in held)), left)
 
       claim(new, now)
       keep(seen, now)
@@ -666,6 +687,7 @@ defmodule SixnetAccounts.Control.Events do
         set: [removed_at: now, removal_refused_at: nil, updated_at: now]
       )
 
+      end_left(left, now)
       told = for node <- new ++ seen, do: {device(node), outcome(node, arrived, held, now)}
 
       if events != [], do: Anchor.keep(List.last(events))
@@ -697,16 +719,53 @@ defmodule SixnetAccounts.Control.Events do
     end
   end
 
-  # The account rows and then the personal organisations of the owners whose
-  # devices are to be removed, each in the order of its id. See "Locks" in
-  # the module's documentation.
-  defp lock_owners(nodes) do
+  # The account rows of the owners whose devices are to be removed and of
+  # the accounts whose tokens are to be ended (`left`), and then those
+  # owners' personal organisations, each in the order of its id. See "Locks"
+  # in the module's documentation.
+  defp lock_owners(nodes, left) do
     owners = nodes |> Enum.map(& &1.owner) |> Enum.uniq() |> Enum.sort()
-    for owner <- owners, do: :ok = Tokens.lock_account(owner)
+    :ok = Tokens.lock_accounts(owners ++ Enum.map(left, &elem(&1, 1)))
 
     for id <- owners |> Enum.map(&Orgs.personal(%Account{id: &1}).id) |> Enum.sort(),
         do: Orgs.lock(id)
 
+    :ok
+  end
+
+  ## A token left bound to a node that is another account's now
+
+  # A device is one node whoever has it, and a CLI token stays bound to the
+  # node it enrolled. When the node is written as another account's claim, a
+  # token of the account that had it is still bound to it, and would keep
+  # the one that has it now from binding theirs.
+  #
+  # These are those tokens, each as its node and its account: the ones bound
+  # to one of `nodes` that are not the owner's the control API names for it.
+  # They are read before the transaction, so that their accounts' rows can
+  # be taken with the others, in order (`lock_owners/2`).
+  #
+  # A device that is only gone, from every organisation of its owner's, is
+  # not another account's: its owner's token is left, as it is when the
+  # device leaves 6net by itself.
+  defp left_behind(nodes) do
+    owners = Map.new(nodes, &{&1.node_id, &1.owner})
+
+    Repo.all(
+      from(t in CliToken,
+        where: t.node_id in ^Map.keys(owners) and is_nil(t.revoked_at),
+        order_by: [t.account_id, t.id],
+        select: {t.node_id, t.account_id}
+      )
+    )
+    |> Enum.reject(fn {node_id, account_id} -> owners[node_id] == account_id end)
+  end
+
+  # Ends them, under their accounts' rows (`lock_owners/2`), each as ending
+  # it always does: an account whose token had a key out is held by a window
+  # of its own, which is set against that account's devices and no other's.
+  defp end_left(left, now) do
+    for {node_id, account_id} <- left, do: :ok = Tokens.end_bound(node_id, [account_id], now)
     :ok
   end
 
@@ -852,7 +911,7 @@ defmodule SixnetAccounts.Control.Events do
   # time, and `:known` after.
   #
   # The caller holds the owner's account row and their personal organisation
-  # (`lock_owners/1`).
+  # (`lock_owners/2`).
   defp remove_held(%{node_id: node_id, account_id: owner, enrollment_id: claim}, now) do
     personal = Orgs.personal(%Account{id: owner})
     device = %Device{node_id: node_id, account_id: owner, enrollment_id: claim}
@@ -864,7 +923,7 @@ defmodule SixnetAccounts.Control.Events do
 
     cond do
       Commands.removing_device?(personal, device) ->
-        end_tokens(node_id, owner, now)
+        :ok = Tokens.end_bound(node_id, [owner], now)
         :already
 
       is_nil(claim) ->
@@ -882,20 +941,9 @@ defmodule SixnetAccounts.Control.Events do
           set: [removal_refused_at: nil, updated_at: now]
         )
 
-        end_tokens(node_id, owner, now)
+        :ok = Tokens.end_bound(node_id, [owner], now)
         :removing
     end
-  end
-
-  defp end_tokens(node_id, owner, now) do
-    bound =
-      from(t in CliToken,
-        where: t.node_id == ^node_id and t.account_id == ^owner and is_nil(t.revoked_at),
-        lock: "FOR UPDATE"
-      )
-
-    for token <- Repo.all(bound), do: Tokens.end_token(token, now)
-    :ok
   end
 
   ## A hold, and the devices that were there before it
@@ -1015,8 +1063,9 @@ defmodule SixnetAccounts.Control.Events do
         case covered(account, Enum.map(windows, &elem(&1, 1)), places) do
           {:ok, covered} ->
             ids = Enum.map(windows, &elem(&1, 0))
+            left = left_behind(covered)
 
-            case Repo.transact(fn -> assess(account, ids, covered, token) end) do
+            case Repo.transact(fn -> assess(account, ids, covered, left, token) end) do
               {:ok, told} -> tell(told)
               {:error, :moved} -> :ok
             end
@@ -1119,13 +1168,13 @@ defmodule SixnetAccounts.Control.Events do
   end
 
   # Under the account's row and its personal organisation, taken before any
-  # device's row is written (`lock_owners/1`). A window that began while the
+  # device's row is written (`lock_owners/2`). A window that began while the
   # network was read is not among `ids`, and is done on the next poll.
-  defp assess(account, ids, covered, token) do
+  defp assess(account, ids, covered, left, token) do
     ours = from(s in State, where: s.id == 1 and s.consumer_token == ^token, lock: "FOR UPDATE")
 
     if Repo.exists?(ours) do
-      lock_owners([%{owner: account.id}])
+      lock_owners([%{owner: account.id}], left)
       now = DateTime.utc_now()
       Repo.update_all(from(h in EnrolmentHold, where: h.id in ^ids), set: [assessed_at: now])
       tell_row(account.id, ids, now)
@@ -1137,6 +1186,7 @@ defmodule SixnetAccounts.Control.Events do
       # the same claim listed again while it is on its way out is not taken
       # for another.
       keep(Enum.filter(covered, &(standing(rows[&1.node_id], &1) == :taken)), now)
+      end_left(left, now)
 
       # A claim written here for the first time has not been announced.
       arrived = MapSet.new(new, & &1.node_id)
