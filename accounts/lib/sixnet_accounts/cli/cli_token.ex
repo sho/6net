@@ -6,8 +6,9 @@ defmodule SixnetAccounts.Cli.CliToken do
   It belongs to one device. `node_id` is set once and never changes. A token
   ends when it is revoked, when it was never used within ten minutes of its
   issue, when it has no device an hour after its issue, and after 90 days
-  unused unless it is bound to a device its account has, which it then lasts
-  as long as the sign-in of (`SixnetAccounts.Cli.Tokens.live/0`).
+  unused unless it is bound to a device its account has: then it lasts as
+  long as that device's sign-in, and 90 days past its lapse
+  (`SixnetAccounts.Cli.Tokens.live/0`).
   """
 
   use SixnetAccounts.Schema

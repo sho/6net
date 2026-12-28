@@ -10,6 +10,7 @@ defmodule SixnetAccounts.Release do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Control.Handles
   alias SixnetAccounts.Control.HistoricalHolds
   alias SixnetAccounts.Control.Reconcile
@@ -131,6 +132,25 @@ defmodule SixnetAccounts.Release do
       %Account{id: id} -> {:ok, id}
       nil -> {:error, :no_such_account}
     end
+  end
+
+  @doc """
+  Brings every device's sign-in that runs later than `days` from now down to
+  that, and answers how many. With an account's id, only that account's.
+
+      bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_sign_ins(7)'
+
+  It cuts people off before the date they were shown, on purpose: for after a
+  compromise. `0` lapses every device now. Each device's token is refused from
+  the new time at once, and the control API is told within a minute or so by
+  the running service. A person signs in again on the device as usual.
+  See "When a device's sign-in lapses" in the README.
+  """
+  def cut_sign_ins(days, account_id \\ nil) when is_integer(days) and days >= 0 do
+    account_id = account_id && Ecto.UUID.cast!(account_id)
+    count = with_repo(fn -> DeviceExpiry.cut(days, account_id) end)
+    IO.puts("cut: #{count} device(s) now signed in for #{days} day(s) at most")
+    count
   end
 
   defp with_repo(fun) do

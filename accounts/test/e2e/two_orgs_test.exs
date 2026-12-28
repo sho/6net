@@ -1245,6 +1245,18 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert {^ours, false} = claim.()
     assert shown.(latest) == ours
 
+    # An operator cuts sign-ins down. That is the one thing that moves a time
+    # earlier: here at once, and in the claim once the worker has sent it.
+    assert DeviceExpiry.cut(7, ada.id) == 1
+    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
+
+    assert %Device{sign_in_expires_at: cut_to, sign_in_expiry_send: nil} =
+             Repo.get!(Device, laptop)
+
+    assert_in_delta days.(cut_to), 7, 0.01
+    assert {^cut_to, false} = claim.()
+    assert shown.(latest) == cut_to
+
     # Lapsed again, it can still be logged out: `6net logout` removes the
     # device with the token it has, and that ends the token.
     Repo.update_all(from(d in Device, where: d.node_id == ^laptop),

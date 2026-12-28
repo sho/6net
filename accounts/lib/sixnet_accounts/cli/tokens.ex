@@ -9,7 +9,8 @@ defmodule SixnetAccounts.Cli.Tokens do
 
     * ten minutes after its issue, if it was never used;
     * an hour after its issue, if it is bound to no device;
-    * after 90 days unused, unless it is bound to a device its account has.
+    * after 90 days unused, unless it is bound to a device its account has
+      whose sign-in has not been lapsed for 90 days.
 
   Its account must be `active` as well. Each of these is read at every use
   (`live/0`), so nothing has to run for a token to end.
@@ -29,6 +30,16 @@ defmodule SixnetAccounts.Cli.Tokens do
   for has no sign-in to go by: the device was removed where this service did
   not end its tokens, has become another account's, or has not been seen yet.
   Such a token still ends after 90 days unused.
+
+  A lapsed device's token does not last for ever either. For 90 days after
+  the lapse it is still a token, good for logging the device out and nothing
+  else. After that it ends as any unused token does: a refused call is not a
+  use, so it has by then gone unused for longer than 90 days.
+
+  Ending by going unused is only read, never written. So before a node is
+  written as claimed again, the tokens bound to it that have ended are
+  revoked (`revoke_ended/1`): a token that ended while its device was removed
+  must not work again because the device is back.
 
   ## Join material outlives its token
 
@@ -65,16 +76,39 @@ defmodule SixnetAccounts.Cli.Tokens do
   @doc "What every token starts with."
   def prefix, do: @prefix
 
+  @doc """
+  Revokes the tokens bound to these nodes that have ended by themselves. Call
+  it in the transaction that writes the nodes as claimed, before it does:
+  whether a token has ended is read from its device's row as it is now.
+  """
+  @spec revoke_ended([Ecto.UUID.t()]) :: :ok
+  def revoke_ended(node_ids) do
+    working = from(t in live(), where: t.node_id in ^node_ids, select: t.id)
+
+    Repo.update_all(
+      from(t in CliToken,
+        where: t.node_id in ^node_ids and is_nil(t.revoked_at),
+        where: t.id not in subquery(working)
+      ),
+      set: [revoked_at: DateTime.utc_now()]
+    )
+
+    :ok
+  end
+
   @doc "Tokens that work now."
   def live do
     now = DateTime.utc_now()
+    idle = DateTime.add(now, -@idle_days, :day)
 
-    # The device a token is bound to, while its account has it: what such a
-    # token lasts by, in place of how long it has gone unused.
+    # The device a token is bound to, while its account has it and its
+    # sign-in has not been lapsed for as long as an unused token is given:
+    # what such a token lasts by, in place of how long it has gone unused.
     device =
       from(d in Device,
         where: d.node_id == parent_as(:token).node_id,
-        where: d.account_id == parent_as(:token).account_id and is_nil(d.removed_at)
+        where: d.account_id == parent_as(:token).account_id and is_nil(d.removed_at),
+        where: d.sign_in_expires_at > ^idle
       )
 
     from(t in CliToken,
@@ -88,9 +122,7 @@ defmodule SixnetAccounts.Cli.Tokens do
           t.inserted_at > ^DateTime.add(now, -@unused_minutes, :minute),
       where:
         not is_nil(t.node_id) or t.inserted_at > ^DateTime.add(now, -@unbound_minutes, :minute),
-      where:
-        coalesce(t.last_used_at, t.inserted_at) > ^DateTime.add(now, -@idle_days, :day) or
-          exists(device)
+      where: coalesce(t.last_used_at, t.inserted_at) > ^idle or exists(device)
     )
   end
 

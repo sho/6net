@@ -107,6 +107,34 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       refute live?(text)
     end
 
+    test "one bound to a device whose sign-in lapsed 90 days ago ends as an unused one does", %{
+      ada: ada
+    } do
+      laptop = device!(ada)
+      {text, token} = cli_login!(ada, %{"node_id" => laptop.node_id})
+      age(token, [:inserted_at, :last_used_at], 400 * 86_400)
+
+      lapsed = fn seconds_ago ->
+        Repo.update_all(from(d in Device, where: d.node_id == ^laptop.node_id),
+          set: [sign_in_expires_at: DateTime.add(DateTime.utc_now(), -seconds_ago)]
+        )
+      end
+
+      # A minute short of 90 days lapsed it is a token still, though refused.
+      lapsed.(90 * 86_400 - 60)
+      assert Tokens.live?(token.id)
+      assert {:lapsed, _token, _account} = Tokens.authenticate("Bearer " <> text)
+
+      # A minute past, it has ended.
+      lapsed.(90 * 86_400 + 60)
+      refute Tokens.live?(token.id)
+      assert Tokens.authenticate("Bearer " <> text) == :error
+
+      # One used within 90 days is not ended by that: it is not unused.
+      age(token, [:last_used_at], -390 * 86_400)
+      assert Tokens.live?(token.id)
+    end
+
     test "one bound to no device ends an hour after its issue, whatever devices its account has",
          %{ada: ada, text: text, token: token} do
       device!(ada)

@@ -186,6 +186,52 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
     end
   end
 
+  # A lapsed device's token does not last for ever. For 90 days after the lapse
+  # it is still a token, good for logging the device out; after that it has
+  # ended, as any token unused for that long has.
+  for {path, done} <- [{"/cli/v1/device", 200}, {"/cli/v1/token", 204}] do
+    test "a lapsed device's token logs out by DELETE #{path} for 90 days after the lapse, and then has ended",
+         ctx do
+      %{ada: ada} = ctx
+
+      lapsed! = fn days ->
+        device = device!(ada, sign_in_expires_at: in_days(30))
+        {text, token} = cli_login!(ada, %{"node_id" => device.node_id})
+        unused!(token)
+
+        Repo.update_all(from(d in Device, where: d.node_id == ^device.node_id),
+          set: [sign_in_expires_at: in_days(-days)]
+        )
+
+        {text, token, device}
+      end
+
+      # Inside the 90 days it is refused as a lapsed device's, and logs out.
+      {text, token, _device} = lapsed!.(89)
+
+      assert text |> cli() |> get("/cli/v1/me") |> json_response(401) == %{
+               "error" => "device_expired"
+             }
+
+      assert SixnetAccounts.Cli.Tokens.live?(token.id)
+      assert text |> cli() |> delete(unquote(path)) |> response(unquote(done))
+      assert %CliToken{revoked_at: %DateTime{}} = Repo.get!(CliToken, token.id)
+
+      # Past them it is nobody's credentials, and is not listed as a token.
+      {text, token, device} = lapsed!.(91)
+      ControlStub.expect_silence()
+
+      for call <- [&get(&1, "/cli/v1/me"), &delete(&1, unquote(path))] do
+        assert text |> cli() |> call.() |> json_response(401) == %{"error" => "unauthorized"}
+      end
+
+      refute SixnetAccounts.Cli.Tokens.live?(token.id)
+      refute token.id in Enum.map(SixnetAccounts.Cli.Tokens.list(ada), & &1.id)
+      assert %Device{removed_at: nil} = Repo.get!(Device, device.node_id)
+      assert %CliToken{revoked_at: nil} = Repo.get!(CliToken, token.id)
+    end
+  end
+
   # A token bound to a node its account has no device for has no sign-in to go
   # by, so it still ends after 90 days unused: an ended token is nobody's
   # credentials, and logging out then takes a login.
