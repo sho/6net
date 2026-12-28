@@ -45,7 +45,12 @@ and a test keeps the [worked example](#a-worked-example) and the
   kind the tenant defined with `reach` `gateway`) is taken out of every rule
   whose source is not the gateway, from the moment the service is declared,
   approved or not, until it is removed. A rule may name the gateway as its
-  source; `*` as a source does not include it.
+  source; `*` as a source does not include it. Such a port is closed to the
+  other devices of its own organisation by the control plane and, for the two
+  kinds named, bound by the client on the device's address in that
+  organisation; another tenant's organisation the device has a place in
+  governs the device's address there by its own policy, and `GET /check`
+  there answers by that policy.
 - **A policy cannot reach a service of a kind this release does not know.** A
   later release may have written a service whose kind this one has no answers
   for. Its port is taken out of every rule, whatever the rule's source, the
