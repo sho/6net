@@ -29,11 +29,22 @@ and a test keeps the [worked example](#a-worked-example) and the
   organisation, and neither policy can name the other's addresses. The only
   way across is a [link](#links-between-organisations), which both
   organisations must agree to.
-- **A policy cannot reach what is the gateway's alone.** `*` does not include
-  the organisation's gateway. A port that only the gateway may reach (a
-  service of kind `site_runtime` or `vmrunner`) is taken out of every rule
-  whose source is not the gateway, from the moment the service is declared,
-  approved or not, until it is removed.
+- **A policy opens nothing at the gateway.** The organisation's gateway is
+  the platform's machine. It is the node of the organisation's gateway
+  listener, from the moment that listener is declared, approved or not, until
+  it is removed. No rule has it as a destination, however the rule names it:
+  `*`, a tag, a group, a handle, a name in `hosts`, the node's name, its
+  address, or a prefix it is inside. A destination that names other devices
+  too still opens them. An [export](#exports) that names the gateway exports
+  nothing of it. A device reaches the gateway by the path the platform
+  grants to the gateway's own listener, and by nothing a policy says. A
+  policy's own [test](#tests) that expects a way in to the gateway therefore
+  fails, and the policy is refused.
+- **A policy cannot reach what is the gateway's alone.** A port that only the
+  gateway may reach (a service of kind `site_runtime` or `vmrunner`) is taken
+  out of every rule whose source is not the gateway, from the moment the
+  service is declared, approved or not, until it is removed. A rule may name
+  the gateway as its source; `*` as a source does not include it.
 - **A policy cannot reach a service of a kind this release does not know.** A
   later release may have written a service whose kind this one has no answers
   for. Its port is taken out of every rule, whatever the rule's source, the
@@ -169,6 +180,13 @@ A bare name is not checked against anything when the policy is saved, so that
 a policy can name a person or device before they arrive. If it matches nothing
 at that moment, the answer carries a [warning](#warnings) and the rule matches
 nothing until it does.
+
+A destination that names the organisation's gateway and nothing else opens
+nothing, [whatever names it](#what-a-policy-can-and-cannot-do). The policy is saved, and
+the answer carries the [warning](#warnings) `gateway_destination`. A
+destination that names the gateway among other devices opens the others and
+draws no warning. Neither does an [export](#exports) that names the gateway
+alone: it exports nothing, and the save says nothing of it.
 
 ## Ports and protocols
 
@@ -410,7 +428,9 @@ absent.
 
 ### Warnings
 
-A warning does not stop a save. It says a rule matches nothing yet.
+A warning does not stop a save. It says a rule matches nothing yet, or, for
+`gateway_destination`, that it opens nothing while the gateway is all its
+destination names.
 
 | `code` | What it means |
 |---|---|
@@ -418,6 +438,7 @@ A warning does not stop a save. It says a rule matches nothing yet.
 | `unmatched_selector` | A handle in a group, or a bare name in a rule, matches no member, device or host of the organisation now |
 | `unlinked_export_target` | An export names an organisation with no accepted link from this one |
 | `unlinked_consumer_selector` | A `link:` selector names an organisation with no accepted link to this one |
+| `gateway_destination` | A destination of a rule names the organisation's gateway and no other device now. A policy opens nothing at the gateway, so the destination opens nothing until it names another device too, as a tag does once another device carries it |
 
 ## Where the code and the design differ
 

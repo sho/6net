@@ -145,6 +145,13 @@ type Client struct {
 	Dir, Hostname string
 	Interface     bool
 	Lifecycle     Lifecycle
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is, which is what the client did before it closed
+	// them. False, the default, closes it within a few seconds of the node
+	// being told. It reaches the connections this process holds over the
+	// overlay; with Interface, another program's connection on the
+	// interface is that program's, and is not closed either way.
+	LeaveWithdrawnOpen bool
 	// EgressPort explicitly opts a userspace server into offering a relay.
 	EgressPort int
 	// Forward carries a single server-declared forwardable service to a local
@@ -333,6 +340,7 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 			Socks5:        proxy,
 			ForwardShares: c.ForwardShares,
 		}
+		opts.LeaveWithdrawnOpen = c.LeaveWithdrawnOpen
 		return serve.Run(ctx, opts, deps)
 	})
 }

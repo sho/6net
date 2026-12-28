@@ -198,7 +198,11 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		node.Close()
 		nodeClosed()
 	}()
+	node.SayClosed(say)
 	say("%s joined as %s with %d address(es)", version.String(), cfg.Join.Hostname, len(addresses))
+	if cfg.Join.LeaveWithdrawnOpen {
+		say(enroll.WithdrawnLeftOpen, gateway.VarLeaveWithdrawnOpen)
+	}
 
 	// This gateway reaches the control plane without the overlay, so its config
 	// channel can still say the node was revoked. The head may say it first, and

@@ -96,15 +96,19 @@ defmodule Sixnet.Overlay.NodeService do
   for, whatever it carries. `Sixnet.Overlay.Policy.Compiler` asks each
   whether it is for others and keeps a rule off the port of one that is not,
   before it is approved as after, which it can only do for a row it was
-  handed. A declared service of a kind in the table that is for others closes
-  nothing, so it is left out.
+  handed. And a declared gateway listener: the compiler opens nothing at the
+  gateway from the moment its listener is declared, and has to be handed the
+  listener to know which node that is. A declared service of any other kind in
+  the table that is for others closes nothing, so it is left out.
   """
   @spec read_by_policy() :: Ecto.Query.dynamic_expr()
   def read_by_policy do
+    left_out = Kinds.for_others() -- [:gateway]
+
     dynamic(
       [service],
       service.status == :approved or
-        (service.status == :declared and service.kind not in ^Kinds.for_others())
+        (service.status == :declared and service.kind not in ^left_out)
     )
   end
 

@@ -93,6 +93,13 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 			restartEnvironment(t, store.Dir)
 			t.Setenv(enroll.VarHeadURL, head.URL)
 			t.Setenv(gateway.VarUpstream, upstream.URL)
+			// One of the gateways that gets as far as joining is told to leave
+			// open a connection whose access is withdrawn, and says so as it
+			// starts; the others are not, and say nothing of it.
+			leavesOpen := tc.by == "nobody"
+			if leavesOpen {
+				t.Setenv(gateway.VarLeaveWithdrawnOpen, "1")
+			}
 			// Left by an earlier revocation that was undone: a served gateway
 			// clears it.
 			if err := store.MarkRevoked(time.Now(), "test"); err != nil {
@@ -142,6 +149,9 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 
 			if code := <-done; code != tc.code {
 				t.Fatalf("exit %d, want %d:\n%s", code, tc.code, stderr.String())
+			}
+			if said := strings.Contains(stdout.String(), gateway.VarLeaveWithdrawnOpen+" is set: "); said != leavesOpen {
+				t.Fatalf("said that %s is set: %t, want %t:\n%s", gateway.VarLeaveWithdrawnOpen, said, leavesOpen, stdout.String())
 			}
 			last, err := store.LoadStatus()
 			if tc.code == exitcodes.OK {

@@ -4,6 +4,10 @@ go 1.26.4
 
 require (
 	github.com/coder/websocket v1.8.12 // indirect
+	// netipx is a direct require because internal/tsnode gives the engine's
+	// filter the set of addresses it takes: the version is whichever the
+	// engine uses, and moves with the tailscale pin.
+	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba
 	golang.org/x/net v0.61.0
 	golang.org/x/sys v0.51.0
 	// gvisor is a DIRECT require because internal/tsnode reaches netstack.Impl's
@@ -51,7 +55,6 @@ require (
 	github.com/vishvananda/netns v0.0.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
-	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
 	golang.org/x/crypto v0.58.0 // indirect
 	golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b // indirect
 	golang.org/x/image v0.47.0 // indirect

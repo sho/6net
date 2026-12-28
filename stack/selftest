@@ -3,6 +3,10 @@
 # tried on scenarios made up here. No stack is started and nothing is built:
 # it takes a second or two, and runs before the stack does in CI.
 #
+# It also tries the one check of a scenario's that a run meets only by the
+# luck of a race: why a stream through a gateway lease ended (lease_closed_why),
+# on made-up ends and a made-up gateway log.
+#
 # What it holds is in the names of the cases below. The one that matters most:
 # a scenario marked as expected to fail counts as expected only when it fails
 # at the step its mark names. Before that rule a mark hid whatever else went
@@ -166,6 +170,67 @@ LOG
 scenario_x() { passes; }
 try "a run ends with what the head asked: its busiest minute, and how often it was refused, and nobody else's refusals" \
   0 "HEAD  asked the control plane 3 times: 2 in its busiest minute, of the 600 a minute it is answered, and 1 refused" -- x
+
+say
+say "why a stream through a gateway lease ended"
+
+# A made-up lease: the gateway at ::1 dialled the device at ::3, port 9103,
+# and the stream ended at both ends. What each end read, and what the
+# gateway's log says, is what each case makes up.
+GATEWAY_LINE_WAIT=0
+mkdir "$RUN/streams"
+# lease READ-AT-THE-DIALLING-END READ-AT-THE-LISTENING-END [LINE...]: the two
+# ends' files, and the gateway's log with those lines and no others.
+lease() {
+  local dial=$1 listen=$2
+  shift 2
+  jq -n --arg err "$dial" '{name: "lease", side: "dial", local: "127.0.0.1:50000", remote: "127.0.0.1:7443",
+    rx: 9, last_rx_at: 100, longest_gap: 1, read_err: $err, read_err_at: 104}' > "$RUN/streams/lease.dial.json"
+  jq -n --arg err "$listen" '{name: "lease", side: "listen", local: "[fd06:6e7:0:1:15::3]:9103",
+    remote: "[fd06:6e7:0:1:15::1]:40000", rx: 9, last_rx_at: 100, longest_gap: 1, read_err: $err, read_err_at: 104}' \
+    > "$RUN/streams/lease.listen.json"
+  printf '%s\n' "config rev 7 applied" "$@" > "$RUN/log/gateway.log"
+}
+scenario_x() { lease_closed_why lease; }
+told="tsnode: the connection was closed: access to it was withdrawn"
+
+lease EOF "$told"
+try "the listening end was told why, and the gateway said nothing: it passes" \
+  0 "ok  an end of the stream lease was told that access to it was withdrawn" -- x
+
+lease "$told" EOF
+try "the dialling end was told why: it passes" \
+  0 "ok  an end of the stream lease was told that access to it was withdrawn" -- x
+
+lease EOF EOF "closed the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15::3 port 9103: access to it was withdrawn"
+try "both ends read the end of the stream, and the gateway said it closed this connection because access was withdrawn: it passes" \
+  0 "ok  neither end of the stream lease was told why it ended, and the gateway said why" -- x
+
+lease EOF EOF
+try "both ends read the end of the stream and the gateway said nothing: it fails" \
+  1 "NO  neither end of the stream lease was told that access to it was withdrawn, and the gateway did not say that it closed it for that" -- x
+
+lease EOF EOF "closed the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15::3 port 9102: access to it was withdrawn"
+try "the gateway's line is for another port of the same device: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "closed the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15::4 port 9103: access to it was withdrawn"
+try "the gateway's line is for the same port of another device: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "closed the connection from fd06:6e7:0:1:16::1 to fd06:6e7:0:1:15::3 port 9103: access to it was withdrawn"
+try "the gateway's line is from its address in another organisation: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "closed the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15::3 port 9103" \
+  "the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15::3 port 9103 was dialled 30s ago and this node's own rules have not admitted it yet"
+try "the gateway spoke of this connection, and not of closing it because access was withdrawn: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+rm -f "$RUN/streams/lease.listen.json"
+try "the listening end has no record of the connection: it fails, and says so" \
+  1 "NO  the listening end of the stream lease does not say which connection it was" -- x
+unset GATEWAY_LINE_WAIT
 
 say
 if [ "$failures" != 0 ]; then

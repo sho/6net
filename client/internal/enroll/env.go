@@ -76,6 +76,11 @@ type Env struct {
 	// No variable sets it: it is `serve --interface`'s, and every other node
 	// joins in userspace.
 	Interface bool
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is (tsnode.Options). VarLeaveWithdrawnOpen sets it
+	// for a node that reads its environment, and each library entry point
+	// has an option; `6net serve` has neither, and always closes them.
+	LeaveWithdrawnOpen bool
 	// Via is how the claim this join makes is recorded (state.ViaLogin or
 	// state.ViaEnrollment). No variable sets it, and empty is an enrolment
 	// handed to the device: only `6net login` knows it is 6net's own accounts
@@ -139,7 +144,27 @@ const (
 	// loopback port; set pins it, so the Builder can point HTTPS_PROXY at a port
 	// it chose rather than one it has to read back.
 	VarProxyPort = "OVERLAY_PROXY_PORT"
+	// VarLeaveWithdrawnOpen, set to 1, has the node leave a connection that
+	// is open when access to it is withdrawn as it is, which is what every
+	// node before this one did. Unset, or 0, the node closes it
+	// (tsnode/standing.go). It is here so that going back does not need
+	// another build. Any other value is refused: this is a variable somebody
+	// sets when something has gone wrong, and a node that took "true" for
+	// unset would go on closing what it had just been told to leave.
+	VarLeaveWithdrawnOpen = "OVERLAY_LEAVE_WITHDRAWN_OPEN"
 )
+
+// WithdrawnLeftOpen is what a program says, once and before its node comes
+// up, when the node is to leave open the connections whose access is
+// withdrawn (Env.LeaveWithdrawnOpen): a node that was started that way by a
+// variable it inherited would otherwise leave no trace of it. What it names
+// is what set it, which for a program that read its environment is
+// VarLeaveWithdrawnOpen.
+const WithdrawnLeftOpen = "%s is set: a connection that is open when access to it is withdrawn is left open"
+
+// EnvLeaveWithdrawnOpen is what WithdrawnLeftOpen names in a program that
+// was handed its Env and did not read it.
+const EnvLeaveWithdrawnOpen = "Env.LeaveWithdrawnOpen"
 
 // Read reads the join environment from the process.
 func Read() (Env, error) { return ReadEnv(os.LookupEnv) }
@@ -296,7 +321,30 @@ func readNode(lookup func(string) (string, bool)) (Env, error) {
 	// ephemeral by default is a machine the head forgets.
 	env.Ephemeral = flag(lookup, VarEphemeral)
 
+	if env.LeaveWithdrawnOpen, err = LeaveWithdrawnOpen(lookup); err != nil {
+		return Env{}, err
+	}
+
 	return env, nil
+}
+
+// LeaveWithdrawnOpen reads VarLeaveWithdrawnOpen: 1 is to leave open
+// connections as they are when access is withdrawn, and 0 or nothing is to
+// close them. Anything else is refused: a switch that is mistyped is not one
+// to guess at.
+func LeaveWithdrawnOpen(lookup func(string) (string, bool)) (bool, error) {
+	switch raw, _ := lookup(VarLeaveWithdrawnOpen); raw {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, usage(fmt.Errorf(
+			"%s is %q, and it is 1 to leave open connections as they are when access is "+
+				"withdrawn, or 0 or unset to close them",
+			VarLeaveWithdrawnOpen, raw,
+		))
+	}
 }
 
 // readEnrollment reads the three variables a FIRST join is handed and nothing
