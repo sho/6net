@@ -45,6 +45,20 @@ defmodule Sixnet.Overlay.UserGrants do
       withdraw the reach grants an admin made there for good, while an active
       grant there only delays the World until the gateway returns.
 
+  ## A place that is a link's
+
+  A device may also be in an organization because another exports it there
+  over a link (`NodeGrant.link_id`, `Sixnet.Overlay.OrgLinks`). That place
+  follows the export and the link, not its owner's memberships, and it is the
+  link's to make and to end. So the second and third steps leave it as it
+  is: one that is active is not ended where its owner is no member, which is
+  where an exported device ordinarily is, and one that has ended is not
+  brought back where they are one, whatever ended it. `ensure_member_grant/4`
+  answers `:obsolete` for it. Ending the device's own place in the provider still
+  ends the places the provider's links gave it
+  (`Sixnet.Overlay.Grants.deactivate/3`), and a person's last membership
+  ending still lets the device go, with every place it holds in the tenant.
+
   Idempotent; a second run answers `{:ok, %{ensured: [], ended: []}}`.
 
   Run by `Sixnet.Overlay.UserGrantWorker`, enqueued in the same transaction
@@ -476,8 +490,15 @@ defmodule Sixnet.Overlay.UserGrants do
   # reconciliation ended it, or if it ended before the device was last claimed.
   # Letting a device go ends every grant it had, and a person who joins with it
   # again is starting over: no admin has ended the place it is asking for.
+  #
+  # A place a link made is never ours, whatever ended it: the link's sweep
+  # brings it back while the link stands (`Sixnet.Overlay.OrgLinks`). This
+  # asks before `Grants.ensure/4` is, which would answer `:obsolete` for it,
+  # because that answer comes from a transaction inside this one and would
+  # roll the whole run back.
   defp ours_to_ensure?(nil), do: true
   defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
+  defp ours_to_ensure?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: false
 
   defp ours_to_ensure?(%NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id}) do
     case last_end(grant_id) do
@@ -534,9 +555,11 @@ defmodule Sixnet.Overlay.UserGrants do
     end)
   end
 
+  # A place a link made is not a membership's to end: the moduledoc says why.
   defp end_each(grants, member_of) do
     grants
-    |> Enum.filter(&(&1.status == :active and not MapSet.member?(member_of, &1.organization_id)))
+    |> Enum.filter(&(&1.status == :active and is_nil(&1.link_id)))
+    |> Enum.reject(&MapSet.member?(member_of, &1.organization_id))
     |> Enum.sort_by(& &1.organization_id)
     |> Enum.reduce_while({:ok, []}, fn grant, {:ok, done} ->
       organization = Repo.get!(Network, grant.organization_id)

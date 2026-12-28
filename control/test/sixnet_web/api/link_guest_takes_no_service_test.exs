@@ -50,7 +50,6 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.Services
-  alias Sixnet.Overlay.UserGrants
   alias Sixnet.Release
   alias Sixnet.Repo
 
@@ -572,13 +571,13 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
       assert [{own, :platform_default, :active}] == paths_in(late)
     end
 
-    # Today a person's reconcile ends the place their device holds by a link
-    # in an organisation they are not a member of, and brings it back once
-    # they are one (`Sixnet.Overlay.UserGrants`). Bringing it back is the
-    # derivation every place gets when it is granted or reactivated.
-    test "its place brought back by its owner's reconcile is given none", ctx do
-      assert {:ok, _ended} = UserGrants.reconcile(ctx.ops)
-      assert %NodeGrant{status: :inactive} = guest!(ctx.phone, ctx.acme)
+    # A link's place is brought back by the link's sweep, which derives
+    # nothing for it. The two derivations any other place is given when it is
+    # made or brought back are asked here as well: neither opens it a path,
+    # and neither stops at the path it would be refused.
+    test "its place brought back is given none, by the sweep or by a derivation", ctx do
+      actor = Actor.system(:overlay_membership, network_id: ctx.acme)
+      {:ok, _ended} = Grants.deactivate(actor, guest!(ctx.phone, ctx.acme), "membership ended")
 
       # The owner joins the consumer, with a device of their own there that
       # serves `ssh` to their other devices.
@@ -587,11 +586,15 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
       put = "/networks/#{ctx.acme}/nodes/#{tablet}/services/22"
       call!(ctx.cred, :put, put, 200, %{kind: "ssh", approve: true}, acting(ctx.ops))
 
-      assert {:ok, _ensured} = UserGrants.reconcile(ctx.ops)
+      assert %{made: 1} = OrgLinks.sweep(Actor.system(:link_sweep))
 
       # Back, and still the link's.
       link = ctx.link
-      assert %NodeGrant{status: :active, link_id: ^link} = guest!(ctx.phone, ctx.acme)
+      assert %NodeGrant{status: :active, link_id: ^link} = place = guest!(ctx.phone, ctx.acme)
+      assert held(ctx, ctx.phone) == []
+
+      assert {:ok, []} = Grants.derive_platform_defaults(Actor.system(:test), place)
+      assert {:ok, []} = OwnerReach.for_grant(Actor.system(:test), place, [])
       assert held(ctx, ctx.phone) == []
       assert in_consumer(ctx, ctx.phone) == @both_allow
     end

@@ -217,6 +217,16 @@ defmodule Sixnet.Overlay.Grants do
   `:owner_id` in `opts` is the person, machine or runtime the caller decided
   this for. A node that is somebody else's in this organization by the time the
   locks are held is `:obsolete`, as is one its tenant has no claim on at all.
+
+  ## A place that is a link's
+
+  A place a link made (`NodeGrant.link_id`) is the link's to make and to end:
+  `ensure_link_guest/5` and `deactivate_link_guest/4`, for
+  `Sixnet.Overlay.OrgLinks`, which follows the provider's exports. One that is
+  active is answered as it stands, like any other. One that has ended is
+  `:obsolete` and is not brought back here, whoever asks and whatever ended
+  it: a `reactivated` written here would name no link, and the link's sweep
+  brings the place back while the link stands.
   """
   @spec ensure(term(), Node.t(), Network.ref(), keyword()) ::
           {:ok, NodeGrant.t()} | {:error, term()}
@@ -258,6 +268,7 @@ defmodule Sixnet.Overlay.Grants do
       %Node{status: :active} = node ->
         case existing_grant(node_id, org_id) do
           %NodeGrant{status: :active} = grant -> {:ok, grant}
+          %NodeGrant{link_id: link_id} when not is_nil(link_id) -> {:error, :obsolete}
           %NodeGrant{} = grant -> reactivate(actor, grant, Keyword.take(opts, [:causation_id]))
           nil -> place_grant(actor, grant_id, node, org_id, Keyword.take(opts, [:causation_id]))
         end
@@ -405,10 +416,11 @@ defmodule Sixnet.Overlay.Grants do
   Nor does a place that is a link's (`NodeGrant.link_id`). A device that is in
   an organization by a link is given no path there and takes no service there
   (docs/policy.md, "Links between organisations"), so it gets no path to the
-  gateway and the gateway none to it, whichever of the callers asks: a place
-  brought back by `ensure/4`, or the gateway's approval, which derives every
-  active grant in the organization. `Sixnet.Overlay.ReachGrants` would refuse
-  such a path; a derivation has other paths to open and must not stop at one.
+  gateway and the gateway none to it. The caller that meets one is the
+  gateway's approval, which derives every active grant in the organization;
+  `ensure/4` brings no such place back. `Sixnet.Overlay.ReachGrants` would
+  refuse such a path; a derivation has other paths to open and must not stop
+  at one.
   """
   @spec derive_platform_defaults(term(), NodeGrant.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
