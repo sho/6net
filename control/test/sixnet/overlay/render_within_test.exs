@@ -23,7 +23,8 @@ defmodule Sixnet.Overlay.RenderWithinTest do
         more
       )
 
-  defp cut(held, now, spared \\ []), do: Render.within(world(held), world(now), spared)["filters"]
+  defp cut(held, now, spared \\ %{}),
+    do: Render.within(world(held), world(now), spared)["filters"]
 
   test "a rule keeps the ports the render has a rule for between the same two ends" do
     held = [rule(@b, @a, %{"ports" => [22, 80, 443]})]
@@ -94,13 +95,42 @@ defmodule Sixnet.Overlay.RenderWithinTest do
     assert cut([odd], [rule(@b, @a, %{"ports" => [1]})]) == []
   end
 
-  test "a rule to a spared address stays, and one from it does not" do
-    to = rule(@a, @gateway, %{"ports" => [443]})
+  test "a rule to a spared address keeps its listener's ports and what the render has, and one from it only what the render has" do
+    to = rule(@a, @gateway, %{"ports" => [443, 9999]})
+    listener = rule(@a, @gateway, %{"ports" => [443]})
     from = rule(@gateway, @a, %{"ports" => [3000]})
+    spared = %{@gateway => [443]}
 
-    assert cut([to, from], [], [@gateway]) == [to]
-    assert cut([to, from], [from], [@gateway]) == [to, from]
+    assert cut([to, from], [], spared) == [listener]
+    assert cut([to, from], [from], spared) == [listener, from]
+    assert cut([to, from], [rule(@a, @gateway, %{"ports" => [9999]})], spared) == [to]
     assert cut([to, from], []) == []
+
+    # Another address's listener spares nothing here, and a rule to this one
+    # from the spared address is one from it.
+    assert cut([to], [], %{@b => [443, 9999]}) == []
+    assert cut([rule(@gateway, @b, %{"ports" => [443]})], [], spared) == []
+  end
+
+  test "a rule to a spared address keeps its listeners' ports for each of its protocols" do
+    held =
+      Map.put(rule(@a, @gateway, %{"port_ranges" => [[1, 65_535]]}), "protos", ["tcp", "udp"])
+
+    now = Map.put(rule(@a, @gateway, %{"port_ranges" => [[9000, 9001]]}), "protos", ["tcp"])
+
+    assert cut([held], [now], %{@gateway => [443, 8443]}) ==
+             [%{held | "port_ranges" => [[443, 443], [8443, 8443]]}]
+
+    assert cut([%{held | "protos" => ["tcp"]}], [now], %{@gateway => [443]}) ==
+             [%{held | "protos" => ["tcp"], "port_ranges" => [[443, 443], [9000, 9001]]}]
+  end
+
+  test "a rule to one address keeps nothing the render lets the same source through to another" do
+    rule = fn dst, ports -> %{"src" => "fd06::1/128", "dst" => dst, "ports" => ports} end
+    held = %{"filters" => [rule.("fd06::2/128", [80]), rule.("fd06::3/128", [80])]}
+    now = %{"filters" => [rule.("fd06::3/128", [80])]}
+
+    assert Render.within(held, now)["filters"] == [rule.("fd06::3/128", [80])]
   end
 
   test "an address goes with its name, and a record stays where the render has it or it is spared" do
@@ -125,7 +155,7 @@ defmodule Sixnet.Overlay.RenderWithinTest do
         "revision" => 1
       })
 
-    assert Render.within(held, now, [@gateway]) ==
+    assert Render.within(held, now, %{@gateway => [443]}) ==
              Map.merge(held, %{
                "addresses" => [@b],
                "names" => [%{"label" => "b"}],

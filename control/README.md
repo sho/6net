@@ -284,9 +284,10 @@ and then see how far it has got:
 The report counts the nodes whose newest World names each region, and lists
 each node that does not have the configured map, with why. A node with a
 render queued will catch up. A node whose network has no gateway, or that has
-no place in any network, is not rendered at all, so its stored World keeps the
-map it had until that changes. Nothing is served to such a node meanwhile, and
-the report will go on listing it: do not wait for it. Run both in the service's
+no place in any network, is not rendered whole: it is written the World it
+has less what has ended, so its stored World keeps the map it had until that
+changes. The head goes on serving it that World, and the report will go on
+listing it: do not wait for it. Run both in the service's
 container: they read its settings. The head serves its own relay map to a node
 whose World carries none, so keep the head's map naming the same regions.
 
@@ -419,7 +420,11 @@ a policy that is edited, a tag that is taken off, a link that is revoked, a
 claim that lapses and a network that closes are each taken out of the World
 of a node that waits, as they are out of one that does not: the port, the
 rule when no port of it is left, and the address and the name where the node
-has lost its place. Nothing is put in. A path that is granted while the node
+has lost its place. Two things stay as the node holds them until the gateway
+is back, for as long as the node that has or had the gateway's listener keeps
+its place in the network: the platform's name there, and the way to that
+listener's port. Nothing else that led to the gateway's address is kept for
+being to it. Nothing is put in. A path that is granted while the node
 waits, one that ended and is granted again among them, is in its World when
 the gateway is there and the node is rendered whole, and not before.
 

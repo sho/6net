@@ -11,10 +11,15 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
+
+  import Sixnet.AccountsFixtures, only: [machine_fixture: 1, system_org_fixture: 0]
+  import Sixnet.OverlayFixtures, only: [overlay_scope_fixture: 0, platform_scope: 1]
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Render.Store
@@ -24,6 +29,7 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
   alias Sixnet.Overlay.ReachGrantSweeper
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.Services
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias SixnetWeb.OverlayRouter
@@ -163,6 +169,13 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
     do: call!(tenant.credential, :get, "/networks/#{network}/nodes/#{id(node)}/world", 200)
 
   defp outcome(node), do: Repo.get!(RenderMark, id(node)).outcome
+
+  # The version the node's newest World is stored under, and the one the
+  # document says it is of.
+  defp versions(node) do
+    %{renderer_version: stored, rendered: rendered} = Store.latest_world(id(node))
+    {stored, rendered["renderer_version"]}
+  end
 
   defp check(tenant, network, from, to, port) do
     query = URI.encode_query(%{from: id(from), to: id(to), port: port})
@@ -524,6 +537,7 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
               assert now["world"]["rendered"] == without(was["world"]["rendered"], path), "#{id}"
               assert now["world"]["revision"] == was["world"]["revision"] + 1
               assert now["config"] == was["config"]
+              assert {version, version} = versions(id)
 
             true ->
               assert outcome(id) == :rendered
@@ -605,6 +619,42 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
   end
 
   describe "a node that waits for a gateway keeps the way to it" do
+    # The second network's policy lets the person reach these, each a name
+    # with a port: `box` is the server there and `door` the gateway.
+    defp doors!(one, acls) do
+      [_first, second] = one.networks
+
+      door =
+        address!(
+          second,
+          Repo.get_by!(NodeService, organization_id: second, kind: :gateway).node_id
+        )
+
+      call!(one.credential, :put, "/networks/#{second}/policy", 200, %{
+        policy:
+          Jason.encode!(%{
+            "groups" => %{"group:eng" => [one.handle]},
+            "hosts" => %{"box" => address!(second, one.other_server), "door" => door},
+            "acls" =>
+              Enum.map(
+                acls,
+                &%{"action" => "accept", "proto" => "tcp", "src" => ["group:eng"], "dst" => [&1]}
+              )
+          })
+      })
+
+      run_jobs()
+    end
+
+    # The ports a node's World lets the laptop through to an address on.
+    defp ports_to(node, from, to) do
+      for %{"src" => src, "dst" => dst} = rule <- head_world(node)["filters"],
+          src == from <> "/128" and dst == to <> "/128",
+          port <- ports(rule),
+          uniq: true,
+          do: port
+    end
+
     test "while the gateway has its place in the network, and loses it when that place is ended",
          %{one: one, laptop: laptop} do
       [_first, second] = one.networks
@@ -639,6 +689,136 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
                  "dns" => held["dns"] -- records.(held),
                  "revision" => held["revision"] + 1
                })
+    end
+
+    # The way to the gateway is its listener's port. Anything else that led
+    # to the gateway's address is a path like another, at both its ends: the
+    # gateway waits too, and the address is its own.
+    test "and loses a rule its network's policy drew to the gateway's address when the policy is edited",
+         %{one: one, laptop: laptop} do
+      [_first, second] = one.networks
+      gateway = Grants.gateway_service(second)
+      there = address!(second, gateway.node_id)
+      here = address!(second, laptop.id)
+      network = Repo.get!(Network, second)
+
+      allowed? = fn ->
+        match?({:allowed, _}, Overlay.check(network, laptop.id, gateway.node_id, 9999, "tcp"))
+      end
+
+      admits? = fn node -> 9999 in ports_to(node, here, there) end
+
+      doors!(one, ["box:9000", "door:9999"])
+      assert admits?.(laptop) and admits?.(gateway.node_id) and allowed?.()
+
+      gateway!([second], :declared)
+      assert outcome(laptop) == :awaiting_gateway
+      assert outcome(gateway.node_id) == :awaiting_gateway
+      assert admits?.(laptop) and admits?.(gateway.node_id)
+      listener = ports_to(laptop, here, there) -- [9999]
+      assert gateway.port in listener
+
+      doors!(one, ["box:9000"])
+      refute allowed?.()
+
+      refute admits?.(laptop), "the laptop's World still lets it reach the gateway on 9999"
+      refute admits?.(gateway.node_id), "the gateway's World still admits the laptop on 9999"
+
+      # The way to the listener is as it was held, at both.
+      assert ports_to(laptop, here, there) == listener
+      assert ports_to(gateway.node_id, here, there) == listener
+    end
+
+    # A gateway is moved by removing its listener from one node and placing
+    # one on another. The node that had it may keep its place, and what is
+    # kept to its address is the port it listened on and no other.
+    test "and of a gateway that is moved to another node keeps the port it listened on, until the other is there",
+         %{one: one, laptop: laptop} do
+      [_first, second] = one.networks
+      old = Grants.gateway_service(second)
+      there = address!(second, old.node_id)
+      here = address!(second, laptop.id)
+      records = fn node -> Enum.filter(head_world(node)["dns"], &(&1["addr"] == there)) end
+
+      doors!(one, ["door:9999"])
+      held = head_world(laptop)
+      assert Enum.sort(ports_to(laptop, here, there)) == Enum.sort([old.port, 9999])
+      assert [%{"name" => "sixnet.internal"}] = records.(laptop)
+
+      {:ok, _removed} = Services.remove(Actor.system(:test), old, "moved")
+      run_jobs()
+      assert outcome(laptop) == :awaiting_gateway
+      assert head_world(laptop) == held
+
+      assert Repo.get_by!(NodeGrant, node_id: old.node_id, organization_id: second).status ==
+               :active
+
+      doors!(one, [])
+      assert outcome(laptop) == :awaiting_gateway
+      assert ports_to(laptop, here, there) == [old.port]
+      assert ports_to(old.node_id, here, there) == [old.port]
+
+      assert [%{"name" => "sixnet.internal"}] = records.(laptop)
+
+      # The gateway is on another node, and the laptop is rendered whole:
+      # nothing of its World leads to the node that had the listener.
+      platform = platform_scope(overlay_scope_fixture())
+      machine = machine_fixture(%{organization: system_org_fixture()})
+
+      {:ok, new} =
+        Overlay.enroll_node(platform, %{
+          name: "gateway-moved",
+          machine_id: machine.id,
+          head_node_id: "hn-gw-moved"
+        })
+
+      {:ok, _placed} = Overlay.place_gateway(platform, new, Repo.get!(Network, second))
+      run_jobs()
+
+      assert outcome(laptop) == :rendered
+      assert ports_to(laptop, here, there) == []
+      assert records.(laptop) == []
+
+      assert [%{"name" => "sixnet.internal"}] =
+               Enum.filter(head_world(laptop)["dns"], &(&1["addr"] == address!(second, new.id)))
+    end
+
+    # A record is kept for the gateway's address, and for no other in the
+    # network that waits. A linked node's guest address there is live for as
+    # long as the link is, whatever the two policies say.
+    test "and loses the record and the rule of a linked node when neither policy draws the path any more",
+         %{one: one, laptop: laptop} = ctx do
+      path = path!(ctx, :outward, :link)
+      [first, _second] = one.networks
+      [partner] = path.also
+      [guest] = path.unplaced
+      slug = call!(one.credential, :get, "/networks/#{first}", 200)["slug"]
+      named = fn node -> Enum.filter(head_world(node)["dns"], &(&1["addr"] == guest)) end
+
+      assert [_record] = named.(laptop)
+      assert lets?(head_world(laptop), path)
+
+      gateway!([first], :declared)
+      assert outcome(laptop) == :awaiting_gateway
+      assert [_record] = named.(laptop)
+
+      call!(one.credential, :put, "/networks/#{partner}/policy", 200, %{
+        policy:
+          Jason.encode!(%{
+            "tagOwners" => %{"tag:shared" => ["*"]},
+            "exports" => [%{"to" => slug, "dst" => ["tag:shared"], "ip" => ["tcp:5433"]}]
+          })
+      })
+
+      call!(one.credential, :put, "/networks/#{first}/policy", 200, %{policy: "{}"})
+      run_jobs()
+
+      # The link stands, and so does the guest's place.
+      assert Repo.get_by!(NodeGrant, node_id: path.to, organization_id: first).status == :active
+      assert outcome(laptop) == :awaiting_gateway
+      refute lets?(head_world(laptop), path)
+      assert named.(laptop) == []
+      refute Jason.encode!(head_world(laptop)["filters"]) =~ guest
     end
 
     # Only the gateway it waits for is kept without a render to go by. Its
@@ -765,6 +945,7 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
                  })
 
         assert left["revision"] > held["revision"]
+        assert {version, version} = versions(laptop)
 
         # It is the head's node still, with a World to fetch, and was not
         # removed from it.

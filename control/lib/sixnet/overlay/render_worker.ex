@@ -205,9 +205,14 @@ defmodule Sixnet.Overlay.RenderWorker do
       in the organization that waits, and the rule to that gateway's
       listener. There is no approved listener, so a render now has neither,
       and to cut them would be to write the empty document the swap above
-      decided against. They stay as they are held for as long as the address
-      they name is some node's live place, and go when it is not
-      (`Sixnet.Overlay.Render.awaited/3`).
+      decided against. They stay as they are held, the rule on the
+      listener's port and no other, for as long as the address they name is
+      some node's live place, and go when it is not. The listener is the
+      organization's gateway listener in any status, the one not yet
+      approved and the one removed for another (`listeners/1`,
+      `Sixnet.Overlay.Render.within/3`). So a path to that port which ends
+      while the organization waits, the platform's own among them, is in
+      the World until the gateway is back, at the node and at the gateway.
 
       **A peer is taken away the same way.** The head tells a node of a peer
       by the rules of its World, so the rule is what has to go, at the node
@@ -1017,13 +1022,34 @@ defmodule Sixnet.Overlay.RenderWorker do
   # The World the node holds, less what a render of it now would not write,
   # and less every rule to an address that is no node's live place.
   defp cut(%Node{} = node, held, inputs, latest) do
-    awaited = Map.get(inputs, :awaited, [])
-    waiting = Enum.filter(inputs.places, &(&1.organization_id in awaited))
-    spared = Render.awaited(held, waiting, setting(:platform_hostname))
+    spared = listeners(Map.get(inputs, :awaited, []))
     world = Render.within(held, world(node, inputs, latest), spared)
     kept = world["addresses"]
 
     Render.without(world, ended(world, kept, inputs.now), kept)
+  end
+
+  # Where the gateway of each of these organizations listens, or listened:
+  # the address of every node that has a gateway listener there, in any
+  # status, with the listener's ports. None of them is approved, or the
+  # organization would not be waited for: one is declared and not yet
+  # approved, or was removed for the next. Whether the address is still a
+  # live place is `ended/3`'s to say, as for any other.
+  defp listeners([]), do: %{}
+
+  defp listeners(awaited) do
+    from(service in NodeService,
+      join: grant in NodeGrant,
+      on: grant.node_id == service.node_id and grant.organization_id == service.organization_id,
+      join: org in assoc(grant, :organization),
+      where: service.kind == :gateway and service.organization_id in ^awaited,
+      select: {grant, org, service.port}
+    )
+    |> Repo.all()
+    |> Enum.group_by(
+      fn {grant, org, _port} -> Render.address(%{grant | organization: org}) end,
+      fn {_grant, _org, port} -> port end
+    )
   end
 
   # The addresses a held World's rules name, other than the node's own, that

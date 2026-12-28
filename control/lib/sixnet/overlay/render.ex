@@ -369,18 +369,23 @@ defmodule Sixnet.Overlay.Render do
 
   ## What cannot be asked of `now`
 
-  `spared` are the addresses the held World resolves the platform's name to
-  in the organizations that have no gateway (`awaited/3`). Those gateways are
-  what the node is waiting for, so `now` has no record for them and no rule
-  to them: a path to a gateway is one to its approved listener, and there is
-  none. A record that resolves to one of them, and a rule to one of them,
-  stays as it is. It is the way back to the mothership that a node keeps
-  through a gateway's replacement (`Sixnet.Overlay.RenderWorker`,
-  `:awaiting_gateway`), and what ends it is that address being no node's live
-  place any more, which the worker looks up for itself. A rule *from* one of
-  them is not spared: the gateway's paths to a node's listeners are the
-  node's own listeners' to lose, and `now` has them for as long as they
-  stand.
+  `spared` are the gateways the node is waiting for: the address of each in
+  an organization that has no approved one, with the ports of its listener
+  there (`Sixnet.Overlay.RenderWorker`, `:awaiting_gateway`). `now` has no
+  record for such a gateway and no rule to it: a path to a gateway is one to
+  its approved listener, and there is none. So two things stay that `now`
+  does not have:
+
+    * a record that resolves to one of those addresses;
+    * of a rule to one of those addresses, the listener's ports, for every
+      protocol the rule is for.
+
+  That is the way back to the mothership, which a node keeps through a
+  gateway's replacement. Nothing else to that address is kept for being to
+  it: a rule to another port there is cut like any other, to what `now` has
+  between the same two ends. A rule *from* a gateway is not spared at all:
+  its paths to a node's listeners are the node's own listeners' to lose, and
+  `now` has them for as long as they stand.
 
   ## Two shapes of rule
 
@@ -392,9 +397,8 @@ defmodule Sixnet.Overlay.Render do
   rule that is left is in the shape it was held in. A rule in neither shape
   stays only if `now` has the same one.
   """
-  @spec within(map(), map(), [String.t()]) :: map()
-  def within(held, now, spared \\ []) do
-    spared = MapSet.new(spared)
+  @spec within(map(), map(), %{String.t() => [pos_integer()]}) :: map()
+  def within(held, now, spared \\ %{}) do
     live = MapSet.new(Map.get(now, "addresses", []))
     addresses = Map.get(held, "addresses", [])
     names = Map.get(held, "names", [])
@@ -408,41 +412,29 @@ defmodule Sixnet.Overlay.Render do
     Map.merge(held, %{
       "addresses" => Enum.filter(addresses, &(&1 in live)),
       "names" => names,
-      "dns" => Enum.filter(Map.get(held, "dns", []), &(&1 in records or &1["addr"] in spared)),
+      "dns" =>
+        Enum.filter(Map.get(held, "dns", []), &(&1 in records or is_map_key(spared, &1["addr"]))),
       "filters" => cut(Map.get(held, "filters", []), Map.get(now, "filters", []), spared)
     })
-  end
-
-  @doc """
-  The addresses a held World resolves the platform's name to in the
-  organizations of `places`: the node's live places in organizations that
-  have no gateway. See `within/3`.
-  """
-  @spec awaited(map(), [NodeGrant.t()], String.t()) :: [String.t()]
-  def awaited(held, places, platform_hostname) do
-    waiting = MapSet.new(places, &net80(address(&1)))
-
-    for %{"name" => ^platform_hostname, "addr" => addr} <- Map.get(held, "dns", []),
-        net80(addr) in waiting,
-        uniq: true,
-        do: addr
   end
 
   defp cut(held, now, spared) do
     passes = passes(now)
 
     Enum.flat_map(held, fn rule ->
-      if to?(rule, spared),
-        do: [rule],
-        else: cut_rule(rule, Map.get(passes, {rule["src"], rule["dst"]}, %{}), now)
+      between = Map.get(passes, {rule["src"], rule["dst"]}, %{})
+      cut_rule(rule, listening(between, rule, spared), now)
     end)
   end
 
-  defp to?(rule, addresses) do
-    rule["dst"]
-    |> List.wrap()
-    |> Enum.any?(&(is_binary(&1) and hd(String.split(&1, "/")) in addresses))
+  # What is let through to a spared address, with its listener's ports on
+  # top, for every protocol.
+  defp listening(passes, %{"dst" => dst}, spared) when is_binary(dst) do
+    ports = for port <- Map.get(spared, dst |> String.split("/") |> hd(), []), do: {port, port}
+    Map.update(passes, nil, ports, &(&1 ++ ports))
   end
+
+  defp listening(passes, _rule, _spared), do: passes
 
   # What `now` lets through between each two ends: by protocol, and under
   # `nil` for every protocol, the ranges of ports.
