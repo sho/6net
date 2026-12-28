@@ -30,10 +30,13 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
 
   An unrecognised event KIND is ignored and an unrecognised enum VALUE inside a
   known kind raises — the one rule every reducer here follows, stated once in
-  `Sixnet.Overlay`'s moduledoc.
+  `Sixnet.Overlay`'s moduledoc. The service's own `kind` is not such an enum:
+  it is a word, and one with no row in `Sixnet.Overlay.Kinds` folds as itself.
   """
 
   @behaviour Sixnet.Ledger.Reducer
+
+  alias Sixnet.Overlay.Kinds
 
   @initial %{
     status: nil,
@@ -80,20 +83,10 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
   # compatibility, and `Sixnet.Overlay`'s moduledoc says why.
   defp apply_kind(_kind, _payload, state), do: state
 
-  # The vocabulary is closed (`Sixnet.Overlay.NodeService.kinds/0`) and
-  # spelled out rather than reached through `String.to_existing_atom/1`: the
-  # projection column is an `Ecto.Enum`, so the fold has to produce the atom
-  # the row holds or parity between the two is a comparison of a string with an
-  # atom that can never pass. There is no last clause, and that is the other
-  # half of the rule: an unknown VALUE inside a known kind is a corrupt stream,
-  # not a newer deploy's vocabulary.
-  defp service_kind("db"), do: :db
-  defp service_kind("preview"), do: :preview
-  defp service_kind("egress"), do: :egress
-  defp service_kind("api"), do: :api
-  defp service_kind("gateway"), do: :gateway
-  defp service_kind("ssh"), do: :ssh
-  defp service_kind("desk"), do: :desk
-  defp service_kind("vmrunner"), do: :vmrunner
-  defp service_kind("site_runtime"), do: :site_runtime
+  # The fold produces what the row holds, or parity between the two is a
+  # comparison that can never pass: the atom of a kind in the table, and the
+  # word itself for a kind a later release wrote
+  # (`Sixnet.Overlay.Kinds.from_word/1`). Anything but a word is a corrupt
+  # stream, and raises.
+  defp service_kind(word) when is_binary(word), do: Kinds.from_word(word)
 end

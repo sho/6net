@@ -73,20 +73,22 @@ defmodule Sixnet.Overlay.NodeService do
 
   import Ecto.Changeset
 
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
 
-  @kinds [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner, :site_runtime]
   @statuses [:declared, :approved, :removed]
 
-  @doc "Every kind of service a node may declare — design §1, exact."
-  def kinds, do: @kinds
+  @doc "Every kind of service the control plane defines (`Sixnet.Overlay.Kinds`)."
+  def kinds, do: Kinds.names()
 
   @doc "Every status a service can hold — master plan §2.6, exact."
   def statuses, do: @statuses
 
   schema "node_services" do
-    field :kind, Ecto.Enum, values: @kinds
+    # One of `kinds/0` as an atom, or the word itself when a later release
+    # wrote a kind this one has no row for (`Sixnet.Overlay.Kinds`).
+    field :kind, Kinds.Type
     field :port, :integer
     field :destination, :string
     field :status, Ecto.Enum, values: @statuses, default: :declared

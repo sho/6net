@@ -17,10 +17,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       from every non-gateway source edge.
   """
 
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.Prefix
-  alias Sixnet.Overlay.ReachGrants
 
   @type proto :: pos_integer() | nil
   @type port_range :: {non_neg_integer(), non_neg_integer()}
@@ -191,7 +191,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     gateway_only_ports =
       services
-      |> Enum.filter(&(&1.status == :approved and &1.kind in ReachGrants.gateway_only_kinds()))
+      |> Enum.filter(&(&1.status == :approved and not Kinds.for_others?(&1)))
       |> Enum.group_by(& &1.node_id, & &1.port)
       |> Map.new(fn {node_id, ports} -> {node_id, MapSet.new(ports)} end)
 

@@ -11,9 +11,12 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
   import Sixnet.AccountsFixtures
   import Sixnet.OverlayFixtures
 
+  alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.ReachGrant
 
   setup do
@@ -479,6 +482,59 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
                  where: r.service_id == ^ssh.id and r.grantee_node_id == ^ctx.gateway.node.id
                )
              ) == []
+    end
+
+    test "as the source, is not let into a kind this release has no row for", ctx do
+      {:ok, %{service: service}} =
+        Overlay.declare_own_service(ctx.grace, ctx.ryzen.id, %{kind: :api, port: 2222})
+
+      # What a later release leaves: the service declared again as a kind of
+      # that release's own, and approved.
+      declared = %{
+        "node_id" => ctx.ryzen.id,
+        "organization_id" => service.organization_id,
+        "kind" => "printer",
+        "port" => 2222,
+        "destination" => nil,
+        "desk_machine_id" => nil
+      }
+
+      {:ok, _appended, %NodeService{kind: "printer", status: :approved}} =
+        Ledger.append_now_projected(
+          Repo,
+          NodeServiceEvent.ledger_spec(),
+          service.id,
+          Actor.system(:test, network_id: service.organization_id),
+          [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}],
+          organization_id: service.organization_id
+        )
+
+      paths = Repo.aggregate(ReachGrant, :count)
+      choice = %{reach: :this_machine, kind: :api, expires_at: a_year()}
+
+      from_the_gateway =
+        reach_refusal_fixture(ctx.ryzen, ctx.gateway.grant, ctx.ryzen_grant, port: 2222)
+
+      assert {:error, :not_for_gateway} =
+               Overlay.allow_refusal(ctx.grace, from_the_gateway.id, choice)
+
+      # Nor is the person's own other machine. That Allow derives the owner's
+      # paths, finds none to derive for such a kind, and writes nothing.
+      from_the_mac = reach_refusal_fixture(ctx.ryzen, ctx.mac_grant, ctx.ryzen_grant, port: 2222)
+
+      assert {:ok, %{service: %NodeService{kind: "printer"}}} =
+               Overlay.allow_refusal(ctx.grace, from_the_mac.id, %{
+                 reach: :all_my_machines,
+                 kind: :api
+               })
+
+      assert Repo.aggregate(ReachGrant, :count) == paths
+      assert %NodeService{kind: "printer"} = Repo.get!(NodeService, service.id)
+
+      for from <- [ctx.gateway.node, ctx.mac] do
+        assert {:denied, _} =
+                 Inspection.check(network_of(ctx.grace), from.id, ctx.ryzen.id, 2222)
+      end
     end
 
     test "as the source, may be allowed into a person's api", ctx do

@@ -18,6 +18,10 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
   `KINDS_PRINT=1 mix test` on this file prints what the code answers now, in
   the form the tables are written in.
+
+  Last, a tenth word: a service whose kind has no row in the table, which is
+  what a service written by a later release is to this one. It is asked the
+  same questions as the nine and must give the closed answer to each.
   """
 
   use SixnetWeb.ConnCase, async: true
@@ -27,14 +31,18 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.Services
   alias Sixnet.Repo
 
   @kinds ~w(db preview egress api gateway ssh desk vmrunner site_runtime)
@@ -212,6 +220,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "api, on a person's device" => %{
@@ -225,6 +236,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "db" => %{
@@ -238,6 +252,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: "10.9.9.9:99",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "desk" => %{
@@ -251,6 +268,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "egress" => %{
@@ -264,6 +284,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "gateway" => %{
@@ -277,6 +300,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "200 active",
       an_operators_path: "200 active",
       approved_again: "404 not_found",
+      by_the_writers_own_door: :it_holds_one_already,
+      a_path_written_past_every_door: "it holds one already: allowed, platform_default",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "allowed, platform_default"
     },
     "preview" => %{
@@ -290,6 +316,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: "10.9.9.9:99",
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "site_runtime" => %{
@@ -303,6 +332,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "409 gateway_only",
       an_operators_path: "409 gateway_only",
       approved_again: "200 approved",
+      by_the_writers_own_door: :gateway_only,
+      a_path_written_past_every_door: "refused, grant_expired",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "refused, port_not_declared"
     },
     "ssh" => %{
@@ -316,6 +348,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "201 active",
       an_operators_path: "201 active",
       approved_again: "200 approved",
+      by_the_writers_own_door: :active,
+      a_path_written_past_every_door: "allowed, explicit",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "allowed, acl_policy"
     },
     "vmrunner" => %{
@@ -329,6 +364,9 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       a_path_for_a_peer: "409 gateway_only",
       an_operators_path: "409 gateway_only",
       approved_again: "200 approved",
+      by_the_writers_own_door: :gateway_only,
+      a_path_written_past_every_door: "refused, grant_expired",
+      a_destination_written_past_every_door: nil,
       from_a_stranger_under_an_open_policy: "refused, port_not_declared"
     }
   }
@@ -367,53 +405,183 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     test "a service of #{kind}, once approved", ctx do
       kind = unquote(kind)
       %{id: id, node: node} = approved(ctx, kind)
-      peer = machine_node!(ctx.credential, ctx.network)
-      service = "#{ctx.base}/services/#{id}"
 
-      before = %{
-        paths: paths(ctx, id, node),
-        from_the_gateway: check(ctx, ctx.gateway, node, id),
-        from_a_peer: check(ctx, peer, node, id),
-        forwardable: forwardable?(node, id),
-        in_the_gateways_directory: Enum.any?(config(ctx.gateway)["leasable"], &(&1["id"] == id)),
-        lease_request: status(call(ctx.credential, :get, "#{service}/lease-request")),
-        destination_shown: call!(ctx.credential, :get, service, 200)["destination"]
-      }
-
-      asked = %{
-        a_path_for_a_peer:
-          answer(
-            call(ctx.credential, :post, "#{ctx.base}/reach", %{
-              node_id: peer,
-              service_id: id,
-              expires_at: in_an_hour()
-            })
-          ),
-        an_operators_path:
-          answer(
-            call(ctx.credential, :post, "#{ctx.base}/reach", %{
-              node_id: machine_node!(ctx.credential, ctx.network),
-              service_id: id,
-              basis: "machine_operator",
-              basis_ref: UUIDv7.generate()
-            })
-          ),
-        approved_again: answer(call(ctx.credential, :put, "#{service}/approval"))
-      }
-
-      # A policy that lets everything reach everything, asked of a third node
-      # that was given no path.
-      stranger = machine_node!(ctx.credential, ctx.network)
-
-      call!(ctx.credential, :put, "#{ctx.base}/policy", 200, %{
-        policy: ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:*"] } ] })
-      })
-
-      under_a_policy = %{from_a_stranger_under_an_open_policy: check(ctx, stranger, node, id)}
-
-      answers = before |> Map.merge(asked) |> Map.merge(under_a_policy)
+      answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
       told(:service, kind, answers)
       assert answers == @service[kind]
+    end
+  end
+
+  # ── A kind with no row ────────────────────────────────────────────────────
+
+  describe "a service of a kind this release has no row for" do
+    # The worst case a later release can leave behind: the service approved,
+    # and every sort of path to it already standing. A person's `api` gathers
+    # them all: the gateway's, their other device's, and one granted to a peer.
+    # Then the later release declares it again as a kind of its own.
+    setup ctx do
+      %{id: id, node: node} = approved(ctx, "api, on a person's device")
+      peer = machine_node!(ctx.credential, ctx.network)
+
+      sibling =
+        Repo.one!(from(r in ReachGrant, where: r.basis == :same_owner, select: r.grantee_node_id))
+
+      call!(ctx.credential, :post, "#{ctx.base}/reach", 201, %{
+        node_id: peer,
+        service_id: id,
+        expires_at: in_an_hour()
+      })
+
+      for from <- [ctx.gateway, sibling, peer],
+          do: assert("allowed, " <> _basis = check(ctx, from, node, id))
+
+      a_later_release_declares(ctx, id, "printer")
+      %{id: id, node: node, peer: peer, sibling: sibling}
+    end
+
+    test "nobody reaches it, by a path that stands or one asked for", ctx do
+      %{id: id, node: node, peer: peer, sibling: sibling} = ctx
+
+      assert check(ctx, sibling, node, id) == "refused, grant_expired"
+      answers = asked_of(ctx, id, node, peer)
+      told(:service, "printer", answers)
+
+      assert answers == %{
+               # The paths are rows still, and none of them renders.
+               paths: [
+                 explicit: :another_node,
+                 platform_default: :the_gateway,
+                 same_owner: :the_owners_other_device
+               ],
+               from_the_gateway: "refused, grant_expired",
+               from_a_peer: "refused, grant_expired",
+               forwardable: false,
+               in_the_gateways_directory: false,
+               lease_request: 409,
+               destination_shown: nil,
+               a_path_for_a_peer: "409 gateway_only",
+               an_operators_path: "409 gateway_only",
+               approved_again: "200 approved",
+               by_the_writers_own_door: :gateway_only,
+               a_path_written_past_every_door: "refused, grant_expired",
+               from_a_stranger_under_an_open_policy: "refused, port_not_declared",
+               a_destination_written_past_every_door: nil
+             }
+
+      # The last question left it declared again and waiting. Approved once
+      # more, the policy that opens every port of every node still opens every
+      # port of this one but its own.
+      standing = paths(ctx, id, node)
+      call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+      assert paths(ctx, id, node) == standing
+
+      for from <- [ctx.gateway, sibling, peer],
+          do: assert("refused, " <> _reason = check(ctx, from, node, id))
+    end
+
+    test "approved here, it is given no path, and its node's other services are", ctx do
+      %{node: node, sibling: sibling, base: base, credential: credential} = ctx
+
+      # A second one on the same device, never approved by the later release.
+      id = UUIDv7.generate()
+
+      declared = %{
+        "node_id" => node,
+        "organization_id" => ctx.network,
+        "kind" => "scanner",
+        "port" => 9300,
+        "destination" => nil,
+        "desk_machine_id" => nil
+      }
+
+      {:ok, _appended, %NodeService{kind: "scanner", status: :declared}} =
+        Ledger.append_now_projected(
+          Repo,
+          NodeServiceEvent.ledger_spec(),
+          id,
+          Actor.system(:test, network_id: ctx.network),
+          [%{kind: "declared", payload: declared}],
+          organization_id: ctx.network
+        )
+
+      assert %{"state" => "approved", "kind" => "scanner"} =
+               call!(credential, :put, "#{base}/services/#{id}/approval", 200)
+
+      assert paths(ctx, id, node) == []
+
+      for from <- [ctx.gateway, sibling],
+          do: assert("refused, " <> _reason = check(ctx, from, node, id))
+
+      # A kind of this release's own, approved beside the two, gets its paths
+      # as it would on any device: the gateway's and the owner's other device's.
+      %{"id" => beside} =
+        call!(credential, :put, "#{base}/nodes/#{node}/services/9400", 200, %{
+          kind: "api",
+          approve: true
+        })
+
+      assert paths(ctx, beside, node) == [
+               platform_default: :the_gateway,
+               same_owner: :the_owners_other_device
+             ]
+
+      assert paths(ctx, id, node) == []
+
+      # And a device of the same person that joins later is given a path to
+      # the `api` and to neither of the others.
+      later = node!(ctx.network, %{user_id: Repo.get!(Node, node).user_id})
+      assert check(ctx, later, node, beside) == "allowed, same_owner"
+      assert "refused, " <> _reason = check(ctx, later, node, id)
+      assert "refused, " <> _reason = check(ctx, later, node, ctx.id)
+      assert paths(ctx, id, node) == []
+    end
+
+    test "it is read as the word it was written with, wherever a service is read", ctx do
+      %{id: id, node: node, base: base, credential: credential} = ctx
+
+      assert %NodeService{kind: "printer", status: :approved} = Repo.get!(NodeService, id)
+
+      replayed =
+        Ledger.replay(NodeServiceEvent.ledger_spec(), id, organization_id: ctx.network)
+
+      assert %{kind: "printer", status: :approved} = replayed
+      assert {:ok, %NodeService{kind: "printer"}} = Services.project(Repo, id, ctx.network)
+
+      assert %{"kind" => "printer", "state" => "approved"} =
+               call!(credential, :get, "#{base}/services/#{id}", 200)
+
+      listed = fn query ->
+        for %{"id" => id, "kind" => kind} <-
+              call!(credential, :get, "#{base}/services#{query}", 200)["services"],
+            do: {id, kind}
+      end
+
+      assert {id, "printer"} in listed.("")
+      assert listed.("?kind=printer") == [{id, "printer"}]
+      assert {id, "printer"} not in listed.("?kind=api")
+
+      assert Enum.find(config(node)["services"], &(&1["id"] == id))["kind"] == "printer"
+
+      for path <- ["map", "timeline", "health", "nodes/#{node}", "nodes/#{node}/world"],
+          do: call!(credential, :get, "#{base}/#{path}", 200)
+    end
+
+    test "no client declares it, and its port is not taken for another kind", ctx do
+      %{id: id, node: node, base: base, credential: credential} = ctx
+
+      assert put(ctx, node, 9200, %{kind: "printer"}) == "422 invalid"
+      assert heartbeat(ctx, node, "printer", 9201) == "422 kind_refused"
+
+      # A live one is left as it is, whatever is declared on its port.
+      assert put(ctx, node, 9100, %{kind: "api"}) == "409 port_taken"
+      assert %NodeService{kind: "printer", status: :approved} = Repo.get!(NodeService, id)
+
+      # Withdrawn, it is not entered again as another kind, even by the one
+      # declaration that may re-kind a withdrawn service.
+      call!(credential, :delete, "#{base}/services/#{id}", 200)
+      assert put(ctx, node, 9100, %{kind: "api"}) == "409 port_taken"
+      assert put(ctx, node, 9100, %{kind: "desk", rekind: true}) == "409 port_taken"
+      assert %NodeService{kind: "printer", status: :removed} = Repo.get!(NodeService, id)
     end
   end
 
@@ -482,7 +650,166 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     %{id: id, node: node}
   end
 
+  # What a later release would have written: the service declared again, as a
+  # kind of that release's own, and approved. Appended to the ledger as it
+  # would be, since nothing in this release writes such a word.
+  defp a_later_release_declares(ctx, id, word) do
+    %NodeService{} = service = Repo.get!(NodeService, id)
+
+    declared = %{
+      "node_id" => service.node_id,
+      "organization_id" => ctx.network,
+      "kind" => word,
+      "port" => service.port,
+      "destination" => nil,
+      "desk_machine_id" => nil
+    }
+
+    {:ok, _appended, %NodeService{kind: ^word, status: :approved}} =
+      Ledger.append_now_projected(
+        Repo,
+        NodeServiceEvent.ledger_spec(),
+        id,
+        Actor.system(:test, network_id: ctx.network),
+        [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}],
+        organization_id: ctx.network
+      )
+
+    :ok
+  end
+
   # ── Asking ────────────────────────────────────────────────────────────────
+
+  # `Sixnet.Overlay.grant_reach/2`, the door under the API's: what it
+  # answers a path asked for a fresh node.
+  defp through_the_writer(ctx, id) do
+    asked = %{
+      grantee_node_id: machine_node!(ctx.credential, ctx.network),
+      service_id: id,
+      basis: :explicit,
+      basis_ref: nil,
+      expires_at: DateTime.add(DateTime.utc_now(), 3600, :second)
+    }
+
+    case Overlay.grant_reach(Actor.system(:test, network_id: ctx.network), asked) do
+      {:ok, %ReachGrant{status: status}} -> status
+      {:error, %Ecto.Changeset{}} -> :it_holds_one_already
+      {:error, reason} -> reason
+    end
+  end
+
+  # A path no door was asked for: its `granted` appended to the ledger, as a
+  # writer that skipped every refusal would leave it. Whether it renders is
+  # the renderer's own question.
+  defp written_directly(ctx, id, node) do
+    from = machine_node!(ctx.credential, ctx.network)
+
+    granted = %{
+      "grantee_node_id" => from,
+      "service_id" => id,
+      "organization_id" => ctx.network,
+      "basis" => "explicit",
+      "basis_ref" => nil,
+      "expires_at" => DateTime.utc_now() |> DateTime.add(3600, :second) |> DateTime.to_iso8601()
+    }
+
+    appended =
+      Ledger.append_now_projected(
+        Repo,
+        ReachGrantEvent.ledger_spec(),
+        UUIDv7.generate(),
+        Actor.system(:test, network_id: ctx.network),
+        [%{kind: "granted", payload: granted}],
+        organization_id: ctx.network
+      )
+
+    # Every node holds the platform's path to the gateway from the day it
+    # joins, and a node holds one path to a service.
+    case appended do
+      {:ok, _appended, %ReachGrant{status: :active}} -> check(ctx, from, node, id)
+      {:error, %Ecto.Changeset{}} -> "it holds one already: " <> check(ctx, from, node, id)
+    end
+  end
+
+  # Every question of the service table, asked of one approved service.
+  defp asked_of(ctx, id, node, peer) do
+    service = "#{ctx.base}/services/#{id}"
+
+    before = %{
+      paths: paths(ctx, id, node),
+      from_the_gateway: check(ctx, ctx.gateway, node, id),
+      from_a_peer: check(ctx, peer, node, id),
+      forwardable: forwardable?(node, id),
+      in_the_gateways_directory: Enum.any?(config(ctx.gateway)["leasable"], &(&1["id"] == id)),
+      lease_request: status(call(ctx.credential, :get, "#{service}/lease-request")),
+      destination_shown: call!(ctx.credential, :get, service, 200)["destination"]
+    }
+
+    asked = %{
+      a_path_for_a_peer:
+        answer(
+          call(ctx.credential, :post, "#{ctx.base}/reach", %{
+            node_id: peer,
+            service_id: id,
+            expires_at: in_an_hour()
+          })
+        ),
+      an_operators_path:
+        answer(
+          call(ctx.credential, :post, "#{ctx.base}/reach", %{
+            node_id: machine_node!(ctx.credential, ctx.network),
+            service_id: id,
+            basis: "machine_operator",
+            basis_ref: UUIDv7.generate()
+          })
+        ),
+      approved_again: answer(call(ctx.credential, :put, "#{service}/approval")),
+      by_the_writers_own_door: through_the_writer(ctx, id),
+      a_path_written_past_every_door: written_directly(ctx, id, node)
+    }
+
+    # A policy that lets everything reach everything, asked of a third node
+    # that was given no path.
+    stranger = machine_node!(ctx.credential, ctx.network)
+
+    call!(ctx.credential, :put, "#{ctx.base}/policy", 200, %{
+      policy: ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:*"] } ] })
+    })
+
+    under_a_policy = %{from_a_stranger_under_an_open_policy: check(ctx, stranger, node, id)}
+
+    # Last, because it leaves the service waiting for approval again: the
+    # service declared once more as the kind it is, naming a destination, as
+    # a writer that asked no door would leave it. A node's heartbeat is such a
+    # writer: it may name one for any kind it may claim.
+    %NodeService{kind: kind, port: port} = Repo.get!(NodeService, id)
+
+    declared = %{
+      "node_id" => node,
+      "organization_id" => ctx.network,
+      "kind" => to_string(kind),
+      "port" => port,
+      "destination" => "10.9.9.9:99",
+      "desk_machine_id" => nil
+    }
+
+    {:ok, _appended, %NodeService{destination: "10.9.9.9:99"}} =
+      Ledger.append_now_projected(
+        Repo,
+        NodeServiceEvent.ledger_spec(),
+        id,
+        Actor.system(:test, network_id: ctx.network),
+        [%{kind: "declared", payload: declared}],
+        organization_id: ctx.network
+      )
+
+    written = %{
+      a_destination_written_past_every_door:
+        call!(ctx.credential, :get, service, 200)["destination"]
+    }
+
+    before |> Map.merge(asked) |> Map.merge(under_a_policy) |> Map.merge(written)
+  end
 
   # What the API's own answer was made from: the two say the same today for
   # every refusal, and the words underneath are kept apart.

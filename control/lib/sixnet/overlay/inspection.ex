@@ -25,6 +25,7 @@ defmodule Sixnet.Overlay.Inspection do
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
@@ -392,11 +393,8 @@ defmodule Sixnet.Overlay.Inspection do
     }
   end
 
-  defp destination(%NodeService{kind: kind, destination: destination})
-       when kind in [:db, :preview],
-       do: destination
-
-  defp destination(%NodeService{}), do: nil
+  defp destination(%NodeService{kind: kind, destination: destination}),
+    do: if(Kinds.forwards?(kind), do: destination)
 
   defp approved_at_by_service(org_id) do
     NodeServiceEvent

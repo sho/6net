@@ -155,7 +155,7 @@ defmodule Sixnet.Overlay do
     * an unknown event **KIND** is ignored. A stream written by a newer deploy
       must not break an older reader mid-rollout, and the events an older
       reducer does understand still fold to a state it can act on.
-    * an unknown enum **VALUE** inside a known kind raises. `kind`, `basis` and
+    * an unknown enum **VALUE** inside a known kind raises. `basis` and
       `status` are `Ecto.Enum` columns whose vocabularies are closed and
       spelled out clause by clause; a payload naming something else is not a
       newer deploy's word, it is a corrupt stream, and a projection written
@@ -163,6 +163,11 @@ defmodule Sixnet.Overlay do
 
   So every reducer here ends its `apply_kind/3` with a total catch-all, and
   none of its value-mapping helpers has a last clause.
+
+  A service's own `kind` is the one exception, because it is not an enum: it
+  is a word, and a newer deploy may define one this deploy has no row for. It
+  folds and loads as the word it is, and such a service is reached by nobody
+  (`Sixnet.Overlay.Kinds`).
 
   ## Who may change an organization's overlay
 
@@ -271,6 +276,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.Health
   alias Sixnet.Overlay.Inspection
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.NetworkPolicy
   alias Sixnet.Overlay.Node
@@ -1310,11 +1316,12 @@ defmodule Sixnet.Overlay do
   end
 
   # The gateway reaches a person's `api`, never what is theirs alone
-  # (`OwnerReach.owner_only_kinds/0`). Asked of the service the Allow lands
+  # (`OwnerReach.owner_only_kinds/0`), nor a kind this release has no row for
+  # (`Sixnet.Overlay.Kinds`). Asked of the service the Allow lands
   # on, not of the kind picked: an approved `ssh` already on the port is used
   # as it is, whatever kind the person chose.
   defp not_for_gateway(%NodeGrant{node_id: source_id, organization_id: org_id}, service) do
-    with true <- service.kind in OwnerReach.owner_only_kinds(),
+    with false <- Kinds.for_gateway?(service),
          %NodeService{node_id: ^source_id} <- Grants.gateway_service(org_id) do
       {:error, :not_for_gateway}
     else

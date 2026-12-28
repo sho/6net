@@ -104,7 +104,12 @@ defmodule Sixnet.Import.Gentility.Tables do
       ),
       table("node_services",
         refs: [organization(), of_node()],
-        enums: enums(Overlay.NodeService, [:kind, :status])
+        enums:
+          Map.put(
+            enums(Overlay.NodeService, [:status]),
+            "kind",
+            Enum.map(Overlay.NodeService.kinds(), &Atom.to_string/1)
+          )
       ),
       ledger("node_service_events", Overlay.NodeServiceEvent, [
         organization(),
