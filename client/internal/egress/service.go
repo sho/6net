@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 )
 
 // ServiceConfig is one entry of the config document's `services` array, reduced
@@ -117,17 +118,36 @@ type Serving struct {
 
 	listener net.Listener
 	stop     sync.Once
+
+	// wait is how long Stop waits, where a test wants less than stopWait.
+	wait time.Duration
 }
 
-// Stop closes the listener and every tunnel open through it, and returns once
-// each tunnel has reported its close. Nothing answers at the address and port
-// from then on, so they can be bound again as soon as Stop has returned.
+// Stop closes the listener and every tunnel open through it, ends whatever
+// the relay still had under way for a request, and returns once each tunnel
+// has reported its close. Nothing answers at the address and port from then
+// on, so they can be bound again as soon as Stop has returned.
+//
+// The wait for the reports has a limit, stopWait: a report has two seconds
+// of its own, and whoever stops a relay, to apply a document or to end the
+// node, is not kept longer than that by anything a request was doing.
 func (s *Serving) Stop() {
 	s.stop.Do(func() {
 		_ = s.listener.Close()
-		_ = s.Relay.Shutdown(context.Background())
+
+		wait := s.wait
+		if wait == 0 {
+			wait = stopWait
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		_ = s.Relay.Shutdown(ctx)
 	})
 }
+
+// stopWait is how long Stop waits for a relay's requests to end and its
+// tunnels to report their close.
+const stopWait = 5 * time.Second
 
 // StartService binds and serves the one approved `egress` service cfg has in
 // org on port, on this node's own address in that org.
@@ -136,6 +156,12 @@ func (s *Serving) Stop() {
 // one: a service cfg does not hold, or holds in any state but `approved`, is
 // refused, because serving it would be the node approving its own exit.
 func StartService(cfg Config, factory ListenerFactory, org string, port int) (*Serving, error) {
+	// Before anything is bound: a number that is not a port would be bound
+	// as whatever its low sixteen bits spell.
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("egress: %d is not a port, so no egress service in org %q is served on it", port, org)
+	}
+
 	approved := false
 	for _, svc := range cfg.Services {
 		if svc.Kind == "egress" && svc.State == "approved" && svc.Org == org && svc.Port == port {

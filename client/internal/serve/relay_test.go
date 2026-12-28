@@ -3,6 +3,7 @@ package serve
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +18,11 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/egress"
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -128,6 +133,120 @@ func TestAChangedLiteralAllowlistReachesARunningRelay(t *testing.T) {
 	}
 	if binds := rig.binds(inAcme, 8443); binds != 1 {
 		t.Errorf("the exit was bound %d times for a change of its list, want once", binds)
+	}
+}
+
+// A changed list reaches every running relay, and a list is changed when what
+// is on it is, however many that is: with two exits serving, a document that
+// swaps one literal for another has both refuse the old and let the new by.
+func TestAChangedLiteralAllowlistReachesEveryRunningRelay(t *testing.T) {
+	rig := exits(t)
+	const one, other = "2606:4700::1111", "2606:4700::2222"
+
+	allowing := func(literal string) *config.Document {
+		d := document(
+			service{kind: "egress", state: "approved", port: 8443},
+			service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+		)
+		d.Egress = &config.Egress{Org: "acme", LiteralAllow: []string{literal}}
+		return d
+	}
+	both := []string{inAcme, inBeta}
+
+	rig.apply(allowing(one))
+	for _, exit := range both {
+		rig.tunnel(exit, 8443, "["+one+"]:443").flows("to the literal the document allows, through " + exit)
+		rig.refused(exit, 8443, "["+other+"]:443", "a literal the document does not allow, through "+exit)
+	}
+
+	rig.apply(allowing(other))
+	for _, exit := range both {
+		rig.refused(exit, 8443, "["+one+"]:443", "the literal that was swapped out, through "+exit)
+		rig.tunnel(exit, 8443, "["+other+"]:443").flows("to the literal that was swapped in, through " + exit)
+	}
+	if said := rig.said("the literals this node's exits may be asked for changed"); said != 1 {
+		t.Errorf("the node said %d times that the list changed, and it changed once after the exits were up: %q", said, rig.lines)
+	}
+	for _, exit := range both {
+		if binds := rig.binds(exit, 8443); binds != 1 {
+			t.Errorf("the exit on %s was bound %d times for a change of its list, want once", exit, binds)
+		}
+	}
+}
+
+// A relay's onward work ends when the relay is shut, so a request that has
+// no answer yet does not keep a document from being applied: with a request
+// waiting in its dial through one exit, a document that withdraws that exit
+// and approves another is applied, and the other is bound and serving.
+func TestARequestWithNoAnswerYetDoesNotKeepADocumentFromBeingApplied(t *testing.T) {
+	rig := exits(t)
+	acme := service{kind: "egress", state: "approved", port: 8443}
+	beta := service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443}
+
+	rig.apply(document(acme))
+	reached := rig.holdDials()
+
+	// Answered when the exit is closed under it, and not before.
+	answered := make(chan int, 1)
+	go func() {
+		_, status := rig.asked(inAcme, 8443, "example.test:443")
+		answered <- status
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached its dial")
+	}
+
+	applied := make(chan error, 1)
+	began := time.Now()
+	go func() { applied <- rig.tried(document(beta)) }()
+	select {
+	case err := <-applied:
+		if err != nil {
+			t.Fatalf("the document was not applied: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the document was not applied three seconds on, with a request waiting in its dial through the exit it withdraws")
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("the document took %s to apply with a request waiting in its dial", took.Round(time.Millisecond))
+	}
+
+	rig.releaseDials()
+	if binds := rig.binds(inBeta, 8443); binds != 1 {
+		t.Errorf("the newly approved exit was bound %d times, want once", binds)
+	}
+	rig.tunnel(inBeta, 8443, "example.test:443").flows("through the newly approved exit")
+	rig.refuses(inAcme, 8443, "the exit the document withdrew")
+	select {
+	case status := <-answered:
+		if status == http.StatusOK {
+			t.Error("the request that was waiting in its dial was let through an exit that was closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the request that was waiting in its dial was never answered or closed")
+	}
+}
+
+// Every listener that could not be bound is in what the document is refused
+// with, not the last one only.
+func TestEveryListenerThatCouldNotBeBoundIsSaid(t *testing.T) {
+	rig := exits(t)
+	rig.unbindable(inAcme, 8443, true)
+	rig.unbindable(inBeta, 8443, true)
+
+	err := rig.tried(document(
+		service{kind: "egress", state: "approved", port: 8443},
+		service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+	))
+	if err == nil {
+		t.Fatal("a document with two exits that cannot be bound was applied")
+	}
+	for _, exit := range []string{inAcme, inBeta} {
+		if !strings.Contains(err.Error(), "["+exit+"]:8443") {
+			t.Errorf("the refusal does not name the exit on %s: %v", exit, err)
+		}
 	}
 }
 
@@ -255,6 +374,98 @@ func TestStoppingClosesEveryExit(t *testing.T) {
 	rig.refuses(inBeta, 8443, "an exit of a node that stopped")
 }
 
+// The daemon itself binds the exit its document names, on the node's own
+// address, and closes it when the daemon stops: the address and port can be
+// bound again as soon as the daemon has returned.
+func TestTheDaemonBindsItsExitAndClosesItWhenItStops(t *testing.T) {
+	const gatewayAddr, own = "fd06:6e7:0:1::1", "fd06:6e7:0:1::a"
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	node := tsnodetest.GatewayNode(t, ctx, []string{own}, []string{gatewayAddr})
+	defer node.Close()
+	if _, err := node.AdoptAddresses(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var gateway config.Gateway
+	gateway, server := testGateway(t, gatewayAddr, 443, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case config.Path:
+			if r.URL.Query().Get("since") == "" {
+				json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: gateway,
+					Grants:   []tsnode.ConfigGrant{{Org: "first", Address: own}},
+					Services: []config.Service{{Kind: "egress", Org: "first", Port: 8443, State: "approved"}}})
+				return
+			}
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(204)
+		}
+	})
+
+	const device = "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6"
+	store := &state.Store{Dir: t.TempDir()}
+	identity := state.Node{NodeID: device, NodeCredential: "the-nodes-own-credential", HeadURL: "https://head.example",
+		Hostname: "box", GatewayAddr: gatewayAddr, GatewayPort: 443, CAPEM: gateway.CAPEM}
+	if err := store.SaveNode(identity); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var logs strings.Builder
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(&logs, format+"\n", args...)
+	}
+	said := func(what string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Contains(logs.String(), what)
+	}
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	attendance := Attendance{Session: Session{Node: node}, Store: store, Identity: identity,
+		Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + gatewayAddr + "]:443")}}
+
+	running, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemon(running, Options{Interface: true}, attendance, logf, always(dial), reportTicks{})
+	}()
+
+	for want := "egress: serving first [" + own + "]:8443"; !said(want); {
+		select {
+		case err := <-done:
+			t.Fatalf("the daemon stopped before it said %q: %v", want, err)
+		case <-ctx.Done():
+			mu.Lock()
+			defer mu.Unlock()
+			t.Fatalf("the daemon never said %q:\n%s", want, logs.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	// While the daemon runs the exit holds its address and port, which is
+	// what makes a second bind afterwards say anything.
+	at := netip.MustParseAddr(own)
+	if second, err := node.Listen(at, 8443); err == nil {
+		second.Close()
+		t.Fatal("the exit's address and port could be bound a second time while the daemon served on them, so nothing is learned from binding them later")
+	}
+
+	stop()
+	<-done
+	again, err := node.Listen(at, 8443)
+	if err != nil {
+		t.Fatalf("the exit was still bound after the daemon stopped: %v", err)
+	}
+	again.Close()
+}
+
 // exitRig is a node's exits with everything outside this package stood in
 // for: listeners on loopback where the overlay's would be, a control plane
 // that admits whatever it is asked, a name that resolves to a public address,
@@ -269,6 +480,32 @@ type exitRig struct {
 	bound   map[netip.AddrPort]*exitListener
 	count   map[netip.AddrPort]int
 	failing map[netip.AddrPort]bool
+
+	// reached is set while every onward dial is held: a dial then says it
+	// was reached and waits for its context to end.
+	reached     chan struct{}
+	reachedOnce *sync.Once
+}
+
+// holdDials has every onward dial from now on wait for its context to end,
+// and answers a channel that is closed when the first one is reached.
+func (r *exitRig) holdDials() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reached, r.reachedOnce = make(chan struct{}), &sync.Once{}
+	return r.reached
+}
+
+func (r *exitRig) releaseDials() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reached, r.reachedOnce = nil, nil
+}
+
+func (r *exitRig) dialHeld() (chan struct{}, *sync.Once) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reached, r.reachedOnce
 }
 
 func exits(t *testing.T) *exitRig {
@@ -318,6 +555,11 @@ func exits(t *testing.T) *exitRig {
 				return []netip.Addr{netip.MustParseAddr("2606:4700::1111")}, nil
 			}
 			cfg.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if reached, once := rig.dialHeld(); reached != nil {
+					once.Do(func() { close(reached) })
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
 				return (&net.Dialer{}).DialContext(ctx, "tcp", upstream.Addr().String())
 			}
 			return cfg

@@ -181,8 +181,17 @@ func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T)
 			{Kind: "gateway", Org: "acme", Port: 443, State: "approved"},
 			{Kind: "egress", Org: "beta", Port: 9443, State: "approved"},
 			{Kind: "egress", Org: "gamma", Port: 9443, State: "approved"},
+			// Approved, and not ports: each would be bound as what its low
+			// sixteen bits spell, which for the first two is 8443.
+			{Kind: "egress", Org: "beta", Port: 73979, State: "approved"},
+			{Kind: "egress", Org: "beta", Port: -57093, State: "approved"},
+			{Kind: "egress", Org: "beta", Port: 0, State: "approved"},
+			{Kind: "egress", Org: "beta", Port: 65536, State: "approved"},
 		},
 		Addresses: map[string]string{"acme": "fd06:6e7:0:1::a", "beta": "fd06:6e7:0:2::a"},
+		Peers: func(local netip.Addr) PeerResolver {
+			return fakePeers{addr: local}
+		},
 	}
 
 	for what, asked := range map[string]struct {
@@ -195,6 +204,10 @@ func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T)
 		"the port of another organization's service":     {"acme", 9443},
 		"an organization the document has no service in": {"delta", 9443},
 		"an organization this node has no address in":    {"gamma", 9443},
+		"a number above every port":                      {"beta", 73979},
+		"a number below every port":                      {"beta", -57093},
+		"port zero":                                      {"beta", 0},
+		"the number after the last port":                 {"beta", 65536},
 	} {
 		fake := &fakeListenerFactory{}
 		if serving, err := StartService(cfg, fake, asked.org, asked.port); err == nil {
@@ -214,6 +227,68 @@ func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T)
 	defer serving.Stop()
 	if fake.listened != "[fd06:6e7:0:2::a]:9443" {
 		t.Errorf("the approved service was bound on %q, want this node's address in its organization and its port", fake.listened)
+	}
+
+	// Who a peer is is asked for the address the listener is on: that is
+	// what says which organization a connection to this listener is in.
+	asked, _ := serving.Relay.Peers.WhoIs(context.Background(), nil)
+	if asked != netip.MustParseAddr("fd06:6e7:0:2::a") {
+		t.Errorf("the relay asks who its peers are for the address %s, want the one it listens on, fd06:6e7:0:2::a", asked)
+	}
+}
+
+// Stop has a limit on how long it waits. A request doing something that does
+// not end when it is told to holds its own goroutine and nothing else: the
+// listener is closed, and whoever stopped the relay goes on.
+func TestStopDoesNotWaitForARequestThatWillNotEnd(t *testing.T) {
+	relay, _, unused := newTestRelay(t, `{"decision":"admit","fact_id":"f-1"}`)
+	_ = unused.Close()
+
+	dialling, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	factory := &loopbackListeners{}
+	serving, err := StartService(Config{
+		Services:  []ServiceConfig{{Kind: "egress", Org: "acme", Port: 8443, State: "approved"}},
+		Addresses: map[string]string{"acme": "fd06:6e7:0:1::a"},
+		Admit:     relay.Admit,
+		Peers:     func(netip.Addr) PeerResolver { return relay.Peers },
+		Lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("2606:4700::1111")}, nil
+		},
+		// A dial that does not hear that it was given up.
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			close(dialling)
+			<-release
+			return nil, errors.New("released")
+		},
+	}, factory, "acme", 8443)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serving.wait = 200 * time.Millisecond
+
+	conn, err := net.Dial("tcp", factory.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+	<-dialling
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		serving.Stop()
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop had not returned five seconds on, with a request in a dial that does not end")
+	}
+	if late, err := net.DialTimeout("tcp", factory.ln.Addr().String(), time.Second); err == nil {
+		late.Close()
+		t.Error("the listener still takes a connection after Stop returned")
 	}
 }
 

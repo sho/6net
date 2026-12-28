@@ -196,6 +196,184 @@ func TestALiteralListGivenToAServingRelayJudgesTheNextRequest(t *testing.T) {
 	stoppedByTheList("93.184.216.34:443", "with the list taken away")
 }
 
+// The list is given to a relay while it answers requests, and each request
+// reads it: the two do not meet unguarded. Run under the race detector, which
+// is what says so.
+func TestTheLiteralListIsReadAndReplacedUnderOneLock(t *testing.T) {
+	relay, _, ln := newTestRelay(t, `{"decision":"refuse","reason":"asked"}`)
+	go relay.Serve(ln)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 200 {
+			relay.SetLiteralAllow([]string{"93.184.216.34", "93.184.216.35"}[:1+i%2])
+		}
+	}()
+	for range 20 {
+		_, conn, status := connect(t, ln, "93.184.216.34:443")
+		conn.Close()
+		if !strings.Contains(status, "403") {
+			t.Fatalf("a literal on the list was answered %q, want the 403 of having been asked about", status)
+		}
+	}
+	<-done
+}
+
+// held is one step of a request that does not answer: it says it was reached,
+// and waits for the context it was given to end.
+type held struct {
+	reached chan struct{}
+	once    sync.Once
+}
+
+func newHeld() *held { return &held{reached: make(chan struct{})} }
+
+func (h *held) wait(ctx context.Context) error {
+	h.once.Do(func() { close(h.reached) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type heldPeers struct{ *held }
+
+func (h heldPeers) WhoIs(ctx context.Context, _ net.Addr) (netip.Addr, error) {
+	return netip.Addr{}, h.wait(ctx)
+}
+
+// A relay's onward work ends when the relay is shut. A request that is still
+// being attributed, asked about, looked up or dialled is given up at once,
+// whichever of the four it had reached, so a shutdown is not kept waiting by
+// a step that has no answer yet.
+func TestARelayThatIsShutGivesUpWhatARequestWasWaitingFor(t *testing.T) {
+	for step, hold := range map[string]func(t *testing.T, relay *Relay, h *held){
+		"who the peer is": func(_ *testing.T, relay *Relay, h *held) {
+			relay.Peers = heldPeers{h}
+		},
+		"the question to 6net": func(t *testing.T, relay *Relay, h *held) {
+			// The question is held at 6net's end until the test is over. What
+			// ends it for the relay is the relay's own giving up.
+			over := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				h.once.Do(func() { close(h.reached) })
+				<-over
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(over) })
+			relay.Admit = NewAdmitClient(server.Client(), server.URL, "cred")
+			// Longer than the test, so it is the relay being shut that ends
+			// the question and not the question's own time limit.
+			relay.Admit.Timeout = time.Minute
+		},
+		"the lookup": func(_ *testing.T, relay *Relay, h *held) {
+			relay.Lookup = func(ctx context.Context, _ string) ([]netip.Addr, error) { return nil, h.wait(ctx) }
+		},
+		"the dial": func(_ *testing.T, relay *Relay, h *held) {
+			relay.DialTimeout = time.Minute
+			relay.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) { return nil, h.wait(ctx) }
+		},
+	} {
+		t.Run(step, func(t *testing.T) {
+			relay, _, ln := newTestRelay(t, `{"decision":"admit","fact_id":"f-1"}`)
+			relay.Hygiene = func([]netip.Addr) error { return nil }
+			h := newHeld()
+			hold(t, relay, h)
+			go relay.Serve(ln)
+
+			conn, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+			select {
+			case <-h.reached:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("the request never reached %s", step)
+			}
+
+			began := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := relay.Shutdown(ctx); err != nil {
+				t.Fatalf("the relay was still waiting on %s three seconds after it was shut: %v", step, err)
+			}
+			if took := time.Since(began); took > 2*time.Second {
+				t.Errorf("the shutdown took %s with a request waiting on %s", took.Round(time.Millisecond), step)
+			}
+		})
+	}
+}
+
+// An onward dial has a time limit, and each address a name resolved to has
+// its own: one that says nothing is given up, and the next is still tried.
+func TestADialThatGetsNoAnswerIsGivenUpAndTheNextAddressTried(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		for {
+			conn, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(conn, conn) }()
+		}
+	}()
+
+	const limit = 200 * time.Millisecond
+	silent, answering := netip.MustParseAddr("2606:4700::1111"), netip.MustParseAddr("2606:4700::2222")
+
+	var mu sync.Mutex
+	waited := map[string]time.Duration{}
+	serve := func(resolved ...netip.Addr) net.Listener {
+		relay, _, ln := newTestRelay(t, `{"decision":"admit","fact_id":"f-1"}`)
+		relay.Hygiene = func([]netip.Addr) error { return nil }
+		relay.DialTimeout = limit
+		relay.Lookup = func(context.Context, string) ([]netip.Addr, error) { return resolved, nil }
+		relay.Dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if netip.MustParseAddrPort(addr).Addr() == answering {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", upstream.Addr().String())
+			}
+			// Says nothing, for as long as it is let.
+			began := time.Now()
+			<-ctx.Done()
+			mu.Lock()
+			waited[addr] += time.Since(began)
+			mu.Unlock()
+			return nil, ctx.Err()
+		}
+		go relay.Serve(ln)
+		return ln
+	}
+
+	t.Run("the next address answers", func(t *testing.T) {
+		began := time.Now()
+		_, conn, status := connect(t, serve(silent, answering), "example.test:443")
+		defer conn.Close()
+		if !strings.Contains(status, "200") {
+			t.Fatalf("with a second address that answers, the request was answered %q, want 200", status)
+		}
+		if took := time.Since(began); took < limit || took > 20*limit {
+			t.Errorf("the tunnel was open %s on, want the first address's limit of %s and little more", took.Round(time.Millisecond), limit)
+		}
+	})
+
+	t.Run("no address answers", func(t *testing.T) {
+		began := time.Now()
+		_, conn, status := connect(t, serve(silent, silent), "example.test:443")
+		defer conn.Close()
+		if !strings.Contains(status, "502") {
+			t.Fatalf("with no address that answers, the request was answered %q, want 502", status)
+		}
+		if took := time.Since(began); took < 2*limit || took > 20*limit {
+			t.Errorf("the request was answered %s on, want each of two addresses given %s", took.Round(time.Millisecond), limit)
+		}
+	})
+}
+
 // A WhoIs that answers an invalid/zero address is an unattributable peer: the
 // relay refuses it before asking Admit, so an invalid src can never be judged
 // against — and misattributed to — an org's egress policy. Admit points at an

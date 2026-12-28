@@ -78,6 +78,19 @@ func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
 			want: decision{do: stopAdvertising},
 		},
 		{
+			name: "the floor is this binary's own: it is met, and the document is carried out",
+			document: func() *config.Document {
+				d := document(
+					service{kind: "egress", state: "approved", port: 8443},
+					service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+				)
+				d.CapverFloor = version.NodeCapver
+				return d
+			}(),
+			now:  []listener{acme},
+			want: decision{do: rebind, start: []listener{{"beta", inBeta, 8443}}},
+		},
+		{
 			name: "the floor is above this binary and a service is newly approved: bind nothing",
 			document: func() *config.Document {
 				d := document(

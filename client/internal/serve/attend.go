@@ -479,6 +479,12 @@ func (r *relays) stopAll() {
 // allow gives every running relay the literals a document allows, and says
 // whether that gave any of them another list than it had. A relay started
 // afterwards is started with the same document's list.
+//
+// It is one list for every relay, because a document carries one: the list
+// of the organization this node itself exits through (its `egress` block),
+// whichever organizations its relays serve. A document that carried a list
+// for each organization a relay serves would have to be given out here by
+// organization, each relay its own, and r.literals kept by organization.
 func (r *relays) allow(literals []string) bool {
 	changed := !slices.Equal(r.literals, literals)
 	r.literals = literals

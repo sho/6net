@@ -65,8 +65,12 @@ type Relay struct {
 	// so the test can drive the path in milliseconds — nothing configures it.
 	HeaderDeadline time.Duration
 
+	// DialTimeout bounds the dial of one resolved address; zero means
+	// defaultDialTimeout. A test's knob, as HeaderDeadline is.
+	DialTimeout time.Duration
+
 	// mu guards the two connection sets, the in-flight counter, the shutdown
-	// flag, and LiteralAllow once the relay serves.
+	// flag, the relay's context, and LiteralAllow once the relay serves.
 	//
 	// accepted holds every connection the accept loop has handed to handle,
 	// from the moment it is accepted until handle returns. A connection blocked
@@ -84,6 +88,12 @@ type Relay struct {
 	accepted map[net.Conn]struct{}
 	conns    map[net.Conn]struct{}
 	shutdown bool
+
+	// ctx is what the relay's onward work for a request runs on: who the
+	// peer is, the question to 6net, the lookup and the dial. Shutdown ends
+	// it, so a relay that is shut has nothing still under way for anybody.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // defaultHeaderDeadline bounds header reading. Generous — an honest client
@@ -91,6 +101,16 @@ type Relay struct {
 // relayed path — but finite, so a peer that connects and then says nothing is
 // dropped rather than holding a goroutine for as long as it likes.
 const defaultHeaderDeadline = 10 * time.Second
+
+// defaultDialTimeout bounds the dial of one resolved address.
+//
+// A host on the internet answers a connection in well under a second or
+// refuses it at once; one that says nothing is a filtered port or an address
+// that routes nowhere, and waiting longer does not change the answer. Ten
+// seconds is what a gateway lease gives its own onward dial. Each address a
+// name resolved to has its own ten seconds, so an address that says nothing
+// does not spend the time of the next.
+const defaultDialTimeout = 10 * time.Second
 
 // WaitIdle blocks until every in-flight tunnel has reported its close. It drains
 // reports; it does not interrupt them. An open-but-idle tunnel never ends on its
@@ -118,9 +138,16 @@ func (r *Relay) WaitIdle() {
 // those reads have no other interruption point, and the connector owns no
 // handle on the individual conns, only the relay does. After Shutdown no new
 // tunnel is admitted. ctx bounds the wait for the outstanding close reports.
+//
+// The relay's onward work ends here too: a request that is still being
+// attributed, asked about, looked up or dialled is given up, and answered as
+// one whose step failed. A close report is not given up: it has its own time
+// limit, and it is what the wait is for.
 func (r *Relay) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.shutdown = true
+	r.lifeLocked()
+	r.cancel()
 	for c := range r.accepted {
 		_ = c.Close()
 	}
@@ -156,6 +183,20 @@ func (r *Relay) literalAllow() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.LiteralAllow
+}
+
+// life is the context the relay's onward work runs on. Shutdown ends it.
+func (r *Relay) life() context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lifeLocked()
+}
+
+func (r *Relay) lifeLocked() context.Context {
+	if r.ctx == nil {
+		r.ctx, r.cancel = context.WithCancel(context.Background())
+	}
+	return r.ctx
 }
 
 // accept registers a freshly accepted connection and increments the in-flight
@@ -228,7 +269,12 @@ func (r *Relay) Serve(ln net.Listener) error {
 
 func (r *Relay) handle(client net.Conn) {
 	defer client.Close()
-	ctx := context.Background()
+
+	// Everything asked or dialled for this request ends when the relay is
+	// shut. What is reported once the request is over is not: reported has
+	// the close reports, each inside the admit client's own time limit.
+	ctx := r.life()
+	reported := context.WithoutCancel(ctx)
 
 	// The request must arrive within the header deadline; a peer that connects
 	// and says nothing is dropped instead of held. The deadline is lifted the
@@ -305,14 +351,14 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	if err := hygiene(addrs); err != nil {
 		writeStatus(client, http.StatusForbidden, err.Error())
-		_ = r.Admit.Close(ctx, decision.FactID, 0, 0, "hygiene_refused")
+		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "hygiene_refused")
 		return
 	}
 
 	upstream, err := r.dialPinned(ctx, addrs, port)
 	if err != nil {
 		writeStatus(client, http.StatusBadGateway, "upstream unreachable")
-		_ = r.Admit.Close(ctx, decision.FactID, 0, 0, "upstream_unreachable")
+		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "upstream_unreachable")
 		return
 	}
 	defer upstream.Close()
@@ -347,17 +393,30 @@ func (r *Relay) handle(client net.Conn) {
 	_ = client.Close()
 	<-done
 
-	_ = r.Admit.Close(ctx, decision.FactID, atomic.LoadInt64(&toHost), atomic.LoadInt64(&fromHost), "eof")
+	_ = r.Admit.Close(reported, decision.FactID, atomic.LoadInt64(&toHost), atomic.LoadInt64(&fromHost), "eof")
 }
 
 // dialPinned dials exactly the addresses CheckResolved just cleared, in order,
 // and never re-resolves the hostname. That is the security invariant: a second
 // lookup for the transport is a DNS-rebinding window in which the name that
 // passed hygiene resolves to 127.0.0.1 for the dial.
+//
+// Each address is given DialTimeout and no more, and none is tried once ctx
+// has ended.
 func (r *Relay) dialPinned(ctx context.Context, addrs []netip.Addr, port int) (net.Conn, error) {
+	timeout := r.DialTimeout
+	if timeout == 0 {
+		timeout = defaultDialTimeout
+	}
+
 	var lastErr error
 	for _, addr := range addrs {
-		conn, err := r.Dial(ctx, "tcp", net.JoinHostPort(addr.String(), strconv.Itoa(port)))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, timeout)
+		conn, err := r.Dial(dialCtx, "tcp", net.JoinHostPort(addr.String(), strconv.Itoa(port)))
+		cancel()
 		if err == nil {
 			return conn, nil
 		}
