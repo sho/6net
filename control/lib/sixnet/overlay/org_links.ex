@@ -45,6 +45,26 @@ defmodule Sixnet.Overlay.OrgLinks do
   has no place at all and its render is skipped, so that World stays as it
   is. Nothing in this module closes it; it is
   `Sixnet.Overlay.RenderWorker`'s to close.
+
+  ## A closed organization
+
+  A link with a closed organization at either end carries nothing, and
+  nothing of it is ended: the link stays active and its guests stay active,
+  so a reopen needs nothing restored, and `sweep/2` leaves such a link alone
+  meanwhile. It is the render that leaves the link out
+  (`consumer_link_context/1`), so the close and the reopen each have to
+  queue a render of both ends.
+
+  A consumer's close does that by itself: the provider's hosts hold guest
+  grants in the consumer, and are rendered with its nodes. A provider's
+  close renders the provider's own nodes, and the consumers' members are
+  none of them, so `enqueue_consumers/1` queues those in the same
+  transaction.
+
+  The provider's own host is the exception again. With its organization
+  closed its only live place is its guest place, so it is not rendered whole
+  and keeps the guest address and the filter to it, as above, until the
+  link is revoked or its organization reopens.
   """
 
   require Logger
@@ -762,6 +782,38 @@ defmodule Sixnet.Overlay.OrgLinks do
       link_ceilings: link_ceilings,
       provider_slugs: provider_slugs
     }
+  end
+
+  @doc """
+  Queues a render of every node that holds a place in an open organization
+  `provider_org_id` exports to over an active link, in the caller's
+  transaction.
+
+  For the close of the provider and its reopen (`Sixnet.Overlay.Roster`),
+  which change what every such node is given and append to no ledger, so
+  nothing else would find those nodes owed a render. A render of a
+  consumer's node reads the links whose two ends are open
+  (`consumer_link_context/1`): after the close it leaves the provider's
+  nodes out of the consumer's paths and names, and after the reopen it
+  brings them back.
+
+  The nodes are the consumer's own, and whatever else holds a place there:
+  its gateway, and the hosts other providers export to it. A provider with
+  no active link, or whose consumers are all closed, queues nothing.
+  """
+  @spec enqueue_consumers(Ecto.UUID.t()) :: {:ok, [Oban.Job.t()]}
+  def enqueue_consumers(provider_org_id) when is_binary(provider_org_id) do
+    from(g in NodeGrant,
+      join: l in OrgLink,
+      on: l.consumer_org_id == g.organization_id,
+      join: c in assoc(l, :consumer_org),
+      where: l.provider_org_id == ^provider_org_id and l.status == :active,
+      where: is_nil(c.closed_at) and g.status == :active,
+      distinct: true,
+      select: g.node_id
+    )
+    |> Repo.all()
+    |> RenderWorker.enqueue()
   end
 
   @doc "Consumer org slugs that currently have an active outgoing link from `provider_org_id`."
