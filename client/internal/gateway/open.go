@@ -185,8 +185,12 @@ func (l *Lease) settle() {
 
 	for _, c := range left {
 		if l.sever(c) {
-			l.logf("gateway: a lease to %s in %s was closed: node service %s has been out of this gateway's directory for %s",
-				c.target.Dest, c.target.Org, c.id, l.Grace)
+			// Which lease, and why: this line is the only place the reason
+			// is said. Both ends of a lease the gateway closes read the end
+			// of the stream and nothing more.
+			l.logf("gateway: closed the lease to %s from %s in %s (node service %s): the service was withdrawn, "+
+				"and has been out of this gateway's directory for %s",
+				c.target.Dest, c.target.Source, c.target.Org, c.id, l.Grace)
 		}
 	}
 }
