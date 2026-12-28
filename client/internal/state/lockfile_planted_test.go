@@ -50,6 +50,7 @@ func TestALockFilePlantedByAnotherAccountIsRefusedToRoot(t *testing.T) {
 		must(t, os.Chown(dir, owner, owner))
 		must(t, os.Chmod(dir, mode))
 		must(t, os.WriteFile(filepath.Join(base, "target"), nil, 0o666))
+		must(t, os.Chmod(filepath.Join(base, "target"), 0o666))
 		must(t, os.Chown(filepath.Join(base, "target"), stranger, stranger))
 		asStranger(t, dir, script)
 		return dir
@@ -113,9 +114,6 @@ func TestALockFilePlantedByAnotherAccountIsRefusedToRoot(t *testing.T) {
 // a lock file that account can open: a daemon that is not root then takes
 // the lock itself, and is refused it while root holds it.
 func TestTheServiceAccountTakesALockFileRootMade(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root, to make the file for another account")
-	}
 	if dir := os.Getenv("SIXNET_TEST_LOCK_AS_STRANGER"); dir != "" {
 		// The daemon's part, run as the stranger.
 		release, err := Occupy(dir)
@@ -127,6 +125,9 @@ func TestTheServiceAccountTakesALockFileRootMade(t *testing.T) {
 		os.Stdout.WriteString("taken\n")
 		return
 	}
+	if os.Geteuid() != 0 {
+		t.Skip("needs root, to make the file for another account")
+	}
 	base, err := os.MkdirTemp("", "handed")
 	must(t, err)
 	t.Cleanup(func() { os.RemoveAll(base) })
@@ -135,9 +136,17 @@ func TestTheServiceAccountTakesALockFileRootMade(t *testing.T) {
 	must(t, os.Mkdir(dir, 0o700))
 	must(t, os.Chown(dir, stranger, stranger))
 
+	// This test binary, where the stranger can run it.
+	self, err := os.ReadFile(os.Args[0])
+	must(t, err)
+	program := filepath.Join(base, "t.test")
+	must(t, os.WriteFile(program, self, 0o755))
+	must(t, os.Chmod(program, 0o755))
+
 	daemon := func() string {
 		t.Helper()
-		cmd := exec.Command(os.Args[0], "-test.run", "^TestTheServiceAccountTakesALockFileRootMade$", "-test.v")
+		cmd := exec.Command(program, "-test.run", "^TestTheServiceAccountTakesALockFileRootMade$", "-test.v")
+		cmd.Dir = base
 		cmd.Env = append(os.Environ(), "SIXNET_TEST_LOCK_AS_STRANGER="+dir)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: stranger, Gid: stranger}}
 		out, err := cmd.CombinedOutput()

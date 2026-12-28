@@ -445,6 +445,9 @@ func TestTheLockFileIsMadeOwnerOnlyAndGivenToTheDirectorysOwner(t *testing.T) {
 		}
 	})
 	t.Run("root in the service account's directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("as root this is TestTheServiceAccountTakesALockFileRootMade, with a real second account")
+		}
 		_, dir := stateDir(t)
 		me, group := os.Getuid(), os.Getgid()
 		var info unix.Stat_t
@@ -484,6 +487,9 @@ func TestTheLockFileIsMadeOwnerOnlyAndGivenToTheDirectorysOwner(t *testing.T) {
 		release()
 	})
 	t.Run("a file that cannot be given is not left", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("a directory root makes is root's, and its lock file is given to nobody")
+		}
 		_, dir := stateDir(t)
 		wasChown := chown
 		chown = func(int, int, int) error { return unix.EPERM }
