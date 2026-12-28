@@ -340,6 +340,19 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
   # everybody, and the organization across a link is somebody.
   test "an export carries no port of a service whose kind this release has no row for",
        ctx do
+    exported_over(ctx, "scanner", "scanner")
+  end
+
+  # Nor is the gateway's alone exported: a runner's door is kept from the
+  # organization across a link as it is from the provider's own machines, from
+  # the moment it is declared.
+  test "an export carries no port of a runner's door, declared or approved", ctx do
+    exported_over(ctx, "vmrunner", :vmrunner)
+  end
+
+  # What a link's export carries of a port, before a service of this kind is
+  # declared on it and in each state of the service after.
+  defp exported_over(ctx, word, kind) do
     %{cred: cred, acme: acme, partner: partner, ada_laptop: ada_laptop, partner_db: db} = ctx
 
     call!(cred, :put, "/networks/#{partner}/policy", 200, %{
@@ -401,7 +414,7 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
     id = UUIDv7.generate()
 
     write = fn events ->
-      {:ok, _appended, %NodeService{kind: "scanner", status: status}} =
+      {:ok, _appended, %NodeService{kind: ^kind, status: status}} =
         Ledger.append_now_projected(
           Repo,
           NodeServiceEvent.ledger_spec(),
@@ -417,14 +430,14 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
     declared = %{
       "node_id" => db,
       "organization_id" => partner,
-      "kind" => "scanner",
+      "kind" => word,
       "port" => 9300,
       "destination" => nil,
       "desk_machine_id" => nil
     }
 
-    # Declared by a later release and not approved, then approved: shut either
-    # way, and the port beside it as it was.
+    # Declared and not approved, then approved: shut either way, and the port
+    # beside it as it was.
     assert write.([%{kind: "declared", payload: declared}]) == :declared
     assert {asked.(9300), asked.(9301)} == {false, true}
     assert let_in.() == [[9301, 9301]]

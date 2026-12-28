@@ -1257,8 +1257,8 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     # The compiler is handed `NodeService.read_by_policy/0`. Handing it every
     # declared row, or every row, would answer the same and cost more on every
     # policy read, so what it loads is said here.
-    test "what a policy is compiled against: every approved service, and a declared one of a " <>
-           "kind this release has no row for",
+    test "what a policy is compiled against: every approved service, and a declared one " <>
+           "that is not for others",
          ctx do
       %{credential: credential, base: base, node: node} = ctx
 
@@ -1278,6 +1278,7 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
       assert scanner.(9300, []) == {"scanner", :declared}
       assert scanner.(9301, [%{kind: "removed", payload: %{}}]) == {"scanner", :removed}
+      assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
 
       loaded =
         Repo.all(
@@ -1288,7 +1289,8 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
           )
         )
 
-      assert Enum.sort(loaded) == [{:api, :approved}, {"scanner", :declared}]
+      assert Enum.sort(loaded) ==
+               [{:api, :approved}, {:vmrunner, :declared}, {"scanner", :declared}]
     end
 
     # A rollback is no event. The Worlds a later release stored for a service
@@ -1355,9 +1357,14 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
       assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
       [%{"id" => id}] = call!(credential, :get, "#{base}/services?kind=vmrunner", 200)["services"]
-      assert asked_for(ctx, 7470) == {"allowed, acl_policy", "allowed, acl_policy"}
+
+      # Declared: the rule's `*` no longer opens the door to another machine,
+      # and the gateway it names is given it as before.
+      assert asked_for(ctx, 7470) == {"refused, port_not_declared", "allowed, acl_policy"}
       assert opened(ctx, node, ctx.gateway) == [[0, 65_535]]
+      assert opened(ctx, node, ctx.stranger) == [[0, 7469], [7471, 65_535]]
       assert validated(ctx, [accept: 7470], ctx.gateway) == 200
+      assert validated(ctx, [accept: 7470], ctx.stranger) == 422
 
       call!(credential, :put, "#{base}/services/#{id}/approval", 200)
       assert asked_for(ctx, 7470) == {"refused, port_not_declared", "allowed, platform_default"}
@@ -1371,12 +1378,13 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       assert validated(ctx, [accept: 7470], ctx.stranger) == 422
     end
 
-    # Recorded, not endorsed. Until it is approved, a service of one of the
-    # nine closes nothing: a policy that opens every port opens the runner's
-    # door to the tenant's other machines, and approval is what shuts it. That
-    # is what the code did before the kinds were gathered, and gathering them
-    # moves no answer of the nine; whether it should stay is another change.
-    test "of vmrunner, declared and not yet approved: the port is a port like any other", ctx do
+    # The gateway's own two kinds are the gateway's alone from the moment a
+    # service of one is declared. A runner's heartbeat declares its door, and
+    # where a person approves it, it waits declared until somebody does: a
+    # policy that opens every port does not open that one in the meantime.
+    test "of vmrunner, declared and not yet approved: the port is shut to the tenant's " <>
+           "machines, as it is once approved",
+         ctx do
       %{node: node, credential: credential, base: base} = ctx
 
       assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
@@ -1384,16 +1392,13 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       assert asked_for(ctx, 7470) == {"refused, no_grant", "refused, no_grant"}
 
       open_every_port(ctx)
+      assert shut_to_everybody(ctx, 7470)
 
-      assert asked_for(ctx, 7470) == {"allowed, acl_policy", "refused, no_grant"}
-      assert [[0, 65_535]] = opened(ctx, node)
-      assert [[0, 65_535]] = opened(ctx, ctx.stranger)
-      assert validated(ctx, accept: 7470) == 200
-
+      # Approved, the gateway has its path, and nothing else moves.
       call!(credential, :put, "#{base}/services/#{id}/approval", 200)
       assert asked_for(ctx, 7470) == {"refused, port_not_declared", "allowed, platform_default"}
-      assert [[0, 7469], [7471, 65_535]] = opened(ctx, node)
-      assert [[0, 7469], [7471, 65_535]] = opened(ctx, ctx.stranger)
+      assert opened(ctx, node) == [[0, 7469], [7471, 65_535]]
+      assert opened(ctx, ctx.stranger) == [[0, 7469], [7471, 65_535]]
       assert validated(ctx, accept: 7470) == 422
 
       # Removed, the port is nobody's again, and the gateway's path is a row
@@ -1401,6 +1406,63 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       call!(credential, :delete, "#{base}/services/#{id}", 200)
       assert asked_for(ctx, 7470) == {"allowed, acl_policy", "refused, grant_expired"}
       assert [[0, 65_535]] = opened(ctx, node)
+    end
+
+    # The node that holds the door is the one that enforces it, and the
+    # declaration queues a render of that node: once it has run, the World the
+    # node holds shuts the door. The other machine's World is its own copy of
+    # the rule, and nothing here renders it again: it says the port is open
+    # until something else renders that machine, as it does today when a
+    # runner's door is approved. Recorded, and the next change's to mend.
+    test "of vmrunner: its declaration renders its own node, whose World then shuts the door",
+         ctx do
+      %{node: node, stranger: stranger} = ctx
+      open_every_port(ctx)
+      assert opened(ctx, node) == [[0, 65_535]]
+      assert opened(ctx, stranger) == [[0, 65_535]]
+
+      queued = fn ->
+        for %{args: args} <- all_enqueued(worker: RenderWorker), do: args["node_id"]
+      end
+
+      before = queued.()
+      assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
+      assert queued.() -- before == [node]
+      assert stored(ctx, node, stranger) == [[0, 65_535]]
+
+      assert :ok = perform_job(RenderWorker, %{"node_id" => node})
+      assert stored(ctx, node, stranger) == [[0, 7469], [7471, 65_535]]
+      assert stored(ctx, stranger, stranger) == [[0, 65_535]]
+    end
+
+    # No call leaves a Sites computer's service declared: the one that places
+    # it declares and approves in one transaction. The rule is the kind's all
+    # the same, so it is asked of one written as the ledger would hold it.
+    test "of site_runtime, declared and not yet approved: the port is shut to the tenant's " <>
+           "machines",
+         ctx do
+      %{node: %Node{id: node}} = site_computer!(ctx.credential, ctx.network)
+      ctx = %{ctx | node: node}
+      declared = %{kind: "declared", payload: declaration(ctx, "site_runtime", 7471)}
+
+      assert a_later_release_writes(ctx, UUIDv7.generate(), [declared]) ==
+               {:site_runtime, :declared}
+
+      open_every_port(ctx)
+      assert shut_to_everybody(ctx, 7471)
+    end
+
+    # One that is for others is not shut by being declared: its port is a
+    # port, and a policy opens it before it is approved as after.
+    test "of api, declared and not yet approved: the port is a port like any other", ctx do
+      %{node: node, credential: credential, base: base} = ctx
+      call!(credential, :put, "#{base}/nodes/#{node}/services/9100", 200, %{kind: "api"})
+
+      open_every_port(ctx)
+      assert asked_for(ctx, 9100) == {"allowed, acl_policy", "refused, no_grant"}
+      assert opened(ctx, node) == [[0, 65_535]]
+      assert opened(ctx, ctx.stranger) == [[0, 65_535]]
+      assert validated(ctx, accept: 9100) == 200
     end
   end
 
