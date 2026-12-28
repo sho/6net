@@ -337,6 +337,13 @@ defmodule Sixnet.Overlay.Kinds do
     )
   end
 
+  @doc """
+  The kinds a node other than the gateway may be given a path to, for a
+  query.
+  """
+  @spec for_others() :: [known()]
+  def for_others, do: Enum.filter(@names, &for_others?/1)
+
   @doc "The kind's one port, or nil."
   @spec port(known()) :: pos_integer() | nil
   def port(kind) when kind in @names, do: @table[kind].port
