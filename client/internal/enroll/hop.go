@@ -45,7 +45,7 @@ func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []net
 		caPEM = env.GatewayCA
 	}
 
-	dial := Dialer(node)
+	dial := Dialer(node, env.GatewayAddr)
 	var peer netip.Addr
 
 	// No overlay hop and no gateway: the listener is on this machine, and

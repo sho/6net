@@ -45,13 +45,13 @@ func gatewayTo(t *testing.T, h http.HandlerFunc) *droppable {
 	target, server := testGateway(t, "fd06:6e7:0:1::1", 443, h)
 	d := &droppable{}
 	d.g = &liveGateway{
-		dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		dialTo: always(func(ctx context.Context, network, _ string) (net.Conn, error) {
 			if d.away.Load() {
 				return nil, errors.New("connection refused")
 			}
 			d.dials.Add(1)
 			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-		},
+		}),
 		dropped: func(before time.Time) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
@@ -270,14 +270,14 @@ func TestAGatewayThatClosedAKeptConnectionAndAnswersOnANewOneDroppedTheRest(t *t
 	d := &droppable{}
 	first := &closing{closed: make(chan struct{})}
 	d.g = &liveGateway{
-		dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		dialTo: always(func(ctx context.Context, network, _ string) (net.Conn, error) {
 			conn, err := (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 			if err != nil || d.dials.Add(1) != 1 {
 				return conn, err
 			}
 			first.Conn = conn
 			return first, nil
-		},
+		}),
 		dropped: func(before time.Time) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
@@ -642,7 +642,7 @@ func TestTheDaemonAsksAgainWhenAHeartbeatIsCut(t *testing.T) {
 	ticks := make(chan time.Time, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, dial, reportTicks{presence: ticks})
+		done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, always(dial), reportTicks{presence: ticks})
 	}()
 	defer func() {
 		cancel()

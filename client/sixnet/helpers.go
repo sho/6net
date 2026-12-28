@@ -56,6 +56,10 @@ var (
 	// ErrNodeRevoked reports that this device was revoked. Run returns it with
 	// exitcodes.EnrollRefused; do not restart on it.
 	ErrNodeRevoked = tsnode.ErrNodeRevoked
+	// ErrWithdrawn is what reading from or writing to a connection over the
+	// overlay gives once the node has closed it because access to it was
+	// withdrawn. The connection does not come back; open a new one.
+	ErrWithdrawn = tsnode.ErrWithdrawn
 	// ErrCrossOrgPeer reports that a peer reached a listener in a different organization.
 	ErrCrossOrgPeer = tsnode.ErrCrossOrgPeer
 	// ErrNeedsRoot reports that interface mode requires root privileges.

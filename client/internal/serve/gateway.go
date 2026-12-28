@@ -94,7 +94,11 @@ func (e *endpoint) Install(string, int64) error                { return nil }
 // including those made by an already running relay, takes exactly one snapshot.
 type liveGateway struct {
 	current atomic.Pointer[endpoint]
-	dial    dialFunc
+	// dialTo is the dial for a client made for the gateway at that address.
+	// A new gateway address is a new client with a dial of its own, so what
+	// is exempt from the node's rules moves with the gateway and is never
+	// more than the one address (gatewayDial).
+	dialTo func(gateway netip.AddrPort) dialFunc
 
 	// dropped is told that connections to the gateway made before a moment
 	// are gone: the config loop's Abandon, which ends a poll waiting on one
@@ -154,7 +158,7 @@ func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
 	if prev := g.current.Load(); prev != nil && prev.gateway.CAPEM == target.CAPEM {
 		from = prev.from
 	}
-	return &endpoint{target, u, enroll.Client(g.dial, tlsConfig, netip.Addr{}), trust, from}, nil
+	return &endpoint{target, u, enroll.Client(g.dialTo(addr), tlsConfig, netip.Addr{}), trust, from}, nil
 }
 
 func (g *liveGateway) publish(next *endpoint) {
