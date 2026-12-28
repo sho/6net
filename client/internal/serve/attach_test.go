@@ -93,7 +93,7 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 		Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + gatewayAddr + "]:443")}}
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Interface: true}, attendance, logf, dial, reportTicks{attach: look})
+		done <- runDaemon(ctx, Options{Interface: true}, attendance, logf, always(dial), reportTicks{attach: look})
 	}()
 
 	// With nothing left for it, the daemon attaches nothing.

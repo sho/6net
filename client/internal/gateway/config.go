@@ -29,6 +29,12 @@ const (
 	VarUpstream      = "OVERLAY_UPSTREAM"
 	VarIngressSecret = "OVERLAY_INGRESS_SECRET"
 	VarLeaseAddr     = "OVERLAY_LEASE_ADDR"
+
+	// VarLeaveWithdrawnOpen is every node's (enroll.VarLeaveWithdrawnOpen),
+	// and the gateway reads it with the rest of its join. Set to 1, the
+	// gateway leaves a connection that is open when access to it is
+	// withdrawn as it is.
+	VarLeaveWithdrawnOpen = enroll.VarLeaveWithdrawnOpen
 )
 
 // Config is what `connector gateway` needs from its environment.

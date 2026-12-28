@@ -776,6 +776,50 @@ func TestRunCarriesTheInterfaceModeToTheJoin(t *testing.T) {
 	}
 }
 
+// Whether a connection that is open when access to it is withdrawn is closed
+// is a property of this start too: both doors carry it to the join, and a
+// start that does not say closes them.
+func TestRunCarriesLeavingWithdrawnConnectionsOpenToTheJoin(t *testing.T) {
+	for _, leave := range []bool{true, false} {
+		dir := t.TempDir()
+		store := &state.Store{Dir: dir}
+		if err := store.SaveEnrollment(enrollment()); err != nil {
+			t.Fatal(err)
+		}
+
+		first := &spy{}
+		opts := Options{StateDir: dir, Hostname: "relay-1", LeaveWithdrawnOpen: leave}
+		if err := Run(context.Background(), opts, first.deps()); err != nil {
+			t.Fatalf("Run (first start, leave open %v) = %v, want nil", leave, err)
+		}
+		if first.joined.LeaveWithdrawnOpen != leave {
+			t.Fatalf("first start joined with LeaveWithdrawnOpen %v, want %v", first.joined.LeaveWithdrawnOpen, leave)
+		}
+
+		again := &spy{}
+		if err := Run(context.Background(), opts, again.deps()); err != nil {
+			t.Fatalf("Run (reconnect, leave open %v) = %v, want nil", leave, err)
+		}
+		if again.exchanges != 0 || again.joined.LeaveWithdrawnOpen != leave {
+			t.Fatalf("reconnect joined with LeaveWithdrawnOpen %v (%d exchanges), want %v and none",
+				again.joined.LeaveWithdrawnOpen, again.exchanges, leave)
+		}
+
+		// And a start that waits for a place first: the head gives the node
+		// no address twice, and the join that waited carries it the same.
+		waits := &spy{looks: 2}
+		deps := waits.deps()
+		deps.NoPlaceLook = time.Millisecond
+		if err := Run(context.Background(), opts, deps); err != nil {
+			t.Fatalf("Run (waiting for a place, leave open %v) = %v, want nil", leave, err)
+		}
+		if waits.asked != 2 || waits.joined.LeaveWithdrawnOpen != leave {
+			t.Fatalf("a start that waited %d time(s) for a place joined with LeaveWithdrawnOpen %v, want two waits and %v",
+				waits.asked, waits.joined.LeaveWithdrawnOpen, leave)
+		}
+	}
+}
+
 // A person's machine runs no egress relay, and the mothership refuses `egress`
 // from a user node, all-or-nothing: offering it got every heartbeat answered
 // 422. So in interface mode the heartbeat carries no services key at all, and a

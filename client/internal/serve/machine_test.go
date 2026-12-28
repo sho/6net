@@ -332,7 +332,7 @@ func TestTheDaemonStartsTheProxyAndCarriesWhatTheDocumentShares(t *testing.T) {
 		Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + gatewayAddr + "]:443")}}
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Socks5: onLoopback, ForwardShares: true}, attendance, logf, dial, reportTicks{})
+		done <- runDaemon(ctx, Options{Socks5: onLoopback, ForwardShares: true}, attendance, logf, always(dial), reportTicks{})
 	}()
 
 	for _, want := range []string{

@@ -86,6 +86,12 @@ type Options struct {
 	// address, and whoever asks it for its addresses does the waiting.
 	NoAddress func(ctx context.Context) bool
 
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is, which is what every release before this one did.
+	// By default the node closes it (standing.go). It is the way back for
+	// whoever embeds the node and cannot replace the binary quickly.
+	LeaveWithdrawnOpen bool
+
 	// Logf is where tsnet's own chatter goes. Nil is silence, which is what a
 	// connector wants unless someone asked for the noise.
 	Logf func(format string, args ...any)
@@ -219,8 +225,23 @@ func forgetNetmap(dir string) error {
 // for it too.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
+	node, err := up(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	// Either way up, and before anybody has the node.
+	node.holdToRules(opts)
+	return node, nil
+}
+
+// interfaceUp is upInterface, where a test can stand in for it: the real one
+// needs root and a TUN.
+var interfaceUp = upInterface
+
+// up is Up, with the node not yet holding its connections to its rules.
+func up(ctx context.Context, opts Options) (*Node, error) {
 	if opts.Interface {
-		return upInterface(ctx, opts)
+		return interfaceUp(ctx, opts)
 	}
 	if err := checkJoin(opts); err != nil {
 		return nil, err

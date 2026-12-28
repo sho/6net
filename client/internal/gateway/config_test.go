@@ -54,6 +54,55 @@ func TestReadEnvReadsTheGatewayEnvironment(t *testing.T) {
 	}
 }
 
+// The gateway closes a connection that is open when access to it is
+// withdrawn unless it is told, in so many words, not to.
+func TestReadEnvClosesWithdrawnConnectionsUnlessToldNotTo(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		set   bool
+		value string
+		leave bool
+	}{
+		{"unset", false, "", false},
+		{"empty", true, "", false},
+		{"0", true, "0", false},
+		{"1", true, "1", true},
+	} {
+		env := environment()
+		if c.set {
+			env[VarLeaveWithdrawnOpen] = c.value
+		}
+		cfg, err := ReadEnv(lookupIn(env))
+		if err != nil {
+			t.Fatalf("%s: ReadEnv: %v", c.name, err)
+		}
+		if cfg.Join.LeaveWithdrawnOpen != c.leave {
+			t.Errorf("%s: leaves withdrawn connections open: %t, want %t", c.name, cfg.Join.LeaveWithdrawnOpen, c.leave)
+		}
+	}
+}
+
+// Anything else is refused, at boot, with the variable named: a gateway that
+// took "true" or "yes" for unset would close connections its operator had
+// just asked it to leave.
+func TestReadEnvRefusesAnyOtherWordForLeavingWithdrawnConnectionsOpen(t *testing.T) {
+	for _, value := range []string{"true", "yes", "on", "2", " 1", "false", "no"} {
+		env := environment()
+		env[VarLeaveWithdrawnOpen] = value
+		_, err := ReadEnv(lookupIn(env))
+		if err == nil {
+			t.Errorf("%q was taken", value)
+			continue
+		}
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+			t.Errorf("%q: exits %d (fatal %v), want %d", value, code, fatal, exitcodes.Usage)
+		}
+		if !strings.Contains(err.Error(), VarLeaveWithdrawnOpen) {
+			t.Errorf("%q: the refusal does not name the variable: %v", value, err)
+		}
+	}
+}
+
 // The lease API is the app's door on the deploy's docker network. Bound on an
 // overlay address it would be a door every node could knock on, guarded by a
 // secret that was never meant to travel there — so an operator who reaches for

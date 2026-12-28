@@ -46,7 +46,22 @@ func GatewayNode(t *testing.T, ctx context.Context, addresses, gateways []string
 	return node
 }
 
+// RuledNode is GatewayNode with a way to give the node other rules: each call
+// of the function sends it a map that differs from its last in the packet
+// filter and in nothing else.
+func RuledNode(t *testing.T, ctx context.Context, addresses []string) (*tsnode.Node, func(rules []tailcfg.FilterRule)) {
+	t.Helper()
+	node, _, _, _, rule := ruledNode(t, ctx, addresses, nil)
+	return node, rule
+}
+
 func peerNode(t *testing.T, ctx context.Context, addresses, gateways []string) (*tsnode.Node, string, string, func() key.NodePublic) {
+	t.Helper()
+	node, address, endpoint, self, _ := ruledNode(t, ctx, addresses, gateways)
+	return node, address, endpoint, self
+}
+
+func ruledNode(t *testing.T, ctx context.Context, addresses, gateways []string) (*tsnode.Node, string, string, func() key.NodePublic, func([]tailcfg.FilterRule)) {
 	t.Helper()
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
@@ -105,6 +120,14 @@ func peerNode(t *testing.T, ctx context.Context, addresses, gateways []string) (
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	rule := func(rules []tailcfg.FilterRule) {
+		t.Helper()
+		next := *response
+		next.PacketFilter = rules
+		if !control.AddRawMapResponse(self.Self.PublicKey, &next) {
+			t.Fatal("node has no map stream")
+		}
+	}
 	return node, address.String(), endpoint.String(), func() key.NodePublic {
 		lc, err := srv.LocalClient()
 		if err != nil {
@@ -115,7 +138,7 @@ func peerNode(t *testing.T, ctx context.Context, addresses, gateways []string) (
 			t.Fatal(err)
 		}
 		return st.Self.PublicKey
-	}
+	}, rule
 }
 
 func snapshotDERP(t *testing.T) *tailcfg.DERPMap {
