@@ -21,7 +21,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
 
   Only a login that the device's person approved in a signed-in browser
   renews: `renew/2` is called as that login's token is issued
-  (`SixnetAccounts.Cli.Tokens.issue/2`), in its transaction. A saved token
+  (`SixnetAccounts.Cli.Tokens.issue/3`), in its transaction. A saved token
   renews nothing. The login needs no token of its own, so a lapsed device can
   always ask for one.
 

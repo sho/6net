@@ -214,6 +214,48 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert %Device{sign_in_expiry_send: nil} = row(removed)
     end
 
+    # A token of another account's is bound to the device, so the login asks
+    # the control API whose the device is now (`SixnetAccounts.Cli.DeviceAuth`).
+    test "that the control API says is not from a device of the account's renews nothing, and queues no job",
+         %{ada: ada} do
+      laptop = device!(ada, sign_in_expires_at: in_days(20))
+      node = laptop.node_id
+      before = row(laptop)
+      bob = account!()
+      {_text, his} = cli_login!(bob)
+
+      Repo.update_all(from(t in CliToken, where: t.id == ^his.id),
+        set: [node_id: node, last_used_at: DateTime.utc_now()]
+      )
+
+      whose = fn owner ->
+        ControlStub.answer_with(fn
+          %{method: "GET", path: "/networks/" <> rest} = call ->
+            case String.split(rest, "/") do
+              [_network, "nodes", ^node] -> {200, ControlStub.node(node, owner.id, "fd06::1")}
+              _other -> ControlStub.success(call)
+            end
+
+          _call ->
+            :ok
+        end)
+      end
+
+      whose.(bob)
+      assert {:ok, %{access_token: text}} = poll(approved_login!(ada, %{"node_id" => node}))
+      assert {:ok, %CliToken{node_id: nil}, _account} = Tokens.authenticate("Bearer " <> text)
+      assert row(laptop) == before
+      assert queued() == []
+      assert expiry_calls() == []
+
+      # By the control API's word it is hers: renewed, and one job.
+      whose.(ada)
+      assert {:ok, %{access_token: text}} = poll(approved_login!(ada, %{"node_id" => node}))
+      assert {:ok, %CliToken{node_id: ^node}, _account} = Tokens.authenticate("Bearer " <> text)
+      assert %Device{sign_in_expiry_send: :extend} = row(laptop)
+      assert queued() == [node]
+    end
+
     test "that is not approved renews nothing", %{ada: ada} do
       ControlStub.expect_silence()
       laptop = device!(ada, sign_in_expires_at: in_days(-3))
