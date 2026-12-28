@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"errors"
 	"os"
 	"path"
 	"strings"
@@ -36,9 +37,23 @@ const maxLinks = 40
 // opened is what was walked to, and `..` goes back to a directory that is
 // already open, never through the system.
 //
+// One kind of link has no text to take up. In a proc file system the links
+// `self`, `cwd`, `exe`, the open files under `fd` and the rest lead whoever
+// follows them to something of their own, and what is read from one here is
+// this command's: `self` reads as this command's process, and `cwd` as this
+// command's working directory, where the process would go to its own. A
+// walk through one would say where this command is led and call it the
+// process's. So a link found in a proc file system is not followed, and the
+// walk ends with errProcLink, but for two: `self` with `root` after it,
+// which is the process's own root and is taken up from the root, and `root`
+// in a process's directory there, which reads as a path and is taken up as
+// one (for another process's root that is not where the process goes, which
+// errs toward finding a difference: the README says how).
+//
 // The caller closes what is answered. An error that is fs.ErrNotExist is a
 // path that leads to nothing for that process. Any other is a path that
-// could not be walked: a loop, a link that could not be read.
+// could not be walked: a loop, a link that could not be read, a link in a
+// proc file system.
 func followUnder(root *os.File, name string) (at string, led *os.File, err error) {
 	if walked != nil {
 		defer func() {
@@ -50,10 +65,19 @@ func followUnder(root *os.File, name string) (at string, led *os.File, err error
 	return follow(root, name)
 }
 
+// errProcLink is a link in a proc file system, which the walk does not
+// follow (followUnder).
+var errProcLink = errors.New("it is a link in /proc, which leads each process that follows it to something of its own (its working directory, its program, a file it has open), so where it leads another process cannot be read")
+
 // walked is told of every walk that ended on something, after it has ended
 // and before its caller looks at what it ended on. Nothing sets it but a
 // test, which changes the path then, as something else on the machine could.
 var walked func(at string)
+
+// linkFound is told of every link a walk finds, before the link's text is
+// read. Nothing sets it but a test, which makes the name something else
+// then, as something else on the machine could.
+var linkFound func(dir *os.File, name string)
 
 func follow(root *os.File, name string) (string, *os.File, error) {
 	// The directories gone into below the root, each open, and their names.
@@ -133,6 +157,28 @@ func follow(root *os.File, name string) (string, *os.File, error) {
 				closeAll()
 				return "", nil, &os.PathError{Op: "readlink", Path: shown, Err: syscall.ELOOP}
 			}
+			proc, err := inProc(in)
+			if err != nil {
+				closeAll()
+				return "", nil, &os.PathError{Op: "statfs", Path: in.Name(), Err: err}
+			}
+			if proc {
+				after, isRoot := cutName(rest, "root")
+				switch {
+				case part == "self" && isRoot:
+					// The process's own root.
+					closeAll()
+					dirs, names = nil, nil
+					rest = after
+					continue
+				case part != "root":
+					closeAll()
+					return "", nil, &os.PathError{Op: "readlink", Path: shown, Err: errProcLink}
+				}
+			}
+			if linkFound != nil {
+				linkFound(in, part)
+			}
 			target, err := readlinkIn(in, part)
 			if err == unix.EINVAL {
 				// No longer a link: it is looked at again, as whatever it
@@ -170,6 +216,17 @@ func follow(root *os.File, name string) (string, *os.File, error) {
 		closeAll()
 		return led, opened, nil
 	}
+}
+
+// cutName reports whether the next name in rest is name, and what is left
+// of rest after it.
+func cutName(rest, name string) (after string, ok bool) {
+	rest = strings.TrimLeft(rest, "/")
+	after, ok = strings.CutPrefix(rest, name)
+	if !ok || (after != "" && !strings.HasPrefix(after, "/")) {
+		return "", false
+	}
+	return after, true
 }
 
 // openIn opens name in the open directory dir, itself and not what a link

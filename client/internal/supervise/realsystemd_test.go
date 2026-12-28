@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // realSystemd is the machine's own systemd, for a test that writes units
@@ -847,8 +849,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// daemonStandIn is the stand-in as a program: what the script does, and one
-// thing more. With a file named `fail` in its directory it ends with status
+// daemonStandIn is the stand-in as a program: what the script does, the
+// lock a daemon holds on its state directory, and one thing more. With a file named `fail` in its directory it ends with status
 // 3, as the daemon of a device that was refused or revoked does, which
 // systemd does not restart and leaves failed.
 func daemonStandIn(args []string) {
@@ -865,6 +867,16 @@ func daemonStandIn(args []string) {
 	}
 	os.Stdout.WriteString("saw=" + saw + "\nend\n")
 	if os.MkdirAll(dir, 0o755) == nil {
+		// As the daemon does before anything else: the lock on its state
+		// directory, kept until it ends. With a file named `late` there it
+		// takes the lock a second after it starts.
+		if _, err := os.Stat(filepath.Join(dir, "late")); err == nil {
+			time.Sleep(time.Second)
+		}
+		if held, err := os.Open(dir); err == nil {
+			_ = unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			defer held.Close()
+		}
 		os.WriteFile(filepath.Join(dir, "witness"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "fail")); err == nil {
@@ -1720,19 +1732,19 @@ func TestRealSystemdFollowsTheDirectorysLinksAsTheDaemonDoes(t *testing.T) {
 		"node.json a link, and BindPaths over the directory it leads into": {
 			map[string]string{"node.json": ids + "/node.json"},
 			"BindPaths=" + idsB + ":" + ids,
-			[]string{"has something else at " + a + "/node.json in it"}},
+			[]string{`has a link in it, "` + a + `/node.json", and it leads the daemon`}},
 		"the key directory a link, and BindPaths over where it leads": {
 			map[string]string{"tailscale": keys},
 			"BindPaths=" + keysB + ":" + keys,
-			[]string{"has something else at " + a + "/tailscale in it"}},
+			[]string{`has a link in it, "` + a + `/tailscale", and it leads the daemon`}},
 		"the key directory a link, and BindPaths over the key inside where it leads": {
 			map[string]string{"tailscale": keys},
 			"BindPaths=" + keysB + "/key:" + keys + "/key",
-			[]string{"has something else at " + a + "/tailscale/key in it"}},
+			[]string{`has a link in it, "` + a + `/tailscale", and it leads the daemon`, `what the daemon has at "` + a + `/tailscale/key" is not what is found there here`}},
 		"a link in the key directory, and BindPaths over where it leads": {
 			map[string]string{"tailscale/tailscaled.state": keys + "/key"},
 			"BindPaths=" + keysB + ":" + keys,
-			[]string{"has something else at " + a + "/tailscale/tailscaled.state in it"}},
+			[]string{`has a link in it, "` + a + `/tailscale/tailscaled.state", and it leads the daemon`}},
 		"links with nothing of the daemon's own where they lead": {
 			map[string]string{"node.json": ids + "/node.json", "tailscale": keys, "nowhere": "/srv/sixnet-test-nowhere/x"},
 			"BindPaths=" + ids + ":" + ids + " " + keys + ":" + keys,
@@ -1790,7 +1802,7 @@ func TestRealSystemdFollowsTheDirectorysLinksAsTheDaemonDoes(t *testing.T) {
 				t.Fatalf("UnitStateDir = %q, with the daemon led to another device's files by a link", got)
 			}
 			t.Logf("refused: %v", err)
-			for _, piece := range append(c.refusal, unitPath, "names the state directory "+a, "where it is a link, over what it leads to", "was not restarted", "systemctl restart 6net-connector") {
+			for _, piece := range append(c.refusal, unitPath, "the state directory "+a+" has a link in it", "If the unit was changed and loaded", "was not restarted", "a restart clears it", "systemctl restart 6net-connector") {
 				if !strings.Contains(err.Error(), piece) {
 					t.Errorf("the refusal has no %q:\n%v", piece, err)
 				}

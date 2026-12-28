@@ -107,6 +107,10 @@ func drain(stop context.CancelFunc, listening <-chan struct{}, bound time.Durati
 	}
 }
 
+// nodeClosed is told when the gateway's node has been closed, on its way
+// out. A test looks at the state directory then, which must still be held.
+var nodeClosed = func() {}
+
 // run parses the command line and, unless it was asked only for help or the
 // version, runs the gateway until ctx ends or something stops it.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -168,6 +172,18 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		return complain(err)
 	}
 
+	// The state directory is this gateway's for as long as it runs, and is
+	// taken before the node comes up (state.Occupy). A second gateway
+	// started on the same directory, as by a deploy that starts the new
+	// container before the old one is gone, ends here with state.ErrBusy and
+	// the exit code Temporary, and does not bring a second engine up on the
+	// gateway's identity.
+	release, err := state.Occupy(cfg.Join.StateDir)
+	if err != nil {
+		return complain(err)
+	}
+	defer release()
+
 	store := &state.Store{Dir: cfg.Join.StateDir}
 	node, addresses, err := enroll.Join(ctx, cfg.Join, libraryLogger(verbose, stderr))
 	if err != nil {
@@ -176,7 +192,12 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		}
 		return complain(err)
 	}
-	defer node.Close()
+	// The node is closed while the directory is still held: the release above
+	// was deferred first, and runs last.
+	defer func() {
+		node.Close()
+		nodeClosed()
+	}()
 	node.SayClosed(say)
 	say("%s joined as %s with %d address(es)", version.String(), cfg.Join.Hostname, len(addresses))
 	if cfg.Join.LeaveWithdrawnOpen {
@@ -246,8 +267,9 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 	}()
 
 	// Whichever way this function returns from here on, the inbound door
-	// closes its connections before the node is closed (the first defer
-	// above, which runs last).
+	// closes its connections before the node is closed (node.Close, deferred
+	// above, which runs after this). The state directory is let go last of
+	// all, after the node has closed.
 	defer drain(stop, listening, gateway.InboundGrace+time.Second, say)
 
 	// The outbound door. It is bound before the config loop starts so that an

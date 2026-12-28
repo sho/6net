@@ -750,9 +750,9 @@ func (o Options) startedAsLoaded(unit string, want command) error {
 	if err != nil {
 		return fmt.Errorf("the service is running (process %d), and the command it was started with cannot be read, so it cannot be held to the unit: %w", pid, err)
 	}
-	restart := fmt.Sprintf("Restart the service (`systemctl restart %s`, as root) so that it runs what its unit says, or stop it (`systemctl stop %s`), and run this again", name, name)
+	restart := restartAdvice(name)
 	if slices.Equal(argv, want.argv()) {
-		return o.seesAsNamed(pid, want.dir, restart)
+		return o.seesAsNamed(pid, want.dir, name)
 	}
 	if dir, err := stateDirOf(argv); err == nil && dir != want.dir {
 		return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) was started on %s: the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", want.dir, pid, dir, restart)
@@ -819,12 +819,13 @@ func seenUnder(root, dir string) (os.FileInfo, error) {
 // something else than is found here, under a mount or at the end of a link:
 // Options.Apart, or what /proc says of both (apartFor). With Options.Seen standing in for /proc and no
 // Options.Apart there is nothing to ask, and nothing is apart.
-func (o Options) apart(pid int, dir string) (string, error) {
+func (o Options) apart(pid int, dir string) (difference, error) {
 	if o.Apart != nil {
-		return o.Apart(pid, dir)
+		place, err := o.Apart(pid, dir)
+		return difference{place: place}, err
 	}
 	if o.Seen != nil {
-		return "", nil
+		return difference{}, nil
 	}
 	return apartFor(pid, dir)
 }
@@ -856,7 +857,8 @@ func (e *unseenError) Unwrap() error { return e.err }
 // goes on to do is withdraw a directory of its own, which it must first take
 // (state.Exclusive), and a daemon running on that directory holds it. For
 // root, a process that cannot be looked at is not knowing, and a refusal.
-func (o Options) seesAsNamed(pid int, dir, restart string) error {
+func (o Options) seesAsNamed(pid int, dir, name string) error {
+	restart := restartAdvice(name)
 	seen, seenErr := o.seen(pid, dir)
 	var unseen *unseenError
 	if errors.As(seenErr, &unseen) {
@@ -867,6 +869,11 @@ func (o Options) seesAsNamed(pid int, dir, restart string) error {
 	}
 	named, namedErr := os.Stat(dir)
 	switch {
+	case errors.Is(seenErr, errProcLink):
+		// A name that goes through a link in /proc, which leads the daemon
+		// somewhere of its own that cannot be read from here. No restart
+		// changes where such a name leads.
+		return fmt.Errorf("the service is running (process %d), and the unit names the state directory %s by a path that cannot be followed as that process follows it, so whether it is the directory that name leads to here cannot be told: %w. A restart does not change that. Stop the service (`systemctl stop %s`, as root) and run this again, or install the service on a path that goes through nothing in /proc", pid, dir, seenErr, name)
 	case seenErr != nil && !errors.Is(seenErr, fs.ErrNotExist):
 		// A name that could not be followed as the daemon follows it: a
 		// loop, a link that could not be read. Where it leads is not known.
@@ -877,7 +884,7 @@ func (o Options) seesAsNamed(pid int, dir, restart string) error {
 		// There for neither.
 		return nil
 	case seenErr == nil && namedErr == nil && os.SameFile(seen, named):
-		return o.sameInside(pid, dir, restart)
+		return o.sameInside(pid, dir, name)
 	}
 	return fmt.Errorf("the unit names the state directory %s, and for the daemon that is running (process %d) that name leads to another directory than it does here: systemd mounted something of the daemon's own there (a setting such as BindPaths or PrivateTmp) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, restart)
 }
@@ -901,18 +908,58 @@ func (o Options) seesAsNamed(pid int, dir, restart string) error {
 //
 // Who may not read the daemon's mounts is treated as seesAsNamed treats who
 // may not look at its root: for root it is not knowing, and a refusal.
-func (o Options) sameInside(pid int, dir, restart string) error {
+func (o Options) sameInside(pid int, dir, name string) error {
+	restart := restartAdvice(name)
 	differs, err := o.apart(pid, dir)
 	if err != nil {
 		if !o.root() && errors.Is(err, fs.ErrPermission) {
 			return nil
 		}
+		var link *linkError
+		if errors.As(err, &link) {
+			return unfollowedLink(link, pid, dir, name)
+		}
 		return fmt.Errorf("the service is running (process %d), and what is mounted in the state directory %s for that process, or where a link in it leads for it, cannot be read, so whether it holds there what is found here cannot be told: %w. Run this again; %s", pid, dir, err, lowerFirst(restart))
 	}
-	if differs == "" {
+	switch {
+	case differs == (difference{}):
 		return nil
+	case differs.link != "":
+		return linkLeadsApart(differs, pid, dir, name)
 	}
-	return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) has something else at %s in it than is found there here: systemd mounted something of the daemon's own over it, or, where it is a link, over what it leads to (a setting such as BindPaths), which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, filepath.Join(dir, differs), restart)
+	return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) has something else at %s in it than is found there here: systemd mounted something of the daemon's own over it (a setting such as BindPaths) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, filepath.Join(dir, differs.place), restart)
+}
+
+// unfollowedLink is the refusal for a link in the state directory that
+// could not be followed as the daemon follows it: a loop, a path through a
+// file, a link in /proc. Nothing a restart does changes where such a link
+// leads, so it says what was found and what does clear it. The link's name
+// is somebody's to choose, and is printed quoted.
+func unfollowedLink(link *linkError, pid int, dir, name string) error {
+	return fmt.Errorf("the service is running (process %d), and the state directory %s has a link in it, %s, that cannot be followed as that process follows it, so whether it leads the daemon where it leads this command cannot be told: %w. A restart does not change that. Put the file or the directory itself in the state directory in place of the link, or lead the link by a path that can be followed (with no loop in it, through no file, and through nothing in /proc but a process's root), or stop the service (`systemctl stop %s`, as root), and run this again", pid, dir, strconv.Quote(link.link), link.err, name)
+}
+
+// linkLeadsApart is the refusal for a link in the state directory that
+// leads the daemon to something else than it leads this command.
+//
+// A link leads out of the directory, and where it leads may be another
+// place for the daemon with nothing stale at all: the unit's own PrivateTmp
+// for a link into /tmp, whatever systemd mounts for a service under a link
+// to / or /run. That cannot be told from a setting that was taken out of
+// the unit and loaded with the service left running, so both are said, and
+// what clears each.
+func linkLeadsApart(found difference, pid int, dir, name string) error {
+	under := ""
+	if found.place != found.link {
+		under = fmt.Sprintf(": what the daemon has at %s is not what is found there here", strconv.Quote(filepath.Join(dir, found.place)))
+	}
+	return fmt.Errorf("the state directory %s has a link in it, %s, and it leads the daemon that is running (process %d) to something else than it leads this command%s. Where a link leads is another place for the daemon wherever the unit gives the daemon a view of its own: PrivateTmp, for a link into /tmp or /var/tmp, and what systemd mounts for a service, for a link to a directory with such a place under it (/, /var, /run). A restart changes none of that. Put the file or the directory itself in the state directory in place of the link, or lead the link to a place the daemon and everybody see alike, or stop the service (`systemctl stop %s`, as root), and run this again. If the unit was changed and loaded after that daemon was started (a setting such as BindPaths taken out of it) and the service was not restarted, that is the cause instead, and a restart clears it: %s", dir, strconv.Quote(filepath.Join(dir, found.link)), pid, under, name, lowerFirst(restartAdvice(name)))
+}
+
+// restartAdvice is what clears a daemon that runs something its unit no
+// longer says.
+func restartAdvice(name string) string {
+	return fmt.Sprintf("Restart the service (`systemctl restart %s`, as root) so that it runs what its unit says, or stop it (`systemctl stop %s`), and run this again", name, name)
 }
 
 func lowerFirst(s string) string {

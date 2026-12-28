@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // UnitStateDir reads back, from the unit that is installed, the state
@@ -737,7 +738,63 @@ func (o Options) daemonOnHeld(unit, unitDir string) error {
 	if !os.SameFile(seen, o.Held) {
 		return fmt.Errorf("the service is running (process %d) on %s, and that is no longer the state directory this command was given: a name in its path came to lead somewhere else while this command ran. Nothing was stopped. Run this again", pid, unitDir)
 	}
-	return nil
+	return o.daemonHolds(unit, unitDir, pid)
+}
+
+// DefaultFreeWait is how long a service's daemon that is running is given
+// to take the lock on its state directory, before a directory that is still
+// free is taken to be one the daemon is not on.
+const DefaultFreeWait = 3 * time.Second
+
+// ErrDaemonElsewhere is a service that is running while nothing holds the
+// state directory in hand: its daemon is on another directory.
+var ErrDaemonElsewhere = errors.New("nothing holds the state directory this command was given, which the daemon of a service that runs on it would")
+
+// daemonHolds is nil when something holds the lock on the directory in
+// hand, or the service's daemon is gone by the time it is asked again.
+//
+// Everything before this compares names: the unit's directory, and what the
+// daemon finds by it, are the directory that is held. A name says where a
+// path leads now and not where it led when the daemon started. A directory
+// put in the place of the daemon's own, by a rename, a copy or a mount the
+// daemon also sees, answers to every name the daemon's did, and the daemon
+// is still on the one that was there before. What it cannot be made to do
+// is hold the daemon's lock: a daemon takes the lock on its directory before
+// it does anything else and keeps it until it ends. So a service with a
+// daemon, and a directory in hand that nothing holds, is a service for
+// another directory, and it is not stopped.
+//
+// A daemon that systemd has only just started has not taken its lock yet,
+// so the question is put again for a while (FreeWait), and to a daemon that
+// is still there each time: a service that has no daemon left has nothing
+// running anywhere, and is stopped as the names say.
+func (o Options) daemonHolds(unit, unitDir string, pid int) error {
+	if o.Free == nil {
+		return nil
+	}
+	wait := o.FreeWait
+	if wait <= 0 {
+		wait = DefaultFreeWait
+	}
+	for began := time.Now(); ; {
+		free, err := o.Free()
+		if err != nil {
+			return fmt.Errorf("the service is running (process %d), and whether its daemon holds the state directory this command was given cannot be told: %w. Nothing was stopped", pid, err)
+		}
+		if !free {
+			return nil
+		}
+		if time.Since(began) >= wait {
+			return fmt.Errorf("the service is running (process %d), and %w: its unit names %s, which leads to this directory now, and its daemon is running on another, which that name led to when it started. Nothing was stopped. Restart the service so that it runs where its unit says, or stop it, and run this again", pid, ErrDaemonElsewhere, unitDir)
+		}
+		time.Sleep(wait / 30)
+		if _, pid, err = o.running(unit); err != nil {
+			return fmt.Errorf("systemd could not be asked whether the service is running: %w", err)
+		}
+		if pid == 0 {
+			return nil
+		}
+	}
 }
 
 // sameDirectory decides by name only what a name can decide: two plain paths

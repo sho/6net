@@ -120,6 +120,10 @@ type Deps struct {
 	// Owner reports a state directory that is another account's. Nil is
 	// state.OwnedByAnother.
 	Owner func(dir string) error
+	// WatcherWait is how long a directory that is held is given for a
+	// daemon on it to say that it takes enrolments. Zero is
+	// DefaultWatcherWait.
+	WatcherWait time.Duration
 }
 
 // Default is the real network.
@@ -211,17 +215,60 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	}
 	defer release()
 
-	var result Result
-	err = state.Exclusive(opts.Dir, func(store *state.Store) error {
-		var err error
-		result, err = inline(ctx, store, opts, deps)
-		return err
-	})
-	if !errors.Is(err, state.ErrBusy) {
-		return result, err
+	// The directory is taken and the work done here, or it is held by
+	// something else. What holds it may be a daemon, which takes a handoff,
+	// and says so with a lock of its own for as long as it does
+	// (state.Store.LockWatch). Or it may be a program that runs the device
+	// and takes none, an application that embeds the client or a relay, or
+	// another command part of the way through. Nothing is left for one of
+	// those: it would never be taken up. A daemon that is starting takes
+	// the directory a moment before it says it takes handoffs, and a
+	// command that is finishing lets the directory go, so the question is
+	// put again for a few seconds before the answer is no.
+	watcherWait := deps.WatcherWait
+	if watcherWait <= 0 {
+		watcherWait = DefaultWatcherWait
 	}
-	return handoff(ctx, store, opts, deps)
+	poll := deps.Poll
+	if poll <= 0 {
+		poll = 250 * time.Millisecond
+	}
+	for began := time.Now(); ; {
+		var result Result
+		err = state.Exclusive(opts.Dir, func(store *state.Store) error {
+			var err error
+			result, err = inline(ctx, store, opts, deps)
+			return err
+		})
+		if !errors.Is(err, state.ErrBusy) {
+			return result, err
+		}
+		watched, err := store.Watched()
+		if err != nil {
+			return Result{}, fmt.Errorf("the state directory is in use, and whether by a 6net daemon cannot be told: %w. Nothing was added and the enrolment was not spent", err)
+		}
+		if watched {
+			return handoff(ctx, store, opts, deps)
+		}
+		if time.Since(began) >= watcherWait {
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, ErrNoWatcher)
+		}
+		select {
+		case <-ctx.Done():
+			return Result{}, fmt.Errorf("stopped before anything was added, and the enrolment was not spent: %w", ctx.Err())
+		case <-time.After(poll):
+		}
+	}
 }
+
+// DefaultWatcherWait is how long a command that finds the state directory
+// held waits for a daemon there to say that it takes enrolments.
+const DefaultWatcherWait = 5 * time.Second
+
+// ErrNoWatcher reports a state directory that is in use by something that
+// takes no enrolments, so that none was left for it. Nothing was presented,
+// and the enrolment is not spent.
+var ErrNoWatcher = errors.New("the state directory is in use by a program that does not take enrolments: an application that runs this device itself, a relay or a proxy, a 6net daemon older than this command, or a command that is still changing the identity. Nothing was added, and the enrolment was not spent. Stop that program, or restart the older daemon, and run this again")
 
 // inline is the path with no daemon: this process holds the state directory.
 func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {

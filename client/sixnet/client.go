@@ -303,6 +303,17 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 		}
 	}
 	return c.exclusive(func(store *state.Store) error {
+		// This is the program that takes an enrolment a command leaves in
+		// the directory (attach.Watcher, once the node is up), and it says
+		// so for as long as it holds the directory: a command leaves one
+		// only for a program that does (state.Store.LockWatch). Not being
+		// able to say it stops nothing here. A command then leaves nothing
+		// and says why.
+		if release, err := store.LockWatch(); err == nil {
+			defer release()
+		} else if c.Log != nil {
+			c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
+		}
 		if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 			if e, err := store.LoadEnrollment(); err == nil {
 				// Unattended supervise.Install stages OVERLAY_* enrollments with an

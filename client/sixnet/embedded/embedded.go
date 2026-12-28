@@ -107,7 +107,10 @@ type Options struct {
 	// running: the config channel was refused, or the node was revoked
 	// (ErrNodeRevoked), which the head can say as well as the config channel. It
 	// is not called on Close. Calling Node.Close from inside OnEnded is safe.
-	// A revoked node closes itself once OnEnded returns.
+	// A revoked node closes itself once OnEnded returns. A node that ended
+	// for any other reason is not closed, and holds its state directory
+	// until Close is called: a Rejoin before that finds the directory held
+	// by this same program (state.ErrBusy). Close the node, then Rejoin.
 	OnEnded func(err error)
 }
 
@@ -126,12 +129,17 @@ type JoinMetrics struct {
 
 // Node is one running embedded userspace overlay session.
 type Node struct {
-	nodeID    string
-	statusFn  func(context.Context) (Report, error)
-	dialFn    func(context.Context, netip.AddrPort) (net.Conn, error)
-	readyFn   func() bool
-	revFn     func() int64
-	closeFn   func()
+	nodeID   string
+	statusFn func(context.Context) (Report, error)
+	dialFn   func(context.Context, netip.AddrPort) (net.Conn, error)
+	readyFn  func() bool
+	revFn    func() int64
+	closeFn  func()
+	// release lets the state directory go (state.Occupy). It is called
+	// last, once the engine is down, and closed says that it was (holds).
+	release   func()
+	closed    bool
+	releaseMu sync.Mutex
 	attachFn  func(context.Context, state.Enrollment) (string, error)
 	attachMu  sync.Mutex
 	closeOnce sync.Once
@@ -197,6 +205,26 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 		readyTimeout = DefaultReadyTimeout
 	}
 
+	// The state directory is this node's from before it comes up until it
+	// is closed (state.Occupy): a second node on it is a second engine on
+	// one identity, and a command that changes the identity must find it in
+	// use. One that is held ends this with ErrBusy. Whatever ends the
+	// bringing up below lets it go, and so does Close.
+	release, err := state.Occupy(env.StateDir)
+	if err != nil {
+		return nil, JoinMetrics{}, err
+	}
+	node, metrics, err := bringHeld(ctx, env, stored, enrolled, opts, logf, readyTimeout, release)
+	if err != nil {
+		release()
+	}
+	return node, metrics, err
+}
+
+// bringHeld is bring with the state directory held. A node it answers lets
+// the directory go when it is closed, after its engine is down (release);
+// on an error the caller does.
+func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (*Node, JoinMetrics, error) {
 	t0 := time.Now()
 	tsNode, addresses, err := join(ctx, env, logf)
 	store := &state.Store{Dir: env.StateDir}
@@ -233,7 +261,27 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 		logf("embedded: exchanged in %s, node %s", exchange.Round(time.Millisecond), stored.NodeID)
 	}
 
-	return startNode(ctx, tsNode, addresses, stored, store, base, client, t0, netmap, exchange, readyTimeout, logf, opts.OnEnded)
+	node, metrics, err := startNode(ctx, tsNode, addresses, stored, store, base, client, t0, netmap, exchange, readyTimeout, logf, opts.OnEnded)
+	if err != nil {
+		return nil, JoinMetrics{}, err
+	}
+	node.holds(release)
+	return node, metrics, nil
+}
+
+// holds gives a node the state directory's lock to let go of when it is
+// closed, and it is let go at no other time: a node that ended and was not
+// closed still holds it. A node that is revoked the moment it is started
+// closes itself as it ends, and one that has closed already lets the
+// directory go here.
+func (n *Node) holds(release func()) {
+	n.releaseMu.Lock()
+	defer n.releaseMu.Unlock()
+	if n.closed {
+		release()
+		return
+	}
+	n.release = release
 }
 
 func startNode(
@@ -444,6 +492,15 @@ func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		if n.closeFn != nil {
 			n.closeFn()
+		}
+		// After the engine is down, and not before: the directory is free
+		// once nothing is running in it.
+		n.releaseMu.Lock()
+		n.closed = true
+		release := n.release
+		n.releaseMu.Unlock()
+		if release != nil {
+			release()
 		}
 	})
 }

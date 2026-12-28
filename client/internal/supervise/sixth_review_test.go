@@ -115,7 +115,7 @@ func TestMountsAreLookedForUnderWhereTheNameLeads(t *testing.T) {
 		"the daemon has the same file mounted inside":    {plain + line(real+"/node.json"), plain, ""},
 		"a mount listed under the name with the link in": {plain + line(named+"/other.json"), plain + line(named+"/other.json"), ""},
 	} {
-		got, err := apartUnder(theirRoot, named, c.theirList, c.ourList)
+		got, err := placeUnder(theirRoot, named, c.theirList, c.ourList)
 		if err != nil || got != c.want {
 			t.Errorf("%s: apartUnder = %q, %v, want %q", name, got, err, c.want)
 		}
@@ -123,10 +123,10 @@ func TestMountsAreLookedForUnderWhereTheNameLeads(t *testing.T) {
 
 	// A list that cannot be read is an error, and so is a name that cannot
 	// be followed on either side: neither is "nothing is apart".
-	if got, err := apartUnder(theirRoot, named, "not a list\n", plain); err == nil {
+	if got, err := placeUnder(theirRoot, named, "not a list\n", plain); err == nil {
 		t.Errorf("the daemon's list unreadable: %q, want an error", got)
 	}
-	if got, err := apartUnder(theirRoot, named, plain, "not a list\n"); err == nil {
+	if got, err := placeUnder(theirRoot, named, plain, "not a list\n"); err == nil {
 		t.Errorf("this command's list unreadable: %q, want an error", got)
 	}
 	if err := os.Symlink("loop", theirRoot+filepath.Join(base, "loop")); err != nil {
@@ -135,10 +135,10 @@ func TestMountsAreLookedForUnderWhereTheNameLeads(t *testing.T) {
 	if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "loop")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := apartUnder(theirRoot, filepath.Join(base, "loop", "6net"), plain, plain); !errors.Is(err, syscall.ELOOP) {
+	if got, err := placeUnder(theirRoot, filepath.Join(base, "loop", "6net"), plain, plain); !errors.Is(err, syscall.ELOOP) {
 		t.Errorf("a name that loops for the daemon: %q, %v", got, err)
 	}
-	if got, err := apartUnder(theirRoot, filepath.Join(base, "absent", "6net"), plain, plain); !errors.Is(err, os.ErrNotExist) {
+	if got, err := placeUnder(theirRoot, filepath.Join(base, "absent", "6net"), plain, plain); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a name that leads nowhere: %q, %v", got, err)
 	}
 }
