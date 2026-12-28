@@ -515,14 +515,15 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
           Repo.transact(fn ->
             with {:ok, account} <- active(row.account_id, node_id, others),
                  {:ok, authorization} <- consume(row.id),
-                 {:ok, token} <-
+                 {:ok, token, bound} <-
                    Tokens.issue(account, %{authorization | node_id: node_id}, others) do
-              # The login renewed its device's sign-in. The control API is
-              # told by a job of this transaction's, so the answer here does
-              # not wait for it, and by the minute's worker if it does not
-              # answer the job. A login that is not from a device of the
-              # account's renewed nothing, and queues none.
-              if node_id, do: :ok = DeviceExpiryDelivery.queue(node_id)
+              # The login renewed the sign-in of the device its token is
+              # bound to. The control API is told by a job of this
+              # transaction's, so the answer here does not wait for it, and by
+              # the minute's worker if it does not answer the job. A token
+              # bound to no device renewed nothing, and queues none: the login
+              # named none, or one that is not the account's by now.
+              if bound, do: :ok = DeviceExpiryDelivery.queue(bound)
               {:ok, token}
             end
           end)

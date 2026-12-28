@@ -101,6 +101,69 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       refute DeviceExpiry.expired?(laptop.node_id)
     end
 
+    # The device was the account's when the login was approved, and is not
+    # when the CLI picks the login up. The token is bound to none, so nothing
+    # was renewed and there is nothing to tell the control API.
+    for {how, change} <- [
+          {"removed", quote(do: [removed_at: DateTime.utc_now()])},
+          {"made another account's", quote(do: [account_id: account!().id])}
+        ] do
+      test "queues nothing where its device was #{how} before it was picked up", %{ada: ada} do
+        laptop = device!(ada, sign_in_expires_at: in_days(20), sign_in_expiry_send: :extend)
+        node = laptop.node_id
+        started = approved_login!(ada, %{"node_id" => node})
+
+        Repo.update_all(from(d in Device, where: d.node_id == ^node), set: unquote(change))
+        before = row(laptop)
+
+        assert {:ok, %{access_token: text}} = poll(started)
+        assert {:ok, %CliToken{node_id: nil}, _account} = Tokens.authenticate("Bearer " <> text)
+        assert queued() == []
+
+        # The row waits to be sent, and it is not this login that sends it.
+        assert %{success: 0, failure: 0, snoozed: 0} = sign_in_jobs!()
+        assert expiry_calls() == []
+        assert row(laptop) == before
+      end
+    end
+
+    # The job is of the transaction that issues the token: where that does
+    # not commit there is no job, as there is no token.
+    test "queues its job in the transaction that issues its token, so one that fails leaves neither",
+         %{ada: ada} do
+      laptop = device!(ada, sign_in_expires_at: in_days(-3))
+      before = row(laptop)
+      started = approved_login!(ada, %{"node_id" => laptop.node_id})
+      test = self()
+      handler = {__MODULE__, :after_the_job}
+
+      # Once the job is in, a statement that fails: it ends the transaction
+      # it is made in, and outside one it ends nothing.
+      :telemetry.attach(
+        handler,
+        [:oban, :engine, :insert_job, :stop],
+        fn _event, _measurements, _metadata, _config ->
+          if self() == test do
+            send(test, {:queued, Repo.in_transaction?()})
+            Repo.query("SELECT 1 / 0")
+          end
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+      assert poll(started) == {:error, :rollback}
+      :telemetry.detach(handler)
+
+      assert_received {:queued, true}
+      assert queued() == []
+      assert Repo.all(CliToken) == []
+      assert row(laptop) == before
+
+      # The login is approved still, and picked up whole the next time.
+      assert %{state: :approved} = Repo.one!(SixnetAccounts.Cli.DeviceAuthorization)
+    end
+
     test "queues nothing where it names no device, and its job does nothing while the service is paused",
          %{ada: ada} do
       started = approved_login!(ada)

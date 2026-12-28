@@ -145,9 +145,14 @@ defmodule SixnetAccounts.Cli.Tokens do
   (`SixnetAccounts.Cli.DeviceAuth`). `{:error, :taken}` when a token of an
   account that is not among them is bound to the device by now: nothing was
   written that the caller is to keep, and the login can be picked up again.
+
+  Answers the token and the device it is bound to, which is the one whose
+  sign-in was renewed. That is nil where the login named no device, or one
+  that is not the account's by now: removed, or another account's.
   """
   @spec issue(Account.t(), DeviceAuthorization.t(), [Ecto.UUID.t()]) ::
-          {:ok, %{access_token: String.t(), token_type: String.t()}} | {:error, :taken}
+          {:ok, %{access_token: String.t(), token_type: String.t()}, Ecto.UUID.t() | nil}
+          | {:error, :taken}
   def issue(%Account{} = account, %DeviceAuthorization{} = authorization, others) do
     true = Repo.in_transaction?()
     {text, hash} = SecretToken.new()
@@ -163,7 +168,7 @@ defmodule SixnetAccounts.Cli.Tokens do
         inserted_at: now
       })
 
-      {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+      {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}, node_id}
     end
   end
 
