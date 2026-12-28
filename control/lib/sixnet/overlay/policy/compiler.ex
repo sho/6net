@@ -14,7 +14,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       `link:<provider-slug>/<label|*>` selectors, and every resulting edge is
       intersected with the provider organization's `exports` ceiling.
     * Gateway-only service ports (`site_runtime`, `vmrunner`) are subtracted
-      from every non-gateway source edge.
+      from every non-gateway source edge, and so is the port of a service
+      whose kind this release has no row for, approved or only declared
+      (`closed_to_policy?/1`).
   """
 
   alias Sixnet.Overlay.Kinds
@@ -36,7 +38,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   Inputs in `opts`:
     * `:grants` — active `NodeGrant` structs in this organization (with `:organization` preloaded).
     * `:claims` — `%{node_id => %{user_id: uuid | nil, handle: String.t() | nil}}`.
-    * `:services` — `NodeService` structs in this org.
+    * `:services` — `NodeService` structs in this org: at least the ones
+      `Sixnet.Overlay.NodeService.read_by_policy/0` names.
     * `:links_by_id` — optional `%{link_id => %{provider_slug: String.t()}}` for guest grants.
     * `:link_ceilings` — optional `%{{link_id, node_id} => [cap]}` from the provider's `exports`.
   """
@@ -163,6 +166,22 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
+  # Whether a rule is kept off this service's port.
+  #
+  # Approved, a service that is not for others: the gateway's own two kinds,
+  # and a kind this release has no row for.
+  #
+  # Declared and not yet approved, only the kind with no row. Nothing here
+  # knows who it was meant for, so it is closed in every state a service can be
+  # in, and a later release's word is never opened by an earlier one's policy.
+  # One of the nine is as it was: until it is approved its port is a port like
+  # any other, which `Sixnet.Overlay.KindsBehaviourTest` records for `vmrunner`.
+  #
+  # Removed, there is no service, and the port is a port again for every kind.
+  defp closed_to_policy?(%{status: :approved} = service), do: not Kinds.for_others?(service)
+  defp closed_to_policy?(%{status: :declared} = service), do: Kinds.reach(service) == :closed
+  defp closed_to_policy?(%{status: :removed}), do: false
+
   defp intersect_proto(nil, nil), do: [nil]
   defp intersect_proto(nil, p) when p in @default_protos, do: [p]
   defp intersect_proto(p, nil) when p in @default_protos, do: [p]
@@ -191,7 +210,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     gateway_only_ports =
       services
-      |> Enum.filter(&(&1.status == :approved and not Kinds.for_others?(&1)))
+      |> Enum.filter(&closed_to_policy?/1)
       |> Enum.group_by(& &1.node_id, & &1.port)
       |> Map.new(fn {node_id, ports} -> {node_id, MapSet.new(ports)} end)
 
