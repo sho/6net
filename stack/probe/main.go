@@ -120,8 +120,8 @@ func run(ctx context.Context) int {
 	var node atomic.Pointer[tsnode.Node]
 	deps := serve.Default(logf)
 	join := deps.Join
-	deps.Join = func(ctx context.Context, env enroll.Env) (serve.Session, error) {
-		session, err := join(ctx, env)
+	deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (serve.Session, error) {
+		session, err := join(ctx, env, noAddress)
 		if err == nil {
 			node.Store(session.Node)
 		}
