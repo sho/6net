@@ -1,0 +1,510 @@
+defmodule SixnetWeb.Api.PolicyGatewayTest do
+  @moduledoc """
+  No policy opens anything at an organization's gateway, however it names it.
+
+  The gateway is the platform's machine. `*` and the autogroups have always
+  left it out. A rule that named it another way (its address, a range it is
+  in, a `hosts` alias, its label) opened the ports it asked for there, at both
+  ends. Now it opens what else it names and nothing at the gateway, from the
+  moment the gateway's listener is declared until it is removed.
+
+  Each case is asked through the API (`GET …/check`) and read in the World
+  rendered for each end, and the two must agree. The gateway's World is read
+  from the store: no tenant is shown it.
+
+  A rule that names the gateway as its *source* is not touched by this: it is a
+  rule from the gateway, and `Sixnet.Overlay.KindsBehaviourTest` says what
+  such a rule is given.
+  """
+
+  use SixnetWeb.ConnCase, async: true
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Ecto.Query
+  import ExUnit.CaptureIO
+  import Sixnet.AccountsFixtures, only: [machine_fixture: 1, system_org_fixture: 0]
+  import Sixnet.OverlayFixtures, only: [overlay_scope_fixture: 0, platform_scope: 1]
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NetworkPolicyEvent
+  alias Sixnet.Overlay.NodeConfigRevision
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.Services
+  alias Sixnet.Overlay.WorldRevision
+  alias Sixnet.Release
+  alias Sixnet.Repo
+
+  # A port no service is on.
+  @door 9999
+
+  setup do
+    %{node: gateway} = platform!()
+    credential = credential!()
+    network = network!(credential)
+    place_gateway!(credential, network)
+
+    %{
+      credential: credential,
+      network: network,
+      base: "/networks/#{network}",
+      gateway: gateway.id,
+      node: machine_node!(credential, network),
+      stranger: machine_node!(credential, network)
+    }
+  end
+
+  describe "a rule whose destination names the gateway" do
+    for naming <- [:address, :alias, :label] do
+      test "by its #{naming} opens nothing at it", ctx do
+        {listener, listens} = listener(ctx)
+        answer = policy!(ctx, door(ctx, named(ctx, ctx.gateway, unquote(naming))))
+
+        assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+        assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+        assert asked(ctx, ctx.stranger, ctx.gateway, listens) == "allowed, platform_default"
+
+        assert [%{"code" => "gateway_destination", "path" => "$.acls[0].dst[0]"}] =
+                 answer["warnings"]
+      end
+    end
+
+    # What a range names beside the gateway it opens as before, and that is
+    # no mistake to warn of.
+    test "by a range it is in opens nothing at it, and the port at every other node in the range",
+         ctx do
+      {listener, listens} = listener(ctx)
+      answer = policy!(ctx, door(ctx, named(ctx, ctx.gateway, :range)))
+
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+      assert asked(ctx, ctx.stranger, ctx.gateway, listens) == "allowed, platform_default"
+
+      assert asked(ctx, ctx.stranger, ctx.node, @door) == "allowed, acl_policy"
+      assert at_both_ends(ctx, ctx.stranger, ctx.node) == {[[@door, @door]], [[@door, @door]]}
+      assert answer["warnings"] == []
+    end
+
+    # A change of release renders nothing. A World that a release before this
+    # one stored holds the port a policy of the time drew at the gateway until
+    # the World is rendered again, and loses it then, at both ends.
+    test "that an earlier release drew is gone from both Worlds at their next render", ctx do
+      {listener, _listens} = listener(ctx)
+      policy!(ctx, door(ctx, named(ctx, ctx.gateway, :alias)))
+      [src, dst] = for node <- [ctx.stranger, ctx.gateway], do: cidr(ctx, node)
+
+      for reader <- [ctx.stranger, ctx.gateway] do
+        assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+        %{renderer_version: version, rendered: rendered} = Store.latest_world(reader)
+
+        filters =
+          Enum.map(rendered["filters"], fn
+            %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} = rule ->
+              %{rule | "port_ranges" => ranges ++ [[@door, @door]]}
+
+            rule ->
+              rule
+          end)
+
+        assert filters != rendered["filters"]
+
+        {:ok, _stored} =
+          Store.put_world(Repo, reader, version, %{rendered | "filters" => filters})
+      end
+
+      assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+    end
+
+    test "in a `grants` rule opens nothing at it either", ctx do
+      policy!(ctx, door(ctx, "*"))
+      listener = at_both_ends(ctx, ctx.stranger, ctx.gateway)
+
+      answer =
+        policy!(ctx, %{
+          grants: [%{src: ["*"], dst: [address!(ctx.network, ctx.gateway)], ip: ["tcp:#{@door}"]}]
+        })
+
+      assert [%{"code" => "gateway_destination", "path" => "$.grants[0].dst[0]"}] =
+               answer["warnings"]
+
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+    end
+
+    # The answer to the write is what it was, but for one more value in the
+    # list of warnings it already carried.
+    test "is taken as before, and the answer says it opens nothing", ctx do
+      plain = policy!(ctx, door(ctx, "*"))
+      named = policy!(ctx, door(ctx, named(ctx, ctx.gateway, :alias)))
+
+      assert Enum.sort(Map.keys(named)) ==
+               ~w(etag policy revision tests_passed updated_at warnings)
+
+      assert Map.keys(named) == Map.keys(plain)
+      assert plain["warnings"] == []
+
+      assert named["warnings"] == [
+               %{
+                 "code" => "gateway_destination",
+                 "path" => "$.acls[0].dst[0]",
+                 "message" =>
+                   ~s("door" is this organization's gateway; a policy opens nothing at ) <>
+                     "the gateway, so this destination opens nothing"
+               }
+             ]
+
+      # And the same of a policy that is asked about and not written.
+      asked = %{policy: Jason.encode!(door(ctx, named(ctx, ctx.gateway, :alias)))}
+
+      assert %{"warnings" => [%{"code" => "gateway_destination"}]} =
+               call!(ctx.credential, :post, "#{ctx.base}/policy/validate", 200, asked)
+    end
+
+    # A policy's own tests are answered by its rules. One that says the
+    # gateway is reached on the port says what is no longer so.
+    test "fails the policy's own test that the gateway is reached, and passes one that it is not",
+         ctx do
+      from = label(ctx, ctx.stranger)
+      policy = door(ctx, named(ctx, ctx.gateway, :alias))
+
+      reached = Map.put(policy, :tests, [%{src: from, accept: ["door:#{@door}"]}])
+      kept_out = Map.put(policy, :tests, [%{src: from, deny: ["door:#{@door}"]}])
+
+      assert %{"error" => _refused} = policy!(ctx, reached, 422)
+      assert %{"tests_passed" => 1} = policy!(ctx, kept_out)
+    end
+  end
+
+  describe "which node the gateway is" do
+    # A gateway is moved by removing its listener from one node and placing
+    # one on another. The node that had it keeps its address, and is a node
+    # like any other from the removal and not before. The node that takes it
+    # is the gateway from the moment its listener is declared, before it is
+    # approved.
+    test "a moved gateway: the old node until its listener is removed, the new one from its " <>
+           "declaration",
+         ctx do
+      %{network: network, stranger: stranger, gateway: old} = ctx
+      organization = Repo.get!(Network, network)
+      policy!(ctx, door(ctx, named(ctx, old, :range)))
+
+      # Standing: nothing at the gateway, at either end.
+      listener = at_both_ends(ctx, stranger, old)
+      assert asked(ctx, stranger, old, @door) == "refused, port_not_declared"
+      assert {[[_port, _same]], _there} = listener
+
+      # Its listener is removed, and its place is not: the range names it as
+      # it names any node. The network has no gateway, so nothing is rendered
+      # until it has one, and only the question can be asked.
+      {:ok, _removed} =
+        Services.remove(Actor.system(:test), Grants.gateway_service(network), "moved")
+
+      assert Repo.get_by!(NodeGrant, node_id: old, organization_id: network).status == :active
+      assert asked(ctx, stranger, old, @door) == "allowed, acl_policy"
+
+      # Another of the platform's nodes is given an address here and its
+      # listener is declared, and not approved.
+      platform = platform_scope(overlay_scope_fixture())
+      machine = machine_fixture(%{organization: system_org_fixture()})
+
+      {:ok, new} =
+        Overlay.enroll_node(platform, %{
+          name: "gateway-moved",
+          machine_id: machine.id,
+          head_node_id: "hn-gateway-moved"
+        })
+
+      {:ok, _grant} = Grants.grant(Actor.system(:test), new, organization)
+
+      {:ok, %NodeService{status: :declared}} =
+        Services.declare(platform, new, %{
+          organization_id: network,
+          kind: :gateway,
+          port: 443,
+          destination: nil
+        })
+
+      assert asked(ctx, stranger, new.id, @door) == "refused, no_grant"
+      assert asked(ctx, stranger, old, @door) == "allowed, acl_policy"
+
+      # Approved: the network has its gateway, both are rendered, and the
+      # Worlds say what the question was answered. The new node is reached at
+      # its listener and nowhere else; the old one at the policy's port.
+      {:ok, _placed} = Overlay.place_gateway(platform, new, organization)
+
+      assert asked(ctx, stranger, new.id, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, stranger, new.id) == listener
+      assert asked(ctx, stranger, old, @door) == "allowed, acl_policy"
+      assert at_both_ends(ctx, stranger, old) == {[[@door, @door]], [[@door, @door]]}
+    end
+
+    # The compiler is handed the listener while it is only declared, by every
+    # reader that compiles: a rule cannot be kept off a gateway it was not told
+    # of.
+    test "a gateway whose listener is declared and not approved is left out of `*` too", ctx do
+      policy!(ctx, door(ctx, "*"))
+
+      Repo.update_all(
+        from(service in NodeService,
+          where: service.organization_id == ^ctx.network and service.kind == :gateway
+        ),
+        set: [status: :declared]
+      )
+
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, grant_expired"
+      assert asked(ctx, ctx.gateway, ctx.stranger, @door) == "refused, no_grant"
+      assert asked(ctx, ctx.stranger, ctx.node, @door) == "allowed, acl_policy"
+
+      # What the report says such a policy loses: the paths `*` drew to and
+      # from the node while it was no gateway to the compiler.
+      assert %{organizations: [%{destinations: [], sources: [], closed: closed, opened: []}]} =
+               Policies.gateway_report()
+
+      gateway = address!(ctx.network, ctx.gateway) <> "/128"
+      assert closed != []
+      assert Enum.all?(closed, fn {src, dst, _proto, _ports} -> gateway in [src, dst] end)
+    end
+  end
+
+  describe "across a link" do
+    # The provider cannot export its gateway, and the consumer cannot name it
+    # through the link: an export leaves the gateway out as a rule does.
+    test "a provider's export that names its gateway exports nothing of it", ctx do
+      %{credential: credential, network: consumer} = ctx
+      provider = network!(credential)
+      place_gateway!(credential, provider)
+      db = machine_node!(credential, provider)
+      slug = fn network -> Repo.get!(Network, network).slug end
+
+      range =
+        Repo.get!(Network, provider).overlay_prefix
+        |> then(fn %Postgrex.INET{address: address, netmask: bits} ->
+          "#{:inet.ntoa(address)}/#{bits}"
+        end)
+
+      call!(credential, :put, "/networks/#{provider}/policy", 200, %{
+        policy:
+          Jason.encode!(%{
+            exports: [%{to: slug.(consumer), dst: [range], ip: ["tcp:#{@door}"]}]
+          })
+      })
+
+      %{"token" => token} =
+        call!(credential, :post, "/networks/#{provider}/links", 201, %{
+          consumer_slug: slug.(consumer)
+        })
+
+      call!(credential, :post, "/networks/#{consumer}/links/accept", 200, %{token: token})
+
+      policy!(ctx, %{
+        grants: [%{src: ["*"], dst: ["link:#{slug.(provider)}/*"], ip: ["tcp:#{@door}"]}]
+      })
+
+      # The provider's machine is there by the link, and reached on the port.
+      guests =
+        Repo.all(
+          from(grant in NodeGrant,
+            where: grant.organization_id == ^consumer and not is_nil(grant.link_id),
+            where: grant.status == :active,
+            select: grant.node_id
+          )
+        )
+
+      assert guests == [db]
+      assert asked(ctx, ctx.stranger, db, @door) == "allowed, acl_policy"
+
+      # The gateway is the platform's one node in both networks. Nothing the
+      # two policies say opens the port at it, in either.
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+
+      for reader <- [ctx.stranger, ctx.gateway] do
+        assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+
+        for network <- [consumer, provider] do
+          to = address!(network, ctx.gateway) <> "/128"
+
+          assert [] ==
+                   for(
+                     %{"dst" => ^to, "port_ranges" => ranges} <-
+                       Store.latest_world(reader).rendered["filters"],
+                     [first, last] <- ranges,
+                     @door in first..last,
+                     do: {first, last}
+                   )
+        end
+      end
+    end
+  end
+
+  describe "the report over stored policies" do
+    test "says what each loses at the gateway and which name it as a source, and writes nothing",
+         ctx do
+      %{network: network, gateway: gateway, node: node, stranger: stranger} = ctx
+      [at_gateway, at_node, at_stranger] = for n <- [gateway, node, stranger], do: cidr(ctx, n)
+
+      policy!(ctx, %{
+        hosts: %{door: address!(network, gateway)},
+        acls: [
+          %{action: "accept", proto: "tcp", src: ["*"], dst: ["door:#{@door}"]},
+          %{action: "accept", proto: "tcp", src: ["door"], dst: ["*:22"]}
+        ]
+      })
+
+      # Another organization's policy has nothing to do with its gateway.
+      quiet = network!(ctx.credential)
+      place_gateway!(ctx.credential, quiet)
+
+      call!(ctx.credential, :put, "/networks/#{quiet}/policy", 200, %{
+        policy: ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:*"] } ] })
+      })
+
+      before = written()
+      report = Policies.gateway_report()
+
+      assert report.read == 2
+
+      assert [
+               %{
+                 network: %Network{id: ^network},
+                 destinations: [
+                   %{
+                     path: "$.acls[0].dst[0]",
+                     selector: "door",
+                     side: :dst,
+                     others: 0,
+                     at_gateway: lost
+                   }
+                 ],
+                 sources: [
+                   %{path: "$.acls[1].src[0]", selector: "door", side: :src, at_gateway: []}
+                 ],
+                 closed: closed,
+                 opened: []
+               }
+             ] = report.organizations
+
+      expected =
+        Enum.sort([
+          {at_node, at_gateway, 6, {@door, @door}},
+          {at_stranger, at_gateway, 6, {@door, @door}}
+        ])
+
+      assert Enum.sort(lost) == expected
+      assert Enum.sort(closed) == expected
+
+      %Network{slug: slug, tenant_id: tenant} = Repo.get!(Network, network)
+      # In the order the entry draws them.
+      [first, second] = Enum.map(lost, &elem(&1, 0))
+
+      assert capture_io(fn -> Release.policy_gateway_report() end) == """
+             network #{network} (#{slug}), tenant #{tenant}, policy revision 1
+               loses at the gateway: 2 paths
+                 $.acls[0].dst[0] "door", which names nothing else
+                   #{first} -> #{at_gateway} tcp #{@door}
+                   #{second} -> #{at_gateway} tcp #{@door}
+               names the gateway as a source, which is unchanged: 1 entries
+                 $.acls[1].src[0] "door"
+             2 policies read: 1 lose a path at the gateway (2 paths), 1 name the gateway as a source
+             """
+
+      assert written() == before
+    end
+
+    test "has nothing to say of a policy that leaves the gateway alone", ctx do
+      policy!(ctx, door(ctx, "*"))
+
+      assert Policies.gateway_report() == %{read: 1, organizations: []}
+
+      assert capture_io(fn -> Release.policy_gateway_report() end) ==
+               "1 policies read: 0 lose a path at the gateway (0 paths), " <>
+                 "0 name the gateway as a source\n"
+    end
+  end
+
+  # ── Asking ────────────────────────────────────────────────────────────────
+
+  # A policy of one rule: every machine to `target` on the door. `door` is an
+  # alias for the gateway's address whether the rule uses it or not.
+  defp door(ctx, "*"), do: door(ctx, "*:#{@door}")
+
+  defp door(ctx, destination) do
+    %{
+      hosts: %{door: address!(ctx.network, ctx.gateway)},
+      acls: [%{action: "accept", proto: "tcp", src: ["*"], dst: [destination]}]
+    }
+  end
+
+  # What is open to the gateway under a rule of `*`, which leaves it out: its
+  # listener and no more, at both ends. The platform's path, which stands
+  # whatever a policy says.
+  defp listener(ctx) do
+    policy!(ctx, door(ctx, "*"))
+    listener = at_both_ends(ctx, ctx.stranger, ctx.gateway)
+    assert {[[listens, listens]], [[listens, listens]]} = listener
+    assert listens != @door
+    {listener, listens}
+  end
+
+  # A destination that names `node` on the door.
+  defp named(ctx, node, :address), do: "[#{address!(ctx.network, node)}]:#{@door}"
+  defp named(_ctx, _node, :alias), do: "door:#{@door}"
+  defp named(ctx, node, :label), do: "#{label(ctx, node)}:#{@door}"
+
+  defp named(ctx, _node, :range) do
+    %Postgrex.INET{address: address, netmask: bits} =
+      Repo.get!(Network, ctx.network).overlay_prefix
+
+    "[#{:inet.ntoa(address)}/#{bits}]:#{@door}"
+  end
+
+  defp label(ctx, node),
+    do: Repo.get_by!(NodeGrant, node_id: node, organization_id: ctx.network).dns_label
+
+  defp cidr(ctx, node), do: address!(ctx.network, node) <> "/128"
+
+  defp policy!(ctx, policy, status \\ 200) do
+    call!(ctx.credential, :put, "#{ctx.base}/policy", status, %{policy: Jason.encode!(policy)})
+  end
+
+  # What the tenant is answered when it asks whether `from` reaches `to` on a
+  # port.
+  defp asked(ctx, from, to, port) do
+    path = "#{ctx.base}/check?from=#{from}&to=#{to}&port=#{port}&proto=tcp"
+
+    case call!(ctx.credential, :get, path, 200) do
+      %{"allowed" => true, "basis" => basis} -> "allowed, #{basis}"
+      %{"allowed" => false, "reason" => reason} -> "refused, #{reason}"
+    end
+  end
+
+  # The ports each end's World opens from `from` to `to`, each rendered now:
+  # `{in the World of from, in the World of to}`.
+  defp at_both_ends(ctx, from, to) do
+    [src, dst] = for node <- [from, to], do: cidr(ctx, node)
+
+    [here, there] =
+      for reader <- [from, to] do
+        assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+
+        for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <-
+              Store.latest_world(reader).rendered["filters"],
+            range <- ranges,
+            do: range
+      end
+
+    {here, there}
+  end
+
+  # Everything a report might have written if it wrote.
+  defp written do
+    for table <- [NetworkPolicyEvent, WorldRevision, NodeConfigRevision, Oban.Job],
+        do: Repo.aggregate(table, :count)
+  end
+end

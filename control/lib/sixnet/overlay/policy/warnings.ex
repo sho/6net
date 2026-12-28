@@ -4,9 +4,11 @@ defmodule Sixnet.Overlay.Policy.Warnings do
 
   Catches common Tailscale-style typo footguns (misspelled handles, missing
   `dns_label`s, empty groups, or `exports`/`link:` rules naming orgs without an
-  active bilateral link) without blocking pre-staged policies.
+  active bilateral link) without blocking pre-staged policies, and a
+  destination that is the organization's gateway and so opens nothing.
   """
 
+  alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.Validator
 
   @type warning :: %{path: String.t(), code: String.t(), message: String.t()}
@@ -17,6 +19,8 @@ defmodule Sixnet.Overlay.Policy.Warnings do
     * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members
     * `:active_export_slugs` — `MapSet` of consumer org slugs with active outgoing links
     * `:active_import_slugs` — `MapSet` of provider org slugs with active incoming links
+    * `:services` — as `Sixnet.Overlay.Policy.Compiler.compile/2` takes them,
+      for which node is the gateway
   """
   @spec check(map(), map()) :: [warning()]
   def check(%{} = policy, opts) do
@@ -47,7 +51,24 @@ defmodule Sixnet.Overlay.Policy.Warnings do
     check_groups(Map.get(policy, "groups", %{}), ctx) ++
       check_acls(Map.get(policy, "acls", []), ctx) ++
       check_grants(Map.get(policy, "grants", []), ctx) ++
-      check_exports(Map.get(policy, "exports", []), ctx)
+      check_exports(Map.get(policy, "exports", []), ctx) ++
+      check_gateway(policy, opts)
+  end
+
+  # A destination that names the gateway and nothing else opens nothing: no
+  # rule opens anything at the gateway (`Sixnet.Overlay.Policy.Compiler`). One
+  # that names other nodes too opens those, as `*` does, and is not a mistake.
+  defp check_gateway(policy, opts) do
+    for %{side: :dst, others: 0} = naming <-
+          Compiler.naming_the_gateway(policy, Map.put_new(opts, :grants, [])) do
+      %{
+        path: naming.path,
+        code: "gateway_destination",
+        message:
+          "#{inspect(naming.selector)} is this organization's gateway; " <>
+            "a policy opens nothing at the gateway, so this destination opens nothing"
+      }
+    end
   end
 
   defp check_groups(groups, ctx) do

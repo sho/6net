@@ -73,6 +73,81 @@ defmodule Sixnet.Overlay.Policies do
     )
   end
 
+  @typedoc """
+  What a stored policy has to do with its organization's gateway: the entries
+  that name it as a destination and what each is no longer given there, the
+  entries that name it as a source, every edge the policy compiled to before
+  no rule opened anything at the gateway and does not compile to now, and
+  every edge it compiles to now and did not, of which there should be none.
+  """
+  @type gateway_report :: %{
+          network: Network.t(),
+          revision: non_neg_integer(),
+          destinations: [Compiler.naming()],
+          sources: [Compiler.naming()],
+          closed: [Compiler.edge()],
+          opened: [Compiler.edge()]
+        }
+
+  @doc """
+  What leaving the gateway out of every destination takes from the policies
+  that are stored, one entry for each open organization whose policy names its
+  gateway or loses an edge, and how many policies were read. It writes
+  nothing.
+
+  `closed` is the difference of two compilations of the stored policy against
+  the organization as it is now: as releases before the rule compiled it
+  (`:gateway_as_named`), and as this one does. It holds what the entries in
+  `destinations` lose, and what `*` loses at a gateway whose listener is
+  declared and not approved. `opened` is the difference the other way: the
+  rule only takes away, so anything in it is a fault in the rule and a reason
+  not to deploy.
+  """
+  @spec gateway_report() :: %{read: non_neg_integer(), organizations: [gateway_report()]}
+  def gateway_report do
+    stored =
+      from(policy in NetworkPolicy,
+        join: network in Network,
+        on: network.id == policy.organization_id,
+        where: not is_nil(policy.parsed_policy) and is_nil(network.closed_at),
+        where: not is_nil(network.overlay_prefix),
+        order_by: [network.tenant_id, network.slug, network.id],
+        select: {network, policy}
+      )
+      |> Repo.all()
+
+    %{
+      read: length(stored),
+      organizations:
+        stored
+        |> Enum.map(fn {network, policy} -> gateway_report(network, policy) end)
+        |> Enum.reject(
+          &(&1.destinations == [] and &1.sources == [] and &1.closed == [] and &1.opened == [])
+        )
+    }
+  end
+
+  defp gateway_report(%Network{} = network, %NetworkPolicy{} = policy) do
+    opts = load_eval_opts(network)
+    now = policy.parsed_policy |> Compiler.compile(opts) |> Enum.uniq()
+
+    before =
+      policy.parsed_policy
+      |> Compiler.compile(Map.put(opts, :gateway_as_named, true))
+      |> Enum.uniq()
+
+    named = Compiler.naming_the_gateway(policy.parsed_policy, opts)
+
+    %{
+      network: network,
+      revision: policy.revision,
+      destinations: Enum.filter(named, &(&1.side == :dst)),
+      sources: Enum.filter(named, &(&1.side == :src)),
+      closed: before -- now,
+      opened: now -- before
+    }
+  end
+
   @doc """
   Validates a raw HuJSON policy string against the network's `/80` prefix and
   runs its inline `tests` without persisting anything.

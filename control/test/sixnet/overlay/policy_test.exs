@@ -278,6 +278,180 @@ defmodule Sixnet.Overlay.PolicyTest do
     end
   end
 
+  describe "Compiler: no rule opens anything at the gateway" do
+    setup do
+      org = org_fixture(1)
+      [gateway, laptop, server] = for _node <- 1..3, do: UUIDv7.generate()
+
+      grants = [
+        %{grant_fixture(org, gateway, 1, "gateway") | tags: ["tag:edge"]},
+        grant_fixture(org, laptop, 2, "laptop"),
+        %{grant_fixture(org, server, 3, "server") | tags: ["tag:edge"]}
+      ]
+
+      raw = """
+      {
+        "groups": { "group:edge": ["gateway"] },
+        "hosts": { "door": "fd06:6e7:0:1::1", "all": "fd06:6e7:0:1::/80" },
+        "tagOwners": { "tag:edge": ["*"] },
+        "acls": [
+          { "action": "accept", "proto": "tcp", "src": ["laptop"],
+            "dst": ["tag:edge:1", "group:edge:2", "door:3", "all:4", "gateway:5",
+                    "[fd06:6e7:0:1::1]:6", "[fd06:6e7:0:1::/80]:7"] },
+          { "action": "accept", "proto": "tcp", "src": ["gateway"], "dst": ["server:22"] }
+        ],
+        "grants": [ { "src": ["laptop"], "dst": ["door", "server"], "ip": ["tcp:8"] } ]
+      }
+      """
+
+      {:ok, decoded} = HuJSON.parse(raw)
+      {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
+
+      listener = fn status ->
+        %NodeService{
+          id: UUIDv7.generate(),
+          node_id: gateway,
+          organization_id: org.id,
+          kind: :gateway,
+          port: 443,
+          status: status
+        }
+      end
+
+      compiled = fn status, opts ->
+        Compiler.compile(
+          parsed,
+          Map.merge(%{grants: grants, services: [listener.(status)]}, opts)
+        )
+      end
+
+      named = fn status ->
+        Compiler.naming_the_gateway(parsed, %{grants: grants, services: [listener.(status)]})
+      end
+
+      %{compiled: compiled, named: named}
+    end
+
+    @gateway "fd06:6e7:0:1::1/128"
+    @laptop "fd06:6e7:0:1::2/128"
+    @server "fd06:6e7:0:1::3/128"
+
+    # The ports the laptop is given at an address.
+    defp given(edges, to),
+      do: for({@laptop, ^to, 6, {port, port}} <- edges, uniq: true, do: port) |> Enum.sort()
+
+    for status <- [:declared, :approved] do
+      test "by a tag, a group, an alias, a range, its label or its address, while its listener " <>
+             "is #{status}",
+           %{compiled: compiled} do
+        edges = compiled.(unquote(status), %{})
+
+        # Nothing at the gateway. At the server, every port that an entry
+        # naming it too asks for: the tag, the two ranges, the grant.
+        assert given(edges, @gateway) == []
+        assert given(edges, @server) == [1, 4, 7, 8]
+      end
+    end
+
+    # A rule from the gateway is not this rule's business.
+    test "and a rule whose source is the gateway is compiled as it was", %{compiled: compiled} do
+      for status <- [:declared, :approved] do
+        assert {@gateway, @server, 6, {22, 22}} in compiled.(status, %{})
+      end
+    end
+
+    test "once its listener is removed the node is a node like any other", ctx do
+      assert given(ctx.compiled.(:removed, %{}), @gateway) == [1, 2, 3, 4, 5, 6, 7, 8]
+      assert ctx.named.(:removed) == []
+    end
+
+    # What the report compiles against: as releases before the rule did. An
+    # approved gateway was given what a rule asked for by any name but `*`,
+    # and one that was only declared was no gateway at all.
+    test "`:gateway_as_named` compiles as releases before the rule did", %{compiled: compiled} do
+      for status <- [:declared, :approved] do
+        before = compiled.(status, %{gateway_as_named: true})
+        assert given(before, @gateway) == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert given(before, @server) == [1, 4, 7, 8]
+        assert before -- compiled.(status, %{}) == Enum.filter(before, &(elem(&1, 1) == @gateway))
+        assert compiled.(status, %{}) -- before == []
+      end
+    end
+
+    test "`naming_the_gateway/2` lists each entry that names it, with what a destination loses",
+         %{named: named} do
+      for status <- [:declared, :approved] do
+        lost = fn port -> [{@laptop, @gateway, 6, {port, port}}] end
+
+        assert named.(status) == [
+                 %{
+                   path: "$.acls[0].dst[0]",
+                   selector: "tag:edge",
+                   side: :dst,
+                   others: 1,
+                   at_gateway: lost.(1)
+                 },
+                 %{
+                   path: "$.acls[0].dst[1]",
+                   selector: "group:edge",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(2)
+                 },
+                 %{
+                   path: "$.acls[0].dst[2]",
+                   selector: "door",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(3)
+                 },
+                 %{
+                   path: "$.acls[0].dst[3]",
+                   selector: "all",
+                   side: :dst,
+                   others: 2,
+                   at_gateway: lost.(4)
+                 },
+                 %{
+                   path: "$.acls[0].dst[4]",
+                   selector: "gateway",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(5)
+                 },
+                 %{
+                   path: "$.acls[0].dst[5]",
+                   selector: "fd06:6e7:0:1::1/128",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(6)
+                 },
+                 %{
+                   path: "$.acls[0].dst[6]",
+                   selector: "fd06:6e7:0:1::/80",
+                   side: :dst,
+                   others: 2,
+                   at_gateway: lost.(7)
+                 },
+                 %{
+                   path: "$.acls[1].src[0]",
+                   selector: "gateway",
+                   side: :src,
+                   others: 0,
+                   at_gateway: []
+                 },
+                 %{
+                   path: "$.grants[0].dst[0]",
+                   selector: "door",
+                   side: :dst,
+                   others: 0,
+                   at_gateway: lost.(8)
+                 }
+               ]
+      end
+    end
+  end
+
   describe "Tester.run/3" do
     test "passes and fails inline tests including synthetic users/hosts before devices enroll" do
       org = org_fixture(1)
