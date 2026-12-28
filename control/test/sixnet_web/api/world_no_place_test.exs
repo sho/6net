@@ -88,6 +88,14 @@ defmodule SixnetWeb.Api.WorldNoPlaceTest do
       assert json_response(conn, 404) == @not_found
     end
 
+    # And whatever revision is asked for: one that is no number is `invalid`
+    # of a node the network has, and this is not one.
+    for revision <- ["abc", "0"] do
+      path = "/networks/#{one}/nodes/#{laptop}/world?revision=#{revision}"
+      assert read(ctx, path, 404) == @not_found
+      assert %{"error" => "invalid"} = read(ctx, String.replace(path, one, two), 422)
+    end
+
     # Under the one it is in: found, and both documents, which name its
     # address there.
     there = address!(two, laptop)

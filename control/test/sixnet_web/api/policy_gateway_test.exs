@@ -30,7 +30,9 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NetworkPolicy
   alias Sixnet.Overlay.NetworkPolicyEvent
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
@@ -90,6 +92,68 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
       assert asked(ctx, ctx.stranger, ctx.node, @door) == "allowed, acl_policy"
       assert at_both_ends(ctx, ctx.stranger, ctx.node) == {[[@door, @door]], [[@door, @door]]}
       assert answer["warnings"] == []
+    end
+
+    test "by a group that holds its label opens nothing at it", ctx do
+      {listener, _listens} = listener(ctx)
+
+      answer =
+        policy!(ctx, %{
+          groups: %{"group:edge" => [label(ctx, ctx.gateway)]},
+          acls: [%{action: "accept", proto: "tcp", src: ["*"], dst: ["group:edge:#{@door}"]}]
+        })
+
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+
+      # The first warning is of the group: a device's name in a group is
+      # resolved by a rule and is not a member to the check of groups.
+      assert [
+               %{"code" => "unmatched_selector", "path" => "$.groups.group:edge[0]"},
+               %{"code" => "gateway_destination", "path" => "$.acls[0].dst[0]"}
+             ] = answer["warnings"]
+    end
+
+    # No call of a tenant's puts a tag on the gateway's place: the node is not
+    # the tenant's, and it is answered that there is none. A tag is on it only
+    # by a write made past the API, as here.
+    test "by a tag, which no call of the tenant's gives it, opens nothing at it", ctx do
+      {listener, _listens} = listener(ctx)
+      tags = %{tags: ["tag:edge"]}
+
+      call!(ctx.credential, :put, "#{ctx.base}/nodes/#{ctx.gateway}/tags", 404, tags)
+      call!(ctx.credential, :put, "#{ctx.base}/nodes/#{ctx.node}/tags", 200, tags)
+
+      policy = %{
+        tagOwners: %{"tag:edge" => ["*"]},
+        acls: [%{action: "accept", proto: "tcp", src: ["*"], dst: ["tag:edge:#{@door}"]}]
+      }
+
+      # The tag is one device's, and the rule is a rule to that device.
+      assert policy!(ctx, policy)["warnings"] == []
+      assert asked(ctx, ctx.stranger, ctx.node, @door) == "allowed, acl_policy"
+
+      {:ok, _grant} =
+        Overlay.set_node_tags(
+          Actor.system(:test, network_id: ctx.network),
+          Repo.get!(Network, ctx.network),
+          ctx.gateway,
+          ["tag:edge"]
+        )
+
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+      assert asked(ctx, ctx.stranger, ctx.node, @door) == "allowed, acl_policy"
+      assert policy!(ctx, policy)["warnings"] == []
+
+      # Once the gateway is all that carries it, the rule opens nothing, and
+      # the save says so until another device carries the tag again.
+      call!(ctx.credential, :put, "#{ctx.base}/nodes/#{ctx.node}/tags", 200, %{tags: []})
+
+      assert [%{"code" => "gateway_destination", "path" => "$.acls[0].dst[0]"}] =
+               policy!(ctx, policy)["warnings"]
+
+      assert asked(ctx, ctx.stranger, ctx.node, @door) == "refused, no_grant"
     end
 
     # A change of release renders nothing. A World that a release before this
@@ -251,25 +315,150 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
     test "a gateway whose listener is declared and not approved is left out of `*` too", ctx do
       policy!(ctx, door(ctx, "*"))
 
-      Repo.update_all(
-        from(service in NodeService,
-          where: service.organization_id == ^ctx.network and service.kind == :gateway
-        ),
-        set: [status: :declared]
-      )
+      declare!(ctx.network)
 
       assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, grant_expired"
       assert asked(ctx, ctx.gateway, ctx.stranger, @door) == "refused, no_grant"
       assert asked(ctx, ctx.stranger, ctx.node, @door) == "allowed, acl_policy"
 
-      # What the report says such a policy loses: the paths `*` drew to and
-      # from the node while it was no gateway to the compiler.
-      assert %{organizations: [%{destinations: [], sources: [], closed: closed, opened: []}]} =
-               Policies.gateway_report()
+      # The report is of the network as it is rendered, which is with the
+      # listener approved: `*` left an approved gateway out before this rule,
+      # so it has nothing to say.
+      assert Policies.gateway_report() == %{read: 1, organizations: [], unread: []}
+    end
+  end
 
-      gateway = address!(ctx.network, ctx.gateway) <> "/128"
-      assert closed != []
-      assert Enum.all?(closed, fn {src, dst, _proto, _ports} -> gateway in [src, dst] end)
+  # The gateway's node is the platform's machine's. A claim on it by a person
+  # of the tenant is a row only the platform could make, and with one
+  # `autogroup:self` counted the gateway among that person's devices: it pairs
+  # each device with the others its person has, and does not go through the
+  # destinations every other target does.
+  describe "`autogroup:self`, where a person of the tenant has a claim on the gateway's node" do
+    setup ctx do
+      person = member!(ctx.credential, ctx.network)
+
+      Repo.insert!(%NodeClaim{
+        id: UUIDv7.generate(),
+        node_id: ctx.gateway,
+        tenant_id: Repo.get!(Network, ctx.network).tenant_id,
+        user_id: person,
+        name: "gateway",
+        claimed_at: DateTime.utc_now()
+      })
+
+      %{person: person, laptop: node!(ctx.network, %{user_id: person})}
+    end
+
+    test "as a destination opens nothing at the gateway, is warned of and is in the report",
+         ctx do
+      {listener, _listens} = listener(ctx)
+
+      saved =
+        policy!(ctx, %{
+          acls: [%{action: "accept", src: ["autogroup:member"], dst: ["autogroup:self:*"]}]
+        })
+
+      assert asked(ctx, ctx.laptop, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, ctx.laptop, ctx.gateway) == listener
+
+      # The person has one device beside the gateway, so the entry reaches
+      # the gateway and nothing else.
+      assert [
+               %{
+                 "code" => "gateway_destination",
+                 "path" => "$.acls[0].dst[0]",
+                 "message" =>
+                   ~s("autogroup:self" reaches this organization's gateway and no other device; ) <>
+                     "a policy opens nothing at the gateway, so this destination opens nothing"
+               }
+             ] = saved["warnings"]
+
+      [from, to] = for node <- [ctx.laptop, ctx.gateway], do: cidr(ctx, node)
+
+      assert %{
+               organizations: [
+                 %{
+                   destinations: [
+                     %{
+                       path: "$.acls[0].dst[0]",
+                       selector: "autogroup:self",
+                       others: 0,
+                       at_gateway: lost
+                     }
+                   ],
+                   sources: [],
+                   closed: closed,
+                   opened: []
+                 }
+               ]
+             } = Policies.gateway_report()
+
+      assert lost != []
+      assert Enum.sort(closed) == Enum.sort(lost)
+      assert Enum.all?(lost, &match?({^from, ^to, _proto, {0, 65_535}}, &1))
+    end
+
+    # What the entry reaches beside the gateway it opens as before, and that
+    # is no mistake to warn of.
+    test "as a destination opens the person's other devices to each other as before", ctx do
+      {listener, _listens} = listener(ctx)
+      second = node!(ctx.network, %{user_id: ctx.person})
+
+      saved =
+        policy!(ctx, %{
+          acls: [%{action: "accept", src: ["autogroup:member"], dst: ["autogroup:self:*"]}]
+        })
+
+      assert saved["warnings"] == []
+      assert asked(ctx, ctx.laptop, second, @door) == "allowed, acl_policy"
+      assert at_both_ends(ctx, ctx.laptop, second) == {[[0, 65_535]], [[0, 65_535]]}
+      assert asked(ctx, second, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, second, ctx.gateway) == listener
+
+      assert %{organizations: [%{destinations: [%{selector: "autogroup:self", others: 2}]}]} =
+               Policies.gateway_report()
+    end
+
+    # A person's handle names that person's devices, and so the gateway by
+    # the same row.
+    test "the person's handle as a destination opens nothing at the gateway either", ctx do
+      {listener, _listens} = listener(ctx)
+      handle = "ada-#{System.unique_integer([:positive])}@example.com"
+      call!(ctx.credential, :put, "/people/#{ctx.person}", 200, %{label: "Ada", handle: handle})
+
+      policy!(ctx, %{
+        acls: [%{action: "accept", proto: "tcp", src: ["*"], dst: ["#{handle}:#{@door}"]}]
+      })
+
+      assert asked(ctx, ctx.stranger, ctx.laptop, @door) == "allowed, acl_policy"
+      assert asked(ctx, ctx.stranger, ctx.gateway, @door) == "refused, port_not_declared"
+      assert at_both_ends(ctx, ctx.stranger, ctx.gateway) == listener
+
+      assert %{
+               organizations: [
+                 %{destinations: [%{selector: ^handle, others: 1, at_gateway: lost}]}
+               ]
+             } = Policies.gateway_report()
+
+      assert length(lost) == 3
+    end
+
+    # A rule from `autogroup:self` has never been a rule from the gateway,
+    # whoever has a claim on its node.
+    test "as a source is not the gateway: nothing is opened from it to the person's device",
+         ctx do
+      policy!(ctx, door(ctx, "*"))
+      before = at_both_ends(ctx, ctx.gateway, ctx.laptop)
+
+      saved =
+        policy!(ctx, %{
+          acls: [%{action: "accept", src: ["autogroup:self"], dst: ["autogroup:self:*"]}]
+        })
+
+      assert asked(ctx, ctx.gateway, ctx.laptop, @door) == "refused, no_grant"
+      assert at_both_ends(ctx, ctx.gateway, ctx.laptop) == before
+      assert before == {[], []}
+      assert [%{"code" => "gateway_destination"}] = saved["warnings"]
     end
   end
 
@@ -411,7 +600,7 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
 
       assert capture_io(fn -> Release.policy_gateway_report() end) == """
              network #{network} (#{slug}), tenant #{tenant}, policy revision 1
-               loses at the gateway: 2 paths
+               loses at the gateway: 2 paths#{kept(ctx)}
                  $.acls[0].dst[0] "door", which names nothing else
                    #{first} -> #{at_gateway} tcp #{@door}
                    #{second} -> #{at_gateway} tcp #{@door}
@@ -429,7 +618,7 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
       assert %{read: 1, organizations: [_one]} = Policies.gateway_report()
 
       call!(ctx.credential, :put, "#{ctx.base}/closure", 200)
-      assert Policies.gateway_report() == %{read: 0, organizations: []}
+      assert Policies.gateway_report() == %{read: 0, organizations: [], unread: []}
     end
 
     # Five of each are shown, and the rest are counted.
@@ -473,7 +662,7 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
                Enum.join(
                  [
                    "network #{network} (#{slug}), tenant #{tenant}, policy revision 1",
-                   "  loses at the gateway: 18 paths"
+                   "  loses at the gateway: 18 paths" <> kept(ctx)
                  ] ++
                    shown ++
                    [
@@ -489,11 +678,162 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
     test "has nothing to say of a policy that leaves the gateway alone", ctx do
       policy!(ctx, door(ctx, "*"))
 
-      assert Policies.gateway_report() == %{read: 1, organizations: []}
+      assert Policies.gateway_report() == %{read: 1, organizations: [], unread: []}
 
       assert capture_io(fn -> Release.policy_gateway_report() end) ==
                "1 policies read: 0 lose a path at the gateway (0 paths), " <>
                  "0 name the gateway as a source\n"
+    end
+
+    # A network whose listener is declared has no node rendered until it is
+    # approved. What an entry that names the gateway would be given at that
+    # first render is listed, and said to be nobody's today. `*` left an
+    # approved gateway out before the rule, so nothing is listed for it, and
+    # nothing from the gateway.
+    test "says of a declared listener that nobody has the paths today, and lists none for `*`",
+         ctx do
+      %{network: network, gateway: gateway} = ctx
+      at_gateway = cidr(ctx, gateway)
+
+      policy!(ctx, %{
+        hosts: %{door: address!(network, gateway)},
+        acls: [
+          %{action: "accept", proto: "tcp", src: ["*"], dst: ["door:#{@door}"]},
+          %{action: "accept", src: ["*"], dst: ["*:*"]}
+        ]
+      })
+
+      declare!(network)
+
+      assert %{
+               organizations: [
+                 %{
+                   listener: %{declared?: true},
+                   destinations: [%{path: "$.acls[0].dst[0]", at_gateway: lost}],
+                   sources: [],
+                   closed: closed,
+                   opened: []
+                 }
+               ]
+             } = Policies.gateway_report()
+
+      assert [{first, ^at_gateway, 6, {@door, @door}}, {second, ^at_gateway, 6, {@door, @door}}] =
+               lost
+
+      assert Enum.sort(closed) == Enum.sort(lost)
+
+      %Network{slug: slug, tenant_id: tenant} = Repo.get!(Network, network)
+
+      assert capture_io(fn -> Release.policy_gateway_report() end) == """
+             network #{network} (#{slug}), tenant #{tenant}, policy revision 1
+               the gateway's listener here is declared and not approved: no node in this network is rendered until it is, so nobody has these paths today
+               loses at the gateway: 2 paths#{kept(ctx)}
+                 $.acls[0].dst[0] "door", which names nothing else
+                   #{first} -> #{at_gateway} tcp #{@door}
+                   #{second} -> #{at_gateway} tcp #{@door}
+             1 policies read: 1 lose a path at the gateway (2 paths), 0 name the gateway as a source
+             """
+    end
+
+    # A policy is compiled as it is stored, and an earlier release or a hand
+    # may have stored one in a shape this compiler does not take. That is one
+    # organization's line, and the others are still reported.
+    test "prints a stored policy the compiler cannot take as a line of its own, and the rest",
+         ctx do
+      policy!(ctx, door(ctx, named(ctx, ctx.gateway, :alias)))
+
+      broken = network!(ctx.credential)
+      place_gateway!(ctx.credential, broken)
+
+      call!(ctx.credential, :put, "/networks/#{broken}/policy", 200, %{
+        policy: ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:22"] } ] })
+      })
+
+      # Its destinations as strings, which the parsed form holds as maps.
+      Repo.update_all(from(policy in NetworkPolicy, where: policy.organization_id == ^broken),
+        set: [
+          parsed_policy: %{
+            "acls" => [
+              %{"action" => "accept", "proto" => "tcp", "src" => ["*"], "dst" => ["*:22"]}
+            ]
+          }
+        ]
+      )
+
+      before = written()
+      network = ctx.network
+
+      assert %{
+               read: 2,
+               organizations: [%{network: %Network{id: ^network}, closed: [_one, _two]}],
+               unread: [%{network: %Network{id: ^broken} = unread, revision: 1, error: error}]
+             } = Policies.gateway_report()
+
+      assert error =~ "no function clause matching"
+      refute error =~ "\n"
+
+      lines =
+        fn -> Release.policy_gateway_report() end
+        |> capture_io()
+        |> String.split("\n", trim: true)
+
+      assert Enum.take(lines, -2) == [
+               "UNREAD: network #{broken} (#{unread.slug}), tenant #{unread.tenant_id}, " <>
+                 "policy revision 1: the compiler could not take it: #{error}",
+               "2 policies read: 1 lose a path at the gateway (2 paths), " <>
+                 "0 name the gateway as a source, 1 UNREAD"
+             ]
+
+      assert hd(lines) =~ "network #{network} "
+      assert written() == before
+    end
+
+    # A network with no prefix has no address to compile a policy against.
+    test "does not read the policy of a network with no prefix", ctx do
+      policy!(ctx, door(ctx, named(ctx, ctx.gateway, :alias)))
+      assert %{read: 1, organizations: [_one]} = Policies.gateway_report()
+
+      Repo.update_all(from(network in Network, where: network.id == ^ctx.network),
+        set: [overlay_prefix: nil]
+      )
+
+      assert Policies.gateway_report() == %{read: 0, organizations: [], unread: []}
+    end
+
+    # The rule only takes away, so no stored policy makes the report say this:
+    # the line that says not to deploy is printed from a report made by hand.
+    test "prints a path the rule would open as a FAULT, and counts it", ctx do
+      [kept, lost, opened] =
+        for port <- [1, 2, 3], do: {cidr(ctx, ctx.node), cidr(ctx, ctx.stranger), 6, {port, port}}
+
+      assert Policies.gateway_difference([kept, lost], [kept, opened]) ==
+               %{closed: [lost], opened: [opened]}
+
+      %Network{slug: slug, tenant_id: tenant} = network = Repo.get!(Network, ctx.network)
+
+      report = %{
+        read: 1,
+        unread: [],
+        organizations: [
+          %{
+            network: network,
+            revision: 4,
+            listener: nil,
+            destinations: [],
+            sources: [],
+            closed: [],
+            opened: [opened]
+          }
+        ]
+      }
+
+      assert Release.policy_gateway_lines(report) == [
+               "network #{network.id} (#{slug}), tenant #{tenant}, policy revision 4",
+               "  FAULT: the rule would open #{cidr(ctx, ctx.node)} -> " <>
+                 "#{cidr(ctx, ctx.stranger)} tcp 3",
+               "1 policies read: 0 lose a path at the gateway (0 paths), " <>
+                 "0 name the gateway as a source, 1 FAULTS"
+             ]
     end
   end
 
@@ -569,6 +909,29 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
       end
 
     {here, there}
+  end
+
+  # What the report says of the listener's own port beside what is lost.
+  defp kept(ctx) do
+    port =
+      Repo.one!(
+        from(service in NodeService,
+          where: service.organization_id == ^ctx.network and service.kind == :gateway,
+          where: service.status != :removed,
+          select: service.port
+        )
+      )
+
+    " (port #{port} there stays open: it is the gateway's own listener)"
+  end
+
+  defp declare!(network) do
+    Repo.update_all(
+      from(service in NodeService,
+        where: service.organization_id == ^network and service.kind == :gateway
+      ),
+      set: [status: :declared]
+    )
   end
 
   # Everything a report might have written if it wrote.

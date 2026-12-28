@@ -185,7 +185,8 @@ A destination that names the organisation's gateway and nothing else opens
 nothing, [whatever names it](#what-a-policy-can-and-cannot-do). The policy is saved, and
 the answer carries the [warning](#warnings) `gateway_destination`. A
 destination that names the gateway among other devices opens the others and
-draws no warning.
+draws no warning. Neither does an [export](#exports) that names the gateway
+alone: it exports nothing, and the save says nothing of it.
 
 ## Ports and protocols
 
@@ -428,7 +429,8 @@ absent.
 ### Warnings
 
 A warning does not stop a save. It says a rule matches nothing yet, or, for
-`gateway_destination`, that it never will.
+`gateway_destination`, that it opens nothing while the gateway is all its
+destination names.
 
 | `code` | What it means |
 |---|---|
@@ -436,7 +438,7 @@ A warning does not stop a save. It says a rule matches nothing yet, or, for
 | `unmatched_selector` | A handle in a group, or a bare name in a rule, matches no member, device or host of the organisation now |
 | `unlinked_export_target` | An export names an organisation with no accepted link from this one |
 | `unlinked_consumer_selector` | A `link:` selector names an organisation with no accepted link to this one |
-| `gateway_destination` | A destination of a rule names the organisation's gateway and no other device. A policy opens nothing at the gateway, so the destination opens nothing |
+| `gateway_destination` | A destination of a rule names the organisation's gateway and no other device now. A policy opens nothing at the gateway, so the destination opens nothing until it names another device too, as a tag does once another device carries it |
 
 ## Where the code and the design differ
 

@@ -65,11 +65,18 @@ defmodule Sixnet.Overlay.Policy.Warnings do
         path: naming.path,
         code: "gateway_destination",
         message:
-          "#{inspect(naming.selector)} is this organization's gateway; " <>
-            "a policy opens nothing at the gateway, so this destination opens nothing"
+          gateway(naming.selector) <>
+            "; a policy opens nothing at the gateway, so this destination opens nothing"
       }
     end
   end
+
+  # `autogroup:self` is no name for the gateway: it reaches it where a person
+  # has a claim on the gateway's node, which the platform alone can make.
+  defp gateway("autogroup:self"),
+    do: ~s("autogroup:self" reaches this organization's gateway and no other device)
+
+  defp gateway(selector), do: "#{inspect(selector)} is this organization's gateway"
 
   defp check_groups(groups, ctx) do
     Enum.flat_map(groups, fn {name, members} ->

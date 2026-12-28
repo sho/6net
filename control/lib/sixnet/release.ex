@@ -328,64 +328,94 @@ defmodule Sixnet.Release do
 
   It writes nothing, queues nothing and starts no listener, so it is safe
   beside the release that is serving. It compiles each open organization's
-  stored policy twice against the organization as it is, as releases before
-  the rule did and as this one does, and prints, for each organization with
-  anything to say:
+  stored policy twice, as releases before the rule did and as this one does,
+  against the organization as it is rendered, and prints, for each
+  organization with anything to say:
 
       network <id> (<slug>), tenant <id>, policy revision <n>
-        loses at the gateway: <n> paths
+        loses at the gateway: <n> paths (port 443 there stays open: it is the gateway's own listener)
           $.acls[0].dst[1] "fd06:6e7:0:1::1", which names nothing else
             fd06:6e7:0:1::2/128 -> fd06:6e7:0:1::1/128 tcp 9999
         names the gateway as a source, which is unchanged: <n> entries
           $.acls[1].src[0] "gateway"
 
   and one last line with the totals. At most five entries and five paths are
-  shown under each heading, with how many more there are. A path lost with no
-  entry beside it is `*` at a gateway whose listener is declared and not
-  approved. A line beginning `FAULT` is a path the rule would open: it only
-  takes away, so do not deploy, and report it.
+  shown under each heading, with how many more there are.
 
   An organization that loses a path has a policy that lets its devices reach
   the platform's gateway on a port of the policy's choosing. From the first
   render under this release the path is gone at both ends, and
   `GET …/check` answers that it is refused. Tell the tenant before the deploy.
-  The gateway's own listener is a path the platform grants, and is untouched.
+  The gateway's own listener is a path the platform grants, and is untouched:
+  a range that is lost with that port inside it is lost but for that port.
+
+  Three lines are not losses. `the gateway's listener here is declared and not
+  approved` is a network no node of which is rendered until it is: what is
+  listed under it is what its first render would have opened, and nobody has
+  it today. `UNREAD` is a stored policy the compiler could not take: the
+  report says nothing of that organization, so read its policy by hand before
+  the deploy, and report it. `FAULT` is a path the rule would open: it only
+  takes away, so do not deploy, and report it.
   """
   def policy_gateway_report do
     report = with_services(fn -> Policies.gateway_report() end)
+    IO.puts(Enum.join(policy_gateway_lines(report), "\n"))
+  end
 
-    lines = Enum.flat_map(report.organizations, &policy_gateway_lines/1)
-    losing = Enum.count(report.organizations, &(&1.closed != []))
-    paths = report.organizations |> Enum.map(&length(&1.closed)) |> Enum.sum()
-    sources = Enum.count(report.organizations, &(&1.sources != []))
-    faults = report.organizations |> Enum.map(&length(&1.opened)) |> Enum.sum()
+  @doc false
+  # The report as lines, for `policy_gateway_report/0` and for the test that a
+  # fault is printed: the rule only takes away, so no stored policy makes one.
+  @spec policy_gateway_lines(map()) :: [String.t()]
+  def policy_gateway_lines(%{read: read, organizations: organizations, unread: unread}) do
+    losing = Enum.count(organizations, &(&1.closed != []))
+    paths = organizations |> Enum.map(&length(&1.closed)) |> Enum.sum()
+    sources = Enum.count(organizations, &(&1.sources != []))
+    faults = organizations |> Enum.map(&length(&1.opened)) |> Enum.sum()
 
     totals =
-      "#{report.read} policies read: #{losing} lose a path at the gateway (#{paths} paths), " <>
+      "#{read} policies read: #{losing} lose a path at the gateway (#{paths} paths), " <>
         "#{sources} name the gateway as a source" <>
+        if(unread != [], do: ", #{length(unread)} UNREAD", else: "") <>
         if(faults > 0, do: ", #{faults} FAULTS", else: "")
 
-    IO.puts(Enum.join(lines ++ [totals], "\n"))
+    Enum.flat_map(organizations, &organization_lines/1) ++
+      Enum.map(unread, &unread_line/1) ++ [totals]
   end
 
   @shown 5
 
-  defp policy_gateway_lines(%{network: network} = report) do
-    [
-      "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}, " <>
-        "policy revision #{report.revision}"
-    ] ++
+  defp organization_lines(%{network: network} = report) do
+    [heading(network, report.revision)] ++
+      waiting(report.listener) ++
       losses(report) ++
       sources(report.sources) ++
       Enum.map(report.opened, &("  FAULT: the rule would open " <> edge(&1)))
   end
 
+  defp heading(network, revision) do
+    "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}, " <>
+      "policy revision #{revision}"
+  end
+
+  defp unread_line(%{network: network, revision: revision, error: error}) do
+    "UNREAD: " <> heading(network, revision) <> ": the compiler could not take it: " <> error
+  end
+
+  defp waiting(%{declared?: true}) do
+    [
+      "  the gateway's listener here is declared and not approved: no node in this network " <>
+        "is rendered until it is, so nobody has these paths today"
+    ]
+  end
+
+  defp waiting(_listener), do: []
+
   defp losses(%{closed: [], destinations: []}), do: []
 
-  defp losses(%{closed: closed, destinations: destinations}) do
+  defp losses(%{closed: closed, destinations: destinations, listener: listener}) do
     by_entry = Enum.flat_map(destinations, & &1.at_gateway)
 
-    ["  loses at the gateway: #{length(closed)} paths"] ++
+    ["  loses at the gateway: #{length(closed)} paths" <> kept(listener)] ++
       shown(
         destinations,
         fn entry ->
@@ -400,6 +430,13 @@ defmodule Sixnet.Release do
         "    "
       )
   end
+
+  # The listener's own port is not a policy's to open or close. A range that
+  # is lost with it inside is printed whole, and this says what stays.
+  defp kept(%{port: port}),
+    do: " (port #{port} there stays open: it is the gateway's own listener)"
+
+  defp kept(nil), do: ""
 
   defp sources([]), do: []
 

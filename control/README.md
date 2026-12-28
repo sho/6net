@@ -211,12 +211,12 @@ serves:
 
 It reads the stored policies and writes nothing: no row, no job, no render,
 and it starts no listener, so it is safe beside the serving release and safe
-to run again. It compiles each open organization's stored policy twice against
-the organization as it stands, as the releases before did and as this one
-does, and prints for each organization with anything to say:
+to run again. It compiles each open organization's stored policy twice, as the
+releases before did and as this one does, against the organization as it is
+rendered, and prints for each organization with anything to say:
 
     network 0195…e1 (acme), tenant 0195…07, policy revision 4
-      loses at the gateway: 2 paths
+      loses at the gateway: 2 paths (port 443 there stays open: it is the gateway's own listener)
         $.acls[0].dst[1] "fd06:6e7:0:2::1", which names nothing else
           fd06:6e7:0:2::2/128 -> fd06:6e7:0:2::1/128 tcp 9999
           fd06:6e7:0:2::3/128 -> fd06:6e7:0:2::1/128 tcp 9999
@@ -227,8 +227,9 @@ does, and prints for each organization with anything to say:
 At most five entries and five paths are shown under each heading, with how
 many more there are. An entry is where in the policy the gateway is named,
 then what it names beside the gateway, then the paths it opened at the
-gateway. A path "by no entry that names the gateway" is `*` reaching a gateway
-whose listener is declared and not yet approved.
+gateway. A path is printed as the policy wrote it: one that reads
+`any protocol 0-65535` is lost but for the listener's own port, which the
+heading names and no policy opens or closes.
 
 What to do with the answer:
 
@@ -241,12 +242,26 @@ What to do with the answer:
   does, go on: the entry stays in their policy, opens nothing, and their next
   save answers the warning `gateway_destination` where the entry names the
   gateway alone.
+- **`the gateway's listener here is declared and not approved`** under an
+  organization's heading: no node of that network is rendered until the
+  listener is approved, so its devices do not reach the gateway today by any
+  path, and the paths listed are what its first render would have opened
+  under the release before. Nobody loses them. Tell the tenant only if the
+  entry was meant to do something.
 - **`names the gateway as a source`** is listed for the record and changes
   nothing: a rule from the gateway to a tenant's own device is the tenant's to
   write, and is compiled as it was.
+- **A line beginning `UNREAD`**, and `UNREAD` in the last line, is a stored
+  policy this release's compiler could not take, with what it raised. The
+  report says nothing of that organization and everything of the others. Read
+  that organization's policy by hand for a destination that names its gateway
+  before the deploy, and report the line: a policy the compiler cannot take
+  will not render under this release either.
 - **A line beginning `FAULT`**, or `FAULTS` in the last line, is a path this
   release would open that the one before did not. The rule only takes away, so
-  that is a defect: do not deploy, and report the line.
+  that is a defect: do not deploy, and report the line. So is a path printed
+  with `by no entry that names the gateway`: every path the rule takes is an
+  entry's.
 
 **2. Deploy.** There is no migration. From its first answer this release's
 `GET /check` and every render follow the rule. The release before runs beside

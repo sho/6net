@@ -388,6 +388,44 @@ defmodule Sixnet.Overlay.PolicyTest do
       assert from_gateway.(:declared) == []
     end
 
+    # An export leaves the gateway out as a rule does, from the moment its
+    # listener is declared.
+    test "an export that names it exports nothing of it, while its listener is declared or " <>
+           "approved",
+         ctx do
+      [gateway, laptop, server] = Enum.map(ctx.grants, & &1.node_id)
+      org = hd(ctx.grants).organization
+
+      {:ok, decoded} =
+        HuJSON.parse("""
+        {
+          "tagOwners": { "tag:edge": ["*"] },
+          "exports": [
+            { "to": "consumer", "ip": ["tcp:8"],
+              "dst": ["gateway", "tag:edge", "fd06:6e7:0:1::1", "fd06:6e7:0:1::/80"] }
+          ]
+        }
+        """)
+
+      {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
+
+      exported = fn status ->
+        parsed
+        |> Compiler.compile_exports("consumer", %{
+          grants: ctx.grants,
+          services: [ctx.listener.(status)]
+        })
+        |> Map.keys()
+        |> Enum.sort()
+      end
+
+      others = Enum.sort([laptop, server])
+
+      assert exported.(:declared) == others
+      assert exported.(:approved) == others
+      assert exported.(:removed) == Enum.sort([gateway | others])
+    end
+
     test "once its listener is removed the node is a node like any other", ctx do
       assert given(ctx.compiled.(:removed, %{}), @gateway) == [1, 2, 3, 4, 5, 6, 7, 8]
       assert ctx.named.(:removed) == []
