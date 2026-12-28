@@ -444,6 +444,34 @@ defmodule Sixnet.Overlay.PolicyTest do
       end
     end
 
+    # To those releases a node whose listener was only declared was no
+    # gateway, and `*` reached it as it reached any node. The report does not
+    # ask for that, since it compiles a network as it is rendered, but the
+    # option is what they did and not what the report asks.
+    test "`:gateway_as_named` has `*` reach a node whose gateway listener is only declared",
+         ctx do
+      org = hd(ctx.grants).organization
+
+      {:ok, decoded} =
+        HuJSON.parse(~s({ "acls": [ { "action": "accept", "proto": "tcp",
+                           "src": ["laptop"], "dst": ["*:9"] } ] }))
+
+      {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
+
+      at_gateway = fn status, opts ->
+        parsed
+        |> Compiler.compile(
+          Map.merge(%{grants: ctx.grants, services: [ctx.listener.(status)]}, opts)
+        )
+        |> given(@gateway)
+      end
+
+      assert at_gateway.(:declared, %{gateway_as_named: true}) == [9]
+      assert at_gateway.(:approved, %{gateway_as_named: true}) == []
+      assert at_gateway.(:declared, %{}) == []
+      assert at_gateway.(:approved, %{}) == []
+    end
+
     test "`naming_the_gateway/2` lists each entry that names it, with what a destination loses",
          %{named: named} do
       for status <- [:declared, :approved] do
