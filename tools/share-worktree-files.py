@@ -17,25 +17,31 @@ renaming a clone over it. A process that has the old file open for writing,
 or that saves the file in the instant before the rename, loses what it
 wrote, and nothing here can see that happen. T3 Code runs it as the project
 script "Worktree setup" with `async` off, which holds the session back until
-it has finished, so a new worktree is the script's alone. Run by hand, it is
-for worktrees no session is using:
+it has finished, so a new worktree is the script's alone. Run by hand, name
+only worktrees that no session is using:
 
-    tools/share-worktree-files.py ~/.t3/worktrees/6net/t3-*
+    tools/share-worktree-files.py ~/.t3/worktrees/6net/t3-0123abcd-0123456789abcdef
 
 The reference checkouts are the main checkout, then the three newest other
-worktrees in the same directory, then the worktrees named earlier in the same
-run. The neighbours matter because the main checkout's nested repositories
-are often on other commits than a new worktree's.
+worktrees in the same directory, then the ten worktrees named before it in
+the same run. The neighbours matter because the main checkout's nested
+repositories are often on other commits than a new worktree's. Nothing is
+written to a reference, and one may be in use.
 
 What is left alone: a file that matches no reference; anything that is not a
-regular file; a file with more than one link; a file, or a reference, with
-file flags, an access control list, or an extended attribute other than
-macOS's own com.apple.provenance; everything under .git, _build, deps,
+regular file; a file with more than one link; a file this account does not
+own; a file, or a clone of a reference, with file flags, an access control
+list, an extended attribute other than macOS's own com.apple.provenance, or
+another data-protection class; everything under .git, _build, deps,
 node_modules and target. A replaced file takes the reference's creation time
-and its com.apple.provenance value. Clones are staged in a private directory
-outside the checkout and compared there before they are moved in. Running it
-again only touches files that are not shared yet. It does nothing on a
-system other than macOS.
+and its com.apple.provenance value. A directory keeps its modification time.
+
+Clones are staged in a private directory outside the checkout, and bytes,
+owner, flags, attributes and access list are all read from the staged clone
+before it is moved in. Afterwards git's index is refreshed in the worktree
+and its nested repositories, so that git does not read every replaced file
+again on each `git status`. Running the script again only touches files that
+are not shared yet. It does nothing on a system other than macOS.
 
 Checks: tools/share-worktree-files-test.sh
 
@@ -60,6 +66,7 @@ SKIP_NAMES = {".git", "_build", "deps", "node_modules", "target"}
 ALLOWED_XATTRS = {b"com.apple.provenance"}
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 F_LOG2PHYS = 49  # <sys/fcntl.h>
+F_GETPROTECTIONCLASS = 63
 ACL_TYPE_EXTENDED = 0x100  # <sys/acl.h>
 CHUNK = 1 << 20
 
@@ -80,9 +87,24 @@ def load_libc():
 
 
 def device_offset(fd):
-    """Where the file's first block is on the device. Clones have it in common."""
+    """Where the file's first block is on the device, or -1 for a hole. Clones have it in common."""
     # struct log2phys { uint32_t flags; off_t contigbytes; off_t devoffset; }, packed
     return struct.unpack("=Iqq", fcntl.fcntl(fd, F_LOG2PHYS, bytes(20)))[2]
+
+
+def protection_class(fd):
+    try:
+        return fcntl.fcntl(fd, F_GETPROTECTIONCLASS)
+    except OSError:
+        return None
+
+
+def say(message, stream=None):
+    """Print, and carry on if nobody is listening any more."""
+    try:
+        print(message, file=stream or sys.stdout, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def has_other_metadata(fd, info):
@@ -176,6 +198,7 @@ class Sharer:
         self.stopped = stopped  # the signals that asked the run to end
         self.counts = collections.Counter()
         self.saved = 0
+        self.unusable = 0  # clones that could not be made, or not made to match the file
 
     def close(self):
         """Remove what is still staged, and the directory if it is still the one made."""
@@ -188,28 +211,64 @@ class Sharer:
             if os.path.samestat(os.fstat(self.staging_fd), os.lstat(self.staging)):
                 os.rmdir(self.staging)
         except OSError:
-            print("share-worktree-files: could not remove %s" % self.staging, file=sys.stderr)
+            say("share-worktree-files: could not remove %s" % self.staging, sys.stderr)
         finally:
             os.close(self.staging_fd)
 
     def worktree(self, worktree, references):
         """Share what can be shared in one worktree. Returns (files, bytes) shared."""
         count = size = 0
-        for directory, subdirs, names, dir_fd in os.fwalk(worktree):
-            subdirs[:] = [d for d in subdirs if d.casefold() not in SKIP_NAMES]
-            rel_dir = os.path.relpath(directory, worktree)
-            for name in names:
+        repositories = []
+        try:
+            for directory, subdirs, names, dir_fd in os.fwalk(worktree):
+                if any(n.casefold() == ".git" for n in subdirs + names):
+                    repositories.append(directory)
+                subdirs[:] = [d for d in subdirs if d.casefold() not in SKIP_NAMES]
+                rel_dir = os.path.relpath(directory, worktree)
+                times = os.fstat(dir_fd)
+                replaced = False
+                for name in names:
+                    if self.stopped:
+                        break
+                    if name.casefold() in SKIP_NAMES:
+                        continue
+                    rel = os.path.normpath(os.path.join(rel_dir, name))
+                    result, file_size = self.file(dir_fd, name, rel, references)
+                    self.counts[result] += 1
+                    if result == "shared":
+                        replaced = True
+                        count += 1
+                        size += file_size
+                        self.saved += file_size
+                if replaced:
+                    # A rename into a directory moves its modification time. Put it back.
+                    try:
+                        os.utime(dir_fd, ns=(times.st_atime_ns, times.st_mtime_ns))
+                    except OSError:
+                        pass
                 if self.stopped:
-                    return count, size
-                if name.casefold() in SKIP_NAMES:
-                    continue
-                result, file_size = self.file(dir_fd, name, os.path.normpath(os.path.join(rel_dir, name)), references)
-                self.counts[result] += 1
-                if result == "shared":
-                    count += 1
-                    size += file_size
-        self.saved += size
+                    break
+        finally:
+            if count:
+                self.refresh_index(repositories)
         return count, size
+
+    @staticmethod
+    def refresh_index(repositories):
+        """Tell git the replaced files are the ones it knew.
+
+        A replaced file has a new inode and change time. Until the index is
+        refreshed, a `git status` that may not write the index reads every such
+        file again each time, and `git diff-files --quiet` says there are changes.
+        """
+        for directory in repositories:
+            try:
+                subprocess.run(
+                    ["git", "-C", directory, "update-index", "-q", "--refresh"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
 
     def file(self, dir_fd, name, rel, references):
         fd, before = open_regular(name, dir_fd=dir_fd)
@@ -249,29 +308,37 @@ class Sharer:
         staged_name = None
         clone = None
         try:
-            if (
-                there.st_size != before.st_size or there.st_dev != before.st_dev
-                or (there.st_uid, there.st_gid) != (before.st_uid, before.st_gid)
-                or has_other_metadata(source, there)
-            ):
+            if there.st_size != before.st_size or there.st_dev != before.st_dev or has_other_metadata(source, there):
                 return "differs"
-            if device_offset(source) == offset:
+            if offset >= 0 and device_offset(source) == offset:
                 return "already"
             self.staged += 1
             candidate = "%d" % self.staged
             if libc.fclonefileat(source, self.staging_fd, candidate.encode(), 0) != 0:
+                self.unusable += 1
                 return "differs"
             staged_name = candidate
             clone = os.open(staged_name, OPEN_FLAGS, dir_fd=self.staging_fd)
             # Everything is checked on the clone, which nothing else can reach.
             # `original` may have changed since it was looked at above.
             cloned = os.fstat(clone)
+            if not stat.S_ISREG(cloned.st_mode) or cloned.st_size != before.st_size:
+                return "differs"
+            if not same_bytes(clone, fd, before.st_size):
+                return "differs"
+            if cloned.st_gid != before.st_gid:
+                # A new file takes its directory's group, and the staging directory's may differ.
+                try:
+                    os.fchown(clone, -1, before.st_gid)
+                except OSError:
+                    pass
+                cloned = os.fstat(clone)
             if (
-                not stat.S_ISREG(cloned.st_mode) or cloned.st_size != before.st_size
-                or (cloned.st_uid, cloned.st_gid) != (before.st_uid, before.st_gid)
+                (cloned.st_uid, cloned.st_gid) != (before.st_uid, before.st_gid)
                 or has_other_metadata(clone, cloned)
-                or not same_bytes(clone, fd, before.st_size)
+                or protection_class(clone) != protection_class(fd)
             ):
+                self.unusable += 1
                 return "differs"
             os.fchmod(clone, stat.S_IMODE(before.st_mode))
             os.utime(clone, ns=(before.st_atime_ns, before.st_mtime_ns))
@@ -317,11 +384,14 @@ def staging_directory(worktrees, main_dir):
         (os.path.dirname(worktrees[0]), ".share-worktree-files-"),
     ]
     for parent, prefix in places:
-        if os.stat(parent).st_dev != device:
-            continue
-        if any(inside(parent, checkout) for checkout in worktrees + [main_dir]):
-            continue
-        return tempfile.mkdtemp(prefix=prefix, dir=parent)
+        try:
+            if os.stat(parent).st_dev != device:
+                continue
+            if any(inside(parent, checkout) for checkout in worktrees + [main_dir]):
+                continue
+            return tempfile.mkdtemp(prefix=prefix, dir=parent)
+        except OSError:
+            continue  # no room, or no leave to write there
     return None
 
 
@@ -350,7 +420,7 @@ def main(argv):
     if missing:
         usage("not a directory: %s" % ", ".join(missing))
     if sys.platform != "darwin":
-        print("share-worktree-files: nothing to do on %s" % sys.platform)
+        say("share-worktree-files: nothing to do on %s" % sys.platform)
         return
     load_libc()
 
@@ -379,12 +449,12 @@ def main(argv):
         # Finish the file in hand, then leave: nothing is half replaced.
         stopped.append(signum)
 
-    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
         signal.signal(signum, stop)
 
     staging = staging_directory(worktrees, main_dir)
     if staging is None:
-        print("share-worktree-files: no place on the worktree's volume to stage clones outside the checkouts", file=sys.stderr)
+        say("share-worktree-files: no place on the worktree's volume to stage clones outside the checkouts", sys.stderr)
         sys.exit(1)
     sharer = Sharer(staging, stopped)
     failed = False
@@ -393,21 +463,24 @@ def main(argv):
             if stopped:
                 break
             references = [main_dir]
-            for other in neighbours(worktree, main_dir) + worktrees[:index]:
+            # Ten of the worktrees named before it, the nearest first: without a
+            # limit, a file that matches nothing is compared with every one.
+            earlier = worktrees[max(0, index - 10):index][::-1]
+            for other in neighbours(worktree, main_dir) + earlier:
                 if not any(same_checkout(other, r) for r in references):
                     references.append(other)
             try:
                 count, size = sharer.worktree(worktree, references)
             except OSError as error:
-                print("share-worktree-files: stopped part-way through %s: %s" % (worktree, error), file=sys.stderr)
+                say("share-worktree-files: stopped part-way through %s: %s" % (worktree, error), sys.stderr)
                 failed = True
                 continue
             if count and len(worktrees) > 1:
-                print("%s: shared %d files, %.0f MB" % (os.path.basename(worktree), count, size / 2**20), flush=True)
+                say("%s: shared %d files, %.0f MB" % (os.path.basename(worktree), count, size / 2**20))
     finally:
         sharer.close()
 
-    print(
+    summary = (
         "share-worktree-files: shared %d files (%.0f MB), %d already sharing blocks, "
         "%d matching no reference, %d left alone, %d changed while running"
         % (
@@ -415,6 +488,9 @@ def main(argv):
             sharer.counts["own"], sharer.counts["skipped"], sharer.counts["raced"],
         )
     )
+    if sharer.unusable:
+        summary += "; %d clones could not be made or made to match" % sharer.unusable
+    say(summary)
     if stopped:
         sys.exit(128 + stopped[0])
     if failed:
