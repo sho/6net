@@ -29,6 +29,12 @@ type Service struct {
 	// process stands in for /proc: the command line of the service's daemon
 	// (supervise.Options.Process).
 	process func(pid int) ([]string, error)
+	// seen stands in for /proc/<pid>/root: the state directory as the
+	// service's daemon finds it (supervise.Options.Seen).
+	seen func(pid int, dir string) (os.FileInfo, error)
+	// cleanup stands in for Cleanup, which is this machine's resolver and
+	// no test's to restore.
+	cleanup func() error
 }
 
 func (s Service) Installed() bool {
@@ -37,7 +43,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.
@@ -179,6 +185,7 @@ func Unfinished(err error) error {
 	for _, untrue := range []string{" Nothing was removed from this machine.", " Nothing was removed."} {
 		why = strings.ReplaceAll(why, untrue, "")
 	}
+	why = strings.ReplaceAll(why, "Nothing was withdrawn, and nothing was removed", "Nothing was withdrawn")
 	return unfinishedError{cause: err, text: why + "\n" +
 		"The installed service had been stopped and removed by then. This machine's identity was kept, and it is still on 6net, with no service running it.\n" +
 		"Run leave again to finish: it withdraws the machine and deletes its key. `sudo 6net install` starts the service again instead."}
@@ -239,6 +246,13 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 	// by its name all the same.
 	p := s.Product.Resolve()
 	ours, err := s.supervises(goos, root)
+	if errors.Is(err, supervise.ErrNotBooted) {
+		// A machine systemd did not start: the unit is a file and no
+		// service, nothing runs under it and nobody can be asked about it.
+		// Removing it stops nothing, so the file's own word for which
+		// directory it names is enough to remove it by.
+		ours, err = supervise.UnitFileNamesStateDir(s.unit(goos, root))
+	}
 	if err != nil {
 		return err
 	}
@@ -246,10 +260,15 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 		return errors.New("installed service uses a different state directory, specify its --state-dir")
 	}
 	iface := supervise.UnitIsInterface(goos, root, p.Label)
-	if err := supervise.Uninstall(ctx, supervise.Options{Product: p, GOOS: goos, Root: root, Out: s.Output}, runner); err != nil {
+	removing := s.unit(goos, root)
+	removing.Out = s.Output
+	if err := supervise.Uninstall(ctx, removing, runner); err != nil {
 		return err
 	}
 	if iface {
+		if s.cleanup != nil {
+			return s.cleanup()
+		}
 		return s.Cleanup()
 	}
 	return nil

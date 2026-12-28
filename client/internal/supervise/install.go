@@ -54,7 +54,12 @@ type Exec struct {
 }
 
 func (e Exec) Run(ctx context.Context, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, tool(name), args...)
+	path, err := findTool(name)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = toolEnv()
 	cmd.Stdout, cmd.Stderr = e.Stderr, e.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s: %w", strings.Join(append([]string{name}, args...), " "), err)
@@ -73,7 +78,13 @@ type outputRunner interface {
 // to Stderr: this is a question Install asks the supervisor, not something
 // the person running install asked to see.
 func (e Exec) Output(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, tool(name), args...).CombinedOutput()
+	path, err := findTool(name)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = toolEnv()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("%s: %w", strings.Join(append([]string{name}, args...), " "), err)
 	}
@@ -164,6 +175,13 @@ type Options struct {
 	// words. Empty means reading /proc/<pid>/cmdline. It is asked only for
 	// the daemon of a service that is running, on Linux.
 	Process func(pid int) ([]string, error)
+	// Booted answers whether systemd started this machine. Empty means
+	// looking for /run/systemd/system under Root (sd_booted(3)).
+	Booted func() bool
+	// Seen answers the state directory as a running process finds it by
+	// that name: the directory's own details, or the error of looking. Nil
+	// is /proc/<pid>/root.
+	Seen func(pid int, dir string) (os.FileInfo, error)
 	// Found answers where the system finds a place: the path with its
 	// symbolic links followed. Empty means following them on this machine,
 	// which is the only thing a real install ever wants; naming it is how a
@@ -655,6 +673,13 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if err != nil {
 		return err
 	}
+	// Before anything is written: a unit on a machine systemd did not start
+	// is a file nothing will ever run, and one every later command then has
+	// to be told about.
+	if opts.GOOS == "linux" && !opts.booted() {
+		name := opts.Product.Resolve().Name
+		return fmt.Errorf("%w, so no service can be installed. Nothing was written. Run `%s serve --state-dir %s` under whatever starts programs on this machine, restarting it on any exit", ErrNotBooted, name, opts.StateDir)
+	}
 	unit, err := opts.unit()
 	if err != nil {
 		return err
@@ -842,6 +867,10 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
+	if opts.GOOS == "linux" {
+		return uninstallSystemd(ctx, opts, p, runner)
+	}
+
 	var refused []error
 	for _, argv := range p.deactivate {
 		if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
@@ -882,6 +911,121 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 		return err
 	}
 
+	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
+	if len(refused) > 0 {
+		return &StopError{Failures: refused}
+	}
+	return nil
+}
+
+// uninstallSystemd is Uninstall on Linux.
+//
+// With a unit file, systemd is asked to disable and stop the service, the
+// file is removed, and systemd is told to read its units again and to drop
+// the record of a failure, which it otherwise keeps for a unit that is gone
+// (`systemctl --failed` goes on listing it as not-found).
+//
+// With no unit file nothing is stopped. `disable --now` stops a service by
+// its name whether or not this program can say what it runs, and with the
+// file gone nothing can: on systemd 239 and 257 it stops a daemon whose unit
+// was moved away, whatever directory that daemon runs on. So there is no
+// service of this program's here, which is said, and is no failure. What is
+// still cleared is what an install left that has no file to go with it: the
+// link that enabled the service (systemd 252 will not remove it for a unit
+// with no file, so it is removed here when it leads where `install` put the
+// unit), systemd's memory of the unit, and its record of a failure.
+//
+// On a machine systemd did not start there is nobody to ask and nothing
+// running under it: the unit is a file, and is removed as one.
+func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runner) error {
+	name := strings.TrimSuffix(filepath.Base(p.unitPath), ".service")
+	_, err := os.Lstat(p.unitPath)
+	installed := err == nil
+	booted := opts.booted()
+
+	var refused []error
+	if installed && booted {
+		for _, argv := range p.deactivate {
+			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+				// Said and carried on from: the unit is removed all the
+				// same, and what it means is the caller's to judge
+				// (StopError).
+				fmt.Fprintf(opts.Out, "note: %v\n", err)
+				refused = append(refused, err)
+				continue
+			}
+			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+		}
+	}
+
+	if err := os.Remove(p.unitPath); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("supervise: removing %s: %w", p.unitPath, err)
+		}
+		fmt.Fprintf(opts.Out, "no unit at %s\n", p.unitPath)
+	} else {
+		fmt.Fprintf(opts.Out, "removed %s\n", p.unitPath)
+	}
+
+	// The link `systemctl enable` made, when it is still there with no unit
+	// for it to lead to.
+	link := filepath.Join(filepath.Dir(p.unitPath), "multi-user.target.wants", filepath.Base(p.unitPath))
+	if target, err := os.Readlink(link); err == nil {
+		if booted && !installed {
+			argv := []string{"systemctl", "disable", name}
+			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+				fmt.Fprintf(opts.Out, "note: %v\n", err)
+			} else {
+				fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+			}
+		}
+		// Where `install` put the unit, as the system names it: the link is
+		// written without the root a test or an image is prepared under.
+		if _, err := os.Lstat(link); err == nil && target == strings.TrimPrefix(p.unitPath, strings.TrimSuffix(opts.Root, "/")) {
+			if err := os.Remove(link); err != nil {
+				fmt.Fprintf(opts.Out, "note: removing %s: %v\n", link, err)
+			} else {
+				fmt.Fprintf(opts.Out, "removed %s\n", link)
+			}
+		}
+	}
+
+	if booted {
+		// Whether the file was removed just now or by a run that stopped
+		// there: until systemd has read its units again it answers for a
+		// unit that is gone. A reload that fails is said and passed over.
+		// What systemd still holds is then this program's own leftover,
+		// which the next command knows for what it is (NoUnitElsewhere).
+		for _, argv := range p.forget {
+			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+				fmt.Fprintf(opts.Out, "note: %v\n", err)
+				continue
+			}
+			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+		}
+		// And a service that had failed is listed as failed until it is told
+		// otherwise, unit or no unit. Only one that is: systemd 239 and 257
+		// answer the question for a unit they do not hold with an error.
+		if active, _, err := opts.running(filepath.Base(p.unitPath)); err == nil && active == "failed" {
+			argv := []string{"systemctl", "reset-failed", name}
+			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+				fmt.Fprintf(opts.Out, "note: %v\n", err)
+			} else {
+				fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+			}
+		}
+	}
+
+	if err := os.Remove(filepath.Join(opts.StateDir, "discovery.json")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	switch {
+	case !booted:
+		fmt.Fprintln(opts.Out, "systemd is not running here, so there was no service to stop")
+	case !installed:
+		fmt.Fprintln(opts.Out, "no service is installed, so nothing was stopped")
+	}
 	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
 	if len(refused) > 0 {
 		return &StopError{Failures: refused}

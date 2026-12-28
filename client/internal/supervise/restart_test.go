@@ -232,7 +232,7 @@ func TestToolIsAnAbsolutePathInASystemDirectory(t *testing.T) {
 			t.Errorf("tool(%q) = %q", name, path)
 		}
 		switch filepath.Dir(path) {
-		case "/usr/bin", "/bin", "/usr/sbin", "/sbin":
+		case "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin":
 		default:
 			t.Errorf("tool(%q) = %q, outside the system's directories", name, path)
 		}

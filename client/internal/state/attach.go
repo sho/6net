@@ -337,7 +337,7 @@ func (s *Store) DiscardStaleAttach() error {
 }
 
 func (s *Store) discardTaken() error {
-	if err := os.Remove(filepath.Join(s.Dir, attachTakenFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(attachTakenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", attachTakenFile, err)
 	}
 	return nil
@@ -349,7 +349,7 @@ func (s *Store) discardTaken() error {
 // this directory holds.
 func (s *Store) PurgeAttach() error {
 	for _, name := range []string{attachFile, attachOutcomeFile} {
-		if err := os.Remove(filepath.Join(s.Dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing %s: %w", name, err)
 		}
 	}

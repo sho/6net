@@ -119,6 +119,8 @@ func options(t *testing.T, goos string) Options {
 	t.Helper()
 	dir := t.TempDir()
 	return Options{
+		// A machine systemd started: `install` writes a unit on no other.
+		Booted:         func() bool { return true },
 		GOOS:           goos,
 		Root:           filepath.Join(dir, "root"),
 		BinaryPath:     "/usr/local/bin/6net",
@@ -1460,10 +1462,16 @@ func TestUninstallOnLinuxHasSystemdForgetTheUnit(t *testing.T) {
 			t.Fatal(err)
 		}
 		runner := &fakeRunner{}
+		var out strings.Builder
+		opts.Out = &out
 		if err := Uninstall(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Uninstall: %v", err)
 		}
-		runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
+		// Nothing is stopped by its name when no file says what it runs.
+		runner.wants(t, "systemctl daemon-reload")
+		if !strings.Contains(out.String(), "no service is installed, so nothing was stopped") {
+			t.Errorf("an uninstall with no unit does not say so:\n%s", out.String())
+		}
 	})
 
 	t.Run("when the stop was refused", func(t *testing.T) {

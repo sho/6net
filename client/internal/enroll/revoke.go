@@ -7,8 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -33,11 +31,13 @@ func withdrawalOf(store *state.Store) (*withdrawal, error) {
 	node, err := store.LoadNode()
 	if state.IsNotEnrolled(err) {
 		for _, name := range []string{"node.json", state.TSNetDir} {
-			_, statErr := os.Lstat(filepath.Join(store.Dir, name))
-			if statErr == nil {
+			// Asked of the store, which for a leave is the directory that
+			// was opened and not whatever its name leads to by now.
+			has, statErr := store.Has(name)
+			if has {
 				return nil, errors.New("This machine's saved connection details are missing. Nothing was removed. Restore its original connection details, then run leave again. If they cannot be restored, ask an admin to remove this machine in control.")
 			}
-			if !errors.Is(statErr, os.ErrNotExist) {
+			if statErr != nil {
 				return nil, errors.New("Couldn't inspect this machine's saved connection details. Nothing was removed. Check file permissions and run leave again.")
 			}
 		}

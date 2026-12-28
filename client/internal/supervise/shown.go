@@ -196,7 +196,22 @@ func (o Options) show(unit string) (string, error) {
 	if o.Show != nil {
 		return o.Show(unit, shownProperties)
 	}
+	if err := o.onThisMachine(); err != nil {
+		return "", err
+	}
 	return systemctlShow(unit, shownProperties)
+}
+
+// onThisMachine is an error for a root that is not the machine's own. The
+// systemd that can be asked is the one that runs this machine, and what it
+// says is about the units under /: of a tree somewhere else (an image being
+// made, a test) it knows nothing, and is not asked.
+func (o Options) onThisMachine() error {
+	// No root named is the machine's own, as it is everywhere else.
+	if o.Root != "" && filepath.Clean(o.Root) != "/" {
+		return fmt.Errorf("the units are under %s and not under /, and the systemd that can be asked runs this machine", o.Root)
+	}
+	return nil
 }
 
 // systemctlShow is what `systemctl show <unit> -p <properties>` prints. It
@@ -210,7 +225,12 @@ func (o Options) show(unit string) (string, error) {
 func systemctlShow(unit string, properties []string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tool("systemctl"), "show", "--no-pager", "-p", strings.Join(properties, ","), "--", unit)
+	path, err := findTool("systemctl")
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, path, "show", "--no-pager", "-p", strings.Join(properties, ","), "--", unit)
+	cmd.Env = toolEnv()
 	// A systemctl that outlives its deadline is not waited on for its pipes.
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
@@ -233,6 +253,9 @@ func (o Options) property(unit, name string) (string, error) {
 	if o.Property != nil {
 		return o.Property(unit, name)
 	}
+	if err := o.onThisMachine(); err != nil {
+		return "", err
+	}
 	return busctlProperty(unit, name)
 }
 
@@ -242,7 +265,12 @@ func (o Options) property(unit, name string) (string, error) {
 func busctlProperty(unit, name string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tool("busctl"), "--system", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Service", name)
+	path, err := findTool("busctl")
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, path, "--system", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Service", name)
+	cmd.Env = toolEnv()
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
@@ -563,7 +591,10 @@ func NoUnitElsewhere(opts Options) error {
 		return fmt.Errorf("no unit named %s is installed, and whether systemd has one loaded from somewhere else cannot be told: its answer has no one LoadState and FragmentPath", unit)
 	}
 	if state[0] == "not-found" && fragment[0] == "" {
-		return nil
+		// No unit, and systemd has none loaded. It may run one all the same:
+		// a unit whose file was taken away and whose units were then read
+		// again is not-found from that moment, and its daemon runs on.
+		return o.stillRuns(unit, "a unit whose file is gone")
 	}
 	if fragment[0] == "" {
 		return elsewhere("no file: systemd has it loaded (" + state[0] + ")")
@@ -585,14 +616,23 @@ func (o Options) leftover(unit, unitPath string) error {
 		// it was not.
 		return fmt.Errorf("the unit %s appeared while it was being asked about. Run this again", unitPath)
 	}
+	return o.stillRuns(unit, "a unit it loaded from "+unitPath+", which has been removed")
+}
+
+// stillRuns is nil when a service that has no unit file has no process
+// either, and nothing on its way to starting one. One that runs, from, is
+// an error that says how to stop it: nothing says which state directory it
+// runs on, and `systemctl disable --now` would stop it by its name whatever
+// that is.
+func (o Options) stillRuns(unit, from string) error {
 	active, pid, err := o.running(unit)
 	if err != nil {
-		return fmt.Errorf("systemd still has the unit %s loaded from %s, which has been removed, and could not be asked whether it is running: %w", unit, unitPath, err)
+		return fmt.Errorf("no unit file for %s is installed (systemd may know the service from %s), and systemd could not be asked whether it still runs a service by that name: %w", unit, from, err)
 	}
 	if pid == 0 && (active == "inactive" || active == "failed") {
 		return nil
 	}
-	return fmt.Errorf("systemd still runs the service %s (it is %s) from a unit it loaded from %s, which has been removed, so the state directory that service runs on cannot be read. Stop it with `systemctl stop %s`, as root, and run this again", unit, active, unitPath, unit)
+	return fmt.Errorf("systemd still runs the service %s (it is %s) from %s, so the state directory that service runs on cannot be read. Stop it with `systemctl stop %s`, as root, and run this again", unit, active, from, unit)
 }
 
 // booted reports whether systemd started this machine and can be asked
@@ -600,6 +640,9 @@ func (o Options) leftover(unit, unitPath string) error {
 // (sd_booted(3)). It is not in a container that has another program as its
 // first, in a chroot, or in a rescue shell.
 func (o Options) booted() bool {
+	if o.Booted != nil {
+		return o.Booted()
+	}
 	_, err := os.Stat(filepath.Join(o.Root, "/run/systemd/system"))
 	return err == nil
 }
@@ -614,7 +657,7 @@ func (o Options) running(unit string) (active string, pid int, err error) {
 	var answer string
 	if o.Show != nil {
 		answer, err = o.Show(unit, runningProperties)
-	} else {
+	} else if err = o.onThisMachine(); err == nil {
 		answer, err = systemctlShow(unit, runningProperties)
 	}
 	if err != nil {
@@ -646,8 +689,18 @@ func (o Options) process(pid int) ([]string, error) {
 	if o.Process != nil {
 		return o.Process(pid)
 	}
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	return commandLine(pid, os.ReadFile, o.root(), othersHidden)
+}
+
+// commandLine reads a process's command line from /proc by way of read, and
+// says of one that could not be read whether it is this account that may
+// not (errProcessHidden).
+func commandLine(pid int, read func(string) ([]byte, error), root bool, othersHidden func() bool) ([]string, error) {
+	raw, err := read(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil {
+		if hiddenFrom(err, root, othersHidden) {
+			return nil, fmt.Errorf("%w: %w", errProcessHidden, err)
+		}
 		return nil, err
 	}
 	if len(raw) == 0 {
@@ -689,17 +742,124 @@ func (o Options) startedAsLoaded(unit string, want command) error {
 		}
 		return fmt.Errorf("systemd says the service is %s and names no process as its daemon, so what is running cannot be held to the unit", active)
 	}
+	name := strings.TrimSuffix(unit, ".service")
 	argv, err := o.process(pid)
+	if errors.Is(err, errProcessHidden) {
+		return fmt.Errorf("the service is running (process %d), and this account may not read that process on this machine, so the daemon cannot be held to the unit: /proc is mounted so that an account sees only its own processes (hidepid). Stop the service first (`systemctl stop %s`, as root) and run this again, or run this as root where the state directory is root's (%w)", pid, name, err)
+	}
 	if err != nil {
 		return fmt.Errorf("the service is running (process %d), and the command it was started with cannot be read, so it cannot be held to the unit: %w", pid, err)
 	}
-	if slices.Equal(argv, want.argv()) {
-		return nil
-	}
-	name := strings.TrimSuffix(unit, ".service")
 	restart := fmt.Sprintf("Restart the service (`systemctl restart %s`, as root) so that it runs what its unit says, or stop it (`systemctl stop %s`), and run this again", name, name)
+	if slices.Equal(argv, want.argv()) {
+		return o.seesAsNamed(pid, want.dir, restart)
+	}
 	if dir, err := stateDirOf(argv); err == nil && dir != want.dir {
 		return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) was started on %s: the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", want.dir, pid, dir, restart)
 	}
 	return fmt.Errorf("the unit starts the daemon on %s, and the daemon that is running (process %d) was started with another command (%s): the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", want.dir, pid, strings.Join(argv, " "), restart)
+}
+
+// errProcessHidden is a process this account may not look at: one of another
+// account's, on a machine whose /proc shows an account only its own
+// (hidepid).
+var errProcessHidden = errors.New("the process is hidden from this account")
+
+// hiddenFrom reports whether err, from reading another account's process, is
+// this account not being let to: a refusal by name (hidepid=1 shows the
+// process and refuses what is in it), or no such process on a machine that
+// shows an account none but its own (hidepid=2, where the answer is "no such
+// file"). Root is refused nothing, so for root it is the process that is
+// gone.
+func hiddenFrom(err error, root bool, othersHidden func() bool) bool {
+	return !root && (errors.Is(err, fs.ErrPermission) || othersHidden())
+}
+
+// othersHidden reports whether this account sees no process but its own in
+// /proc, which is so when the first process, which is always there and is
+// never an ordinary account's, is not.
+func othersHidden() bool {
+	_, err := os.Stat("/proc/1")
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// seen is the state directory as the daemon finds it by that name:
+// Options.Seen, or the directory under the root the process has
+// (/proc/<pid>/root), which is the file system as that process sees it, with
+// whatever systemd mounted for it alone.
+func (o Options) seen(pid int, dir string) (os.FileInfo, error) {
+	if o.Seen != nil {
+		return o.Seen(pid, dir)
+	}
+	root := fmt.Sprintf("/proc/%d/root", pid)
+	if _, err := os.Stat(root); err != nil {
+		return nil, &unseenError{err}
+	}
+	return os.Stat(root + dir)
+}
+
+// unseenError is a process whose root could not be looked at, as opposed to
+// a directory that is not there under it.
+type unseenError struct{ err error }
+
+func (e *unseenError) Error() string { return e.err.Error() }
+func (e *unseenError) Unwrap() error { return e.err }
+
+// seesAsNamed is nil when the state directory the unit names is, for the
+// daemon that is running, the directory that name leads to for this command.
+//
+// The command line says which name the daemon was started on, and systemd
+// may have put another directory under that name for the daemon alone: a
+// BindPaths over it, a private /tmp around it. What is loaded now says
+// nothing of that when the setting was taken out of the unit and loaded
+// while the service ran on: the unit reads as an ordinary one, the command
+// line is the unit's, and the daemon is still on the other directory. So the
+// directory is looked at from where the daemon stands, and must be the one
+// (by device and inode) this command finds by the name. One that is not is a
+// refusal for every directory, as a command line that differs is.
+//
+// Only root, or the daemon's own account, may look at a process's root, and
+// only root can stop or remove the service, which is the harm in getting
+// this wrong. So where the process cannot be looked at for want of
+// permission and this is not root, nothing is compared: what such an account
+// goes on to do is withdraw a directory of its own, which it must first take
+// (state.Exclusive), and a daemon running on that directory holds it. For
+// root, a process that cannot be looked at is not knowing, and a refusal.
+func (o Options) seesAsNamed(pid int, dir, restart string) error {
+	seen, seenErr := o.seen(pid, dir)
+	var unseen *unseenError
+	if errors.As(seenErr, &unseen) {
+		if !o.root() && errors.Is(seenErr, fs.ErrPermission) {
+			return nil
+		}
+		return fmt.Errorf("the service is running (process %d), and the state directory cannot be looked at as that process sees it, so whether it is the directory %s names here cannot be told: %w. Run this again; %s", pid, dir, seenErr, lowerFirst(restart))
+	}
+	named, namedErr := os.Stat(dir)
+	switch {
+	case seenErr != nil && !errors.Is(seenErr, fs.ErrNotExist):
+		return fmt.Errorf("the service is running (process %d), and the state directory %s cannot be looked at as that process sees it: %w", pid, dir, seenErr)
+	case namedErr != nil && !errors.Is(namedErr, fs.ErrNotExist):
+		return fmt.Errorf("the service is running (process %d), and the state directory %s cannot be looked at: %w", pid, dir, namedErr)
+	case seenErr != nil && namedErr != nil:
+		// There for neither.
+		return nil
+	case seenErr == nil && namedErr == nil && os.SameFile(seen, named):
+		return nil
+	}
+	return fmt.Errorf("the unit names the state directory %s, and for the daemon that is running (process %d) that name leads to another directory than it does here: systemd mounted something of the daemon's own there (a setting such as BindPaths or PrivateTmp) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, restart)
+}
+
+func lowerFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToLower(s[:1]) + s[1:]
+}
+
+// root reports whether this command runs as root.
+func (o Options) root() bool {
+	if o.Euid != nil {
+		return o.Euid() == 0
+	}
+	return os.Geteuid() == 0
 }

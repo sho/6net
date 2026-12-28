@@ -20,22 +20,54 @@ import (
 // found through PATH: an update runs as root, and may be started from an
 // environment root did not choose.
 
-// tool is the absolute path of a supervisor's or a package manager's command:
-// the first of the system's own directories that holds it, and the first of
-// them when none does, so that what fails names a path. A name that is a
-// path already is left as it is.
-func tool(name string) string {
+// toolDirs are the directories a supervisor's or the system's own command is
+// run from, in the order they are looked in. Each is one only root can put a
+// program in.
+//
+// The last is where NixOS has them, which has no /usr/bin to speak of:
+// /run/current-system is a link the system's activation makes, as root, in
+// /run, which is root's and which nobody else can write in, and it leads
+// into /nix/store, which is mounted read-only and written only by the Nix
+// daemon. On any other system there is no such path, and only root could
+// make one.
+var toolDirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin"}
+
+// findTool is the absolute path of a supervisor's or a package manager's
+// command: the first of the system's own directories that holds it. A name
+// that is a path already is left as it is. One that is in none of them is an
+// error that says where it was looked for: it is not looked for anywhere
+// else, PATH least of all.
+func findTool(name string) (string, error) {
 	if filepath.IsAbs(name) {
-		return name
+		return name, nil
 	}
-	dirs := []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
-	for _, dir := range dirs {
+	for _, dir := range toolDirs {
 		path := filepath.Join(dir, name)
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-			return path
+			return path, nil
 		}
 	}
-	return filepath.Join(dirs[0], name)
+	return "", fmt.Errorf("%s was not found in %s, which are the only places this program runs it from (it is never found through PATH)", name, strings.Join(toolDirs, ", "))
+}
+
+// tool is findTool, and the first of the directories when none holds the
+// command, so that what fails names a path.
+func tool(name string) string {
+	if path, err := findTool(name); err == nil {
+		return path
+	}
+	return filepath.Join(toolDirs[0], name)
+}
+
+// toolEnv is the environment every such command is run with: this program's
+// own, and nothing of the one it was started in. systemctl and busctl take
+// the bus they talk to from DBUS_SYSTEM_BUS_ADDRESS and a good deal else from
+// SYSTEMD_* variables, so an environment somebody else arranged could have
+// them ask another manager than the machine's, as surely as a PATH could
+// have another program answer. The locale is fixed too: what they print is
+// compared with what was recorded from them in that one.
+func toolEnv() []string {
+	return []string{"PATH=" + strings.Join(toolDirs, ":"), "LC_ALL=C"}
 }
 
 // Tool is tool, for the updater's own questions of a package manager.

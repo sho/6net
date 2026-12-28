@@ -22,6 +22,10 @@ func asRunning(o Options, running func() (string, error), process func(pid int) 
 		return loaded(unit, properties)
 	}
 	o.Process = process
+	if o.Seen == nil {
+		// The daemon finds by a name what this command finds by it.
+		o.Seen = func(_ int, dir string) (os.FileInfo, error) { return os.Stat(dir) }
+	}
 	return o
 }
 
@@ -173,7 +177,7 @@ func TestAUnitWhereSystemdIsNotRunningIsSaidPlainly(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s = %v with no systemd to ask", what, got)
 		}
-		for _, piece := range []string{"systemd is not running here", unitPath, "Nothing was changed", "remove that file by hand", "run this again"} {
+		for _, piece := range []string{"systemd is not running here", unitPath, "Nothing was changed", "`6net uninstall --state-dir /var/lib/6net`, as root, removes it", "this can then be run again"} {
 			if !strings.Contains(err.Error(), piece) {
 				t.Errorf("%s: the refusal has no %q:\n%v", what, piece, err)
 			}
@@ -209,8 +213,8 @@ func TestAUnitSystemdStillHoldsAfterItsFileWasRemovedIsNoService(t *testing.T) {
 		"between two starts":        {func() (string, error) { return "MainPID=0\nActiveState=activating\n", nil }, []string{"(it is activating)", "`systemctl stop"}},
 		"being stopped":             {func() (string, error) { return "MainPID=0\nActiveState=deactivating\n", nil }, []string{"(it is deactivating)"}},
 		"failed and with a daemon":  {func() (string, error) { return "MainPID=77\nActiveState=failed\n", nil }, []string{"still runs the service"}},
-		"systemd does not say":      {func() (string, error) { return "", errors.New("Failed to connect to bus") }, []string{"could not be asked whether it is running", "Failed to connect to bus"}},
-		"an answer that is not one": {func() (string, error) { return "ActiveState=failed\n", nil }, []string{"could not be asked whether it is running", "MainPID 0 times"}},
+		"systemd does not say":      {func() (string, error) { return "", errors.New("Failed to connect to bus") }, []string{"could not be asked whether it still runs a service by that name", "Failed to connect to bus"}},
+		"an answer that is not one": {func() (string, error) { return "ActiveState=failed\n", nil }, []string{"could not be asked whether it still runs a service by that name", "MainPID 0 times"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := Options{GOOS: "linux", Root: t.TempDir()}

@@ -312,20 +312,101 @@ func (c Client) Revoke(ctx context.Context) error {
 
 // Leave discards a staged first join or revokes across every organization.
 // Failure to confirm revocation preserves credentials for a retry.
+//
+// It is Depart and then the Departure's Leave: the state directory is held
+// from the first look at it to the end.
 func (c Client) Leave(ctx context.Context) error {
-	return c.exclusive(func(store *state.Store) error {
+	d := c.Depart()
+	defer d.Close()
+	return d.Leave(ctx)
+}
+
+// Departure is a state directory held for a leave, from the first look at
+// the identity in it to the last file deleted.
+//
+// A leave looks at the identity, may ask a person about it, may stop and
+// remove the machine's service, which takes as long as the daemon takes to
+// stop, and only then withdraws the device and deletes its key. Done by the
+// directory's name, each of those is of whatever directory the name leads to
+// at that moment: with the directory renamed away in between and another put
+// in its place, the device a person agreed to withdraw is one and the device
+// that is withdrawn and emptied is the other. So the directory is opened
+// once (Client.Depart), and everything after is read from, withdrawn from
+// and deleted in what was opened (state.Hold). The name is still asked
+// about, before the device is withdrawn and before anything is deleted, and
+// a name that has come to lead elsewhere ends the leave with nothing sent
+// and nothing removed; and the identity that is withdrawn must be the one
+// that was there at the first look.
+type Departure struct {
+	c Client
+	// store is on the directory that was opened, or on its path when there
+	// was none to open or none that could be taken.
+	store *state.Store
+	held  bool
+	// node is the identity that was there at the first look, and had is
+	// whether one was.
+	node string
+	had  bool
+}
+
+// Depart opens the client's state directory for a leave and notes the
+// identity in it. A directory that is not there, or is not one this account
+// may take, is not opened: Leave then says of it what it always has.
+func (c Client) Depart() *Departure {
+	d := &Departure{c: c, store: c.store()}
+	if held, err := state.Hold(d.store.Dir); err == nil {
+		d.store, d.held = held, true
+	}
+	if node, err := d.store.LoadNode(); err == nil {
+		d.node, d.had = node.NodeID, true
+	}
+	return d
+}
+
+// Store is the state directory as the departure holds it: what a command
+// reads from it before the leave is what the leave then acts on.
+func (d *Departure) Store() *state.Store { return d.store }
+
+// Close lets the state directory go.
+func (d *Departure) Close() error { return d.store.Close() }
+
+// Leave withdraws the device and deletes its key, or discards a staged first
+// join, in the directory the departure holds.
+func (d *Departure) Leave(ctx context.Context) error {
+	if !d.held {
+		return d.c.exclusive(d.leave(ctx))
+	}
+	if err := d.store.Lock(); err != nil {
+		return err
+	}
+	return d.leave(ctx)(d.store)
+}
+
+func (d *Departure) leave(ctx context.Context) func(*state.Store) error {
+	c := d.c
+	return func(store *state.Store) error {
 		staged := store.Unexchanged()
 		if c.taken != nil {
 			c.taken()
 		}
-		// The directory is locked, and the identity in it is read, withdrawn
-		// and deleted by the directory's name. A name that has come to lead
-		// to another directory is not followed there: it is asked before the
-		// device is withdrawn, and again before anything is deleted, since
-		// the control service may take a long time to answer.
+		// The directory is locked. Its name is asked about all the same: a
+		// name that has come to lead to another directory is not followed
+		// there, and the directory that is held is not emptied under a name
+		// that no longer leads to it. It is asked before the device is
+		// withdrawn, and again before anything is deleted, since the control
+		// service may take a long time to answer.
 		if !staged {
 			if err := store.Held(); err != nil {
 				return fmt.Errorf("%w. Nothing was withdrawn, and nothing was removed", err)
+			}
+			// And the identity is the one that was there at the first look,
+			// which is the one a person was asked about.
+			if now, err := store.LoadNode(); err == nil && (!d.had || now.NodeID != d.node) {
+				was := "none that could be read"
+				if d.had {
+					was = d.node
+				}
+				return fmt.Errorf("the identity in the state directory, %s, is not the one that was there when this command began: it was %s, and is now %s. Nothing was withdrawn, and nothing was removed. Run leave again", store.Dir, was, now.NodeID)
 			}
 			if err := enroll.RevokeNode(ctx, store); err != nil {
 				return err
@@ -352,5 +433,5 @@ func (c Client) Leave(ctx context.Context) error {
 			}
 		}
 		return nil
-	})
+	}
 }

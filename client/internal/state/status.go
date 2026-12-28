@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -248,7 +247,7 @@ func (s *Store) ClearRevoked() error {
 	if last, err := s.LoadStatus(); err != nil || last.State != StateRevoked {
 		return nil
 	}
-	if err := os.Remove(filepath.Join(s.Dir, statusFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", statusFile, err)
 	}
 	return nil

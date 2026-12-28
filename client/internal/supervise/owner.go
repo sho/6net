@@ -26,7 +26,7 @@ func OwnsState(opts Options) (bool, error) {
 	}
 	var needle string
 	if o.GOOS == "darwin" {
-		needle = "<string>--state-dir</string>\n\t\t<string>" + escapeXML(o.StateDir) + "</string>"
+		needle = launchdNames(o.StateDir)
 	} else {
 		needle = " --state-dir " + quoteArg(o.StateDir) + " --interface\n"
 	}
@@ -39,4 +39,11 @@ func OwnsState(opts Options) (bool, error) {
 	}
 	c, err := systemdCommand(string(content))
 	return err == nil && c.iface && filepath.Clean(c.dir) == o.StateDir, nil
+}
+
+// launchdNames is how a plist RenderLaunchd wrote names dir as its state
+// directory. A plist that has it is one `install` takes for that
+// directory's, and writes again.
+func launchdNames(dir string) string {
+	return "<string>--state-dir</string>\n\t\t<string>" + escapeXML(dir) + "</string>"
 }

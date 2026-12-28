@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -126,18 +127,43 @@ func TestUnitInstalledAndUninstallStopError(t *testing.T) {
 	if supervise.UnitInstalled("linux", root, "ai.gentility.connector") {
 		t.Fatal("expected unit not installed in empty root")
 	}
+	opts := supervise.Options{
+		GOOS:     "linux",
+		Root:     root,
+		Label:    "ai.gentility.connector",
+		StateDir: filepath.Join(root, "var/lib/gentility"),
+		Booted:   func() bool { return true },
+		Show: func(string, []string) (string, error) {
+			return "MainPID=0\nActiveState=inactive\n", nil
+		},
+	}
 
+	// No unit: no service is installed, nothing is stopped by its name, and
+	// that is no failure. (Until the fourth review of the leave change this
+	// ran `disable --now` and returned a StopError when it failed.)
 	r := &fakeRunner{
 		failCalls: map[string]error{
 			"systemctl disable --now gentility-connector": errors.New("not running"),
 		},
 	}
-	err := supervise.Uninstall(t.Context(), supervise.Options{
-		GOOS:     "linux",
-		Root:     root,
-		Label:    "ai.gentility.connector",
-		StateDir: filepath.Join(root, "var/lib/gentility"),
-	}, r)
+	if err := supervise.Uninstall(t.Context(), opts, r); err != nil {
+		t.Fatalf("Uninstall with no unit: %v", err)
+	}
+	for _, argv := range r.ran {
+		if slices.Contains(argv, "--now") {
+			t.Fatalf("Uninstall with no unit ran %v", argv)
+		}
+	}
+
+	// A unit, and a supervisor that does not stop its daemon: a StopError.
+	unit := filepath.Join(root, "etc/systemd/system/gentility-connector.service")
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := supervise.Uninstall(t.Context(), opts, r)
 	var stop *supervise.StopError
 	if !errors.As(err, &stop) {
 		t.Fatalf("expected *supervise.StopError, got %v", err)
@@ -172,6 +198,8 @@ func TestInstallMessagesUseProductName(t *testing.T) {
 		LogDir:         filepath.Join(root, "var/log/gentility"),
 		SourceStateDir: filepath.Join(root, "missing-source"),
 		LookupEnv:      func(string) (string, bool) { return "", false },
+		// A root that is a test's has no systemd of its own to find.
+		Booted: func() bool { return true },
 	}, &fakeRunner{})
 	if err == nil || !strings.Contains(err.Error(), "`gentility join`") || strings.Contains(err.Error(), "6net") {
 		t.Fatalf("expected product-parameterized missing enrollment message, got: %v", err)

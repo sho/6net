@@ -208,7 +208,14 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	case "leave":
 		// Before the service is touched: a person who says no has changed
 		// nothing.
-		if err := confirmLeave(&state.Store{Dir: p.StateDir}, yes, in, stderr, deps); err != nil {
+		// The state directory is opened once, here, and what is asked about,
+		// withdrawn and deleted is what was opened: the service below may
+		// take a while to stop, and the directory's name may lead somewhere
+		// else by the end of it (sixnet.Departure).
+		c.Log = log.New(out, "", 0).Printf
+		departure := c.Depart()
+		defer departure.Close()
+		if err := confirmLeave(departure.Store(), yes, in, stderr, deps); err != nil {
 			return err
 		}
 		// The installed service goes only when it runs this state directory.
@@ -218,8 +225,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if err != nil {
 			return err
 		}
-		c.Log = log.New(out, "", 0).Printf
-		if err := c.Leave(ctx); err != nil && uninstalled {
+		if err := departure.Leave(ctx); err != nil && uninstalled {
 			// The service is gone, and "nothing was removed" is no longer so.
 			return sixnet.Unfinished(err)
 		} else if err != nil {

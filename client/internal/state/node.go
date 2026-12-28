@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"path/filepath"
 
 	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -244,7 +243,7 @@ func ValidateGateway(address string, port int) error {
 // ClearNode forgets this node's identity. Forgetting what is already forgotten
 // is not an error.
 func (s *Store) ClearNode() error {
-	if err := os.Remove(filepath.Join(s.Dir, nodeFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(nodeFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", nodeFile, err)
 	}
 	return nil
@@ -268,7 +267,7 @@ const TSNetDir = "tailscale"
 // left the identity behind it.
 func (s *Store) HoldsMachine() bool {
 	for _, name := range []string{nodeFile, TSNetDir, enrollmentFile} {
-		if _, err := os.Stat(filepath.Join(s.Dir, name)); err == nil {
+		if err := s.stat(name); err == nil {
 			return true
 		}
 	}
@@ -294,13 +293,13 @@ func (s *Store) HoldsMachine() bool {
 //
 // Forgetting what is already forgotten is not an error.
 func (s *Store) ClearIdentity() error {
-	if err := os.RemoveAll(filepath.Join(s.Dir, TSNetDir)); err != nil {
+	if err := s.removeAll(TSNetDir); err != nil {
 		return fmt.Errorf("removing %s: %w", TSNetDir, err)
 	}
-	if err := os.Remove(filepath.Join(s.Dir, statusFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", statusFile, err)
 	}
-	if err := os.Remove(filepath.Join(s.Dir, netCheckFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(netCheckFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", netCheckFile, err)
 	}
 	// The record of who the identity was given to goes with the identity: a

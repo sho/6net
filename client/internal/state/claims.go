@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 // claimsFile records how this machine's one identity came to be held: the
@@ -189,7 +188,7 @@ func (s *Store) DropClaim(nodeID, enrollmentID string) error {
 // ClearClaims forgets the record. Forgetting what is already forgotten is not
 // an error.
 func (s *Store) ClearClaims() error {
-	if err := os.Remove(filepath.Join(s.Dir, claimsFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(claimsFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", claimsFile, err)
 	}
 	return nil

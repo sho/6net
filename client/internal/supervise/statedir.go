@@ -46,6 +46,19 @@ func UnitStateDir(opts Options) (string, error) {
 			return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", p.unitPath, err)
 		}
 		u, err := launchdUnit(string(content))
+		var differs *notAsRendered
+		if errors.As(err, &differs) {
+			// What puts it right: `install` does not read the file this
+			// strictly, and writes it again whole for the directory it
+			// is given, which has to be the one the file names.
+			name := o.Product.Resolve().Name
+			if !strings.Contains(string(content), launchdNames(differs.dir)) {
+				// Not even that much of it is as written (its line ends,
+				// say), and `install` takes it for another directory's.
+				return "", notOurs(p.unitPath, fmt.Errorf("%w. `%s install` will not write over it either: stop the job (`sudo launchctl bootout system/%s`), remove the file, and run `sudo %s install --state-dir %s`", err, name, o.Label, name, shellWord(differs.dir)))
+			}
+			return "", notOurs(p.unitPath, fmt.Errorf("%w. `sudo %s install --state-dir %s` writes the file again as this program writes it, and restarts the service on it", err, name, shellWord(differs.dir)))
+		}
 		if err != nil {
 			return "", notOurs(p.unitPath, err)
 		}
@@ -82,13 +95,18 @@ func notWhatRuns(unitPath string, why error) error {
 	return fmt.Errorf("the installed service's unit, %s, may not be what systemd runs, so the state directory the service runs on cannot be read from it: %w", unitPath, why)
 }
 
-// notBooted is the refusal of a unit on a machine systemd did not start: a
-// container whose first program is something else, a chroot, a rescue shell.
-// The unit is a file there and no service, and nobody can be asked what it
-// would run. systemctl's own words for it ("System has not been booted with
-// systemd as init system") say nothing of what to do.
-func notBooted(unitPath string) error {
-	return fmt.Errorf("systemd is not running here (there is no /run/systemd/system: a container with another first program, a chroot or a rescue shell), so it cannot be asked what the installed service's unit, %s, runs. Nothing was changed. Nothing starts or stops that service without systemd: if the unit is not wanted, remove that file by hand, as root, and run this again", unitPath)
+// ErrNotBooted is a machine systemd did not start: a container whose first
+// program is something else, a chroot, a rescue shell. A unit is a file
+// there and no service, and nobody can be asked what it would run.
+var ErrNotBooted = errors.New("systemd is not running here (there is no /run/systemd/system: a container with another first program, a chroot or a rescue shell)")
+
+// notBooted is the refusal of a unit on such a machine, by a command that
+// would have to know what the service runs. systemctl's own words for it
+// ("System has not been booted with systemd as init system") say nothing of
+// what to do, and what there is to do is to have `uninstall` remove the
+// file: it needs nobody's answer for that, since nothing is running.
+func notBooted(o Options, unitPath, dir string) error {
+	return fmt.Errorf("%w, so it cannot be asked what the installed service's unit, %s, runs. Nothing was changed. Nothing starts or stops that service without systemd: if the unit is not wanted, `%s uninstall --state-dir %s`, as root, removes it, and this can then be run again", ErrNotBooted, unitPath, o.Product.Resolve().Name, dir)
 }
 
 // systemdUnitStateDir is UnitStateDir on Linux.
@@ -127,35 +145,12 @@ func notBooted(unitPath string) error {
 // runs another device, or withdraws a device and leaves its service running.
 func systemdUnitStateDir(o Options, unitPath string) (string, error) {
 	unit := filepath.Base(unitPath)
-	info, err := os.Lstat(unitPath)
+	command, seen, err := systemdUnitFile(o, unitPath)
 	if err != nil {
-		return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return "", notOurs(unitPath, errors.New("it is a symbolic link, and systemd then also knows the unit by the name of the file the link leads to"))
-	}
-	if !info.Mode().IsRegular() {
-		return "", notOurs(unitPath, errors.New("it is not a regular file"))
-	}
-	content, err := os.ReadFile(unitPath)
-	if err != nil {
-		return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
-	}
-	// systemd passes over a byte-order mark at the very start of a unit.
-	text := strings.TrimPrefix(string(content), byteOrderMark)
-	if err := oneReading(text); err != nil {
-		return "", notOurs(unitPath, err)
-	}
-	command, err := systemdCommand(text)
-	if err != nil {
-		return "", notOurs(unitPath, err)
-	}
-	seen, err := dropInsLeaveExecStart(o.Root, unit)
-	if err != nil {
-		return "", notWhatRuns(unitPath, err)
+		return "", err
 	}
 	if !o.booted() {
-		return "", notBooted(unitPath)
+		return "", notBooted(o, unitPath, command.dir)
 	}
 	shown, err := o.show(unit)
 	if err != nil {
@@ -169,6 +164,71 @@ func systemdUnitStateDir(o Options, unitPath string) (string, error) {
 		return "", notWhatRuns(unitPath, err)
 	}
 	return command.dir, nil
+}
+
+// systemdUnitFile is the file's half of systemdUnitStateDir: the one command
+// the unit file starts the daemon with, read strictly, and the drop-ins that
+// were read and found to leave ExecStart alone.
+func systemdUnitFile(o Options, unitPath string) (command, []string, error) {
+	unit := filepath.Base(unitPath)
+	info, err := os.Lstat(unitPath)
+	if err != nil {
+		return command{}, nil, fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return command{}, nil, notOurs(unitPath, errors.New("it is a symbolic link, and systemd then also knows the unit by the name of the file the link leads to"))
+	}
+	if !info.Mode().IsRegular() {
+		return command{}, nil, notOurs(unitPath, errors.New("it is not a regular file"))
+	}
+	content, err := os.ReadFile(unitPath)
+	if err != nil {
+		return command{}, nil, fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
+	}
+	// systemd passes over a byte-order mark at the very start of a unit.
+	text := strings.TrimPrefix(string(content), byteOrderMark)
+	if err := oneReading(text); err != nil {
+		return command{}, nil, notOurs(unitPath, err)
+	}
+	cmd, err := systemdCommand(text)
+	if err != nil {
+		return command{}, nil, notOurs(unitPath, err)
+	}
+	seen, err := dropInsLeaveExecStart(o.Root, unit)
+	if err != nil {
+		return command{}, nil, notWhatRuns(unitPath, err)
+	}
+	return cmd, seen, nil
+}
+
+// UnitFileNamesStateDir reports whether the unit file that is installed
+// names the state directory in hand, on a machine systemd did not start
+// (ErrNotBooted), where the file is all there is: nothing is loaded from it
+// and nothing runs under it. It is for `uninstall`, which there removes a
+// file and stops nothing, and must still not remove the unit of another
+// directory. The file is read as strictly as ever, and a unit that does not
+// read back is an error.
+func UnitFileNamesStateDir(opts Options) (bool, error) {
+	o := opts.withDefaults()
+	p, err := platformFor(o)
+	if err != nil {
+		return false, err
+	}
+	if o.GOOS != "linux" || o.booted() {
+		return false, errors.New("supervise: a unit is read from its file alone only where systemd is not running")
+	}
+	command, _, err := systemdUnitFile(o, p.unitPath)
+	if err != nil {
+		return false, err
+	}
+	if !filepath.IsAbs(command.dir) || filepath.Clean(command.dir) != command.dir {
+		return false, notOurs(p.unitPath, errors.New("its --state-dir is not a plain absolute path"))
+	}
+	same, err := sameDirectory(command.dir, o.StateDir)
+	if err != nil {
+		return false, fmt.Errorf("the installed service's unit, %s, names %s, and whether that is %s cannot be told: %w", p.unitPath, command.dir, o.StateDir, err)
+	}
+	return same, nil
 }
 
 const byteOrderMark = "\ufeff"
@@ -402,9 +462,19 @@ func launchdUnit(plist string) (Unit, error) {
 	// that is not a plain path is one a client before this one wrote, and
 	// UnitStateDir says what to do about it.
 	if plist != renderLaunchd(u) {
-		return Unit{}, errors.New("it is not, in every byte, the property list this program writes for that command: it has a key added, changed or taken away, and what such a key does to the daemon cannot be asked of launchd")
+		return Unit{}, &notAsRendered{dir: dir}
 	}
 	return u, nil
+}
+
+// notAsRendered is a plist that reads back as a command of this program's
+// and is not, in the rest of it, the file this program writes for that
+// command. dir is the directory its command names, which is the one
+// `install` has to be given to write the file again.
+type notAsRendered struct{ dir string }
+
+func (e *notAsRendered) Error() string {
+	return "it is not, in every byte, the property list this program writes for that command: it has a key added, changed or taken away, and what such a key does to the daemon cannot be asked of launchd"
 }
 
 // command is the one command a unit RenderSystemd wrote starts the daemon
@@ -624,4 +694,19 @@ func sameDirectory(a, b string) (bool, error) {
 		return false, nil
 	}
 	return os.SameFile(infoA, infoB), nil
+}
+
+// shellWord is s as one word of a command a person can paste: as it is when
+// it has nothing a shell reads, and in single quotes otherwise.
+func shellWord(s string) string {
+	plain := s != ""
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+:@%", r)) {
+			plain = false
+		}
+	}
+	if plain {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

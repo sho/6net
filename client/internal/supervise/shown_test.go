@@ -654,16 +654,34 @@ func TestAUnitWhereInstallDoesNotPutOneIsNotNoUnit(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(o.Root, "run/systemd/system"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// What was recorded is the answer to the first question. The second,
+	// whether a service by the name runs, is answered here.
+	second := func(first, running string) func(string, []string) (string, error) {
+		return func(_ string, properties []string) (string, error) {
+			if slices.Equal(properties, runningProperties) {
+				return running, nil
+			}
+			return first, nil
+		}
+	}
+	const stopped, runs = "MainPID=0\nActiveState=inactive\n", "MainPID=77\nActiveState=active\n"
 	for name, c := range map[string]struct {
 		show    func(string, []string) (string, error)
 		refusal string
 	}{
-		"nothing by that name":        {notFound, ""},
-		"as systemd 252 says it":      {func(string, []string) (string, error) { return recorded(t, "systemd252", "not-installed"), nil }, ""},
-		"as systemd 239 says it":      {func(string, []string) (string, error) { return recorded(t, "systemd239", "not-installed"), nil }, ""},
-		"a unit loaded from /run":     {func(string, []string) (string, error) { return recorded(t, "systemd252", "unit-only-in-run"), nil }, "/run/systemd/system/" + recordedUnit},
-		"a unit loaded from /usr/lib": {func(string, []string) (string, error) { return recorded(t, "systemd252", "unit-only-in-usr-lib"), nil }, "/usr/lib/systemd/system/" + recordedUnit},
-		"a transient unit":            {func(string, []string) (string, error) { return recorded(t, "systemd252", "unit-transient"), nil }, "/run/systemd/transient/" + recordedUnit},
+		"nothing by that name":   {notFound, ""},
+		"as systemd 252 says it": {second(recorded(t, "systemd252", "not-installed"), stopped), ""},
+		"as systemd 239 says it": {second(recorded(t, "systemd239", "not-installed"), stopped), ""},
+		// A unit whose file was taken away, with systemd told to read its
+		// units again while the daemon ran on: not found, and running.
+		"not found, and running":                           {second(recorded(t, "systemd252", "not-installed"), runs), "still runs the service"},
+		"not found on 239, and running":                    {second(recorded(t, "systemd239", "not-installed"), runs), "`systemctl stop " + recordedUnit + "`"},
+		"not found, and between two starts":                {second(recorded(t, "systemd252", "not-installed"), "MainPID=0\nActiveState=activating\n"), "(it is activating)"},
+		"not found, and failed":                            {second(recorded(t, "systemd252", "not-installed"), "MainPID=0\nActiveState=failed\n"), ""},
+		"not found, and the second question has no answer": {second(recorded(t, "systemd252", "not-installed"), "Failed to connect to bus\n"), "could not be asked whether it still runs"},
+		"a unit loaded from /run":                          {func(string, []string) (string, error) { return recorded(t, "systemd252", "unit-only-in-run"), nil }, "/run/systemd/system/" + recordedUnit},
+		"a unit loaded from /usr/lib":                      {func(string, []string) (string, error) { return recorded(t, "systemd252", "unit-only-in-usr-lib"), nil }, "/usr/lib/systemd/system/" + recordedUnit},
+		"a transient unit":                                 {func(string, []string) (string, error) { return recorded(t, "systemd252", "unit-transient"), nil }, "/run/systemd/transient/" + recordedUnit},
 		"a unit with no file": {func(unit string, properties []string) (string, error) {
 			return systemdtest.Answer{Unit: unit, LoadState: "loaded"}.Show(properties), nil
 		}, "systemd has it loaded"},

@@ -39,6 +39,8 @@ type machine struct {
 	// as one does whose supervisor will not stop the daemon.
 	removesUnit bool
 	events      *events
+	// whileStopping is run while the service is being stopped and removed.
+	whileStopping func()
 }
 
 type events struct {
@@ -73,6 +75,9 @@ func (m *machine) deps() accountDeps {
 		},
 		UninstallService: func(context.Context, sixnet.Service) error {
 			m.events.add("uninstall")
+			if m.whileStopping != nil {
+				m.whileStopping()
+			}
 			if m.removesUnit {
 				m.installed, m.supervises = false, false
 			}

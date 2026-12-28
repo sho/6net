@@ -38,14 +38,18 @@ type Store struct {
 	writeJSONOverride func(string, any, os.FileMode) error
 	// onSync is told each time a durable write reaches the disk. Tests only.
 	onSync func(what string)
-	// held is the directory Exclusive locked, for a store it made: see Held.
+	// held is the directory Exclusive locked, for a store it made, or the
+	// one Hold opened: see Held.
 	held *os.File
+	// through is a store that reads and deletes through held and not by its
+	// path: one Hold made.
+	through bool
 }
 
 func DefaultDir() string { return product.Default().UserDir() }
 
 func (s *Store) readJSON(name string, into any) error {
-	data, err := os.ReadFile(filepath.Join(s.Dir, name))
+	data, err := s.readFile(name)
 	if err != nil {
 		return err
 	}

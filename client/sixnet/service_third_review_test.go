@@ -30,6 +30,8 @@ func (s Service) answering(root, running string, started []string) Service {
 		}
 		return started, nil
 	}
+	// The daemon finds a directory where this program does.
+	s.seen = func(_ int, dir string) (os.FileInfo, error) { return os.Stat(dir) }
 	return s
 }
 
@@ -86,8 +88,13 @@ func TestTheNextCommandIsNotRefusedForTheServiceTheLastOneRemoved(t *testing.T) 
 		for _, argv := range runner.ran {
 			ran = append(ran, strings.Join(argv, " "))
 		}
-		if strings.Join(ran, "; ") != "systemctl disable --now 6net-connector; systemctl daemon-reload" {
+		// Nothing is stopped by its name with no file to say what it runs.
+		// systemd reads its units again, and is told to forget the failure.
+		if strings.Join(ran, "; ") != "systemctl daemon-reload; systemctl reset-failed 6net-connector" {
 			t.Errorf("uninstall ran %v", ran)
+		}
+		if !strings.Contains(out.String(), "no service is installed, so nothing was stopped") {
+			t.Errorf("uninstall does not say there was no service:\n%s", out.String())
 		}
 	})
 
@@ -152,9 +159,11 @@ func TestAServiceRunningAnOlderUnitsDaemonIsNotTouched(t *testing.T) {
 	}
 }
 
-// A unit file on a machine systemd did not start: nothing is done, and what
-// is said is what is so and what to do, not systemctl's own refusal.
-func TestAUnitWithNoSystemdRunningIsSaidPlainlyAndNothingIsDone(t *testing.T) {
+// A unit file on a machine systemd did not start. leave and logout are
+// refused, in words that are so and say what to do, not systemctl's own;
+// `uninstall` removes the file, since removing it stops nothing, and only the
+// file of the directory it was given.
+func TestAUnitWithNoSystemdRunningIsSaidPlainlyAndRemovedByUninstall(t *testing.T) {
 	root, dir := t.TempDir(), joined(t)
 	path := unitFor(t, "linux", root, dir)
 	service := serviceOn(dir)
@@ -167,7 +176,7 @@ func TestAUnitWithNoSystemdRunningIsSaidPlainlyAndNothingIsDone(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s was not refused", what)
 		}
-		for _, piece := range []string{"systemd is not running here", path, "Nothing was changed", "remove that file by hand"} {
+		for _, piece := range []string{"systemd is not running here", path, "Nothing was changed", "`6net uninstall --state-dir " + dir + "`, as root, removes it"} {
 			if !strings.Contains(err.Error(), piece) {
 				t.Errorf("%s: the refusal has no %q:\n%v", what, piece, err)
 			}
@@ -178,27 +187,66 @@ func TestAUnitWithNoSystemdRunningIsSaidPlainlyAndNothingIsDone(t *testing.T) {
 	}
 	_, err := service.supervises("linux", root)
 	check(t, "supervises", err)
-	runner := &ranCommands{}
-	check(t, "uninstall", service.uninstall(t.Context(), "linux", root, 0, runner))
 	uninstalled, err := Release(t.Context(), dir, &onDisk{Service: service, goos: "linux", root: root}, nil)
 	check(t, "Release", err)
-	if uninstalled || len(runner.ran) != 0 {
-		t.Errorf("uninstalled %t, ran %v", uninstalled, runner.ran)
+	if uninstalled {
+		t.Error("Release says it removed a service")
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("the unit is gone: %v", err)
+	}
+
+	// The unit of another directory is not this one's to remove.
+	other := serviceOn(joined(t))
+	other.show = service.show
+	runner := &ranCommands{}
+	if err := other.uninstall(t.Context(), "linux", root, 0, runner); err == nil || !strings.Contains(err.Error(), "different state directory") || len(runner.ran) != 0 {
+		t.Errorf("uninstall for another directory = %v, ran %v", err, runner.ran)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the unit is gone: %v", err)
+	}
+	// Nor one that does not read back.
+	if err := os.WriteFile(path, []byte("[Service]\nExecStart=/bin/true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.uninstall(t.Context(), "linux", root, 0, runner); err == nil || len(runner.ran) != 0 {
+		t.Errorf("uninstall of a unit that does not read back = %v, ran %v", err, runner.ran)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the unit is gone: %v", err)
+	}
+	unitFor(t, "linux", root, dir)
+
+	// Its own: the file goes, with no command run, since there is nobody to
+	// run one for, and it says why nothing was stopped.
+	var out strings.Builder
+	service.Output = &out
+	cleaned := 0
+	service.cleanup = func() error { cleaned++; return nil }
+	if err := service.uninstall(t.Context(), "linux", root, 0, runner); err != nil {
+		t.Fatalf("uninstall = %v", err)
+	}
+	if len(runner.ran) != 0 || cleaned != 1 {
+		t.Errorf("uninstall ran %v, and put the resolver back %d times", runner.ran, cleaned)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the unit is still there: %v", err)
+	}
+	if !strings.Contains(out.String(), "systemd is not running here, so there was no service to stop") {
+		t.Errorf("uninstall does not say why nothing was stopped:\n%s", out.String())
 	}
 	if !(&state.Store{Dir: dir}).HoldsMachine() {
 		t.Error("the identity is gone")
 	}
 
-	// With the file removed by hand, as the refusal says, the command goes
-	// on: there is no service, and nothing to ask.
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
+	// With the file gone the commands go on: there is no service, and
+	// nothing to ask.
 	if got, err := service.supervises("linux", root); got || err != nil {
 		t.Fatalf("with the unit removed: supervises = %t, %v", got, err)
+	}
+	if err := service.uninstall(t.Context(), "linux", root, 0, runner); err != nil || len(runner.ran) != 0 {
+		t.Fatalf("a second uninstall = %v, ran %v", err, runner.ran)
 	}
 }
 
