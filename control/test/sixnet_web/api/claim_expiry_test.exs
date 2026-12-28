@@ -2624,6 +2624,100 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert {404, _none} = world(one, laptop, next + 1)
     end
 
+    # A config stored for a change of `egress` alone is a number while the
+    # device is one tenant's, and none on a device two have. The first tenant
+    # keeps the ones it had: before this its config numbers went down when a
+    # second tenant claimed the device.
+    test "keeps the config numbers its first tenant read, a change of egress alone among them, when a second claims it",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      egress!(one, laptop)
+      network = %{id: hd(one.networks)}
+      actor = Sixnet.Actor.system(:test)
+
+      list! = fn names ->
+        stored = latest(NodeConfigRevision, laptop).revision
+        {:ok, _listed} = EgressSelection.set_allowlist(actor, network, names)
+        run_jobs()
+        assert latest(NodeConfigRevision, laptop).revision == stored + 1
+        stored + 1
+      end
+
+      # Each number the tenant reads of the config, with its time.
+      numbers = fn ->
+        for {200, %{"config" => %{"revision" => number, "at" => at}}} <- readable(one, laptop),
+            do: {number, at}
+      end
+
+      newest = list!.(["*.example.org"])
+      assert [{^newest, _at} | _numbered] = alone = numbers.()
+      assert newest > 2
+
+      two = tenant!("https://two.example")
+      material = Map.take(mint!(two, %{label: "work"}), ~w(enrollment_id nonce))
+
+      assert {200, _attached} =
+               as_device(laptop, network.id, :post, "/overlay/enroll/attach", material)
+
+      # Claimed and nothing stored since, after the first write, and numbered
+      # again by the release command.
+      assert numbers.() == alone
+      run_jobs()
+      assert complete?(laptop)
+      assert numbers.() == alone
+      recounts_the_same(laptop)
+      assert numbers.() == alone
+
+      # From here a change of egress alone is no number.
+      list!.(["*.example.net"])
+      assert complete?(laptop)
+      assert numbers.() == alone
+    end
+
+    # What ends a first tenant's stored numbers: a stored document that names
+    # a network of another tenant's. Asked of the device's own documents, and
+    # of each with the part that names the other taken out.
+    test "is named another's by a World with its address, and by a config with its place, its lapse or a place's origin",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      names? = TenantView.cutter(one.id, {:ok, one.id}).others?
+      mine? = fn entry -> entry["org_id"] in one.networks end
+      plain = fn places -> Enum.map(places, &Map.delete(&1, "origin")) end
+
+      # Both have it: its World has an address of each, and its config a
+      # place of each, every place with an `origin`.
+      world = latest(WorldRevision, laptop).rendered
+      config = latest(NodeConfigRevision, laptop).rendered
+      assert Enum.all?(config["grants"], &Map.has_key?(&1, "origin"))
+      assert {own, [_other | _]} = Enum.split_with(config["grants"], mine?)
+      assert names?.(:world, world)
+      assert names?.(:config, config)
+
+      # A place of the other's alone, as a config from before places had an
+      # `origin` has it. And an `origin` alone.
+      assert names?.(:config, %{config | "grants" => plain.(config["grants"])})
+      assert names?.(:config, %{config | "grants" => own})
+      refute names?.(:config, %{config | "grants" => plain.(own)})
+
+      mine = Enum.filter(world["addresses"], &(&1 in addresses(one, laptop)))
+      assert mine != [] and mine != world["addresses"]
+      refute names?.(:world, %{world | "addresses" => mine})
+
+      # The other's claim lapses: its places are gone from the config, which
+      # lists where the device lapsed.
+      lapse!(two, laptop)
+      lapsed = latest(NodeConfigRevision, laptop).rendered
+      assert Enum.all?(lapsed["grants"], mine?)
+      assert [_entry | _] = lapsed["lapsed"]
+      refute Enum.any?(lapsed["lapsed"], mine?)
+      own = plain.(lapsed["grants"])
+      assert names?.(:config, %{lapsed | "grants" => own})
+      refute names?.(:config, %{lapsed | "grants" => own, "lapsed" => []})
+      refute names?.(:config, lapsed |> Map.put("grants", own) |> Map.delete("lapsed"))
+    end
+
     # The numbers kept for the device are the ones counting its stored
     # revisions again gives.
     defp recounts_the_same(laptop) do
