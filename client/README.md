@@ -2350,6 +2350,21 @@ on to fail at the start with systemd's own word; a mask anywhere but that
 one link was not seen, and an install with an identity to discard discarded
 it and then could not start the service.
 
+A link that leads nowhere, as the first file by the unit's name, is refused
+where the masks are, with `supervise.ErrUnitLeadsNowhere`: a link in
+`/etc/systemd/system.control` to a unit file that is gone, say. It is no
+mask, and no systemd enables a unit by that name while it is there. systemd
+252 and 257 have no unit by the name at all once they have read the link,
+whatever is in `/etc` (`Unit file 6net-connector.service does not exist`);
+239 passes over it when it loads the unit and then fails the lookup when it
+is asked to enable it (`Failed to lookup unit file state: Invalid
+argument`). Before, the link was passed over here as well, and an install
+with an identity to discard stopped the daemon, discarded the identity,
+staged the enrollment and failed at the start, with nothing running, as
+often as it was run. Now nothing is written and nothing is stopped, what
+comes after the link is not read, and the error names the link and says to
+remove it and run `systemctl daemon-reload`.
+
 An install that has an enrollment to stage is refused when the service that
 is installed runs the daemon on another state directory than the one the
 install was given (`supervise.ErrUnitElsewhere`). It would stop the daemon
@@ -2358,7 +2373,9 @@ device would be left with nothing running it.
 
 Which directory that is, is read from the unit. A unit that reads back as
 one this package wrote names it. A unit that does not read back is read for
-every `--state-dir` in its text, and is:
+every `--state-dir` in its text, with one dash or two (Go's `flag` package
+takes `-state-dir` for the same flag, and the daemon runs on the last one
+given), and is:
 
 - gone on with, when it names exactly one and that is the directory the
   install was given. A unit a release before this one wrote is at least
@@ -2387,6 +2404,30 @@ refused (`ErrUnitElsewhere` when the process names another directory), and
 the refusal says to restart the service or stop it. launchd cannot be asked
 what a job was started with, and on macOS the property list is all that is
 read.
+
+**Known limits.** Two things this does not see.
+
+A drop-in that sets `ExecStart`, under a service that is stopped. The unit
+file names the directory the install was given, there is no process whose
+command line could say otherwise, and an install does not read the drop-ins.
+A program that calls `supervise.Install` with an enrollment to stage and
+`ReplaceIdentity` gets no error: the identity in the directory it gave is
+discarded, the enrollment is staged there, the summary says the service is
+now supervised, and the daemon systemd starts is the drop-in's command, on
+whatever directory that names. `6net install` does not read the drop-ins
+either: what it asks first (`supervise.OwnsState`) is whether the unit file
+is one it wrote for the directory, a unit with an interface. But it has no
+way to be told to replace an identity, so it discards none.
+`supervise.RunsStateDir` is the question that reads the drop-ins, and
+refuses one that sets `ExecStart`; a program that calls the library with an
+identity to discard can ask it first.
+
+A link that was made to lead somewhere else after the daemon started. With
+`--state-dir /srv/link`, the unit and the daemon's command line both name
+the link, so they agree, and the install goes through on what the link
+leads to now. The daemon holds the directory the link led to when it
+started: it is stopped, and the identity there is left as it was, held by
+nothing and run by nothing, with nothing said of it.
 
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to
