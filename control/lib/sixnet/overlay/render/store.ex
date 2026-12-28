@@ -182,6 +182,28 @@ defmodule Sixnet.Overlay.Render.Store do
   end
 
   @doc """
+  The numbers of a node's newest stored World and config, 0 for one it has
+  none of. Under `lock!/1` they are the newest there will be until the
+  caller's transaction ends.
+  """
+  @spec newest(Ecto.Repo.t(), Ecto.UUID.t()) :: %{
+          world: non_neg_integer(),
+          config: non_neg_integer()
+        }
+  def newest(repo, node_id) do
+    newest = fn schema ->
+      repo.one(
+        from(row in schema,
+          where: row.node_id == ^node_id,
+          select: coalesce(max(row.revision), 0)
+        )
+      )
+    end
+
+    %{world: newest.(WorldRevision), config: newest.(NodeConfigRevision)}
+  end
+
+  @doc """
   The database's wall clock, right now, inside the caller's transaction.
 
   `clock_timestamp()` and deliberately not `now()`: inside a transaction

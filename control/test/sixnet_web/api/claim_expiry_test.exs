@@ -2676,48 +2676,6 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert numbers.() == alone
     end
 
-    # What ends a first tenant's stored numbers: a stored document that names
-    # a network of another tenant's. Asked of the device's own documents, and
-    # of each with the part that names the other taken out.
-    test "is named another's by a World with its address, and by a config with its place, its lapse or a place's origin",
-         ctx do
-      %{one: one, two: two, laptop: laptop} = ctx
-      names? = TenantView.cutter(one.id, {:ok, one.id}).others?
-      mine? = fn entry -> entry["org_id"] in one.networks end
-      plain = fn places -> Enum.map(places, &Map.delete(&1, "origin")) end
-
-      # Both have it: its World has an address of each, and its config a
-      # place of each, every place with an `origin`.
-      world = latest(WorldRevision, laptop).rendered
-      config = latest(NodeConfigRevision, laptop).rendered
-      assert Enum.all?(config["grants"], &Map.has_key?(&1, "origin"))
-      assert {own, [_other | _]} = Enum.split_with(config["grants"], mine?)
-      assert names?.(:world, world)
-      assert names?.(:config, config)
-
-      # A place of the other's alone, as a config from before places had an
-      # `origin` has it. And an `origin` alone.
-      assert names?.(:config, %{config | "grants" => plain.(config["grants"])})
-      assert names?.(:config, %{config | "grants" => own})
-      refute names?.(:config, %{config | "grants" => plain.(own)})
-
-      mine = Enum.filter(world["addresses"], &(&1 in addresses(one, laptop)))
-      assert mine != [] and mine != world["addresses"]
-      refute names?.(:world, %{world | "addresses" => mine})
-
-      # The other's claim lapses: its places are gone from the config, which
-      # lists where the device lapsed.
-      lapse!(two, laptop)
-      lapsed = latest(NodeConfigRevision, laptop).rendered
-      assert Enum.all?(lapsed["grants"], mine?)
-      assert [_entry | _] = lapsed["lapsed"]
-      refute Enum.any?(lapsed["lapsed"], mine?)
-      own = plain.(lapsed["grants"])
-      assert names?.(:config, %{lapsed | "grants" => own})
-      refute names?.(:config, %{lapsed | "grants" => own, "lapsed" => []})
-      refute names?.(:config, lapsed |> Map.put("grants", own) |> Map.delete("lapsed"))
-    end
-
     # The numbers kept for the device are the ones counting its stored
     # revisions again gives.
     defp recounts_the_same(laptop) do
@@ -2732,11 +2690,16 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
     defp worlds(kept, tenant),
       do: for(%{document: :world} = row <- kept, row.tenant_id == tenant.id, do: row)
 
-    test "goes on by its stored numbers for its first tenant while no document has named the second",
+    # The line is the second's claim, and not the first document that names
+    # it: a second tenant that is never written into the device still ends
+    # the first's stored numbering.
+    test "numbers no change of shape alone for its first tenant from a second's claim, though the second is never written into it",
          %{one: one} do
       laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
       reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
       run_jobs()
+      [_before, _policied, alone] = shape_only!(one, laptop)
+      assert {200, %{"world" => %{"revision" => ^alone}}} = world(one, laptop)
 
       # The second claims it and lets it go before anything is rendered.
       two = tenant!("https://two.example")
@@ -2745,24 +2708,39 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert {200, _attached} =
                as_device(laptop, hd(one.networks), :post, "/overlay/enroll/attach", material)
 
+      # The claim counted what was stored, and a rebuild from its event says
+      # the same.
+      counted = fn ->
+        for claim <- claims(laptop), do: {claim.stored_world, claim.stored_config}
+      end
+
+      configs = latest(NodeConfigRevision, laptop).revision
+      assert counted.() == [{nil, nil}, {alone, configs}]
+      {:ok, _rebuilt} = Ledger.rebuild(NodeEvent.ledger_spec(), laptop.id)
+      assert counted.() == [{nil, nil}, {alone, configs}]
+
       call!(two.credential, :delete, "/nodes/#{laptop.id}", 200, %{reason: "left"})
       run_jobs()
       assert TenantView.shared?(laptop.id, one.id)
+      assert {200, %{"world" => %{"revision" => ^alone}}} = world(one, laptop)
 
-      # The first write numbers it. From then each write adds to the numbers,
-      # and a change of shape alone is still one: every stored World is a
-      # number, as when the device was the tenant's alone.
+      # A change of its own is the next number. A change of shape alone is
+      # none, from the claim on, though no stored document names the second.
       service!(one.credential, hd(one.networks), laptop.id, 9000)
       run_jobs()
       assert complete?(laptop)
+      next = alone + 1
+      assert {200, %{"world" => %{"revision" => ^next}}} = world(one, laptop)
       [_before, _policied, plain] = shape_only!(one, laptop)
+      assert plain > next
       assert complete?(laptop)
-      assert {200, %{"world" => %{"revision" => ^plain}}} = world(one, laptop)
+      assert {200, %{"world" => %{"revision" => ^next}}} = world(one, laptop)
+      refute Enum.any?(written_worlds(laptop), &(Jason.encode!(&1) =~ hd(two.networks)))
 
       kept = recounts_the_same(laptop)
 
       assert Enum.map(worlds(kept, one), &{&1.number, &1.stored_revision}) ==
-               for(n <- 1..plain, do: {n, n})
+               for(n <- 1..alone, do: {n, n}) ++ [{next, next}]
 
       # The second claims it again, and a World that names it is stored. It
       # changes nothing the first reads, and is no number of the first's.
@@ -2774,8 +2752,281 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       run_jobs()
       assert latest(WorldRevision, laptop).revision > plain
       assert complete?(laptop)
-      assert {200, %{"world" => %{"revision" => ^plain}}} = world(one, laptop)
+      assert {200, %{"world" => %{"revision" => ^next}}} = world(one, laptop)
       recounts_the_same(laptop)
+    end
+
+    defp written_worlds(laptop) do
+      Repo.all(from(w in WorldRevision, where: w.node_id == ^laptop.id, select: w.rendered))
+    end
+
+    # The first has the device alone, its claim lapses and the World is
+    # written empty, pruning leaves that one, the first renews and a second
+    # attaches. What is left was stored before the second came, and the
+    # second did not enroll the device: it reads none of it.
+    test "numbers a second tenant from 1 on a device pruned to a World that names nobody", %{
+      one: one
+    } do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      lapse!(one, laptop)
+      restamp!(laptop)
+      emptied = latest(WorldRevision, laptop)
+      assert emptied.rendered["addresses"] == []
+
+      assert {:ok, %{world_revisions: pruned}} =
+               Store.prune_revisions(Repo, DateTime.add(DateTime.utc_now(), 1, :day))
+
+      assert pruned > 0
+      renew!(one, laptop)
+      two = tenant!("https://two.example")
+      attach!(two, laptop, hd(one.networks), %{label: "work", claim_expires_in: 90 * @day})
+      restamp!(laptop)
+      assert {404, _none} = world(two, laptop, emptied.revision)
+      assert {200, %{"world" => %{"revision" => 1}}} = world(two, laptop)
+      recounts_the_same(laptop)
+    end
+
+    # The second claims the device and has no live place at its first
+    # render. Whether the second's place has yet been written must not show
+    # in what a change of shape alone does to the first's numbers.
+    test "takes the same numbers for a first tenant's change of shape alone before and after the second's claim first holds",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      two = tenant!("https://two.example")
+
+      material =
+        Map.take(
+          mint!(two, %{label: "work", claim_expires_in: 90 * @day}),
+          ~w(enrollment_id nonce)
+        )
+
+      assert {200, _attached} =
+               as_device(laptop, hd(one.networks), :post, "/overlay/enroll/attach", material)
+
+      assert %{"claim_lapsed" => true} = set(two, laptop, %{expires_at: @past, shorten: true})
+      run_jobs()
+
+      taken = fn ->
+        {200, %{"world" => %{"revision" => before}}} = world(one, laptop)
+        shape_only!(one, laptop)
+        {200, %{"world" => %{"revision" => now}}} = world(one, laptop)
+        now - before
+      end
+
+      while_lapsed = taken.()
+      assert while_lapsed == 0
+      renew!(two, laptop)
+      assert taken.() == while_lapsed
+    end
+
+    # The line is a number the claim recorded, and no date is compared. So
+    # it is where it is whatever the clocks of the application, which dates a
+    # claim, and of the database, which dates a revision, make of each other.
+    for {how, seconds} <- [{"ahead of", -5}, {"behind", 5}] do
+      test "numbers the same with the application's clock five seconds #{how} the database's",
+           %{one: one} do
+        laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+        reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+        run_jobs()
+        shape_only!(one, laptop)
+        two = tenant!("https://two.example")
+        attach!(two, laptop, hd(one.networks), %{label: "work", claim_expires_in: 90 * @day})
+        shape_only!(one, laptop)
+        service!(one.credential, hd(one.networks), laptop.id, 9000)
+        run_jobs()
+        # The rows as they were appended, and as counting the stored
+        # revisions again gives them. Neither dates anything again.
+        rows = fn -> for row <- kept(laptop), do: Map.delete(row, :at) end
+
+        refilled = fn ->
+          Repo.delete_all(TenantRevision)
+          Repo.delete_all(TenantRevisionMark)
+          TenantRevisions.fill_all()
+          rows.()
+        end
+
+        appended = rows.()
+        assert refilled.() == appended
+        read = for tenant <- [one, two], do: readable(tenant, laptop, restamp: false)
+
+        # Every stored revision is dated as the database's clock would have
+        # dated it, were it that far from the application's.
+        for table <- ~w(world_revisions node_config_revisions overlay_tenant_revisions) do
+          Repo.query!(
+            "UPDATE #{table} SET at = at + make_interval(secs => $2) WHERE node_id = $1",
+            [Ecto.UUID.dump!(laptop.id), unquote(seconds)]
+          )
+        end
+
+        assert refilled.() == appended
+
+        numbers = fn answers ->
+          for {status, body} <- answers do
+            {status, get_in(body, ["world", "revision"]), get_in(body, ["config", "revision"])}
+          end
+        end
+
+        for {tenant, before} <- Enum.zip([one, two], read) do
+          assert numbers.(readable(tenant, laptop, restamp: false)) == numbers.(before)
+        end
+      end
+    end
+
+    # A claim made before the claim recorded what was stored has no such
+    # numbers. Its line is by date: a revision dated before the claim was
+    # made. One dated the very instant of the claim is from after it.
+    test "numbers by the date of a claim that recorded nothing, the instant of the claim counted as after it",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      shape_only!(one, laptop)
+      two = tenant!("https://two.example")
+      attach!(two, laptop, hd(one.networks), %{label: "work", claim_expires_in: 90 * @day})
+      [_before, _policied, plain] = shape_only!(one, laptop)
+      restamp!(laptop)
+
+      # As an earlier release left the claims: nothing recorded. The first's
+      # is dated before every revision, and the second's the instant of the
+      # last World but one.
+      line = Repo.get_by!(WorldRevision, node_id: laptop.id, revision: plain - 1)
+      [first, second] = claims(laptop)
+
+      for {claim, at} <- [{first, ~U[2025-12-31 00:00:00.000000Z]}, {second, line.at}] do
+        Repo.update_all(from(c in NodeClaim, where: c.id == ^claim.id),
+          set: [claimed_at: at, stored_world: nil, stored_config: nil]
+        )
+      end
+
+      Repo.delete_all(TenantRevision)
+      Repo.delete_all(TenantRevisionMark)
+      TenantRevisions.fill_all()
+      mine = for row <- worlds(numbers(laptop), one), do: {row.number, row.stored_revision}
+
+      # Every World dated before the claim by its stored number, the changes
+      # of shape alone among them. The two from its instant on are changes of
+      # shape alone, and are no number.
+      assert mine == for(n <- 1..(plain - 2), do: {n, n})
+
+      # The second did not enroll the device: it counts from 1 by its cut,
+      # whatever the dates say, and none of those is a number of its own.
+      assert [{1, named}] =
+               for(row <- worlds(numbers(laptop), two), do: {row.number, row.stored_revision})
+
+      assert named > 1
+      recounts_the_same(laptop)
+
+      # A revision stored while its date is before such a claim is appended
+      # as a fill numbers it: by its stored number, a change of shape alone
+      # too. Here the claim is dated a year on.
+      Repo.update_all(from(c in NodeClaim, where: c.id == ^second.id),
+        set: [claimed_at: ~U[2027-12-31 00:00:00.000000Z]]
+      )
+
+      Repo.delete_all(TenantRevision)
+      Repo.delete_all(TenantRevisionMark)
+      TenantRevisions.fill_all()
+      [_before, policied, again] = shape_only!(one, laptop)
+      assert complete?(laptop)
+
+      assert for(row <- worlds(numbers(laptop), one), do: {row.number, row.stored_revision}) ==
+               for(n <- 1..again, do: {n, n})
+
+      assert policied == again - 1
+      recounts_the_same(laptop)
+    end
+
+    # Rows written while the line was the first document that names the
+    # other tenant: a change of shape alone after a claim that was not yet
+    # written into the device has a number. They stay, and the numbers go on
+    # from them.
+    test "goes on from rows numbered past a claim by the rule before this one, and no fill writes them again",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      two = tenant!("https://two.example")
+      material = Map.take(mint!(two, %{label: "work"}), ~w(enrollment_id nonce))
+
+      assert {200, _attached} =
+               as_device(laptop, hd(one.networks), :post, "/overlay/enroll/attach", material)
+
+      call!(two.credential, :delete, "/nodes/#{laptop.id}", 200, %{reason: "left"})
+      [_before, policied, plain] = shape_only!(one, laptop)
+      assert complete?(laptop)
+
+      assert Enum.map(worlds(numbers(laptop), one), & &1.stored_revision) ==
+               Enum.to_list(1..(policied - 1))
+
+      # As that rule kept them: every stored World a number of the first's.
+      for stored <- [policied, plain] do
+        world = Repo.get_by!(WorldRevision, node_id: laptop.id, revision: stored)
+
+        Repo.insert!(%TenantRevision{
+          node_id: laptop.id,
+          tenant_id: one.id,
+          document: :world,
+          number: stored,
+          stored_revision: stored,
+          at: world.at
+        })
+      end
+
+      assert {200, %{"world" => %{"revision" => ^plain}}} = world(one, laptop)
+      kept = numbers(laptop)
+      TenantRevisions.fill_all()
+      assert numbers(laptop) == kept
+
+      # A change of shape alone is no number now, its next change is the next
+      # one, and every number up to it answers.
+      shape_only!(one, laptop)
+      assert {200, %{"world" => %{"revision" => ^plain}}} = world(one, laptop)
+      service!(one.credential, hd(one.networks), laptop.id, 9100)
+      run_jobs()
+      next = plain + 1
+      assert {200, %{"world" => %{"revision" => ^next}}} = world(one, laptop)
+      assert complete?(laptop)
+
+      for number <- 1..next do
+        assert {200, %{"world" => %{"revision" => ^number}}} = world(one, laptop, number)
+      end
+
+      assert Enum.take(numbers(laptop), length(kept)) == kept or
+               MapSet.subset?(MapSet.new(kept), MapSet.new(numbers(laptop)))
+    end
+
+    # The claim takes the render lock to count what is stored, and it is the
+    # last lock its transaction takes, as the order has it.
+    test "is claimed by a second tenant under the render lock, taken after every other of its transaction",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      run_jobs()
+      two = tenant!("https://two.example")
+      material = Map.take(mint!(two, %{label: "work"}), ~w(enrollment_id nonce))
+      test = self()
+      handler = {__MODULE__, :locks, System.unique_integer([:positive])}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, %{query: query} = metadata, _config ->
+          if self() == test and query =~ "advisory_xact_lock",
+            do: send(test, {handler, metadata.params})
+        end,
+        nil
+      )
+
+      assert {200, _attached} =
+               as_device(laptop, hd(one.networks), :post, "/overlay/enroll/attach", material)
+
+      :telemetry.detach(handler)
+      keys = handler |> drained([]) |> List.flatten() |> Enum.filter(&is_binary/1) |> Enum.uniq()
+      assert ("node_events:" <> laptop.id) in keys
+      assert List.last(keys) == "overlay:render", inspect(keys)
     end
 
     # A device one tenant has is pruned to its newest revisions, and what is
@@ -2819,7 +3070,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert next == alone + 1
     end
 
-    test "numbers no change of shape alone once a document has named the second, though each revision until then was a number",
+    test "numbers no change of shape alone once a second has claimed it, though each revision until then was a number",
          %{one: one} do
       laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
       reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
@@ -2846,8 +3097,8 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert Enum.map(worlds(kept(laptop), one), &{&1.number, &1.stored_revision}) ==
                for(n <- 1..newest, do: {n, n})
 
-      # No stored World names the second's network now, and one did. A change
-      # of shape alone is no number.
+      # The second has claimed the device, and no stored World names its
+      # network now. A change of shape alone is no number.
       [^newest, _policied, plain] = shape_only!(one, laptop)
       assert plain == newest + 2
       assert complete?(laptop)

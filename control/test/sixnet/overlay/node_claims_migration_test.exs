@@ -20,7 +20,10 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
 
   # What has changed `node_claims` since, which goes down before it and up
   # after it, as a rollback and a migration run them.
-  @later [{"20261228000100_add_claim_expiry.exs", 20_261_228_000_100}]
+  @later [
+    {"20261228000100_add_claim_expiry.exs", 20_261_228_000_100},
+    {"20261229000130_add_claim_stored_revisions.exs", 20_261_229_000_130}
+  ]
 
   setup_all do
     [migration | later] =

@@ -41,7 +41,7 @@ defmodule Sixnet.Overlay.TenantView do
       change to `gateway` or `egress` alone is not counted, its own included,
       since those are not read from the stored document. The count goes on
       from the numbers the tenant read while the device was its alone: see
-      "What was stored while the device was the tenant's alone".
+      "What was stored before another claimed the device".
     * **The shape of the World** is the first version's or the second's, and
       it is the second's while any network the node is in has a policy: the
       other tenant's among them. The tenant is shown every World in the
@@ -61,7 +61,7 @@ defmodule Sixnet.Overlay.TenantView do
   (`Sixnet.Overlay.TenantRevisions`), which a device one tenant has does not
   need: it is read by its stored numbers.
 
-  ## What was stored while the device was the tenant's alone
+  ## What was stored before another claimed the device
 
   A tenant that has a device alone reads it by its stored numbers, every
   stored revision one of its own. When a second tenant claims the device the
@@ -70,16 +70,45 @@ defmodule Sixnet.Overlay.TenantView do
   would each be the other tenant's doing, and would break a reader that kept
   the last number it saw.
 
-  So a stored revision counts by its stored number, whatever it changed, for
-  as long as no stored revision of that document up to it names a network of
-  another tenant's (`cutter/2`, `others?`). From the first that does, a
-  revision counts where the tenant's cut changed, as above, under the next
-  number after the last. Two neighbouring numbers from the first part may
-  read the same: a change of the World's shape alone, or of `gateway` or
-  `egress` alone, was given a number then and still has it.
+  So for the tenant that enrolled the device, what was stored when another
+  first claimed it counts by its stored number, whatever it changed
+  (`cutter/2`, `alone?`). What is stored after counts where the tenant's cut
+  changed, as above, under the next number after the last. Two neighbouring
+  numbers from the first part may read the same: a change of the World's
+  shape alone, or of `gateway` or `egress` alone, was given a number then and
+  still has it.
 
-  That is read off the stored documents and not off the claims or the clock,
-  so that every way of numbering gives the same numbers whenever it is done.
+  A tenant that did not enroll the device has no such part. Another had the
+  device first, so every stored revision is counted by the cut. It counts
+  from 1 and reads nothing of what was stored before it came, whatever is
+  left of that.
+
+  The line is the claim, and not the first document that names the other
+  tenant. A second tenant that claims the device and is never written into
+  its documents still ends the first's stored numbering: from the claim on, a
+  change of shape alone takes no number. Were the line at the first document
+  that names the second, the first tenant could tell when the second's place
+  was first written, by whether such a change took a number. The claim it can
+  tell anyway: `shared?/2` is so from that instant.
+
+  Where the line falls is a stored fact and not a comparison of times. A
+  claim on a device that is already on the network records the numbers of the
+  device's newest stored World and config, read under the render lock in the
+  claim's own transaction (`Sixnet.Overlay.Nodes.claim/3`). Every revision is
+  stored under that lock, so each is either among those the claim counted or
+  is stored after the claim is there. A revision the first tenant has read by
+  its stored number is therefore never judged again as one from after the
+  claim, and none stored after it is taken for one from before. A claim is
+  never deleted, and each revision is judged by its own number alone, so
+  every way of numbering gives the same numbers whenever it is done, and none
+  reads a device's history to number one revision.
+
+  A claim made before those numbers were recorded has none. For such a claim
+  a revision is from before it if it is dated before the claim was made: the
+  revision's `at` against the claim's `claimed_at`. Those are two clocks, and
+  a revision stored within their difference of the claim can fall on the
+  wrong side. It is the best that is known of such a claim, and it is asked
+  only when a device's numbers are counted from its stored history.
 
   ## A revision the tenant has no place in
 
@@ -140,7 +169,7 @@ defmodule Sixnet.Overlay.TenantView do
   @spec own(Ecto.UUID.t(), Ecto.UUID.t(), :current | pos_integer()) ::
           %{world: revision(), config: revision()}
   def own(node_id, tenant_id, revision) do
-    view = cutter(tenant_id, NodeClaims.enroller(node_id))
+    view = cutter(tenant_id, [node_id] |> NodeClaims.order() |> Map.get(node_id, []))
     known = TenantRevisions.read(node_id, tenant_id, revision)
     read = &read(&1, Map.fetch!(known, &1), node_id, revision, view)
 
@@ -230,11 +259,11 @@ defmodule Sixnet.Overlay.TenantView do
 
       behind ->
         own = networks(tenant_id)
-        enrolled = NodeClaims.enrolled_among(behind, tenant_id)
+        claims = NodeClaims.order(behind)
         history = TenantRevisions.history(:config, behind)
 
         Map.new(behind, fn node_id ->
-          view = view(own, node_id in enrolled)
+          view = view(own, Map.get(claims, node_id, []), tenant_id)
 
           {node_id,
            {:ok, history |> Map.get(node_id, []) |> numbered(:config, view) |> pick(:current)}}
@@ -263,35 +292,40 @@ defmodule Sixnet.Overlay.TenantView do
   Those two are the same in every revision the tenant reads (`at_home/3`), so
   they number nothing.
 
-  `others?` is whether it names a network of another tenant's: a World by an
-  address, a config by a place or a lapse, or by a place that carries its own
-  `origin`, which one does only once a second tenant has the node. Until a
-  stored document does, the device was the tenant's alone as far as the
-  documents say, and its revisions are counted as they were read then. See
-  "What was stored while the device was the tenant's alone".
+  `alone?` is whether a stored revision of a document is from before another
+  claimed the device: the tenant enrolled it, and the revision is one the
+  earliest claim on it that is not the tenant's counted. Such a revision is
+  numbered as it was read then. See "What was stored before another claimed
+  the device".
 
-  `enroller` is `Sixnet.Overlay.NodeClaims.enroller/1`'s answer for the node.
+  `claims` are `Sixnet.Overlay.NodeClaims.order/1`'s for the node.
   """
-  @spec cutter(Ecto.UUID.t(), {:ok, Ecto.UUID.t() | nil} | :none) :: TenantRevisions.view()
-  def cutter(tenant_id, enroller), do: view(networks(tenant_id), enroller == {:ok, tenant_id})
+  @spec cutter(Ecto.UUID.t(), [{Ecto.UUID.t() | nil, NodeClaims.made()}]) ::
+          TenantRevisions.view()
+  def cutter(tenant_id, claims), do: view(networks(tenant_id), claims, tenant_id)
 
-  defp view(own, enrolled?),
-    do: %{cut: &counted(&1, &2, own, enrolled?), others?: &others?(&1, &2, own)}
-
-  defp others?(:world, document, own),
-    do: document |> listed("addresses") |> Enum.any?(&(not address?(&1, own)))
-
-  defp others?(:config, document, own) do
-    places = listed(document, "grants")
-
-    Enum.any?(places ++ listed(document, "lapsed"), &(not network?(&1, own))) or
-      Enum.any?(places, &(is_map(&1) and Map.has_key?(&1, "origin")))
+  defp view(own, claims, tenant_id) do
+    enrolled? = match?([{^tenant_id, _made} | _later], claims)
+    %{cut: &counted(&1, &2, own, enrolled?), alone?: alone(claims, tenant_id)}
   end
 
-  defp listed(document, key) do
-    case document do
-      %{^key => entries} when is_list(entries) -> entries
-      _absent -> []
+  # The enrolling claim is the tenant's: alone until another's.
+  defp alone([{tenant_id, _made} | later], tenant_id) do
+    case Enum.find(later, fn {other, _made} -> other != tenant_id end) do
+      nil -> fn _document, _revision -> true end
+      {_other, made} -> &before?(&1, &2, made)
+    end
+  end
+
+  # Another had the device first, or nobody has.
+  defp alone(_claims, _tenant_id), do: fn _document, _revision -> false end
+
+  # Whether the claim counted the revision among what was stored. By its date
+  # for a claim that kept no count: see the moduledoc.
+  defp before?(document, revision, made) do
+    case Map.fetch!(made, document) do
+      nil -> DateTime.compare(revision.at, made.at) == :lt
+      stored -> revision.revision <= stored
     end
   end
 

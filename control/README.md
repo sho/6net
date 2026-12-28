@@ -158,6 +158,18 @@ Rolling the release back needs nothing: the tables are left, and unread.
 Rolling the migration back drops them, and the numbers with them; they are
 filled again from the stored revisions the next time this release runs.
 
+Migration `20261229000130` adds two columns to `node_claims`, `stored_world`
+and `stored_config`, both null in every row there is: it rewrites none. A
+claim on a device that is already on the network records in them the numbers
+of the device's newest stored World and config, which is where the enrolling
+tenant's stored numbers end (see [One device, two
+tenants](#one-device-two-tenants)). They are a projection of the claim's
+event, so a rebuild of the node's rows from its events keeps them. A claim
+made before this release, or by an instance of the release before while one
+still runs, has neither, and is read by the time it was made. Such a claim
+takes the render lock for the rest of its transaction, as a render does, and
+it is the last lock that transaction takes.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
@@ -1144,13 +1156,23 @@ renewed, closes or is let go of:
 - `revision` and `at` number and date the changes to what this tenant is shown,
   and `?revision=` takes that number. A change to `gateway` or `egress` alone
   is not counted, nor is a change of the World's shape alone.
-- What was stored while the device was the tenant's alone keeps its stored
-  number and time, whatever it changed: each revision of a document up to the
-  first that names a network of another tenant's. So the tenant that had the
-  device first reads on from the numbers and times it had, and each number it
-  could read before a second tenant claimed the device still reads the same
-  World or config. The rule above applies from that revision on, and from 1
-  for a tenant that came to the device later.
+- What was stored when another tenant first claimed the device keeps its
+  stored number and time, whatever it changed, for the tenant that enrolled
+  the device. So that tenant reads on from the numbers and times it had, and
+  each number it could read before a second tenant claimed the device still
+  reads the same World or config. The rule above applies to everything stored
+  after that claim, whether or not the second tenant is ever written into the
+  device's documents. It applies from 1 for a tenant that came to the device
+  later, which reads nothing of what was stored before it came.
+- Where that line falls is a fact the claim records: the numbers of the
+  device's newest stored World and config, read under the render lock in the
+  claim's own transaction. No time is compared, so the line does not move
+  with a clock, and a revision is stored either before the claim counts or
+  after the claim is there. A second tenant's claim so holds the render lock
+  from its count to the end of its transaction. A claim made before this was
+  recorded has no such numbers; its line is by date, the revision's `at`
+  against when the claim was made, and that is read only when a device's
+  numbers are counted again from its stored history.
 - The World's rules are read in one shape, each with `port_ranges`, under
   `renderer_version` 2, whichever shape the device was given, in every
   revision. Ports next to each other are one range: `ports: [22, 8080, 8081,
@@ -1202,9 +1224,17 @@ What this reading does not do:
   rules with `port_ranges` under 2 on one another tenant has ever claimed, in
   every revision, those from before the other came included. And putting or
   removing a policy that changes no rule takes a number on a device it has
-  alone and none there. The numbers do not say it by where they start: the
-  first tenant reads on from the numbers and times it had when a second
-  attaches, and the second counts from 1 as it would for a new device. A
+  alone, and none from the instant another tenant claims it. So a tenant can
+  tell that another tenant has, or has had, a claim on a device it enrolled,
+  from the instant of that claim: by the shape of the World, and by whether
+  a change of shape alone takes a number. Where the tenant has a sign-in
+  address it need not ask: each of its places in the config carries `origin`
+  from that instant. None of these says anything later of the other's claim:
+  not when it was first written into the device, nor whether it has lapsed,
+  been renewed or been let go. The numbers do not say it by where they
+  start: the first tenant reads on from the numbers and times it had when a
+  second attaches, and the second counts from 1 as it would for a new
+  device, whatever was stored before it came. A
   tenant can also ask by letting its own claim lapse, or closing its own
   networks: it then reads `gateway: null` on a device another tenant has
   ever claimed, and the stored gateway on one it has alone. That says the

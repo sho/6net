@@ -126,12 +126,29 @@ defmodule Sixnet.Overlay.Nodes do
            :ok <- active(node_id),
            :ok <- shareable(node_id),
            nil <- NodeClaims.live_for(node_id, tenant_id) do
+        payload = Map.put(payload, "stored", stored(node_id))
         append(actor, node_id, [%{kind: "claimed", payload: payload}], tenant_id)
       else
         %NodeClaim{} -> {:error, :already_claimed}
         {:error, reason} -> {:error, reason}
       end
     end)
+  end
+
+  # The numbers of the node's newest stored World and config, read under the
+  # render lock, which this transaction then holds to its end. So no revision
+  # is stored between this read and the claim: every stored revision is
+  # either one of these or older, or is written after the claim is there to
+  # be seen. It is where the enrolling tenant's stored numbers stop
+  # (`Sixnet.Overlay.TenantView`, "What was stored before another claimed the
+  # device"), and a line drawn by two clocks would move.
+  #
+  # The render lock is the last this transaction takes, as the order has it
+  # (`Sixnet.Overlay`).
+  defp stored(node_id) do
+    Store.lock!(Repo)
+    %{world: world, config: config} = Store.newest(Repo, node_id)
+    %{"world" => world, "config" => config}
   end
 
   # A device somebody carries or keeps: a tenant's person's or its machine's.

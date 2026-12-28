@@ -4,9 +4,9 @@ defmodule Sixnet.Overlay.TenantRevisions do
   too, kept as stored facts.
 
   `Sixnet.Overlay.TenantView` says what the numbers are: the stored numbers
-  for as long as the device's documents name no network of another tenant's,
-  and from then one for each time the tenant's cut of a document changed
-  (`counted/3`). This keeps them. Counting them from
+  of what was stored before another claimed the device, for the tenant that
+  enrolled it, and from then one for each time the tenant's cut of a document
+  changed (`counted/3`). This keeps them. Counting them from
   the stored revisions on every read has no end, and counting them from the
   newest few moves a tenant's numbers and times with every write of the other
   tenant's once there are more than that. A row here is written once, when
@@ -18,8 +18,7 @@ defmodule Sixnet.Overlay.TenantRevisions do
   config it stores, in the transaction that stores it and under its lock. For
   a device that more than one tenant has ever claimed it adds a
   `Sixnet.Overlay.TenantRevision` for each tenant whose cut the new revision
-  changed, by `Sixnet.Overlay.TenantView.counts?/3`, and for a tenant whose
-  numbers are still the stored ones, whatever the revision changed. It moves the
+  changed, by `Sixnet.Overlay.TenantView.counts?/3`. It moves the
   `Sixnet.Overlay.TenantRevisionMark` of the device and document to the new
   revision. The rows and the mark are written together or not at all.
 
@@ -83,9 +82,9 @@ defmodule Sixnet.Overlay.TenantRevisions do
   stored while a device was one tenant's alone was another: before it that
   tenant was numbered by its cut from the first, to lower numbers. An append
   goes on from the newest row whichever numbered it, so such rows stay as
-  they are and the tenant's numbers go up from them. Rows kept from before a change to the
-  cut have to be filled again, and `fill_all/0` leaves a device whose rows
-  are complete as it is.
+  they are and the tenant's numbers go up from them. Rows kept from before a
+  change to the cut have to be filled again, and `fill_all/0` leaves a device
+  whose rows are complete as it is.
 
   ## What still reads a stored revision
 
@@ -121,10 +120,10 @@ defmodule Sixnet.Overlay.TenantRevisions do
           at: DateTime.t()
         }
 
-  @typedoc "A tenant's cut of a document, and whether a document names another tenant's network."
+  @typedoc "A tenant's cut of a document, and whether a stored revision is from before another claimed the device."
   @type view :: %{
           cut: (document(), map() -> map()),
-          others?: (document(), map() -> boolean())
+          alone?: (document(), %{revision: pos_integer(), at: DateTime.t()} -> boolean())
         }
 
   @typedoc "What is known of a tenant's revision: its row, none, or that the rows are not complete."
@@ -231,9 +230,13 @@ defmodule Sixnet.Overlay.TenantRevisions do
     :ok
   end
 
-  # One more row for each tenant the new revision counts for: by its cut,
-  # against the one its newest row counted, or by its stored number where the
-  # device is still the tenant's alone as far as its documents say.
+  # One more row for each tenant the new revision counts for: by its stored
+  # number where it is from before another claimed the device the tenant
+  # enrolled, and otherwise by the tenant's cut, against the one its newest
+  # row counted. The same two questions `counted/3` asks, of this revision
+  # alone. A claim holds the render lock while it counts what is stored, so
+  # the first is so here only for a claim that kept no count and is read by
+  # its date.
   defp append(repo, document, %{node_id: node_id} = written, tenants) do
     newest = Map.new(tenants, &{&1, latest(repo, node_id, &1, document)})
     counted = for {_tenant_id, %TenantRevision{stored_revision: at}} <- newest, do: at
@@ -245,14 +248,11 @@ defmodule Sixnet.Overlay.TenantRevisions do
         before = last && view.cut.(document, Map.fetch!(counted, last.stored_revision).rendered)
 
         cond do
-          # A tenant with no row yet starts at 1. Were this not the first
-          # stored revision, the tenant would have a row: a tenant the
-          # device is alone with has one for every stored revision.
+          view.alone?.(document, written) ->
+            [row(node_id, tenant_id, document, written.revision, written)]
+
           TenantView.counts?(document, before, view.cut.(document, written.rendered)) ->
             [row(node_id, tenant_id, document, if(last, do: last.number + 1, else: 1), written)]
-
-          alone?(repo, document, written, last, view) ->
-            [row(node_id, tenant_id, document, written.revision, written)]
 
           true ->
             []
@@ -261,44 +261,6 @@ defmodule Sixnet.Overlay.TenantRevisions do
 
     repo.insert_all(TenantRevision, rows)
     :ok
-  end
-
-  # Whether no stored revision of the document up to this one names another
-  # tenant's network. Only a tenant numbered one for one so far can be: every
-  # revision counts while it is so. The rows cannot say that it is, since a
-  # tenant whose every revision changed its cut is numbered the same, so the
-  # stored revisions before this one are asked. That is rare: it is asked
-  # only of a revision that changes nothing in the tenant's cut.
-  defp alone?(repo, document, written, last, view) do
-    one_for_one? =
-      case last do
-        nil -> true
-        row -> row.number == row.stored_revision and row.stored_revision == written.revision - 1
-      end
-
-    one_for_one? and not view.others?.(document, written.rendered) and
-      not Enum.any?(named(repo, document, written), &view.others?.(document, &1))
-  end
-
-  # As much of each stored revision before this one as says whose networks it
-  # names.
-  defp named(repo, :world, %{node_id: node_id, revision: revision}) do
-    from(row in WorldRevision,
-      where: row.node_id == ^node_id and row.revision < ^revision,
-      select: %{"addresses" => fragment("?->'addresses'", row.rendered)}
-    )
-    |> repo.all()
-  end
-
-  defp named(repo, :config, %{node_id: node_id, revision: revision}) do
-    from(row in NodeConfigRevision,
-      where: row.node_id == ^node_id and row.revision < ^revision,
-      select: %{
-        "grants" => fragment("?->'grants'", row.rendered),
-        "lapsed" => fragment("?->'lapsed'", row.rendered)
-      }
-    )
-    |> repo.all()
   end
 
   @doc """
@@ -334,31 +296,31 @@ defmodule Sixnet.Overlay.TenantRevisions do
   The stored revisions that are a tenant's own, oldest first, each with the
   number the tenant reads it by. `view` is `Sixnet.Overlay.TenantView.cutter/2`'s.
 
-  Until a stored revision names another tenant's network, each counts by its
-  stored number. From the first that does, one counts where it changes the
-  tenant's cut, by `Sixnet.Overlay.TenantView.counts?/3`, under the next
-  number after the last.
+  One from before another claimed the device the tenant enrolled counts by
+  its stored number, whatever it changed. Any other counts where it changes
+  the tenant's cut, by `Sixnet.Overlay.TenantView.counts?/3`, under the next
+  number after the last. Each is judged by itself, so a number never depends
+  on what else of the history is there.
 
   The one fold a fill and a read of the whole history both number by.
   """
   @spec counted([stored()], document(), view()) :: [{stored(), pos_integer()}]
-  def counted(history, document, %{cut: cut, others?: others?}) do
-    start = %{alone?: true, last: nil, number: 0, counted: []}
+  def counted(history, document, %{cut: cut, alone?: alone?}) do
+    start = %{last: nil, number: 0, counted: []}
 
     history
     |> Enum.reduce(start, fn revision, state ->
       mine = cut.(document, revision.rendered)
-      alone? = state.alone? and not others?.(document, revision.rendered)
 
       cond do
-        alone? ->
+        alone?.(document, revision) ->
           count(state, revision, mine, revision.revision)
 
         TenantView.counts?(document, state.last, mine) ->
-          count(%{state | alone?: false}, revision, mine, state.number + 1)
+          count(state, revision, mine, state.number + 1)
 
         true ->
-          %{state | alone?: false}
+          state
       end
     end)
     |> Map.fetch!(:counted)
@@ -369,10 +331,10 @@ defmodule Sixnet.Overlay.TenantRevisions do
     do: %{state | last: mine, number: number, counted: [{revision, number} | state.counted]}
 
   # Each tenant with its view of a document, by the networks it has now and
-  # whether it enrolled the node.
+  # the claims there have been on the node.
   defp cuts(node_id, tenants) do
-    enroller = NodeClaims.enroller(node_id)
-    for tenant_id <- tenants, do: {tenant_id, TenantView.cutter(tenant_id, enroller)}
+    claims = [node_id] |> NodeClaims.order() |> Map.get(node_id, [])
+    for tenant_id <- tenants, do: {tenant_id, TenantView.cutter(tenant_id, claims)}
   end
 
   defp row(node_id, tenant_id, document, number, %{revision: revision, at: at}) do
