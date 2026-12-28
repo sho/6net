@@ -27,19 +27,31 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
 
   ## What is answered
 
-  - What the control plane answered, unchanged, when it answered: `200
-    {"status":"revoked"}`, also for a node that was revoked already; `401
-    unauthorized`; `429 rate_limited`; `503 revocation_unavailable`.
+  - What the control plane answered, its status and body unchanged, when it
+    answered in JSON: `200 {"status":"revoked"}`, also for a node that was
+    revoked already; `401 unauthorized`; `429 rate_limited`; `503
+    revocation_unavailable`. It is always sent on as JSON.
   - `401 unauthorized`, without asking, for a body that is not a node id and a
     credential of a length either can have: what the control plane says of
     one.
   - `429 rate_limited` with `Retry-After`, without asking, to a caller who has
-    asked ten times in ten minutes. The control plane counts withdrawals by
-    the address they come from, and every one passed on comes from this
-    service's. Its limit is thirty a minute, so one caller cannot use it up.
+    asked ten times in ten minutes. It is a count of every request, since
+    nothing here can tell a right credential from a wrong one. So anybody who
+    shares a caller's address, behind the same NAT or in the same IPv6 `/64`,
+    can use the count up with one request a minute, and a device there is
+    then told 429 until they stop: it removes nothing and can be run again.
+    The control plane counts only those whose credential failed, thirty a
+    minute for the address they come from, which for all of these is this
+    service's; a node with its credential is not counted there.
   - `503 revocation_unavailable` when the control plane did not answer, or
-    answered with a redirect. `6net leave` then removes nothing and can be run
-    again.
+    answered with a redirect, with something that is not JSON, or at more
+    length than any answer of its has. `6net leave` then removes nothing and
+    can be run again.
+  - `503 revocation_unavailable` with `Retry-After`, and nothing sent, while
+    the service is paused, for whatever reason. What is at the control
+    plane's address is then not known to be the control plane, and is not
+    given a node's credential. The device leaves when the service has been
+    resumed.
   """
 
   use SixnetAccountsWeb, :controller
@@ -52,11 +64,19 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
   @node_id_bytes 64
   @credential_bytes 512
 
+  # A pause lasts until somebody has looked: no sooner than this.
+  @paused_retry_seconds "300"
+
   def revoke(conn, _params) do
     with {:ok, node_id, credential} <- asked(conn.body_params),
          :ok <- RateLimit.hit(:node_withdrawal_by_caller, ClientAddress.caller(conn)),
-         {:ok, {status, body, type}} <- Client.withdraw_node(node_id, credential) do
-      conn |> put_resp_header("content-type", type) |> send_resp(status, body)
+         {:ok, {status, body}} <- Client.withdraw_node(node_id, credential) do
+      # Always as JSON, and never as whatever it might be taken for: this is
+      # the address people sign in at.
+      conn
+      |> put_resp_content_type("application/json")
+      |> put_resp_header("x-content-type-options", "nosniff")
+      |> send_resp(status, body)
     else
       :malformed ->
         error(conn, 401, "unauthorized")
@@ -66,6 +86,11 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
 
       {:error, :no_answer} ->
         error(conn, 503, "revocation_unavailable")
+
+      {:error, :paused} ->
+        conn
+        |> put_resp_header("retry-after", @paused_retry_seconds)
+        |> error(503, "revocation_unavailable")
     end
   end
 
