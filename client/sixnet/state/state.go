@@ -50,6 +50,21 @@ var (
 )
 
 type (
+	// HeldDirError is a state directory that is locked while its lock file
+	// (`.lock`, in the directory) is free: the holder is a 6net from before
+	// the lock was a file, or another program that has the directory open
+	// and has locked it. It is ErrBusy to errors.Is, and carries the exit
+	// code exitcodes.Temporary like any held directory; its own text says
+	// which case this is, and names the process the system's lock table
+	// gives for the directory where it gives one (PID, Command; Linux).
+	HeldDirError = internal.HeldDirError
+	// LockFileError is a state directory whose lock file is not one 6net
+	// made: a link, a file with a second name, one its group or everybody
+	// may open, or one that is neither the directory owner's, root's, nor
+	// the running account's. It carries the exit code exitcodes.Usage, and
+	// nothing is started again for it.
+	LockFileError = internal.LockFileError
+
 	Store               = internal.Store
 	Node                = internal.Node
 	Enrollment          = internal.Enrollment

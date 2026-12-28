@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 )
@@ -25,10 +23,7 @@ func occupied(t *testing.T, origin string) (dir string, node *state.Store) {
 	node = &state.Store{Dir: dir}
 	mustDo(t, node.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin}))
 	mustDo(t, node.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
-	running, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
-	mustDo(t, err)
-	t.Cleanup(func() { running.Close() })
-	mustDo(t, unix.Flock(int(running.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	running(t, dir)
 	return dir, node
 }
 
@@ -61,6 +56,56 @@ func TestACommandOnAHeldStateDirectoryExitsTemporary(t *testing.T) {
 			}
 			if !node.HoldsMachine() {
 				t.Error("the identity was deleted in a directory something else holds")
+			}
+		})
+	}
+}
+
+// A state directory that is held by something that does not hold its lock
+// file: a 6net from before the lock was a file, or any other program that
+// has the directory open and has locked it. A command is as busy there as on
+// any held directory, exit 75 and nothing done, and it says which case this
+// is without saying which of the two programs it is. `status` reads it as
+// it reads any other.
+func TestACommandOnADirectoryHeldByWhatIsNotACurrent6netExitsTemporaryAndSaysSo(t *testing.T) {
+	for name, args := range map[string][]string{
+		"serve":       {"serve", "--userspace"},
+		"daemon":      {"daemon", "--userspace"},
+		"leave --yes": {"leave", "--yes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := &events{}
+			origin := revokingOrigin(t, seen)
+			dir := t.TempDir()
+			node := &state.Store{Dir: dir}
+			mustDo(t, node.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+			mustDo(t, node.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
+			runningBefore(t, dir)
+			m := noService
+			m.events = seen
+
+			code, out, stderr := run6net(t, m, append(args, "--state-dir", dir)...)
+			if code != 75 {
+				t.Errorf("exit %d, want 75: %s%s", code, out, stderr)
+			}
+			for _, want := range []string{"is locked by a program that is not a current 6net", "a 6net from before the lock was a file, or another program"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("the command did not say %q:\n%s", want, stderr)
+				}
+			}
+			if strings.Contains(stderr, state.ErrBusy.Error()) {
+				t.Errorf("the command also said another 6net program holds the directory:\n%s", stderr)
+			}
+			if seen.all() != "" {
+				t.Errorf("the command did %q in a directory that is held", seen.all())
+			}
+			if !node.HoldsMachine() {
+				t.Error("the identity was deleted in a directory something else holds")
+			}
+
+			code, out, stderr = run6net(t, m, "status", "--state-dir", dir)
+			if code != 0 || !strings.Contains(out, joinedNode) {
+				t.Errorf("status on that directory: exit %d: %s%s", code, out, stderr)
 			}
 		})
 	}
@@ -114,10 +159,7 @@ func TestStagingAnEnrollmentInAHeldStateDirectoryExitsTemporary(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			running, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
-			mustDo(t, err)
-			defer running.Close()
-			mustDo(t, unix.Flock(int(running.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+			running(t, dir)
 
 			code, out, stderr := run6net(t, noService, append(args, "--state-dir", dir)...)
 			if code != 75 {
@@ -126,7 +168,8 @@ func TestStagingAnEnrollmentInAHeldStateDirectoryExitsTemporary(t *testing.T) {
 			if !strings.Contains(stderr, state.ErrBusy.Error()) {
 				t.Errorf("the command did not say the directory is in use:\n%s", stderr)
 			}
-			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			// The lock file is the holder's, and is all there is.
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != ".lock" {
 				t.Errorf("something was written in a directory that is held: %v, %v", entries, err)
 			}
 		})

@@ -182,9 +182,27 @@ func TestLogoutReadsWhetherTheDeviceWasRevokedInTheDirectoryItOpened(t *testing.
 	}
 }
 
-// running holds a state directory as a program that is running the device
-// there does, until it is closed.
-func running(t *testing.T, dir string) *os.File {
+// holder is a state directory held by a program that is running the device
+// there, until it is closed.
+type holder struct{ release func() }
+
+func (h holder) Close() error { h.release(); return nil }
+
+// running holds a state directory as a program of this version that is
+// running the device there does, its lock file and the directory both
+// (state.Occupy), until it is closed.
+func running(t *testing.T, dir string) holder {
+	t.Helper()
+	release, err := state.Occupy(dir)
+	mustDo(t, err)
+	t.Cleanup(release)
+	return holder{release: release}
+}
+
+// runningBefore holds a state directory as every program from before the
+// lock was a file does, and as anything else that has the directory open
+// can: the lock on the directory alone.
+func runningBefore(t *testing.T, dir string) *os.File {
 	t.Helper()
 	held, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
 	mustDo(t, err)
@@ -218,10 +236,21 @@ func isHeld(t *testing.T, dir string) bool {
 // to write. Run again once the directory is free, logout asks the account
 // and finishes.
 func TestLogoutOfADirectorySomethingElseHoldsAsksTheAccountNothing(t *testing.T) {
+	t.Run("held by a current 6net", func(t *testing.T) {
+		logoutOfAHeldDirectory(t, func(t *testing.T, dir string) io.Closer { return running(t, dir) }, state.ErrBusy.Error())
+	})
+	// The lock on the directory alone, which is every 6net from before the
+	// lock was a file and anything else that has the directory open.
+	t.Run("held by what is not a current 6net", func(t *testing.T) {
+		logoutOfAHeldDirectory(t, func(t *testing.T, dir string) io.Closer { return runningBefore(t, dir) }, "is locked by a program that is not a current 6net")
+	})
+}
+
+func logoutOfAHeldDirectory(t *testing.T, hold func(*testing.T, string) io.Closer, says string) {
 	seen := &events{}
 	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
 	dir, node, auth := signedIn(t, accounts.URL)
-	daemon := running(t, dir)
+	daemon := hold(t, dir)
 
 	m := noService
 	m.root = true
@@ -233,7 +262,7 @@ func TestLogoutOfADirectorySomethingElseHoldsAsksTheAccountNothing(t *testing.T)
 	if code != 75 {
 		t.Errorf("logout of a directory that is in use exited %d, want 75, the one answer for a directory that is held", code)
 	}
-	for _, want := range []string{state.ErrBusy.Error(), "Nothing was removed, here or from your account"} {
+	for _, want := range []string{says, "Nothing was removed, here or from your account"} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("logout did not say %q:\n%s", want, stderr)
 		}
