@@ -1199,16 +1199,74 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     assert {200, %{"address" => "fd06:" <> _}} =
              api(native, :get, "/networks/#{personal.id}/nodes/#{laptop}")
 
+    # The period is lowered, and she signs in again on the device. Neither
+    # time moves earlier: the one `6net devices` reads here, and the claim's,
+    # which is what the device's config and `6net status` say.
+    shown = fn token ->
+      assert {200, %{"devices" => [%{"node_id" => ^laptop, "sign_in_expires_at" => at}]}} =
+               cli(ctx, token, :get, "/devices")
+
+      {:ok, at, 0} = DateTime.from_iso8601(at)
+      at
+    end
+
+    assert shown.(renewed) == renewed_until
+    Application.put_env(:sixnet_accounts, DeviceExpiry, days: 30)
+    on_exit(fn -> Application.delete_env(:sixnet_accounts, DeviceExpiry) end)
+
+    lowered = cli_login!(ctx, browser, "laptop", laptop)
+    assert DeviceExpiry.waiting() == %{unsent: 0, lapsed: 0}
+    assert shown.(lowered) == renewed_until
+    assert {^renewed_until, false} = claim.()
+    assert {401, %{"error" => "unauthorized"}} = cli(ctx, renewed, :get, "/me")
+    Application.delete_env(:sixnet_accounts, DeviceExpiry)
+
+    # Something other than this service moves the claim later. Her next login
+    # gives a time later than the one here, so it is sent, and the control
+    # plane answers the later one it holds: the claim is brought down to ours.
+    moved = DateTime.add(renewed_until, 30 * 86_400)
+
+    assert %{"claim_expires_at" => _moved} =
+             api!(native, :put, "/nodes/#{laptop}/claim-expiry", 200, %{expires_at: moved})
+
+    assert {^moved, false} = claim.()
+
+    latest = cli_login!(ctx, browser, "laptop", laptop)
+    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
+
+    assert %Device{
+             sign_in_expires_at: ours,
+             sign_in_expiry_send: nil,
+             sign_in_shorten_refused_at: nil
+           } = Repo.get!(Device, laptop)
+
+    assert DateTime.compare(ours, renewed_until) == :gt
+    assert DateTime.compare(ours, moved) == :lt
+    assert {^ours, false} = claim.()
+    assert shown.(latest) == ours
+
+    # An operator cuts sign-ins down. That is the one thing that moves a time
+    # earlier: here at once, and in the claim once the worker has sent it.
+    assert DeviceExpiry.cut(7, ada.id) == 1
+    eventually(fn -> DeviceExpiry.deliver(laptop) == :ok end)
+
+    assert %Device{sign_in_expires_at: cut_to, sign_in_expiry_send: nil} =
+             Repo.get!(Device, laptop)
+
+    assert_in_delta days.(cut_to), 7, 0.01
+    assert {^cut_to, false} = claim.()
+    assert shown.(latest) == cut_to
+
     # Lapsed again, it can still be logged out: `6net logout` removes the
     # device with the token it has, and that ends the token.
     Repo.update_all(from(d in Device, where: d.node_id == ^laptop),
       set: [sign_in_expires_at: past]
     )
 
-    assert {401, %{"error" => "device_expired"}} = cli(ctx, renewed, :get, "/me")
-    assert {200, %{"removed" => ^laptop}} = cli(ctx, renewed, :delete, "/device")
+    assert {401, %{"error" => "device_expired"}} = cli(ctx, latest, :get, "/me")
+    assert {200, %{"removed" => ^laptop}} = cli(ctx, latest, :delete, "/device")
     deliver_all()
-    assert {401, %{"error" => "unauthorized"}} = cli(ctx, renewed, :get, "/me")
+    assert {401, %{"error" => "unauthorized"}} = cli(ctx, latest, :get, "/me")
     assert %{"status" => "revoked"} = api!(native, :get, "/nodes/#{laptop}", 200)
   end
 

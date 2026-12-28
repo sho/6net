@@ -10,6 +10,7 @@ defmodule SixnetAccounts.Release do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Control.Events
   alias SixnetAccounts.Control.Handles
   alias SixnetAccounts.Control.HistoricalHolds
@@ -146,6 +147,54 @@ defmodule SixnetAccounts.Release do
       %Account{id: id} -> {:ok, id}
       nil -> {:error, :no_such_account}
     end
+  end
+
+  @doc """
+  Brings every device's sign-in that runs later than `days` from now down to
+  that, for every account, and answers how many.
+
+      bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_sign_ins(7)'
+
+  It cuts people off before the date they were shown, on purpose: for after a
+  compromise. `0` lapses every device now. Each device's token is refused from
+  the new time at once, and the control API is told within a minute or so by
+  the running service. A person signs in again on the device as usual.
+  It does not reach a token that is bound to no device yet, or to a device
+  this service has no row for. See "Cutting sign-ins down" in the README.
+  """
+  def cut_sign_ins(days) when is_integer(days) and days >= 0 do
+    count = with_repo(fn -> DeviceExpiry.cut(days) end)
+    IO.puts("cut: #{count} device(s) now signed in for #{days} day(s) at most")
+    count
+  end
+
+  @doc """
+  `cut_sign_ins/1` for the devices of one account, by its id.
+
+      bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_account_sign_ins(0, "<account id>")'
+
+  The id is required, written as an id is: 36 characters, with its hyphens.
+  Anything else raises and cuts nothing: nil, an email address, or sixteen
+  characters that could be read as an id's raw bytes. A script that lost its
+  account must not cut everyone, and one that passed the wrong thing must not
+  be told it cut an account nobody named.
+  """
+  def cut_account_sign_ins(days, account_id) when is_integer(days) and days >= 0 do
+    account_id =
+      case is_binary(account_id) and byte_size(account_id) == 36 and Ecto.UUID.cast(account_id) do
+        {:ok, id} ->
+          id
+
+        _not_an_id ->
+          raise(
+            ArgumentError,
+            "an account id is required, written as an id, got: #{inspect(account_id)}"
+          )
+      end
+
+    count = with_repo(fn -> DeviceExpiry.cut(days, account_id) end)
+    IO.puts("cut: #{count} device(s) of #{account_id} now signed in for #{days} day(s) at most")
+    count
   end
 
   defp with_repo(fun) do

@@ -109,15 +109,14 @@ defmodule Sixnet.Overlay.CARotation do
   not at all, and `overlay:ca` stays a lock under which nothing else is taken
   (`Sixnet.Overlay.CA`, "The locks").
 
-  **And the reconciler finds the ones that were lost.** A job queued here can
-  still come to nothing. A render already waiting for the node takes its
-  place — that is what the queue's unique key is for — and may start before
-  this transaction commits and read the roots as they were. A job another
-  transaction was queueing for the same node takes its place too, and is gone
-  if that transaction rolls back. And a render is discarded after five
-  failures. So the moment the roots last changed is one of the signals
-  `Sixnet.Overlay.Renders.stale_node_ids/1` compares against a node's render
-  watermark. A node not rendered since then is certainly owed a render, and
+  **And the reconciler finds the ones that were lost.** A job queued here is
+  this transaction's own (`Sixnet.Overlay.RenderWorker`, "A transaction's own
+  job, and no other"): no queue sees it before the commit, so the render it
+  runs reads the roots as they are now. It can still come to nothing, because
+  a render is discarded after five failures. So the moment the roots last
+  changed is one of the signals `Sixnet.Overlay.Renders.stale_node_ids/1`
+  compares against a node's render watermark. A node not rendered since then
+  is certainly owed a render, and
   the reconciler's next pass, a minute apart, queues it ahead of every node
   it only suspects: 500 a pass, so within a minute unless more than that
   were lost. Two cases are slower, and `README.md` gives the figures. A node

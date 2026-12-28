@@ -42,11 +42,13 @@ config :phoenix, :filter_parameters, [
 ]
 
 # Background jobs. `control` delivers commands, one job for each lane;
-# `maintenance` is the sweep and the cleaning up.
+# `maintenance` is the sweep and the cleaning up; `sign_ins` tells the control
+# API of a device's sign-in expiry after a login, two at a time, since each
+# holds a database connection while the control API answers.
 config :sixnet_accounts, Oban,
   repo: SixnetAccounts.Repo,
   engine: Oban.Engines.Basic,
-  queues: [control: 10, maintenance: 1],
+  queues: [control: 10, maintenance: 1, sign_ins: 2],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 7},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(10)},
