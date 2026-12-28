@@ -23,7 +23,6 @@ import (
 	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
-	"golang.org/x/sys/unix"
 )
 
 type ProductConfig = product.ProductConfig
@@ -292,14 +291,11 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 			return exitcodes.Wrap(exitcodes.Usage, errors.New("system interface requires root"))
 		}
 		// One host route and DNS owner, even across distinct state directories.
-		lock, err := os.OpenFile("/var/run/6net-interface.lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+		release, err := holdInterface(interfaceLockPath)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
-		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			return errors.New("another connector owns the system interface")
-		}
+		defer release()
 	}
 	return c.exclusive(func(store *state.Store) error {
 		// This is the program that takes an enrolment a command leaves in
