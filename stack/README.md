@@ -12,9 +12,10 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about nineteen minutes on
-a Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
-about twelve for g to j and p to s (`--accounts`).
+and the relay and takes some minutes. Later runs take about twenty-three minutes
+on a Mac: between ten and eleven for scenarios a to f, m and t
+(`--no-accounts`), of which t is about four, and about twelve for g to j and
+p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -42,7 +43,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f and m drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, m and t drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -106,6 +107,7 @@ to another, and on the control plane's own view only where that is the point.
 | q | **Expected to fail.** A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute. See "What it found" |
 | r | **Expected to fail.** A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives. See "What it found" |
 | s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
+| t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs last |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -129,14 +131,6 @@ test makes one the same way.
 Everything after that is the services' own doing. The accounts service sends
 the time, the control plane lapses the claim when it passes, and `6net login`
 renews both.
-
-### Planned
-
-This is not built yet. What it waited for has merged.
-
-| Scenario | Waits for |
-|---|---|
-| The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | Nothing: #80 has merged. Not built yet |
 
 Without the relay two devices on one machine still connect, directly: scenario
 a reports its path as `direct`. The relay is there because a relayed path is
@@ -168,6 +162,12 @@ ten without.
   The probe calls what `6net leave` calls after that step. The command itself
   runs once, in CI, where it must refuse before that step (scenario p).
   `6net logout` is not run at all.
+- **Not all of a root's replacement.** Scenario t forces `ca_activate` past
+  the fifteen minutes a planned replacement waits, since no run can wait
+  them. Both of its devices are running, or restarted within seconds: a
+  device switched off from before the stage until after the gateway changes
+  certificate, which the procedure says has to join again, is not tried. Nor
+  is `ca_reverse`, or replacing a root that may be compromised.
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
 
 ## The probe
@@ -194,6 +194,12 @@ A device of the accounts tenant joins with the `6net login` command, which
 leaves its identity in the state directory and stops. The probe is then
 started on that directory, as `6net serve` would be.
 
+The socket also has the device make a TLS handshake with the gateway and
+check the certificate against roots it is handed, and nothing else. That is
+the `openssl s_client` step of replacing the certificate authority's root,
+which the procedure runs on a device with the system interface. Scenario t
+uses it to see which root signed what the gateway serves.
+
 With `--leave` the probe withdraws the device in a state directory and stops:
 `sixnet.Client.Leave`, which is `6net leave` without the step that looks for
 the machine's installed service.
@@ -204,7 +210,7 @@ the machine's installed service.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f and m: no accounts service is built or started
+    stack/run --no-accounts         # a to f, m and t: no accounts service is built or started
     stack/run --accounts            # g to j and p to s: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -288,6 +294,15 @@ stops carrying anything, and not the control plane that fails to say. The
 gateway's rules for the device's first address are unchanged by the attach.
 Restarting the daemon gives it the configuration at once. Seen on every
 attach here, in both orders. What stops that one connection is not found.
+
+Two more things leave a device's open poll hanging until the same limit, and
+in each the cause is plain. When the gateway restarts, a request in flight is
+reset and is made again, and the idle poll is not: in scenario t each device
+is given its next configuration when that poll times out, up to 90 seconds
+after the gateway is back. And when a sign-in lapses in the organisation
+whose gateway carries a device's poll, the poll is left on an address the
+device no longer holds: scenario s prints how long the device then waited for
+its configuration, and that has been 29 to 101 seconds.
 
 **`6net join` refuses an organisation's enrolment on a device that logged in,
 when given the organisation's origin (scenario r).** A device that joined

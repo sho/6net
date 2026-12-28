@@ -3,7 +3,7 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f and m drive it as
+# The control plane has two tenants here. Scenarios a to f, m and t drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`. Scenarios p to s
@@ -27,18 +27,17 @@ title_p="a device on 6net is added to a second tenant's organisation, in either 
 title_q="a device added to a second organisation while its daemon runs is told of it at once"
 title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
 title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
+title_t="the certificate authority's root is replaced under two running devices, one of them restarted part-way"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
 WITH_ACCOUNTS="g h i j p q r s"
 
-# Scenarios that wait for a pull request to merge are in README.md, under
-# "Planned", with what each needs. One is added by writing its scenario_<letter>
-# and title_<letter> here and putting the letter in ORDER. What they will use
-# is here already: two tenants (`TENANT=accounts api ...` asks the control plane
-# as the second), a person's browser (signs_in, page, submit), a device of
-# theirs (logs_in, account), and the control plane's own commands
-# (control_eval in stack/run).
+# A scenario is added by writing its scenario_<letter> and title_<letter> here
+# and putting the letter in ORDER. What one can use is here already: two
+# tenants (`TENANT=accounts api ...` asks the control plane as the second), a
+# person's browser (signs_in, page, submit), a device of theirs (logs_in,
+# account), and the control plane's own commands (control_eval in stack/run).
 
 # A scenario that fails because the product is wrong is named here with the
 # evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
@@ -108,7 +107,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme t-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -1341,6 +1340,239 @@ scenario_s() {
 }
 
 # ---------------------------------------------------------------------------
+# The certificate authority's root. What an operator runs is a command of the
+# control plane's release (control/README.md, "Replacing the certificate
+# authority's root"), and so is what this runs.
+
+# ca COMMAND: runs it, and leaves what it printed in $RUN/ca.out
+ca() { control_eval "Sixnet.Release.$1" > "$RUN/ca.out" 2>&1; }
+
+# root STATE: the sha256 of the root in that state, as ca_status prints it
+root() {
+  ca "ca_status()" || fail "ca_status failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  sed -n "s/^  $1 .* sha256 \([0-9a-f]\{64\}\) .*/\1/p" "$RUN/ca.out"
+}
+
+# behind STATE: the nodes the last ca_status lists under the root in that
+# state: those that do not hold a root nodes are told to trust, or have not
+# dropped one that is retired.
+behind() {
+  awk -v at="($1): " '
+    /^[^ ]/ { on = index($0, at) > 0; next }
+    on && $1 == "node" { print $2 }' "$RUN/ca.out"
+}
+
+# trusts DEVICE: the sha256 of each root the device keeps for the gateway, as
+# its own state says, in the order it keeps them
+trusts() {
+  local pem='' line out=''
+  while IFS= read -r line; do
+    pem+=$line$'\n'
+    case $line in
+      *"END CERTIFICATE"*)
+        out+=" $(printf '%s' "$pem" | openssl x509 -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')"
+        pem=''
+        ;;
+    esac
+  done < <(jq -r '.ca_pem // empty' "$RUN/dev/$1/node.json")
+  echo "${out# }"
+}
+
+# revision DEVICE: the revision of the configuration its daemon applied last
+revision() { jq -er .last_revision "$RUN/dev/$1/node.json"; }
+
+# serves DEVICE ROOT: whether the certificate the gateway serves the device
+# verifies under that root alone. The root's certificate is the control
+# plane's word for it (ca_certificate), and the handshake is the device's.
+serves() {
+  local file=$RUN/root-$2.pem gateway from
+  [ -s "$file" ] || control_eval "Sixnet.Release.ca_certificate(\"$2\")" > "$file" 2> "$RUN/log/ca-certificate.log" ||
+    fail "ca_certificate failed: $(tail -n 2 "$RUN/log/ca-certificate.log" | cut -c1-260)"
+  gateway=$(jq -er '"[\(.gateway_addr)]:\(.gateway_port)"' "$RUN/dev/$1/node.json")
+  from=$(probe "$1" http://probe/addresses | jq -er '.[0]')
+  [ "$(probe "$1" -o "$RUN/verify.body" -w '%{http_code}' -X POST -H 'content-type: application/x-pem-file' --data-binary "@$file" \
+    "http://probe/verify?from=$(jq -rn --arg v "$from" '$v | @uri')&to=$(jq -rn --arg v "$gateway" '$v | @uri')")" = 200 ] &&
+    [ "$(cat "$RUN/verify.body")" = "$2" ]
+}
+
+# told ROOTS STATE DEVICE...: waits, two and a half minutes at most, until each
+# device keeps exactly those roots and ca_status lists none of them under the
+# root in that state. $took is then how many seconds it was.
+told() {
+  local want=$1 state=$2 began=$SECONDS deadline=$((SECONDS + 150)) name listed pending
+  shift 2
+  while :; do
+    pending=''
+    for name in "$@"; do
+      [ "$(trusts "$name")" = "$want" ] || pending="$name keeps $(trusts "$name" | cut -c1-140)"
+    done
+    if [ -z "$pending" ]; then
+      ca "ca_status()" || fail "ca_status failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+      listed=$(behind "$state")
+      for name in "$@"; do
+        case " $(echo $listed) " in *" $(node "$name") "*) pending="ca_status lists $name under the $state root" ;; esac
+      done
+    fi
+    [ -n "$pending" ] || break
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s on, $pending"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+# restart_gateway: stops the gateway and starts it again on the identity it
+# keeps. It asks for a certificate as it starts.
+restart_gateway() {
+  local pid served deadline=$((SECONDS + 20))
+  pid=$(cat "$RUN/pids/gateway")
+  served=$(grep -c 'gateway: serving' "$RUN/log/gateway.log")
+  kill -TERM "$pid"
+  while kill -0 "$pid" 2> /dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not stop when told to"
+    sleep 0.2
+  done
+  launch_gateway
+  deadline=$((SECONDS + 60))
+  until [ "$(grep -c 'gateway: serving' "$RUN/log/gateway.log")" -gt "$served" ]; do
+    kill -0 "$(cat "$RUN/pids/gateway")" 2> /dev/null ||
+      fail "the gateway stopped as it started again: $(tail -n 1 "$RUN/log/gateway.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not serve again within a minute"
+    sleep 0.5
+  done
+}
+
+# both_share PORT-OF-T1 PORT-OF-T2 SECONDS: each of scenario t's two devices
+# shares a new port with the other, which changes its own configuration, and
+# both are given theirs within that long. $took is then how many seconds it
+# was.
+both_share() {
+  local net one two began=$SECONDS deadline=$((SECONDS + $3))
+  net=$(net t-acme)
+  one=$(revision t1)
+  two=$(revision t2)
+  listen t1 "$(address t1 "$net")" "$1"
+  listen t2 "$(address t2 "$net")" "$2"
+  share t1 "$net" "$1" t2 > /dev/null
+  share t2 "$net" "$2" t1 > /dev/null
+  until [ "$(revision t1)" -gt "$one" ] && [ "$(revision t2)" -gt "$two" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$3 s on, a change to each device's configuration has not reached both: t1 is at revision $(revision t1) and was at $one, t2 at $(revision t2) and was at $two"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+scenario_t() {
+  local net ada bob cy a b c old new pid both others deadline
+  net=$(net t-acme)
+  ada=$(person t-ada "$net")
+  bob=$(person t-bob "$net")
+  cy=$(person t-cy "$net")
+  device t1 "$net" "$ada"
+  device t2 "$net" "$bob"
+  a=$(address t1 "$net")
+  b=$(address t2 "$net")
+  pid=$(cat "$RUN/pids/dev-t1")
+  listen t2 "$b" 8080
+  listen t1 "$a" 8081
+  share t2 "$net" 8080 t1 > /dev/null
+  share t1 "$net" 8081 t2 > /dev/null
+  reaches "before: each device reaches a port the other shares" t1 "$a" t2 "$b" 8080
+  reaches "and is reached" t2 "$b" t1 "$a" 8081
+  old=$(root issuing)
+  [ -n "$old" ] || fail "ca_status names no root that issues: $(head -c 300 "$RUN/ca.out")"
+  [ -z "$(root staged)$(root superseded)" ] || fail "a rotation is under way already: $(head -c 300 "$RUN/ca.out")"
+  [ "$(trusts t1)" = "$old" ] || fail "t1 keeps $(trusts t1), and the root that issues is $old"
+  [ "$(trusts t2)" = "$old" ] || fail "t2 keeps $(trusts t2), and the root that issues is $old"
+  serves t1 "$old" || fail "the gateway's certificate does not verify under the root that issues: $(head -c 200 "$RUN/verify.body")"
+  ok "one root: each device keeps it alone, and the certificate the gateway serves verifies under it"
+
+  # 1 and 2. Stage, and wait until every node holds it.
+  ca "ca_stage()" || fail "ca_stage failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  new=$(sed -n 's/^staged .*, sha256 \([0-9a-f]\{64\}\)$/\1/p' "$RUN/ca.out")
+  [ -n "$new" ] || fail "ca_stage did not name the root it staged: $(head -c 300 "$RUN/ca.out")"
+  both="$old $new"
+  told "$both" staged t1 t2
+  ok "a second root is staged: ${took}s later each device keeps both, and ca_status counts each as holding it"
+  serves t1 "$old" || fail "staging changed the certificate the gateway serves: $(head -c 200 "$RUN/verify.body")"
+  ! serves t1 "$new" || fail "the gateway serves a certificate under a root that signs nothing yet"
+  reaches "the gateway's certificate is still the old root's, and the devices' paths answer" t1 "$a" t2 "$b" 8080
+
+  # One device is restarted here. What it keeps on disk is what it comes back
+  # with, and it has to say so again before it is counted.
+  stops t2
+  resume t2
+  holds t2 "$b"
+  listen t2 "$b" 8080
+  [ "$(trusts t2)" = "$both" ] || fail "restarted, t2 keeps $(trusts t2)"
+  reaches "one device is restarted: it comes back keeping both roots, and its path answers" t1 "$a" t2 "$b" 8080
+  told "$both" staged t1 t2
+  ok "and ${took}s later ca_status counts it as holding the staged root again"
+
+  # 3. Activate. A planned replacement waits fifteen minutes from the stage,
+  # for a device that is part-way through joining. No run can, so this one is
+  # forced past that wait, and what it must not be forced past is a device.
+  ! ca "ca_activate(\"$new\")" || fail "ca_activate moved issuance less than fifteen minutes after the stage: $(head -c 300 "$RUN/ca.out")"
+  grep -q "Nothing was changed" "$RUN/ca.out" || fail "ca_activate refused without saying nothing was changed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  [ "$(root issuing)" = "$old" ] || fail "the refused ca_activate moved issuance"
+  ! ca "ca_retire(\"$old\")" || fail "ca_retire retired the root that issues"
+  ca "ca_activate(\"$new\", force: true)" || fail "ca_activate with force failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  ! grep -q "node $(node t1) \|node $(node t2) " "$RUN/ca.out" ||
+    fail "ca_activate was forced past a device that held the root: $(grep 'does not hold it' "$RUN/ca.out" | cut -c1-260)"
+  others=$(grep -c "does not hold it" "$RUN/ca.out" || true)
+  [ "$(root issuing) $(root superseded)" = "$new $old" ] || fail "after ca_activate the roots are: $(head -c 400 "$RUN/ca.out")"
+  ok "issuance moves to the new root: refused first, then forced past the fifteen minutes a planned one waits and $others device(s) of earlier scenarios that are switched off, and past neither of these two"
+  serves t1 "$old" || fail "the gateway changed certificate before it was restarted: $(head -c 200 "$RUN/verify.body")"
+  ! ca "ca_retire(\"$old\")" || fail "ca_retire retired the old root while the gateway still serves its certificate"
+  ok "the gateway serves the certificate it had, and the old root cannot be retired while it does"
+
+  # 4 and 5. Restart the gateway, and check what it serves against the new
+  # root alone.
+  restart_gateway
+  deadline=$((SECONDS + 60))
+  until serves t1 "$new"; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "a minute after it restarted the gateway's certificate does not verify under the new root: $(head -c 200 "$RUN/verify.body")"
+    sleep 1
+  done
+  ! serves t1 "$old" || fail "the gateway's certificate still verifies under the old root alone"
+  serves t2 "$new" || fail "the device that was restarted cannot verify the gateway's certificate: $(head -c 200 "$RUN/verify.body")"
+  ok "restarted, the gateway serves a certificate that verifies under the new root alone, to both devices"
+
+  # A change to each device's configuration now reaches it through that
+  # certificate. Each had a poll open through the gateway as it stopped, and
+  # asks again when that poll reaches the client's own limit of 90 seconds.
+  both_share 8082 8083 150
+  ok "a port each device shares now is in the configuration it is given through that certificate, ${took}s later"
+  reaches "and answers the other" t2 "$b" t1 "$a" 8082
+  reaches "as do the paths they had" t1 "$a" t2 "$b" 8080
+
+  # 7 and 8. Retire the old root.
+  ca "ca_retire(\"$old\")" || fail "ca_retire failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
+  told "$new" retired t1 t2
+  [ "$(root issuing) $(root retired)" = "$new $old" ] || fail "after ca_retire the roots are: $(head -c 400 "$RUN/ca.out")"
+  ok "the old root is retired: ${took}s later each device keeps the new one alone, and ca_status has each as having dropped the old"
+  both_share 8084 8085 30
+  reaches "a port each shares after the retirement is in its configuration ${took}s later, and answers the other" t1 "$a" t2 "$b" 8085
+  kill -0 "$pid" 2> /dev/null || fail "the first device's daemon stopped"
+  [ "$(cat "$RUN/pids/dev-t1")" = "$pid" ] || fail "the first device's daemon was started again"
+  ok "the first device's daemon ran throughout"
+
+  # The restarted device once more, and a device that is new.
+  stops t2
+  resume t2
+  holds t2 "$b"
+  listen t2 "$b" 8080
+  [ "$(trusts t2)" = "$new" ] || fail "restarted again, t2 keeps $(trusts t2)"
+  reaches "restarted again, the other device comes back on the new root alone" t1 "$a" t2 "$b" 8080
+  device t3 "$net" "$cy"
+  c=$(address t3 "$net")
+  [ "$(trusts t3)" = "$new" ] || fail "a device enrolled after the retirement keeps $(trusts t3)"
+  share t2 "$net" 8080 t3 > /dev/null
+  reaches "a device enrolled after the retirement joins, keeps the new root alone, and reaches its peer" t3 "$c" t2 "$b" 8080
+}
+
+# ---------------------------------------------------------------------------
 
 stop_devices() {
   local f
@@ -1353,7 +1585,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m g h i j p q r s"
+ORDER="f a b c d e m g h i j p q r s t"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
