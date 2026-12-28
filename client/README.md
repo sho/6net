@@ -1341,6 +1341,11 @@ was started again every two seconds to find the same file system, and a
 gateway, a relay, a proxy or an embedded node took no lock and ran there.
 They do not start there now.
 
+One case ends otherwise. Where the system refuses `flock` for every file,
+as a sandbox may, a daemon with an interface fails at the lock it takes in
+`/var/run` before this one. It says that another connector owns the system
+interface and ends with 1, which is started again.
+
 A program that embeds the client gets the same error from `embedded.Join`,
 `embedded.Rejoin`, `join.Run`, `egress.RunRelay` and `egress.RunProxy`:
 `errors.Is(err, state.ErrNoLocks)` holds and `exitcodes.Of(err)` gives 2.
