@@ -186,7 +186,12 @@ func TestWhatIsMountedInsideTheDirectoryMustBeTheSameForBoth(t *testing.T) {
 		"a mount over a name only the process has":  {[]string{"/srv/a/6net/only-theirs"}, nil, "only-theirs"},
 		"a mount recorded where neither has a name": {[]string{"/srv/a/6net/gone"}, nil, ""},
 	} {
-		got, err := apart(theirRoot, "/srv/a/6net", c.theirMounts, ours, c.ourMounts)
+		in, err := os.Open(theirRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := apart(in, "/srv/a/6net", c.theirMounts, ours, c.ourMounts)
+		in.Close()
 		if err != nil || got != c.want {
 			t.Errorf("%s: apart = %q, %v, want %q", name, got, err, c.want)
 		}

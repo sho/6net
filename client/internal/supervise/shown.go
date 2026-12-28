@@ -787,27 +787,32 @@ func othersHidden() bool {
 // Options.Seen, or the directory under the root the process has
 // (/proc/<pid>/root), which is the file system as that process sees it, with
 // whatever systemd mounted for it alone. The name is followed inside that
-// root, link by link (resolveUnder): a link in it whose target is absolute
+// root, link by link (followUnder): a link in it whose target is absolute
 // leads, for the daemon, to that path in the daemon's file system, and not
 // to the one in this command's.
 func (o Options) seen(pid int, dir string) (os.FileInfo, error) {
 	if o.Seen != nil {
 		return o.Seen(pid, dir)
 	}
-	root := fmt.Sprintf("/proc/%d/root", pid)
-	if _, err := os.Stat(root); err != nil {
-		return nil, &unseenError{err}
-	}
-	return seenUnder(root, dir)
+	return seenUnder(fmt.Sprintf("/proc/%d/root", pid), dir)
 }
 
-// seenUnder is what dir is for a process whose root directory is root.
+// seenUnder is what dir is for a process whose root directory is root: what
+// the walk inside that root ends on, looked at through the walk's own open
+// descriptor and not by a path, so that there is one walk and no second by
+// the system (followUnder). A root that cannot be opened is an unseenError.
 func seenUnder(root, dir string) (os.FileInfo, error) {
-	at, err := resolveUnder(root, dir)
+	in, err := os.Open(root)
+	if err != nil {
+		return nil, &unseenError{err}
+	}
+	defer in.Close()
+	_, led, err := followUnder(in, dir)
 	if err != nil {
 		return nil, err
 	}
-	return os.Lstat(root + at)
+	defer led.Close()
+	return led.Stat()
 }
 
 // apart is the first place inside the state directory where the daemon has
