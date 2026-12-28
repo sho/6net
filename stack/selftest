@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # stack/selftest: the rules run_scenarios applies to a scenario's outcome,
 # tried on scenarios made up here. No stack is started and nothing is built:
-# it takes a second or two, and runs before the stack does in CI.
+# it takes a few seconds, and runs before the stack does in CI.
 #
 # It also tries the one check of a scenario's that a run meets only by the
 # luck of a race: why a stream through a gateway lease ended (lease_closed_why),
 # on made-up ends and a made-up gateway log. And the one that says a gateway
-# that stopped told the far end of a lease itself (told_at_the_stop).
+# that stopped told the far end of a lease itself (told_at_the_stop). And the
+# read of a device's address straight after `6net join` added it, which is
+# waited for (address_when_added), on a made-up control plane.
 #
 # What it holds is in the names of the cases below. The one that matters most:
 # a scenario marked as expected to fail counts as expected only when it fails
@@ -323,6 +325,49 @@ rm -f "$RUN/gateway.gone"
 try "nothing says when the gateway was gone: it fails, and says so" \
   1 "NO  nothing says when the gateway that was stopped was gone" -- x
 unset withdrawn
+
+say
+say "the address of a device that was just added"
+# The made-up control plane: the node is not among the organisation's for
+# the first $absent reads and is there from then on, answered as $there.
+api() {
+  local asked
+  asked=$(cat "$RUN/asked" 2> /dev/null || echo 0)
+  echo $((asked + 1)) > "$RUN/asked"
+  if [ "$asked" -lt "$absent" ]; then
+    echo 404 > "$RUN/api.status"
+    echo '{"error":"not_found"}'
+  else
+    echo 200 > "$RUN/api.status"
+    echo "$there"
+  fi
+}
+scenario_x() {
+  local got
+  rm -f "$RUN/asked"
+  mkdir -p "$RUN/dev"
+  echo node-1 > "$RUN/dev/d1.node"
+  got=$(address_when_added d1 net-1) || exit 1
+  [ "$got" = fd06:6e7:0:1::7 ] || fail "the address read was ${got:-nothing}, and not the one answered"
+  [ "$(cat "$RUN/asked")" = $((absent + 1)) ] ||
+    fail "the node was read $(cat "$RUN/asked") time(s), and not until it was first there"
+  ok "the address was read"
+}
+node_there='{"id":"node-1","address":"fd06:6e7:0:1::7"}'
+
+try "the node is there at the first read: its address, read once" \
+  0 "PASS  x  a made-up scenario" -- x absent=0 "there='$node_there'"
+
+try "the node is not there for three reads: waited for, and its address read at the fourth" \
+  0 "PASS  x  a made-up scenario" -- x absent=3 "there='$node_there'"
+
+try "the node is never there: it fails when the wait is over, with what was last answered" \
+  1 's after d1 was added, GET /networks/net-1/nodes/node-1 answered 404 and no address: {"error":"not_found"}' -- \
+  x absent=1000 ADDED_WAIT=1 "there='$node_there'"
+
+try "the node is there with no address: it fails when the wait is over, with what was last answered" \
+  1 's after d1 was added, GET /networks/net-1/nodes/node-1 answered 200 and no address: {"id":"node-1","address":null}' -- \
+  x absent=0 ADDED_WAIT=1 "there='{\"id\":\"node-1\",\"address\":null}'"
 
 say
 if [ "$failures" != 0 ]; then
