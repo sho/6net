@@ -2555,6 +2555,22 @@ scenario_x() {
   severed "after the service it was leased to was removed while the head was stopped" lease-south
   lease_closed_why lease-south "$south_service" directory
   flows "the stream between the two devices in that organisation goes on" two
+
+  # The gateway is stopped with a lease open, as a deploy of it stops it. The
+  # service is declared again and leased again, and nothing is withdrawn: the
+  # gateway closes the lease at both ends as it stops, and says that it did.
+  # Without that the device's end would hold a connection to a gateway that
+  # is gone, and read nothing.
+  service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
+  leased lease-stop "$north" "$service"
+  flows "a lease to the service declared again is open" lease-stop
+  had=$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)
+  withdrawn=$(clock)
+  restart_gateway
+  severed "after the gateway was stopped" lease-stop
+  [ "$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)" -gt "$had" ] ||
+    fail "the gateway was stopped with one lease open, and did not say it closed it: $(grep 'began to stop' "$RUN/log/gateway.log" | tail -n 1 | cut -c1-260)"
+  ok "stopped with a lease open, the gateway said it closed one lease at both ends, and is serving again"
 }
 
 # Scenario v: what is left between devices when a place they shared ends, by
