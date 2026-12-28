@@ -46,7 +46,6 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # the run when it passes, so the line is removed with the fix. README.md has
 # each one under "What it found".
 known_q="a device added while its daemon runs is given its new configuration only when its poll for it times out, 50 to 90 s later; reported on T-1059, 2026-12-28"
-known_r="6net join takes an enrolment whose origin is not the one the device holds for another 6net installation, and refuses it; reported on T-1059, 2026-12-28"
 known_u="when one tenant's claim on a device lapses or is renewed, the other tenant is shown a new revision of the device, and the later tenant a gateway that comes and goes; #103 is the fix, and this line goes when it is merged"
 
 # ---------------------------------------------------------------------------
@@ -1172,23 +1171,45 @@ scenario_q() {
 }
 
 scenario_r() {
-  local net cy node
+  local net cy bob node pid a a2 b
   net=$(net r-acme)
   cy=$(person r-cy "$net")
+  bob=$(person r-bob "$net")
   signs_in r-rae
   logs_in r1 r-rae
   node=$(node r1)
+  pid=$(cat "$RUN/pids/dev-r1")
+  # Read before the join: it is the one address the device holds until then.
+  a=$(held r1)
+  device r2 "$net" "$bob"
+  b=$(address r2 "$net")
+  listen r2 "$b" 8080
 
   # The organisation's administrator hands over an enrolment and the origin
   # that goes with it, as for a device that is new. Here that origin is the
   # control plane's own, and the one the device holds is the accounts
-  # service's: two tenants of one 6net.
+  # service's: two tenants of one 6net. The device keeps the one it holds,
+  # and is told so.
   api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "r1"}' > "$RUN/dev/r1.second"
   joins_too r1 "$RUN/dev/r1.second" "$CONTROL" --yes
   [ "$code" = 0 ] ||
     fail "6net join --origin $CONTROL --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-r1.log" | cut -c1-260)"
-  holds r1 "$(held r1)" "$(address r1 "$net")"
-  ok "a device that logged in is added with an organisation's enrolment and the organisation's origin"
+  grep -qF "This machine keeps the origin it has ($ACCOUNTS). The one given ($CONTROL) is not used." "$RUN/log/add-r1.log" ||
+    fail "6net join did not say that the machine keeps its origin: $(head -n 3 "$RUN/log/add-r1.log" | cut -c1-400)"
+  grep -q "This machine ($node) was added to network $net. It keeps what it already belonged to" "$RUN/log/add-r1.log" ||
+    fail "6net join did not say that the machine was added: $(tail -n 3 "$RUN/log/add-r1.log" | cut -c1-400)"
+  [ "$(jq -r .node_id "$RUN/dev/r1/node.json")" = "$node" ] || fail "the device's identity changed"
+  [ "$(jq -r .origin "$RUN/dev/r1/node.json")" = "$ACCOUNTS" ] ||
+    fail "the device holds the origin $(jq -r .origin "$RUN/dev/r1/node.json"), and not the one it had, $ACCOUNTS"
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
+  a2=$(address r1 "$net")
+  holds r1 "$a" "$a2"
+  ok "a device that logged in is added with an organisation's enrolment and the organisation's origin: the same node and daemon, $a as before and now $a2"
+  ok "it is told that it keeps the origin it has, and holds it still"
+
+  knows r1 2
+  share r2 "$net" 8080 r1 > /dev/null
+  reaches "it reaches a peer in the organisation it was added to, from its address there" r1 "$a2" r2 "$b" 8080
 }
 
 # sign_in_until DEVICE TIME: the device's sign-in, moved to lapse at TIME. A

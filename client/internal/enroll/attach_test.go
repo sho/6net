@@ -226,7 +226,6 @@ func TestSameInstallation(t *testing.T) {
 	}
 	for name, change := range map[string]func(*state.Enrollment){
 		"another head":           func(e *state.Enrollment) { e.HeadURL = "https://head.elsewhere.example" },
-		"another origin":         func(e *state.Enrollment) { e.Origin = "https://control.elsewhere.example" },
 		"no head named":          func(e *state.Enrollment) { e.HeadURL = "" },
 		"a head that only looks": func(e *state.Enrollment) { e.HeadURL = "https://head.example.evil.example" },
 	} {
@@ -235,6 +234,28 @@ func TestSameInstallation(t *testing.T) {
 			change(&e)
 			if err := SameInstallation(attachIdentity(), e); !errors.Is(err, ErrOtherInstallation) {
 				t.Fatalf("= %v, want %v", err, ErrOtherInstallation)
+			}
+		})
+	}
+	// The origin a person gave with the enrolment is not the enrolment's, and
+	// says nothing about which 6net it is for: two tenants of one 6net have
+	// two, and a device that logged in holds the accounts service's.
+	for name, change := range map[string]func(*state.Node, *state.Enrollment){
+		"given with another tenant's origin": func(_ *state.Node, e *state.Enrollment) { e.Origin = "https://control.elsewhere.example" },
+		"given with the node's own origin":   func(n *state.Node, e *state.Enrollment) { e.Origin = n.Origin },
+		"given with none":                    func(_ *state.Node, e *state.Enrollment) { e.Origin = "" },
+		"a node that holds none yet":         func(n *state.Node, e *state.Enrollment) { n.Origin, e.Origin = "", "https://control.example" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			node, e := attachIdentity(), attachEnrollment()
+			change(&node, &e)
+			if err := SameInstallation(node, e); err != nil {
+				t.Fatalf("= %v: the head and the gateway's certificates are this 6net's", err)
+			}
+			// And the head still decides, whatever origin comes with it.
+			e.HeadURL = "https://head.elsewhere.example"
+			if err := SameInstallation(node, e); !errors.Is(err, ErrOtherInstallation) {
+				t.Fatalf("with another head = %v, want %v", err, ErrOtherInstallation)
 			}
 		})
 	}

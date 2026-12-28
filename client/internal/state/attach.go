@@ -96,11 +96,14 @@ type AttachRequest struct {
 
 // ForAttach is the part of an enrolment that adds a node that has its
 // identity: which enrolment it is, the nonce, when it ends, and what shows it
-// to be for the 6net the node is on. The pre-auth key and the gateway's
-// address are for a first join, which this is not, and are left out.
+// to be for the 6net the node is on. The pre-auth key, the gateway's address
+// and the origin are for a first join, which this is not, and are left out.
+//
+// A daemon from before the origin was left out compares one it is handed with
+// the node's own, and discards a handoff whose origin differs. Handed none,
+// it compares nothing, so it takes a handoff this writes.
 func (e Enrollment) ForAttach() Enrollment {
 	return Enrollment{
-		Origin:       e.Origin,
 		EnrollmentID: e.EnrollmentID,
 		Nonce:        e.Nonce,
 		HeadURL:      e.HeadURL,
