@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 // enrollmentFile holds what `6net join --stage` was handed: the
@@ -80,7 +79,7 @@ func (s *Store) SaveEnrollment(e Enrollment) error { return s.writeJSON(enrollme
 // moment the exchange has produced an identity. Forgetting what is already
 // forgotten is not an error.
 func (s *Store) ClearEnrollment() error {
-	if err := os.Remove(filepath.Join(s.Dir, enrollmentFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(enrollmentFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", enrollmentFile, err)
 	}
 	return nil
@@ -89,7 +88,7 @@ func (s *Store) ClearEnrollment() error {
 // Unexchanged requires an actual staged enrollment and an absent identity
 // file. A damaged or unreadable node must still go through revocation.
 func (s *Store) Unexchanged() bool {
-	if _, err := os.Lstat(filepath.Join(s.Dir, nodeFile)); !errors.Is(err, os.ErrNotExist) {
+	if err := s.lstat(nodeFile); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
 	_, err := s.LoadEnrollment()

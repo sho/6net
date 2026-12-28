@@ -343,8 +343,28 @@ replaced; the update notices and loads the job afresh before it gives up.
 
 Everything the updater runs, it runs by an absolute path in `/usr/bin`,
 `/bin`, `/usr/sbin` or `/sbin`: `systemctl`, `launchctl`, `dpkg-query` and
-`rpm`. `PATH` is not consulted. `6net install` and `6net uninstall` still
-find `systemctl` and `launchctl` through `PATH`, as they did before.
+`rpm`. `PATH` is not consulted. `6net install`, `6net uninstall`, `6net
+leave` and `6net logout` run `systemctl`, `busctl` and `launchctl` the same
+way: what they ask the supervisor decides what is stopped and removed, and a
+program of that name in a directory earlier in `PATH` is never the one asked.
+A command that is in none of those directories is an error that names them.
+
+There is a fifth directory, looked in last: `/run/current-system/sw/bin`,
+which is where NixOS has these commands and has no `/usr/bin` to speak of.
+It is one only root can put a program in, as the other four are:
+`/run/current-system` is a link the system's activation makes as root, in
+`/run`, where nobody else can write, and it leads into `/nix/store`, which
+is mounted read-only and written only by the Nix daemon. On any other system
+the path is not there, and only root could make it. This has been reasoned
+and not run: no command here has been run on NixOS.
+
+`systemctl`, `busctl` and `launchctl`, and whatever else `install` runs, are
+given an environment of the client's own and nothing of the one the command
+was started in: `PATH` is those five directories and `LC_ALL` is `C`. So no
+`DBUS_SYSTEM_BUS_ADDRESS` and no `SYSTEMD_*` variable in root's shell reaches
+them, and neither can be had to ask another manager than the machine's. (The
+updater's two questions of the package manager, `dpkg-query` and `rpm`, are
+found the same way and keep the environment.)
 
 **Known limit.** Root's `6net update` takes two things from `status.json` in
 the state directory: where the manifest is, and whether the daemon came up.
@@ -540,7 +560,10 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   the local login. That removes the device from the account's organizations
   and from nothing else. The device's key and its service are deleted only
   when the machine's own record says the account is all the device ever
-  belonged to. Otherwise they are kept and logout says so.
+  belonged to. Otherwise they are kept and logout says so. What becomes of
+  the installed service is settled before the account is asked, since its
+  answer cannot be taken back: see
+  [the service and the state directory](#the-service-and-the-state-directory).
 - `6net policy`, `6net tag` and `6net link` read and change an organisation's
   access policy, the tags on its devices and its links to other organisations.
   The policy language is a subset of Tailscale's policy syntax:
@@ -599,6 +622,502 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
   state directory. The service may already be stopped.
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
+
+### The service and the state directory
+
+A machine has one installed service, and it runs one state directory. The
+machine may hold other identities, each in a directory of its own: a second
+device run in the foreground, or one a test made. `6net leave` and
+`6net logout` remove the installed service **only when it runs the state
+directory they were given**, and say so otherwise:
+
+| The installed service | `leave` and `logout` |
+|---|---|
+| There is none | Withdraw the device in the directory. No root is needed for a directory the caller owns |
+| Runs this directory | Stop and remove it, then withdraw the device. Needs root |
+| Runs another directory | Leave it as it is, say so, and withdraw the device in this directory. No root is needed |
+| Its unit cannot be read, is not one `6net install` wrote, has a drop-in that sets `ExecStart`, or is not what systemd says it runs | Refuse, name the file, and remove nothing: which of the two it is cannot be told |
+| There is a unit of its name somewhere `6net install` does not put one | Refuse, name the file, and remove nothing |
+| Its daemon is running and was started before the unit was last changed | Refuse for every directory, name both directories, and remove nothing, until the service is restarted or stopped (Linux) |
+| Its daemon is running and finds another directory under the name the unit gives | The same refusal, for root (Linux) |
+| Its unit file is gone and systemd still runs its daemon | Refuse, and give the command that stops it (Linux) |
+| There is a unit and systemd is not running | Refuse, say so, and change nothing: `6net uninstall` removes such a unit (Linux) |
+
+A state directory is its path made plain: `.` and `..` struck out of it, as
+text, doubled slashes made one, and no slash at its end. Every command makes
+the `--state-dir` it is given plain before anything else, and so does the
+library (`Product.StateDir`), so the daemon's identity, its lock and the
+unit `6net install` writes are all in one directory, under one name.
+`/var/lib/x/../6net/` is `/var/lib/6net`, whatever `x` is. This is not how
+the system reads `..` after a symbolic link, and is not meant to be: a path
+is taken as it is written, once, and nothing is left to be read two ways.
+
+The service's directory is read back from its unit: the `--state-dir` in
+`ExecStart` of `/etc/systemd/system/6net-connector.service` on Linux, and in
+`ProgramArguments` of `/Library/LaunchDaemons/io.6net.connector.plist` on
+macOS. The unit is read as the exact inverse of how `6net install` writes it,
+so a directory with spaces, quotes, backslashes, a `%` or a `$` in it reads
+back as the one it was installed with. A unit that does not read back that
+way, one edited by hand or written by something else, is a refusal: the
+command names the file, says what in it could not be read, and removes
+nothing.
+
+On macOS that is the whole of the check, so it is the whole plist that is
+held to it: the command is read from `ProgramArguments`, the plist `6net
+install` writes for that command is written out again, and the file must be
+that, byte for byte. A key added, changed or taken away is a refusal, since
+what such a key does to the daemon cannot be asked of launchd; `sudo 6net
+install` with the same `--state-dir` writes the plist again. With no plist at
+that path, `6net uninstall` boots nothing out: nothing then says which state
+directory a job of that label runs. It says there is no plist, and if launchd
+has a job loaded by the label all the same, it says so, removes nothing, and
+gives the command for the person who knows what the job is (`sudo launchctl
+bootout system/io.6net.connector`).
+
+On Linux, what systemd runs is the unit and whatever is laid over it. The
+file is read, and then systemd is asked, and anything the two disagree on is
+a refusal. A refusal that was not needed is accepted; a directory read from
+a unit that runs another is not.
+
+The file:
+
+- The unit is a regular file at `/etc/systemd/system/6net-connector.service`.
+  One that is a symbolic link is a refusal: systemd then also knows the unit
+  by the name of the file the link leads to, and reads that name's drop-ins.
+- It has no carriage return, no NUL byte, and no byte-order mark anywhere but
+  at its very start. systemd 252 ends a line at the first two and passes over
+  the third at the start of a line, so a file with one in it can be read two
+  ways.
+- It sets `ExecStart` on exactly one line, in `[Service]`, as systemd counts
+  them. A second that is indented, or has a space before its `=`, is one
+  systemd runs, and is a refusal, as is a line that ends in a backslash and
+  so runs on to the next, and one outside `[Service]`.
+- That line is the command `6net install` writes and nothing else: the
+  binary by an absolute path, then `serve --state-dir`, the directory, and
+  `--interface` or nothing. A shell handed the command, a prefix such as `-`
+  or `+`, another subcommand or a word more is a refusal.
+- A drop-in that sets `ExecStart` is a refusal that names the drop-in. Those
+  looked for are `6net-connector.service.d/*.conf`, `6net-.service.d/*.conf`
+  and `service.d/*.conf` in each directory systemd reads units from:
+  `/etc/systemd/system.control`, `/run/systemd/system.control`,
+  `/run/systemd/transient`, `/run/systemd/generator.early`,
+  `/etc/systemd/system`, `/etc/systemd/system.attached`,
+  `/run/systemd/system`, `/run/systemd/system.attached`,
+  `/run/systemd/generator`, `/usr/local/lib/systemd/system`,
+  `/usr/lib/systemd/system`, `/lib/systemd/system` and
+  `/run/systemd/generator.late`. One that cannot be read, or has a carriage
+  return, a NUL or a byte-order mark in it, is a refusal too, whatever it
+  sets: a drop-in saved with Windows line ends, or with a byte-order mark at
+  its start, is refused though systemd reads it as it was meant. A drop-in that
+  sets anything else, a limit or an environment variable, changes nothing
+  here: the command in the unit takes its directory from no variable.
+
+Then systemd, with `systemctl show 6net-connector.service` for `LoadState`,
+`FragmentPath`, `Names`, `DropInPaths`, `NeedDaemonReload`, `ExecStart`,
+`BindPaths`, `BindReadOnlyPaths`, `RootDirectory`, `RootImage`,
+`MountImages`, `TemporaryFileSystem`, `ExtensionImages`,
+`ExtensionDirectories`, `DynamicUser`, `PAMName`, `InaccessiblePaths`,
+`PrivateTmp`, `ProtectHome`, `PrivateDevices`, `ProtectKernelModules` and
+`LogNamespace`. Any account may ask. The command goes on only when:
+
+- the unit is loaded, from the file that was read, under that one name and
+  no alias;
+- systemd has one `ExecStart` for it, and its arguments are the file's;
+- none of the settings that change what a path leads to for the daemon is
+  set, in the unit or in a drop-in (`BindPaths=/elsewhere:/var/lib/6net`
+  would have the daemon keep its identity somewhere else under the same
+  name). Set at all is a refusal: any `BindPaths` or `BindReadOnlyPaths`,
+  one for a path that has nothing to do with the state directory included,
+  and any `RootDirectory`, `RootDirectory=/` included, which changes nothing;
+- none of the settings that give the service a place of its own covers the
+  state directory (the table below);
+- every drop-in systemd lists is one that was read above;
+- nothing has changed on disk since systemd loaded it. Where it has, the
+  refusal says to run `systemctl daemon-reload` and try again;
+- the daemon that is running, when one is, was started with the command the
+  unit has now (below).
+
+A unit can be written again for another directory and loaded, with the
+service never restarted. The file and systemd then agree with each other,
+and the daemon that is running is still the one started on the old
+directory. So systemd is asked a second time, for `ActiveState` and
+`MainPID`, and when it names a process, that process's command line
+(`/proc/<pid>/cmdline`) must be the unit's command, word for word. One that
+is not, or cannot be read, is a refusal that names both directories and the
+process, for the directory the unit names and for the one the daemon is
+running on alike, since the unit speaks for neither while the two differ:
+
+    the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) was started on /b: the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+
+A service with no process, stopped or failed or between the two, has
+nothing to compare and goes on. A service systemd calls active with no
+process named is a refusal. macOS has no equal to this check: a plist that
+was written again and not loaded again is read as what launchd runs.
+
+The command line says which name the daemon was started on, and not which
+directory is under that name for the daemon. A drop-in with
+`BindPaths=/srv/b:/var/lib/6net`, loaded and the service restarted, and then
+taken away and loaded again with the service not restarted, leaves a unit
+that reads as an ordinary one, a daemon whose command line is the unit's, and
+a daemon that is on `/srv/b` all the same; `PrivateTmp` does the same for a
+directory under `/tmp`. So, as root, the state directory is looked at from
+where the daemon stands (under `/proc/<pid>/root`) and must be, by device and
+inode, the directory the command finds by that name. The name is followed
+there as the daemon follows it, one part at a time, and a link in it that
+names a path from the root (`/srv/link` for `/srv/a`) is taken from the
+daemon's root and not from the command's: the kernel would follow such a
+link out of `/proc/<pid>/root` and back into the command's own view, and
+find the directory the command finds, whatever the daemon is on. One that is
+not the same directory is the same kind of refusal, for every directory:
+
+    the unit names the state directory /var/lib/6net, and for the daemon that is running (process 812) that name leads to another directory than it does here: systemd mounted something of the daemon's own there (a setting such as BindPaths or PrivateTmp) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+
+The same setting can put something over a name inside the directory and
+leave the directory itself alone: `BindPaths=/srv/b/6net/node.json:/var/lib/6net/node.json`,
+and the same for `tailscale`, gives a daemon that is on the unit's directory
+and runs another device. So when the directory is the same one, what is
+mounted in it is compared as well. The mounts the daemon has at or under the
+directory are read from the kernel's list for it (`/proc/<pid>/mountinfo`),
+and so are the command's own, and at each of them the two must find, by
+device and inode, one and the same thing. A directory that is bound over
+itself, or a volume mounted there for everybody, is the same for both and no
+refusal. A difference is:
+
+    the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) has something else at /var/lib/6net/node.json in it than is found there here: systemd mounted something of the daemon's own over it (a setting such as BindPaths) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+
+What this does not see is a link that leads out of the directory. Only
+mounts at or under the directory are compared, and where a link in it leads
+is not followed. So when `node.json` or `tailscale` in the state directory
+is a link to somewhere else, and the running daemon was started with
+something else mounted over that somewhere, nothing is refused: `leave`
+stops the daemon and withdraws the device the directory names now, which is
+not the one the daemon ran. It does not take somebody planting a link; an
+operator's own layout does it. With `node.json -> /srv/ids/node.json` and a
+unit that had `BindPaths=/srv/idsb:/srv/ids` when the daemon started, taken
+out and loaded since with no restart, the daemon runs the device in
+`/srv/idsb` and `leave` withdraws the one in `/srv/ids`.
+
+Where root cannot look at the process that way, where the name cannot be
+followed in the daemon's root (a loop of links, a link that cannot be read),
+or where the daemon's mounts cannot be read, that is not knowing, and a
+refusal that says so and says to restart the service. An ordinary account is never let look at root's
+process (`/proc/<pid>/root` is the process owner's and root's to read), so
+for it nothing is compared, and it is not refused for that: only root can
+stop or remove the service, which is the harm in getting this wrong, and
+what an ordinary account goes on to do is withdraw a directory of its own,
+which it must first take by its lock, and a daemon running on that directory
+holds the lock. macOS has no equal to this check either.
+
+A machine whose `/proc` is mounted so that an account sees only its own
+processes (`hidepid=1` or `hidepid=2`) does not let an ordinary account read
+the daemon's command line at all. Beside a running installed service, that
+account's `leave` or `logout` is then refused, for a directory of its own as
+for any other: it cannot be told that the service is not on it. The refusal
+says that the account may not read the daemon's process on this machine, and
+what to do: stop the service first (`systemctl stop 6net-connector`, as
+root), or run the command as root where the state directory is root's. With
+the service stopped there is no process to read, and the command goes on.
+
+A service can be given places of its own, which the daemon then sees and
+nobody else does. A state directory in one is two directories under one
+name: the daemon's, and the one `leave` would look in. Each is a refusal
+that names the setting:
+
+| Setting | A refusal when |
+|---|---|
+| `PrivateTmp` on | the directory is `/tmp`, `/var/tmp` or under either |
+| `ProtectHome` `yes` or `tmpfs` | the directory is `/home`, `/root`, `/run/user` or under one of them. `read-only` is the same directory, which the daemon cannot write in, and is not a refusal |
+| `PrivateDevices` on | the directory is under `/dev`. That takes in `/dev/shm`, which such a service shares with the machine and is the same directory for both: a refusal that was not needed, and accepted |
+| `ProtectKernelModules` on | the directory is under `/usr/lib/modules` or `/lib/modules` |
+| `LogNamespace` set | the directory is under `/run/systemd/journal` |
+| `InaccessiblePaths` | one of its paths is the directory or a directory above it. A list that cannot be read for certain (systemd 239 prints `[unprintable]` for a path with a space in it) is a refusal too |
+| `DynamicUser` on | always: `6net install` never writes it, and it brings the others with it |
+| `PAMName` set | always: what a PAM session's modules mount cannot be asked |
+| (none to ask) | the directory is under `/run/credentials`, where systemd mounts a unit's credentials |
+
+A directory is under another by the names in its path, so `/tmpfoo/6net` is
+not under `/tmp`. It is looked at twice, as the unit names it and with its
+symbolic links followed: `/srv/6net` that is a link into `/tmp` is in
+`/tmp`. Each place is followed the same way, because systemd follows it
+before it mounts anything there: where `/home` is a link to `/var/home`, a
+state directory in `/var/home` is in `/home`, and the refusal says "`/home`
+(which leads to `/var/home`)". That holds for every row of the table, for
+`/run/credentials`, and for a path in `InaccessiblePaths` that is a link to
+the directory or to one above it. Settings that change how a directory may be used and not which
+directory it is (`ProtectSystem`, `ReadOnlyPaths`, `ReadWritePaths`) and
+those that make a directory at a fixed path (`StateDirectory`) are not
+asked about; the whole list, with the reason for each, is beside the code in
+`internal/supervise/shown.go`.
+
+`6net install` gives the service a private `/tmp` (`PrivateTmp=true`),
+except for a state directory that is in `/tmp` or `/var/tmp`, by its name,
+through a link, or in the directory that `/tmp` or `/var/tmp` itself leads
+to where one of them is a link. For that one it leaves the setting out and
+says so:
+
+    the service runs without a private /tmp, because its state is kept there (/tmp/6net)
+
+A unit a client before this one wrote for such a directory has the setting,
+and its daemon is started on a directory of that name in a `/tmp` nobody
+else sees, not on the one its identity was put in.
+`leave`, `logout` and `uninstall` refuse it and give the way out: run
+`sudo 6net install` again with the same `--state-dir`, which writes the
+unit without `PrivateTmp` and restarts the service on the directory itself.
+
+A systemd that cannot be asked, does not answer within five seconds, or
+answers something that does not parse, is a refusal. systemd 239 (RHEL 8)
+prints `[unprintable]` for the three bind and temporary-file-system
+settings, set or not; there the command asks for each over the bus
+(`busctl get-property`), and only an empty list counts as unset. A systemd
+from before a setting existed does not list it, and is taken not to have it:
+239 has no `LogNamespace`.
+
+Where systemd is not running at all (there is no `/run/systemd/system`: a
+container whose first program is something else, a chroot, a rescue shell),
+there is no service to install. `sudo 6net install` finds that out before it
+writes anything, says so, says that nothing was written, and gives the
+command to run under whatever does start programs there (`6net serve
+--state-dir` and the directory). A unit file that is there all the same, as
+one an image was built with, is a file and no service: nothing can be asked
+about it, so `leave` and `logout` change nothing, say that systemd is not
+running here, name the file, and say what removes it, which is `sudo 6net
+uninstall` with the same `--state-dir`. `uninstall` there goes by the file
+alone, read as strictly as ever and only for the directory it names: it
+removes the file and the link `systemctl enable` made for it, runs no
+`systemctl`, and says that there was no service to stop. `leave` and
+`logout` then go on.
+
+`6net uninstall` has systemd read its units again (`systemctl
+daemon-reload`) once the unit file is gone. Without that, a service whose
+daemon had ended with an error stays loaded in systemd, as failed and from
+the file that was removed, and the next command would find a unit systemd
+has from a file that is not there. A run that was stopped between the two,
+and a client before this one, leave exactly that; so a name systemd still
+has loaded from the path `6net install` writes, with the file gone and no
+process, is taken for what it is, this program's own leftover, and is no
+refusal. With the file gone and the daemon still running, it is a refusal
+that gives the command that stops it (`systemctl stop
+6net-connector.service`). That holds whether or not systemd has read its
+units again since the file went: before, it answers for the unit as loaded
+from the file that is gone, and after, as a unit it cannot find
+(`LoadState=not-found`) with a daemon it still runs, and it is asked whether
+it runs one either way. Nothing here stops that daemon for the person: no
+file says which directory it is on, and `systemctl disable --now` would stop
+it by its name on systemd 239 and 257, whichever directory that is. So none
+of `leave`, `logout` and `uninstall` is refused for what a run that stopped
+part of the way through removing the service left behind, none of them stops
+a daemon it cannot tie to a directory, and `leave` and `logout` run again go
+on to the device.
+
+`6net uninstall` run where there is no unit file, as after an `uninstall`
+or after a `leave` that removed the service, has nothing to stop and stops
+nothing: it never runs `systemctl disable --now` without a unit file. It
+says `no service is installed, so nothing was stopped` and ends with status
+0. (A client before this one ran the `disable --now` all the same and ended
+with `the supervisor did not stop the daemon` and status 1.) Two things can
+be left of a service whose file is gone, and it clears both. A link
+`systemctl enable` made, still in `multi-user.target.wants`: it is removed
+as a file, when it leads to the path `6net install` writes, and one that
+leads anywhere else is somebody else's and stays. systemd is not asked to
+disable the service for this: with no unit file, `systemctl disable` on 239
+and 257 removes a link of that name wherever it leads, and on 252 removes
+none. And a service that had failed, which systemd lists in
+`systemctl --failed` until it is told otherwise: after the reload, `systemctl
+reset-failed 6net-connector`, for that unit alone and only when systemd says
+it is failed. Neither is anything a command here reads, and a failure of
+either is a note and no error.
+
+A unit of the service's name anywhere but `/etc/systemd/system`, in `/run`
+or `/usr/lib` or written by a generator, is not one `6net install` wrote. It
+is a refusal that names the file, whether or not there is a unit in
+`/etc/systemd/system` as well: systemd would run it, and `systemctl disable
+--now` would stop it, by the name alone.
+
+`sudo 6net uninstall` asks all of this before it stops anything, and refuses
+the same way. What to do about a refusal:
+
+- **A drop-in or an edit.** Remove it, run `systemctl daemon-reload`, and run
+  the command again.
+- **A drop-in the caller cannot read.** A drop-in that is mode `0600` can be
+  read by root only. A second identity, kept by another account in a
+  directory of its own, then cannot leave: its owner cannot read the drop-in,
+  so cannot tell what the service runs, and root, who can, is refused the
+  directory because it is not root's (below). Make the drop-in readable
+  (`chmod 644`), which a drop-in for a unit that is itself world-readable can
+  be, or remove it; then run the command as the account that owns the
+  directory.
+- **A unit `6net uninstall` will not remove.** It could not be tied to the
+  directory given. Stop and remove it as what it is: `systemctl disable --now
+  6net-connector`, delete the unit file the refusal names and any drop-in
+  directory beside it, and `systemctl daemon-reload`. The state directory is
+  left as it is. `sudo 6net install` then writes a unit that reads back.
+- **A unit that names its directory by a path that is not plain**, as a
+  client before this one would write for `--state-dir /var/lib/6net/`. The
+  refusal gives the command: `sudo 6net install --state-dir` with the plain
+  path, which writes the unit again over the old one.
+
+What is read is the unit's command, and not the program at the path it
+names. A wrapper put there in place of the client's binary, which starts
+the daemon on some other directory, reads back as the binary would, and
+nothing here can tell: root wrote it, and what a program does with its
+arguments cannot be asked. That is an accepted limit.
+
+`6net install` writes a `$` in the state directory as `$$` in `ExecStart`,
+which is how systemd is told that it is not a variable: left as it stood,
+systemd would put a variable's value where the directory has `${NAME}` and
+make one `$` of two, and start the daemon on some other directory. A unit a
+client before this one wrote, with the `$` as it stood, is a refusal too. Its
+directory is not known from the unit; remove such a unit by hand (`systemctl
+disable --now 6net-connector`, then delete the file) and run `6net install`
+again.
+
+The two directories, each a plain path by now, are then compared as places.
+Two that are spelled alike are one directory. Any others are one directory
+when the system says so: each is looked up as the daemon would look it up,
+and the two are compared by device and inode. So a path that reaches the
+service's directory through a symbolic link earlier in it is the service's
+directory, and the service is removed with the device. Two paths spelled
+differently, one of which is not there, are two directories. A directory
+that is there and cannot be looked at, as under a directory the caller may
+not search, is a refusal with nothing removed, since it might be the
+service's.
+
+That last refusal has two halves. A second identity cannot leave as its own
+account when the service's directory sits under one that account may not
+search: whether the two are one directory cannot be told. And root, who can
+search it, is refused for another reason: the second identity's directory is
+not root's (below). Run the command as the account that owns the directory,
+on a machine where that account can look at the service's.
+
+A state directory is taken by `leave` and by `logout` only as everything
+else that writes in one takes it: it is not itself a symbolic link (whose the
+link is says nothing about whose the directory is), it belongs to the account
+the command runs as, root included, and nobody else may write in it. Each of
+those is found first, before the service is looked at and before the account
+is asked, with nothing removed: found afterwards, it would leave the service
+removed, or the device gone from the account, and the device still here.
+Name the directory a link leads to, and run the command as the account that
+owns the directory. A slash after a link's name does not get it past this:
+the path is made plain first, and `/link/` is `/link`.
+
+`6net logout` decides all of this before it asks the account anything. It
+takes the state directory as soon as it has found a login in it, whether or
+not there is a device there: a login with no device beside it, as after
+`6net leave`, is still a file in somebody's directory. A unit that cannot be
+read, a state directory it could not take, or a service on this directory
+with the command not run as root, ends it there with nothing removed
+anywhere. It keeps the directory open from that check on. What it writes
+down of the account's answer goes into the directory it checked, and the
+login is deleted from the directory it checked, by way of the open directory
+and not by its name, whatever the name has come to lead to while the account
+was answering. With a device, a name that leads somewhere else by then stops
+the command: it says what the account did, and removes nothing on the
+machine.
+
+`6net leave` keeps the directory open from its first look at it, as
+`logout` does: the look that asks for confirmation and names the device.
+The service is stopped and removed after that, which can take as long as the
+daemon takes to stop, and only then can the directory's lock be had. So
+everything after the first look goes by the open directory and not by its
+name. The question that asks for confirmation counts the device's claims in
+it. Whether the installed service is this directory's is asked of it: the
+directory the unit names is compared by device and inode with the directory
+that is open, and not with whatever the name the command was given has come
+to lead to while the question waited; and where a daemon is running, so is
+the directory the unit's name leads to, at that moment, in the daemon's own
+root. That last is not the directory the daemon is on. A daemon takes its
+directory when it starts and keeps it, and the name is followed again when
+the command asks. A directory moved away after the daemon started, with
+another moved or copied under its name, or one bound over on a root mount
+the daemon shares with the rest of the machine, is where the name leads for
+the daemon's root as for everybody's, and is not seen: `leave` then stops a
+daemon that is on another directory than the one it goes on to withdraw, or
+leaves one alone that is on the directory in hand, and says that the
+directory's name leads elsewhere now and that the device is busy. What would
+see it is the lock a daemon keeps on its directory for as long as it runs: an
+open directory whose lock is free while the service has a process is not the
+one that process is on. That is not asked yet. What the withdrawal would
+refuse is looked for in it. The lock is
+taken on it, the identity that is withdrawn is read from it, and what is
+deleted is deleted in it; nothing is written in it, and a handoff to a
+running daemon that is left in it is deleted in it too. Under the lock, the
+identity is read once: the device that read names must be the one the first
+look found, and it is that device, with the key and the connection details
+of that same read, that the control plane is asked to withdraw, whatever is
+written over the file meanwhile. The name must still lead to the directory
+then; and the name is looked at again, since the control plane's answer can
+be a long time coming, before anything is deleted. A directory that was
+renamed away with another put in its place at any time from the first look
+on stops it. Before the service was looked at, or before the control plane
+was asked, nothing was withdrawn and nothing removed: not the device that
+was moved away, and not the one put in its place, which is never read, and
+whose service, if the name now leads to the service's directory, is not
+stopped. After, the device that was in the directory has been withdrawn,
+nothing was removed in the directory, and the message says so once and says
+what is left to do: the device is on 6net no longer, its key and record are
+still on the machine in the directory that was held, and `leave` run again
+on the directory that holds them deletes them. It does not say the device is
+still on 6net.
+
+`6net leave` given a directory that is not there when it begins has nothing
+to hold. The service is then the directory's when the unit names it by that
+name, and a directory that has appeared under the name by the time the
+service is looked at stops the command with nothing withdrawn and nothing
+removed.
+
+`6net logout` holds the directory for the login alone, which is narrower.
+With a device in it, the device is read and the service is asked about by
+the directory's name before the account is asked; the name is compared with
+the directory that is held once, after the account has answered, and the
+service and the device's files are then removed by name. A directory put in
+the place of the first between those looks is not caught by `logout` as it
+is by `leave`.
+
+`6net leave` removes the service before it withdraws the device, because the
+service's daemon holds the directory until it is stopped. So what the
+withdrawal would refuse the identity for before it sent anything, connection
+details that cannot be read or that name no control plane, is looked for
+first, and ends the command with the service untouched: found afterwards,
+`leave` run again would stop at the same place with the service gone. When
+the withdrawal then fails, as when the control plane cannot be reached, it
+says what is so: the service was removed, the identity was kept and the
+machine is still on 6net, and `leave` run again finishes. (`sudo 6net
+install` starts the service again instead.) When the supervisor will not stop
+the daemon, the unit has been removed by then all the same, and `leave` says
+that too: the unit was removed, the daemon may still be running, the identity
+was kept. Stop the daemon and run `leave` again.
+
+`6net install` refuses a path that the supervisor's unit cannot hold, or
+that the supervisor will not start a program from, before anything is
+written:
+
+| | Refused in the state directory and the log directory | Refused in the binary's path as well |
+|---|---|---|
+| Linux (systemd) | A line break: a newline or a carriage return, and a path that is not UTF-8. systemd reads a unit a line at a time, and does not load one that is not UTF-8 | A double quote, a single quote, a backslash, a `$`, and any control character, a tab among them. systemd 252 (RHEL 9, Debian 12) does not start a program whose path it had to unquote, and starts one with a `$` in its path under another name |
+| macOS (launchd) | Any control character, a line break and a tab among them, and a path that is not UTF-8. A property list is XML, which cannot write them, and the daemon would be started on a directory of another name | Nothing more |
+
+The refusal names the character. A space is fine everywhere, and so is
+anything else in a directory's name on Linux that is UTF-8.
+
+The account removes the device and ends the login in one answer, so a logout
+that is stopped after that answer cannot ask again. It writes down that the
+account removed the device before it does anything else, and run again it
+reads that and finishes here without asking. A login the account no longer
+knows, with nothing written down, is one of two things that cannot be told
+apart from here: the device was removed some other way, or the login ended by
+itself for want of use, with the device still the account's. Then:
+
+- with no device in the directory, as after `6net leave`, the login is deleted;
+- with a device the daemon has recorded as revoked, logout finishes as above;
+- otherwise nothing is removed, and it names the two ways on: `6net login`,
+  after which `6net logout` removes the device from the account, or
+  `sudo 6net leave`, which removes it from 6net everywhere.
+
+A logout that is killed after the account's answer and before that note is
+written is the last of these when no daemon is running to record the
+revocation: the account has removed the device, nothing here says so, and
+`logout` run again does not finish by itself. It offers the same two ways
+on.
 
 ### Userspace mode
 

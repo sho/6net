@@ -60,6 +60,29 @@ func TestRunComesBackOnTheStoredIdentityWithoutExchanging(t *testing.T) {
 	}
 }
 
+// The daemon keeps its identity by its state directory's plain path, however
+// the directory was named to it: what it joins with, locks and writes in is
+// then one directory.
+func TestRunTakesItsStateDirectoryByItsPlainPath(t *testing.T) {
+	dir := t.TempDir()
+	store := &state.Store{Dir: dir}
+	if err := store.SaveNode(state.Node{
+		NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision,
+		HeadURL: "https://head.example", Hostname: "relay-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	spy := &spy{}
+	given := filepath.Dir(dir) + "/./x/../" + filepath.Base(dir) + "/"
+	if err := Run(context.Background(), Options{StateDir: given, Hostname: "ignored"}, spy.deps()); err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	if spy.joined.StateDir != dir {
+		t.Fatalf("joined on the state directory %q, want %q", spy.joined.StateDir, dir)
+	}
+}
+
 // The first start is the other half: no identity yet, so the enrollment
 // `connector login --server` wrote down is spent on one — and cleared the
 // moment it has been, because node.json then holds everything a rejoin needs

@@ -3,10 +3,13 @@ package sixnet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"runtime"
+	"strings"
 
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -16,10 +19,56 @@ import (
 type Service struct {
 	Product ProductConfig
 	Output  io.Writer
+
+	// show and property stand in for the machine's systemd, in a test whose
+	// unit is a file under a directory of its own (supervise.Options.Show).
+	show     func(unit string, properties []string) (string, error)
+	property func(unit, property string) (string, error)
+	// process stands in for /proc: the command line of the service's daemon
+	// (supervise.Options.Process).
+	process func(pid int) ([]string, error)
+	// seen stands in for /proc/<pid>/root: the state directory as the
+	// service's daemon finds it (supervise.Options.Seen).
+	seen func(pid int, dir string) (os.FileInfo, error)
+	// cleanup stands in for Cleanup, which is this machine's resolver and
+	// no test's to restore.
+	cleanup func() error
+
+	// held is the state directory a leave holds open, as the system knows
+	// it, and absent is a leave whose directory was not there (Of). With
+	// neither, the directory is whatever Product's name for it leads to at
+	// the moment of asking.
+	held   os.FileInfo
+	absent bool
 }
+
+// Of is the service asked about the state directory a departure holds, and
+// not about whatever that directory's name leads to when the question is
+// put. A leave looks at a directory, may wait on a person, and only then
+// asks whether the machine's service is that directory's and removes it:
+// with the directory renamed away in between and a link to the service's
+// own put in its place, the name says the service is this device's, and the
+// service of another device is stopped and removed. So Supervises and
+// Uninstall, on what Of returns, compare the service's directory with the
+// one that is open, by device and inode. For a departure whose directory
+// was not there to open, the service is that directory's only when its unit
+// names it letter for letter.
+func (s Service) Of(d *Departure) Service {
+	s.held, s.absent = d.info, d.absent
+	return s
+}
+
+// Held is the open directory the service is asked about, when Of gave it
+// one.
+func (s Service) Held() os.FileInfo { return s.held }
 
 func (s Service) Installed() bool {
 	return supervise.UnitInstalled(runtime.GOOS, "/", s.Product.Resolve().Label)
+}
+
+// unit is the installed service's unit, for the package that reads it.
+func (s Service) unit(goos, root string) supervise.Options {
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.
@@ -35,6 +84,178 @@ func (s Service) checkOwner(goos, root string) error {
 	}
 	return nil
 }
+
+// Supervises reports whether the installed system service is the one that
+// runs this state directory: a unit is installed, and the directory it starts
+// the daemon on is this product's, by whatever plain path either names it.
+//
+// The service's directory is read back from its unit. Linux:
+// /etc/systemd/system/<name>.service, the word after `--state-dir` in
+// ExecStart, and then systemd is asked what it runs, which must be that file
+// and nothing more. macOS: /Library/LaunchDaemons/<label>.plist, the string
+// after `--state-dir` in ProgramArguments. The two directories are then
+// compared by name and by device and inode (supervise.RunsStateDir).
+//
+// False is both "no service is installed" and "one is, for another
+// directory": Installed tells them apart. An error is not knowing which: a
+// unit that is there and cannot be read, one this program did not write, one
+// systemd does not run as it is written, a unit by this name somewhere
+// `install` does not put one (supervise.NoUnitElsewhere), or a directory that
+// cannot be looked at. It names the unit file.
+func (s Service) Supervises() (bool, error) {
+	return s.supervises(runtime.GOOS, "/")
+}
+
+func (s Service) supervises(goos, root string) (bool, error) {
+	unit := s.unit(goos, root)
+	if !supervise.UnitInstalled(goos, root, unit.Product.Label) {
+		// None where install puts one. One anywhere else is a service this
+		// machine has all the same, and nothing here can read it.
+		return false, supervise.NoUnitElsewhere(unit)
+	}
+	return supervise.RunsStateDir(unit)
+}
+
+// Supervisor is the machine's installed service, as a device that is being
+// withdrawn needs it. Service is one.
+type Supervisor interface {
+	// Installed reports whether any service of this product is installed.
+	Installed() bool
+	// Supervises reports whether it runs the state directory in hand.
+	Supervises() (bool, error)
+	// Uninstall stops and removes it.
+	Uninstall(context.Context) error
+}
+
+// Release takes the state directory a departure holds out of the installed
+// service's hands, before the device in it is withdrawn. It uninstalls the
+// service when the service runs that directory, and only then, and reports
+// whether it did.
+//
+// A machine has one installed service and may hold more than one identity:
+// the one the service runs, and others in directories of their own, run in
+// the foreground or by another program. Withdrawing one of those is no reason
+// to stop the machine's service, so a service that runs another directory is
+// left as it is, which out is told. That needs no privilege. When the unit
+// cannot be read nothing is done, and the error says so: the caller withdraws
+// nothing.
+//
+// Everything asked here is asked of the directory the departure opened when
+// the command began, and of nothing its name has come to lead to since: a
+// person may have been asked about the device in between, for as long as
+// they took to answer. The identity is read through the open directory, and
+// service is asked about that directory (Service.Of), which is the caller's
+// to see to. A directory that was not there to open has only its name, and
+// one that has appeared since is refused: nobody looked at it.
+//
+// Nor is anything done for a directory the withdrawal would then refuse. The
+// device is withdrawn by taking its state directory (state.Exclusive), which
+// refuses one that is itself a symbolic link, one that is another account's,
+// and one its group or everybody may write in. Each is refused here, as the
+// departure found it (state.Hold), before the service is looked at: found
+// after the service was gone, it would leave the machine with a device and
+// nothing to run it. A link earlier in the path is none of those, and is
+// followed.
+//
+// The same goes for an identity the withdrawal would refuse before it sent
+// anything: a node.json that is not one, or that names no control origin
+// (enroll.Withdrawable). Running leave again would not get past either, so
+// neither is found after the service is gone.
+//
+// What cannot be asked beforehand is whether the directory is free. The
+// service's own daemon holds it until the service is stopped.
+//
+// uninstalled says whether the service's unit was removed, and that is so
+// whenever it was, error or no error. An uninstall that removed the unit and
+// then failed, because the supervisor would not stop the daemon or because
+// something after the unit could not be cleaned up, is an error that says
+// what was done and what was not, with uninstalled true.
+func Release(ctx context.Context, d *Departure, service Supervisor, out io.Writer) (uninstalled bool, err error) {
+	switch {
+	case d.held:
+	case d.absent:
+		if _, err := os.Lstat(d.store.Dir); !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("the state directory, %s, was not there when this command began, and something is there now. Nothing was withdrawn, and nothing was removed. Run leave again", d.store.Dir)
+		}
+	default:
+		return false, fmt.Errorf("%w. Nothing was removed", d.unfit)
+	}
+	// What the withdrawal would refuse the identity itself for, before it
+	// sent anything, as Leave decides it: a staged first join has no node to
+	// withdraw.
+	if store := d.store; !store.Unexchanged() {
+		if err := enroll.Withdrawable(store); err != nil {
+			return false, err
+		}
+	}
+	supervises, err := service.Supervises()
+	if err != nil {
+		return false, fmt.Errorf("%w. Nothing was removed", err)
+	}
+	if supervises {
+		if err := service.Uninstall(ctx); err != nil {
+			if service.Installed() {
+				// Refused before it began, or stopped short of the unit.
+				return false, err
+			}
+			// The unit is gone, whatever else is not.
+			var unstopped *supervise.StopError
+			if errors.As(err, &unstopped) {
+				return true, fmt.Errorf("The installed service's unit was removed, and %w.\n"+
+					"The daemon may still be running. This machine's identity was kept, and it is still on 6net.\n"+
+					"Stop the daemon, then run leave again: it withdraws the machine and deletes its key", err)
+			}
+			return true, Unfinished(err)
+		}
+		return true, nil
+	}
+	if service.Installed() && out != nil {
+		if d.held && d.store.Held() != nil {
+			// The unit's directory is not the one that was opened, and the
+			// name this command was given no longer leads to the one that
+			// was opened either. Which of the two the service's daemon is
+			// on is not known from that: its own directory may be the one
+			// that was moved away. So only what is known is said.
+			fmt.Fprintf(out, "The state directory's name, %s, leads to another directory now than the one this command opened. The installed service is left as it is.\n", d.store.Dir)
+		} else {
+			fmt.Fprintln(out, "The installed service runs on another state directory, and is left as it is.")
+		}
+	}
+	return false, nil
+}
+
+// Unfinished is what leave says when the installed service has been removed
+// and the device was then not withdrawn, which err says why. What a
+// withdrawal that fails says of the machine, that nothing was removed from
+// it, is true of one that had no service to remove and not of this one, so
+// it is said over again here as it now stands.
+func Unfinished(err error) error {
+	// A leave that withdrew the device and then deleted nothing is not one
+	// that left the device on 6net: it is said as it stands, service gone
+	// and device withdrawn, with the one thing left to do.
+	var withdrawn *errWithdrawnAndKept
+	if errors.As(err, &withdrawn) {
+		return unfinishedError{cause: err, text: fmt.Sprintf("%v, as the control service was being asked.\n"+
+			"The installed service had been stopped and removed by then, and the device that was in the directory has been withdrawn from 6net: it is on 6net no longer, and no service runs it.\n"+
+			"Its key and its record are still on this machine, in the directory that was held, which that name no longer leads to. Run leave again on the directory that holds them: that deletes them.", withdrawn.replaced)}
+	}
+	why := err.Error()
+	for _, untrue := range []string{" Nothing was removed from this machine.", " Nothing was removed."} {
+		why = strings.ReplaceAll(why, untrue, "")
+	}
+	why = strings.ReplaceAll(why, "Nothing was withdrawn, and nothing was removed", "Nothing was withdrawn")
+	return unfinishedError{cause: err, text: why + "\n" +
+		"The installed service had been stopped and removed by then. This machine's identity was kept, and it is still on 6net, with no service running it.\n" +
+		"Run leave again to finish: it withdraws the machine and deletes its key. `sudo 6net install` starts the service again instead."}
+}
+
+type unfinishedError struct {
+	cause error
+	text  string
+}
+
+func (e unfinishedError) Error() string { return e.text }
+func (e unfinishedError) Unwrap() error { return e.cause }
 
 func (s Service) checkState() error {
 	if !s.Installed() {
@@ -68,18 +289,44 @@ func (s Service) Install(ctx context.Context, placeBinary string) error {
 }
 
 func (s Service) Uninstall(ctx context.Context) error {
-	if os.Geteuid() != 0 {
+	return s.uninstall(ctx, runtime.GOOS, "/", os.Geteuid(), supervise.Exec{Stderr: s.Output})
+}
+
+func (s Service) uninstall(ctx context.Context, goos, root string, euid int, runner supervise.Runner) error {
+	if euid != 0 {
 		return errors.New("uninstall requires root")
 	}
-	if err := s.checkState(); err != nil {
+	// The same question leave and logout ask, answered the same way, so that
+	// a directory they found to be the service's is one this then removes,
+	// and nothing is stopped that could not be tied to the directory given:
+	// not a unit that does not read back, and not one systemd runs from
+	// somewhere `install` does not put it, which `disable --now` would stop
+	// by its name all the same.
+	p := s.Product.Resolve()
+	ours, err := s.supervises(goos, root)
+	if errors.Is(err, supervise.ErrNotBooted) {
+		// A machine systemd did not start: the unit is a file and no
+		// service, nothing runs under it and nobody can be asked about it.
+		// Removing it stops nothing, so the file's own word for which
+		// directory it names is enough to remove it by.
+		ours, err = supervise.UnitFileNamesStateDir(s.unit(goos, root))
+	}
+	if err != nil {
 		return err
 	}
-	p := s.Product.Resolve()
-	iface := supervise.UnitIsInterface(runtime.GOOS, "/", p.Label)
-	if err := supervise.Uninstall(ctx, supervise.Options{Product: p, Out: s.Output}, supervise.Exec{Stderr: s.Output}); err != nil {
+	if !ours && supervise.UnitInstalled(goos, root, p.Label) {
+		return errors.New("installed service uses a different state directory, specify its --state-dir")
+	}
+	iface := supervise.UnitIsInterface(goos, root, p.Label)
+	removing := s.unit(goos, root)
+	removing.Out = s.Output
+	if err := supervise.Uninstall(ctx, removing, runner); err != nil {
 		return err
 	}
 	if iface {
+		if s.cleanup != nil {
+			return s.cleanup()
+		}
 		return s.Cleanup()
 	}
 	return nil

@@ -189,3 +189,154 @@ func TestOriginResolutionAndMismatchRefusal(t *testing.T) {
 		t.Fatal("allowed sending token to a different accounts origin")
 	}
 }
+
+// A login saved into a directory that was opened lands in that directory,
+// whatever its name has come to lead to since it was opened.
+func TestSaveInWritesInTheDirectoryThatWasOpened(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "state")
+	decoy := filepath.Join(base, "decoy")
+	for _, d := range []string{dir, decoy} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opened, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+
+	// The name is given to another directory after the open.
+	moved := filepath.Join(base, "moved")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &AuthStore{Dir: dir}
+	creds := Credentials{Origin: "https://login.6net.io", Token: "6nc_token", NodeID: "node-1", RemovedNodeID: "node-1"}
+	if err := store.SaveIn(opened, creds); err != nil {
+		t.Fatalf("SaveIn: %v", err)
+	}
+	if entries, err := os.ReadDir(decoy); err != nil || len(entries) != 0 {
+		t.Fatalf("the directory the name now leads to holds %d entries, %v: the login went by the name", len(entries), err)
+	}
+	got, err := (&AuthStore{Dir: moved}).Load()
+	if err != nil || got != creds {
+		t.Fatalf("the directory that was opened holds %v, %v", got, err)
+	}
+	for path, mode := range map[string]os.FileMode{filepath.Join(moved, "accounts"): 0o700, filepath.Join(moved, "accounts", "auth.json"): 0o600} {
+		if info, err := os.Lstat(path); err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("%s: %v, %v, want mode %o", path, info, err, mode)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(moved, "accounts")); err != nil || len(entries) != 1 {
+		t.Fatalf("the credentials directory holds %d entries, %v: want the one file", len(entries), err)
+	}
+
+	// Saved again, over what is there, and through nothing that is a link.
+	creds.RemovedNodeID = ""
+	if err := store.SaveIn(opened, creds); err != nil {
+		t.Fatalf("SaveIn again: %v", err)
+	}
+	if got, err := (&AuthStore{Dir: moved}).Load(); err != nil || got != creds {
+		t.Fatalf("saved again, the directory holds %v, %v", got, err)
+	}
+	if err := os.RemoveAll(filepath.Join(moved, "accounts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(moved, "accounts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveIn(opened, creds); err == nil || !strings.Contains(err.Error(), "not a symlink") {
+		t.Fatalf("SaveIn through a linked credentials directory = %v", err)
+	}
+	if entries, err := os.ReadDir(decoy); err != nil || len(entries) != 0 {
+		t.Fatalf("a linked credentials directory was written through: %d entries, %v", len(entries), err)
+	}
+}
+
+// A login is deleted from the directory it was read in. The name may lead
+// somewhere else by the time the account has answered, to another account's
+// directory with a login of its own, and that one is not this command's to
+// delete.
+func TestClearInDeletesInTheDirectoryThatWasOpened(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "state")
+	other := filepath.Join(base, "other")
+	for _, d := range []string{dir, other} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine := Credentials{Origin: "https://login.6net.io", Token: "6nc_mine"}
+	theirs := Credentials{Origin: "https://login.6net.io", Token: "6nc_theirs"}
+	if err := (&AuthStore{Dir: dir}).Save(mine); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&AuthStore{Dir: other}).Save(theirs); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+
+	// The name is given to the other directory after the open.
+	moved := filepath.Join(base, "moved")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &AuthStore{Dir: dir}
+	if err := store.ClearIn(opened); err != nil {
+		t.Fatalf("ClearIn: %v", err)
+	}
+	if got, err := (&AuthStore{Dir: other}).Load(); err != nil || got != theirs {
+		t.Fatalf("the login in the directory the name now leads to is %v, %v: it was deleted by the name", got, err)
+	}
+	if _, err := (&AuthStore{Dir: moved}).Load(); !errors.Is(err, ErrNotLoggedIn) {
+		t.Fatalf("the login in the directory that was opened: %v, want it deleted", err)
+	}
+	if _, err := os.Lstat(filepath.Join(moved, "accounts")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the emptied credentials directory is still there: %v", err)
+	}
+
+	// Nothing to delete is no error, and a credentials directory that is a
+	// link is not deleted through.
+	if err := store.ClearIn(opened); err != nil {
+		t.Fatalf("ClearIn with nothing there: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(other, "accounts"), filepath.Join(moved, "accounts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearIn(opened); err == nil || !strings.Contains(err.Error(), "not a symlink") {
+		t.Fatalf("ClearIn through a linked credentials directory = %v", err)
+	}
+	if got, err := (&AuthStore{Dir: other}).Load(); err != nil || got != theirs {
+		t.Fatalf("a linked credentials directory was deleted through: %v, %v", got, err)
+	}
+	// A credentials directory that holds something else is left with it.
+	if err := os.Remove(filepath.Join(moved, "accounts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&AuthStore{Dir: moved}).Save(mine); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moved, "accounts", "notes"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearIn(opened); err != nil {
+		t.Fatalf("ClearIn beside another file: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(moved, "accounts")); err != nil || len(entries) != 1 || entries[0].Name() != "notes" {
+		t.Fatalf("the credentials directory holds %v, %v: want the other file and no login", entries, err)
+	}
+}

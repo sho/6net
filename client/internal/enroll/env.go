@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 
 	"github.com/sho/6net/client/internal/product"
 
@@ -284,6 +285,9 @@ func readNode(lookup func(string) (string, bool)) (Env, error) {
 	if env.StateDir, err = required(lookup, VarStateDir); err != nil {
 		return Env{}, err
 	}
+	// A plain path: the directory that is locked is then the one the
+	// identity is kept in (state.ErrUncleanDir).
+	env.StateDir = filepath.Clean(env.StateDir)
 	if env.Hostname, err = required(lookup, VarHostname); err != nil {
 		return Env{}, err
 	}
