@@ -500,6 +500,17 @@ The command does whichever step is due, so it is safe to run again:
 There is no more to do for other networks: each is given the gateway with its
 first enrolment.
 
+A placement that is going to be refused is refused before it writes anything,
+so a node is not left with an address in a network it is not the gateway of.
+Placements in one network are taken one at a time, under a lock held for the
+whole of one. A placement that cannot have it within five seconds gives up
+with nothing written, and an enrolment then answers 409 `no_gateway`.
+
+That lock belongs to a database session, so the service must reach Postgres by
+connections that are each one session from first to last. A proxy that pools
+transactions in front of Postgres breaks it. The log then says `The placement
+lock of network … was not given back`, and placements are refused.
+
 While a network has no gateway, a node in it is given no new documents, since
 both name the gateway. That holds for every network the node is in: a device
 in two waits for either's. It goes on with the World it has, less what has
