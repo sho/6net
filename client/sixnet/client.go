@@ -443,6 +443,9 @@ func (e *errWithdrawnAndKept) Unwrap() error { return e.replaced }
 // Leave withdraws the device and deletes its key, or discards a staged first
 // join, in the directory the departure holds.
 func (d *Departure) Leave(ctx context.Context) error {
+	if d.absent {
+		return d.nothingThere()
+	}
 	if !d.held {
 		return d.c.exclusive(d.leave(ctx))
 	}
@@ -450,6 +453,30 @@ func (d *Departure) Leave(ctx context.Context) error {
 		return err
 	}
 	return d.leave(ctx)(d.store)
+}
+
+// nothingThere is the leave of a state directory that was not there when the
+// command first looked: there is no device in it to withdraw and nothing to
+// delete, which is said, and is no failure, as a second leave of a
+// directory that is there and empty is none. The directory is not made.
+// Taking it (state.Exclusive) would make it, and a command that removes a
+// device has no business leaving a directory behind where there was none,
+// under a name that may have been mistyped.
+//
+// A directory that is there now was put there since. Nothing in it was
+// looked at or asked about, so nothing is done to it.
+func (d *Departure) nothingThere() error {
+	dir := d.store.Dir
+	switch _, err := os.Lstat(dir); {
+	case err == nil:
+		return fmt.Errorf("the state directory, %s, was not there when this command began, and is there now. Nothing was withdrawn, and nothing was removed. Run leave again", dir)
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("the state directory, %s, was not there when this command began, and cannot be looked at now: %w. Nothing was withdrawn, and nothing was removed", dir, err)
+	}
+	if d.c.Log != nil {
+		d.c.Log("There is no state directory at %s, so there is no device here to leave. Nothing was withdrawn, and nothing was made.", dir)
+	}
+	return nil
 }
 
 func (d *Departure) leave(ctx context.Context) func(*state.Store) error {

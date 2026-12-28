@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/supervise"
+	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode"
 )
 
@@ -30,9 +32,12 @@ type Service struct {
 	// seen stands in for /proc/<pid>/root: the state directory as the
 	// service's daemon finds it (supervise.Options.Seen).
 	seen func(pid int, dir string) (os.FileInfo, error)
-	// cleanup stands in for Cleanup, which is this machine's resolver and
-	// no test's to restore.
+	// cleanup stands in for the resolver cleanup after an uninstall, which
+	// is this machine's resolver and no test's to restore.
 	cleanup func() error
+	// self stands in for os.Executable: the program whose `cleanup
+	// --interface` that cleanup is run as.
+	self func() (string, error)
 
 	// held is the state directory a leave holds open, as the system knows
 	// it, and absent is a leave whose directory was not there (Of). With
@@ -327,12 +332,52 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 		if s.cleanup != nil {
 			return s.cleanup()
 		}
-		return s.Cleanup()
+		return s.cleanUpApart(ctx)
 	}
 	return nil
 }
 
-// Cleanup restores resolver state after an unclean interface shutdown.
+// cleanUpApart restores the resolver after an uninstall by running this
+// program's own `cleanup --interface`, as a process of its own.
+//
+// The cleanup finds the system's resolver commands through its process's
+// PATH and starts them with its process's environment (tsnode.CleanUp), and
+// an uninstall, a leave or a logout is root's with a PATH and an
+// environment root may not have chosen. Nor can they change their own: a
+// leave still has the control service to ask after this, a logout its
+// files, and an environment is the whole process's, so one that is swapped
+// and put back is read by whatever else the process is doing at either
+// moment. So the cleanup is given a process to itself, started with
+// sysenv.Env and nothing of this one's, and this process's environment is
+// never touched.
+//
+// The command is the one the unit's ExecStopPost names, which every program
+// that installs an interface service therefore has, and it is this program
+// that is run: the one whose service was just removed.
+func (s Service) cleanUpApart(ctx context.Context) error {
+	self := s.self
+	if self == nil {
+		self = os.Executable
+	}
+	name := s.Product.Resolve().Name
+	again := fmt.Sprintf("Run `sudo %s cleanup --interface` to restore it", name)
+	program, err := self()
+	if err != nil {
+		return fmt.Errorf("the service was removed, and the system's resolver configuration was not restored: this program could not find itself to run its cleanup (%w). %s", err, again)
+	}
+	cmd := exec.CommandContext(ctx, program, "cleanup", "--interface")
+	cmd.Env = sysenv.Env()
+	cmd.Stdout, cmd.Stderr = s.Output, s.Output
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("the service was removed, and restoring the system's resolver configuration failed (`%s cleanup --interface`: %w). %s", program, err, again)
+	}
+	return nil
+}
+
+// Cleanup restores resolver state after an unclean interface shutdown. It is
+// the whole of a `cleanup --interface` command: it leaves this process with
+// the program's own environment and not the one it was started in
+// (tsnode.CleanUp).
 func (s Service) Cleanup() error {
 	if err := s.CheckOwner(); err != nil {
 		return err
