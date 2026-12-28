@@ -349,13 +349,19 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
       %{network: network, gateway: gateway, node: node, stranger: stranger} = ctx
       [at_gateway, at_node, at_stranger] = for n <- [gateway, node, stranger], do: cidr(ctx, n)
 
-      policy!(ctx, %{
-        hosts: %{door: address!(network, gateway)},
-        acls: [
-          %{action: "accept", proto: "tcp", src: ["*"], dst: ["door:#{@door}"]},
-          %{action: "accept", proto: "tcp", src: ["door"], dst: ["*:22"]}
-        ]
-      })
+      saved =
+        policy!(ctx, %{
+          hosts: %{door: address!(network, gateway)},
+          acls: [
+            %{action: "accept", proto: "tcp", src: ["*"], dst: ["door:#{@door}"]},
+            %{action: "accept", proto: "tcp", src: ["door"], dst: ["*:22"]}
+          ]
+        })
+
+      # The warning is for the destination. A rule from the gateway opens what
+      # it says, and draws none.
+      assert [%{"code" => "gateway_destination", "path" => "$.acls[0].dst[0]"}] =
+               saved["warnings"]
 
       # Another organization's policy has nothing to do with its gateway.
       quiet = network!(ctx.credential)
@@ -415,6 +421,69 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
              """
 
       assert written() == before
+    end
+
+    # A closed network renders nothing, so it has nothing to lose.
+    test "does not read the policy of a closed network", ctx do
+      policy!(ctx, door(ctx, named(ctx, ctx.gateway, :alias)))
+      assert %{read: 1, organizations: [_one]} = Policies.gateway_report()
+
+      call!(ctx.credential, :put, "#{ctx.base}/closure", 200)
+      assert Policies.gateway_report() == %{read: 0, organizations: []}
+    end
+
+    # Five of each are shown, and the rest are counted.
+    test "shows five entries and five paths of each, and says how many more there are", ctx do
+      %{network: network, gateway: gateway} = ctx
+      at_gateway = cidr(ctx, gateway)
+
+      # Seven entries name the gateway. The first asks for three ports of it
+      # from two nodes, which is six paths; each of the others for two.
+      policy!(ctx, %{
+        hosts: %{door: address!(network, gateway)},
+        acls:
+          [%{action: "accept", proto: "tcp", src: ["*"], dst: ["door:7001,7011,7021"]}] ++
+            for port <- 7004..7009 do
+              %{action: "accept", proto: "tcp", src: ["*"], dst: ["door:#{port}"]}
+            end
+      })
+
+      assert %{organizations: [%{destinations: entries, closed: closed}]} =
+               Policies.gateway_report()
+
+      assert length(entries) == 7
+      assert Enum.map(entries, &length(&1.at_gateway)) == [6, 2, 2, 2, 2, 2, 2]
+      assert length(closed) == 18
+
+      line = fn {from, ^at_gateway, 6, {port, port}} -> "#{from} -> #{at_gateway} tcp #{port}" end
+
+      shown =
+        entries
+        |> Enum.take(5)
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {entry, at} ->
+          [~s(    $.acls[#{at}].dst[0] "door", which names nothing else)] ++
+            Enum.map(Enum.take(entry.at_gateway, 5), &("      " <> line.(&1))) ++
+            if(at == 0, do: ["      and 1 more"], else: [])
+        end)
+
+      %Network{slug: slug, tenant_id: tenant} = Repo.get!(Network, network)
+
+      assert capture_io(fn -> Release.policy_gateway_report() end) ==
+               Enum.join(
+                 [
+                   "network #{network} (#{slug}), tenant #{tenant}, policy revision 1",
+                   "  loses at the gateway: 18 paths"
+                 ] ++
+                   shown ++
+                   [
+                     "    and 2 more",
+                     "1 policies read: 1 lose a path at the gateway (18 paths), " <>
+                       "0 name the gateway as a source",
+                     ""
+                   ],
+                 "\n"
+               )
     end
 
     test "has nothing to say of a policy that leaves the gateway alone", ctx do

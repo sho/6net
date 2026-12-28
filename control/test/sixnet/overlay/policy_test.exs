@@ -329,7 +329,7 @@ defmodule Sixnet.Overlay.PolicyTest do
         Compiler.naming_the_gateway(parsed, %{grants: grants, services: [listener.(status)]})
       end
 
-      %{compiled: compiled, named: named}
+      %{compiled: compiled, named: named, grants: grants, parsed: parsed, listener: listener}
     end
 
     @gateway "fd06:6e7:0:1::1/128"
@@ -358,6 +358,34 @@ defmodule Sixnet.Overlay.PolicyTest do
       for status <- [:declared, :approved] do
         assert {@gateway, @server, 6, {22, 22}} in compiled.(status, %{})
       end
+    end
+
+    # What a rule from the gateway is given that no other source is, a port
+    # only the gateway may reach, it is given as the gateway whose listener is
+    # approved. A node whose listener is only declared is kept out of every
+    # destination by this rule and is given nothing by it.
+    test "and a rule from a gateway that is only declared is not given a port that is the " <>
+           "gateway's alone",
+         ctx do
+      [_gateway, _laptop, server] = Enum.map(ctx.grants, & &1.node_id)
+
+      runner = %NodeService{
+        id: UUIDv7.generate(),
+        node_id: server,
+        organization_id: hd(ctx.grants).organization_id,
+        kind: :vmrunner,
+        port: 22,
+        status: :approved
+      }
+
+      from_gateway = fn status ->
+        ctx.parsed
+        |> Compiler.compile(%{grants: ctx.grants, services: [ctx.listener.(status), runner]})
+        |> Enum.filter(&match?({@gateway, @server, 6, {22, 22}}, &1))
+      end
+
+      assert from_gateway.(:approved) == [{@gateway, @server, 6, {22, 22}}]
+      assert from_gateway.(:declared) == []
     end
 
     test "once its listener is removed the node is a node like any other", ctx do
