@@ -1748,7 +1748,10 @@ a device removed.
   stack its connections were closed between 5.1 and 6 seconds after the
   claim's time; a path's expiry is recorded by a job that runs every minute.
   A device that is removed stops within fifteen seconds, and its own
-  connections end with it.
+  connections end with it. Other changes to a node's rules do not put a
+  close off, however many: with its rules changed every 10 to 300
+  milliseconds, a node closed a connection between 4 and 5.2 seconds after
+  the rule that admitted it went.
 - **What a program sees.** At the end that closes, the read that was waiting
   and every read and write after it fail with an error that says so:
   `tsnode: the connection was closed: access to it was withdrawn (from A to B
@@ -1764,7 +1767,10 @@ a device removed.
   given and every connection they admit. A connection that goes quiet in such
   an outage carries on when it is over, and delivers what was written to it
   meanwhile. A rule that is taken away and put back inside three seconds
-  closes nothing.
+  closes nothing. On a node whose rules are changing all the while, that is
+  three seconds less the time the node takes to read its rules once, which
+  was under 0.2 seconds on a loaded machine: such a node closes on the rules
+  it has just read, and does not wait for them to stand still.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and
@@ -1802,9 +1808,17 @@ To go back to leaving such connections open, without another build: set
 starts the same daemon), for `6net-gateway`, and for anything that reads the
 `OVERLAY_*` variables (`sixnet/join`, `sixnet/egress`), or set
 `LeaveWithdrawnOpen` on `sixnet.Client`, on `embedded.Options`, or on the
-`Env` given to `join.Run`, `egress.RunRelay` or `egress.RunProxy`. Each says
-one line as it starts when the switch is set, and refuses to start on a
-value that is neither `1` nor `0`.
+`Env` given to `join.Run`, `egress.RunRelay` or `egress.RunProxy`. A program
+that reads the variable refuses to start on a value that is neither `1` nor
+`0`. `6net`, `6net-gateway`, `join.Run`, `egress.RunRelay` and
+`egress.RunProxy` each say one line as they start when their node is to
+leave such connections open, the three library ones to their `Log` and
+before the node comes up: `OVERLAY_LEAVE_WITHDRAWN_OPEN is set: a connection
+that is open when access to it is withdrawn is left open`, or the same of
+`Env.LeaveWithdrawnOpen` where they were handed an `Env` and did not read
+the variable. So a relay that inherits the variable says so. A program that
+sets `LeaveWithdrawnOpen` on `sixnet.Client` or on `embedded.Options` itself
+is said nothing by the library.
 
 A node's own channel to its gateway, where it asks for its configuration and
 reports, is never closed by any of this, at the node or at the gateway. That
