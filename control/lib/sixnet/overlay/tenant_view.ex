@@ -103,12 +103,22 @@ defmodule Sixnet.Overlay.TenantView do
   every way of numbering gives the same numbers whenever it is done, and none
   reads a device's history to number one revision.
 
+  Where more tenants than one have claimed the device since, the line is
+  what every one of their claims counted: the least of the numbers they
+  recorded, of Worlds and of configs each. The numbers only grow, so the
+  least is the first claim's, and no date is asked which claim that was. Nor
+  which claim enrolled the device: it is the one that recorded nothing, made
+  with the device when nothing was stored
+  (`Sixnet.Overlay.NodeClaims.order/1`).
+
   A claim made before those numbers were recorded has none. For such a claim
   a revision is from before it if it is dated before the claim was made: the
   revision's `at` against the claim's `claimed_at`. Those are two clocks, and
   a revision stored within their difference of the claim can fall on the
-  wrong side. It is the best that is known of such a claim, and it is asked
-  only when a device's numbers are counted from its stored history.
+  wrong side. It is the best that is known of such a claim. It is asked of
+  every revision stored for a device with such a claim, as the revision is
+  stored (`Sixnet.Overlay.TenantRevisions`), and again when the device's
+  numbers are counted from its stored history.
 
   ## A revision the tenant has no place in
 
@@ -293,12 +303,13 @@ defmodule Sixnet.Overlay.TenantView do
   they number nothing.
 
   `alone?` is whether a stored revision of a document is from before another
-  claimed the device: the tenant enrolled it, and the revision is one the
-  earliest claim on it that is not the tenant's counted. Such a revision is
+  claimed the device: the tenant enrolled it, and the revision is one that
+  every claim on it that is not the tenant's counted. Such a revision is
   numbered as it was read then. See "What was stored before another claimed
   the device".
 
-  `claims` are `Sixnet.Overlay.NodeClaims.order/1`'s for the node.
+  `claims` are `Sixnet.Overlay.NodeClaims.order/1`'s for the node. Their
+  order says which is the enrolling claim, the first, and nothing else.
   """
   @spec cutter(Ecto.UUID.t(), [{Ecto.UUID.t() | nil, NodeClaims.made()}]) ::
           TenantRevisions.view()
@@ -309,12 +320,13 @@ defmodule Sixnet.Overlay.TenantView do
     %{cut: &counted(&1, &2, own, enrolled?), alone?: alone(claims, tenant_id)}
   end
 
-  # The enrolling claim is the tenant's: alone until another's.
+  # The enrolling claim is the tenant's: alone in what every claim that is
+  # not its own counted. That is the smallest of the numbers they recorded,
+  # World and config each its own, whichever claim is dated first: the numbers
+  # only grow, so the smallest is the first claim's, and no date says so.
   defp alone([{tenant_id, _made} | later], tenant_id) do
-    case Enum.find(later, fn {other, _made} -> other != tenant_id end) do
-      nil -> fn _document, _revision -> true end
-      {_other, made} -> &before?(&1, &2, made)
-    end
+    others = for {other, made} <- later, other != tenant_id, do: made
+    fn document, revision -> Enum.all?(others, &before?(document, revision, &1)) end
   end
 
   # Another had the device first, or nobody has.

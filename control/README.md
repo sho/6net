@@ -128,6 +128,15 @@ lock every render takes, with thirty minutes for each of its queries. A
 device that fails is rolled back and named, with the database's words or the
 error's name, and the rest are still filled.
 
+A device that is being given to a second tenant waits for that lock too
+(`POST /overlay/enroll/attach`). It waits five seconds, and is then told to
+try again: 503 `retry`, with nothing written and its enrolment unused. So
+run the command when no device is being attached, which before the release
+takes writes is so. Run later, an attach that meets a device whose fill
+takes more than five seconds has to be sent again. The command's queries
+are not given less time for that: a device it could not finish is the one
+only it can fill.
+
 Run it **after the migration and before this release takes writes**, where
 that can be done. If it is not run first, nothing is wrong and nothing is
 shown that should not be: such a device is read from all its stored
@@ -157,18 +166,33 @@ once more when the last old instance is gone, or leave it to the next write.
 Rolling the release back needs nothing: the tables are left, and unread.
 Rolling the migration back drops them, and the numbers with them; they are
 filled again from the stored revisions the next time this release runs.
+Numbers filled again can differ from the ones that were dropped, and be
+lower. They are counted from the stored revisions that are left, by this
+release's rule, so what has been pruned since, or was numbered by a rule
+before this one, is not counted as it was.
 
-Migration `20261229000130` adds two columns to `node_claims`, `stored_world`
-and `stored_config`, both null in every row there is: it rewrites none. A
-claim on a device that is already on the network records in them the numbers
-of the device's newest stored World and config, which is where the enrolling
-tenant's stored numbers end (see [One device, two
-tenants](#one-device-two-tenants)). They are a projection of the claim's
-event, so a rebuild of the node's rows from its events keeps them. A claim
-made before this release, or by an instance of the release before while one
-still runs, has neither, and is read by the time it was made. Such a claim
-takes the render lock for the rest of its transaction, as a render does, and
-it is the last lock that transaction waits for.
+Migration `20261229000210` adds two columns to `node_claims`, `stored_world`
+and `stored_config`, both null in every row there is: it rewrites none. It
+sorts after the migration that creates the tables above, so rolling it back
+leaves them. A claim on a device that is already on the network records in
+the two columns the numbers of the device's newest stored World and config,
+which is where the enrolling tenant's stored numbers end (see [One device,
+two tenants](#one-device-two-tenants)). They are a projection of the claim's
+event. Rolled back and migrated again, the columns are null until the node's
+events are next folded, which writes them again from the events.
+
+A claim that records those numbers takes the render lock, as a render does,
+and holds it to the end of its transaction. Under it are the claim's event
+and rows and then the rest of the attach: the enrolment is spent, the
+device's grants are queued and the person's access is reconciled. Every
+render in the installation waits that long. It is the last lock that
+transaction waits for. The claim waits five seconds for it, behind a render
+or the fill command above, and is then refused: the attach answers 503
+`retry`, and nothing is written.
+
+A claim made before this release, or by an instance of the release before
+while one still runs, recorded no numbers and took no such lock. It is read
+by the time it was made.
 
 ### Rolling back to this release from a later one
 
@@ -1140,6 +1164,7 @@ lost, send the same call again. Otherwise the answer is an `error`:
 | 409 | `already_claimed` | The tenant has this device already. Revoke it there first |
 | 409 | `organization_closed` | The network is closed |
 | 422 | `invalid_request` | The body is not an `enrollment_id` and a `nonce` |
+| 503 | `retry` | The device's documents were being written, and the claim waited five seconds for them. Nothing was written and the enrolment is unused: send the same call again. `Retry-After` is 1 |
 
 Before it sends that, the device may ask what the enrolment is for, so that
 its person can be told before agreeing: `POST /overlay/enroll/describe` with
@@ -1186,13 +1211,22 @@ renewed, closes or is let go of:
   later, which reads nothing of what was stored before it came.
 - Where that line falls is a fact the claim records: the numbers of the
   device's newest stored World and config, read under the render lock in the
-  claim's own transaction. No time is compared, so the line does not move
-  with a clock, and a revision is stored either before the claim counts or
-  after the claim is there. A second tenant's claim so holds the render lock
-  from its count to the end of its transaction. A claim made before this was
-  recorded has no such numbers; its line is by date, the revision's `at`
-  against when the claim was made, and that is read only when a device's
-  numbers are counted again from its stored history.
+  claim's own transaction. Where more tenants than one have claimed the
+  device since, it is the least their claims recorded, of Worlds and of
+  configs each. No time is compared for a claim that recorded its numbers:
+  not to place a revision before it or after, nor to say which claim came
+  first, nor which enrolled the device, which is the claim that recorded
+  nothing. So the line does not move with a clock, and a revision is stored
+  either before the claim counts or after the claim is there. A second
+  tenant's claim so holds the render lock from its count to the end of its
+  transaction.
+- A claim made before this was recorded has no such numbers. Its line is by
+  date, the revision's `at` against when the claim was made, and among such
+  claims the earliest by date is the first. That is asked of every revision
+  stored for such a device, as it is stored, and again when the device's
+  numbers are counted from its stored history. The two are different clocks,
+  so a revision stored within their difference of the claim can fall on the
+  wrong side.
 - The World's rules are read in one shape, each with `port_ranges`, under
   `renderer_version` 2, whichever shape the device was given, in every
   revision. Ports next to each other are one range: `ports: [22, 8080, 8081,

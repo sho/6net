@@ -20,7 +20,7 @@ defmodule Sixnet.Overlay.TenantViewLineTest do
     %{tenants: for(_ <- 1..3, do: Ecto.UUID.generate())}
   end
 
-  test "the line is the earliest claim that is not the tenant's own", %{
+  test "the line is the smallest numbers the claims that are not the tenant's own recorded", %{
     tenants: [one, two, three]
   } do
     # A second claim of the first tenant's own, before any other's, is no line.
@@ -34,6 +34,47 @@ defmodule Sixnet.Overlay.TenantViewLineTest do
     # A claim with no tenant is another's.
     assert alone?(one, [{one, made(0)}, {nil, made(1)}], :world, 1)
     refute alone?(one, [{one, made(0)}, {nil, made(1)}], :world, 2)
+  end
+
+  test "the line is the same whichever of the others' claims comes first", %{
+    tenants: [one, two, three]
+  } do
+    # The third's claim is dated before the second's, which counted less.
+    for claims <- [
+          [{one, made(0)}, {three, made(9, 2)}, {two, made(4, 1)}],
+          [{one, made(0)}, {two, made(4, 1)}, {three, made(9, 2)}]
+        ] do
+      assert alone?(one, claims, :world, 4)
+      refute alone?(one, claims, :world, 5)
+      assert alone?(one, claims, :config, 1)
+      refute alone?(one, claims, :config, 2)
+    end
+  end
+
+  test "the line of each document is the smallest of its own numbers", %{
+    tenants: [one, two, three]
+  } do
+    claims = [{one, made(0)}, {two, made(4, 7)}, {three, made(9, 2)}]
+
+    assert alone?(one, claims, :world, 4)
+    refute alone?(one, claims, :world, 5)
+    assert alone?(one, claims, :config, 2)
+    refute alone?(one, claims, :config, 3)
+  end
+
+  test "a claim that recorded nothing is read by its date, and the others by their numbers", %{
+    tenants: [one, two, three]
+  } do
+    unrecorded = %{at: @at, world: nil, config: nil}
+    before = DateTime.add(@at, -1, :microsecond)
+    claims = [{one, unrecorded}, {two, unrecorded}, {three, made(9, 2)}]
+    alone? = &TenantView.cutter(one, claims).alone?.(:world, %{revision: &1, at: &2})
+
+    assert alone?.(5, before)
+    # The instant of the claim is after it.
+    refute alone?.(5, @at)
+    # Before the one by its date, and not among what the other counted.
+    refute alone?.(10, before)
   end
 
   test "a tenant that did not enrol the device has nothing by its stored number", %{

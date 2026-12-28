@@ -182,6 +182,49 @@ defmodule Sixnet.Overlay.Render.Store do
   end
 
   @doc """
+  `lock!/1` for a caller that is not to wait for it past `wait` milliseconds:
+  `:ok` with the lock, or `{:error, :busy}` without it.
+
+  For a request somebody waits on. A render that could not have the lock is
+  run again by its queue; a request that waits out the fifteen seconds a
+  query gets is a raise, and holds every lock it took before this one for
+  that long.
+
+  The wait is the database's (`lock_timeout`, for this one statement and put
+  back after), so the caller queues for the lock as any other does. A lock
+  that is only tried is refused whenever another waits for it, which is
+  through every burst of renders. The statement runs under a savepoint, so a
+  refusal leaves the caller's transaction as it was, to write or to roll
+  back as it likes.
+  """
+  @spec lock(Ecto.Repo.t(), pos_integer()) :: :ok | {:error, :busy}
+  def lock(repo, wait) when is_integer(wait) and wait > 0 do
+    in_transaction!(repo)
+
+    %Postgrex.Result{rows: [[was]]} =
+      Ecto.Adapters.SQL.query!(repo, "SELECT current_setting('lock_timeout')", [])
+
+    set = "SELECT set_config('lock_timeout', $1, true)"
+    Ecto.Adapters.SQL.query!(repo, set, ["#{wait}ms"])
+
+    asked =
+      Ecto.Adapters.SQL.query(
+        repo,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+        [@lock_key],
+        mode: :savepoint
+      )
+
+    Ecto.Adapters.SQL.query!(repo, set, [was])
+
+    case asked do
+      {:ok, _locked} -> :ok
+      {:error, %Postgrex.Error{postgres: %{code: :lock_not_available}}} -> {:error, :busy}
+      {:error, error} -> raise error
+    end
+  end
+
+  @doc """
   The numbers of a node's newest stored World and config, 0 for one it has
   none of. Under `lock!/1` they are the newest there will be until the
   caller's transaction ends.

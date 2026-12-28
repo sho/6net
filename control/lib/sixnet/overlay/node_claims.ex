@@ -200,11 +200,28 @@ defmodule Sixnet.Overlay.NodeClaims do
     Repo.one(
       from(claim in NodeClaim,
         where: claim.node_id == ^node_id,
-        order_by: [asc: claim.claimed_at, asc: claim.id],
+        order_by: ^first_made(),
         limit: 1,
         select: {:ok, claim.tenant_id}
       )
     ) || :none
+  end
+
+  # The enrolling claim first. It is made with the node, when nothing is
+  # stored, and records no numbers; a claim on a node that is already there
+  # records the node's newest stored numbers, 0 where it has none
+  # (`Sixnet.Overlay.Nodes.claim/3`). So the claim that recorded none comes
+  # before every one that did, and no date says which was first.
+  #
+  # A claim made before those numbers were kept recorded none either. Among
+  # the claims with none it is the dates that say which was first, as they
+  # did for every claim before.
+  defp first_made do
+    [
+      desc: dynamic([claim], is_nil(claim.stored_world)),
+      asc: dynamic([claim], claim.claimed_at),
+      asc: dynamic([claim], claim.id)
+    ]
   end
 
   @typedoc """
@@ -219,15 +236,17 @@ defmodule Sixnet.Overlay.NodeClaims do
         }
 
   @doc """
-  Every claim there has been on each of these nodes, earliest first: whose it
-  was, nil for one with no tenant, and how it was made. The first is the
-  enrolling one, as `enroller/1` has it. In one read.
+  Every claim there has been on each of these nodes: whose it was, nil for
+  one with no tenant, and how it was made. The first is the enrolling one, as
+  `enroller/1` has it. After it the claims that recorded no numbers, earliest
+  first, and then those that did, whose order says nothing: read their
+  numbers. In one read.
   """
   @spec order([Ecto.UUID.t()]) :: %{Ecto.UUID.t() => [{tenant_id(), made()}]}
   def order(node_ids) do
     from(claim in NodeClaim,
       where: claim.node_id in ^node_ids,
-      order_by: [asc: claim.claimed_at, asc: claim.id],
+      order_by: ^first_made(),
       select:
         {claim.node_id,
          {claim.tenant_id,

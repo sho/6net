@@ -26,6 +26,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -3326,6 +3327,71 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       end
     end
 
+    test "numbers by the least the claims of others counted, whichever claim is dated first",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      shape_only!(one, laptop)
+      two = tenant!("https://two.example")
+      attach!(two, laptop, hd(one.networks), %{label: "work"})
+      shape_only!(one, laptop)
+      service!(one.credential, hd(one.networks), laptop.id, 9000)
+      run_jobs()
+      three = tenant!("https://three.example")
+      attach!(three, laptop, hd(one.networks), %{label: "third"})
+      shape_only!(one, laptop)
+      service!(one.credential, hd(one.networks), laptop.id, 9001)
+      run_jobs()
+
+      [first, second, third] = for tenant <- [one, two, three], do: claim(tenant, laptop)
+      assert {first.stored_world, first.stored_config} == {nil, nil}
+      assert second.stored_world < third.stored_world
+      assert second.stored_config < third.stored_config
+
+      rows = fn -> for row <- kept(laptop), do: Map.delete(row, :at) end
+
+      refilled = fn ->
+        Repo.delete_all(TenantRevision)
+        Repo.delete_all(TenantRevisionMark)
+        TenantRevisions.fill_all()
+        rows.()
+      end
+
+      numbers = fn ->
+        for {status, body} <- readable(one, laptop, restamp: false) do
+          {status, get_in(body, ["world", "revision"]), get_in(body, ["config", "revision"])}
+        end
+      end
+
+      appended = rows.()
+      read = numbers.()
+      assert refilled.() == appended
+
+      # The first tenant's stored numbers end at what the second's claim
+      # counted: a change of shape alone after it took no number.
+      own = for %{tenant_id: id, document: :world, number: n} <- appended, id == one.id, do: n
+      assert second.stored_world in own
+      assert Enum.max(own) < third.stored_world
+
+      dated = fn claim, at ->
+        Repo.update_all(from(c in NodeClaim, where: c.id == ^claim.id), set: [claimed_at: at])
+      end
+
+      # The third's claim dated a microsecond before the second's.
+      dated.(third, DateTime.add(second.claimed_at, -1, :microsecond))
+      assert refilled.() == appended
+      assert numbers.() == read
+
+      # And both dated before the claim the device was enrolled by, which is
+      # still the first: it recorded nothing, and they did.
+      dated.(second, DateTime.add(first.claimed_at, -1, :second))
+      dated.(third, DateTime.add(first.claimed_at, -2, :second))
+      assert NodeClaims.enroller(laptop.id) == {:ok, one.id}
+      assert refilled.() == appended
+      assert numbers.() == read
+    end
+
     # A claim made before the claim recorded what was stored has no such
     # numbers. Its line is by date: a revision dated before the claim was
     # made. One dated the very instant of the claim is from after it.
@@ -3388,6 +3454,57 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
       assert policied == again - 1
       recounts_the_same(laptop)
+    end
+
+    # An appended revision that is from before such a claim takes its stored
+    # number, and not the next after the tenant's last row: the two differ
+    # where the row before it was numbered by another rule.
+    test "appends a revision from before a claim that recorded nothing by its stored number, whatever row is before it",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: laptop.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      two = tenant!("https://two.example")
+      attach!(two, laptop, hd(one.networks), %{label: "work"})
+      [first, second] = claims(laptop)
+
+      # Nothing recorded, the first dated before every revision and the
+      # second a year on.
+      for {claim, at} <- [
+            {first, ~U[2025-12-31 00:00:00.000000Z]},
+            {second, ~U[2027-12-31 00:00:00.000000Z]}
+          ] do
+        Repo.update_all(from(c in NodeClaim, where: c.id == ^claim.id),
+          set: [claimed_at: at, stored_world: nil, stored_config: nil]
+        )
+      end
+
+      Repo.delete_all(TenantRevision)
+      Repo.delete_all(TenantRevisionMark)
+      TenantRevisions.fill_all()
+
+      mine = fn ->
+        for row <- worlds(numbers(laptop), one), do: {row.number, row.stored_revision}
+      end
+
+      newest = latest(WorldRevision, laptop).revision
+      assert newest > 1
+      assert mine.() == for(n <- 1..newest, do: {n, n})
+
+      # As another rule might have left them: the newest stored World is no
+      # number of the first's.
+      assert {1, _} =
+               Repo.delete_all(
+                 from(row in TenantRevision,
+                   where: row.node_id == ^laptop.id and row.tenant_id == ^one.id,
+                   where: row.document == :world and row.number == ^newest
+                 )
+               )
+
+      [^newest, policied, again] = shape_only!(one, laptop)
+
+      assert mine.() ==
+               for(n <- 1..(newest - 1), do: {n, n}) ++ [{policied, policied}, {again, again}]
     end
 
     # Rows written while the line was the first document that names the

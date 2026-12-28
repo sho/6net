@@ -22,7 +22,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
   # after it, as a rollback and a migration run them.
   @later [
     {"20261228000100_add_claim_expiry.exs", 20_261_228_000_100},
-    {"20261229000130_add_claim_stored_revisions.exs", 20_261_229_000_130}
+    {"20261229000210_add_claim_stored_revisions.exs", 20_261_229_000_210}
   ]
 
   setup_all do

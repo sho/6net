@@ -373,8 +373,10 @@ defmodule Sixnet.Overlay.TenantRevisions do
   Each device in a transaction of its own, under the render lock, so a render
   of it waits and none is half numbered. A history of any length is filled:
   a device has thirty minutes, where a write gives up past `fill_limit/0`.
-  Every render in the installation waits that long, so a device with a very
-  long history is one to fill when little else is happening. A device that
+  Every render in the installation waits that long, and a claim on a device
+  that is already on the network is refused after five seconds of it
+  (`Sixnet.Overlay.Nodes.claim/3`), so a device with a very long history is
+  one to fill when little else is happening. A device that
   fails is rolled back and reported, and the rest are still filled.
   """
   @spec fill_all() :: %{
