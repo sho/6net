@@ -33,6 +33,25 @@ defmodule Sixnet.Overlay.Renders do
     * `org_egress_events` — through its live grants, for every organization it
       is placed in.
 
+  A policy adds three, because a policy's rule is compiled into the World of
+  every node it joins and no path says which those are. Each reaches every
+  node placed in the organization that holds the policy:
+
+    * `network_policy_events` — the policy itself;
+    * `node_grant_events` — a place made, ended or tagged moves what a rule
+      names;
+    * `node_service_events`, the `declared` and `removed` of a service that is
+      not for others, where a rule of the policy names its port — the port is
+      taken out of every rule whose source is not the gateway while the
+      service stands (`Sixnet.Overlay.Policy.Compiler.shut_port/1`), so its
+      arrival and its end move the rule in every node's copy. A port no rule
+      names is in nobody's copy (`names_port?/2` there; here a path over the
+      stored policy, true of a port any `port_ranges` in it holds). By the
+      service's kind and the policy as they are now.
+      `Sixnet.Overlay.Services` queues the same nodes in the transaction that
+      writes the event, and the nodes of the organizations this one exports
+      to, which this comparison does not reach.
+
   The other two are not events at all, and that is the point of them: they are
   the two ways a node's World can stop being true while every ledger stays
   silent.
@@ -131,10 +150,18 @@ defmodule Sixnet.Overlay.Renders do
   longer period when you do.
   """
 
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Repo
+
+  # The kinds in the table, and those of them whose service is for others, as
+  # SQL lists. A service that is not for others is one of the rest, or one of
+  # a kind with no row that carries no `reach` other nodes are in
+  # (`Sixnet.Overlay.Kinds.for_others?/1`).
+  @kinds Enum.map_join(Kinds.names(), ", ", &"'#{&1}'")
+  @for_others Enum.map_join(Kinds.for_others(), ", ", &"'#{&1}'")
 
   # `EXISTS` rather than `max(...)`: the question is whether ANY signal
   # outruns the mark, so the predicate goes inside and Postgres stops at the
@@ -205,6 +232,23 @@ defmodule Sixnet.Overlay.Renders do
             JOIN network_policies np ON np.organization_id = e.organization_id
             JOIN node_grants g ON g.organization_id = e.organization_id
            WHERE np.parsed_policy IS NOT NULL
+             AND g.node_id = n.id
+             AND g.status = 'active'
+          UNION ALL
+          SELECT e.inserted_at
+            FROM node_service_events e
+            JOIN node_services s ON s.id = e.node_service_id
+            JOIN network_policies np ON np.organization_id = s.organization_id
+            JOIN node_grants g ON g.organization_id = s.organization_id
+           WHERE np.parsed_policy IS NOT NULL
+             AND e.kind IN ('declared', 'removed')
+             AND s.kind NOT IN (#{@for_others})
+             AND (s.kind IN (#{@kinds}) OR s.reach IS NULL OR s.reach NOT IN ('open', 'owner'))
+             AND jsonb_path_exists(
+                   np.parsed_policy,
+                   '$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)',
+                   jsonb_build_object('port', s.port)
+                 )
              AND g.node_id = n.id
              AND g.status = 'active'
           UNION ALL

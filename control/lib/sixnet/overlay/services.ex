@@ -65,7 +65,10 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.NodeServiceReducer
   alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.ReachGrants
@@ -1214,7 +1217,8 @@ defmodule Sixnet.Overlay.Services do
                  events,
                  organization_id: org_id
                ),
-             {:ok, _renders} <- RenderWorker.enqueue(render_targets(service)) do
+             {:ok, _renders} <- RenderWorker.enqueue(render_targets(service)),
+             {:ok, _renders} <- enqueue_far_ends(previous, service) do
           release_previous_install(previous)
           ResourceChanges.announce(org_id, "node_services", service_id)
           ResourceChanges.refusals_changed(org_id)
@@ -1288,6 +1292,46 @@ defmodule Sixnet.Overlay.Services do
 
     [node_id | grantees] ++ gateway_dependents(service)
   end
+
+  # Under a policy a port is opened by a rule, not by a path, and every node
+  # the rule joins to the host holds its own copy of it. A service that is not
+  # for others takes its port out of those rules
+  # (`Sixnet.Overlay.Policy.Compiler.shut_port/1`), so an event that changes
+  # whether it does, or whose rules, moves the World of every node a rule
+  # could join to the host, and `render_targets/1`, which knows only the host
+  # and the paths, names none of them.
+  #
+  # Those are the organization's nodes, as they are for a grant that changes
+  # under a policy (`Sixnet.Overlay.Grants`), and the nodes of every
+  # organization this one exports to, whose ceiling is compiled from the same
+  # ports (`Sixnet.Overlay.OrgLinks`).
+  #
+  # Only an event that moves the answer, and only where a rule of the policy
+  # names the port. A service's first `declared`, its `removed`, and a
+  # `declared` that brings it back move it; its approval does not, the port
+  # being shut already; and no event of a service that is for others does. A
+  # port no rule names is in nobody's World, shut or not
+  # (`Compiler.names_port?/2`), so a runner's door under a policy that opens
+  # other ports costs its host's render and no more. A declaration that finds
+  # its service standing appends nothing and so never comes here, which is
+  # every heartbeat of a runner but its first.
+  defp enqueue_far_ends(previous, %NodeService{organization_id: org_id} = service) do
+    moved = Enum.uniq([Compiler.shut_port(previous), Compiler.shut_port(service)])
+
+    with [_before, _after] <- moved,
+         policy = Policies.parsed_by_org([org_id])[org_id],
+         true <- Enum.any?(moved, &names_shut_port?(policy, &1)),
+         {:ok, own} <- RenderWorker.enqueue_organization(org_id),
+         {:ok, linked} <- OrgLinks.enqueue_consumers(org_id) do
+      {:ok, own ++ linked}
+    else
+      {:error, reason} -> {:error, reason}
+      _nothing_moved -> {:ok, []}
+    end
+  end
+
+  defp names_shut_port?(_policy, nil), do: false
+  defp names_shut_port?(policy, {_node_id, port, _whose}), do: Compiler.names_port?(policy, port)
 
   # The gateway is the one service every other node's documents name without
   # holding a path to it: the World resolves the platform hostname to its

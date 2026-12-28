@@ -166,6 +166,66 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
+  @doc """
+  The port a service keeps a policy's rules off, and whose rules: `nil` where
+  it keeps none.
+
+  `{node_id, port, :others}` is a port taken out of every rule whose source is
+  not the gateway, and `{node_id, port, :everybody}` one taken out of the
+  gateway's rule too. It is what `compile/2` and `compile_exports/3` do with
+  the service, said of one service, for a writer that has to know whether an
+  event moved it: `Sixnet.Overlay.Services` renders the organization's other
+  nodes when this answer changes, since each of them holds its own copy of the
+  rule.
+  """
+  @spec shut_port(map() | nil) ::
+          nil | {Ecto.UUID.t(), non_neg_integer(), :others | :everybody}
+  def shut_port(nil), do: nil
+
+  def shut_port(%{node_id: node_id, port: port} = service) do
+    cond do
+      closed_to_the_gateway?(service) -> {node_id, port, :everybody}
+      closed_to_policy?(service) -> {node_id, port, :others}
+      true -> nil
+    end
+  end
+
+  @doc """
+  Whether any rule of the policy names the port: an `acls` rule, a `grants`
+  rule or an `exports` rule one of whose port ranges holds it.
+
+  A port no rule names is in no edge `compile/2` gives and under no ceiling
+  `compile_exports/3` gives, whoever the rule's ends are. So a service that
+  shuts such a port moves no node's World, and nothing but its host is owed a
+  render for it. A port a rule does name may be in the World of any node the
+  rule joins, and which those are is what a compile answers.
+
+  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, of every
+  `port_ranges` in it wherever it is; the three places here are where the
+  compiler reads one.
+  """
+  @spec names_port?(map() | nil, non_neg_integer()) :: boolean()
+  def names_port?(nil, _port), do: false
+
+  def names_port?(%{} = policy, port) do
+    acls = for %{"dst" => dsts} <- rules(policy, "acls"), %{"port_ranges" => r} <- dsts, do: r
+
+    ips =
+      for key <- ["grants", "exports"],
+          %{"ip" => ips} <- rules(policy, key),
+          %{"port_ranges" => r} <- ips,
+          do: r
+
+    Enum.any?(Enum.concat(acls ++ ips), fn [first, last] -> first <= port and port <= last end)
+  end
+
+  defp rules(policy, key) do
+    case Map.get(policy, key) do
+      rules when is_list(rules) -> rules
+      _none -> []
+    end
+  end
+
   # Whether a rule is kept off this service's port.
   #
   # A service that is not for others: the gateway's own two kinds, `vmrunner`
