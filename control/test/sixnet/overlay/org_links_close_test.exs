@@ -162,17 +162,24 @@ defmodule Sixnet.Overlay.OrgLinksCloseTest do
       refute ctx.ada_laptop in queued_since(before)
     end
 
-    test "the provider's own host keeps its guest address and the rule to it" do
+    test "the provider's own host keeps its guest address and loses the rule to it" do
       ctx = linked!()
       [host] = ctx.hosts
       [guest] = ctx.guests
       address = guest_address(guest)
+      assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, address)
 
-      run(fn -> close!(ctx.partner) end)
+      assert host in run(fn -> close!(ctx.partner) end)
 
-      # Not closed by this: a node whose only live place is a guest place is
-      # not rendered whole. When the render worker writes such a World cut
-      # down to what a whole render would write, this turns round.
+      # Its only live place is the guest place, so it is not rendered whole.
+      # The World it has is written again cut down to what a whole render
+      # would write, and a closed provider exports the host to nobody. The
+      # guest place is live, so the address stays.
+      assert admits(host, address) == []
+      assert address in Store.latest_world(host).rendered["addresses"]
+
+      # Open again, it is rendered whole and has the rule back.
+      assert host in run(fn -> reopen!(ctx.partner) end)
       assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, address)
     end
   end
