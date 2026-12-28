@@ -20,9 +20,14 @@ p to s (`--accounts`).
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
-[wrong](#what-it-found) (none is, now). It exits 0 only if nothing failed, and
-an `XFAIL` scenario that passes is a failure: its mark is removed with the
-fix.
+[wrong](#what-it-found) (none is, now). It exits 0 only if nothing failed.
+
+A mark names the step that is expected to fail, and says what is wrong. The
+scenario is `XFAIL` only when it fails at that step. If it fails at another
+step, or stops with no step saying why, it is a failure of the run, because
+something else is wrong; and if it passes it is a failure too, so its mark is
+removed with the fix. `stack/selftest` tries those rules on made-up scenarios,
+with no stack, in a second or two.
 
 ## What is in the stack
 

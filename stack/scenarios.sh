@@ -46,10 +46,17 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # account), and the control plane's own commands (control_eval in stack/run).
 
 # A scenario that fails because the product is wrong is named here with the
-# evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
-# is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix. README.md has
-# each one under "What it found".
+# evidence, in two lines:
+#
+#   known_<letter>_step="words of the step that fails"
+#   known_<letter>="what is wrong, and where it is reported"
+#
+# The first is a part of what that step says when it fails (the line that
+# begins NO), as it stands, with no pattern in it. The scenario is still run.
+# It counts as expected only while it fails at that step. It is a failure of
+# the run when it fails anywhere else, or stops without a step saying why,
+# because that is something else that is wrong; and when it passes, so the
+# lines are removed with the fix. README.md has each one under "What it found".
 
 # ---------------------------------------------------------------------------
 
@@ -64,7 +71,13 @@ seen() {
   printf '   !!  %s\n' "$*"
   printf '%s\n' "$*" >> "$RUN/seen"
 }
-fail() { printf '   NO  %s\n' "$*" >&2; exit 1; }
+# fail WHAT: the step that failed, said and kept, and the scenario ends.
+# run_scenarios reads what was kept to tell an expected failure from another.
+fail() {
+  printf '   NO  %s\n' "$*" >&2
+  printf '%s\n' "$*" > "$RUN/failed"
+  exit 1
+}
 uuid() { (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]'; }
 later() { jq -rn 'now + 3600 | todate'; }
 
@@ -2029,15 +2042,20 @@ stop_devices() {
 ORDER="f a b c d e k l m g h i j p q r s u t"
 
 run_scenarios() { # "a,c" or nothing for all
-  local wanted=${1:-} id title known code failed=0 lines= prepared=
+  local wanted=${1:-} id title known step said code failed=0 lines= prepared=
   for id in $ORDER; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
     if [ "$id" != f ] && [ -z "$prepared" ]; then
       (prepare_networks "$wanted") || die "the scenarios' organisations could not be made"
       prepared=1
     fi
-    eval "title=\$title_$id known=\${known_$id:-}"
+    eval "title=\$title_$id known=\${known_$id:-} step=\${known_${id}_step:-}"
+    [ -z "$known" ] || [ -n "$step" ] ||
+      die "known_$id has no known_${id}_step: a mark names the step that is expected to fail"
+    [ -z "$step" ] || [ -n "$known" ] ||
+      die "known_${id}_step has no known_$id: a mark says what is wrong, and where it is reported"
     say "$id. $title"
+    rm -f "$RUN/failed"
     # In the background and waited for, so that a signal to this script is
     # acted on at once and not when the scenario ends.
     (
@@ -2049,13 +2067,27 @@ run_scenarios() { # "a,c" or nothing for all
     wait $! || code=$?
     rm -f "$RUN/pids/scenario"
     stop_devices
+    said=
+    [ ! -s "$RUN/failed" ] || said=$(cat "$RUN/failed")
     case "$code:${known:+known}" in
       0:) lines="$lines"$'\n'"PASS  $id  $title" ;;
       0:known)
         failed=1
         lines="$lines"$'\n'"FAIL  $id  $title (it passes now: remove known_$id, which says: $known)"
         ;;
-      *:known) lines="$lines"$'\n'"XFAIL $id  $title (expected: $known)" ;;
+      *:known)
+        case $said in
+          *"$step"*) lines="$lines"$'\n'"XFAIL $id  $title (expected: $known)" ;;
+          '')
+            failed=1
+            lines="$lines"$'\n'"FAIL  $id  $title (it stopped with no step saying why, and known_$id expects: $step)"
+            ;;
+          *)
+            failed=1
+            lines="$lines"$'\n'"FAIL  $id  $title (not the failure known_$id expects, which is at: $step)"
+            ;;
+        esac
+        ;;
       *)
         failed=1
         lines="$lines"$'\n'"FAIL  $id  $title"
