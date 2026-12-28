@@ -42,6 +42,7 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.Services
@@ -148,6 +149,15 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
   # Whether a World says anything of the node at this address: its name, a
   # rule from it or to it.
   defp names?(world, address), do: Jason.encode!(world) =~ hd(String.split(address, "/"))
+
+  # Another of the platform's machines, joined, with no place yet.
+  defp second_gateway! do
+    platform = platform_scope(overlay_scope_fixture())
+    machine = machine_fixture(%{organization: system_org_fixture()})
+    node = %{name: "gateway-two", machine_id: machine.id, head_node_id: "hn-gateway-two"}
+    {:ok, new} = Overlay.enroll_node(platform, node)
+    {platform, new}
+  end
 
   describe "a tenant, with its own credential," do
     setup :two_tenants
@@ -304,15 +314,6 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
   describe "a move of the gateway to another node" do
     setup :two_tenants
 
-    # Another of the platform's machines, joined, with no place yet.
-    defp second_gateway! do
-      platform = platform_scope(overlay_scope_fixture())
-      machine = machine_fixture(%{organization: system_org_fixture()})
-      node = %{name: "gateway-two", machine_id: machine.id, head_node_id: "hn-gateway-two"}
-      {:ok, new} = Overlay.enroll_node(platform, node)
-      {platform, new}
-    end
-
     # Until the new one is placed in the platform's network, and then in each
     # network from its listener's removal there until that network is given
     # the new one.
@@ -370,6 +371,121 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
       # The old node keeps its place in the network it left.
       assert Repo.get_by!(NodeGrant, node_id: old.id, organization_id: one.network).status ==
                :active
+    end
+  end
+
+  # A policy leaves the gateway out of `*` by its listener: the node of the
+  # network's gateway listener is the gateway to a policy, and a machine of
+  # the platform's with a place in the network and no such listener is a node
+  # like any other. Two ways there are held here, each under a policy that
+  # opens everything to everything.
+  describe "a machine of the platform's with a place in a network and no gateway listener there" do
+    setup :two_tenants
+
+    @door 9999
+
+    setup %{one: one} do
+      call!(one.credential, :put, "/networks/#{one.network}/policy", 200, %{
+        policy: ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:*"] } ] })
+      })
+
+      run_jobs()
+      %{mine: join!(one)}
+    end
+
+    # What the tenant is answered when it asks whether its device reaches a
+    # node on a port no service is on.
+    defp asked(tenant, from, to) do
+      path =
+        "/networks/#{tenant.network}/check?from=#{from.id}&to=#{to.id}&port=#{@door}&proto=tcp"
+
+      case call!(tenant.credential, :get, path, 200) do
+        %{"allowed" => true, "basis" => basis} -> "allowed, #{basis}"
+        %{"allowed" => false, "reason" => reason} -> "refused, #{reason}"
+      end
+    end
+
+    # The ports the World stored for `reader` opens from `from` to `to` in
+    # the tenant's network, rendered now.
+    defp open(tenant, reader, from, to) do
+      [src, dst] = for node <- [from, to], do: address!(tenant.network, node.id) <> "/128"
+      {:ok, _jobs} = RenderWorker.enqueue([reader.id])
+      run_jobs()
+
+      for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <-
+            Store.latest_world(reader.id).rendered["filters"],
+          range <- ranges,
+          do: range
+    end
+
+    test "is open to the tenant's policy once a move has taken its listener and left its place",
+         %{one: one, gateway: old, mine: mine} do
+      # While it is the gateway: its own listener's port and no more.
+      assert asked(one, mine, old) == "refused, port_not_declared"
+      assert open(one, mine, mine, old) == [[443, 443]]
+      assert open(one, old, mine, old) == [[443, 443]]
+
+      # The move, as far as this network: the platform's own network first,
+      # then this one's listener removed and the new node placed here.
+      :ok = remove!(Network.platform_id())
+      {platform, new} = second_gateway!()
+
+      {:ok, _placed} =
+        Overlay.place_gateway(platform, new, Repo.get!(Network, Network.platform_id()))
+
+      :ok = remove!(one.network)
+      {:ok, _placed} = Overlay.place_gateway(platform, new, Repo.get!(Network, one.network))
+      run_jobs()
+
+      assert Grants.gateway_service(one.network).node_id == new.id
+
+      assert Repo.get_by!(NodeGrant, node_id: old.id, organization_id: one.network).status ==
+               :active
+
+      # The old node is the platform's machine still, and every port of it is
+      # the tenant's policy's to open, at both ends.
+      assert asked(one, mine, old) == "allowed, acl_policy"
+      assert open(one, mine, mine, old) == [[0, 65_535]]
+      assert open(one, old, mine, old) == [[0, 65_535]]
+
+      # The new one is the gateway.
+      assert asked(one, mine, new) == "refused, port_not_declared"
+      assert open(one, mine, mine, new) == [[443, 443]]
+
+      # What closes the old node today is the end of its place there, which
+      # no step of the move takes: the device's World then says nothing of it.
+      held = address!(one.network, old.id)
+      grant = Repo.get_by!(NodeGrant, node_id: old.id, organization_id: one.network)
+      {:ok, _ended} = Grants.deactivate(actor(one.network), grant, "moved")
+      run_jobs()
+
+      {:ok, _jobs} = RenderWorker.enqueue([mine.id])
+      run_jobs()
+      refute names?(Store.latest_world(mine.id).rendered, held)
+
+      assert asked(one, mine, old) == "refused, grant_expired"
+    end
+
+    # A placement is three writes, and the address is the first. Asked for a
+    # network whose gateway is another node, it is refused after the address
+    # is given.
+    test "is open the same way when a placement was refused after its address was given",
+         %{one: one, gateway: old, mine: mine} do
+      {platform, new} = second_gateway!()
+
+      assert {:error, :gateway_already_placed} =
+               Overlay.place_gateway(platform, new, Repo.get!(Network, one.network))
+
+      run_jobs()
+
+      assert Repo.get_by!(NodeGrant, node_id: new.id, organization_id: one.network).status ==
+               :active
+
+      assert Grants.gateway_service(one.network).node_id == old.id
+
+      assert asked(one, mine, new) == "allowed, acl_policy"
+      assert open(one, mine, mine, new) == [[0, 65_535]]
+      assert open(one, new, mine, new) == [[0, 65_535]]
     end
   end
 
