@@ -108,9 +108,13 @@ func TestJoinDoesNotSayAnIdentityIsThereWhenNoneIs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			missing := filepath.Join(t.TempDir(), "no-such-enrollment.json")
+			// A first join asks whether a service is installed, and is
+			// refused where one is: this machine has none.
+			deps := loginDeps(t, &attachSpy{}, false)
+			deps.ServiceInstalled = func(sixnet.Service) bool { return false }
 			var out, stderr bytes.Buffer
 			code := runWithDeps(t.Context(), []string{"join", "--userspace", "--origin", "https://control.example", "--state-dir", dir, missing},
-				nil, &out, &stderr, func(sixnet.Service) error { return nil }, loginDeps(t, &attachSpy{}, false))
+				nil, &out, &stderr, func(sixnet.Service) error { return nil }, deps)
 			if code == 0 || strings.Contains(stderr.String(), "holds an identity") || !strings.Contains(stderr.String(), "cannot open private enrollment file") {
 				t.Fatalf("join = %d, want it stopped at the enrolment file it was given: %s", code, stderr.String())
 			}
