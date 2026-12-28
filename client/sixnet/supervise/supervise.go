@@ -16,8 +16,10 @@ var (
 	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
 	ErrUntrustedBinary      = internal.ErrUntrustedBinary
 	// ErrUnitMasked is an Install refused, before anything is written,
-	// because systemd has the unit as masked, wherever the mask is. The
-	// error names the mask when it is found, and says what takes it away.
+	// because the unit is masked: the first file by its name that systemd
+	// would read is a link to /dev/null or an empty file, wherever that
+	// file is and whether or not systemd has read it, or systemd has the
+	// unit as masked. The error names the mask and says what takes it away.
 	ErrUnitMasked = internal.ErrUnitMasked
 	// ErrUnitElsewhere is an Install with an enrollment to stage refused,
 	// before anything is written or stopped, because the service that is

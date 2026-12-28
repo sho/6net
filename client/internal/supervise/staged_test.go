@@ -21,11 +21,11 @@ import (
 // something under the install, or has the command fail.
 type stepped struct {
 	*fakeRunner
-	// before is given each command as one line. An error it answers is the
-	// command's failure, and the command does nothing.
+	// before is given each command that is started, as one line. An error it
+	// answers is the command's failure, and the command does nothing.
 	before func(line string) error
 	// given is told each command with the context it was given, for a test
-	// of which context that is.
+	// of which context that is, whether or not that context lets it start.
 	given func(ctx context.Context, line string)
 }
 
@@ -33,13 +33,20 @@ func (s *stepped) Run(ctx context.Context, name string, args ...string) error {
 	if s.given != nil {
 		s.given(ctx, strings.Join(append([]string{name}, args...), " "))
 	}
+	// Not started on a context that has ended, as fakeRunner.Run has it.
+	if err := ctx.Err(); err != nil {
+		s.unstarted = append(s.unstarted, append([]string{name}, args...))
+		return err
+	}
 	if s.before != nil {
 		if err := s.before(strings.Join(append([]string{name}, args...), " ")); err != nil {
 			s.calls = append(s.calls, append([]string{name}, args...))
 			return err
 		}
 	}
-	return s.fakeRunner.Run(ctx, name, args...)
+	// A context that before ended, ended while the command ran: the command
+	// was started, and is taken to have finished.
+	return s.fakeRunner.run(name, args...)
 }
 
 func (s *stepped) Output(ctx context.Context, name string, args ...string) (string, error) {
@@ -70,9 +77,24 @@ func served(t *testing.T, goos string) (Options, *stepped) {
 	if goos == "linux" {
 		asked := 0
 		opts.Show = saysRunning("active", "4242", &asked)
+		// The daemon that is running was started with the unit's command.
+		opts.Process = startedWith(unitOf(opts).args()...)
 	}
-	return opts, &stepped{fakeRunner: &fakeRunner{loaded: true}}
+	return opts, &stepped{fakeRunner: &fakeRunner{loaded: true, printed: launchdRunning}}
 }
+
+// startedWith is a machine whose every process was started with argv.
+func startedWith(argv ...string) func(int) ([]string, error) {
+	return func(int) ([]string, error) { return argv, nil }
+}
+
+// launchdRunning is the part of launchd's page about a label that says its
+// job has a process, and launchdWaiting the same for a job launchd holds
+// and has spawned nothing for: one between two starts.
+const (
+	launchdRunning = "system/io.6net.connector = {\n\tactive count = 1\n\tstate = running\n\n\tprogram = /usr/local/bin/6net\n\tpid = 4242\n}\n"
+	launchdWaiting = "system/io.6net.connector = {\n\tactive count = 0\n\tstate = spawn scheduled\n\n\tprogram = /usr/local/bin/6net\n}\n"
+)
 
 // replacing is served, holding an identity, with `--replace` and a fresh
 // enrollment in the environment.
@@ -496,8 +518,15 @@ func TestADirectoryStillHeldAfterTheStopIsBusyAndNothingIsDiscarded(t *testing.T
 			}
 			says(t, err, "It is not the installed service, which had been stopped by then",
 				"Nothing in "+opts.StateDir+" was changed: the identity of node node_01 is whole",
-				"which this install had stopped, was started again on the identity it had",
+				"which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free",
 				"Run install again once the directory is free")
+			// The daemon that was started cannot take the directory, and
+			// the refusal does not say it is back on anything.
+			for _, untrue := range []string{"was started again on", "runs as they say"} {
+				if strings.Contains(err.Error(), untrue) {
+					t.Errorf("the refusal says %q of a service whose directory another program holds:\n%v", untrue, err)
+				}
+			}
 			if ranLast(runner) != c.resume {
 				t.Errorf("the last command was %q, want %q:\n%v", ranLast(runner), c.resume, runner.argv())
 			}
@@ -532,7 +561,7 @@ func TestADirectoryHeldWithNoServiceRunningIsBusyBeforeAnythingIsWritten(t *test
 			if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
 				t.Fatalf("Install = %v (exit code %d), want busy and %d", err, code, exitcodes.Temporary)
 			}
-			says(t, err, "It is not the installed service, which is not running", "Nothing was written, and nothing was stopped",
+			says(t, err, "It is not the installed service, which has no process running", "Nothing was written, and nothing was stopped",
 				"Run install again once the directory is free")
 			p, _ := platformFor(opts.withDefaults())
 			for _, path := range []string{p.unitPath, opts.LogDir} {
@@ -1062,6 +1091,36 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 		whole(t, opts.StateDir, node)
 	})
 
+	// systemd stops answering once the unit has been written: the service is
+	// not stopped on a guess.
+	t.Run("systemd cannot be asked once the unit is written", func(t *testing.T) {
+		opts, runner, node := replacing(t, "linux")
+		asked := 0
+		answers := saysRunning("active", "4242", &asked)
+		written := false
+		opts.Show = func(unit string, properties []string) (string, error) {
+			if written {
+				return "", errors.New("Failed to connect to bus")
+			}
+			return answers(unit, properties)
+		}
+		runner.before = func(line string) error {
+			written = written || line == "systemctl daemon-reload"
+			return nil
+		}
+		before := everything(t, opts.StateDir)
+		err := Install(context.Background(), opts, runner)
+		says(t, err, "systemd could not be asked whether 6net-connector.service is running", "Failed to connect to bus",
+			"Nothing in "+opts.StateDir+" was changed, and io.6net.connector was not stopped")
+		if wasRun(runner, "systemctl stop 6net-connector") {
+			t.Errorf("the service was stopped:\n%v", runner.argv())
+		}
+		if everything(t, opts.StateDir) != before {
+			t.Error("the state directory changed")
+		}
+		whole(t, opts.StateDir, node)
+	})
+
 	t.Run("systemd cannot be asked", func(t *testing.T) {
 		opts, runner, node := replacing(t, "linux")
 		// It answered about the mask, which is asked first, and not after.
@@ -1073,8 +1132,11 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 		}
 		before := everything(t, opts.StateDir)
 		err := Install(context.Background(), opts, runner)
-		says(t, err, "systemd could not be asked whether 6net-connector.service is running", "Failed to connect to bus",
-			"Nothing in "+opts.StateDir+" was changed, and io.6net.connector was not stopped")
+		says(t, err, "systemd could not be asked whether 6net-connector.service has a daemon running", "Failed to connect to bus",
+			"Nothing was written, and nothing was stopped")
+		if len(runner.calls) != 0 {
+			t.Errorf("commands were run:\n%v", runner.argv())
+		}
 		if strings.Contains(err.Error(), "left in place") {
 			t.Errorf("the unit did not change, and the error speaks of what was written:\n%v", err)
 		}
@@ -1094,7 +1156,7 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 // that is down runs nothing and is not said to be running.
 func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 	w := written{unit: "/etc/systemd/system/x.service", binary: "/usr/local/bin/x", hadUnit: true}
-	for _, now := range []service{untouched, startedAgain, down} {
+	for _, now := range []service{untouched, startedAgain, down, startedHeld} {
 		if got := w.stays(now); got != "" {
 			t.Errorf("nothing was written, and it says %q", got)
 		}
@@ -1105,6 +1167,7 @@ func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 		startedAgain: what + " The daemon was started after that, and runs as they say.",
 		untouched:    what + " A daemon that is still running was started from what was there before",
 		down:         what + " The service takes them up when it is next started.",
+		startedHeld:  what + " Each start the supervisor makes is from them.",
 	} {
 		if got := w.stays(now); !strings.Contains(got, want) {
 			t.Errorf("stays(%v) = %q, want it to say %q", now, got, want)
@@ -1126,13 +1189,12 @@ func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 func TestAServiceStartedAgainRunsTheUnitJustWritten(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
 	opts.Interface = true
+	// The enrollment runs out while the daemon is being stopped.
+	clock := now
+	opts.Now = func() time.Time { return clock }
 	runner.before = func(line string) error {
 		if line == "systemctl stop 6net-connector" {
-			release, err := state.Occupy(opts.StateDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(release)
+			clock = clock.Add(9*time.Minute + 30*time.Second)
 		}
 		return nil
 	}

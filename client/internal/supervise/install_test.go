@@ -28,9 +28,12 @@ import (
 // It stands in for launchd's memory too: `launchctl print` fails, as it does
 // for a label launchd has not loaded, unless the test says loaded.
 type fakeRunner struct {
-	calls  [][]string
-	fail   map[string]error
-	loaded bool
+	calls [][]string
+	// unstarted are the commands handed over on a context that had ended,
+	// which were not run.
+	unstarted [][]string
+	fail      map[string]error
+	loaded    bool
 	// printed is what `launchctl print` answers for a loaded label — launchd's
 	// page about the job, of which Install reads the job state alone.
 	printed string
@@ -41,7 +44,20 @@ type fakeRunner struct {
 	lingers int
 }
 
-func (f *fakeRunner) Run(_ context.Context, name string, args ...string) error {
+// Run is a command as exec.CommandContext runs one: on a context that has
+// ended it is not started, and the context's error is its failure. A runner
+// that ran everything it was handed hid every mistake of the kind "a command
+// on a context that had ended was read as an answer".
+func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) error {
+	if err := ctx.Err(); err != nil {
+		f.unstarted = append(f.unstarted, append([]string{name}, args...))
+		return err
+	}
+	return f.run(name, args...)
+}
+
+// run is the command itself, once it has been started.
+func (f *fakeRunner) run(name string, args ...string) error {
 	f.calls = append(f.calls, append([]string{name}, args...))
 	if name != "launchctl" || len(args) == 0 {
 		return f.fail[name]

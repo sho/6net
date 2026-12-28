@@ -99,17 +99,19 @@ func TestAnInstallGivenAnotherNameForTheServicesDirectoryStages(t *testing.T) {
 	}
 }
 
-// A unit that does not read as one this program wrote says nothing of which
-// directory its service runs on. The install goes on, as it always has, and
-// a refusal that starts the service again does not say it is back on the
-// identity it had: it says what it knows, that the service was started by
-// the unit just written.
+// A unit that does not read back as one this program wrote, and names the
+// directory the install was given and no other, is gone on with. A refusal
+// that starts the service again then does not say it is back on the identity
+// it had: it says what it knows, that the service was started by the unit
+// just written, and that the unit before it was not this program's.
 func TestARefusalOverAUnitThatDoesNotReadBackClaimsNothingOfWhatRuns(t *testing.T) {
 	opts, runner, node := replacing(t, "linux")
 	p, _ := platformFor(opts.withDefaults())
-	if err := os.WriteFile(p.unitPath, []byte("[Service]\nExecStart=/opt/elsewhere/daemon run\n"), 0o644); err != nil {
+	// One word more than this program writes.
+	if err := os.WriteFile(p.unitPath, []byte("[Service]\nExecStart=/usr/local/bin/6net serve --state-dir "+opts.StateDir+" --verbose\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	opts.Process = startedWith("/usr/local/bin/6net", "serve", "--state-dir", opts.StateDir, "--verbose")
 	clock := now
 	opts.Now = func() time.Time { return clock }
 	runner.before = func(line string) error {
@@ -121,7 +123,7 @@ func TestARefusalOverAUnitThatDoesNotReadBackClaimsNothingOfWhatRuns(t *testing.
 	err := Install(context.Background(), opts, runner)
 	says(t, err, "the identity of node node_01 is whole",
 		"was started again by the unit this install wrote, which runs the daemon on "+opts.StateDir,
-		"Which directory the unit before it ran the daemon on could not be read from it")
+		"The unit before it was not one this program wrote, so which directory its daemon ran on is not known")
 	if strings.Contains(err.Error(), "on the identity it had") {
 		t.Errorf("the refusal says the service is back on the identity it had, which nothing read:\n%v", err)
 	}
@@ -264,8 +266,7 @@ func TestAContextThatEndsOnceTheDirectoryIsBeingChangedDoesNotStopTheInstall(t *
 }
 
 // masked is a systemd that has the unit as masked, from the file it names,
-// and a service that is running: the unit's own file in /etc is whole, and
-// the mask is somewhere systemd reads first.
+// and a service that is running.
 func masked(fragment string) func(string, []string) (string, error) {
 	return func(unit string, properties []string) (string, error) {
 		switch strings.Join(properties, ",") {
@@ -282,52 +283,198 @@ func masked(fragment string) func(string, []string) (string, error) {
 // /etc/systemd/system is one place of several. A mask in a directory systemd
 // reads before that one, with the unit's file whole and its daemon running,
 // used to be the first defect again: the daemon stopped, the identity
-// discarded, the enrollment staged, and the start refused. systemd is asked
-// what it has, before anything is written or stopped, and the refusal says
-// where the mask is and what takes that one away.
-func TestInstallRefusesAUnitSystemdHasAsMaskedWhereverTheMaskIs(t *testing.T) {
+// discarded, the enrollment staged, and the start refused.
+//
+// The files are read for it, along systemd's load path, and systemd is not
+// taken at its word: every systemd here says the unit is loaded, which is
+// what a real one says of a mask made by hand under a unit it has loaded,
+// until it is told to read its units again. The install that believed it
+// went on, and its own daemon-reload was what applied the mask.
+func TestInstallRefusesAMaskOnDiskThatSystemdHasNotRead(t *testing.T) {
 	const unit = "6net-connector.service"
+	link := func(t *testing.T, path string) {
+		if err := os.Symlink(os.DevNull, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := func(t *testing.T, path string) {
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for name, tc := range map[string]struct {
-		fragment string
-		// plant puts the mask under the test's root, for a systemd that
-		// does not say where it is.
-		plant string
+		at    string
+		mask  func(t *testing.T, path string)
 		wants []string
 	}{
-		"in system.control, as systemd says it": {
-			fragment: "/etc/systemd/system.control/" + unit,
-			wants:    []string{"by /etc/systemd/system.control/" + unit, "remove /etc/systemd/system.control/" + unit + " and run `systemctl daemon-reload`"},
+		"a link in system.control": {
+			at: "/etc/systemd/system.control/" + unit, mask: link,
+			wants: []string{"is a link to /dev/null, and it is the first file by that name systemd finds", "`systemctl unmask " + unit + "` does not reach a mask there on every systemd", "and run `systemctl daemon-reload`"},
 		},
-		"in system.control, as an older systemd says it": {
-			fragment: os.DevNull,
-			plant:    "/etc/systemd/system.control/" + unit,
-			wants:    []string{"by /etc/systemd/system.control/" + unit, "remove /etc/systemd/system.control/" + unit + " and run `systemctl daemon-reload`"},
+		"an empty file in system.control": {
+			at: "/etc/systemd/system.control/" + unit, mask: empty,
+			wants: []string{"is an empty file, and it is the first file by that name systemd finds", "and run `systemctl daemon-reload`"},
 		},
-		"for this boot, in /run": {
-			fragment: "/run/systemd/system/" + unit,
-			wants:    []string{"by /run/systemd/system/" + unit, "remove /run/systemd/system/" + unit + " and run `systemctl daemon-reload`"},
+		"an empty file in the run-time system.control": {
+			at: "/run/systemd/system.control/" + unit, mask: empty,
+			wants: []string{"is an empty file, and it is the first file by that name systemd finds"},
 		},
-		"in /etc/systemd/system, an empty file or a link": {
-			fragment: "/etc/systemd/system/" + unit,
-			wants:    []string{"by /etc/systemd/system/" + unit, "`systemctl unmask " + unit + "` unmasks it"},
+		"an empty file in the run-time system.control, behind a link that leads nowhere": {
+			at: "/run/systemd/system.control/" + unit, mask: func(t *testing.T, path string) {
+				// /etc/systemd/system.control is read before it. A link
+				// there that leads nowhere is passed over, and does not end
+				// the search.
+				first := filepath.Join(strings.TrimSuffix(path, "/run/systemd/system.control/"+unit), "/etc/systemd/system.control", unit)
+				if err := os.MkdirAll(filepath.Dir(first), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/nowhere/that/is", first); err != nil {
+					t.Fatal(err)
+				}
+				empty(t, path)
+			},
+			wants: []string{"is an empty file, and it is the first file by that name systemd finds"},
 		},
-		"nowhere this can find": {
-			fragment: os.DevNull,
-			wants:    []string{"`systemctl unmask " + unit + "` takes away a mask made with `systemctl mask`"},
+		"the unit's own file, emptied under the daemon": {
+			at: "/etc/systemd/system/" + unit, mask: func(t *testing.T, path string) {
+				if err := os.Truncate(path, 0); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wants: []string{"is an empty file, which tells systemd never to start " + unit, "`systemctl unmask " + unit + "` unmasks it"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, runner, node := replacing(t, "linux")
-			opts.Show = masked(tc.fragment)
-			if tc.plant != "" {
-				path := filepath.Join(opts.Root, tc.plant)
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(os.DevNull, path); err != nil {
-					t.Fatal(err)
-				}
+			path := filepath.Join(opts.Root, tc.at)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
 			}
+			tc.mask(t, path)
+			was, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := unitText(t, opts)
+			before := everything(t, opts.StateDir)
+
+			err = Install(context.Background(), opts, runner)
+			if !errors.Is(err, ErrUnitMasked) {
+				t.Fatalf("Install = %v, want ErrUnitMasked", err)
+			}
+			says(t, err, append([]string{path, "Nothing was written, and nothing was stopped"}, tc.wants...)...)
+			if len(runner.calls) != 0 {
+				t.Errorf("commands were run, and the daemon was running:\n%v", runner.argv())
+			}
+			if got := unitText(t, opts); got != text {
+				t.Errorf("the unit was written:\n%s", got)
+			}
+			if info, err := os.Lstat(path); err != nil || info.Mode() != was.Mode() || info.Size() != was.Size() {
+				t.Errorf("the mask is no longer what it was: %v, %v", info, err)
+			}
+			if _, err := os.Lstat(opts.LogDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s was made: %v", opts.LogDir, err)
+			}
+			if everything(t, opts.StateDir) != before {
+				t.Error("the state directory changed")
+			}
+			whole(t, opts.StateDir, node)
+		})
+	}
+}
+
+// A mask is the first file by the unit's name along systemd's load path, and
+// no other: one that a unit in an earlier directory outranks masks nothing,
+// and neither does a link that leads nowhere, which is no unit to systemd.
+func TestAMaskThatAUnitOutranksIsNoMask(t *testing.T) {
+	const unit = "6net-connector.service"
+	for name, plant := range map[string]func(t *testing.T, root string){
+		// The unit's own file in /etc is read before /run.
+		"a mask for this boot, under a unit in /etc": func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "run/systemd/system"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(os.DevNull, filepath.Join(root, "run/systemd/system", unit)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"an empty file where units are installed, under a unit in /etc": func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "usr/lib/systemd/system"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "usr/lib/systemd/system", unit), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a link to nothing in system.control": func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "etc/systemd/system.control"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "nothing-here"), filepath.Join(root, "etc/systemd/system.control", unit)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, _ := replacing(t, "linux")
+			plant(t, opts.Root)
+			if err := Install(context.Background(), opts, runner); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
+				t.Errorf("staged %+v, want %+v", got, mintedEnrollment())
+			}
+		})
+	}
+}
+
+// With no unit in /etc, the first file by the name is wherever it is: a mask
+// made for this boot is one a first install is refused by.
+func TestAFirstInstallIsRefusedByAMaskMadeForThisBoot(t *testing.T) {
+	opts := options(t, "linux")
+	seedEnrollment(t, opts.SourceStateDir)
+	mask := filepath.Join(opts.Root, "run/systemd/system/6net-connector.service")
+	if err := os.MkdirAll(filepath.Dir(mask), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(os.DevNull, mask); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{}
+	err := Install(context.Background(), opts, runner)
+	if !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("Install = %v, want ErrUnitMasked", err)
+	}
+	says(t, err, mask+" is a link to /dev/null", "remove "+mask+" and run `systemctl daemon-reload`")
+	if len(runner.calls) != 0 {
+		t.Errorf("commands were run:\n%v", runner.argv())
+	}
+	if _, err := os.Lstat(unitPathOf(t, opts)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the unit was written: %v", err)
+	}
+	if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
+		t.Errorf("the enrollment was taken from where it was: %+v", got)
+	}
+}
+
+// The other half: what systemd has loaded. A mask it has, with no file that
+// masks the unit on disk now, is a systemd that has not read its units since
+// they changed, and an install over it would be started into the mask all
+// the same. It is refused with what puts that right, which is the reload and
+// not an unmask: there is nothing on disk to unmask.
+func TestInstallRefusesAUnitSystemdHasAsMaskedWhenTheFilesDoNotSaySo(t *testing.T) {
+	const unit = "6net-connector.service"
+	for name, tc := range map[string]struct {
+		fragment string
+		wants    []string
+	}{
+		"from a file it names":            {"/etc/systemd/system.control/" + unit, []string{"as masked, by /etc/systemd/system.control/" + unit + ", which is how"}},
+		"from a file an older one names":  {os.DevNull, []string{"as masked, which is how"}},
+		"from the unit's own name in etc": {"/etc/systemd/system/" + unit, []string{"as masked, by /etc/systemd/system/" + unit}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, node := replacing(t, "linux")
+			opts.Show = masked(tc.fragment)
 			text := unitText(t, opts)
 			before := everything(t, opts.StateDir)
 
@@ -335,7 +482,11 @@ func TestInstallRefusesAUnitSystemdHasAsMaskedWhereverTheMaskIs(t *testing.T) {
 			if !errors.Is(err, ErrUnitMasked) {
 				t.Fatalf("Install = %v, want ErrUnitMasked", err)
 			}
-			says(t, err, append([]string{"systemd has " + unit + " as masked", "Nothing was written, and nothing was stopped"}, tc.wants...)...)
+			says(t, err, append([]string{"systemd has " + unit + " as masked", "the files do not say so now",
+				"Nothing was written, and nothing was stopped", "Run `systemctl daemon-reload`, and run the install again"}, tc.wants...)...)
+			if strings.Contains(err.Error(), "systemctl unmask") {
+				t.Errorf("the refusal speaks of an unmask, and no mask is on disk:\n%v", err)
+			}
 			if len(runner.calls) != 0 {
 				t.Errorf("commands were run, and the daemon was running:\n%v", runner.argv())
 			}
@@ -350,32 +501,6 @@ func TestInstallRefusesAUnitSystemdHasAsMaskedWhereverTheMaskIs(t *testing.T) {
 			}
 			whole(t, opts.StateDir, node)
 		})
-	}
-}
-
-// An empty unit file is a mask to systemd as a link to /dev/null is. An
-// install over one, on a machine whose systemd says so, leaves it as it is.
-func TestInstallLeavesAnEmptyUnitFileSystemdHasAsMasked(t *testing.T) {
-	opts := options(t, "linux")
-	seedEnrollment(t, opts.SourceStateDir)
-	unitPath := unitPathOf(t, opts)
-	if err := os.WriteFile(unitPath, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	opts.Show = masked("/etc/systemd/system/" + filepath.Base(unitPath))
-	runner := &fakeRunner{}
-	err := Install(context.Background(), opts, runner)
-	if !errors.Is(err, ErrUnitMasked) {
-		t.Fatalf("Install = %v, want ErrUnitMasked", err)
-	}
-	if text, err := os.ReadFile(unitPath); err != nil || len(text) != 0 {
-		t.Errorf("the empty unit file after the refusal: %q, %v", text, err)
-	}
-	if len(runner.calls) != 0 {
-		t.Errorf("commands were run:\n%v", runner.argv())
-	}
-	if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
-		t.Errorf("the enrollment was taken from where it was: %+v", got)
 	}
 }
 

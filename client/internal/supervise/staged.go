@@ -105,6 +105,9 @@ const (
 	// down is a service that has no daemon: this install stopped it and did
 	// not start it, or found none and started none.
 	down
+	// startedHeld is a service started after they were written whose daemon
+	// cannot stay up: its directory is held by another program.
+	startedHeld
 )
 
 // stays is the sentence a refusal ends on about the unit and the binary this
@@ -130,6 +133,8 @@ func (w written) stays(now service) string {
 	switch {
 	case now == startedAgain:
 		return said + " The daemon was started after that, and runs as they say."
+	case now == startedHeld:
+		return said + " Each start the supervisor makes is from them."
 	case !w.hadUnit:
 		return said + " Nothing has been enabled or started from them."
 	case now == down:
@@ -371,7 +376,7 @@ func (r *stagedRun) up() (bool, error) {
 }
 
 // serviceUp says whether the installed service has a daemon, or is on its
-// way to one.
+// way to one: whether there is anything for an install to stop.
 //
 // launchd is asked whether it holds the label. systemd is asked for the
 // service's state and its process, and a service counts as up unless it has
@@ -382,7 +387,13 @@ func (r *stagedRun) up() (bool, error) {
 // there already is taken to have a service.
 func serviceUp(ctx context.Context, opts Options, runner Runner, p platform, hadUnit bool) (bool, error) {
 	if len(p.loaded) > 0 {
-		return probe(ctx, runner, p.loaded) != notLoaded, nil
+		switch probe(ctx, runner, p.loaded) {
+		case notLoaded:
+			return false, nil
+		case unasked:
+			return false, fmt.Errorf("launchd could not be asked whether it holds %s, which decides whether it is stopped before the state directory is changed: %w", opts.Label, context.Cause(ctx))
+		}
+		return true, nil
 	}
 	if opts.Show == nil && opts.onThisMachine() != nil {
 		return hadUnit, nil
@@ -395,6 +406,56 @@ func serviceUp(ctx context.Context, opts Options, runner Runner, p platform, had
 	return pid != 0 || (active != "inactive" && active != "failed"), nil
 }
 
+// serviceHasProcess says whether the installed service has a daemon that is
+// running now: a process, which is the one thing of the service's that can
+// hold the state directory's lock.
+//
+// It is a narrower question than serviceUp. A service between two starts
+// (systemd's activating with no process, a label launchd holds and has
+// spawned nothing for) is one an install stops, and it holds no lock: a
+// directory that is held while the service is so is held by something else.
+//
+// systemd is asked for the service's process. launchd is asked for its page
+// about the label, which names the job's state and its process; a runner that
+// cannot hand the page back knows only whether launchd holds the label, and
+// that is taken for a process. Under a root that is not this machine's there
+// is nobody to ask, and a unit that was there already is taken to have one.
+func serviceHasProcess(ctx context.Context, opts Options, runner Runner, p platform, hadUnit bool) (bool, error) {
+	if len(p.loaded) > 0 {
+		noAnswer := func() error {
+			return fmt.Errorf("launchd could not be asked whether %s has a process: %w", opts.Label, context.Cause(ctx))
+		}
+		asker, ok := runner.(outputRunner)
+		if !ok {
+			switch probe(ctx, runner, p.loaded) {
+			case notLoaded:
+				return false, nil
+			case unasked:
+				return false, noAnswer()
+			}
+			return true, nil
+		}
+		page, err := asker.Output(ctx, p.loaded[0], p.loaded[1:]...)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return false, noAnswer()
+		case err != nil:
+			// launchd does not hold the label.
+			return false, nil
+		}
+		return launchdService(page).Running, nil
+	}
+	if opts.Show == nil && opts.onThisMachine() != nil {
+		return hadUnit, nil
+	}
+	unit := filepath.Base(p.unitPath)
+	_, pid, err := opts.running(unit)
+	if err != nil {
+		return false, fmt.Errorf("systemd could not be asked whether %s has a process: %w", unit, err)
+	}
+	return pid != 0, nil
+}
+
 // stop ends the daemon and waits for the supervisor to have let it go.
 //
 // systemd's stop returns when the service's processes are gone, and its
@@ -404,6 +465,14 @@ func serviceUp(ctx context.Context, opts Options, runner Runner, p platform, had
 // whether launchd holds the label once it has been waited for
 // (awaitUnloaded). A bootout taken at its word left the label to go a moment
 // later with nothing to load it again.
+//
+// The wait is not the caller's to call off. A bootout that was sent is on
+// its way whatever becomes of the caller, and the label goes when launchd is
+// done with it: an install that stopped waiting because its context had
+// ended looked once more, found the label still held, started nothing, and
+// the label went a moment later for good. So the wait has a context of its
+// own, which the caller's ending does not end, and unloadGrace is as long as
+// it lasts.
 func (r *stagedRun) stop() error {
 	if len(r.p.loaded) == 0 {
 		for _, argv := range r.p.stop {
@@ -419,7 +488,9 @@ func (r *stagedRun) stop() error {
 			break
 		}
 	}
-	if awaitUnloaded(r.ctx, r.runner, r.p.loaded) {
+	wait, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), finishTime)
+	defer cancel()
+	if awaitUnloaded(wait, r.runner, r.p.loaded) {
 		if said != nil {
 			r.done.notes = append(r.done.notes, fmt.Sprintf("%v; the supervisor let go of %s all the same", said, r.opts.Label))
 		}
@@ -444,7 +515,9 @@ func (r *stagedRun) stop() error {
 // unit this install wrote, for this directory, in which nothing was changed:
 // so the service is back on what it had when the unit before it ran the
 // daemon on this directory too (written.sameDir), and that is said only
-// then.
+// then. And it is not said at all when the cause is a directory another
+// program holds: the daemon that was started cannot take the directory
+// either, and what is true is that it was told to start.
 //
 // A cause that carries an exit code (a directory that is held is Temporary)
 // keeps it only when the service is as it should be. When the service could
@@ -465,9 +538,13 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), finishTime)
 	defer cancel()
 	// launchd may hold the label still, when it was the stop that failed.
-	if len(r.p.loaded) > 0 && probe(ctx, r.runner, r.p.loaded) != notLoaded {
-		return fmt.Errorf("%w. %s The supervisor still holds %s. If it lets go of it later, nothing loads it again: `%s` does.%s%s",
-			cause, kept, r.opts.Label, strings.Join(r.p.resume[0], " "), r.w.stays(untouched), advice)
+	// Only its saying so counts. No answer (unasked) goes on to the start,
+	// whose own failure then says what there is to say.
+	if len(r.p.loaded) > 0 {
+		if held := probe(ctx, r.runner, r.p.loaded); held == loadedLive || held == loadedWedged {
+			return fmt.Errorf("%w. %s The supervisor still holds %s. If it lets go of it later, nothing loads it again: `%s` does.%s%s",
+				cause, kept, r.opts.Label, strings.Join(r.p.resume[0], " "), r.w.stays(untouched), advice)
+		}
 	}
 	for _, argv := range r.p.resume {
 		if err := r.runner.Run(ctx, argv[0], argv[1:]...); err != nil {
@@ -480,10 +557,17 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 		// runs on as it was started, and the start just made did nothing.
 		return fmt.Errorf("%w. %s %s was told to start again, in case the stop had ended its daemon.%s%s", cause, kept, r.opts.Label, r.w.stays(untouched), advice)
 	}
+	if errors.Is(cause, state.ErrBusy) {
+		// Started, and not running: the daemon takes the directory before it
+		// does anything else, finds it held, and ends as Temporary, which
+		// both supervisors start again.
+		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free.%s%s",
+			cause, kept, r.opts.Label, r.w.stays(startedHeld), advice)
+	}
 	on := "on what the directory held"
 	switch {
 	case !r.w.sameDir:
-		on = fmt.Sprintf("by the unit this install wrote, which runs the daemon on %s. Which directory the unit before it ran the daemon on could not be read from it", r.opts.StateDir)
+		on = fmt.Sprintf("by the unit this install wrote, which runs the daemon on %s. The unit before it was not one this program wrote, so which directory its daemon ran on is not known", r.opts.StateDir)
 	case r.s.node != nil:
 		on = "on the identity it had"
 	}

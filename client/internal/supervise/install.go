@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -775,7 +776,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("%w, so no service can be installed. Nothing was written. Run `%s serve --state-dir %s` under whatever starts programs on this machine, restarting it on any exit", ErrNotBooted, name, opts.StateDir)
 	}
 	if opts.GOOS == "linux" {
-		if err := notMasked(p.unitPath); err != nil {
+		if err := opts.notMasked(p.unitPath); err != nil {
 			return err
 		}
 		if err := opts.notLoadedMasked(p.unitPath); err != nil {
@@ -829,8 +830,8 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if err != nil {
 		return err
 	}
-	// Whether the unit that is installed runs the daemon on this directory,
-	// as far as its text says: true when it reads as a unit written for it.
+	// Whether the unit that is installed runs the daemon on this directory:
+	// true when it reads as a unit this program wrote for it (unitRunsOn).
 	sameDir := false
 	if staged != nil {
 		defer staged.offer.close()
@@ -838,7 +839,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
 		}
 		if hadUnit {
-			if sameDir, err = unitRunsOn(opts, p, string(previous)); err != nil {
+			if sameDir, err = unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
 				return err
 			}
 		}
@@ -991,13 +992,14 @@ func (o Options) noDaemonWithoutUnit(unitPath string) error {
 	return fmt.Errorf("systemd runs a service named %s already (it is %s), and there is no unit file for it at %s: the file was removed while the service ran. An install would write the unit and leave that daemon running as it was started, on a state directory nothing here can read. Nothing was written. Stop it with `systemctl stop %s`, as root, and run install again", unit, is, unitPath, unit)
 }
 
-// ErrUnitMasked is an install refused because the unit is masked: where its
-// file goes there is a link to /dev/null, which is how systemd is told never
-// to start a service (`systemctl mask`).
+// ErrUnitMasked is an install refused because the unit is masked: the file
+// systemd reads for it is a link to /dev/null, which is how systemd is told
+// never to start a service (`systemctl mask`), or an empty file, which it
+// takes the same way.
 var ErrUnitMasked = errors.New("the unit is masked")
 
-// notMasked refuses an install over a masked unit, before anything is
-// written.
+// notMasked refuses an install over a unit that is masked on disk, before
+// anything is written.
 //
 // A unit is written by its name, and the name of a masked one is a link to
 // /dev/null: the unit's text went through the link and was gone, the file
@@ -1006,33 +1008,77 @@ var ErrUnitMasked = errors.New("the unit is masked")
 // systemd's own word for it. Somebody masked the service so that it would
 // not run, and an install is not what undoes that. It says what does.
 //
-// What is asked is what systemd asks: whether the name is a link that leads
-// to /dev/null, by that spelling or to the same device another way. It is
-// the one name this reads, and it is read whether or not there is a systemd
-// to ask: on a machine systemd runs, systemd is asked as well, and says of
-// every other place a mask can be, and of a unit file that is empty
-// (notLoadedMasked).
-func notMasked(unitPath string) error {
-	info, err := os.Lstat(unitPath)
-	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
-		// No file, or a file: nothing is masked. What cannot be looked at
-		// is said by what reads it next.
-		return nil
-	}
-	masked := false
-	if target, err := os.Readlink(unitPath); err == nil && filepath.Clean(target) == os.DevNull {
-		masked = true
-	} else if to, err := os.Stat(unitPath); err == nil {
-		if null, err := os.Stat(os.DevNull); err == nil {
-			masked = os.SameFile(to, null)
-		}
-	}
-	if !masked {
-		return nil
-	}
+// What is read is what systemd reads the next time it reads its units: every
+// directory of its load path, in its order, for the first file by the unit's
+// name (maskOnDisk). That file is a mask when it leads to /dev/null, by that
+// spelling or to the same device another way, and when it is empty, which
+// systemd takes for a mask as it takes the link. So an empty unit file is
+// refused and not written over, wherever it is, the unit's own name in
+// /etc/systemd/system included.
+//
+// It is read whether or not there is a systemd to ask, and on a machine
+// systemd runs, systemd is asked as well (notLoadedMasked). Either is a
+// refusal, and neither says what the other does. What systemd has loaded is
+// what it read last: a mask made by hand under a unit it has loaded, with no
+// reload, it still has as loaded, until an install's own daemon-reload has it
+// read the mask, after the daemon was stopped and the identity discarded.
+// And a mask systemd has loaded stays loaded when its file is gone.
+func (o Options) notMasked(unitPath string) error {
 	unit := filepath.Base(unitPath)
-	return fmt.Errorf("%w: %s is a link to %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
-		ErrUnitMasked, unitPath, os.DevNull, unit, unit)
+	mask, link := o.maskOnDisk(unit)
+	if mask == "" {
+		return nil
+	}
+	is := "an empty file"
+	if link {
+		is = "a link to " + os.DevNull
+	}
+	if mask == unitPath {
+		return fmt.Errorf("%w: %s is %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
+			ErrUnitMasked, mask, is, unit, unit)
+	}
+	return fmt.Errorf("%w: %s is %s, and it is the first file by that name systemd finds, which tells it never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` does not reach a mask there on every systemd: remove %s and run `systemctl daemon-reload`, then run the install again",
+		ErrUnitMasked, mask, is, unit, unit, mask)
+}
+
+// maskOnDisk is the file that masks a unit on disk, with the root it is
+// under, and whether it is a link; "" when the unit is not masked there.
+//
+// It looks where systemd looks, in its order, and stops at the first file by
+// the unit's name: a unit in a directory systemd reads earlier outranks a
+// mask in a later one, and the other way about.
+//
+// A link that leads nowhere is passed over. systemd 239 passes over it too,
+// and takes the mask after it. A newer one (252, 257) stops at it and has no
+// unit by that name at all, whatever comes after: there the refusal of a
+// mask after it is one refusal early, and the install would have been
+// refused once systemd had read the unit and not found it.
+func (o Options) maskOnDisk(unit string) (path string, link bool) {
+	null, nullErr := os.Stat(os.DevNull)
+	for _, dir := range unitLoadPath {
+		path := filepath.Join(o.Root, dir, unit)
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+		link := info.Mode()&fs.ModeSymlink != 0
+		if link {
+			if target, err := os.Readlink(path); err == nil && filepath.Clean(target) == os.DevNull {
+				return path, true
+			}
+			if info, err = os.Stat(path); err != nil {
+				continue
+			}
+		}
+		if nullErr == nil && os.SameFile(info, null) {
+			return path, link
+		}
+		if info.Mode().IsRegular() && info.Size() == 0 {
+			return path, link
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // maskProperties is what systemd is asked about a unit before an install
@@ -1042,23 +1088,24 @@ var maskProperties = []string{"LoadState", "FragmentPath"}
 // notLoadedMasked refuses an install of a unit systemd has as masked,
 // wherever the mask is, before anything is written or stopped.
 //
-// notMasked reads one name, the one the unit is written by. systemd reads a
-// unit from every directory of its load path, the first that has it, and a
-// mask in a directory it reads before /etc/systemd/system
-// (/etc/systemd/system.control, where `systemctl set-property` writes) masks
-// a unit whose file in /etc is whole. An install over that used to stop the
-// daemon, discard the identity, stage the enrollment, and fail at the start.
-// A mask made for this boot (`systemctl mask --runtime`, in
-// /run/systemd/system) is one too, for a unit with no file in /etc, and so is
-// a unit file that is empty, which systemd takes for a mask as it takes a
-// link to /dev/null. So systemd is asked what it has: LoadState is `masked`
-// for every one of them. It looks at the files again to answer, so a link
-// made by hand a moment ago is seen without a reload.
+// It is the second of two questions. The first is put to the files
+// (notMasked) and finds every mask that is on disk now. This one is put to
+// systemd and finds what it has loaded: LoadState is `masked` for a link to
+// /dev/null or an empty file in any directory of its load path that it read
+// the unit from, a mask made for this boot (`systemctl mask --runtime`, in
+// /run/systemd/system) among them. An install over a unit systemd has as
+// masked used to stop the daemon, discard the identity, stage the
+// enrollment, and fail at the start.
 //
-// What notMasked is still for is a root that is not this machine's own (an
-// image being made, a test), where there is no systemd to ask about the units
-// under it and nobody is asked (onThisMachine). Not being able to ask the
-// systemd that runs this machine is a refusal.
+// systemd answers from what it loaded and does not look at the files again
+// to do so: a mask made by hand a moment ago, under a unit it has loaded, is
+// not in its answer until it is told to read its units. That is why the
+// files are read as well, and first.
+//
+// Under a root that is not this machine's own (an image being made, a test)
+// there is no systemd to ask about the units under it and nobody is asked
+// (onThisMachine): there the files are the whole of it. Not being able to
+// ask the systemd that runs this machine is a refusal.
 func (o Options) notLoadedMasked(unitPath string) error {
 	if o.Show == nil && o.onThisMachine() != nil {
 		return nil
@@ -1083,45 +1130,17 @@ func (o Options) notLoadedMasked(unitPath string) error {
 	if values["LoadState"] != "masked" {
 		return nil
 	}
-	mask := o.maskOf(unit, values["FragmentPath"])
-	switch {
-	case mask == "":
-		return fmt.Errorf("%w: systemd has %s as masked, which is how it is told never to start the service. Nothing was written, and nothing was stopped. `systemctl unmask %s` takes away a mask made with `systemctl mask`; run the install again after that",
-			ErrUnitMasked, unit, unit)
-	case filepath.Dir(mask) == "/etc/systemd/system":
-		return fmt.Errorf("%w: systemd has %s as masked, by %s (a link to %s, or an empty file), which is how it is told never to start the service. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
-			ErrUnitMasked, unit, mask, os.DevNull, unit)
-	default:
-		return fmt.Errorf("%w: systemd has %s as masked, by %s (a link to %s, or an empty file), which is how it is told never to start the service. Nothing was written, and nothing was stopped. `systemctl unmask %s` does not reach a mask there on every systemd: remove %s and run `systemctl daemon-reload`, then run the install again",
-			ErrUnitMasked, unit, mask, os.DevNull, unit, mask)
+	// A mask that is on disk was refused before systemd was asked. One that
+	// gets here is in what systemd loaded and not in the files: the mask was
+	// removed, or a unit was put where systemd reads first, and systemd has
+	// not read its units since. The file it has the mask from is said when
+	// it names one (an older systemd follows the link and says /dev/null).
+	by := ""
+	if mask := values["FragmentPath"]; mask != "" && mask != os.DevNull {
+		by = ", by " + mask
 	}
-}
-
-// maskOf is the file that masks a unit, or "" when it is not found. systemd
-// says which file it has a unit from (FragmentPath), and for a masked one
-// that is the mask, except that an older systemd follows the link and says
-// /dev/null. Then the mask is looked for where systemd looks, in its order:
-// the first file by the unit's name that is empty or leads to /dev/null.
-func (o Options) maskOf(unit, fragment string) string {
-	if fragment != "" && fragment != os.DevNull {
-		return fragment
-	}
-	null, err := os.Stat(os.DevNull)
-	if err != nil {
-		return ""
-	}
-	for _, dir := range unitLoadPath {
-		path := filepath.Join(o.Root, dir, unit)
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		if os.SameFile(info, null) || (info.Mode().IsRegular() && info.Size() == 0) {
-			return filepath.Join(dir, unit)
-		}
-		return ""
-	}
-	return ""
+	return fmt.Errorf("%w: systemd has %s as masked%s, which is how it is told never to start the service, and the files do not say so now: systemd has not read its units since they changed. Nothing was written, and nothing was stopped. Run `systemctl daemon-reload`, and run the install again",
+		ErrUnitMasked, unit, by)
 }
 
 // ErrUnitElsewhere is an install refused because the service that is
@@ -1140,32 +1159,54 @@ var ErrUnitElsewhere = errors.New("the installed service runs on another state d
 // where the device's identity is, and the install given B, that stops the
 // device and starts a daemon on B: on the enrollment, when all goes well, and
 // on an empty directory when a later step refuses, with the identity in A
-// run by nothing and the refusal saying the service was started again.
-// `6net install` asks this of the installed service before it calls here; a
-// program that calls Install itself has nothing else that does.
+// run by nothing and nothing said of A at all. `6net install` asks more than
+// this of the installed service before it calls here; a program that calls
+// Install itself has nothing else that does.
 //
-// True is a unit that reads as one the renderers wrote, naming this directory
-// by this path or by another that leads to it. False with no error is a unit
-// that does not read that way: which directory its service runs on is not
-// known, the install goes on as it always has, and nothing it says afterwards
+// A unit that reads back as one the renderers wrote names its directory, and
+// the answer is that directory's: true when it is the one given, by this path
+// or by another that leads to it, and a refusal when it is another.
+//
+// A unit that does not read back is not taken for one that says nothing. A
+// wrong refusal costs a person a look at their unit; a wrong reading stops a
+// service that runs another device (systemdUnitStateDir). Its text is read
+// for every `--state-dir` it names (namedStateDirs), and it is:
+//
+//   - gone on with, when it names exactly one and that is the directory
+//     given. A unit a release before this one wrote is such a unit where it
+//     does not read back (a `$` it did not double, a property list this
+//     program now writes otherwise);
+//   - refused (ErrUnitElsewhere), when it names exactly one and that is
+//     another directory;
+//   - refused, when it names none, or several, or one that cannot be read for
+//     certain, and the service is up: something runs, and nothing says on
+//     what. When the service is not up there is nothing to stop, and the
+//     install goes on.
+//
+// Gone on with, the answer is false: nothing the install says afterwards
 // claims the service is back on what it had (written.sameDir).
-func unitRunsOn(opts Options, p platform, text string) (bool, error) {
-	var dir string
+//
+// And the file is half of it, as it is for every other command that reads a
+// unit: what runs is what systemd started, which is the file's command only
+// if nothing was changed since. So whenever the file names the directory
+// given, a daemon the service has running must have been started on that
+// directory too (startedOn), or it is a refusal.
+func unitRunsOn(ctx context.Context, opts Options, runner Runner, p platform, text string) (bool, error) {
+	dir, reads := "", false
 	if opts.GOOS == "darwin" {
-		named, err := launchdStateDir(text)
-		if err != nil {
-			return false, nil
+		if named, err := launchdStateDir(text); err == nil {
+			dir, reads = named, true
 		}
-		dir = named
-	} else {
-		c, err := systemdCommand(strings.TrimPrefix(text, byteOrderMark))
-		if err != nil {
-			return false, nil
-		}
-		dir = c.dir
+	} else if c, err := systemdCommand(strings.TrimPrefix(text, byteOrderMark)); err == nil {
+		dir, reads = c.dir, true
 	}
-	if !filepath.IsAbs(dir) {
-		return false, nil
+	if !reads || !filepath.IsAbs(dir) {
+		reads = false
+		dirs, certain := namedStateDirs(opts.GOOS, text)
+		if !certain || len(dirs) != 1 {
+			return false, opts.unreadUnit(ctx, runner, p, dirs, certain)
+		}
+		dir = dirs[0]
 	}
 	same, err := sameDirectory(filepath.Clean(dir), opts.StateDir)
 	if err != nil {
@@ -1178,7 +1219,284 @@ func unitRunsOn(opts Options, p platform, text string) (bool, error) {
 			"Nothing was written, and nothing was stopped. Run the install with the state directory the service runs on, or uninstall the service first if this machine is to run on %s instead",
 			ErrUnitElsewhere, p.unitPath, dir, opts.StateDir, dir, opts.StateDir, dir, opts.StateDir)
 	}
-	return true, nil
+	if err := opts.startedOn(p, dir); err != nil {
+		return false, err
+	}
+	return reads, nil
+}
+
+// unreadUnit is what becomes of an install over a unit that does not read
+// back and names no one state directory: nil when its service is not up, so
+// that there is nothing an install would stop, and a refusal when it is, or
+// when that cannot be asked.
+func (o Options) unreadUnit(ctx context.Context, runner Runner, p platform, dirs []string, certain bool) error {
+	names := "names no --state-dir"
+	switch {
+	case !certain:
+		names = "names its --state-dir in a way that cannot be read for certain"
+	case len(dirs) > 1:
+		names = fmt.Sprintf("names --state-dir %d times (%s)", len(dirs), strings.Join(dirs, ", "))
+	}
+	what := fmt.Sprintf("supervise: %s is not a unit this program wrote, and %s, so the state directory its service runs on cannot be read from it", p.unitPath, names)
+	if o.GOOS == "linux" && o.Show == nil && o.onThisMachine() != nil {
+		return fmt.Errorf("%s; and under %s nobody can be asked whether that service is running. "+
+			"An install with an enrollment to put in %s would write the unit over for that directory. Nothing was written. Remove the unit, and run the install again",
+			what, o.Root, o.StateDir)
+	}
+	up, err := serviceUp(ctx, o, runner, p, true)
+	if err != nil {
+		return fmt.Errorf("%s; and %w. Nothing was written, and nothing was stopped", what, err)
+	}
+	if !up {
+		return nil
+	}
+	return fmt.Errorf("%s; and that service is running, or on its way to it. "+
+		"An install with an enrollment to put in %s would stop it, write the unit over for that directory, and start a daemon there: a device it runs on another directory would have nothing running it, and nothing would say so. "+
+		"Nothing was written, and nothing was stopped. Run the install with the service stopped (`%s`), which is to say that what it ran is not wanted, or uninstall it first",
+		what, o.StateDir, strings.Join(p.stop[0], " "))
+}
+
+// startedOn is nil unless the installed service has a daemon running that
+// was started on another directory than dir, the one its unit file names and
+// this install was given.
+//
+// The unit file says what the service is started with next. What is running
+// was started with what systemd had loaded then: a unit edited since, with
+// or without a reload, or a drop-in that sets ExecStart, leaves the file
+// naming one directory and a daemon running on another. The lock is asked of
+// the directory the install was given, and the stop is of whatever runs, so
+// an install that went by the file alone stopped a daemon on a directory it
+// never looked at. systemd is asked for the service's process, and the
+// command that process was started with is read: it names the directory
+// (startedStateDir), which must be the one in hand.
+//
+// It is asked on Linux, of the systemd that runs this machine. launchd
+// cannot be asked what a job was started with, and is not.
+func (o Options) startedOn(p platform, dir string) error {
+	if o.GOOS != "linux" || (o.Show == nil && o.onThisMachine() != nil) {
+		return nil
+	}
+	unit := filepath.Base(p.unitPath)
+	nothing := "Nothing was written, and nothing was stopped"
+	_, pid, err := o.running(unit)
+	if err != nil {
+		return fmt.Errorf("supervise: systemd could not be asked whether %s has a daemon running, which is held to its unit file before an install with an enrollment to stage stops it: %w. %s", unit, err, nothing)
+	}
+	if pid == 0 {
+		return nil
+	}
+	argv, err := o.process(pid)
+	if err != nil {
+		return fmt.Errorf("supervise: %s is running (process %d), and the command that process was started with cannot be read, so it cannot be held to %s: %w. %s", unit, pid, p.unitPath, err, nothing)
+	}
+	restart := fmt.Sprintf("Restart the service (`systemctl restart %s`), so that it runs what its unit says, or stop it, and run the install again", strings.TrimSuffix(unit, ".service"))
+	on, named := startedStateDir(argv)
+	if !named {
+		return fmt.Errorf("supervise: %s names the state directory %s, and the daemon that is running (process %d) was started with another command, which names no one directory (%s): the unit was changed after that daemon was started, or a drop-in starts something else. %s. %s",
+			p.unitPath, dir, pid, strings.Join(argv, " "), nothing, restart)
+	}
+	same, err := sameDirectory(filepath.Clean(on), filepath.Clean(dir))
+	if err != nil {
+		return fmt.Errorf("supervise: %s is running (process %d) on %s, and whether that is %s, which its unit names, cannot be told: %w. %s", unit, pid, on, dir, err, nothing)
+	}
+	if !same {
+		return fmt.Errorf("supervise: %w: %s names %s, and the daemon that is running (process %d) was started on %s: the unit was changed after that daemon was started, or a drop-in starts it on another directory. "+
+			"This install would stop that daemon and start one on %s, and whatever device is in %s would have nothing running it. %s. %s",
+			ErrUnitElsewhere, p.unitPath, dir, pid, on, o.StateDir, on, nothing, restart)
+	}
+	return nil
+}
+
+// startedStateDir is the one directory a daemon's command line names after
+// `--state-dir`, in either spelling, when it names exactly one and that is an
+// absolute path.
+func startedStateDir(argv []string) (string, bool) {
+	var dirs []string
+	for i := 0; i < len(argv); i++ {
+		switch {
+		case argv[i] == "--state-dir":
+			if i++; i >= len(argv) {
+				return "", false
+			}
+			dirs = append(dirs, argv[i])
+		case strings.HasPrefix(argv[i], "--state-dir="):
+			dirs = append(dirs, strings.TrimPrefix(argv[i], "--state-dir="))
+		}
+	}
+	if len(dirs) != 1 || !filepath.IsAbs(dirs[0]) {
+		return "", false
+	}
+	return dirs[0], true
+}
+
+// namedStateDirs reads the text of a unit that does not read back as one
+// this program wrote, for every directory it names after `--state-dir`, in
+// either spelling: the flag and the directory as two words, or as one with
+// `=` between.
+//
+// certain is false when the text has a `--state-dir` that is not one of
+// those, or a directory after it that cannot be read for certain: one that is
+// not an absolute path, or has in it what the supervisor would put something
+// else for (a systemd specifier, a variable). Every `--state-dir` in the text
+// counts, wherever it stands, a comment included: a unit that says it twice
+// is one this does not claim to understand.
+func namedStateDirs(goos, text string) (dirs []string, certain bool) {
+	var words [][]string
+	if goos == "darwin" {
+		strs, ok := plistStrings(text)
+		if !ok {
+			return nil, false
+		}
+		words = [][]string{strs}
+	} else {
+		// systemd joins a line that ends in a backslash to the next.
+		for _, line := range strings.Split(strings.ReplaceAll(text, "\\\n", " "), "\n") {
+			if !strings.Contains(line, "--state-dir") {
+				continue
+			}
+			split, ok := systemdWords(line)
+			if !ok {
+				return nil, false
+			}
+			words = append(words, split)
+		}
+	}
+	found := 0
+	for _, line := range words {
+		for i := 0; i < len(line); i++ {
+			word := line[i]
+			var dir string
+			switch {
+			case word == "--state-dir":
+				if i+1 >= len(line) {
+					return nil, false
+				}
+				i++
+				dir = line[i]
+			case strings.HasPrefix(word, "--state-dir="):
+				dir = strings.TrimPrefix(word, "--state-dir=")
+			case strings.Contains(word, "--state-dir"):
+				return nil, false
+			default:
+				continue
+			}
+			found++
+			if goos != "darwin" {
+				var ok bool
+				if dir, ok = systemdPlain(dir); !ok {
+					return nil, false
+				}
+			}
+			if !filepath.IsAbs(dir) || strings.Contains(dir, "--state-dir") {
+				return nil, false
+			}
+			dirs = append(dirs, dir)
+		}
+	}
+	// One that is in the text and in no word that was read: in a key, a
+	// comment of a property list, an attribute.
+	if found != strings.Count(text, "--state-dir") {
+		return nil, false
+	}
+	return dirs, true
+}
+
+// systemdWords splits a line of a unit into words as systemd does, as far as
+// that can be done for certain: at white space, with a word or a part of one
+// in single or double quotes kept whole, and a backslash before a quote, a
+// space or another backslash taken for that character. Any other escape, and
+// a quote that does not end, is not read.
+func systemdWords(line string) ([]string, bool) {
+	var words []string
+	var word strings.Builder
+	in, quote := false, byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\':
+			if i++; i >= len(line) || !strings.ContainsRune(`\"' `, rune(line[i])) {
+				return nil, false
+			}
+			word.WriteByte(line[i])
+			in = true
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else {
+				word.WriteByte(c)
+			}
+		case c == '"' || c == '\'':
+			quote, in = c, true
+		case c == ' ' || c == '\t':
+			if in {
+				words = append(words, word.String())
+				word.Reset()
+				in = false
+			}
+		default:
+			word.WriteByte(c)
+			in = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if in {
+		words = append(words, word.String())
+	}
+	return words, true
+}
+
+// systemdPlain is a word of a command as systemd hands it to the program:
+// `%%` is a percent sign and `$$` a dollar sign. A `%` that is not doubled is
+// a specifier, and a `$` that starts the word, or stands before `{`, is a
+// variable: systemd puts something else there, and the word is not read. A
+// `$` anywhere else in a word is itself, which is how a release before this
+// one wrote it.
+func systemdPlain(word string) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		next := byte(0)
+		if i+1 < len(word) {
+			next = word[i+1]
+		}
+		switch {
+		case (c == '%' || c == '$') && next == c:
+			i++
+		case c == '%':
+			return "", false
+		case c == '$' && (i == 0 || next == '{'):
+			return "", false
+		}
+		out.WriteByte(c)
+	}
+	return out.String(), true
+}
+
+// plistStrings is the text of every <string> of a property list, in the
+// order they stand, or false for one that is not XML.
+func plistStrings(plist string) ([]string, bool) {
+	d := xml.NewDecoder(strings.NewReader(plist))
+	var strs []string
+	for {
+		token, err := d.Token()
+		if errors.Is(err, io.EOF) {
+			return strs, true
+		}
+		if err != nil {
+			return nil, false
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "string" {
+			continue
+		}
+		var text string
+		if err := d.DecodeElement(&text, &start); err != nil {
+			return nil, false
+		}
+		strs = append(strs, text)
+	}
 }
 
 // lockAnswers asks, before an install that stages an enrollment writes or
@@ -1188,16 +1506,21 @@ func unitRunsOn(opts Options, p platform, text string) (bool, error) {
 //   - A file system that takes no locks (state.ErrNoLocks, exit code Usage):
 //     refused here. Found only at the lock, it was found after the daemon had
 //     been stopped, and the daemon was started again for nothing.
-//   - A directory that is held, with the installed service not running:
+//   - A directory that is held, with the installed service having no process:
 //     something else runs the device, a daemon started by hand or a command.
 //     Refused here as busy (state.ErrBusy, exit code Temporary). A caller
 //     that tries again does so every few seconds for as long as that program
 //     runs, and each try used to write the unit again and give the directory
 //     and everything in it to the service's account, under a daemon whose
-//     files they were.
-//   - A directory that is held, with the installed service running: its
-//     daemon holds it, which is as it should be. The install goes on, stops
-//     it, and takes the lock then.
+//     files they were. A service between two starts has no process and
+//     holds nothing (serviceHasProcess): it is that program's refusal that
+//     put it there, every two seconds, and an install that took "on its way
+//     to a daemon" for "running" went on each time.
+//   - A directory that is held, with a service that cannot be asked about:
+//     refused as busy too. Held is known, and by whom is not.
+//   - A directory that is held, with the installed service running a
+//     process: its daemon holds it, which is as it should be. The install
+//     goes on, stops it, and takes the lock then.
 //   - A directory that is free, or not there: the install goes on.
 func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, hadUnit bool) error {
 	free, err := state.Unoccupied(o.StateDir)
@@ -1207,14 +1530,15 @@ func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, had
 	if free {
 		return nil
 	}
-	up, err := serviceUp(ctx, o, runner, p, hadUnit)
+	has, err := serviceHasProcess(ctx, o, runner, p, hadUnit)
 	if err != nil {
-		return fmt.Errorf("supervise: %w. Nothing was written, and nothing was stopped", err)
+		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. Whether it is the installed service's daemon that holds it is not known: %v. Nothing was written, and nothing was stopped. Run install again once the directory is free, or the service can be asked about",
+			o.StateDir, state.ErrBusy, err))
 	}
-	if up {
+	if has {
 		return nil
 	}
-	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which is not running. Nothing was written, and nothing was stopped. Run install again once the directory is free",
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. Nothing was written, and nothing was stopped. Run install again once the directory is free",
 		o.StateDir, state.ErrBusy))
 }
 
@@ -1226,16 +1550,29 @@ const (
 	notLoaded loadedState = iota
 	loadedLive
 	loadedWedged
+	// unasked is no answer at all: the context the question was put on had
+	// ended, so the command that asks was not started, or was ended before
+	// it answered. Nothing is known of the label, and least of all that the
+	// supervisor does not hold it.
+	unasked
 )
 
 // probe asks the supervisor about a label. A runner that can hand back what
 // the command printed is read for launchd's job state; any other is read for
 // its exit status alone, and the page launchctl print answers with — detail
 // the person running install did not ask for — is never shown to them.
+//
+// `launchctl print` fails for a label launchd does not hold, and that failure
+// is the answer "not loaded". A command fails on a context that has ended as
+// well, before it is started, and that is no answer (unasked): read as "not
+// loaded", it ended a wait for a label that launchd still held, and the
+// label then went with nothing to load it again.
 func probe(ctx context.Context, runner Runner, argv []string) loadedState {
 	if r, ok := runner.(outputRunner); ok {
 		out, err := r.Output(ctx, argv[0], argv[1:]...)
 		switch {
+		case err != nil && ctx.Err() != nil:
+			return unasked
 		case err != nil:
 			return notLoaded
 		case strings.Contains(out, "job state = spawn failed"):
@@ -1245,6 +1582,9 @@ func probe(ctx context.Context, runner Runner, argv []string) loadedState {
 		}
 	}
 	if runner.Run(ctx, argv[0], argv[1:]...) != nil {
+		if ctx.Err() != nil {
+			return unasked
+		}
 		return notLoaded
 	}
 	return loadedLive
@@ -1458,7 +1798,11 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 // before an uninstall gets this far (NoUnitElsewhere).
 func unloadedByNobody(ctx context.Context, opts Options, p platform, runner Runner) error {
 	fmt.Fprintf(opts.Out, "no unit at %s\n", p.unitPath)
-	if probe(ctx, runner, p.loaded) != notLoaded {
+	held := probe(ctx, runner, p.loaded)
+	if held == unasked {
+		return fmt.Errorf("no plist was found at %s, and launchd could not be asked whether it has a job loaded by this label all the same (%s): %w. Nothing was stopped, and nothing was removed", p.unitPath, opts.Label, context.Cause(ctx))
+	}
+	if held != notLoaded {
 		stop := strings.Join(p.deactivate[0], " ")
 		return fmt.Errorf("no plist was found at %s, and launchd has a job loaded by this label all the same (%s). Nothing says which state directory that job runs, so it was not stopped, and nothing was removed. If it is this connector's, stop it with `sudo %s`", p.unitPath, opts.Label, stop)
 	}
