@@ -2277,10 +2277,12 @@ directory held:
 1. It refuses what it can refuse by reading or by asking: a second identity
    without `ReplaceIdentity`, an enrollment that has run out or has less
    than a minute left, a binary or a directory root would not run a daemon
-   from, a unit systemd has as masked, a service that is installed to run
-   the daemon on another state directory, a state directory on a file system
-   that takes no locks, and a state directory that something other than the
-   service holds. Nothing is written, and nothing is stopped.
+   from, a unit that is masked, a service that is installed to run the
+   daemon on another state directory, or whose unit does not say on which, a
+   daemon that was started on another directory than its unit names, a state
+   directory on a file system that takes no locks, and a state directory
+   that something other than the service's own process holds. Nothing is
+   written, and nothing is stopped.
 2. It places the binary, makes the directories and gives them to the account
    the daemon runs as, writes the unit, and has systemd read it.
 3. It stops the service, when the service has a daemon or is between two
@@ -2315,32 +2317,76 @@ enrollment has run out, to stay the device the machine is.
 
 An install of a masked unit is refused the same way, whether or not it has
 anything to stage, `6net install` included: `supervise.ErrUnitMasked`, "the
-unit is masked". systemd is asked what it has (`LoadState`), so the mask is
-refused wherever it is: a link to `/dev/null` or an empty file in
-`/etc/systemd/system` (`systemctl mask`), in `/etc/systemd/system.control`,
-which systemd reads first, or in `/run/systemd/system` (`systemctl mask
---runtime`, which masks a unit that has no file in `/etc`). The error names
-the file that masks it, when systemd says which or it is found where systemd
-looks, and what takes it away: `systemctl unmask` with the unit's name for a
-mask in `/etc/systemd/system`; for one anywhere else, which `unmask` does
-not reach on every systemd, removing the file and `systemctl daemon-reload`.
-When systemd cannot be asked, the install is refused with nothing written.
-Under a root that is not the machine's own (`Options.Root`, an image being
-made) there is no systemd to ask about the units in it, and only the link in
-`/etc/systemd/system` is read: an empty unit file there is written over, as
-any unit file is. Before, the unit's text was written through the link and
-lost, and the install went on to fail at the start with systemd's own word;
-a mask anywhere but that one link was not seen, and an install with an
-identity to discard discarded it and then could not start the service.
+unit is masked". Two things are read, and either is a refusal.
+
+The files are read first: every directory systemd reads units from, in its
+order, for the first file by the unit's name. That file is a mask when it is
+a link to `/dev/null` or an empty file. So a mask is refused wherever it is:
+in `/etc/systemd/system` (`systemctl mask`), in
+`/etc/systemd/system.control`, which systemd reads first, or in
+`/run/systemd/system` (`systemctl mask --runtime`, which masks a unit that
+has no file in `/etc`). It is refused whether or not systemd has been told
+to read it. A mask made by hand under a unit systemd has loaded is not in
+what systemd answers until a `daemon-reload`: an install that asked systemd
+alone went on, and its own reload applied the mask, after the daemon was
+stopped and the identity discarded. An empty unit file is a mask like any
+other, the unit's own file in `/etc/systemd/system` included: it is refused
+and left empty, and not written over.
+
+Then systemd is asked what it has loaded (`LoadState`). A mask it has that
+the files no longer show is a systemd that has not read its units since they
+changed, and the refusal says to run `systemctl daemon-reload` and install
+again. When systemd cannot be asked, the install is refused with nothing
+written. Under a root that is not the machine's own (`Options.Root`, an
+image being made) there is no systemd to ask about the units in it, and the
+files are the whole of it.
+
+The error names the file that masks the unit and what takes it away:
+`systemctl unmask` with the unit's name for the unit's own name in
+`/etc/systemd/system`; for one anywhere else, which `unmask` does not reach
+on every systemd, removing the file and `systemctl daemon-reload`. Before,
+the unit's text was written through the link and lost, and the install went
+on to fail at the start with systemd's own word; a mask anywhere but that
+one link was not seen, and an install with an identity to discard discarded
+it and then could not start the service.
 
 An install that has an enrollment to stage is refused when the service that
 is installed runs the daemon on another state directory than the one the
 install was given (`supervise.ErrUnitElsewhere`). It would stop the daemon
-where the device is and start one on the directory it was given, and a
-refusal after that would leave the device with nothing running it. A unit
-that does not read back as one this package wrote is not refused, since
-which directory it runs on is not known; nothing such an install says
-afterwards claims that the service is back on the identity it had.
+where the device is and start one on the directory it was given, and the
+device would be left with nothing running it.
+
+Which directory that is, is read from the unit. A unit that reads back as
+one this package wrote names it. A unit that does not read back is read for
+every `--state-dir` in its text, and is:
+
+- gone on with, when it names exactly one and that is the directory the
+  install was given. A unit a release before this one wrote is at least
+  that (`v0.3.2` and `v0.3.3`: the tests read the units those releases
+  write);
+- refused with `ErrUnitElsewhere`, when it names exactly one and that is
+  another directory;
+- refused, when it names none, or several, or one that cannot be read for
+  certain (a systemd specifier, a variable), and the service is up: something
+  runs, and nothing says on what. With the service stopped there is nothing
+  an install would stop, and it goes on. Under a root that is not the
+  machine's own, where nobody can be asked whether the service is up, it is
+  refused.
+
+Nothing an install says after it went on over a unit that did not read back
+claims that the service is back on the identity it had.
+
+The unit file is half of it. On Linux, when the unit names the directory
+the install was given and the service has a process, the command line that
+process was started with is read, and it must name that directory too. A
+unit that was edited after its daemon was started, reloaded or not, or a
+drop-in that starts the daemon with another command, leaves the file naming
+one directory and a daemon running on another: every question put to the
+file passed, and the stop was of the daemon on the other directory. That is
+refused (`ErrUnitElsewhere` when the process names another directory), and
+the refusal says to restart the service or stop it. launchd cannot be asked
+what a job was started with, and on macOS the property list is all that is
+read.
 
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to
@@ -2356,11 +2402,11 @@ daemon can come up on, and the error says what is left and what to run.
 | --- | --- | --- | --- |
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
 | 1, the state directory is on a file system that takes no locks | As it was. Nothing was written anywhere. | As it was. | `state.ErrNoLocks`, 2. |
-| 1, the state directory is held and the service is not running | As it was. Nothing was written anywhere. | As it was. | `state.ErrBusy`, 75. |
-| 2, the binary, a directory, the unit, systemd reading it, or systemd not answering whether the service runs | As it was. | Never stopped. | Plain. |
+| 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one | As it was. Nothing was written anywhere. | As it was. | `state.ErrBusy`, 75. |
+| 2, the binary, a directory, the unit, systemd reading it, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
 | 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
-| 4, the directory is still held after the stop | As it was. | Started again if it was stopped. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
-| 4, the install is called off (its context ends) during the stop | As it was. | Started again. | Plain. |
+| 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 4, the install is called off (its context ends) during the stop | As it was. | Started again, once the supervisor has let the service go. On macOS that is waited for on a context of the install's own, for up to 30 seconds, whatever became of the caller's. A label launchd still holds after that is the stop refused, the row for step 3. | Plain. |
 | 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
 | 6, before anything was removed | As it was. | Started again. | Plain. |
 | 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
@@ -2381,6 +2427,13 @@ Only the held directory is 75, the code for trying again: it is free once
 whatever holds it has gone, and nothing was changed. The others have a cause
 that does not go away by itself, so running the install again unattended
 would do the same thing again.
+
+Before anything is written, a directory that is held counts as held by the
+service only while the service has a process, which is the one thing of the
+service's that can hold the lock. A service between two starts has none.
+With a daemon run by hand on its directory it stays between two starts for
+as long as that daemon runs, and an install that took it for running wrote
+the unit, and stopped and started the service, each time it was tried.
 
 An identity that has been discarded is not put back. After the discard has
 begun, the way on is the same command while the enrollment is alive. Once it
@@ -2404,7 +2457,13 @@ Once the directory is being changed, from the discard on, the install no
 longer stops for its context: it finishes on one of its own, with two
 minutes to do it in. A context that ends before that, during the stop, ends
 the install with the directory as it was and the service started again, and
-that start does not use the ended context either.
+that start does not use the ended context either. Nor does the wait before
+it: launchd's bootout returns while the label is still on its way out, and
+the install waits for the label to go on a context of its own. A question
+to launchd that was not answered, because its context had ended, is never
+read as "not loaded". Read so, it ended the wait at once, the install found
+the label still held and started nothing, and the label then went for good.
+A context that has ended before launchd is asked anything stops nothing.
 
 The person's state directory is opened once, when the enrollment is read
 from it, and the enrollment is cleared through that open directory. A name
