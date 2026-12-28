@@ -38,6 +38,27 @@ defmodule SixnetAccounts.Cli.Devices do
   here are by this one's. So it is compared with `registered_since?/2` and
   `registered_within?/3`, which cut both to the millisecond and allow five
   seconds either way.
+
+  ## A token the last account left on the node
+
+  A CLI token stays bound to the node it enrolled, and the node may be
+  another account's since. Such a token is ended when the account that has
+  the node now binds its own (`bind/3`) or signs in from the device
+  (`SixnetAccounts.Cli.DeviceAuth`), and when the events reader writes the
+  node as that account's (`SixnetAccounts.Control.Events`).
+
+  Each of those ends it only on what the control API says of the node in
+  answer to that request, never on a row kept here: ending a token may hold
+  its account's enrolling, and one account is not to do that to another on
+  a row that may be out of date. Removing a device ends the remover's own
+  tokens and nobody else's.
+
+  Ending a token takes its account's row. So each of these looks first at
+  which accounts have a token bound to the node
+  (`SixnetAccounts.Cli.Tokens.holders/1`), and takes those accounts' rows
+  together with its own, in the order of their ids, before it takes any
+  token's row. A token bound in between by an account whose row is not held
+  is left as it is.
   """
 
   import Ecto.Query
@@ -203,6 +224,19 @@ defmodule SixnetAccounts.Cli.Devices do
     end
   end
 
+  @doc """
+  Whether the control API says, now, that the node is the account's: in its
+  personal network, and owned by it. `:unknown` when it does not answer.
+  """
+  @spec owns?(Account.t(), Ecto.UUID.t()) :: boolean() | :unknown
+  def owns?(%Account{id: account_id} = account, node_id) do
+    case read_node(Orgs.personal(account).id, node_id) do
+      {:ok, node} -> owner(node) == account_id
+      {:error, :not_found} -> false
+      {:error, :unknown} -> :unknown
+    end
+  end
+
   @typedoc "Our claim on a node, as the control API lists it. See the module's documentation."
   @type claim :: %{enrollment_id: Ecto.UUID.t() | nil, registered_at: DateTime.t() | nil}
 
@@ -281,11 +315,18 @@ defmodule SixnetAccounts.Cli.Devices do
 
   @doc """
   Binds the token to the device it enrolled, once. The personal network's
-  node must be owned by the account, bound to no other live token, and have
-  come to the account after this token's first enrolment began: registered
-  with its key, or, for a machine that was on 6net already, attached with its
-  nonce. The control API's `registered_at` says when either happened, and a
-  node it gives no time for is not bound (`:unknown`).
+  node must be owned by the account, bound to no other live token of the
+  account's, and have come to the account after this token's first enrolment
+  began: registered with its key, or, for a machine that was on 6net
+  already, attached with its nonce. The control API's `registered_at` says
+  when either happened, and a node it gives no time for is not bound
+  (`:unknown`).
+
+  A token of another account's that is still bound to the node is ended:
+  the node was that account's, and the control API has just said, to this
+  request, that it is this one's. When the control API does not answer
+  (`:unknown`), or says the node is nobody's or somebody else's
+  (`:not_found`), nothing is ended.
   """
   @spec bind(Account.t(), CliToken.t(), term()) ::
           {:ok, :bound | :already_bound}
@@ -341,13 +382,21 @@ defmodule SixnetAccounts.Cli.Devices do
     end
   end
 
+  # A token of another account's that is still bound to the node is ended
+  # here, and only here on the control API's word: `bind/3` has just read
+  # that the node is this account's. That account's row is taken with this
+  # one's, in the order of their ids and before any token's
+  # (`Tokens.lock_accounts/3`), since ending a token may hold its account's
+  # enrolling.
   defp write_binding(account, token, node_id) do
+    others = Tokens.holders(node_id) -- [account.id]
+
     Repo.transact(fn ->
-      with {:ok, _account} <- Accounts.lock_active(account.id),
+      with {:ok, _account} <- Tokens.lock_accounts(account.id, others, &Accounts.lock_active/1),
            {:ok, token} <- Tokens.lock_live(token.id),
            :ok <- unbound(token, node_id),
            :ok <- Tokens.lock_binding(node_id),
-           :ok <- free(node_id) do
+           :ok <- free(node_id, others) do
         Repo.update_all(from(t in CliToken, where: t.id == ^token.id), set: [node_id: node_id])
         {:ok, :bound}
       else
@@ -369,9 +418,17 @@ defmodule SixnetAccounts.Cli.Devices do
   # and the second's revoking of tokens that ended by themselves would, on
   # reading the first's committed row again, revoke the first.
 
-  # A token that ended by itself still names the device until it is revoked.
-  # Only those are revoked here: a live one keeps it.
-  defp free(node_id) do
+  # The tokens of `others` that are bound to the device end: the node was
+  # theirs, and is this account's now. A live token that is left keeps the
+  # device: this account's own, or one bound since `others` was read, by an
+  # account whose row is not held here. Nothing is ended then, since the
+  # transaction is undone.
+  #
+  # A token that ended by itself still names the device until it is revoked,
+  # and is revoked here.
+  defp free(node_id, others) do
+    :ok = Tokens.end_bound(node_id, others, DateTime.utc_now())
+
     if Repo.exists?(from(t in Tokens.live(), where: t.node_id == ^node_id)) do
       {:error, :bound_elsewhere}
     else
@@ -392,7 +449,12 @@ defmodule SixnetAccounts.Cli.Devices do
 
   @doc """
   Removes one of the account's devices, from the web: it is revoked in every
-  network, and the token bound to it ends. Returns the lane to deliver.
+  network, and the account's token bound to it ends. Returns the lane to
+  deliver.
+
+  A token another account has bound to the node is left, with no hold: the
+  row that says the device is this account's may be out of date, and the
+  node that account's by now.
   """
   @spec remove(Account.t(), term()) ::
           {:ok, Ecto.UUID.t()} | {:error, :not_found | :account_closed}
@@ -484,6 +546,9 @@ defmodule SixnetAccounts.Cli.Devices do
     {:ok, personal.id}
   end
 
+  # The account's own tokens bound to the device end with it, under its
+  # row, which the caller holds. Nobody else's does: one account does not
+  # end another's token, or hold its enrolling, on the row kept here.
   defp revoke(account, device) do
     personal = Orgs.personal(account)
     now = DateTime.utc_now()
@@ -492,17 +557,7 @@ defmodule SixnetAccounts.Cli.Devices do
       do: Commands.remove_device(personal, device, Commands.actor(account))
 
     Shares.withdraw_device(device.node_id, now)
-
-    for token <-
-          Repo.all(
-            from(t in CliToken,
-              where: t.node_id == ^device.node_id and is_nil(t.revoked_at),
-              lock: "FOR UPDATE"
-            )
-          ) do
-      Tokens.end_token(token, now)
-    end
-
+    :ok = Tokens.end_bound(device.node_id, [account.id], now)
     {:ok, personal.id}
   end
 end
