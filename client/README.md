@@ -797,12 +797,41 @@ daemon inside its own root and for the command, and the two must come to one
 and the same thing, by device and inode; where they come to a directory, the
 mounts under it are compared as the state directory's own are. The same is
 done one level down, for the links in the key directory (`tailscale`,
-wherever that name leads). A link that leads nowhere for both is no refusal.
-One that leads somewhere for one and nowhere for the other is, and so is one
-the daemon cannot follow in its own root (a loop, a directory on the way
-that cannot be searched). The refusal names the link:
+wherever that name leads). A link that leads nowhere for both (its target is
+not there) is no refusal. One that leads somewhere for one and nowhere for
+the other is, and so is one that cannot be followed, for the daemon in its
+own root or for the command: a loop, a path that goes through a file, a
+directory on the way that cannot be searched, a link in `/proc` (below).
 
-    the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) has something else at /var/lib/6net/node.json in it than is found there here: systemd mounted something of the daemon's own over it, or, where it is a link, over what it leads to (a setting such as BindPaths), which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+A link can lead the daemon elsewhere with nothing stale at all. The unit
+`install` writes has `PrivateTmp`, so a link into `/tmp` or `/var/tmp` leads
+the daemon into a `/tmp` of its own; and a link to a directory that has such
+a place under it (`/`, `/var`, `/run`, where systemd mounts things for each
+service) leads to a directory that holds something else for the daemon than
+for everybody. Those are refused as well, and no restart clears them, so the
+refusal for a link does not blame the unit. It says that it is a link, which
+one (quoted, since a link's name is somebody's to choose), and what clears
+it. For a link that leads the two apart:
+
+    the state directory /var/lib/6net has a link in it, "/var/lib/6net/node.json", and it leads the daemon that is running (process 812) to something else than it leads this command. Where a link leads is another place for the daemon wherever the unit gives the daemon a view of its own: PrivateTmp, for a link into /tmp or /var/tmp, and what systemd mounts for a service, for a link to a directory with such a place under it (/, /var, /run). A restart changes none of that. Put the file or the directory itself in the state directory in place of the link, or lead the link to a place the daemon and everybody see alike, or stop the service (`systemctl stop 6net-connector`, as root), and run this again. If the unit was changed and loaded after that daemon was started (a setting such as BindPaths taken out of it) and the service was not restarted, that is the cause instead, and a restart clears it: restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
+
+Where the difference is under a directory the link leads to, it names that
+place too (`: what the daemon has at "/var/lib/6net/certs/tmp" is not what
+is found there here`). For a link that cannot be followed:
+
+    the service is running (process 812), and the state directory /var/lib/6net has a link in it, "/var/lib/6net/node.json", that cannot be followed as that process follows it, so whether it leads the daemon where it leads this command cannot be told: open /proc/812/root/srv/ids/file: not a directory. A restart does not change that. Put the file or the directory itself in the state directory in place of the link, or lead the link by a path that can be followed (with no loop in it, through no file, and through nothing in /proc but a process's root), or stop the service (`systemctl stop 6net-connector`, as root), and run this again
+
+A link in `/proc` is one that cannot be followed. The links there (`self`,
+`cwd`, `exe`, the open files under `fd`) are not paths: each leads whoever
+follows it to something of their own, and what a command reads from one is
+the command's. With `node.json -> /proc/self/cwd/node.json` the daemon runs
+the identity in its own working directory, and the link's text, read by a
+command, names the command's process and the command's working directory.
+So a link found in `/proc` is not followed at all, and a state directory
+with such a link in it, or a unit that names its state directory through
+one, is refused while the service runs. Two are followed: `/proc/self/root`,
+which is the daemon's own root, and `root` in a process's directory
+(`/proc/1/root`), of which more below.
 
 The daemon's side of each of these looks is a walk by open directories, one
 part of the path at a time from the daemon's root, and what is compared is
@@ -822,22 +851,28 @@ not this: the directory is still the one the daemon holds.
 
 A unit that names its state directory through another process's root in
 `/proc` (`/srv/link/6net`, where `/srv/link` leads to `/proc/1/root/srv/a`)
-is refused more than it need be. The link `root` in a process's directory
-there is not a path: the kernel takes whoever follows it to that process's
-file system, past anything mounted for the follower. A daemon so named is on
-the directory everybody sees, whatever was bound over it for the daemon. The
-command follows the link as text, from the daemon's own root, and so comes
-to what was bound there for the daemon: while such a setting is stale it
-refuses, though the daemon is on the directory the command found. Through
-`/proc/self/root`, which is the daemon's own root, the daemon is where the
-command looks, and the refusal is the one it should be. With nothing stale
-either passes, and a restart clears both. That refusal is not needed, and is
-accepted.
+is refused more than it need be, and so is a state directory with a link in
+it that goes through one (`node.json -> /proc/1/root/srv/ids/node.json`).
+The link `root` in a process's directory there is not a path: the kernel
+takes whoever follows it to that process's file system, past anything
+mounted for the follower. A daemon so named is on the directory everybody
+sees, whatever was bound over it for the daemon. The command follows the
+link as text, from the daemon's own root, and so comes to what was bound
+there for the daemon: while such a setting is stale it refuses, though the
+daemon is on the directory the command found, and a link through it to a
+place the unit gives the daemon its own of (`/tmp`, or a directory with such
+a place under it) is refused with nothing stale, as any link there is.
+Through `/proc/self/root`, which is the daemon's own root, the daemon is
+where the command looks, and the refusal is the one it should be. With
+nothing stale and nothing of the daemon's own where it leads, either passes.
+That refusal is not needed, and is accepted.
 
-Where root cannot look at the process that way, where the name cannot be
-followed in the daemon's root (a loop of links, a link that cannot be read),
-or where the daemon's mounts cannot be read, that is not knowing, and a
-refusal that says so and says to restart the service. An ordinary account is never let look at root's
+Where root cannot look at the process that way, where the name the unit
+gives cannot be followed in the daemon's root (a loop of links, a link that
+cannot be read), or where the daemon's mounts cannot be read, that is not
+knowing, and a refusal that says so and says to restart the service. A unit
+that names its directory through a link in `/proc` is told that a restart
+does not change that, and to stop the service or install it on another path. An ordinary account is never let look at root's
 process (`/proc/<pid>/root` is the process owner's and root's to read), so
 for it nothing is compared, and it is not refused for that: only root can
 stop or remove the service, which is the harm in getting this wrong, and

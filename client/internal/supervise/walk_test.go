@@ -139,6 +139,104 @@ func TestAPlaceInsideTheDirectoryIsNotLookedForAgainByItsPath(t *testing.T) {
 	}
 }
 
+// And for a place deeper than a name in the directory, where a name on the
+// way to it is what is replaced. Looked for again by its path, even without
+// following a link at its end, the place would be found through the link
+// that name is now, where this command finds it too, and the two would be
+// one thing. What the walk opened is the place the process has.
+func TestAPlaceDeeperInsideTheDirectoryIsLookedAtAsItWasOpened(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	madeTree(t, base, "root/srv/a/6net/tailscale/sub/key", "root/srv/moved/", "outside/tailscale/sub/key")
+	ours := filepath.Join(root, "srv/a/6net")
+	in, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	mounts := []string{"/srv/a/6net/tailscale/sub"}
+	if got, err := apart(in, "/srv/a/6net", mounts, ours, nil); err != nil || got != "" {
+		t.Fatalf("with nothing changed, apart = %q, %v", got, err)
+	}
+	swaps := 0
+	walked = func(string) {
+		if swaps++; swaps > 1 {
+			return
+		}
+		if err := os.Rename(filepath.Join(ours, "tailscale"), filepath.Join(root, "srv/moved/tailscale")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(base, "outside/tailscale"), filepath.Join(ours, "tailscale")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { walked = nil })
+	got, err := apart(in, "/srv/a/6net", mounts, ours, nil)
+	if err != nil || got != "tailscale/sub" {
+		t.Fatalf("with a name on the way replaced after the walk, apart = %q, %v, want the place: the two sides are no longer one thing", got, err)
+	}
+	if swaps != 1 {
+		t.Fatalf("the path was changed %d times, want once", swaps)
+	}
+}
+
+// A name that was a link when the walk found it and is something else by
+// the time its text is read is looked at again, as what it has become: a
+// file is where the walk ends, and a directory is gone into.
+func TestANameThatStopsBeingALinkIsLookedAtAgain(t *testing.T) {
+	for name, c := range map[string]struct {
+		becomes func(t *testing.T, at string)
+		walk    string
+		want    string
+		isDir   bool
+	}{
+		"a file": {func(t *testing.T, at string) {
+			if err := os.WriteFile(at, []byte("now a file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "/srv/name", "/srv/name", false},
+		"a directory, gone into": {func(t *testing.T, at string) {
+			if err := os.MkdirAll(filepath.Join(at, "inner"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "/srv/name/inner", "/srv/name/inner", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			madeTree(t, root, "srv/name -> elsewhere", "srv/elsewhere/inner")
+			in, err := os.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+			at := filepath.Join(root, "srv/name")
+			found := 0
+			linkFound = func(dir *os.File, part string) {
+				if found++; found > 1 || part != "name" {
+					return
+				}
+				if err := os.Remove(at); err != nil {
+					t.Fatal(err)
+				}
+				c.becomes(t, at)
+			}
+			t.Cleanup(func() { linkFound = nil })
+			got, led, err := followUnder(in, c.walk)
+			if err != nil || got != c.want {
+				t.Fatalf("followUnder = %q, %v, want %q, which is what the name is now", got, err, c.want)
+			}
+			defer led.Close()
+			if found != 1 {
+				t.Fatalf("a link was found %d times, want once", found)
+			}
+			info, err := led.Stat()
+			if err != nil || info.IsDir() != c.isDir || !sameAs(t, info, filepath.Join(root, c.want)) {
+				t.Fatalf("what the walk ended on is not what the name is now: %v, %v", info, err)
+			}
+		})
+	}
+}
+
 // A walk goes through a file nowhere, back above the root never, and
 // answers the root for a path that is only the root.
 func TestAWalkStaysInsideItsRoot(t *testing.T) {
@@ -287,15 +385,17 @@ func TestALinkInTheDirectoryMustLeadBothToOneThing(t *testing.T) {
 					madeTree(t, inRoot, entry)
 				}
 			}
-			got, err := apartAt(root, "/srv/a/6net", dir, "1 0 0:1 / / rw - x x rw\n", "1 0 0:1 / / rw - x x rw\n")
+			found, err := apartAt(root, "/srv/a/6net", dir, "1 0 0:1 / / rw - x x rw\n", "1 0 0:1 / / rw - x x rw\n")
 			if c.fails != nil {
-				if !errors.Is(err, c.fails) || !strings.Contains(err.Error(), filepath.Join(dir, "node.json")) {
-					t.Fatalf("apartAt = %q, %v, want %v naming the link", got, err, c.fails)
+				var link *linkError
+				if !errors.Is(err, c.fails) || !errors.As(err, &link) || link.link != filepath.Join(dir, "node.json") {
+					t.Fatalf("apartAt = %q, %v, want %v naming the link", found, err, c.fails)
 				}
 				return
 			}
-			if err != nil || got != c.want {
-				t.Fatalf("apartAt = %q, %v, want %q", got, err, c.want)
+			// Each difference here is at a link, and names it.
+			if err != nil || found != (difference{place: c.want, link: c.want}) {
+				t.Fatalf("apartAt = %+v, %v, want %q at that link", found, err, c.want)
 			}
 		})
 	}
@@ -321,7 +421,7 @@ func TestMountsUnderWhereALinkLeadsAreCompared(t *testing.T) {
 	// The process has a mount at /srv/keys/tailscaled.state, which is where
 	// the link leads and not under the name the unit gives.
 	dir := filepath.Join(root, "srv/a/6net")
-	got, err := apartAt(root, "/srv/a/6net", dir, mounts("/srv/keys/tailscaled.state", "/srv/keys/gone"), mounts())
+	got, err := placeAt(root, "/srv/a/6net", dir, mounts("/srv/keys/tailscaled.state", "/srv/keys/gone"), mounts())
 	if err != nil || got != "" {
 		t.Fatalf("a mount of the one file where the link leads: apartAt = %q, %v", got, err)
 	}
@@ -330,10 +430,55 @@ func TestMountsUnderWhereALinkLeadsAreCompared(t *testing.T) {
 	// is looked for at all. The link is not the key directory's name, whose
 	// own links are gone through and would find the loop by themselves.
 	madeTree(t, root, "srv/a/6net/certs -> ../../store", "srv/store/loop -> loop")
-	if got, err := apartAt(root, "/srv/a/6net", dir, mounts(), mounts()); err != nil || got != "" {
+	if got, err := placeAt(root, "/srv/a/6net", dir, mounts(), mounts()); err != nil || got != "" {
 		t.Fatalf("no mount under where the link leads: apartAt = %q, %v", got, err)
 	}
-	if got, err := apartAt(root, "/srv/a/6net", dir, mounts("/srv/store/loop"), mounts()); !errors.Is(err, syscall.ELOOP) {
+	if got, err := placeAt(root, "/srv/a/6net", dir, mounts("/srv/store/loop"), mounts()); !errors.Is(err, syscall.ELOOP) {
 		t.Fatalf("a mount recorded under where the link leads was not looked at: apartAt = %q, %v", got, err)
 	}
+
+	// This command's own mounts under where the link leads are looked at
+	// as the process's are: a place only this command has something
+	// mounted at is one the two may differ at. Here it is a name that
+	// leads the process to a file inside its root and this command to
+	// another, outside it.
+	madeTree(t, root, "srv/store/x -> "+filepath.Join(base, "k"))
+	madeTree(t, base, "k")
+	madeTree(t, filepath.Join(root, base), "k")
+	if found, err := apartAt(root, "/srv/a/6net", dir, mounts(), mounts()); err != nil || found != (difference{}) {
+		t.Fatalf("nobody has a mount there: apartAt = %+v, %v", found, err)
+	}
+	found, err := apartAt(root, "/srv/a/6net", dir, mounts(), mounts(filepath.Join(root, "srv/store/x")))
+	if err != nil || found != (difference{place: "certs/x", link: "certs"}) {
+		t.Fatalf("a mount of this command's under where the link leads: apartAt = %+v, %v, want the place under the link", found, err)
+	}
+}
+
+// resolveUnder is where name leads for a process whose root directory is
+// root, as a path written from that root with no link left in it: the path
+// followUnder answers, for the tests that look only at that.
+func resolveUnder(root, name string) (string, error) {
+	dir, err := os.Open(root)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	at, led, err := followUnder(dir, name)
+	if err != nil {
+		return "", err
+	}
+	led.Close()
+	return at, nil
+}
+
+// placeAt is the place apartAt finds, and placeUnder the one apartUnder
+// does, for the tests that look only at where.
+func placeAt(theirRoot, theirs, ours, theirList, ourList string) (string, error) {
+	found, err := apartAt(theirRoot, theirs, ours, theirList, ourList)
+	return found.place, err
+}
+
+func placeUnder(theirRoot, dir, theirList, ourList string) (string, error) {
+	found, err := apartUnder(theirRoot, dir, theirList, ourList)
+	return found.place, err
 }

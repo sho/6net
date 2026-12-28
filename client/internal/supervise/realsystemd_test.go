@@ -1732,19 +1732,19 @@ func TestRealSystemdFollowsTheDirectorysLinksAsTheDaemonDoes(t *testing.T) {
 		"node.json a link, and BindPaths over the directory it leads into": {
 			map[string]string{"node.json": ids + "/node.json"},
 			"BindPaths=" + idsB + ":" + ids,
-			[]string{"has something else at " + a + "/node.json in it"}},
+			[]string{`has a link in it, "` + a + `/node.json", and it leads the daemon`}},
 		"the key directory a link, and BindPaths over where it leads": {
 			map[string]string{"tailscale": keys},
 			"BindPaths=" + keysB + ":" + keys,
-			[]string{"has something else at " + a + "/tailscale in it"}},
+			[]string{`has a link in it, "` + a + `/tailscale", and it leads the daemon`}},
 		"the key directory a link, and BindPaths over the key inside where it leads": {
 			map[string]string{"tailscale": keys},
 			"BindPaths=" + keysB + "/key:" + keys + "/key",
-			[]string{"has something else at " + a + "/tailscale/key in it"}},
+			[]string{`has a link in it, "` + a + `/tailscale", and it leads the daemon`, `what the daemon has at "` + a + `/tailscale/key" is not what is found there here`}},
 		"a link in the key directory, and BindPaths over where it leads": {
 			map[string]string{"tailscale/tailscaled.state": keys + "/key"},
 			"BindPaths=" + keysB + ":" + keys,
-			[]string{"has something else at " + a + "/tailscale/tailscaled.state in it"}},
+			[]string{`has a link in it, "` + a + `/tailscale/tailscaled.state", and it leads the daemon`}},
 		"links with nothing of the daemon's own where they lead": {
 			map[string]string{"node.json": ids + "/node.json", "tailscale": keys, "nowhere": "/srv/sixnet-test-nowhere/x"},
 			"BindPaths=" + ids + ":" + ids + " " + keys + ":" + keys,
@@ -1802,7 +1802,7 @@ func TestRealSystemdFollowsTheDirectorysLinksAsTheDaemonDoes(t *testing.T) {
 				t.Fatalf("UnitStateDir = %q, with the daemon led to another device's files by a link", got)
 			}
 			t.Logf("refused: %v", err)
-			for _, piece := range append(c.refusal, unitPath, "names the state directory "+a, "where it is a link, over what it leads to", "was not restarted", "systemctl restart 6net-connector") {
+			for _, piece := range append(c.refusal, unitPath, "the state directory "+a+" has a link in it", "If the unit was changed and loaded", "was not restarted", "a restart clears it", "systemctl restart 6net-connector") {
 				if !strings.Contains(err.Error(), piece) {
 					t.Errorf("the refusal has no %q:\n%v", piece, err)
 				}

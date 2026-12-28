@@ -58,3 +58,40 @@ func TestEnvIsAPathOfTheSystemsDirectoriesAndALocale(t *testing.T) {
 		t.Fatalf("Env = %q, want %q", got, want)
 	}
 }
+
+// A program can be started with entries in its environment that have no
+// name, or no "=" at all. Nothing takes such an entry out by its name, and
+// it would be handed on to every command run from there, so Fix leaves
+// none: here a copy of this program is started with both, and says what
+// its environment was before Fix and after.
+func TestFixTakesOutEntriesThatHaveNoName(t *testing.T) {
+	const helper = "SYSENV_TEST_FIXES"
+	if os.Getenv(helper) == "1" {
+		before := strings.Join(os.Environ(), "\x00")
+		Fix()
+		os.Stdout.WriteString(before + "\x01" + strings.Join(os.Environ(), "\x00") + "\x01")
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = []string{helper + "=1", "=nameless", "NOEQUALS", "PATH=/somebody/elses", "SOMEBODYS=theirs"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the helper: %v\n%s", err, out)
+	}
+	parts := strings.Split(string(out), "\x01")
+	if len(parts) != 3 {
+		t.Fatalf("the helper said %q", out)
+	}
+	before, after := strings.Split(parts[0], "\x00"), strings.Split(parts[1], "\x00")
+	for _, entry := range []string{"=nameless", "NOEQUALS"} {
+		if !slices.Contains(before, entry) {
+			t.Fatalf("the helper was not started with %q in its environment (%q), and the test shows nothing", entry, before)
+		}
+	}
+	slices.Sort(after)
+	want := Env()
+	slices.Sort(want)
+	if !slices.Equal(after, want) {
+		t.Fatalf("after Fix the environment is %q, want %q", after, want)
+	}
+}
