@@ -1129,6 +1129,19 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     laptop = addressed!(native, personal.id, register!(material))
     assert {200, _bound} = cli(ctx, token, :put, "/device", json: %{node_id: laptop})
 
+    # What a binding reads of a node the personal network does not list yet
+    # (`SixnetAccounts.Cli.Devices.bind/3`): whose it is by our own claim,
+    # live and in force, as the control plane says it of a node by itself.
+    account_id = ada.id
+
+    assert %{
+             "id" => ^laptop,
+             "status" => "active",
+             "owner" => %{"kind" => "user", "id" => ^account_id},
+             "claim_lapsed" => false,
+             "control_closed" => false
+           } = api!(native, :get, "/nodes/#{laptop}", 200)
+
     claim = fn ->
       %{"claim_expires_at" => at, "claim_lapsed" => lapsed} =
         api!(native, :get, "/nodes/#{laptop}", 200)

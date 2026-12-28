@@ -46,6 +46,9 @@ type accounts struct {
 	// the status is not 200.
 	binds int
 	bind  func(n int) (status int, code string)
+	// bindRetryAfter, when set, is the Retry-After of a bind that is not
+	// answered 200.
+	bindRetryAfter string
 }
 
 func newAccounts(t *testing.T) *accounts {
@@ -98,6 +101,9 @@ func newAccounts(t *testing.T) *accounts {
 			a.binds++
 			if a.bind != nil {
 				if status, code := a.bind(a.binds); status != http.StatusOK {
+					if a.bindRetryAfter != "" {
+						w.Header().Set("Retry-After", a.bindRetryAfter)
+					}
 					w.WriteHeader(status)
 					if code != "" {
 						_ = json.NewEncoder(w).Encode(map[string]string{"error": code})

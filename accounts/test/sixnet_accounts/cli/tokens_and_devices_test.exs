@@ -37,7 +37,10 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
   end
 
   # The control API lists `nodes` in the personal network, and finds each.
-  defp control_with(nodes) do
+  # `claimed` are the nodes it answers for by themselves (`GET /nodes/N`),
+  # as `ControlStub.claimed/3` makes them, or whatever else is to be said for
+  # one: `{node_id, answer}`.
+  defp control_with(nodes, claimed \\ []) do
     ControlStub.answer_with(fn
       %{method: "GET", path: path} = call ->
         case String.split(path, "/", trim: true) do
@@ -46,6 +49,13 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
               nil -> {404, %{error: "not_found"}}
               node -> {200, node}
             end
+
+          ["nodes", id] ->
+            Enum.find_value(claimed, {404, %{error: "not_found"}}, fn
+              %{"id" => ^id} = node -> {200, node}
+              {^id, answer} -> answer
+              _another -> nil
+            end)
 
           ["networks", _org, "nodes"] ->
             {200, %{nodes: nodes}}
@@ -337,9 +347,130 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       assert Repo.reload!(token).node_id == nil
     end
 
+    # A machine that was on 6net already is the account's when its attach is
+    # accepted, and in the personal network only when the job that gives it
+    # an address there has run.
+    test "a node the account has, that its network does not list yet, is to be asked for again",
+         %{ada: ada, token: token} do
+      personal = enrolled!(ada, token)
+      node = UUIDv7.generate()
+      control_with([], [ControlStub.claimed(node, ada.id)])
+      _enrolling = ControlStub.calls()
+
+      assert {:error, :not_listed_yet} = Devices.bind(ada, Repo.reload!(token), node)
+      assert Repo.reload!(token).node_id == nil
+
+      # The network first, and the node by itself only when it is not there.
+      assert ControlStub.calls() == [
+               {"GET", "/networks/#{personal.id}/nodes/#{node}"},
+               {"GET", "/nodes/#{node}"}
+             ]
+
+      # Whatever networks the control API says it is in by then: the next ask
+      # reads the personal one again.
+      control_with([], [ControlStub.claimed(node, ada.id, %{"network_ids" => [personal.id]})])
+      assert {:error, :not_listed_yet} = Devices.bind(ada, Repo.reload!(token), node)
+
+      control_with([ControlStub.node(node, ada.id, "fd06::1")], [
+        ControlStub.claimed(node, ada.id)
+      ])
+
+      _asked = ControlStub.calls()
+      assert {:ok, :bound} = Devices.bind(ada, Repo.reload!(token), node)
+      assert Repo.reload!(token).node_id == node
+      assert ControlStub.calls() == [{"GET", "/networks/#{personal.id}/nodes/#{node}"}]
+    end
+
+    test "nothing is waited for but the account's own claim, live and in force", %{
+      ada: ada,
+      token: token
+    } do
+      personal = enrolled!(ada, token)
+      bob = account!("bob@example.com")
+
+      refusals = %{
+        "another account's" => %{"owner" => %{"kind" => "user", "id" => bob.id, "name" => "bob"}},
+        "a machine's, of the same id" => %{"owner" => %{"kind" => "machine", "id" => ada.id}},
+        "nobody's" => %{"owner" => %{"kind" => "user", "id" => nil}},
+        "one the account let go of" => %{"status" => "revoked"},
+        "one that is not live" => %{"status" => "pending"},
+        "one whose claim lapsed" => %{"claim_lapsed" => true},
+        "one whose networks are closed" => %{"control_closed" => true},
+        "one in the network already, and another account's" => %{
+          "owner" => %{"kind" => "user", "id" => bob.id},
+          "network_ids" => [personal.id]
+        }
+      }
+
+      for {which, fields} <- refusals do
+        node = UUIDv7.generate()
+        control_with([], [ControlStub.claimed(node, ada.id, fields)])
+        _before = ControlStub.calls()
+
+        assert {:error, :not_found} == Devices.bind(ada, Repo.reload!(token), node), which
+
+        # Asked exactly what a node nobody has is asked.
+        assert ControlStub.calls() == [
+                 {"GET", "/networks/#{personal.id}/nodes/#{node}"},
+                 {"GET", "/nodes/#{node}"}
+               ]
+      end
+
+      # An answer that leaves out what is gone by, as an older control API's
+      # might, is not the one that waits.
+      for field <- ~w(status owner claim_lapsed control_closed) do
+        node = UUIDv7.generate()
+        control_with([], [node |> ControlStub.claimed(ada.id) |> Map.delete(field)])
+        assert {:error, :not_found} == Devices.bind(ada, Repo.reload!(token), node), field
+      end
+
+      # Bob's own token is told to ask again for the node that ada's is refused.
+      node = UUIDv7.generate()
+      control_with([], [ControlStub.claimed(node, bob.id)])
+      {_text, bobs} = cli_login!(bob)
+      enrolled!(bob, bobs)
+      control_with([], [ControlStub.claimed(node, bob.id)])
+      assert {:error, :not_found} = Devices.bind(ada, Repo.reload!(token), node)
+      assert {:error, :not_listed_yet} = Devices.bind(bob, Repo.reload!(bobs), node)
+      assert Repo.reload!(token).node_id == nil
+    end
+
+    test "a node the control API does not answer for by itself is not a refusal", %{
+      ada: ada,
+      token: token
+    } do
+      enrolled!(ada, token)
+
+      answers = [
+        :no_answer,
+        {500, %{error: "internal"}},
+        {:text, 502, "<html>bad gateway</html>"},
+        {404, %{error: "no_such_route"}},
+        # About another node than the one asked for.
+        {200, ControlStub.claimed(UUIDv7.generate(), ada.id)},
+        {200, %{}}
+      ]
+
+      for answer <- answers do
+        node = UUIDv7.generate()
+        control_with([], [{node, answer}])
+        assert {:error, :unknown} == Devices.bind(ada, Repo.reload!(token), node), inspect(answer)
+      end
+
+      assert Repo.reload!(token).node_id == nil
+    end
+
     test "a token that never enrolled cannot bind", %{ada: ada, token: token} do
       control_with([ControlStub.node(UUIDv7.generate(), ada.id, "fd06::1")])
       assert {:error, :not_enrolled} = Devices.bind(ada, token, UUIDv7.generate())
+
+      # Nor is it told to ask again for a node the account has: nothing is
+      # asked of the control API for a token that was given no key.
+      node = UUIDv7.generate()
+      control_with([], [ControlStub.claimed(node, ada.id)])
+      _before = ControlStub.calls()
+      assert {:error, :not_enrolled} = Devices.bind(ada, token, node)
+      assert ControlStub.calls() == []
     end
 
     test "a device bound to another live token stays with it", %{ada: ada, token: token} do
