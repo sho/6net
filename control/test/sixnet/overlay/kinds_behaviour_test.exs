@@ -744,6 +744,172 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       assert shut_to_everybody(ctx, 9300)
     end
 
+    # A rule whose source is the gateway is given every port it asks for,
+    # the ports kept from everybody else among them: that is how the gateway
+    # reaches what is the gateway's alone. A kind with no row is nobody's, the
+    # gateway's neither, however the rule names the gateway.
+    for naming <- [:address, :prefix, :label] do
+      test "of a kind this release has no row for: a rule that names the gateway by its " <>
+             "#{naming} does not open the port to it",
+           ctx do
+        id = UUIDv7.generate()
+        declared = %{kind: "declared", payload: declaration(ctx, "scanner", 9300)}
+
+        call!(ctx.credential, :put, "#{ctx.base}/policy", 200, %{
+          policy:
+            Jason.encode!(%{
+              acls: [
+                %{
+                  action: "accept",
+                  src: [named(ctx, ctx.gateway, unquote(naming)), "*"],
+                  dst: ["*:*"]
+                }
+              ]
+            })
+        })
+
+        assert asked_for(ctx, 9300) == {"allowed, acl_policy", "allowed, acl_policy"}
+        assert opened(ctx, ctx.node, ctx.gateway) == [[0, 65_535]]
+
+        # Declared and then approved: shut to the gateway as to everybody,
+        # at both ends, and the port beside it as it was.
+        for event <- [declared, %{kind: "approved", payload: %{}}] do
+          assert {"scanner", _state} = a_later_release_writes(ctx, id, [event])
+
+          assert asked_for(ctx, 9300) ==
+                   {"refused, port_not_declared", "refused, port_not_declared"}
+
+          assert asked_for(ctx, 9301) == {"allowed, acl_policy", "allowed, acl_policy"}
+
+          for from <- [ctx.gateway, ctx.stranger] do
+            assert opened(ctx, ctx.node, from) == [[0, 9299], [9301, 65_535]]
+          end
+
+          assert opened(ctx, ctx.stranger) == [[0, 9299], [9301, 65_535]]
+
+          assert validated(ctx, [accept: 9300], ctx.gateway) == 422
+          assert validated(ctx, [deny: 9300], ctx.gateway) == 200
+        end
+
+        # Removed, there is no service, and the gateway is let in as it was.
+        assert a_later_release_writes(ctx, id, [%{kind: "removed", payload: %{}}]) ==
+                 {"scanner", :removed}
+
+        assert asked_for(ctx, 9300) == {"allowed, acl_policy", "allowed, acl_policy"}
+        assert opened(ctx, ctx.node, ctx.gateway) == [[0, 65_535]]
+      end
+    end
+
+    # The compiler is handed `NodeService.read_by_policy/0`. Handing it every
+    # declared row, or every row, would answer the same and cost more on every
+    # policy read, so what it loads is said here.
+    test "what a policy is compiled against: every approved service, and a declared one of a " <>
+           "kind this release has no row for",
+         ctx do
+      %{credential: credential, base: base, node: node} = ctx
+
+      put = fn port, body ->
+        call!(credential, :put, "#{base}/nodes/#{node}/services/#{port}", 200, body)
+      end
+
+      put.(9100, %{kind: "api", approve: true})
+      put.(9101, %{kind: "api"})
+      %{"id" => withdrawn} = put.(9102, %{kind: "api"})
+      call!(credential, :delete, "#{base}/services/#{withdrawn}", 200)
+
+      scanner = fn port, events ->
+        declared = %{kind: "declared", payload: declaration(ctx, "scanner", port)}
+        a_later_release_writes(ctx, UUIDv7.generate(), [declared | events])
+      end
+
+      assert scanner.(9300, []) == {"scanner", :declared}
+      assert scanner.(9301, [%{kind: "removed", payload: %{}}]) == {"scanner", :removed}
+
+      loaded =
+        Repo.all(
+          from(s in NodeService,
+            where: s.node_id == ^node,
+            where: ^NodeService.read_by_policy(),
+            select: {s.kind, s.status}
+          )
+        )
+
+      assert Enum.sort(loaded) == [{:api, :approved}, {"scanner", :declared}]
+    end
+
+    # A rollback is no event. The Worlds a later release stored for a service
+    # of its own kind stay as it wrote them, open, until something renders
+    # them again, and nothing does by itself. `Sixnet.Release.rerender/0` is
+    # the step that follows a rollback.
+    test "of a kind this release has no row for: the Worlds a later release stored are shut " <>
+           "by the render that follows a rollback",
+         ctx do
+      # What the later release left: an approved service the gateway and,
+      # under this policy, every machine reaches, and Worlds that say so.
+      %{id: id} = declared(ctx, ctx.node, %{kind: "api"})
+      open_every_port(ctx)
+
+      everything = [[0, 65_535]]
+      assert opened(ctx, ctx.node) == everything
+      assert opened(ctx, ctx.stranger) == everything
+      assert opened(ctx, ctx.node, ctx.gateway) == [[9100, 9100]]
+      assert asked_for(ctx, 9100) == {"allowed, acl_policy", "allowed, platform_default"}
+
+      # The release under it changes, and no event is written: the service is
+      # of a kind this one has no row for.
+      {1, _} = Repo.update_all(from(s in NodeService, where: s.id == ^id), set: [kind: "printer"])
+
+      # Asked, the port is shut at once.
+      assert asked_for(ctx, 9100) == {"refused, port_not_declared", "refused, grant_expired"}
+
+      # Stored, it is open still, and nothing is owed a render.
+      assert stored(ctx, ctx.node, ctx.stranger) == everything
+      assert stored(ctx, ctx.stranger, ctx.stranger) == everything
+      assert stored(ctx, ctx.node, ctx.gateway) == [[9100, 9100]]
+      owed = Sixnet.Overlay.Renders.stale_node_ids(slack_seconds: 0)
+      refute ctx.node in owed
+      refute ctx.stranger in owed
+
+      queued =
+        ExUnit.CaptureIO.capture_io(fn -> Sixnet.Release.rerender() end)
+
+      assert queued =~ ~r/queued a render of \d+ active nodes/
+
+      for %{args: args} <- all_enqueued(worker: RenderWorker),
+          do: assert(:ok = perform_job(RenderWorker, args))
+
+      around = [[0, 9099], [9101, 65_535]]
+      assert stored(ctx, ctx.node, ctx.stranger) == around
+      assert stored(ctx, ctx.stranger, ctx.stranger) == around
+      assert stored(ctx, ctx.node, ctx.gateway) == []
+    end
+
+    # The same rule over the two kinds that are the gateway's alone: the
+    # gateway is given their ports by it, declared and approved, as it was
+    # before a kind with no row was kept from it.
+    test "of vmrunner: a rule that names the gateway opens the port to it, as it did", ctx do
+      %{node: node, credential: credential, base: base} = ctx
+
+      call!(credential, :put, "#{base}/policy", 200, %{
+        policy:
+          Jason.encode!(%{
+            acls: [
+              %{action: "accept", src: [named(ctx, ctx.gateway, :address), "*"], dst: ["*:*"]}
+            ]
+          })
+      })
+
+      assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
+      [%{"id" => id}] = call!(credential, :get, "#{base}/services?kind=vmrunner", 200)["services"]
+      assert asked_for(ctx, 7470) == {"allowed, acl_policy", "allowed, acl_policy"}
+      assert opened(ctx, node, ctx.gateway) == [[0, 65_535]]
+
+      call!(credential, :put, "#{base}/services/#{id}/approval", 200)
+      assert asked_for(ctx, 7470) == {"refused, port_not_declared", "allowed, platform_default"}
+      assert opened(ctx, node, ctx.gateway) == [[0, 65_535]]
+      assert opened(ctx, node, ctx.stranger) == [[0, 7469], [7471, 65_535]]
+    end
+
     # Recorded, not endorsed. Until it is approved, a service of one of the
     # nine closes nothing: a policy that opens every port opens the runner's
     # door to the tenant's other machines, and approval is what shuts it. That
@@ -943,15 +1109,37 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
   # The ports of `ctx.node` that the World rendered for `reader` opens to
   # `ctx.stranger`.
-  defp opened(ctx, reader) do
+  defp opened(ctx, reader), do: opened(ctx, reader, ctx.stranger)
+
+  # And to `from`.
+  defp opened(ctx, reader, from) do
     assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+    stored(ctx, reader, from)
+  end
+
+  # The same, of the World as it is stored: nothing is rendered to answer.
+  defp stored(ctx, reader, from) do
     world = call!(ctx.credential, :get, "#{ctx.base}/nodes/#{reader}/world", 200)["world"]
-    [src, dst] = Enum.map([ctx.stranger, ctx.node], &"#{address(ctx, &1)}/128")
+    [src, dst] = Enum.map([from, ctx.node], &"#{address(ctx, &1)}/128")
 
     for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <- world["rendered"]["filters"],
         range <- ranges,
         do: range
   end
+
+  # A node as a policy may name it: by its address, by the prefix of the
+  # network it is in, by its label.
+  defp named(ctx, node, :address), do: address(ctx, node)
+
+  defp named(ctx, _node, :prefix) do
+    %Postgrex.INET{address: address, netmask: bits} =
+      Repo.get!(Network, ctx.network).overlay_prefix
+
+    "#{:inet.ntoa(address)}/#{bits}"
+  end
+
+  defp named(ctx, node, :label),
+    do: Repo.get_by!(NodeGrant, node_id: node, organization_id: ctx.network).dns_label
 
   defp address(ctx, node) do
     NodeGrant
@@ -963,13 +1151,14 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
   # What the tenant is answered when it asks whether a policy that opens every
   # port, and tests that the stranger is let into the port or kept out of it,
   # is a good one.
-  defp validated(ctx, [{expectation, port}]) do
-    [from, to] =
-      for node <- [ctx.stranger, ctx.node],
-          do: Repo.get_by!(NodeGrant, node_id: node, organization_id: ctx.network).dns_label
+  defp validated(ctx, expected), do: validated(ctx, expected, ctx.stranger)
+
+  # And tests of `source`, which the policy's one rule names beside `*`.
+  defp validated(ctx, [{expectation, port}], source) do
+    [from, to] = for node <- [source, ctx.node], do: named(ctx, node, :label)
 
     policy = %{
-      acls: [%{action: "accept", src: ["*"], dst: ["*:*"]}],
+      acls: [%{action: "accept", src: [from, "*"], dst: ["*:*"]}],
       tests: [%{:src => from, expectation => ["#{to}:#{port}"]}]
     }
 

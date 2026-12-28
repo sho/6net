@@ -182,6 +182,17 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp closed_to_policy?(%{status: :declared} = service), do: Kinds.reach(service) == :closed
   defp closed_to_policy?(%{status: :removed}), do: false
 
+  # Whether a rule is kept off this service's port when its source is the
+  # gateway too.
+  #
+  # A rule that names the gateway as its source is given every port it asks
+  # for: that is how the gateway reaches what is the gateway's alone, and the
+  # ports `closed_to_policy?/1` keeps from everybody else are not kept from
+  # it. A service whose kind has no row is the exception. It is reached by
+  # nobody, the gateway included, in every state but removed.
+  defp closed_to_the_gateway?(%{status: :removed}), do: false
+  defp closed_to_the_gateway?(service), do: Kinds.reach(service) == :closed
+
   defp intersect_proto(nil, nil), do: [nil]
   defp intersect_proto(nil, p) when p in @default_protos, do: [p]
   defp intersect_proto(p, nil) when p in @default_protos, do: [p]
@@ -208,11 +219,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       |> Enum.filter(&(&1.kind == :gateway and &1.status == :approved))
       |> MapSet.new(& &1.node_id)
 
-    gateway_only_ports =
-      services
-      |> Enum.filter(&closed_to_policy?/1)
-      |> Enum.group_by(& &1.node_id, & &1.port)
-      |> Map.new(fn {node_id, ports} -> {node_id, MapSet.new(ports)} end)
+    gateway_only_ports = ports_by_node(services, &closed_to_policy?/1)
+    closed_ports = ports_by_node(services, &closed_to_the_gateway?/1)
 
     endpoints =
       Enum.map(grants, fn %NodeGrant{} = grant ->
@@ -253,8 +261,17 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       groups: Map.get(policy, "groups", %{}),
       hosts: parse_hosts(Map.get(policy, "hosts", %{})),
       gateway_only_ports: gateway_only_ports,
+      closed_ports: closed_ports,
       link_ceilings: link_ceilings
     }
+  end
+
+  # The ports of the services `closed?` says yes to, by the node they are on.
+  defp ports_by_node(services, closed?) do
+    services
+    |> Enum.filter(closed?)
+    |> Enum.group_by(& &1.node_id, & &1.port)
+    |> Map.new(fn {node_id, ports} -> {node_id, MapSet.new(ports)} end)
   end
 
   # ── Rule compilation ──────────────────────────────────────────────────────
@@ -331,18 +348,21 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   # For link-guest destinations, intersect with the provider's export ceiling.
-  # For local destinations, strip gateway-only ports for non-gateway sources.
+  # For local destinations, strip gateway-only ports for non-gateway sources,
+  # and from the gateway the ports of services nobody reaches.
   defp effective_caps(_src, %{link_id: link_id, node_id: dst_node_id}, caps, ctx)
        when not is_nil(link_id) do
     ceiling = Map.get(ctx.link_ceilings, {link_id, dst_node_id}, [])
     Enum.flat_map(caps, &intersect_cap(&1, ceiling))
   end
 
-  defp effective_caps(%{gateway?: true}, _dst, caps, _ctx), do: caps
+  defp effective_caps(%{gateway?: true}, %{node_id: dst_node_id}, caps, ctx),
+    do: without_ports(caps, Map.get(ctx.closed_ports, dst_node_id, MapSet.new()))
 
-  defp effective_caps(_src, %{node_id: dst_node_id}, caps, ctx) do
-    forbidden = Map.get(ctx.gateway_only_ports, dst_node_id, MapSet.new())
+  defp effective_caps(_src, %{node_id: dst_node_id}, caps, ctx),
+    do: without_ports(caps, Map.get(ctx.gateway_only_ports, dst_node_id, MapSet.new()))
 
+  defp without_ports(caps, forbidden) do
     if MapSet.size(forbidden) == 0 do
       caps
     else

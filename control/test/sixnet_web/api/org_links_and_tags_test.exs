@@ -357,17 +357,30 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
 
     call!(cred, :post, "/networks/#{acme}/links/accept", 200, %{token: token})
 
+    # The consumer's rule names its own gateway as a source too: a rule from
+    # the gateway is given every port it asks for inside its own network, and
+    # across a link it is under the provider's ceiling like any other source.
+    %NodeService{node_id: gateway} = Sixnet.Overlay.Grants.gateway_service(acme)
+
     call!(cred, :put, "/networks/#{acme}/policy", 200, %{
       policy: ~s({ "grants": [ {
-        "src": ["ada@acme.test"],
+        "src": ["ada@acme.test", "#{address(gateway, acme)}"],
         "dst": ["link:#{ctx.partner_slug}/*"],
         "ip": ["tcp:9300", "tcp:9301"]
       } ] })
     })
 
-    asked = fn port ->
-      path = "/networks/#{acme}/check?from=#{ada_laptop}&to=#{db}&port=#{port}&proto=tcp"
+    asked_from = fn from, port ->
+      path = "/networks/#{acme}/check?from=#{from}&to=#{db}&port=#{port}&proto=tcp"
       call!(cred, :get, path, 200)["allowed"]
+    end
+
+    asked = fn port ->
+      # The gateway is answered what the member's machine is, on every port
+      # and in every state below.
+      answer = asked_from.(ada_laptop, port)
+      assert asked_from.(gateway, port) == answer
+      answer
     end
 
     # What the provider's node is told to let in from the consumer's.

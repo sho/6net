@@ -92,7 +92,8 @@ defmodule Sixnet.Overlay.NodeService do
 
   Every approved one, as before. And a declared one whose kind this release has
   no row for: `Sixnet.Overlay.Policy.Compiler` keeps every rule off its port,
-  which it can only do for a row it was handed. A declared service of one of
+  a rule whose source is the gateway among them, which it can only do for a
+  row it was handed. A declared service of one of
   the nine closes nothing, so it is left out as it always was.
   """
   @spec read_by_policy() :: Ecto.Query.dynamic_expr()
