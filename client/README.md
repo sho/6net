@@ -1050,7 +1050,25 @@ On a device that is already joined, both commands add it and join nothing.
 The device keeps its key, its credential and its addresses, and presents the
 new enrollment to 6net itself, over the overlay, with its own credential. An
 enrollment for a different 6net installation, or one past its expiry, is
-refused without being used.
+refused without being used. Which installation an enrollment is for is told
+by the head it names and the gateway certificates it names: the head must be
+the device's, and the certificates ones the device holds.
+
+`--origin` is not part of that. It is for a machine that is not on 6net yet,
+where it is the address that machine will ask to withdraw it. A device that
+is already joined keeps the origin it has, and the one given here is checked
+to be an origin and is not used. Give the one that came with the enrollment:
+an organization gives its own, a device that joined with `6net login` holds
+the accounts service's, and the two differ on one 6net. When they do the
+command says so before it asks anything, and goes on:
+
+```
+This machine keeps the origin it has (https://login.example). The one given (https://control.example) is not used.
+```
+
+A device that joined with `6net login` and has not been given a config yet
+holds no origin. There the line is `This machine takes its origin from 6net.
+The one given (https://control.example) is not used.`
 
 - **It asks first, and says what for.** `6net login` names the device, the
   account it would be added to and each of the account's organizations.
@@ -1123,7 +1141,14 @@ refused without being used.
   that was just approved is ended. A state directory named by a symbolic link is
   refused the same way: whose the link is says nothing about whose the
   directory is, so the owner is read from the directory once it is open and
-  nothing is written through a link.
+  nothing is written through a link. The other way round, an account that
+  may not read the identity in the directory, as when the service keeps it
+  as root and the command is run without `sudo`, is told so first by both
+  commands: the state directory holds an identity this account may not read,
+  and to run the command as the account that owns it or to name a state
+  directory of its own. An identity that is there and does not parse is
+  said the same way, with what is wrong with it. Neither is taken for a
+  machine that has none.
 - **Leaving one.** An organization removes the device from itself, and
   `6net logout` removes it from the account. The other keeps it, with its
   address and its traffic. When the last one lets go the device is revoked.
@@ -1158,9 +1183,11 @@ both yet, and that claim waits for it to.
 ### The origin must match
 
 A device holds one origin for as long as it has its identity. It is the one
-given to `6net join --origin` (`SIXNET_ORIGIN` in the container). A device
-that joined with `6net login` is given none, and holds the one in the first
-config it receives. `6net leave` sends the device's credential there, so
+given to `6net join --origin` (`SIXNET_ORIGIN` in the container) when the
+device first joined: one given to a later `6net join` that [adds the device to
+another organization](#one-device-more-than-one-organization) is not kept. A
+device that joined with `6net login` is given none, and holds the one in the
+first config it receives. `6net leave` sends the device's credential there, so
 nothing a device is told later may change it. For a device that joined with
 `6net login` that origin is the accounts service, which passes the request on
 to the control plane and keeps nothing of it (`accounts/README.md`, "A device

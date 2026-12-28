@@ -512,7 +512,7 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 			t.Fatalf("attached %d time(s)", spy.count())
 		}
 		opts := spy.calls[0]
-		if opts.Via != state.ViaEnrollment || opts.NodeID != joinedNode || opts.Enrollment.EnrollmentID != "enr-300" || opts.Enrollment.Origin != "https://control.example" {
+		if opts.Via != state.ViaEnrollment || opts.NodeID != joinedNode || opts.Enrollment.EnrollmentID != "enr-300" || opts.Enrollment.Origin != "" {
 			t.Fatalf("attach was asked for the wrong thing: via %q node %q enrolment %s", opts.Via, opts.NodeID, opts.Enrollment)
 		}
 		untouched(t, store, was)

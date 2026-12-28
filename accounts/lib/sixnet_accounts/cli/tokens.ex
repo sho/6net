@@ -9,17 +9,37 @@ defmodule SixnetAccounts.Cli.Tokens do
 
     * ten minutes after its issue, if it was never used;
     * an hour after its issue, if it is bound to no device;
-    * after 90 days unused.
+    * after 90 days unused, unless it is bound to a device its account has
+      whose sign-in has not been lapsed for 90 days.
 
   Its account must be `active` as well. Each of these is read at every use
   (`live/0`), so nothing has to run for a token to end.
 
-  ## A device whose sign-in has lapsed
+  ## A token bound to a device lasts as long as the device's sign-in
 
-  A token bound to a device is refused while that device's sign-in has lapsed
-  (`SixnetAccounts.Cli.DeviceExpiry`), though it has not ended: `authenticate/1`
-  answers `{:lapsed, token, account}`. Signing in again on the device renews
+  A token bound to a device of its account's does not end by going unused.
+  What ends its use is the device's sign-in
+  (`SixnetAccounts.Cli.DeviceExpiry`): while that has lapsed the token is
+  refused, though it has not ended, and `authenticate/1` answers
+  `{:lapsed, token, account}`. So a device left running has one deadline, and
+  its account commands work until then. Signing in again on the device renews
   the sign-in and issues a new token, which ends this one.
+
+  The device is one the account has while there is a row for it that is the
+  account's and not removed. A token bound to a node there is no such row
+  for has no sign-in to go by: the device was removed where this service did
+  not end its tokens, has become another account's, or has not been seen yet.
+  Such a token still ends after 90 days unused.
+
+  A lapsed device's token does not last for ever either. For 90 days after
+  the lapse it is still a token, good for logging the device out and nothing
+  else. After that it ends as any unused token does: a refused call is not a
+  use, so it has by then gone unused for longer than 90 days.
+
+  Ending by going unused is only read, never written. So before a node is
+  written as claimed again, the tokens bound to it that have ended are
+  revoked (`revoke_ended/1`): a token that ended while its device was removed
+  must not work again because the device is back.
 
   ## Join material outlives its token
 
@@ -62,11 +82,43 @@ defmodule SixnetAccounts.Cli.Tokens do
   @doc "What every token starts with."
   def prefix, do: @prefix
 
+  @doc """
+  Revokes the tokens bound to these nodes that have ended by themselves. Call
+  it in the transaction that writes the nodes as claimed, before it does:
+  whether a token has ended is read from its device's row as it is now.
+  """
+  @spec revoke_ended([Ecto.UUID.t()]) :: :ok
+  def revoke_ended(node_ids) do
+    working = from(t in live(), where: t.node_id in ^node_ids, select: t.id)
+
+    Repo.update_all(
+      from(t in CliToken,
+        where: t.node_id in ^node_ids and is_nil(t.revoked_at),
+        where: t.id not in subquery(working)
+      ),
+      set: [revoked_at: DateTime.utc_now()]
+    )
+
+    :ok
+  end
+
   @doc "Tokens that work now."
   def live do
     now = DateTime.utc_now()
+    idle = DateTime.add(now, -@idle_days, :day)
+
+    # The device a token is bound to, while its account has it and its
+    # sign-in has not been lapsed for as long as an unused token is given:
+    # what such a token lasts by, in place of how long it has gone unused.
+    device =
+      from(d in Device,
+        where: d.node_id == parent_as(:token).node_id,
+        where: d.account_id == parent_as(:token).account_id and is_nil(d.removed_at),
+        where: d.sign_in_expires_at > ^idle
+      )
 
     from(t in CliToken,
+      as: :token,
       join: a in Account,
       on: a.id == t.account_id,
       as: :account,
@@ -76,7 +128,7 @@ defmodule SixnetAccounts.Cli.Tokens do
           t.inserted_at > ^DateTime.add(now, -@unused_minutes, :minute),
       where:
         not is_nil(t.node_id) or t.inserted_at > ^DateTime.add(now, -@unbound_minutes, :minute),
-      where: coalesce(t.last_used_at, t.inserted_at) > ^DateTime.add(now, -@idle_days, :day)
+      where: coalesce(t.last_used_at, t.inserted_at) > ^idle or exists(device)
     )
   end
 
@@ -93,9 +145,14 @@ defmodule SixnetAccounts.Cli.Tokens do
   (`SixnetAccounts.Cli.DeviceAuth`). `{:error, :taken}` when a token of an
   account that is not among them is bound to the device by now: nothing was
   written that the caller is to keep, and the login can be picked up again.
+
+  Answers the token and the device it is bound to, which is the one whose
+  sign-in was renewed. That is nil where the login named no device, or one
+  that is not the account's by now: removed, or another account's.
   """
   @spec issue(Account.t(), DeviceAuthorization.t(), [Ecto.UUID.t()]) ::
-          {:ok, %{access_token: String.t(), token_type: String.t()}} | {:error, :taken}
+          {:ok, %{access_token: String.t(), token_type: String.t()}, Ecto.UUID.t() | nil}
+          | {:error, :taken}
   def issue(%Account{} = account, %DeviceAuthorization{} = authorization, others) do
     true = Repo.in_transaction?()
     {text, hash} = SecretToken.new()
@@ -111,7 +168,7 @@ defmodule SixnetAccounts.Cli.Tokens do
         inserted_at: now
       })
 
-      {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+      {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}, node_id}
     end
   end
 

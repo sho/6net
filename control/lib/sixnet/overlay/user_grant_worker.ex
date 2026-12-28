@@ -4,19 +4,41 @@ defmodule Sixnet.Overlay.UserGrantWorker do
   request path that noticed them.
 
   Unique per person across `:available`, `:scheduled` and `:retryable` — the
-  incomplete states MINUS `:executing`, for `Sixnet.Overlay.RenderWorker`'s
-  reason: a run already executing has read the memberships, and a membership
-  that commits while it runs would otherwise be coalesced into a job that
-  never saw it. So a GenDesk that connects, fetches its organizations and
-  reconnects still enqueues one run rather than three, and a membership
-  written mid-run queues a second. The two may be picked up together;
-  `UserGrants.reconcile/1` serialises them under the person's advisory lock,
-  so the later one reads what the earlier wrote and changes nothing.
+  incomplete states MINUS `:executing`: a run already executing may have read
+  the memberships, so a membership written while it runs queues a second. So
+  a GenDesk that connects, fetches its organizations and reconnects still
+  enqueues one run rather than three.
+
+  A write that finds a run waiting queues none of its own, and the waiting
+  run may be started before that write commits. What makes that safe is the
+  person's advisory lock, and not the unique key. A membership write and a
+  registration take the lock before they queue the run and hold it until
+  they commit (`Sixnet.Overlay.UserGrants.lock/1`), and
+  `UserGrants.reconcile/1` takes it before it reads a membership. So a run
+  started early waits for the write and reads what it wrote. Two runs picked
+  up together are serialised by the same lock, so the later one reads what
+  the earlier wrote and changes nothing.
+
+  ## How long a failed run is retried
+
+  A run that answers `{:error, reason}`, or raises, is tried ten times in
+  all. Oban waits `15 + 2^attempt` seconds after each failed attempt and up
+  to a tenth more: 17 seconds after the first, about nine minutes after the
+  ninth. The nine waits add up to between 19 and 22 minutes, which rides out
+  a deploy, a database restart, or a writer that holds a lock for a while.
+  Three attempts spanned about 36 seconds, and did not.
+
+  After the tenth the job is discarded, and nothing queues another until the
+  person's memberships or devices next change.
+
+  The grants are one transaction (`Sixnet.Overlay.UserGrants.reconcile/1`),
+  so one organization that refuses fails the whole run: the person's grants
+  in every other organization stay as they were for as long as it refuses.
   """
 
   use Oban.Worker,
     queue: :overlay,
-    max_attempts: 3,
+    max_attempts: 10,
     unique: [
       period: :infinity,
       fields: [:worker, :args],
