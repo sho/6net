@@ -696,7 +696,14 @@ The one given (https://control.example) is not used.`
   that was just approved is ended. A state directory named by a symbolic link is
   refused the same way: whose the link is says nothing about whose the
   directory is, so the owner is read from the directory once it is open and
-  nothing is written through a link.
+  nothing is written through a link. The other way round, an account that
+  may not read the identity in the directory, as when the service keeps it
+  as root and the command is run without `sudo`, is told so first by both
+  commands: the state directory holds an identity this account may not read,
+  and to run the command as the account that owns it or to name a state
+  directory of its own. An identity that is there and does not parse is
+  said the same way, with what is wrong with it. Neither is taken for a
+  machine that has none.
 - **Leaving one.** An organization removes the device from itself, and
   `6net logout` removes it from the account. The other keeps it, with its
   address and its traffic. When the last one lets go the device is revoked.
