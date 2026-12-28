@@ -1175,6 +1175,29 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       end
     end
 
+    # A place names its tenant's sign-in address once a second tenant has the
+    # device, and no longer when the enrolling tenant has it alone again. The
+    # enrolling tenant reads it at each of its places throughout: no key a
+    # stored document had is taken away, and none follows the other tenant.
+    test "names each tenant's own sign-in address at its places, in every revision", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+
+      origins = fn tenant ->
+        for {200, %{"config" => %{"rendered" => config}}} <- readable(tenant, laptop) do
+          {config["origin"], Enum.map(config["grants"], & &1["origin"])}
+        end
+      end
+
+      assert [_ | _] = read = origins.(one)
+      assert Enum.uniq(read) == [{one.origin, [one.origin, one.origin]}]
+      assert Enum.uniq(origins.(two)) == [{nil, [two.origin, two.origin]}]
+
+      call!(two.credential, :delete, "/nodes/#{laptop.id}", 200, %{reason: "left"})
+      run_jobs()
+      refute Enum.any?(config(laptop, hd(one.networks))["grants"], &Map.has_key?(&1, "origin"))
+      assert Enum.uniq(origins.(one)) == [{one.origin, [one.origin, one.origin]}]
+    end
+
     test "is numbered for each tenant by its own changes, the other's between them or not", ctx do
       %{one: one, two: two, laptop: laptop} = ctx
 

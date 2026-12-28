@@ -39,8 +39,10 @@ defmodule Sixnet.Overlay.TenantView do
       place in it. See "A revision the tenant has no place in".
     * **Each place's `origin`** is written once a second tenant has the node
       and no longer when it is the enrolling tenant's alone again. The
-      enrolling tenant is shown its places without it: the document's own
-      `origin` says the same.
+      enrolling tenant is shown each of its places with the document's own
+      `origin`, in every revision. That is the address a stored place of its
+      names, the tenant's own, so no key a stored document had is taken away
+      and none comes or goes with the other tenant.
 
   The stored revisions of the device are read to count them, which is why
   this is not how a device one tenant has is read.
@@ -235,6 +237,12 @@ defmodule Sixnet.Overlay.TenantView do
 
   defp pick(revisions, :current), do: List.last(revisions)
   defp pick(revisions, number), do: Enum.at(revisions, number - 1)
+
+  # The enrolling tenant's places each name the sign-in address the document
+  # names, which is that tenant's own and what a stored place of its names:
+  # in every revision, whether or not one was written into it.
+  defp places(%{"grants" => grants, "origin" => origin} = document, true) when is_list(grants),
+    do: %{document | "grants" => Enum.map(grants, &Map.put(&1, "origin", origin))}
 
   defp places(%{"grants" => grants} = document, true) when is_list(grants),
     do: %{document | "grants" => Enum.map(grants, &Map.delete(&1, "origin"))}
