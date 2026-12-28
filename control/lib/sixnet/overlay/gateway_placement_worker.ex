@@ -16,9 +16,20 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
   `Sixnet.Overlay.Platform.place_gateway/3` with the node that is the
   installation's gateway (`Sixnet.Overlay.Platform.gateway_node/0`), which is
   what an enrolment there does. A steady pass is that one question and the two
-  reads that find the gateway, and writes nothing. The actor is the system
-  principal with source `:gateway_placement`, so the facts say what placed
-  them.
+  reads that find the gateway, and writes nothing. A pass with any network to
+  see to asks one more, for all of them: in which the gateway's listener was
+  removed, so that none of those is asked for a placement it would be refused.
+  The actor is the system principal with source `:gateway_placement`, so the
+  facts say what placed them.
+
+  ## One pass at a time
+
+  A pass with many networks to place is long: about 120 queries a network,
+  and five renders queued for each. A job is unique for its minute among the
+  jobs waiting and running, so a pass that is still running when the next
+  minute comes has no second one started beside it. Each would take one of
+  the queue's five slots and a connection, and place nothing the first does
+  not.
 
   ## What it finishes
 
@@ -35,7 +46,10 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
 
     * **A listener removed on the node that is still the gateway.** A removal
       is somebody's act and a job does not undo it. The network is reported
-      here, and its `health` says `gateway.status: "removed"`.
+      here, and its `health` says `gateway.status: "removed"`. Every such
+      network is one error line when first found, so an operator who removes
+      the listener in 1,500 networks has 1,500 lines from the next pass, and
+      one question a pass after that.
     * **A network whose gateway is another node's.** Replacing it is a swap an
       operator makes.
     * **An installation with no gateway**, which includes the time in a move
@@ -53,14 +67,24 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
 
   ## One network does not hold the others
 
-  A placement that is refused, or that raises, is that network's alone: the
-  pass goes on to the next. A cause is logged at error when first found and at
-  info when gone, held in this node's `:persistent_term` as
-  `Sixnet.Overlay.RunnerDoorWorker` holds its own, so a restart, or another
-  node taking the pass, may log a standing cause again.
+  A placement that is refused, or that raises, exits or throws, is that
+  network's alone: the pass goes on to the next. Networks are taken in the
+  order of their ids, so one that ended the pass would end it at the same
+  network every minute, and no network after it would be placed.
+
+  A cause is logged at error when first found and at info when gone, held in
+  this node's `:persistent_term` as `Sixnet.Overlay.RunnerDoorWorker` holds
+  its own, so a restart, or another node taking the pass, may log a standing
+  cause again. A pass that finds the installation with no gateway cannot ask
+  whether a cause still stands, and says nothing of any.
   """
 
-  use Oban.Worker, queue: :overlay, max_attempts: 1
+  # One attempt: the next minute's pass is the retry. A failed pass that was
+  # tried again would run beside the pass of the minute after.
+  use Oban.Worker,
+    queue: :overlay,
+    max_attempts: 1,
+    unique: [period: 60, states: [:available, :scheduled, :executing]]
 
   alias Sixnet.Actor
   alias Sixnet.Overlay.Grants
@@ -73,28 +97,61 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
   @impl Oban.Worker
   def perform(%Oban.Job{}) do
     case Platform.gateway_node() do
-      %Node{} = gateway ->
-        report(Enum.flat_map(Grants.networks_without_gateway(), &unplaced(gateway, &1)))
-
-      nil ->
-        report([])
+      %Node{} = gateway -> pass(gateway, Grants.networks_without_gateway(), &place_gateway/2)
+      nil -> :ok
     end
   end
 
-  defp unplaced(%Node{id: gateway_id} = gateway, %Network{id: network_id} = network) do
-    case place(gateway, network) do
-      {:ok, _placement} -> []
-      {:error, :gateway_removed} -> [{:removed, network_id, gateway_id}]
-      {:error, reason} -> refused(network_id, gateway_id, reason)
+  @doc false
+  # One pass over these networks, each placed by `place`. Public, undocumented,
+  # so that a test can hand it a placement that exits or throws, which nothing
+  # in the database can be made to do.
+  @spec pass(Node.t(), [Network.t()], (Node.t(), Network.t() -> term())) :: :ok
+  def pass(%Node{} = gateway, networks, place), do: report(unplaced(gateway, networks, place))
+
+  defp unplaced(_gateway, [], _place), do: []
+
+  defp unplaced(%Node{} = gateway, networks, place) do
+    removed = Platform.gateway_removed_in(gateway)
+    Enum.flat_map(networks, &unplaced(gateway, &1, removed, place))
+  end
+
+  defp unplaced(
+         %Node{id: gateway_id} = gateway,
+         %Network{id: network_id} = network,
+         removed,
+         place
+       ) do
+    if MapSet.member?(removed, network_id) do
+      [{:removed, network_id, gateway_id}]
+    else
+      case one(gateway, network, place) do
+        {:ok, _placement} -> []
+        {:error, :gateway_removed} -> [{:removed, network_id, gateway_id}]
+        {:error, reason} -> refused(network_id, gateway_id, reason)
+      end
     end
   end
 
-  defp place(gateway, network) do
-    actor = Actor.system(:gateway_placement, network_id: Network.platform_id())
-    Platform.place_gateway(actor, gateway, network)
+  # One network's placement, which ends in an answer whatever it does.
+  defp one(gateway, network, place) do
+    place.(gateway, network)
   rescue
     error -> {:error, {:raised, error.__struct__}}
+  catch
+    kind, value -> {:error, {kind, named(value)}}
   end
+
+  defp place_gateway(gateway, network) do
+    actor = Actor.system(:gateway_placement, network_id: Network.platform_id())
+    Platform.place_gateway(actor, gateway, network)
+  end
+
+  # What an exit or a throw carried, as far as it has a name: a cause is
+  # compared with the last pass's, and the rest of it may differ each time.
+  defp named({name, _detail}) when is_atom(name), do: name
+  defp named(name) when is_atom(name), do: name
+  defp named(_unnamed), do: :unnamed
 
   defp refused(network_id, gateway_id, reason) do
     if Grants.gateway_service(network_id),

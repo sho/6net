@@ -25,11 +25,13 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
   alias Sixnet.Overlay.GatewayPlacementWorker
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
@@ -257,6 +259,52 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
       assert facts(network) == before
       assert listener(network).status == :declared
     end
+
+    # A pass with no gateway cannot ask whether a cause still stands. It says
+    # nothing of one, and the pass that next has a gateway says what is so.
+    test "says nothing of a cause that stands while the installation has no gateway",
+         %{credential: credential, gateway: old} do
+      network = served!(credential)
+      :ok = remove!(network)
+      assert pass() =~ "[error] Network #{network} has no gateway"
+
+      :ok = remove!(Network.platform_id())
+      assert is_nil(Platform.gateway_node())
+      assert pass() == ""
+
+      assert :persistent_term.get({GatewayPlacementWorker, :causes}) == [
+               {:removed, network, old.id}
+             ]
+
+      # Another node is the gateway, and is placed where the old one's
+      # listener was removed: the cause is over, and is said to be once.
+      {platform, new} = second_gateway!()
+      {:ok, _placed} = Overlay.place_gateway(platform, new, Overlay.platform_organization())
+      run_jobs()
+
+      assert pass() =~ "[info] No longer so: Network #{network} has no gateway"
+      assert listener(network).node_id == new.id
+      assert pass() == ""
+    end
+
+    test "is one job for its minute among those waiting and running, and is tried once" do
+      insert = fn -> Oban.insert(GatewayPlacementWorker.new(%{})) end
+
+      state! = fn id, state ->
+        Repo.update_all(from(job in Oban.Job, where: job.id == ^id), set: [state: state])
+      end
+
+      assert {:ok, %Oban.Job{conflict?: false, id: id, max_attempts: 1}} = insert.()
+      assert {:ok, %Oban.Job{conflict?: true, id: ^id}} = insert.()
+
+      # A pass that is still running when the next minute comes.
+      state!.(id, "executing")
+      assert {:ok, %Oban.Job{conflict?: true, id: ^id}} = insert.()
+
+      state!.(id, "completed")
+      assert {:ok, %Oban.Job{conflict?: false, id: next}} = insert.()
+      assert next != id
+    end
   end
 
   describe "a listener removed on the node that is still the gateway" do
@@ -310,6 +358,81 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
       assert log =~ ":gateway_removed"
     end
 
+    # The pass asks in which networks the listener was removed once for all
+    # of them, and asks for no placement there.
+    test "costs a pass one question more, whatever the number of such networks",
+         %{credential: credential} do
+      # The error line of each is the pass's own, and is not this test's.
+      count = fn ->
+        capture_log(fn ->
+          asked = queries(fn -> assert :ok = perform_job(GatewayPlacementWorker, %{}) end)
+          send(self(), {:asked, length(asked)})
+        end)
+
+        assert_received {:asked, asked}
+        asked
+      end
+
+      :ok = remove!(served!(credential))
+      one = count.()
+
+      for _ <- 1..4, do: :ok = remove!(served!(credential))
+      assert length(Grants.networks_without_gateway()) == 5
+      assert {one, count.()} == {4, 4}
+    end
+
+    # That one question is the one a placement asks of a single network, so
+    # the pass reports a removal exactly where a placement would be refused
+    # for it.
+    test "is named by the pass exactly where a placement is refused for it",
+         %{credential: credential, gateway: gateway} do
+      agree = fn network ->
+        named? = MapSet.member?(Platform.gateway_removed_in(gateway), network)
+        answer = Platform.place_gateway(actor(Network.platform_id()), gateway, %{id: network})
+        assert named? == (answer == {:error, :gateway_removed})
+        named?
+      end
+
+      network = served!(credential)
+      refute agree.(network)
+      :ok = declared!(network)
+      refute agree.(network)
+      :ok = remove!(network)
+      assert agree.(network)
+
+      # A removed listener of another kind on the gateway's node is not a
+      # removed gateway: the network is one the gateway is to be placed in.
+      other = served!(credential)
+
+      Repo.update_all(from(s in NodeService, where: s.id == ^listener(other).id),
+        set: [kind: :vmrunner, port: 7470, status: :removed]
+      )
+
+      assert status(credential, other) == "none"
+      refute agree.(other)
+      assert listener(other).status == :approved
+
+      # Another node's listener standing there is refused for that.
+      {platform, new} = second_gateway!()
+      {:ok, _grant} = Grants.grant(actor(network), new, Repo.get!(Network, network))
+
+      {:ok, %NodeService{status: :declared}} =
+        Services.declare(platform, new, %{
+          organization_id: network,
+          kind: :gateway,
+          port: 443,
+          destination: nil
+        })
+
+      refute agree.(network)
+
+      # And a place that ended, for that: see the next test.
+      ended = served!(credential)
+      :ok = remove!(ended)
+      {:ok, _ended} = Grants.deactivate(actor(ended), place_of(gateway, ended), "moved")
+      refute agree.(ended)
+    end
+
     # A place that ended is never given again, so the network cannot have this
     # node. That is reported, pass after pass as one cause, and nothing is
     # written.
@@ -328,6 +451,104 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
       assert pass() == ""
       assert facts(network) == before
       assert place_of(gateway, network).status != :active
+    end
+  end
+
+  # Every refusal a placement has, through the operator's door, in a network
+  # with a device in it and no gateway. Each leaves the network's facts as
+  # they were and the node asked for with no place there.
+  describe "a placement that is refused" do
+    setup %{credential: credential} do
+      network = network!(credential)
+      machine_node!(credential, network)
+      run_jobs()
+      %{network: network, platform: platform_scope(overlay_scope_fixture())}
+    end
+
+    defp refused(ctx, %Node{} = node, refusal) do
+      before = facts(ctx.network)
+
+      places =
+        Repo.aggregate(from(g in NodeGrant, where: g.organization_id == ^ctx.network), :count)
+
+      answer = Overlay.place_gateway(ctx.platform, node, Repo.get!(Network, ctx.network))
+
+      case refusal do
+        :changeset -> assert {:error, %Ecto.Changeset{}} = answer
+        refusal -> assert answer == {:error, refusal}
+      end
+
+      assert facts(ctx.network) == before
+
+      assert Repo.aggregate(
+               from(g in NodeGrant, where: g.organization_id == ^ctx.network),
+               :count
+             ) ==
+               places
+
+      assert is_nil(listener(ctx.network))
+    end
+
+    # An operator's wrong node id. Before the test of whose machine it is was
+    # asked first, the node was given an address here and refused only then.
+    test "for a tenant's own server, or a person's device, gives it no address",
+         %{credential: credential} = ctx do
+      home = served!(credential)
+      server = Repo.get!(Node, machine_node!(credential, home))
+      refused(ctx, server, :gateway_not_platform_owned)
+      assert is_nil(place_of(server, ctx.network))
+
+      person = member!(credential, home)
+      path = "/networks/#{home}/members/#{person}/enrollments"
+      %{"enrollment" => material} = call!(credential, :post, path, 201, %{label: "laptop"})
+      laptop = Repo.get!(Node, register!(material).id)
+      refused(ctx, laptop, :kind_not_allowed_for_owner)
+      assert is_nil(place_of(laptop, ctx.network))
+
+      # The pass then places the gateway, and neither node is beside it.
+      assert pass() == ""
+      assert listener(ctx.network).status == :approved
+      assert is_nil(place_of(server, ctx.network))
+      assert is_nil(place_of(laptop, ctx.network))
+    end
+
+    test "for a node of the platform's that was revoked", ctx do
+      {_platform, new} = second_gateway!()
+      {:ok, revoked} = Nodes.revoke(actor(Network.platform_id()), new, "gone")
+      refused(ctx, revoked, :node_not_active)
+    end
+
+    test "for another node while one's listener stands, and for a node whose listener was " <>
+           "removed, and for one whose place ended",
+         %{gateway: gateway} = ctx do
+      {_platform, new} = second_gateway!()
+
+      {:ok, _placed} =
+        Overlay.place_gateway(ctx.platform, gateway, Repo.get!(Network, ctx.network))
+
+      run_jobs()
+
+      still = fn refusal ->
+        before = facts(ctx.network)
+
+        answer =
+          Overlay.place_gateway(ctx.platform, refusal.node, Repo.get!(Network, ctx.network))
+
+        assert facts(ctx.network) == before
+        answer
+      end
+
+      assert still.(%{node: new}) == {:error, :gateway_already_placed}
+      assert is_nil(place_of(new, ctx.network))
+
+      :ok = remove!(ctx.network)
+      assert still.(%{node: gateway}) == {:error, :gateway_removed}
+
+      {:ok, _ended} =
+        Grants.deactivate(actor(ctx.network), place_of(gateway, ctx.network), "moved")
+
+      run_jobs()
+      assert {:error, %Ecto.Changeset{}} = still.(%{node: gateway})
     end
   end
 
@@ -462,6 +683,49 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
     end
   end
 
+  describe "one network whose placement" do
+    # Nothing in the database makes a placement exit or throw, so the pass is
+    # handed one that does, for the first network, and the real one for the
+    # second.
+    for {how, cause} <- [exits: "{:exit, :timeout}", throws: "{:throw, :unnamed}"] do
+      test "#{how} does not hold the next", %{credential: credential, gateway: gateway} do
+        first = network!(credential)
+        second = network!(credential)
+        for network <- [first, second], do: machine_node!(credential, network)
+        networks = Grants.networks_without_gateway()
+        assert [%Network{id: ^first}, %Network{id: ^second}] = networks
+
+        place = fn
+          _gateway, %Network{id: ^first} ->
+            case unquote(how) do
+              :exits -> exit({:timeout, {GenServer, :call, [self(), :checkout, 5_000]}})
+              :throws -> throw({"a ball", make_ref()})
+            end
+
+          gateway, network ->
+            Platform.place_gateway(actor(Network.platform_id()), gateway, network)
+        end
+
+        run = fn ->
+          capture_log(fn ->
+            assert :ok = GatewayPlacementWorker.pass(gateway, networks, place)
+          end)
+        end
+
+        log = run.()
+
+        assert log =~
+                 "[error] Network #{first} has no gateway: node #{gateway.id} could not be " <>
+                   "placed there, " <> unquote(cause)
+
+        assert listener(second).status == :approved
+
+        # The same cause at the next pass is not said again.
+        assert run.() == ""
+      end
+    end
+  end
+
   describe "`health` says of the network's gateway" do
     # A render of a node in the network is the judge: `approved` where it is
     # rendered, and no other word; any other word where it waits.
@@ -492,6 +756,9 @@ defmodule SixnetWeb.Api.GatewayPlacementTest do
       Repo.update_all(claim, set: [ended_at: DateTime.utc_now()])
       assert listener(network).status == :approved
       refute agree.()
+      # A listener that stands and does not serve is `declared`, whatever its
+      # row says: the word is for a reader, who is told that it is not served.
+      assert status(credential, network) == "declared"
       Repo.update_all(claim, set: [ended_at: nil])
       assert agree.()
 

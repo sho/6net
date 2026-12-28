@@ -29,8 +29,10 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Services
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
 
@@ -131,9 +133,12 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
   defp unboxed(fun), do: Sandbox.unboxed_run(Repo, fun)
 
   # The network's listeners alone. What finds the installation's gateway reads
-  # them joined to their claims.
-  defp looks_for_a_listener?(query),
-    do: query =~ ~s(FROM "node_services") and not (query =~ "JOIN")
+  # them joined to their claims, and a pass asks where the gateway's listener
+  # was removed with a subquery, before it takes any lock.
+  defp looks_for_a_listener?(query) do
+    query =~ ~s(FROM "node_services") and not (query =~ "JOIN") and
+      not (query =~ ~r/exists/i)
+  end
 
   defp unique, do: System.unique_integer([:positive])
 
@@ -306,6 +311,166 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
 
       assert Enum.any?(1..50, fn _ -> gone?.() or (Process.sleep(100) && false) end)
       assert {:ok, %{service: %{status: :approved}}} = promptly(gateway, network)
+    end
+  end
+
+  # The placement locks held on the network in this database, by any session,
+  # as `pg_locks` has them: the class, and `2` for the two-number form of an
+  # advisory lock, which is the only form this class is.
+  defp held(network) do
+    unboxed(fn ->
+      Repo.query!(
+        """
+        SELECT classid::int4, objsubid::int4 FROM pg_locks
+        WHERE locktype = 'advisory' AND objid = hashtext($1::text)::oid AND granted
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        """,
+        [network.id]
+      ).rows
+    end)
+  end
+
+  describe "the placement lock's key" do
+    # Every other advisory lock here is the one-number form. Were this one
+    # too, it would be in their key space, and could meet one of theirs.
+    test "is the two-number form, in a class of its own",
+         %{gateway: gateway, network: network} do
+      assert held(network) == []
+      {first, pid} = stopped(fn -> Platform.place_gateway(actor(), gateway, network) end)
+      assert held(network) == [[6_443, 2]]
+
+      send(pid, :go_on)
+      assert {:ok, %{service: %{status: :approved}}} = Task.await(first, 20_000)
+      assert held(network) == []
+    end
+  end
+
+  describe "a placement waiting for the lock" do
+    # A waiter that slept on its connection would take one from the pool for
+    # the whole of its wait, and a few of them the whole pool. The sandbox
+    # gives every process here a connection of its own for as long as it
+    # lives, so the pool cannot show it. What is held is that the waiter is
+    # never asleep inside a checkout: seen where it is, each time it sleeps.
+    test "holds no connection between two asks", %{gateway: gateway, network: network} do
+      {first, pid} = stopped(fn -> Platform.place_gateway(actor(), gateway, network) end)
+      waiter = in_task(fn -> Platform.placing(network.id, fn -> :through end) end)
+
+      asleep =
+        for _ <- 1..150,
+            Process.sleep(10) == :ok,
+            {:current_stacktrace, frames} = Process.info(waiter.pid, :current_stacktrace),
+            Enum.any?(frames, &match?({Process, :sleep, 1, _where}, &1)) do
+          for {module, function, _arity, _where} <- frames, do: {module, function}
+        end
+
+      assert length(asleep) > 20
+      assert {Platform, :placing} in List.flatten(asleep)
+
+      for frames <- asleep, {module, function} <- frames do
+        refute module in [DBConnection, Ecto.Adapters.SQL],
+               "asleep inside #{inspect(module)}.#{function}"
+      end
+
+      send(pid, :go_on)
+      assert {:ok, %{service: %{status: :approved}}} = Task.await(first, 20_000)
+      assert Task.await(waiter, 20_000) == :through
+    end
+  end
+
+  # The Gentility import places from inside its own transaction. There the
+  # three writers join that transaction, and the lock is the transaction's.
+  describe "a placement inside a caller's transaction" do
+    # The sequence a session lock leaked on: the database refuses a write and
+    # aborts the transaction, after which it refuses every statement, the
+    # unlock among them, and the connection went back to the pool holding the
+    # lock. The gateway's place in the network ended, so the address is
+    # refused by the index that gives a place once.
+    test "leaves no lock when the database aborts the transaction, and the next goes through",
+         %{gateway: gateway, other: other, network: network} do
+      unboxed(fn ->
+        {:ok, %{grant: grant, service: service}} =
+          Platform.place_gateway(actor(), gateway, network)
+
+        {:ok, %NodeService{}} = Services.remove(actor(), service, "moved")
+        {:ok, _ended} = Grants.deactivate(actor(), grant, "moved")
+      end)
+
+      test = self()
+
+      log =
+        capture_log(fn ->
+          outcome =
+            unboxed(fn ->
+              Repo.transaction(fn ->
+                answer = Platform.place_gateway(actor(), gateway, network)
+                # Asked from another session: this one's is refused everything.
+                send(test, {:held, Task.await(Task.async(fn -> held(network) end))})
+                send(test, {:after, Repo.query("SELECT 1")})
+                answer
+              end)
+            end)
+
+          send(test, {:outcome, outcome})
+        end)
+
+      # The database ended the lock when it aborted the transaction, before
+      # the transaction was over: nothing was left for the placement to give
+      # back, and nothing it could have asked.
+      assert_received {:held, []}
+
+      assert_received {:after,
+                       {:error,
+                        %DBConnection.ConnectionError{message: "transaction rolling back"}}}
+
+      assert_received {:outcome, {:error, :rollback}}
+
+      refute log =~ "was not given back"
+      assert held(network) == []
+      assert {:ok, %{service: %{status: :approved}}} = promptly(other, network)
+    end
+
+    test "waits for one that holds the session's lock, and holds off one that asks for it, " <>
+           "until its transaction ends",
+         %{gateway: gateway, network: network} do
+      # The session's lock first, and a transaction's behind it.
+      {first, pid} = stopped(fn -> Platform.place_gateway(actor(), gateway, network) end)
+
+      within =
+        in_task(fn -> Repo.transaction(fn -> Platform.placing(network.id, fn -> :in end) end) end)
+
+      assert Task.yield(within, 1_000) == nil
+      send(pid, :go_on)
+      assert {:ok, %{service: %{status: :approved}}} = Task.await(first, 20_000)
+      assert Task.await(within, 20_000) == {:ok, :in}
+      assert held(network) == []
+
+      # A transaction's first, held past the placement to the transaction's
+      # end, and the session's behind it.
+      test = self()
+
+      holder =
+        in_task(fn ->
+          Repo.transaction(fn ->
+            :through = Platform.placing(network.id, fn -> :through end)
+            send(test, :placed)
+
+            receive do
+              :end_it -> :ended
+            after
+              20_000 -> raise "the test did not end the transaction"
+            end
+          end)
+        end)
+
+      assert_receive :placed, 20_000
+      assert held(network) == [[6_443, 2]]
+      behind = in_task(fn -> Platform.placing(network.id, fn -> :behind end) end)
+      assert Task.yield(behind, 1_000) == nil
+
+      send(holder.pid, :end_it)
+      assert Task.await(holder, 20_000) == {:ok, :ended}
+      assert Task.await(behind, 20_000) == :behind
+      assert held(network) == []
     end
   end
 

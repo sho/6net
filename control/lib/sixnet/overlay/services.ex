@@ -345,7 +345,7 @@ defmodule Sixnet.Overlay.Services do
   """
   @spec declare(term(), Node.t(), map()) :: {:ok, NodeService.t()} | {:error, term()}
   def declare(actor, %Node{} = node, attrs) do
-    with {:ok, node} <- declarable(node, attrs) do
+    with {:ok, node} <- declaring(node, attrs) do
       declare_listener(actor, node, attrs.organization_id, attrs)
     end
   end
@@ -358,7 +358,22 @@ defmodule Sixnet.Overlay.Services do
 
   # What `declare/3` and a re-entry both ask of the node, read fresh: that it is
   # still there, and that its owner may declare this kind at all, here.
-  defp declarable(%Node{id: node_id}, %{kind: kind, organization_id: org_id} = attrs) do
+  @doc """
+  Whether `declare/3` would refuse this declaration for what the node is:
+  `:ok`, or the refusal it would give. It writes nothing.
+
+  For a caller with something to write before it declares, which is to be
+  refused before that and not after
+  (`Sixnet.Overlay.Platform.place_gateway/3`). It does not ask whether the
+  node holds an address in the organization, which is the database's to say
+  when the declaration is written.
+  """
+  @spec declarable(Node.t(), map()) :: :ok | {:error, term()}
+  def declarable(%Node{} = node, attrs) do
+    with {:ok, _node} <- declaring(node, attrs), do: :ok
+  end
+
+  defp declaring(%Node{id: node_id}, %{kind: kind, organization_id: org_id} = attrs) do
     with {:ok, node} <- active_node(node_id, org_id),
          :ok <- allowed_kind(node, kind),
          :ok <- platform_owned_gateway(node, kind),
@@ -461,7 +476,7 @@ defmodule Sixnet.Overlay.Services do
   defp may_reclaim?(%Node{}, _attrs), do: true
 
   defp reenter(actor, %Node{} = node, service_id, %{organization_id: org_id} = attrs) do
-    with {:ok, node} <- declarable(node, attrs) do
+    with {:ok, node} <- declaring(node, attrs) do
       append(actor, service_id, org_id, [
         %{kind: "declared", payload: declared_payload(node, org_id, attrs)}
       ])

@@ -502,7 +502,10 @@ first enrolment, and a job each minute gives it to every open network in which
 a node holds a place and there is no gateway: one a placement left half done,
 and, when the gateway is moved to another node, each network whose old
 listener has been removed. A pass with nothing to do reads and writes nothing
-more than three questions, whatever the number of networks.
+more than three questions, whatever the number of networks. A pass with a
+network to place asks about 120 questions for each and queues five renders,
+so a move of the gateway across many networks is a pass of some length: one
+pass runs at a time, and the next minute's is not started beside it.
 
 The job leaves three things as they are. A listener that was removed on the
 node that still holds its place in the network: a removal is somebody's act,
@@ -510,10 +513,19 @@ and nothing here undoes it. A network whose gateway listener is another
 node's: replacing it is a swap an operator makes. And an installation with no
 gateway, which is also the state part way through a move, until the
 platform's own network names the new node. The first two are logged at error
-when first found, and `health` says which a network is in.
+when first found, and `health` says which a network is in. Networks whose
+listener was removed cost a pass one question between them, and one error
+line each the first time: 1,500 of them are 1,500 lines from one pass.
 
-A placement that is going to be refused is refused before it writes anything,
-so a node is not left with an address in a network it is not the gateway of.
+A placement that is refused is refused before it writes anything, so a node
+is not left with an address in a network it is not the gateway of. That holds
+for every refusal there is: a node that is not the platform's machine, which
+is what an operator's wrong node id is; a revoked node; another node's
+listener standing in the network; this node's listener removed there; this
+node's place there ended; and the lock not had in time. What can still leave
+an address and no listener is a failure between two writes, which the job
+finishes at its next pass.
+
 Placements in one network are taken one at a time, under a lock held for the
 whole of one. A placement that cannot have it within five seconds gives up
 with nothing written: an enrolment then answers 409 `no_gateway`, and the job
@@ -521,8 +533,23 @@ asks again a minute later.
 
 That lock belongs to a database session, so the service must reach Postgres by
 connections that are each one session from first to last. A proxy that pools
-transactions in front of Postgres breaks it. The log then says `The placement
-lock of network … was not given back`, and placements are refused.
+transactions in front of Postgres breaks it in two ways. The lock is taken on
+one session and given back on another, so the log says `The placement lock of
+network … was not given back`, and the session then ended is not the one that
+holds it: placements in that network are refused until the holding session
+goes. And a placement whose statements land on the holding session finds the
+lock free, and runs beside another with nothing between them.
+
+A holder whose machine freezes, or is cut off without the connection being
+reset, keeps the lock until Postgres notices that it has gone, which on
+Linux's defaults is about two hours. Set `tcp_keepalives_idle` (with
+`tcp_keepalives_interval` and `tcp_keepalives_count`) or
+`idle_session_timeout` on the database so that it is minutes. To find who
+holds one:
+
+    SELECT l.pid, a.client_addr, a.state, a.state_change
+    FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+    WHERE l.locktype = 'advisory' AND l.classid = 6443;
 
 While a network has no gateway, a node in it is given no new documents, since
 both name the gateway. That holds for every network the node is in: a device
