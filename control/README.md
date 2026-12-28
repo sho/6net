@@ -284,9 +284,10 @@ and then see how far it has got:
 The report counts the nodes whose newest World names each region, and lists
 each node that does not have the configured map, with why. A node with a
 render queued will catch up. A node whose network has no gateway, or that has
-no place in any network, is not rendered at all, so its stored World keeps the
-map it had until that changes. Nothing is served to such a node meanwhile, and
-the report will go on listing it: do not wait for it. Run both in the service's
+no place in any network, is not rendered whole: it is written the World it
+has less what has ended, so its stored World keeps the map it had until that
+changes. The head goes on serving it that World, and the report will go on
+listing it: do not wait for it. Run both in the service's
 container: they read its settings. The head serves its own relay map to a node
 whose World carries none, so keep the head's map naming the same regions.
 
@@ -410,6 +411,26 @@ The command does whichever step is due, so it is safe to run again:
 
 There is no more to do for other networks: each is given the gateway with its
 first enrolment.
+
+While a network has no gateway, a node in it is given no new documents, since
+both name the gateway. That holds for every network the node is in: a device
+in two waits for either's. It goes on with the World it has, less what has
+ended since. A path that is revoked or runs out, a listener that is removed,
+a policy that is edited, a tag that is taken off, a link that is revoked, a
+claim that lapses and a network that closes are each taken out of the World
+of a node that waits, as they are out of one that does not: the port, the
+rule when no port of it is left, and the address and the name where the node
+has lost its place. Two things stay as the node holds them until the gateway
+is back, for as long as the node that has or had the gateway's listener keeps
+its place in the network: the platform's name there, and the way to that
+listener's port. Nothing else that led to the gateway's address is kept for
+being to it. Nothing is put in. A path that is granted while the node
+waits, one that ended and is granted again among them, is in its World when
+the gateway is there and the node is rendered whole, and not before.
+
+A node that is left with no place in any network, and is not removed, stays
+registered with the head. The World it had is written once more with no
+address, no name and no rule in it.
 
 ## Replacing the certificate authority's root
 
@@ -1297,7 +1318,8 @@ What this reading does not do:
   all of this needs one way of reading every device, which this is not.
 - **One tenant's gateway can hold back another tenant's paths.** A device is
   given no new documents while any network it is in has no gateway, whichever
-  tenant's. Only what it has lost is written meanwhile. So while the second
+  tenant's. Only what it has lost is written meanwhile, a path that ended
+  among it. So while the second
   tenant's gateway is away, a change the first tenant makes is not in the
   device's World, nor in what the first tenant reads of it, until that
   gateway is back. A lapse shows it most: a peer of the first tenant's lapses

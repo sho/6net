@@ -61,8 +61,6 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # because that is something else that is wrong; and when it passes, so the
 # lines are removed with the fix. README.md has each one under "What it found".
 
-known_v_step="both ends wait for a gateway and the path between them is revoked: 30 s on"
-known_v="a device that waits for a gateway goes on being served a path that has ended: a path revoked while both its ends wait still carries traffic, while the control plane's check says it is not allowed. Behind that step, and wrong in the same way: a path to a waiting device from a peer that keeps another path to it still carries traffic, a waiting device still lists a peer whose one path to it was revoked, and a device whose last place ended and that was not removed still holds its address and lists its peers. Reported on T-1059, 2026-12-28. A fix is in hand (#133), and these lines go when it is merged"
 known_x_step="10 s after its path was revoked, the stream one is not closed at both ends"
 known_x="a connection that is open when access to it is withdrawn is not closed yet (README.md, \"What it found\")"
 
