@@ -664,14 +664,26 @@ scenario_f() {
 
   # Organisations made faster than the gateway fetches for. It says when it
   # makes one wait, and a device enrolled into that one waits with it.
-  local n=0 last cyd waits
+  #
+  # Each is made once the gateway has fetched for the one before. Made without
+  # looking, several can reach the gateway together and cost it one fetch
+  # between them, and then it is never asked for one more than it allows.
+  local n=0 last cyd waits fetched deadline
   waits=$(grep -c "fetching the next at" "$RUN/log/gateway.log" || true)
   until [ "$(grep -c "fetching the next at" "$RUN/log/gateway.log")" -gt "$waits" ]; do
     n=$((n + 1))
-    [ "$n" -le 8 ] || fail "the gateway fetched a certificate at once for each of $((n + 1)) organisations made in a row"
+    fetched=$(grep -c "certificate issued (an address" "$RUN/log/gateway.log" || true)
+    [ "$n" -le 8 ] ||
+      fail "the gateway made none of $((n + 1)) organisations made in a row wait: it has fetched $fetched certificate(s) for a new address"
     last=$(network "f-more-$n")
     place_gateway "$last"
-    sleep 2
+    deadline=$((SECONDS + 30))
+    until [ "$(grep -c "certificate issued (an address" "$RUN/log/gateway.log")" -gt "$fetched" ] ||
+      [ "$(grep -c "fetching the next at" "$RUN/log/gateway.log")" -gt "$waits" ]; do
+      [ "$SECONDS" -lt "$deadline" ] ||
+        fail "30 s after organisation $((n + 2)) was made, the gateway has neither fetched a certificate for it nor said it is making it wait"
+      sleep 0.2
+    done
   done
   cyd=$(person f-cyd "$last")
   device f3 "$last" "$cyd"
