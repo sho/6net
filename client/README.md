@@ -1842,6 +1842,25 @@ a device removed.
   three seconds less the time the node takes to read its rules once, which
   was under 0.2 seconds on a loaded machine: such a node closes on the rules
   it has just read, and does not wait for them to stand still.
+- **An exit relay.** A node that is an organization's exit holds one
+  listener for each organization it is an exit for, on its own address there.
+  A tunnel through it is the caller's connection over the overlay, which the
+  node's rules close as above, and the relay's own connection to the
+  destination, which ends with it. A listener is closed, with every tunnel
+  open through it, when the node's document no longer names it: the service's
+  approval was withdrawn, the service was removed, or it moved to another port
+  or address. The node says one line for each: `egress: closed <organization>
+  [<address>]:<port> and the tunnels open through it: this node's document no
+  longer names it`. Another organization's listener on the same node is left
+  alone, with its tunnels, and a listener that cannot be bound leaves the
+  others serving. The literals an organization allows are given to a running
+  relay with each document: the next request is judged by the new list. A
+  tunnel that is open is not closed by a change to that list, nor by its host
+  being taken off the organization's allowlist: both are asked when a tunnel
+  is asked for, and not again. A node below the control plane's version floor
+  binds and closes no listener. This is the daemon's relay; `egress.RunRelay`
+  binds what the first document with an approved service names and does not
+  follow later documents.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and
