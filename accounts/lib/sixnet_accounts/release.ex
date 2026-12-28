@@ -151,7 +151,7 @@ defmodule SixnetAccounts.Release do
 
   @doc """
   Brings every device's sign-in that runs later than `days` from now down to
-  that, and answers how many. With an account's id, only that account's.
+  that, for every account, and answers how many.
 
       bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_sign_ins(7)'
 
@@ -159,12 +159,30 @@ defmodule SixnetAccounts.Release do
   compromise. `0` lapses every device now. Each device's token is refused from
   the new time at once, and the control API is told within a minute or so by
   the running service. A person signs in again on the device as usual.
-  See "When a device's sign-in lapses" in the README.
+  It does not reach a token that is bound to no device yet, or to a device
+  this service has no row for. See "Cutting sign-ins down" in the README.
   """
-  def cut_sign_ins(days, account_id \\ nil) when is_integer(days) and days >= 0 do
-    account_id = account_id && Ecto.UUID.cast!(account_id)
-    count = with_repo(fn -> DeviceExpiry.cut(days, account_id) end)
+  def cut_sign_ins(days) when is_integer(days) and days >= 0 do
+    count = with_repo(fn -> DeviceExpiry.cut(days) end)
     IO.puts("cut: #{count} device(s) now signed in for #{days} day(s) at most")
+    count
+  end
+
+  @doc """
+  `cut_sign_ins/1` for the devices of one account, by its id.
+
+      bin/sixnet_accounts eval 'SixnetAccounts.Release.cut_account_sign_ins(0, "<account id>")'
+
+  The id is required. One that is nil, or is not an id, raises and cuts
+  nothing: a script that lost its account must not cut everyone.
+  """
+  def cut_account_sign_ins(days, account_id) when is_integer(days) and days >= 0 do
+    if not is_binary(account_id),
+      do: raise(ArgumentError, "an account id is required, got: #{inspect(account_id)}")
+
+    account_id = Ecto.UUID.cast!(account_id)
+    count = with_repo(fn -> DeviceExpiry.cut(days, account_id) end)
+    IO.puts("cut: #{count} device(s) of #{account_id} now signed in for #{days} day(s) at most")
     count
   end
 

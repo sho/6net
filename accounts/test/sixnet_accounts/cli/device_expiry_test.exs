@@ -11,6 +11,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceExpiry
+  alias SixnetAccounts.Cli.DeviceExpiryDelivery
   alias SixnetAccounts.Cli.DeviceExpiryWorker
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Events
@@ -36,6 +37,20 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
         do: {node, call}
   end
 
+  # The jobs logins have queued and nothing has run yet, by the device each
+  # is for.
+  defp queued do
+    Repo.all(
+      from(j in Oban.Job,
+        where: j.queue == "sign_ins" and j.state in ["available", "scheduled"],
+        select: j.args["node_id"]
+      )
+    )
+  end
+
+  defp job(node, snoozed \\ 0),
+    do: %Oban.Job{args: %{"node_id" => node}, meta: %{"snoozed" => snoozed}}
+
   describe "the period" do
     test "is 180 days unless the setting says another" do
       assert DeviceExpiry.days() == 180
@@ -49,12 +64,27 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
   end
 
   describe "a login on a device" do
-    test "renews its sign-in from now, and tells the control API at once", %{ada: ada} do
+    test "renews its sign-in from now, and queues one job that tells the control API", %{
+      ada: ada
+    } do
       laptop = device!(ada, sign_in_expires_at: in_days(-3))
       assert DeviceExpiry.expired?(laptop.node_id)
 
-      {_text, token} = cli_login!(ada, %{"node_id" => laptop.node_id})
+      # The poll is answered with nothing sent: it does not wait for the
+      # control API. The sign-in is in force here from that moment.
+      started = approved_login!(ada, %{"node_id" => laptop.node_id})
+      assert {:ok, %{access_token: text}} = poll(started)
+      assert expiry_calls() == []
+      assert {:ok, token, _account} = Tokens.authenticate("Bearer " <> text)
       assert token.node_id == laptop.node_id
+      assert %Device{sign_in_expiry_send: :extend} = row(laptop)
+      refute DeviceExpiry.expired?(laptop.node_id)
+
+      # One job, of the `sign_ins` queue, which runs two at a time.
+      assert queued() == [laptop.node_id]
+      assert Application.fetch_env!(:sixnet_accounts, Oban)[:queues][:sign_ins] == 2
+      assert %{success: 1, failure: 0, snoozed: 0} = sign_in_jobs!()
+      assert queued() == []
 
       assert [{node, call}] = expiry_calls()
       assert node == laptop.node_id
@@ -69,6 +99,20 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
       assert %Device{sign_in_expires_at: ^sent, sign_in_expiry_send: nil} = row(laptop)
       refute DeviceExpiry.expired?(laptop.node_id)
+    end
+
+    test "queues nothing where it names no device, and its job does nothing while the service is paused",
+         %{ada: ada} do
+      started = approved_login!(ada)
+      assert {:ok, %{access_token: _text}} = poll(started)
+      assert queued() == []
+
+      laptop = device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :extend)
+      before = row(laptop)
+      ControlStub.expect_silence()
+      capture_log(fn -> State.pause("for the test") end)
+      assert DeviceExpiryDelivery.perform(job(laptop.node_id)) == :ok
+      assert row(laptop) == before
     end
 
     test "is in force here though the control API did not answer, and is sent again", %{
@@ -178,6 +222,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       started = start_login!(%{"node_id" => laptop.node_id})
       assert {:error, :authorization_pending} = poll(started)
       assert row(laptop) == before
+      assert queued() == []
     end
   end
 
@@ -714,11 +759,11 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       {output, _log} =
         with_log(fn ->
           ExUnit.CaptureIO.capture_io(fn ->
-            assert SixnetAccounts.Release.cut_sign_ins(7, ada.id) == 1
+            assert SixnetAccounts.Release.cut_account_sign_ins(7, ada.id) == 1
           end)
         end)
 
-      assert output =~ "cut: 1 device(s)"
+      assert output =~ "cut: 1 device(s) of #{ada.id}"
       assert %Device{sign_in_expires_at: at, sign_in_expiry_send: :extend} = row(laptop)
       assert_in_delta from_now(at), 7 * @day, 60
       assert held(control) == was
@@ -744,15 +789,73 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert DeviceExpiry.expired?(laptop.node_id)
     end
 
-    test "takes a whole number of days, and an account's id", %{ada: ada} do
-      device!(ada)
+    test "takes a whole number of days", %{ada: ada} do
+      laptop = device!(ada)
 
       for bad <- [-1, 1.5, "7", nil] do
         assert_raise FunctionClauseError, fn -> SixnetAccounts.Release.cut_sign_ins(bad) end
+
+        assert_raise FunctionClauseError, fn ->
+          SixnetAccounts.Release.cut_account_sign_ins(bad, ada.id)
+        end
       end
 
-      assert_raise Ecto.CastError, fn -> SixnetAccounts.Release.cut_sign_ins(7, "ada") end
-      assert_in_delta from_now(row(hd(Repo.all(Device))).sign_in_expires_at), @period, 60
+      assert_in_delta from_now(row(laptop).sign_in_expires_at), @period, 60
+    end
+
+    # A script that lost its account must not cut everyone.
+    test "for one account needs the account's id: with none it raises, and cuts nobody", %{
+      ada: ada
+    } do
+      devices = [device!(ada), device!(account!())]
+
+      # By `apply`, since the compiler knows a call with no id for wrong.
+      assert_raise ArgumentError, ~r/an account id is required/, fn ->
+        apply(SixnetAccounts.Release, :cut_account_sign_ins, [0, nil])
+      end
+
+      assert_raise Ecto.CastError, fn ->
+        SixnetAccounts.Release.cut_account_sign_ins(0, "ada")
+      end
+
+      assert_raise FunctionClauseError, fn -> apply(DeviceExpiry, :cut, [0, nil]) end
+
+      # And the command for everyone takes no account at all.
+      refute function_exported?(SixnetAccounts.Release, :cut_sign_ins, 2)
+
+      for device <- devices,
+          do: assert_in_delta(from_now(row(device).sign_in_expires_at), @period, 60)
+
+      output =
+        ExUnit.CaptureIO.capture_io(fn ->
+          assert SixnetAccounts.Release.cut_sign_ins(0) == 2
+        end)
+
+      assert output =~ "cut: 2 device(s) now"
+    end
+
+    # What a cut is no answer to, after a compromise: the README says so.
+    test "does not reach a token with no device row to go by, which signing out everywhere ends",
+         %{ada: ada} do
+      laptop = device!(ada)
+      old = device!(ada)
+      {unbound, %CliToken{node_id: nil}} = cli_login!(ada)
+      {bound, _token} = cli_login!(ada, %{"node_id" => laptop.node_id})
+      {rowless, _token} = cli_login!(ada, %{"node_id" => old.node_id})
+
+      Repo.update_all(from(d in Device, where: d.node_id == ^old.node_id),
+        set: [removed_at: DateTime.utc_now()]
+      )
+
+      assert DeviceExpiry.cut(0) == 1
+      assert {:lapsed, _token, _account} = Tokens.authenticate("Bearer " <> bound)
+      assert {:ok, _token, _account} = Tokens.authenticate("Bearer " <> unbound)
+      assert {:ok, _token, _account} = Tokens.authenticate("Bearer " <> rowless)
+
+      :ok = SixnetAccounts.Accounts.sign_out_everywhere(ada)
+
+      for text <- [unbound, rowless, bound],
+          do: refute(match?({:ok, _token, _account}, Tokens.authenticate("Bearer " <> text)))
     end
   end
 
@@ -760,6 +863,14 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
   # connections, with a call of the first held on its way to the control API.
   describe "a delivery and a login on the device at once" do
     @describetag :unboxed
+
+    # The service's one row of state is there and names its tenant, as in
+    # any service that has made a call. In a database just emptied the first
+    # call would write it, in its delivery's transaction, and the next to
+    # read it would wait for that.
+    setup do
+      State.admit()
+    end
 
     # Whether anything in this database is waiting for a lock.
     defp waiting_here? do
@@ -775,7 +886,14 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
     end
 
     # The worker's pass, with the gated call on its way; then a login on the
-    # device, which is let run for as long as it can; then the call arrives.
+    # device, which is let run for as long as it can; then the call arrives,
+    # and a job that found the delivery busy and put itself off has its turn.
+    #
+    # Answers the calls' bodies, and whether the login had to wait. It makes
+    # no call of its own, and its job does not wait for the lock. But a
+    # delivery that was answered once and is making its second call has
+    # written the device's row, and a login's renewal of that row waits for
+    # it: one call, of five seconds at the most.
     defp login_meanwhile(ada, node) do
       worker = Task.async(fn -> DeviceExpiry.deliver_waiting() end)
       assert_receive {:in_flight, flying}, 5_000
@@ -786,10 +904,32 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
                  (Process.sleep(25) && false)
              end)
 
+      waited? = Process.alive?(login.pid)
       send(flying, :go)
       Task.await(worker, 30_000)
       Task.await(login, 30_000)
-      for {^node, call} <- expiry_calls(), do: call.body
+      sign_in_jobs!(with_scheduled: true)
+      assert queued() == []
+      {for({^node, call} <- expiry_calls(), do: call.body), waited?}
+    end
+
+    # Every call for the device is held on its way until the test says `:go`.
+    defp held_up(node) do
+      test = self()
+
+      ControlStub.answer_with(fn %{path: "/nodes/" <> rest} ->
+        if String.starts_with?(rest, node) do
+          send(test, {:in_flight, self()})
+
+          receive do
+            :go -> :ok
+          after
+            20_000 -> :ok
+          end
+        end
+
+        :ok
+      end)
     end
 
     # What must be so afterwards, whatever went first: both hold the login's
@@ -812,9 +952,10 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       old!(%Device{node_id: node}, 5)
       control = holding(in_days(5), nil, fn body -> not Map.has_key?(body, "shorten") end)
 
-      {bodies, log} = with_log(fn -> login_meanwhile(ada, node) end)
+      {{bodies, waited?}, log} = with_log(fn -> login_meanwhile(ada, node) end)
 
       refute log =~ "ALARM"
+      refute waited?
       assert Enum.all?(bodies, &(not Map.has_key?(&1, "shorten")))
       agreed!(control, node)
     end
@@ -826,9 +967,10 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       # The claim holds a later time than the one on its way.
       control = holding(in_days(40), nil, fn body -> not Map.has_key?(body, "shorten") end)
 
-      {bodies, log} = with_log(fn -> login_meanwhile(ada, node) end)
+      {{bodies, waited?}, log} = with_log(fn -> login_meanwhile(ada, node) end)
 
       refute log =~ "ALARM"
+      refute waited?
       assert Enum.all?(bodies, &(not Map.has_key?(&1, "shorten")))
       agreed!(control, node)
     end
@@ -842,9 +984,10 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       old!(%Device{node_id: node}, 5)
       control = holding(in_days(40), nil, &(&1["shorten"] == true))
 
-      {bodies, log} = with_log(fn -> login_meanwhile(ada, node) end)
+      {{bodies, waited?}, log} = with_log(fn -> login_meanwhile(ada, node) end)
 
       refute log =~ "ALARM"
+      assert waited?
       assert [%{"shorten" => true}] = Enum.filter(bodies, & &1["shorten"])
       agreed!(control, node)
     end
@@ -857,37 +1000,147 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert DeviceExpiry.cut(30) == 1
       old!(%Device{node_id: node}, 5)
 
-      {bodies, log} = with_log(fn -> login_meanwhile(ada, node) end)
+      {{bodies, waited?}, log} = with_log(fn -> login_meanwhile(ada, node) end)
 
       refute log =~ "ALARM"
+      assert waited?
       assert [%{"shorten" => true}] = Enum.filter(bodies, & &1["shorten"])
       agreed!(control, node)
     end
 
-    test "is one at a time: a second waits its turn, and then finds nothing left to send", %{
+    test "is one at a time: a second does not wait, sends nothing, and says that it is busy", %{
       ada: ada
     } do
       node =
         device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :extend).node_id
 
-      holding(in_days(5), nil, fn _body -> true end)
-
+      held_up(node)
       first = Task.async(fn -> DeviceExpiry.deliver(node) end)
       assert_receive {:in_flight, flying}, 5_000
-      second = Task.async(fn -> DeviceExpiry.deliver(node) end)
 
-      assert Enum.any?(1..400, fn _try ->
-               waiting_here?() or not Process.alive?(second.pid) or
-                 (Process.sleep(25) && false)
-             end)
+      assert DeviceExpiry.deliver(node) == :busy
+      refute waiting_here?()
 
-      assert Process.alive?(second.pid)
+      # A login's job puts itself off for a few seconds, a few times, and
+      # then leaves the device to the minute's worker.
+      assert DeviceExpiryDelivery.perform(job(node)) == {:snooze, 5}
+      assert DeviceExpiryDelivery.perform(job(node, 4)) == {:snooze, 5}
+      assert DeviceExpiryDelivery.perform(job(node, 5)) == :ok
+
       send(flying, :go)
       assert Task.await(first, 30_000) == :ok
-      assert Task.await(second, 30_000) == :ok
 
-      # One call was made: the second read the row again, and it was confirmed.
+      # One call was made, and the next delivery finds nothing left to send.
+      assert DeviceExpiry.deliver(node) == :ok
+      assert DeviceExpiryDelivery.perform(job(node)) == :ok
       assert [{^node, _only}] = expiry_calls()
+    end
+
+    test "is passed over by the minute's pass while another is on its way, counted, and met once",
+         %{ada: ada} do
+      [busy, next] =
+        for minutes <- [20, 10] do
+          old!(
+            device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :extend),
+            minutes
+          ).node_id
+        end
+
+      held_up(busy)
+      first = Task.async(fn -> DeviceExpiry.deliver(busy) end)
+      assert_receive {:in_flight, flying}, 5_000
+
+      # It is the other delivery's to confirm: no alarm for it.
+      {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting(budget_ms: 2_000) end)
+      assert counts == %{sent: 1, failed: 0, busy: 1, waiting: 1, lapsed: 0}
+      refute log =~ "ALARM"
+      assert %Device{sign_in_expiry_send: nil} = Repo.get!(Device, next)
+
+      send(flying, :go)
+      assert Task.await(first, 30_000) == :ok
+      assert DeviceExpiry.waiting() == %{unsent: 0, lapsed: 0}
+      assert for({node, _call} <- expiry_calls(), do: node) == [busy, next]
+    end
+
+    # Three logins on one device, each approved, picked up in the same moment
+    # while the control API answers nothing.
+    test "answers every poll of three logins on the device though the control API is silent, the newest token to its caller",
+         %{ada: ada} do
+      node = device!(ada, sign_in_expires_at: in_days(-3)).node_id
+      ControlStub.answer_with(fn _call -> :no_answer end)
+      logins = for _login <- 1..3, do: approved_login!(ada, %{"node_id" => node})
+
+      answers = at_once(3, fn n -> poll(Enum.at(logins, n - 1)) end)
+      assert [{:ok, _first}, {:ok, _second}, {:ok, _third}] = answers
+      assert expiry_calls() == []
+
+      # The device has one token left, the last issued, and the poll that
+      # was answered with it is the one that holds it.
+      assert [%CliToken{id: newest}] =
+               Repo.all(from(t in CliToken, where: t.node_id == ^node and is_nil(t.revoked_at)))
+
+      assert [{:ok, %CliToken{id: ^newest}, _account}] =
+               for(
+                 {:ok, %{access_token: text}} <- answers,
+                 {:ok, _token, _account} = works <- [Tokens.authenticate("Bearer " <> text)],
+                 do: works
+               )
+
+      refute DeviceExpiry.expired?(node)
+
+      # Each login queued its job. None is confirmed, and the minute's pass
+      # says so until the control API answers.
+      assert queued() == [node, node, node]
+      {counts, _log} = with_log(fn -> sign_in_jobs!() end)
+      assert %{success: 3, failure: 0, snoozed: 0} = counts
+      assert %Device{sign_in_expiry_send: :extend} = Repo.get!(Device, node)
+
+      {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert counts == %{sent: 0, failed: 1, busy: 0, waiting: 1, lapsed: 0}
+      assert log =~ "ALARM device_expiry_undelivered"
+
+      ControlStub.answer_with(fn _call -> :ok end)
+      assert %{sent: 1, failed: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
+    end
+
+    # A delivery holds a database connection while the control API answers,
+    # and a connection held for longer than a transaction may be is taken
+    # away: whatever the delivery does next raises.
+    test "that outlasts its transaction does not raise, and does not stop the pass or its alarm",
+         %{ada: ada} do
+      Application.put_env(:sixnet_accounts, DeviceExpiry, transaction_ms: 300)
+      on_exit(fn -> Application.delete_env(:sixnet_accounts, DeviceExpiry) end)
+
+      [slow, next] =
+        for minutes <- [20, 10] do
+          old!(
+            device!(ada, sign_in_expires_at: in_days(10), sign_in_expiry_send: :extend),
+            minutes
+          ).node_id
+        end
+
+      ControlStub.answer_with(fn %{path: "/nodes/" <> rest} ->
+        if String.starts_with?(rest, slow), do: Process.sleep(1_500)
+        :ok
+      end)
+
+      {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert counts == %{sent: 1, failed: 1, busy: 0, waiting: 1, lapsed: 0}
+      assert log =~ "a device's sign-in expiry delivery failed"
+      assert log =~ "ALARM device_expiry_undelivered"
+      assert %Device{sign_in_expiry_send: nil} = Repo.get!(Device, next)
+
+      # It went to the back, as one that got no answer does, and a login's
+      # job is answered the same way.
+      assert %Device{sign_in_expiry_send: :extend, updated_at: tried} = Repo.get!(Device, slow)
+      assert_in_delta from_now(tried), 0, 30
+      {result, _log} = with_log(fn -> DeviceExpiryDelivery.perform(job(slow)) end)
+      assert result == :ok
+
+      # Within its time it is sent as ever.
+      Application.delete_env(:sixnet_accounts, DeviceExpiry)
+      assert DeviceExpiry.deliver(slow) == :ok
+      assert DeviceExpiry.waiting() == %{unsent: 0, lapsed: 0}
     end
   end
 
@@ -920,7 +1173,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
 
       # The two it tries first are not confirmed, and the rest still are.
       {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
-      assert counts == %{sent: 3, failed: 2, waiting: 2, lapsed: 0}
+      assert counts == %{sent: 3, failed: 2, busy: 0, waiting: 2, lapsed: 0}
       assert for({node, _call} <- expiry_calls(), do: node) == [silent, refused | fine]
       for node <- fine, do: assert(%Device{sign_in_expiry_send: nil} = Repo.get!(Device, node))
 
@@ -932,13 +1185,13 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       # The next pass tries the two again, and every later one does.
       for _pass <- 1..2 do
         {counts, _log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
-        assert counts == %{sent: 0, failed: 2, waiting: 2, lapsed: 0}
+        assert counts == %{sent: 0, failed: 2, busy: 0, waiting: 2, lapsed: 0}
         assert for({node, _call} <- expiry_calls(), do: node) == [silent, refused]
       end
 
       ControlStub.answer_with(fn _call -> :ok end)
       {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
-      assert counts == %{sent: 2, failed: 0, waiting: 0, lapsed: 0}
+      assert counts == %{sent: 2, failed: 0, busy: 0, waiting: 0, lapsed: 0}
       refute log =~ "ALARM"
     end
 
@@ -992,7 +1245,7 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       # A pass that cannot send them sounds the alarm, with the count.
       ControlStub.answer_with(fn _call -> :no_answer end)
       {counts, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
-      assert counts == %{sent: 0, failed: 2, waiting: 2, lapsed: 1}
+      assert counts == %{sent: 0, failed: 2, busy: 0, waiting: 2, lapsed: 1}
       assert log =~ "ALARM device_expiry_undelivered"
       assert log =~ "lapsed: 1"
     end

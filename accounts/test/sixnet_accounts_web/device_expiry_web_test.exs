@@ -389,7 +389,13 @@ defmodule SixnetAccountsWeb.DeviceExpiryWebTest do
     new = login!(ada, laptop)
     refute new == old
 
-    # The control API was told once, of a time 180 days on.
+    # The login was answered with nothing sent, and its token works here at
+    # once. The control API is told by the job the login queued: once, of a
+    # time 180 days on.
+    assert ControlStub.full_calls() == []
+    assert new |> cli() |> get("/cli/v1/me") |> json_response(200)
+    assert %{success: 1, failure: 0} = sign_in_jobs!()
+
     assert [%{method: "PUT", path: path, body: %{"expires_at" => sent} = body}] =
              ControlStub.full_calls()
 

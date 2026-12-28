@@ -41,7 +41,7 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
   alias SixnetAccounts.Accounts.Session
   alias SixnetAccounts.Alarm
   alias SixnetAccounts.Cli.DeviceAuthorization
-  alias SixnetAccounts.Cli.DeviceExpiry
+  alias SixnetAccounts.Cli.DeviceExpiryDelivery
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Orgs.Device
@@ -514,16 +514,18 @@ defmodule SixnetAccounts.Cli.DeviceAuth do
         result =
           Repo.transact(fn ->
             with {:ok, account} <- active(row.account_id, node_id, others),
-                 {:ok, authorization} <- consume(row.id) do
-              Tokens.issue(account, %{authorization | node_id: node_id}, others)
+                 {:ok, authorization} <- consume(row.id),
+                 {:ok, token} <-
+                   Tokens.issue(account, %{authorization | node_id: node_id}, others) do
+              # The login renewed its device's sign-in. The control API is
+              # told by a job of this transaction's, so the answer here does
+              # not wait for it, and by the minute's worker if it does not
+              # answer the job. A login that is not from a device of the
+              # account's renewed nothing, and queues none.
+              if node_id, do: :ok = DeviceExpiryDelivery.queue(node_id)
+              {:ok, token}
             end
           end)
-
-        # The login renewed its device's sign-in. The control API is told
-        # now, and by the minute's worker if it does not answer.
-        with {:ok, _token} <- result, true <- is_binary(node_id) do
-          DeviceExpiry.deliver(node_id)
-        end
 
         case result do
           # Another account's token was bound to the device in that moment.

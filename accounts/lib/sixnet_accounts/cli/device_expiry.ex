@@ -36,9 +36,9 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   Here, in `devices.sign_in_expires_at`, which is what a token is checked
   against, and in the control API, which is what the network goes by. Every
   device has one: the column takes no null. A time decided here is written
-  with `sign_in_expiry_send` set, and `deliver/1` sends it: at once after a
-  login, and each minute for whatever is left
-  (`SixnetAccounts.Cli.DeviceExpiryWorker`).
+  with `sign_in_expiry_send` set, and `deliver/1` sends it: from a job the
+  login queues (`SixnetAccounts.Cli.DeviceExpiryDelivery`), and each minute
+  for whatever is left (`SixnetAccounts.Cli.DeviceExpiryWorker`).
 
   A new device is given its expiry by the control API as it joins: the
   enrolment asks for one (`claim_expires_in/0`), and the events reader keeps
@@ -92,18 +92,41 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   device while one was on its way, and that login's renewal reached the
   control API first, the late call would bring the claim down to the time the
   device had before, with nothing left here to send. So a delivery takes a
-  lock of its device's (`pg_advisory_xact_lock`), and reads the row again
-  under it: the worker's pass and a login's own delivery take turns, and the
-  second sends what the row says once the first is done. The lock is held for
-  the calls a delivery makes, two at most.
+  lock of its device's (`pg_try_advisory_xact_lock`), and reads the row under
+  it. One that finds the lock taken does not wait: it answers `:busy` and
+  sends nothing. A login's job comes back a few seconds later
+  (`SixnetAccounts.Cli.DeviceExpiryDelivery`), the worker's pass goes on to
+  the next device, and whichever runs next sends what the row then says. The
+  lock is held for the calls a delivery makes, two at most.
+
+  A login takes no part in this: it writes the row and queues its job. It
+  can wait for one thing. A delivery that was answered once and is making
+  its second call has written the row, and the login's renewal of the row
+  waits for that call, five seconds at the most.
+
+  The lock covers the calls that were answered. A call that got no answer in
+  its five seconds may still reach the control API after the delivery has
+  ended and the lock is free. A renewal that does so is harmless, since it
+  only moves a claim later. A shorten is not: after a cut, if the worker's
+  shorten gets no answer, the person logs in and that renewal is confirmed,
+  and the shorten then arrives, the claim is at the cut time while the time
+  here is the login's, and nothing is left to send. This is not prevented
+  here. It needs the shorten to name the later time it saw and the control
+  API to apply it only if the claim still holds that time.
+
+  A delivery never raises. One that fails, or holds its connection for longer
+  than a transaction may, is logged and answers `:unknown`, and its device
+  goes to the back as one that got no answer does.
 
   ## Cutting sign-ins down
 
-  `cut/2` is the one thing that moves a time earlier, and an operator asks for
-  it (`SixnetAccounts.Release.cut_sign_ins/2`): every device whose sign-in
-  runs later than the given number of days from now is given that time, to be
-  sent. The control API then holds the later one, and is asked to shorten as
-  above. It cuts people off before the date they were shown, on purpose.
+  A cut is the one thing that moves a time earlier, and an operator asks for
+  it: `cut/1` for every account's devices
+  (`SixnetAccounts.Release.cut_sign_ins/1`), `cut/2` for one account's
+  (`cut_account_sign_ins/2`). Every such device whose sign-in runs later
+  than the given number of days from now is given that time, to be sent. The
+  control API then holds the later one, and is asked to shorten as above. It
+  cuts people off before the date they were shown, on purpose.
 
   The control API answers an idempotency key it has seen from its record of
   that call, which is of the claim as it was then. So a call that got no
@@ -138,9 +161,9 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   @batch 200
   # A pass is a minute's job. What it does not reach is first in the next.
   @budget_ms 45_000
-  # How long a delivery waits for another of the same device: its two calls,
-  # and those of a login or two before it.
-  @lock_ms 60_000
+  # How long a delivery may hold its connection, which is Ecto's own limit
+  # for a transaction. Its calls take ten seconds at the most.
+  @transaction_ms 15_000
 
   @doc "How long a sign-in lasts, in days."
   @spec days() :: pos_integer()
@@ -208,53 +231,94 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
     * `:ok` - there was nothing to send, or the control API now holds it;
     * `:gone` - the control API has no device of ours by that id, or it is not
       a person's, and nothing more will be sent;
-    * `:unknown` - it was not confirmed, and it will be sent again.
+    * `:unknown` - it was not confirmed, and it will be sent again;
+    * `:busy` - another delivery of the device is on its way, and this one
+      sent nothing.
+
+  It does not raise: see "One delivery of a device at a time".
   """
-  @spec deliver(Ecto.UUID.t()) :: :ok | :gone | :unknown
+  @spec deliver(Ecto.UUID.t()) :: :ok | :gone | :unknown | :busy
   def deliver(node_id) do
     {:ok, result} =
-      Repo.transact(fn ->
-        :ok = lock_delivery(node_id)
-
-        # Read under the lock: what another delivery left to send, if anything.
-        case Repo.one(unsent() |> where([d], d.node_id == ^node_id)) do
-          nil -> {:ok, :ok}
-          %Device{} = device -> {:ok, send_expiry(device)}
-        end
-      end)
+      Repo.transact(
+        fn ->
+          if lock_delivery(node_id) do
+            # Read under the lock: what another delivery left to send, if
+            # anything.
+            case Repo.one(unsent() |> where([d], d.node_id == ^node_id)) do
+              nil -> {:ok, :ok}
+              %Device{} = device -> {:ok, send_expiry(device)}
+            end
+          else
+            {:ok, :busy}
+          end
+        end,
+        timeout: transaction_ms()
+      )
 
     result
+  rescue
+    error -> failed(node_id, Exception.message(error))
+  catch
+    :exit, reason -> failed(node_id, inspect(reason))
   end
 
-  # One delivery of a device at a time, until the transaction ends. It may
-  # wait for another delivery's calls, so it is given longer than a query is.
-  defp lock_delivery(node_id) do
-    Repo.query!(
-      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-      ["sign-in delivery:" <> node_id],
-      timeout: @lock_ms
-    )
+  defp transaction_ms,
+    do: Application.get_env(:sixnet_accounts, __MODULE__, [])[:transaction_ms] || @transaction_ms
 
-    :ok
+  # One delivery of a device at a time, until the transaction ends: whether
+  # this is the one.
+  defp lock_delivery(node_id) do
+    %{rows: [[free?]]} =
+      Repo.query!(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+        ["sign-in delivery:" <> node_id]
+      )
+
+    free?
+  end
+
+  # Its transaction is gone, and whatever it wrote with it. The device takes
+  # its turn again after the others, if that much can still be written.
+  defp failed(node_id, why) do
+    Logger.error("a device's sign-in expiry delivery failed: #{why}")
+
+    try do
+      Repo.update_all(from(d in Device, where: d.node_id == ^node_id),
+        set: [updated_at: DateTime.utc_now()]
+      )
+    rescue
+      _error -> :ok
+    catch
+      :exit, _reason -> :ok
+    end
+
+    :unknown
   end
 
   @doc """
   Brings every sign-in that runs later than `days` from now down to that, to
-  be sent, and answers how many: for an operator, after a compromise. With an
-  account's id, only that account's devices. It is one statement.
+  be sent, and answers how many: for an operator, after a compromise. It is
+  one statement.
 
   This is the only thing that moves a sign-in earlier. A login after it
   renews for the full period, as any login does.
   """
-  @spec cut(non_neg_integer(), Ecto.UUID.t() | nil) :: non_neg_integer()
-  def cut(days, account_id \\ nil) when is_integer(days) and days >= 0 do
+  @spec cut(non_neg_integer()) :: non_neg_integer()
+  def cut(days) when is_integer(days) and days >= 0, do: cut_among(Device, days)
+
+  @doc """
+  `cut/1` for one account's devices. The account is named: there is no way
+  to call this that means everyone.
+  """
+  @spec cut(non_neg_integer(), Ecto.UUID.t()) :: non_neg_integer()
+  def cut(days, account_id) when is_integer(days) and days >= 0 and is_binary(account_id),
+    do: cut_among(from(d in Device, where: d.account_id == ^account_id), days)
+
+  defp cut_among(devices, days) do
     now = DateTime.utc_now()
     at = DateTime.add(now, days, :day)
-
-    later =
-      from(d in Device, where: is_nil(d.removed_at) and d.sign_in_expires_at > ^at)
-
-    later = if account_id, do: where(later, [d], d.account_id == ^account_id), else: later
+    later = from(d in devices, where: is_nil(d.removed_at) and d.sign_in_expires_at > ^at)
 
     # A first expiry not yet confirmed stays a first expiry, as in `renew/2`.
     {count, _rows} =
@@ -284,51 +348,82 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   to the back, and the next pass begins with whatever this one did not reach
   in `:budget_ms`. So no device waits behind another for ever.
 
-  Answers how many were confirmed, how many were tried and not, and what is
-  still waiting, and sounds the alarm if any was not confirmed or any that
-  waits has already lapsed here.
+  Answers how many were confirmed, how many were tried and not, how many
+  were passed over because another delivery of the device was on its way,
+  and what is still waiting. It sounds the alarm if any was not confirmed or
+  any that waits has already lapsed here. One passed over is the other
+  delivery's to confirm, and is in `waiting` until it does.
   """
   @spec deliver_waiting(keyword()) :: %{
           sent: non_neg_integer(),
           failed: non_neg_integer(),
+          busy: non_neg_integer(),
           waiting: non_neg_integer(),
           lapsed: non_neg_integer()
         }
   def deliver_waiting(opts \\ []) do
     until = System.monotonic_time(:millisecond) + Keyword.get(opts, :budget_ms, @budget_ms)
-    {sent, failed} = pass(DateTime.utc_now(), until, {0, 0})
+    counts = pass(DateTime.utc_now(), until, %{sent: 0, failed: 0, busy: 0}, nil)
     %{unsent: waiting, lapsed: lapsed} = waiting()
 
-    if failed > 0 or lapsed > 0,
-      do:
-        Alarm.sound(:device_expiry_undelivered, failed: failed, waiting: waiting, lapsed: lapsed)
+    if counts.failed > 0 or lapsed > 0 do
+      Alarm.sound(:device_expiry_undelivered,
+        failed: counts.failed,
+        waiting: waiting,
+        lapsed: lapsed
+      )
+    end
 
-    %{sent: sent, failed: failed, waiting: waiting, lapsed: lapsed}
+    Map.merge(counts, %{waiting: waiting, lapsed: lapsed})
   end
 
-  # Whatever a try does to a row takes it out of `before`: confirmed and
-  # refused rows are written, and so is one a login has renewed meanwhile.
-  # One that another delivery confirmed while this waited its turn has
-  # nothing left to send, and counts as sent.
-  defp pass(before, until, counts) do
+  # Each row once, in the order they have waited: a batch begins after the
+  # last row of the one before, so a row a try left as it was, because its
+  # delivery was busy, is not met again in this pass. Whatever a try writes
+  # takes its row out of `before` as well: confirmed and refused rows, one
+  # that got no answer, and one a login has renewed meanwhile.
+  defp pass(before, until, counts, last) do
     batch =
       unsent()
       |> where([d], d.updated_at < ^before)
+      |> after_row(last)
       |> order_by([d], asc: d.updated_at, asc: d.node_id)
       |> limit(@batch)
       |> Repo.all()
 
     {counts, in_time?} =
-      Enum.reduce_while(batch, {counts, true}, fn device, {{sent, failed}, true} ->
-        cond do
-          System.monotonic_time(:millisecond) >= until -> {:halt, {{sent, failed}, false}}
-          deliver(device.node_id) == :unknown -> {:cont, {{sent, failed + 1}, true}}
-          true -> {:cont, {{sent + 1, failed}, true}}
+      Enum.reduce_while(batch, {counts, true}, fn device, {counts, true} ->
+        if System.monotonic_time(:millisecond) >= until do
+          {:halt, {counts, false}}
+        else
+          {:cont, {Map.update!(counts, counted(deliver(device.node_id)), &(&1 + 1)), true}}
         end
       end)
 
-    if batch == [] or not in_time?, do: counts, else: pass(before, until, counts)
+    case List.last(batch) do
+      %Device{} = last when in_time? ->
+        pass(before, until, counts, {last.updated_at, last.node_id})
+
+      _none_or_out_of_time ->
+        counts
+    end
   end
+
+  defp after_row(query, nil), do: query
+
+  defp after_row(query, {updated_at, node_id}) do
+    where(
+      query,
+      [d],
+      fragment("(?, ?) > (?, ?)", d.updated_at, d.node_id, ^updated_at, type(^node_id, d.node_id))
+    )
+  end
+
+  # One that had nothing left to send, or that the control API does not
+  # have, is done with, and counts as sent.
+  defp counted(:unknown), do: :failed
+  defp counted(:busy), do: :busy
+  defp counted(_done), do: :sent
 
   @doc """
   How many devices' expiries the control API has not confirmed, and how many
@@ -356,8 +451,8 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   # says the claim is not as this kind of call supposes changes the kind, and
   # the other kind is tried once, here. If that is not confirmed either the
   # device is left as it then is for the next pass: a delivery never goes
-  # round, whatever it is answered, and a login that waits on one waits for
-  # two calls at most.
+  # round, whatever it is answered. The second call is made with the row
+  # written, so a login on the device meanwhile waits for it.
   defp send_expiry(%Device{} = device) do
     Enum.reduce_while(1..@tries, {device, device.sign_in_expiry_send}, fn try, {device, as} ->
       case send_once(device, as) do

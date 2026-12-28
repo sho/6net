@@ -105,17 +105,31 @@ defmodule SixnetAccounts.Fixtures do
       })
 
   @doc """
-  A CLI login the account approved and the CLI picked up: the token's text,
-  and its row.
+  A CLI login the account approved and the CLI picked up, and the job it
+  queued to tell the control API of its device run: the token's text, and
+  its row.
   """
   def cli_login!(%Account{} = account, params \\ %{}) do
-    started = start_login!(params)
-    {:ok, authorization} = DeviceAuth.claim(account, started.user_code)
-    {:ok, _approved} = DeviceAuth.decide(session!(account), authorization.id, :approve)
-    {:ok, %{access_token: text}} = poll(started)
+    {:ok, %{access_token: text}} = account |> approved_login!(params) |> poll()
+    sign_in_jobs!()
     {:ok, token, _account} = Tokens.authenticate("Bearer " <> text)
     {text, token}
   end
+
+  @doc "A CLI login the account approved, for the CLI to pick up with `poll/1`."
+  def approved_login!(%Account{} = account, params \\ %{}) do
+    started = start_login!(params)
+    {:ok, authorization} = DeviceAuth.claim(account, started.user_code)
+    {:ok, _approved} = DeviceAuth.decide(session!(account), authorization.id, :approve)
+    started
+  end
+
+  @doc """
+  Runs the jobs that logins have queued, as the `sign_ins` queue would, and
+  answers Oban's count of them. `with_scheduled: true` also runs one that
+  put itself off.
+  """
+  def sign_in_jobs!(opts \\ []), do: Oban.drain_queue([queue: :sign_ins] ++ opts)
 
   @doc """
   A device of the account's. Its sign-in lapses in 180 days and the control
