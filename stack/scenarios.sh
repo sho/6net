@@ -2693,6 +2693,13 @@ scenario_v() {
   # Every device joins before the gateway is taken away: the gateway's own
   # node is in that organisation, so it waits too, and while it does it is
   # told of no new device.
+  #
+  # The seven devices of the cases above go first, as a scenario's do when
+  # the next begins (remove_devices). Nothing below uses them, and the head
+  # reads every node that is registered through the busiest minute of the
+  # run, which is this case's.
+  stop_devices
+  remove_devices
   hold=$(net v-wait)
   pat=$(person v-pat "$net")
   quin=$(person v-quin "$net")
