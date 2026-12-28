@@ -468,10 +468,38 @@ func trustedForRoot(chain []dirOwner) error {
 		case d.uid != 0:
 			return fmt.Errorf("%s: it is owned by uid %d, not root, so that account could replace what the daemon runs", d.path, d.uid)
 		case d.mode.Perm()&0o022 != 0:
-			return fmt.Errorf("%s: it is %v, writable by accounts other than root, so they could replace what the daemon runs", d.path, d.mode.Perm())
+			return fmt.Errorf("%s: it is %s, writable by accounts other than root, so they could replace what the daemon runs", d.path, listed(d.mode))
 		}
 	}
 	return nil
+}
+
+// listed is a mode as `ls -l` writes it, which is where a person looks to
+// see what the refusal saw: the kind of file first, and the sticky, set-uid
+// and set-gid bits in the places of the execute bits they sit over. /tmp is
+// drwxrwxrwt, and written without its kind and its sticky bit it reads as a
+// file everybody may write.
+func listed(mode fs.FileMode) string {
+	text := []byte(mode.Perm().String())
+	switch {
+	case mode.IsDir():
+		text[0] = 'd'
+	case mode&fs.ModeSymlink != 0:
+		text[0] = 'l'
+	}
+	over := func(at int, set bool, with, without byte) {
+		switch {
+		case !set:
+		case text[at] == 'x':
+			text[at] = with
+		default:
+			text[at] = without
+		}
+	}
+	over(3, mode&fs.ModeSetuid != 0, 's', 'S')
+	over(6, mode&fs.ModeSetgid != 0, 's', 'S')
+	over(9, mode&fs.ModeSticky != 0, 't', 'T')
+	return string(text)
 }
 
 // CheckPlacement says whether root may place a binary at path: every directory
@@ -1352,7 +1380,7 @@ func sourceOwner(source string, info fs.FileInfo) (uint32, error) {
 		return 0, fmt.Errorf("supervise: refusing %s: it is not a directory (%v), and root reads only from the person's own", source, info.Mode().Type())
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return 0, fmt.Errorf("supervise: refusing %s: accounts other than its owner can write to it (%v)", source, info.Mode().Perm())
+		return 0, fmt.Errorf("supervise: refusing %s: accounts other than its owner can write to it (%s)", source, listed(info.Mode()))
 	}
 	return ownerOf(source, info)
 }
