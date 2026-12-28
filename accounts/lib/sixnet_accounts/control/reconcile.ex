@@ -57,11 +57,14 @@ defmodule SixnetAccounts.Control.Reconcile do
   """
   @spec report() :: report()
   def report do
-    state = State.get()
-    tenant = State.check_tenant()
+    # A report writes nothing: not the state row, and not the tenant. Where no
+    # tenant is recorded yet it shows the one the credential names, which is
+    # the one that would be.
+    state = State.read()
+    tenant = State.compare_tenant()
 
     report = %{
-      tenant_id: State.get().tenant_id,
+      tenant_id: state.tenant_id || credential_tenant(),
       tenant: tenant,
       paused: state.paused_at && state.paused_reason,
       networks_made: 0,
@@ -75,6 +78,13 @@ defmodule SixnetAccounts.Control.Reconcile do
     }
 
     if tenant == :ok, do: compare(report), else: report
+  end
+
+  defp credential_tenant do
+    case Client.tenant_id() do
+      {:ok, tenant_id} -> tenant_id
+      :error -> nil
+    end
   end
 
   defp compare(report) do

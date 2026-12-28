@@ -28,15 +28,21 @@ defmodule SixnetAccounts.Cli.Tokens do
   control API itself. But when only a token ends, or the person signs out
   everywhere, the person is still a member and the key would still work. So
   ending a token that has such a key out holds the account's enrolling until
-  the key expires (`enrolment_hold_from`, `enrolment_hold_until`), and the
-  events reader removes any device that registered in that window
+  the key expires (`SixnetAccounts.Accounts.EnrolmentHold`), and the events
+  reader removes any device that registered in that window
   (`SixnetAccounts.Control.Events`): one it has not seen yet when it sees it,
   and one it had seen already when it next polls.
+
+  Each hold is a window of its own, written once. A second one does not
+  change the first or join it: an account is held while any of its windows is
+  on, and a device is held if it registered in any of them. The time between
+  two, when the account could enrol, is in neither.
   """
 
   import Ecto.Query
 
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.EnrolmentHold
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceAuthorization
   alias SixnetAccounts.Cli.DeviceExpiry
@@ -79,28 +85,37 @@ defmodule SixnetAccounts.Cli.Tokens do
   from a device that has joined before binds the token to it, ends any other
   token that device still had, and renews the device's sign-in
   (`SixnetAccounts.Cli.DeviceExpiry`).
+
+  The caller holds the account's row, and with it the rows of `others`: the
+  other accounts that had a token bound to the device when it looked
+  (`holders/1`, `lock_accounts/3`), whose tokens on it are to be ended. The
+  caller has made sure of that with the control API
+  (`SixnetAccounts.Cli.DeviceAuth`). `{:error, :taken}` when a token of an
+  account that is not among them is bound to the device by now: nothing was
+  written that the caller is to keep, and the login can be picked up again.
   """
-  @spec issue(Account.t(), DeviceAuthorization.t()) ::
-          {:ok, %{access_token: String.t(), token_type: String.t()}}
-  def issue(%Account{} = account, %DeviceAuthorization{} = authorization) do
+  @spec issue(Account.t(), DeviceAuthorization.t(), [Ecto.UUID.t()]) ::
+          {:ok, %{access_token: String.t(), token_type: String.t()}} | {:error, :taken}
+  def issue(%Account{} = account, %DeviceAuthorization{} = authorization, others) do
     true = Repo.in_transaction?()
     {text, hash} = SecretToken.new()
     now = DateTime.utc_now()
-    node_id = rebind(account, authorization.node_id, now)
 
-    Repo.insert!(%CliToken{
-      account_id: account.id,
-      token_hash: hash,
-      authorization_id: authorization.id,
-      device_label: authorization.device_label,
-      node_id: node_id,
-      inserted_at: now
-    })
+    with {:ok, node_id} <- rebind(account, authorization.node_id, others, now) do
+      Repo.insert!(%CliToken{
+        account_id: account.id,
+        token_hash: hash,
+        authorization_id: authorization.id,
+        device_label: authorization.device_label,
+        node_id: node_id,
+        inserted_at: now
+      })
 
-    {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+      {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+    end
   end
 
-  defp rebind(_account, nil, _now), do: nil
+  defp rebind(_account, nil, _others, _now), do: {:ok, nil}
 
   # The caller holds the account's row `FOR NO KEY UPDATE`, as ending a token
   # needs (`end_token/2`), so the hold it may set is no upgrade of a weaker
@@ -108,7 +123,7 @@ defmodule SixnetAccounts.Cli.Tokens do
   # they are ended, so two logins of one device at once, or a login and a
   # binding, take turns: the second ends the first's token rather than
   # inserting a second unrevoked one beside it.
-  defp rebind(account, node_id, now) do
+  defp rebind(account, node_id, others, now) do
     own =
       from(d in Device,
         where: d.node_id == ^node_id and d.account_id == ^account.id and is_nil(d.removed_at)
@@ -116,19 +131,18 @@ defmodule SixnetAccounts.Cli.Tokens do
 
     if Repo.exists?(own) do
       lock_binding(node_id)
+      :ok = end_bound(node_id, [account.id | others], now)
 
-      for token <-
-            Repo.all(
-              from(t in CliToken,
-                where: t.node_id == ^node_id and is_nil(t.revoked_at),
-                lock: "FOR UPDATE"
-              )
-            ) do
-        end_token(token, now)
+      # One bound since the caller looked, by an account whose row is not
+      # held here. Its row cannot be taken now, after others.
+      if Repo.exists?(from(t in CliToken, where: t.node_id == ^node_id and is_nil(t.revoked_at))) do
+        {:error, :taken}
+      else
+        :ok = DeviceExpiry.renew(node_id, now)
+        {:ok, node_id}
       end
-
-      :ok = DeviceExpiry.renew(node_id, now)
-      node_id
+    else
+      {:ok, nil}
     end
   end
 
@@ -291,6 +305,85 @@ defmodule SixnetAccounts.Cli.Tokens do
   end
 
   @doc """
+  The accounts that have a token bound to the device that has not been
+  ended, read without a lock.
+
+  A device is one node whoever has it, so a token bound to it can be an
+  account's that had the node before. Whatever ends the tokens bound to a
+  device asks this before its transaction begins, and takes those accounts'
+  rows with its own (`lock_accounts/3`).
+  """
+  @spec holders(Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def holders(node_id) do
+    Repo.all(
+      from(t in CliToken,
+        where: t.node_id == ^node_id and is_nil(t.revoked_at),
+        distinct: true,
+        select: t.account_id
+      )
+    )
+  end
+
+  @doc """
+  Takes the caller's own account row and the rows of `others`, all of them
+  in the order of their ids, and before any token's row. Two transactions
+  that each end a token of the other's account then wait in turn, where
+  taking one's own row first and the other's after a token would have each
+  wait for the other.
+
+  The caller's own is taken by `lock`, whose answer is returned, and the
+  others as an ending takes them (`lock_account/1`). An account among
+  `others` that is not there any more has no token left to end.
+  """
+  @spec lock_accounts(Ecto.UUID.t(), [Ecto.UUID.t()], (Ecto.UUID.t() -> result)) :: result
+        when result: term()
+  def lock_accounts(own, others, lock) when is_function(lock, 1) do
+    true = Repo.in_transaction?()
+
+    {before, later} =
+      others |> Enum.uniq() |> List.delete(own) |> Enum.sort() |> Enum.split_with(&(&1 < own))
+
+    lock_each(before)
+    result = lock.(own)
+    lock_each(later)
+    result
+  end
+
+  @doc "Takes the rows of several accounts, in the order of their ids."
+  @spec lock_accounts([Ecto.UUID.t()]) :: :ok
+  def lock_accounts(ids) do
+    true = Repo.in_transaction?()
+    ids |> Enum.uniq() |> Enum.sort() |> lock_each()
+  end
+
+  defp lock_each(ids) do
+    for id <- ids,
+        do: Repo.one(from(a in Account, where: a.id == ^id, lock: "FOR NO KEY UPDATE"))
+
+    :ok
+  end
+
+  @doc """
+  Ends the tokens bound to the device that are the given accounts', each as
+  `end_token/2` does. The caller holds those accounts' rows
+  (`lock_accounts/3`). A token of any other account is left as it is.
+  """
+  @spec end_bound(Ecto.UUID.t(), [Ecto.UUID.t()], DateTime.t()) :: :ok
+  def end_bound(node_id, account_ids, now) do
+    true = Repo.in_transaction?()
+
+    bound =
+      from(t in CliToken,
+        where: t.node_id == ^node_id and t.account_id in ^account_ids and is_nil(t.revoked_at),
+        order_by: t.id,
+        lock: "FOR UPDATE"
+      )
+
+    for token <- Repo.all(bound), do: end_token(token, now)
+    :ok
+  end
+
+  @doc """
   Ends a token in the caller's transaction, which holds the account's row
   (`lock_account/1`), and holds enrolling as `hold_outstanding/2` does.
   """
@@ -342,58 +435,59 @@ defmodule SixnetAccounts.Cli.Tokens do
     end
   end
 
-  # A hold that is still on is widened, never narrowed. So is one that is over
-  # and has not been set against the account's devices yet: the reader was not
-  # there for it, and replacing it would lose the devices that joined in it.
-  # The new hold then runs from the start of the old one, the time between
-  # them included.
-  #
-  # Either way the devices the account already has are to be set against the
-  # window again (`SixnetAccounts.Control.Events`): one of them may have
-  # registered in it and been seen before there was a hold.
+  # A window of its own, whatever others the account has: none is widened,
+  # joined or replaced. The devices the account already has are set against
+  # it by the events reader (`SixnetAccounts.Control.Events`): one of them may
+  # have registered in it and been seen before there was a hold.
   defp hold(account_id, from, until) do
-    account =
-      Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
+    :ok = lock_account(account_id)
 
-    {from, until} =
-      if account.enrolment_hold_until &&
-           (is_nil(account.enrolment_hold_assessed_at) or
-              DateTime.compare(account.enrolment_hold_until, from) == :gt),
-         do:
-           {earliest(account.enrolment_hold_from || from, from),
-            latest(account.enrolment_hold_until, until)},
-         else: {from, until}
-
-    Repo.update_all(from(a in Account, where: a.id == ^account_id),
-      set: [
-        enrolment_hold_from: from,
-        enrolment_hold_until: until,
-        enrolment_hold_assessed_at: nil,
-        updated_at: DateTime.utc_now()
-      ]
-    )
-
+    Repo.insert!(%EnrolmentHold{account_id: account_id, held_from: from, held_until: until})
     :ok
   end
 
   defp earliest(a, b), do: if(DateTime.compare(a, b) == :gt, do: b, else: a)
-  defp latest(a, b), do: if(DateTime.compare(a, b) == :lt, do: b, else: a)
 
   @doc """
   When the account may enrol again, or `nil` if it may now.
 
-  That is a little after the hold ends. The events consumer removes a device
-  that registered in the hold, allowing for the control API's clock to be a
-  few seconds from this one's either way (`Devices.registered_within?/3`). So
-  the end is padded by twice that, and a second more, so that a device which
-  joins as soon as it is allowed to is never taken for one that joined in the
-  hold.
+  That is a little after its last hold ends (`settle_seconds/0`), so that a
+  device which joins as soon as it is allowed to is never taken for one that
+  joined in the hold.
+
+  A hold the release before this one has written on the account's own row
+  counts from when it is written, before the events reader has made a
+  window of it.
   """
   @spec held_until(Account.t()) :: DateTime.t() | nil
-  def held_until(%Account{enrolment_hold_until: nil}), do: nil
+  def held_until(%Account{id: id}) do
+    windows =
+      Repo.one(from(h in EnrolmentHold, where: h.account_id == ^id, select: max(h.held_until)))
 
-  def held_until(%Account{enrolment_hold_until: until}) do
-    until = DateTime.add(until, 2 * Devices.skew_seconds() + 1)
-    if DateTime.compare(until, DateTime.utc_now()) == :gt, do: until
+    # One the release before this one wrote on the account's own row, while
+    # both run. It holds from when it is written, and not only from when the
+    # events reader has made a window of it.
+    row = Repo.one(from(a in Account, where: a.id == ^id, select: a.enrolment_hold_until))
+
+    case Enum.max(Enum.reject([windows, row], &is_nil/1), DateTime, fn -> nil end) do
+      nil ->
+        nil
+
+      until ->
+        until = DateTime.add(until, settle_seconds())
+        if DateTime.compare(until, DateTime.utc_now()) == :gt, do: until
+    end
   end
+
+  @doc """
+  How long after a hold's end nothing more can be taken to have registered
+  in it, in seconds.
+
+  The events reader removes a device that registered in a hold, allowing for
+  the control API's clock to be a few seconds from this one's either way
+  (`Devices.registered_within?/3`). So the end is padded by twice that, and
+  a second more.
+  """
+  @spec settle_seconds() :: pos_integer()
+  def settle_seconds, do: 2 * Devices.skew_seconds() + 1
 end

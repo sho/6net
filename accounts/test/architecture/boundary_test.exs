@@ -126,10 +126,11 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
   # node-facing route there is here is its own withdrawal, passed on as it
   # came (`SixnetAccountsWeb.NodeWithdrawalController`). It is named where it
   # is served, where it is sent, and where both are tested.
+  @router "lib/sixnet_accounts_web/router.ex"
   @withdrawal [
     @client,
     "lib/sixnet_accounts_web/controllers/node_withdrawal_controller.ex",
-    "lib/sixnet_accounts_web/router.ex",
+    @router,
     "test/sixnet_accounts_web/node_withdrawal_test.exs"
   ]
 
@@ -140,9 +141,22 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
     named = offenders(&(&1 =~ "/overlay"), service_files())
     assert Enum.sort(named) == Enum.sort(@withdrawal)
 
-    for path <- named do
-      assert node_routes(files()[path]) -- ["/overlay/self/revoke", "/overlay/self"] == [], path
+    # Each names the one route whole. The router names it in two parts, the
+    # scope and the route within it, so what it serves is read from what it
+    # serves and not from its text.
+    for path <- named -- [@router] do
+      assert node_routes(files()[path]) == ["/overlay/self/revoke"], path
     end
+
+    assert node_routes(files()[@router]) == ["/overlay/self"]
+
+    served =
+      for %{path: "/overlay" <> _rest} = route <- SixnetAccountsWeb.Router.__routes__(),
+          do: {route.verb, route.path, route.plug, route.plug_opts}
+
+    assert served == [
+             {:post, "/overlay/self/revoke", SixnetAccountsWeb.NodeWithdrawalController, :revoke}
+           ]
 
     # The one call that is sent there is the client's, and has no credential
     # of this service's in it.

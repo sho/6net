@@ -35,7 +35,7 @@ defmodule SixnetWeb.Endpoint do
   end
 
   plug Plug.RequestId
-  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint], log: {__MODULE__, :log_level, []}
 
   plug Plug.Parsers,
     parsers: [:urlencoded, :multipart, :json],
@@ -47,4 +47,38 @@ defmodule SixnetWeb.Endpoint do
   plug Plug.Head
   plug Plug.Session, @session_options
   plug SixnetWeb.Router
+
+  @doc """
+  The level a request's two lines are logged at ("POST /path", "Sent 200 in
+  1ms"): `:info`, and not at all for a node's own withdrawal.
+
+  That route looks at every request before anything has said who sent it, and
+  nothing counts a sender out first (`SixnetWeb.NodeRevokeController`). A
+  withdrawal that is made is in the node's ledger; one that is refused
+  changes nothing. So its requests are not worth two lines each, and it has
+  none. A route's own `log: false` is about another line, the router's.
+
+  The route is known as the router knows it, by its segments with their
+  percent-encoding undone, and not by how the path was spelled:
+  `/overlay/self/revoke/`, `//overlay/self/revoke` and
+  `/overlay/self/%72evoke` all reach it.
+
+  This does not make the service one that cannot be made to log. A request
+  for any path that is no route still writes its two lines, as it does on
+  every service of this kind, and what bounds those is in front of the
+  service and not here.
+  """
+  @spec log_level(Plug.Conn.t()) :: Logger.level() | false
+  def log_level(%Plug.Conn{path_info: path_info}) do
+    if self_revoke?(path_info), do: false, else: :info
+  end
+
+  defp self_revoke?([_overlay, _self, _revoke] = path_info) do
+    Enum.map(path_info, &URI.decode/1) == ["overlay", "self", "revoke"]
+  rescue
+    # A segment that is no percent-encoding of anything is no route's.
+    ArgumentError -> false
+  end
+
+  defp self_revoke?(_path_info), do: false
 end
