@@ -1060,11 +1060,54 @@ renewed, closes or is let go of:
 - `gateway` and `egress` in the config are the ones the tenant's own networks
   give the device now, in every revision, whichever tenant's gateway the device
   itself uses. Both are null where those networks alone would give it no config.
+  Reading them writes nothing: the gateway's `ca_pem` is null until a render
+  has made the root.
 - `revision` and `at` count and date the changes to what this tenant is shown,
   from 1, and `?revision=` takes that number. A change to `gateway` or `egress`
   alone is not counted.
+- A revision counts only if the tenant has a place in it. So nothing from
+  before the tenant had the device is counted or dated. And a tenant whose own
+  claim has lapsed, or whose own networks have closed, reads the last config it
+  had a place in, with its `grants` and no `lapsed`, as it does of a device it
+  has alone. The config that tells the device where it lapsed is written only
+  while another tenant has the device, so showing it would say whether one
+  does. The tenant learns of its own lapse from `claim_lapsed` on the node and
+  from `GET /check`. Its World is counted from the first with an address of its
+  own, and reads empty after a lapse, as it does for any device.
+- Only the newest 200 stored revisions of each document are read. A device
+  with more is numbered within those, so its numbers start from the oldest of
+  them and move down as older ones leave.
 - `stale_config_revisions` in `health` lists the device only for a config this
-  tenant would read differently from the last, under the same number.
+  tenant would read differently from the last, under the same number. So a
+  tenant does not see such a device as behind on a change to its gateway, its
+  egress or the root alone.
+
+What this reading does not do:
+
+- **It says what the tenant's own networks give the device, and not what the
+  device does.** The device has one config, with one `gateway` and one
+  `egress`: those of the tenant that has had it longest. A tenant that came to
+  it later is shown its own, and the device uses neither. Such a tenant must
+  not treat its egress allowlist as a control on that device. The device's
+  traffic leaves through the other tenant's exit, under the other tenant's
+  list.
+- **It does not hide that another tenant has, or has had, the device.** What
+  the other's claim is doing is not shown. That there is one can be worked
+  out: the numbers are not those of a device the tenant has alone, they start
+  again when a second tenant first attaches, `gateway` is null in every
+  revision while the tenant's own networks have no gateway, and the read is
+  slower. Hiding that needs one way of reading every device, which this is
+  not.
+- **A tenant's own change can wait on the other tenant's gateway.** A device
+  is given no new documents while any network it is in has no gateway, so a
+  change made meanwhile is not in what the tenant reads until the other
+  tenant's gateway is back. Only what the device has lost is written.
+- **`fan_out.lag` in `health` counts every tenant's changes.**
+- **The numbers do not survive pruning.** They are counted from the stored
+  revisions, by position. Nothing prunes revisions today
+  (`Sixnet.Overlay.Render.Store.prune_revisions/2` has no caller). Before
+  anything does, the numbers have to come from stored facts that pruning
+  leaves.
 
 A tenant that has let the device go is answered the same whether or not another
 still has it, and the same as for any node it revoked. What the node was can
@@ -1113,6 +1156,12 @@ whatever a machine's clock says. It does not wait for anything in another
 tenant's networks: a device that cannot be rendered whole, because another
 network it is in has no gateway for the moment, is still written without
 what it lost. That is so too for a closed network and a removed device.
+
+Nor does a peer that cannot be rendered whole keep its rule for the device.
+The World it holds is written again without every rule that names an address
+no node has a live place at any more. A World that cannot be rendered is given
+nothing new, though. If the device comes back while the peer still waits for
+its own gateway, the peer has no rule for it until that gateway is there.
 
 Renewing the claim puts the device back as it was, with the same addresses,
 names, services and paths. Every change of the expiry has the device and

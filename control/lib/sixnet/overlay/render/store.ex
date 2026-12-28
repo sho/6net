@@ -534,6 +534,13 @@ defmodule Sixnet.Overlay.Render.Store do
 
   Never touches a node's latest revision, whatever its age — a node whose World
   has not moved in a year still has to have one to serve.
+
+  **Nothing calls this, and nothing may until one thing is done.** A tenant
+  reads a device another tenant has too by numbers of its own, which
+  `Sixnet.Overlay.TenantView` counts from the stored revisions by position.
+  Deleting the old ones renumbers the rest for that tenant, and how far they
+  moved says how many of the other tenant's changes went. That numbering must
+  come from stored facts that survive pruning before retention is switched on.
   """
   @spec prune_revisions(Ecto.Repo.t(), DateTime.t()) ::
           {:ok, %{world_revisions: non_neg_integer(), node_config_revisions: non_neg_integer()}}

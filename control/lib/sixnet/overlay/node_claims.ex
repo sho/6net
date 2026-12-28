@@ -236,6 +236,33 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc "Those of these nodes a tenant other than this one has ever claimed, in one read."
+  @spec others([Ecto.UUID.t()], tenant_id()) :: MapSet.t(Ecto.UUID.t())
+  def others(node_ids, tenant_id) do
+    from(claim in NodeClaim,
+      where: claim.node_id in ^node_ids,
+      where: fragment("? IS DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id)),
+      distinct: true,
+      select: claim.node_id
+    )
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  @doc "Those of these nodes the tenant is the one that enrolled, in one read."
+  @spec enrolled_among([Ecto.UUID.t()], tenant_id()) :: MapSet.t(Ecto.UUID.t())
+  def enrolled_among(node_ids, tenant_id) do
+    from(claim in NodeClaim,
+      where: claim.node_id in ^node_ids,
+      distinct: claim.node_id,
+      order_by: [asc: claim.node_id, asc: claim.claimed_at, asc: claim.id],
+      select: {claim.node_id, claim.tenant_id}
+    )
+    |> Repo.all()
+    |> MapSet.new(fn {node_id, enroller} -> enroller == tenant_id && node_id end)
+    |> MapSet.delete(false)
+  end
+
   @doc "The tenant a network belongs to."
   @spec tenant_of(Ecto.UUID.t()) :: tenant_id()
   def tenant_of(network_id),

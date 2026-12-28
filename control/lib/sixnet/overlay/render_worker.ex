@@ -118,14 +118,21 @@ defmodule Sixnet.Overlay.RenderWorker do
       it is rendered whole when there is one. The same holds for a node left
       with only places it holds through a link, which is `:ungranted`.
 
-      **What a peer has lost is not.** Only the node's own places are
-      compared. A rule in the World it holds that names a peer whose claim
-      has since lapsed, or whose place has ended, stays until the node is
-      rendered whole. The rule names an address that the peer's own World no
-      longer has and that no other node is ever given. Taking it out here
-      could not be undone here: a node waiting for one organization's
-      gateway, whose peer came back in another, would be without the rule
-      until its own gateway was there.
+      **What a peer has lost is taken away too.** A rule in the World it
+      holds that names a peer's address stays only while that address is some
+      node's live place. Once the peer's claim has lapsed or been released,
+      its organization closed or its grant ended, the World is written again
+      without every rule that address is an end of, as it is for an address
+      of the node's own. A path is closed at both its ends, or a node that
+      waits would go on admitting whatever came from an address its tenant
+      had been told was out.
+
+      What that costs is the way back. Nothing can be put into a World that
+      cannot be rendered, so a peer that returns, by a renewed claim or a
+      reopened organization, is not given its rule again in the World of a
+      node that still waits. That node lacks the rule until its own gateway
+      is there and it is rendered whole, however much sooner the peer came
+      back.
     * `:closed` — every live grant the node holds is in a closed
       organization, or in one whose tenant's claim on the node has lapsed.
       This one may write: an empty World over the one the node held, once.
@@ -382,18 +389,78 @@ defmodule Sixnet.Overlay.RenderWorker do
   For `Sixnet.Overlay.TenantView`, which shows a tenant these in place of the
   stored ones: the stored document names the home's, and which tenant is home
   moves with another tenant's claim.
+
+  It is a read and writes nothing. A render mints the CA's root where there is
+  none; this names the root there is, and `ca_pem` is nil where there is none
+  yet. Nor does it load what the rest of the document is rendered from: only
+  the tenant's places on the node, their gateways, and the rows
+  `Sixnet.Overlay.Render.home_for/6` reads.
   """
   @spec home_alone(Ecto.UUID.t(), Ecto.UUID.t()) :: %{String.t() => map() | nil}
   def home_alone(node_id, tenant_id) do
-    Repo.transact(fn ->
-      node = Repo.get!(Node, node_id)
+    {:ok, home} =
+      Repo.transact(fn ->
+        {:ok, home(Repo.get!(Node, node_id), Store.clock(Repo), tenant_id)}
+      end)
 
-      case inputs(node, Store.clock(Repo), tenant_id) do
-        {:ok, inputs} -> {:ok, Map.take(config(node, inputs, nil), ["gateway", "egress"])}
-        _no_document -> {:ok, %{"gateway" => nil, "egress" => nil}}
-      end
-    end)
-    |> then(fn {:ok, home} -> home end)
+    home
+  end
+
+  @no_home %{"gateway" => nil, "egress" => nil}
+
+  # `inputs/3` for those two keys. The same places, home and gateways, since a
+  # node with a place whose network has no gateway is given no config, and
+  # then the home's selected relay, that relay's host's place and the gateway's.
+  defp home(%Node{status: :revoked}, _now, _tenant_id), do: @no_home
+
+  defp home(%Node{} = node, now, tenant_id) do
+    with {:ok, places, _lapsed} <- live_places(node.id, now, tenant_id),
+         [home | _rest] = direct_places <- Enum.filter(places, &is_nil(&1.link_id)),
+         {:ok, gateways} <- gateways(direct_places, places) do
+      gateway = Map.fetch!(gateways, home.organization_id)
+      org_egress = EgressSelection.get(home.organization_id)
+      relay = selected(org_egress)
+      grants = places_of([gateway | relay], now)
+      # The node's paths say whether it may use the relay. None is selected
+      # where there is no relay to ask it of.
+      paths = if relay == [], do: [], else: ReachGrants.active_for_node(node.id, now)
+
+      Render.home_for(node, grants, [gateway | relay], paths, org_egress, %{
+        now: now,
+        gateway: %{
+          address: Render.address(place!(grants, gateway.node_id, home.organization_id)),
+          port: gateway.port,
+          ca_pem: CA.read_trust_pem()
+        }
+      })
+    else
+      _no_document -> @no_home
+    end
+  end
+
+  # The service an organization has selected as its relay, as `services/5`
+  # loads it: whatever its status, and not one of a closed organization.
+  defp selected(%{selected_service_id: nil}), do: []
+
+  defp selected(%{selected_service_id: service_id}) do
+    NodeService
+    |> where([service], service.id == ^service_id)
+    |> join(:inner, [service], org in assoc(service, :organization), on: is_nil(org.closed_at))
+    |> preload(:organization)
+    |> Repo.all()
+  end
+
+  # The place each of these services is hosted at, as `grants/5` loads it.
+  defp places_of(services, now) do
+    node_ids = services |> Enum.map(& &1.node_id) |> Enum.uniq()
+    org_ids = services |> Enum.map(& &1.organization_id) |> Enum.uniq()
+
+    NodeGrant
+    |> where([grant], grant.node_id in ^node_ids and grant.organization_id in ^org_ids)
+    |> join(:inner, [grant], org in assoc(grant, :organization), on: is_nil(org.closed_at))
+    |> preload(:organization)
+    |> Repo.all()
+    |> ClaimExpiry.view(now)
   end
 
   # The lock first, then the clock, then the first row. See the moduledoc for
@@ -417,7 +484,7 @@ defmodule Sixnet.Overlay.RenderWorker do
     case inputs(node, now) do
       {:ok, inputs} -> write(node, inputs)
       :closed -> withdraw(node, now)
-      {:narrow, reason, places} -> narrow(node, places, reason)
+      {:narrow, reason, places} -> narrow(node, places, reason, now)
       {:skip, reason} -> {:ok, reason}
     end
   end
@@ -515,12 +582,17 @@ defmodule Sixnet.Overlay.RenderWorker do
     case {places, lapsed ++ closed} do
       {[], []} -> {:skip, :ungranted}
       {[], [_ | _]} -> :closed
-      {places, _out} -> {:ok, home_first(places, node_id), lapsed}
+      {places, _out} -> {:ok, home_first(places, node_id, tenant), lapsed}
     end
   end
 
-  defp home_first(places, node_id) do
-    tenants = node_id |> NodeClaims.live() |> Enum.map(& &1.tenant_id)
+  # One tenant's places are in one tenant, so there is no order of tenants to
+  # read for them.
+  defp home_first(places, node_id, tenant) do
+    tenants =
+      if tenant == :every,
+        do: node_id |> NodeClaims.live() |> Enum.map(& &1.tenant_id),
+        else: [tenant]
 
     # The platform's gateway has places in tenants that have no claim on it.
     # They come after its own, in prefix order as ever.
@@ -636,15 +708,16 @@ defmodule Sixnet.Overlay.RenderWorker do
   # ── What cannot be rendered, less what was lost ───────────────────────────
   #
   # `places` are the node's live ones. The World it holds is written again
-  # without any address that is not among them, and is otherwise left as it
-  # is: see `:awaiting_gateway` in the moduledoc. A node that has lost nothing
-  # writes nothing, as before.
-  defp narrow(%Node{} = node, places, reason) do
+  # without any address of its own that is not among them, and without any
+  # address of a peer that is no live place any more, and is otherwise left as
+  # it is: see `:awaiting_gateway` in the moduledoc. A node whose World names
+  # nothing that is gone writes nothing, as before.
+  defp narrow(%Node{} = node, places, reason, now) do
     kept = Enum.map(places, &Render.address/1)
 
     with %{rendered: %{"addresses" => held_addresses} = held} = latest <-
            Store.latest_world(node.id),
-         [_ | _] = gone <- held_addresses -- kept do
+         [_ | _] = gone <- (held_addresses -- kept) ++ ended(held, held_addresses, now) do
       world = held |> Render.without(gone, kept) |> Map.put("revision", next_revision(latest))
 
       with {:ok, {_revision, _change}} <-
@@ -653,6 +726,46 @@ defmodule Sixnet.Overlay.RenderWorker do
     else
       _nothing_lost -> {:ok, reason}
     end
+  end
+
+  # The addresses a held World's rules name, other than the node's own, that
+  # no node has a live place at now: its claim lapsed or was released, its
+  # organization closed, its grant ended. A place is looked up by the pair an
+  # address is made of, its organization's prefix and its host index.
+  defp ended(held, own, now) do
+    named =
+      for rule <- Map.get(held, "filters", []),
+          text <- List.wrap(rule["src"]) ++ List.wrap(rule["dst"]),
+          is_binary(text),
+          address = text |> String.split("/") |> hd(),
+          address not in own,
+          {:ok, prefix, host_index} <- [Prefix.locate(address)],
+          uniq: true,
+          do: {address, prefix, host_index}
+
+    live =
+      if named == [] do
+        MapSet.new()
+      else
+        NodeGrant
+        |> join(:inner, [grant], org in assoc(grant, :organization), on: is_nil(org.closed_at))
+        |> where([grant, org], grant.status == :active)
+        |> where(
+          [grant, org],
+          org.overlay_prefix in ^Enum.uniq(for {_, prefix, _} <- named, do: prefix)
+        )
+        |> where(
+          [grant, org],
+          grant.host_index in ^Enum.uniq(for {_, _, index} <- named, do: index)
+        )
+        |> preload(:organization)
+        |> Repo.all()
+        |> ClaimExpiry.view(now)
+        |> Enum.filter(&(&1.status == :active))
+        |> MapSet.new(&Render.address/1)
+      end
+
+    for {address, _prefix, _host_index} <- named, address not in live, do: address
   end
 
   defp empty_world(%Node{} = node, now, latest) do

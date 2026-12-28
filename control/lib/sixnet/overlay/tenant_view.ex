@@ -33,13 +33,44 @@ defmodule Sixnet.Overlay.TenantView do
       dated when that change was stored. A numbered revision is asked for by
       that number. A change to `gateway` or `egress` alone is not counted, its
       own included, since those are not read from the stored document.
+    * **A document the tenant has no place in** is written for the other
+      tenant alone, and whether one is written says whether the other's claim
+      is live. So a revision counts for a tenant only if the tenant has a
+      place in it. See "A revision the tenant has no place in".
     * **Each place's `origin`** is written once a second tenant has the node
       and no longer when it is the enrolling tenant's alone again. The
       enrolling tenant is shown its places without it: the document's own
       `origin` says the same.
 
-  Every stored revision of the device is read to count them, which is why
+  The stored revisions of the device are read to count them, which is why
   this is not how a device one tenant has is read.
+
+  ## A revision the tenant has no place in
+
+  A config in which the tenant has no `grants` is not counted. One is written
+  when the tenant's claim lapses or its networks close while the other
+  tenant's claim is live, to tell the device where it lapsed, and none is
+  written when the other's is not: the device is then given no config at all
+  (`Sixnet.Overlay.RenderWorker`, "A closed organization"). A tenant can lapse
+  and renew its own claim when it likes, so counting that config would let it
+  ask whether the other tenant's claim is live. It reads the last config it
+  had a place in, as it does of a device it has alone, and learns of its own
+  lapse where it does for any device: `claim_lapsed` on the node, and the
+  path check. Nor are the configs from before the tenant had the device
+  counted, which are the other tenant's history and dated by it.
+
+  A World is counted from the first in which the tenant has an address. After
+  that one with none of its addresses is counted, because one is written
+  whoever else has the device: the World of a device the tenant has alone is
+  written empty when its claim lapses.
+
+  ## How much is read
+
+  The newest `history/0` stored revisions of each document, and no more: a
+  device's history has no end, and a read of it must have one. A device with
+  more stored revisions than that is numbered within them, so its numbers
+  start again from the oldest of those and move as older ones leave. That is
+  what pruning would do too (`Sixnet.Overlay.Render.Store.prune_revisions/2`).
   """
 
   import Ecto.Query
@@ -54,6 +85,12 @@ defmodule Sixnet.Overlay.TenantView do
 
   @type revision :: %{required(:rendered) => map(), optional(atom()) => term()} | nil
 
+  @history 200
+
+  @doc "How many of a shared device's stored revisions of each document are read: the newest."
+  @spec history() :: pos_integer()
+  def history, do: @history
+
   @doc "Whether the device is, or has been, another tenant's as well as this one's."
   @spec shared?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
   def shared?(node_id, tenant_id), do: NodeClaims.another?(node_id, tenant_id)
@@ -67,62 +104,128 @@ defmodule Sixnet.Overlay.TenantView do
           %{world: revision(), config: revision()}
   def own(node_id, tenant_id, revision) do
     own = networks(tenant_id)
+    enrolled? = NodeClaims.enrolled_for?(node_id, tenant_id)
+    stored = &(&1 |> stored([node_id]) |> Map.get(node_id, []))
 
     %{
-      world: node_id |> worlds(own) |> pick(revision),
-      config: node_id |> configs(tenant_id, own) |> pick(revision)
+      world: WorldRevision |> stored.() |> worlds(own) |> pick(revision),
+      config:
+        NodeConfigRevision
+        |> stored.()
+        |> configs(own, enrolled?)
+        |> pick(revision)
+        |> at_home(node_id, tenant_id)
     }
   end
 
   @doc """
-  An entry of `Sixnet.Overlay.Health`'s `stale_config_revisions` as the tenant
-  reads it, in a list: none where the config that is newer than the node's
-  last heartbeat is no different to this tenant, and otherwise the entry with
-  the tenant's own number and time for it.
-  """
-  @spec stale(%{node_id: Ecto.UUID.t(), last_seen_at: DateTime.t()}, Ecto.UUID.t()) :: [map()]
-  def stale(%{node_id: node_id, last_seen_at: seen} = entry, tenant_id) do
-    if shared?(node_id, tenant_id) do
-      case node_id |> configs(tenant_id, networks(tenant_id)) |> List.last() do
-        %{revision: revision, at: at} ->
-          if DateTime.compare(at, seen) == :gt,
-            do: [%{entry | latest: revision, rendered_at: at}],
-            else: []
+  `Sixnet.Overlay.Health`'s `stale_config_revisions` as the tenant reads them.
+  An entry for a device another tenant has too is left out where the config
+  that is newer than the node's last heartbeat is no different to this tenant,
+  and otherwise has the tenant's own number and time for it.
 
-        nil ->
-          []
-      end
+  The devices are read together: however many of them are shared, it is one
+  read of which are, one of which the tenant enrolled and one of their
+  configs.
+  """
+  @spec stale([entry], Ecto.UUID.t()) :: [entry]
+        when entry: %{node_id: Ecto.UUID.t(), last_seen_at: DateTime.t()}
+  def stale([], _tenant_id), do: []
+
+  def stale(entries, tenant_id) do
+    shared = entries |> Enum.map(& &1.node_id) |> NodeClaims.others(tenant_id)
+
+    if MapSet.size(shared) == 0 do
+      entries
     else
-      [entry]
+      own = networks(tenant_id)
+      enrolled = NodeClaims.enrolled_among(MapSet.to_list(shared), tenant_id)
+      stored = stored(NodeConfigRevision, MapSet.to_list(shared))
+
+      Enum.flat_map(entries, fn %{node_id: node_id} = entry ->
+        if node_id in shared do
+          stored
+          |> Map.get(node_id, [])
+          |> configs(own, node_id in enrolled)
+          |> List.last()
+          |> behind(entry)
+        else
+          [entry]
+        end
+      end)
     end
   end
 
-  defp worlds(node_id, own), do: WorldRevision |> stored(node_id) |> numbered(&world(&1, own))
-
-  defp configs(node_id, tenant_id, own) do
-    enrolled? = NodeClaims.enrolled_for?(node_id, tenant_id)
-    home = RenderWorker.home_alone(node_id, tenant_id)
-
-    NodeConfigRevision
-    |> stored(node_id)
-    |> numbered(&(&1 |> config(own, enrolled?) |> Map.merge(home) |> places(enrolled?)))
+  defp behind(%{revision: revision, at: at}, %{last_seen_at: seen} = entry) do
+    if DateTime.compare(at, seen) == :gt,
+      do: [%{entry | latest: revision, rendered_at: at}],
+      else: []
   end
 
-  defp stored(schema, node_id) do
-    Repo.all(
-      from(row in schema,
-        where: row.node_id == ^node_id,
-        order_by: row.revision,
-        select: map(row, [:revision, :renderer_version, :rendered, :at])
-      )
+  defp behind(nil, _entry), do: []
+
+  # From the first the tenant has an address in. See "A revision the tenant
+  # has no place in".
+  defp worlds(revisions, own) do
+    revisions
+    |> each(&world(&1, own))
+    |> Enum.drop_while(&(not placed?(&1, "addresses")))
+    |> numbered()
+  end
+
+  # Those the tenant has a place in, without `gateway` and `egress`: they are
+  # the same in every revision the tenant reads (`at_home/3`), so they number
+  # nothing.
+  defp configs(revisions, own, enrolled?) do
+    revisions
+    |> each(
+      &(&1
+        |> config(own, enrolled?)
+        |> Map.drop(["gateway", "egress"])
+        |> places(enrolled?))
     )
+    |> Enum.filter(&placed?(&1, "grants"))
+    |> numbered()
   end
+
+  defp at_home(nil, _node_id, _tenant_id), do: nil
+
+  defp at_home(%{rendered: rendered} = revision, node_id, tenant_id),
+    do: %{revision | rendered: Map.merge(rendered, RenderWorker.home_alone(node_id, tenant_id))}
+
+  # The newest `@history` revisions of each node, oldest first, by node.
+  defp stored(schema, node_ids) do
+    newest =
+      from(row in schema,
+        where: row.node_id in ^node_ids,
+        select: %{
+          node_id: row.node_id,
+          revision: row.revision,
+          renderer_version: row.renderer_version,
+          rendered: row.rendered,
+          at: row.at,
+          age: over(row_number(), partition_by: row.node_id, order_by: [desc: row.revision])
+        }
+      )
+
+    from(row in subquery(newest),
+      where: row.age <= @history,
+      order_by: [row.node_id, row.revision],
+      select: map(row, [:node_id, :revision, :renderer_version, :rendered, :at])
+    )
+    |> Repo.all()
+    |> Enum.group_by(& &1.node_id, &Map.delete(&1, :node_id))
+  end
+
+  defp each(revisions, cut),
+    do: Enum.map(revisions, &%{&1 | rendered: &1.rendered |> cut.() |> Map.delete("revision")})
+
+  defp placed?(%{rendered: rendered}, key), do: match?(%{^key => [_ | _]}, rendered)
 
   # The first of each run of revisions that are the same once cut, numbered in
   # order: the tenant's own revisions.
-  defp numbered(revisions, cut) do
+  defp numbered(revisions) do
     revisions
-    |> Enum.map(&%{&1 | rendered: &1.rendered |> cut.() |> Map.delete("revision")})
     |> Enum.dedup_by(& &1.rendered)
     |> Enum.with_index(1)
     |> Enum.map(fn {revision, number} ->

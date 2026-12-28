@@ -87,7 +87,7 @@ defmodule Sixnet.Api.Inspection do
            stale_config_revisions:
              health.stale_config_revisions
              |> Enum.filter(&(&1.node_id in own))
-             |> Enum.flat_map(&TenantView.stale(&1, tenant.id))
+             |> TenantView.stale(tenant.id)
        }}
     end
   end
