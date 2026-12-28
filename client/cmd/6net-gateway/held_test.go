@@ -119,6 +119,8 @@ func TestARunningGatewayHoldsItsStateDirectory(t *testing.T) {
 	case <-held:
 	case code := <-done:
 		t.Fatalf("exit %d before it was running:\n%s", code, stderr.String())
+	case <-time.After(45 * time.Second):
+		t.Fatalf("the gateway was not serving after 45s:\n%s", stderr.String())
 	}
 
 	if err := state.Exclusive(store.Dir, func(*state.Store) error { return nil }); !errors.Is(err, state.ErrBusy) {
@@ -126,9 +128,27 @@ func TestARunningGatewayHoldsItsStateDirectory(t *testing.T) {
 	}
 	// A second gateway on the directory, as a deploy starts one before the
 	// first is gone: it ends busy, and the first serves on.
+	// It does not wait for the directory. One that did not find it held
+	// would come up beside the first and stay: it is given ten seconds, so
+	// that it fails here by saying so.
 	var out, complaint lockedBuffer
-	if code := run(ctx, nil, &out, &complaint); code != exitcodes.Temporary {
-		t.Errorf("a second gateway on the directory exited %d, want %d:\n%s", code, exitcodes.Temporary, complaint.String())
+	second, stopSecond := context.WithCancel(ctx)
+	defer stopSecond()
+	ended := make(chan int, 1)
+	go func() { ended <- run(second, nil, &out, &complaint) }()
+	select {
+	case code := <-ended:
+		if code != exitcodes.Temporary {
+			t.Errorf("a second gateway on the directory exited %d, want %d:\n%s", code, exitcodes.Temporary, complaint.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Errorf("a second gateway on the directory was still running after 10s: it did not find the directory held. It said %q and %q", out.String(), complaint.String())
+		stopSecond()
+		select {
+		case <-ended:
+		case <-time.After(20 * time.Second):
+			t.Fatal("and it did not stop when it was told to")
+		}
 	}
 	if !strings.Contains(complaint.String(), "in use by another 6net program") || strings.Contains(out.String(), "joined as") {
 		t.Errorf("the second gateway said %q and %q, want that the directory is in use and no node joined", complaint.String(), out.String())
@@ -147,7 +167,11 @@ func TestARunningGatewayHoldsItsStateDirectory(t *testing.T) {
 	}
 
 	cancelRun()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the gateway had not stopped 30s after it was told to:\n%s", stderr.String())
+	}
 	if !closed.Load() || !heldAtClose.Load() {
 		t.Errorf("the node was closed on the way out: %v; with the directory still held then: %v", closed.Load(), heldAtClose.Load())
 	}

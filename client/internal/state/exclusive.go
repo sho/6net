@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -24,15 +25,24 @@ import (
 var ErrBusy = errors.New("the state directory is in use by another 6net program: one that is running this device, or a command that is changing it. Stop that program, or wait for the command to end")
 
 // ErrNoLocks reports a state directory on a file system that does not take
-// the lock (flock): some network file systems. Whether another program is
-// running the device cannot then be told, and that is not the same thing as
-// the directory being held, so it is not ErrBusy and nothing waits for it.
+// the lock (flock): some network file systems, and a sandbox that refuses
+// the call. Whether another program is running the device cannot then be
+// told, and that is not the same thing as the directory being held, so it is
+// not ErrBusy and nothing waits for it.
+//
+// What a lock answers with it carries the exit code Usage (exitcodes.Of).
+// Where the state directory is kept is the operator's, and it is as wrong on
+// the next start as on this one: Usage is the code that says so, and one the
+// unit `install` writes does not start the daemon again on. Without a code a
+// daemon ended with 1 and a gateway with 75, and each was started again
+// every two seconds to find the same file system.
 var ErrNoLocks = errors.New("the state directory is on a file system that does not take locks (flock), so nothing can tell whether another program is running this device. Keep the state directory on a local file system")
 
 // lock takes the exclusive lock on an open state directory without waiting.
 // A directory that is held is ErrBusy, with the exit code Temporary. Anything
 // else the system answers is not busy and is not read as busy: a file system
-// with no locks is ErrNoLocks, and the rest is the system's own error.
+// with no locks is ErrNoLocks, with the exit code Usage, and the rest is the
+// system's own error, with none.
 func lock(d *os.File, how int) error {
 	for {
 		err := flock(int(d.Fd()), how|unix.LOCK_NB)
@@ -44,7 +54,7 @@ func lock(d *os.File, how int) error {
 		case err == unix.EWOULDBLOCK:
 			return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w", d.Name(), ErrBusy))
 		case err == unix.ENOLCK, err == unix.ENOTSUP, err == unix.EOPNOTSUPP, err == unix.ENOSYS:
-			return fmt.Errorf("%s: %w (the system said: %v)", d.Name(), ErrNoLocks, err)
+			return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("%s: %w (the system said: %v)", d.Name(), ErrNoLocks, err))
 		default:
 			return fmt.Errorf("locking the state directory %s: %w", d.Name(), err)
 		}
@@ -292,6 +302,11 @@ func (s *Store) Held() error {
 // A directory that is not there is made, as the node would make it when it
 // first wrote its key. The caller keeps the lock for as long as the node is
 // up, and calls release when it is down.
+//
+// A directory this same program holds through Occupy is busy like any other
+// (ErrBusy, Temporary), and the error says that it is this program: an
+// application that brings a node up again without having closed the one it
+// had would otherwise be told to stop a program, and it is that program.
 func Occupy(dir string) (release func(), err error) {
 	if dir == "" {
 		return nil, errors.New("no state directory was given")
@@ -303,9 +318,44 @@ func Occupy(dir string) (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lock(d, unix.LOCK_EX); err != nil {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
 		d.Close()
 		return nil, err
 	}
-	return func() { d.Close() }, nil
+	which := occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
+	if err := lock(d, unix.LOCK_EX); err != nil {
+		d.Close()
+		occupied.Lock()
+		ours := occupied.dirs[which]
+		occupied.Unlock()
+		if ours && errors.Is(err, ErrBusy) {
+			return nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed. Close that node before bringing one up again", err)
+		}
+		return nil, err
+	}
+	occupied.Lock()
+	occupied.dirs[which] = true
+	occupied.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Forgotten before the lock is let go, so that nothing is told
+			// this program holds a directory that something else has taken
+			// since.
+			occupied.Lock()
+			delete(occupied.dirs, which)
+			occupied.Unlock()
+			d.Close()
+		})
+	}, nil
 }
+
+// occupant is a directory as the system knows it.
+type occupant struct{ dev, ino uint64 }
+
+// occupied is the directories this program holds through Occupy.
+var occupied = struct {
+	sync.Mutex
+	dirs map[occupant]bool
+}{dirs: map[occupant]bool{}}

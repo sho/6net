@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,6 +269,46 @@ func TestEveryLockAnswersAHeldDirectoryWithBusyAndTheCodeTemporary(t *testing.T)
 	}
 }
 
+// A directory this program holds for a node is busy like any other, and
+// the error says who holds it: an application that brings a node up again
+// without closing the one it had is told to close its own node, and not to
+// stop another program. Held by anything else, the error does not say that.
+func TestADirectoryThisProgramHoldsForANodeSaysSo(t *testing.T) {
+	const own = "The holder is this same program"
+	_, dir := stateDir(t)
+	release, err := Occupy(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Occupy(dir); !busy(err) || !strings.Contains(err.Error(), own) {
+		t.Errorf("Occupy on a directory this program holds = %v, want busy, saying that this program holds it", err)
+	}
+	// The same directory by another name is the same directory.
+	link := filepath.Join(filepath.Dir(dir), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Occupy(link); !busy(err) || !strings.Contains(err.Error(), own) {
+		t.Errorf("Occupy through a link = %v, want busy, saying that this program holds it", err)
+	}
+	// Let go twice, as a node closed twice does: the second does nothing.
+	release()
+	release()
+
+	err = Exclusive(dir, func(*Store) error {
+		_, err := Occupy(dir)
+		return err
+	})
+	if !busy(err) || strings.Contains(err.Error(), own) {
+		t.Errorf("Occupy on a directory a command holds = %v, want busy, and not that this program's node holds it", err)
+	}
+	again, err := Occupy(dir)
+	if err != nil {
+		t.Fatalf("Occupy on a directory that was let go = %v", err)
+	}
+	again()
+}
+
 // What the system answers a lock with is read as busy only when it says the
 // lock is held. A file system that takes no locks is its own error, and
 // anything else is the system's, so that nothing waits on, or retries, a
@@ -306,8 +347,10 @@ func TestOnlyAHeldLockIsReadAsBusy(t *testing.T) {
 				if !errors.Is(err, ErrNoLocks) || errors.Is(err, ErrBusy) {
 					t.Errorf("%s = %v, want ErrNoLocks and not ErrBusy", name, err)
 				}
-				if code, typed := exitcodes.Of(err); typed {
-					t.Errorf("%s = %v has the exit code %d, and nothing is to start again for it", name, err, code)
+				// Usage: one of the codes the unit does not start the daemon
+				// again on. The file system is the same one the next time.
+				if code, typed := exitcodes.Of(err); !typed || code != exitcodes.Usage {
+					t.Errorf("%s = %v has the exit code %d (typed %v), want %d, which nothing is started again for", name, err, code, typed, exitcodes.Usage)
 				}
 			}
 		})

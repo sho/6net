@@ -1277,12 +1277,22 @@ A state directory holds one device, and one program at a time runs it or
 changes it. Each of these takes the directory's lock before its node comes
 up and keeps it until it returns: `6net serve` (`sixnet.Client.Run`),
 `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `6net-gateway`, and
-`embedded.Join` and `embedded.Rejoin`, which keep it until the node is
-closed, by the application or because it ended. Each command that changes
+`embedded.Join` and `embedded.Rejoin`, which keep it until the application
+calls `Close` on the node. Each command that changes
 the identity takes it while it works: `join`, `leave`, `logout`, and `login`
 when it adds the device. Before, the daemon and the commands took it, and a
 relay, a proxy, a gateway or an embedded node started on a directory in use
 brought a second node up on the same key.
+
+An embedded node that ends does not let the directory go by ending. A node
+that was revoked closes itself, and the directory is free after that. One
+that ended for any other reason, its config channel refused for one, tells
+the application (`Options.OnEnded`, `Node.Ended`) and holds the directory
+until the application calls `Close`. So an application that calls `Rejoin`
+from `OnEnded` without closing the node that ended gets `state.ErrBusy`,
+where it used to get a second engine on the same key. The error says that
+the holder is this same program. Call `Close` on the node that ended, then
+`Rejoin`.
 
 Nothing waits for the lock. A directory that is held has one answer
 everywhere: an error that is `state.ErrBusy`
@@ -1317,11 +1327,28 @@ it is not there, and hold it. The lock is on the directory itself, whatever
 name led to it, so a `6net` command that names the same directory another
 way finds it in use.
 
-The lock is `flock` on the directory. A file system that does not take one
-answers `state.ErrNoLocks`, which says so and says to keep the state
-directory on a local file system: it is not read as busy, and nothing is
-started again for it by this client. Anything else the system answers is the
-system's own error.
+The lock is `flock` on the directory. A file system that does not take one,
+or a sandbox that refuses the call, answers `state.ErrNoLocks`, which says
+so and says to keep the state directory on a local file system. It is not
+read as busy. It carries exit code 2, `Usage`: where the state directory is
+kept is the operator's, and it is as wrong on the next start as on this one.
+`6net serve`, the commands and `6net-gateway` end with 2. The unit `6net
+install` writes does not start the daemon again on 2, and a container's
+restart policy should end on it as it does on the gateway's other refusals.
+launchd has no such list, and starts the daemon again after its throttle
+interval, as it does for every refusal. Before, the daemon ended with 1 and
+was started again every two seconds to find the same file system, and a
+gateway, a relay, a proxy or an embedded node took no lock and ran there.
+They do not start there now.
+
+A program that embeds the client gets the same error from `embedded.Join`,
+`embedded.Rejoin`, `join.Run`, `egress.RunRelay` and `egress.RunProxy`:
+`errors.Is(err, state.ErrNoLocks)` holds and `exitcodes.Of(err)` gives 2.
+It should not try again. It says so to its operator and stops, or ends with
+that code under a supervisor that does not start it again on 2.
+
+Anything else the system answers a lock with is the system's own error, with
+no exit code.
 
 What the lock does not see:
 
@@ -1809,9 +1836,11 @@ boot the gateway restarts from it, and the three one-shot variables can be
 unset. A bind mount, or a volume created before this image existed, must be
 `chown 65534:65534` first.
 
-Exit code 2 is fatal. It means a variable is missing or malformed, or the
+Exit code 2 is fatal. It means a variable is missing or malformed, the
 control plane refused the boot-time certificate fetch with a 401 because the two
-do not hold the same `OVERLAY_INGRESS_SECRET`. Exit code 3 is fatal too. It
+do not hold the same `OVERLAY_INGRESS_SECRET`, or the volume is on a file
+system that does not take locks
+([one program on a state directory](#one-program-on-a-state-directory)). Exit code 3 is fatal too. It
 includes a gateway that was revoked, which is learned as
 [above](#when-a-device-is-revoked): its volume is kept, and a new enrollment
 needs an empty one. Exit code 75 is retryable. Use a bounded `on-failure`

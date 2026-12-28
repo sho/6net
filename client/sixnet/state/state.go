@@ -33,11 +33,19 @@ var (
 	// exitcodes.Temporary (exitcodes.Of), which is what the 6net binaries
 	// exit with. What an application does with it is the application's:
 	// say that the device is already running, or try again later.
+	//
+	// An application that holds the directory itself, for an embedded node
+	// it has not closed, gets the same error from a second Join or Rejoin,
+	// and the error says that the holder is this same program: a node that
+	// ended holds its directory until Close.
 	ErrBusy = internal.ErrBusy
 
 	// ErrNoLocks is a state directory on a file system that does not take
 	// the lock, so that whether it is held cannot be told. It is not
-	// ErrBusy, and trying again does not help.
+	// ErrBusy, and trying again does not help: the error carries the exit
+	// code exitcodes.Usage (exitcodes.Of), which the 6net binaries exit
+	// with and which the unit `6net install` writes does not start the
+	// daemon again on. An application says so to its operator and stops.
 	ErrNoLocks = internal.ErrNoLocks
 )
 
