@@ -1972,7 +1972,8 @@ told() {
 }
 
 # restart_gateway: stops the gateway and starts it again on the identity it
-# keeps. It asks for a certificate as it starts.
+# keeps. It asks for a certificate as it starts. $RUN/gateway.gone is when
+# the one that was stopped was gone, before the next was started.
 restart_gateway() {
   local pid served deadline=$((SECONDS + 20))
   pid=$(cat "$RUN/pids/gateway")
@@ -1982,6 +1983,7 @@ restart_gateway() {
     [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not stop when told to"
     sleep 0.2
   done
+  clock > "$RUN/gateway.gone"
   launch_gateway
   deadline=$((SECONDS + 60))
   until [ "$(grep -c 'gateway: serving' "$RUN/log/gateway.log")" -gt "$served" ]; do
@@ -2373,6 +2375,26 @@ lease_closed_why() {
   fail "neither end of the stream $1 was told that access to it was withdrawn, and the gateway did not say that it closed it for that: $(ends "$1"); the lines looked for in the gateway's log: $lease… (node service $service): the service was withdrawn; or $node"
 }
 
+# told_at_the_stop NAME: the listening end of a stream through a gateway
+# lease was told by the gateway that was stopped, as it stopped, and not by
+# the one started after it. Its reading ended with the end of the stream,
+# which only the gateway that held the connection can send; or it ended, in
+# whatever way, before that gateway was gone ($RUN/gateway.gone, which
+# restart_gateway writes).
+#
+# `severed` does not say this. A gateway that stops and tells the far end
+# nothing leaves it holding a connection to nobody. The gateway started next
+# has the same address and knows nothing of the connection, so it refuses
+# the next line sent on it, and the far end reads a reset: seconds after the
+# stop, and inside the bound `severed` allows.
+told_at_the_stop() {
+  local gone
+  gone=$(cat "$RUN/gateway.gone" 2> /dev/null) || fail "nothing says when the gateway that was stopped was gone"
+  jq -e --argjson gone "$gone" '(.read_err // "") == "EOF" or ((.read_err // "") != "" and .read_err_at <= $gone)' \
+    "$RUN/streams/$1.listen.json" > /dev/null 2>&1 ||
+    fail "the listening end of the stream $1 was not told by the gateway that was stopped: its reading did not end with the end of the stream, nor before that gateway was gone, $(jq -n --argjson gone "$gone" --argjson w "${withdrawn:-0}" '$gone - $w | . * 10 | round / 10') s after the stop began: $(ends "$1")"
+}
+
 # received NAME: how many lines the listening end of the stream has had.
 received() { jq -er .rx "$RUN/streams/$1.listen.json"; }
 
@@ -2560,7 +2582,8 @@ scenario_x() {
   # service is declared again and leased again, and nothing is withdrawn: the
   # gateway closes the lease at both ends as it stops, and says that it did.
   # Without that the device's end would hold a connection to a gateway that
-  # is gone, and read nothing.
+  # is gone, and read nothing until the gateway started next refused a line
+  # of it: so the device's end has to have been told by the one that stopped.
   service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
   leased lease-stop "$north" "$service"
   flows "a lease to the service declared again is open" lease-stop
@@ -2568,9 +2591,10 @@ scenario_x() {
   withdrawn=$(clock)
   restart_gateway
   severed "after the gateway was stopped" lease-stop
+  told_at_the_stop lease-stop
   [ "$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)" -gt "$had" ] ||
     fail "the gateway was stopped with one lease open, and did not say it closed it: $(grep 'began to stop' "$RUN/log/gateway.log" | tail -n 1 | cut -c1-260)"
-  ok "stopped with a lease open, the gateway said it closed one lease at both ends, and is serving again"
+  ok "stopped with a lease open, the gateway told the device's end as it stopped, said it closed one lease at both ends, and is serving again"
 }
 
 # Scenario v: what is left between devices when a place they shared ends, by

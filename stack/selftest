@@ -5,7 +5,8 @@
 #
 # It also tries the one check of a scenario's that a run meets only by the
 # luck of a race: why a stream through a gateway lease ended (lease_closed_why),
-# on made-up ends and a made-up gateway log.
+# on made-up ends and a made-up gateway log. And the one that says a gateway
+# that stopped told the far end of a lease itself (told_at_the_stop).
 #
 # What it holds is in the names of the cases below. The one that matters most:
 # a scenario marked as expected to fail counts as expected only when it fails
@@ -283,6 +284,45 @@ rm -f "$RUN/streams/lease.listen.json"
 try "the listening end has no record of the connection: it fails, and says so" \
   1 "NO  the listening end of the stream lease does not say which connection it was" -- x
 unset GATEWAY_LINE_WAIT
+
+say
+say "who told the far end of a lease that the gateway stopped"
+
+# The made-up lease again. The gateway was told to stop at 100 and was gone
+# at 101; the listening end's reading ended at 104 unless a case says when.
+withdrawn=100
+echo 101 > "$RUN/gateway.gone"
+scenario_x() { told_at_the_stop lease; }
+reset="read tcp [fd06:6e7:0:1:15::3]:9103: connection reset by peer"
+# ended_at SECONDS: the listening end's reading ended then.
+ended_at() {
+  jq --argjson at "$1" '.read_err_at = $at' "$RUN/streams/lease.listen.json" > "$RUN/streams/lease.listen.json.new"
+  mv "$RUN/streams/lease.listen.json.new" "$RUN/streams/lease.listen.json"
+}
+
+lease EOF EOF
+try "the listening end read the end of the stream: it passes, whenever that was read" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease EOF "$reset"
+ended_at 100.4
+try "the listening end read a reset before the gateway was gone: it passes" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease EOF "$reset"
+ended_at 107.1
+try "the listening end read a reset after the gateway was gone, from the one started next: it fails" \
+  1 "NO  the listening end of the stream lease was not told by the gateway that was stopped: its reading did not end with the end of the stream, nor before that gateway was gone, 1 s after the stop began" -- x
+
+lease EOF ""
+try "the listening end's reading has not ended: it fails" \
+  1 "NO  the listening end of the stream lease was not told by the gateway that was stopped" -- x
+
+lease EOF EOF
+rm -f "$RUN/gateway.gone"
+try "nothing says when the gateway was gone: it fails, and says so" \
+  1 "NO  nothing says when the gateway that was stopped was gone" -- x
+unset withdrawn
 
 say
 if [ "$failures" != 0 ]; then
