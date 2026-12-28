@@ -490,7 +490,7 @@ func (s *standing) take(r reading) {
 		}
 		clear(s.unasked)
 		s.mu.Unlock()
-		s.sweep()
+		s.swept(true)
 		return
 	}
 	if r.same {
@@ -526,7 +526,7 @@ func (s *standing) take(r reading) {
 	}
 	s.mu.Unlock()
 
-	s.sweep()
+	s.swept(true)
 }
 
 // answered takes the answer the rules gave for one connection. It is called
@@ -549,21 +549,41 @@ func (s *standing) answered(c *held, admitted bool, now time.Time) {
 }
 
 // sweep closes the connections that nothing has admitted for Grace. It is
-// run on every map and every second: the map is what notices, and the second
-// is what counts the grace out. It asks no question: the answers are the ones
-// the last change of rules gave, and stand until the next.
+// run on every second: the map is what notices, and the second is what counts
+// the grace out. It asks no question: the answers are the ones the last
+// change of rules gave, and stand until the next.
 //
 // It closes nothing while the engine's rules are newer than the record's:
-// the newer ones may admit what these do not.
+// the newer ones may admit what these do not, and a tick has read nothing.
 //
 // And it says, once for each, which connections the node dialled have gone
 // Unadmitted without the node's rules admitting them.
-func (s *standing) sweep() {
+func (s *standing) sweep() { s.swept(false) }
+
+// swept is sweep, and with read it is the sweep that follows a reading of the
+// map (take). That one closes whether or not the engine's rules have moved on
+// since the map was read, because the reading is the evidence: it was read
+// this moment, it admits the connection no more than any reading of the last
+// Grace did, and a connection that a reading admits has its count put back
+// to nothing by that reading before this is run.
+//
+// Were it to wait for the engine's rules to stand still, a node whose rules
+// change oftener than a map can be read would close nothing: every reading
+// would be behind the engine by the time it was taken, and so would every
+// tick. Such a node is an ordinary one: its rules change whenever a device
+// that policy gives a path to it is added or removed.
+//
+// What this gives up is narrow. A rule that is put back in the engine after
+// the map was read and before this runs, in the reading at which the count
+// runs out, does not save its connection: the record has not read it. That
+// is the time one reading takes, at the end of the grace, and the connection
+// can be opened again at once.
+func (s *standing) swept(read bool) {
 	now := s.now()
 	var closing, late []*held
 
 	s.mu.Lock()
-	if !s.behind() {
+	if read || !s.behind() {
 		for c := range s.waiting {
 			if now.Sub(c.since) >= Grace {
 				closing = append(closing, c)

@@ -1864,3 +1864,200 @@ func TestANodesRecordKnowsWhenItsEngineHasNewerRules(t *testing.T) {
 	fails.Store(false)
 	settle(t, "closed once the rules are read and do not admit it", conn.isClosed)
 }
+
+// A node whose rules change oftener than its map can be read is behind its
+// engine at every reading and at every tick: by the time a reading is taken
+// the engine has put another filter in place. A connection whose rule went is
+// closed all the same, by the first reading taken a grace after the one that
+// first did not admit it, and by nothing sooner.
+func TestRulesThatChangeOftenerThanAMapIsReadDoNotKeepAWithdrawnConnectionOpen(t *testing.T) {
+	admitting := rules(t, rule(peer+"/128", 9301, 9301, device+"/128"))
+	withdrawn := rules(t, rule(peer+"/128", 9302, 9302, device+"/128"))
+	flow := fl(device, peer, 9301)
+
+	// busy is a record with one connection its rules admit, and a second of
+	// such a node: a map is read under the engine's filter of the moment,
+	// the engine puts another in place while it is read, the reading is
+	// taken, and the tick half a second on finds the engine further on again.
+	busy := func() (*standing, *stub, func(reading)) {
+		s, clock, mark := stamped()
+		s.take(reading{rules: admitting, under: 1})
+		conn := &stub{}
+		s.hold(conn, flow)
+		n := 1
+		return s, conn, func(r reading) {
+			n++
+			r.under = n // what the engine had as the read began
+			n++
+			*mark = n // and it has another by the time the reading is taken
+			s.take(r)
+			n++
+			*mark = n
+			clock.pass(500 * time.Millisecond)
+			s.sweep()
+			clock.pass(500 * time.Millisecond)
+		}
+	}
+
+	for _, c := range []struct {
+		name string
+		// then is the reading of each second after the rule went: i counts
+		// them from nothing.
+		then func(i int) reading
+	}{
+		{"and every reading has other rules than the one before", func(i int) reading {
+			return reading{rules: rules(t, rule(peer+"/128", uint16(9400+i), uint16(9400+i), device+"/128"))}
+		}},
+		{"and every reading has the rules the record has", func(i int) reading {
+			if i == 0 {
+				return reading{rules: withdrawn}
+			}
+			return reading{rules: withdrawn, same: true}
+		}},
+		{"and every reading has the rules the record has, in a slice of its own", func(i int) reading {
+			return reading{rules: rules(t, rule(peer+"/128", 9302, 9302, device+"/128"))}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, conn, second := busy()
+			for i := range int(Grace / time.Second) {
+				second(c.then(i))
+				if conn.isClosed() {
+					t.Fatalf("closed %d s after the first reading that did not admit it, inside the grace of %s", i, Grace)
+				}
+			}
+			second(c.then(int(Grace / time.Second)))
+			if !conn.isClosed() {
+				t.Fatalf("still open after the reading taken %s after the first that did not admit it: "+
+					"an engine that is always ahead keeps it open for good", Grace)
+			}
+		})
+	}
+
+	// The close is made on the evidence of the reading just taken, and of
+	// nothing the engine has done since that map was read. So a rule that
+	// comes back in a reading keeps its connection, and one that comes back
+	// in the engine after the last reading of the grace was read does not:
+	// that is what closing without waiting for the engine gives up.
+	t.Run("a rule a reading brings back inside the grace keeps the connection and starts the count again", func(t *testing.T) {
+		_, conn, second := busy()
+		second(reading{rules: withdrawn})
+		second(reading{rules: rules(t, rule(peer+"/128", 9401, 9401, device+"/128"))})
+		second(reading{rules: admitting}) // back
+		for i := range int(Grace / time.Second) {
+			second(reading{rules: rules(t, rule(peer+"/128", uint16(9410+i), uint16(9410+i), device+"/128"))})
+			if conn.isClosed() {
+				t.Fatalf("closed %d s after the rule went a second time: the first time was counted", i)
+			}
+		}
+		second(reading{rules: withdrawn})
+		if !conn.isClosed() {
+			t.Fatal("still open a grace after the rule went a second time")
+		}
+	})
+	t.Run("a rule put back in the engine after the last reading of the grace was read does not", func(t *testing.T) {
+		s, conn, second := busy()
+		for i := range int(Grace / time.Second) {
+			second(reading{rules: rules(t, rule(peer+"/128", uint16(9400+i), uint16(9400+i), device+"/128"))})
+		}
+		// The engine has the rule again by now (the stamp has moved on, as
+		// it does in every second here), and the record has not read it.
+		second(reading{rules: withdrawn})
+		if !conn.isClosed() {
+			t.Fatal("kept on the strength of rules the record has not read")
+		}
+		// The next reading has it, and a connection opened under it stays.
+		second(reading{rules: admitting})
+		again := &stub{}
+		s.hold(again, flow)
+		for range 2 * int(Grace/time.Second) {
+			second(reading{rules: admitting, same: true})
+		}
+		if again.isClosed() {
+			t.Fatal("a connection opened after the rule came back was closed")
+		}
+	})
+
+	// A tick reads nothing, and still closes nothing while the engine is
+	// ahead: with no reading in a grace and more, the connection stays.
+	t.Run("and a tick alone closes nothing while the engine is ahead", func(t *testing.T) {
+		s, clock, mark := stamped()
+		s.take(reading{rules: admitting, under: 1})
+		conn := &stub{}
+		s.hold(conn, flow)
+		s.take(reading{rules: withdrawn, under: 1})
+		*mark = 2
+		for range 10 {
+			clock.pass(Grace)
+			s.sweep()
+		}
+		if conn.isClosed() {
+			t.Fatal("a tick closed on rules older than the engine's")
+		}
+	})
+}
+
+// The same over the parts as a node runs them, in real time: the map takes
+// 150 ms to read, which is what one took on a loaded machine, the engine's
+// filter is another one every 50 ms, and the map is looked for once a second
+// as a node looks. The connection is closed no sooner than the grace after
+// its rule went and no later than Churned after that.
+//
+// The worst case is the grace and 2.15 s: up to a second before the record
+// looks, 150 ms to read the map, and the reading that finds the grace over
+// may be the fourth after the first and not the third. The rest of Churned
+// is for a machine that is busy with other things: a node that did not
+// close for the changes never would, so the margin costs the test nothing.
+const Churned = 4 * time.Second
+
+func TestAStreamOfRuleChangesEveryFiftyMillisecondsStillClosesInsideTheGraceAndAMargin(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	flow := fl(device, peer, 9301)
+
+	began := time.Now()
+	var gone atomic.Bool
+	var reads atomic.Int64
+	current := func(ctx context.Context) (*netmap.NetworkMap, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+		// Every map has a rule the one before did not, as a map does on a
+		// node that other devices are being given a path to.
+		port := uint16(9400 + reads.Add(1)%500)
+		each := []tailcfg.FilterRule{rule(peer+"/128", port, port, device+"/128")}
+		if !gone.Load() {
+			each = append(each, rule(peer+"/128", 9301, 9301, device+"/128"))
+		}
+		return &netmap.NetworkMap{PacketFilter: rules(t, each...)}, nil
+	}
+
+	s := newStanding()
+	s.stamp = func() any { return int(time.Since(began) / (50 * time.Millisecond)) }
+	go s.follow(ctx, polled(time.Second, current, s.stamp, nil))
+
+	settle(t, "the record reads a first map", func() bool { return s.asks(flow) })
+	conn := &stub{}
+	s.hold(conn, flow)
+	time.Sleep(Grace/2 + 100*time.Millisecond)
+	if conn.isClosed() {
+		t.Fatal("closed under a rule that admits it")
+	}
+
+	gone.Store(true)
+	went := time.Now()
+	for !conn.isClosed() && time.Since(went) < Grace+Churned {
+		time.Sleep(10 * time.Millisecond)
+	}
+	took := time.Since(went)
+	switch {
+	case !conn.isClosed():
+		t.Fatalf("still open %s after its rule went, with the engine's filter another one every 50 ms (the map was read %d times)",
+			took.Round(time.Millisecond), reads.Load())
+	case took < Grace:
+		t.Fatalf("closed %s after its rule went, inside the grace of %s", took.Round(time.Millisecond), Grace)
+	}
+	t.Logf("closed %s after its rule went, over %d readings", took.Round(time.Millisecond), reads.Load())
+}
