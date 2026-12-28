@@ -53,6 +53,7 @@ config :sixnet, Oban,
     {Oban.Plugins.Cron,
      crontab: [
        {"* * * * *", Sixnet.Overlay.ReconcileWorker},
+       {"* * * * *", Sixnet.Overlay.LinkSweepWorker},
        {"* * * * *", Sixnet.Overlay.DerpMetricsWorker},
        {"*/10 * * * *", Sixnet.Overlay.NodeUpdate.Reconciler},
        {"*/5 * * * *", Sixnet.Overlay.Gateway.ProbeWorker},

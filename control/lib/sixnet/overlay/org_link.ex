@@ -10,6 +10,15 @@ defmodule Sixnet.Overlay.OrgLink do
 
   Either organization may revoke the link at any instant, which immediately
   deactivates every guest grant hanging off `link_id` and re-renders both ends.
+
+  ## A link's row is never deleted
+
+  A revoked link stays as a row. `node_grants.link_id` is `ON DELETE SET
+  NULL`, and a grant with no `link_id` reads everywhere as one of the
+  consumer's own: a deleted link would turn its guests into ordinary grants
+  in the consumer. Nothing deletes a link's row today, nor a network's,
+  which would take its links with it (`ON DELETE CASCADE`). Whatever comes
+  to delete either has to end the link's guests first.
   """
 
   use Sixnet.Schema
