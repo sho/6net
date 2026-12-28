@@ -59,6 +59,22 @@ func UnitIsInterface(goos, root, label string) bool {
 // OwnsState reports whether the installed unit runs against opts.StateDir.
 func OwnsState(opts Options) (bool, error) { return internal.OwnsState(opts) }
 
+// UnitStateDir reads back from the installed unit the state directory it
+// starts the daemon on. A unit this package did not write is an error.
+func UnitStateDir(opts Options) (string, error) { return internal.UnitStateDir(opts) }
+
+// RunsStateDir reports whether the installed unit starts the daemon on
+// opts.StateDir, by whatever path either names that directory. On Linux
+// systemd is asked what it runs, and the answer must be the unit as it is
+// written (Options.Show).
+func RunsStateDir(opts Options) (bool, error) { return internal.RunsStateDir(opts) }
+
+// NoUnitElsewhere is nil when the machine has no unit by this product's name
+// other than where Install puts one, and an error that says where it is when
+// it has. A caller that found no unit installed asks it before it concludes
+// that the machine has no service.
+func NoUnitElsewhere(opts Options) error { return internal.NoUnitElsewhere(opts) }
+
 // CheckPlacement verifies that every directory above path is safe for root to
 // place a supervised binary under.
 func CheckPlacement(path string) error { return internal.CheckPlacement(path) }

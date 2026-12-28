@@ -737,6 +737,9 @@ func TestCLILogoutSafetyContract(t *testing.T) {
 		uninstallCalled := false
 		deps := accountDeps{
 			ServiceInstalled: func(sixnet.Service) bool { return true },
+			// The installed service is this state directory's, and root is asking.
+			ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+			Euid:              func() int { return 0 },
 			UninstallService: func(context.Context, sixnet.Service) error {
 				uninstallCalled = true
 				return nil
@@ -854,6 +857,9 @@ func TestCLILogoutSafetyContract(t *testing.T) {
 		uninstallCalled := false
 		logoutDeps := accountDeps{
 			ServiceInstalled: func(sixnet.Service) bool { return true },
+			// The installed service is this state directory's, and root is asking.
+			ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+			Euid:              func() int { return 0 },
 			UninstallService: func(context.Context, sixnet.Service) error {
 				uninstallCalled = true
 				return nil
@@ -904,6 +910,9 @@ func TestCLILogoutSafetyContract(t *testing.T) {
 		uninstallCalled := false
 		deps := accountDeps{
 			ServiceInstalled: func(sixnet.Service) bool { return true },
+			// The installed service is this state directory's, and root is asking.
+			ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+			Euid:              func() int { return 0 },
 			UninstallService: func(context.Context, sixnet.Service) error {
 				uninstallCalled = true
 				return nil
@@ -941,6 +950,9 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 			uninstallCalled := false
 			deps := accountDeps{
 				ServiceInstalled: func(sixnet.Service) bool { return true },
+				// The installed service is this state directory's, and root is asking.
+				ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+				Euid:              func() int { return 0 },
 				UninstallService: func(context.Context, sixnet.Service) error {
 					uninstallCalled = true
 					return nil
@@ -982,6 +994,9 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 			uninstallCalled := false
 			deps := accountDeps{
 				ServiceInstalled: func(sixnet.Service) bool { return true },
+				// The installed service is this state directory's, and root is asking.
+				ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+				Euid:              func() int { return 0 },
 				UninstallService: func(context.Context, sixnet.Service) error {
 					uninstallCalled = true
 					return nil
@@ -1023,6 +1038,9 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 			uninstallCalled := false
 			deps := accountDeps{
 				ServiceInstalled: func(sixnet.Service) bool { return true },
+				// The installed service is this state directory's, and root is asking.
+				ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+				Euid:              func() int { return 0 },
 				UninstallService: func(context.Context, sixnet.Service) error {
 					uninstallCalled = true
 					return nil
@@ -1058,6 +1076,9 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 		uninstallCalled := false
 		deps := accountDeps{
 			ServiceInstalled: func(sixnet.Service) bool { return true },
+			// The installed service is this state directory's, and root is asking.
+			ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+			Euid:              func() int { return 0 },
 			UninstallService: func(context.Context, sixnet.Service) error {
 				uninstallCalled = true
 				return nil
@@ -1119,6 +1140,9 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 
 		deps := accountDeps{
 			ServiceInstalled: func(sixnet.Service) bool { return true },
+			// The installed service is this state directory's, and root is asking.
+			ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+			Euid:              func() int { return 0 },
 			UninstallService: func(context.Context, sixnet.Service) error {
 				mu.Lock()
 				events = append(events, "svc:uninstall")
