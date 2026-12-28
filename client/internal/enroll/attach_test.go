@@ -129,6 +129,169 @@ func TestAttachIsNeverMadeWithANonceAlone(t *testing.T) {
 	}
 }
 
+// A control plane that is busy answers 503 `retry` and has written nothing.
+// The attach is sent again after the time the answer names, and the answer
+// that follows is the attach's.
+func TestAttachAsksAgainWhenTheControlPlaneIsBusy(t *testing.T) {
+	const good = `{"node_id":"node-1","network_id":"00000000-0000-4000-8000-0000000000b2"}`
+	busy := func(w http.ResponseWriter, retryAfter string) {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"retry"}`)
+	}
+
+	t.Run("busy twice and then done", func(t *testing.T) {
+		var calls int
+		var bodies []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			raw, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(raw)+" "+r.Header.Get("Authorization"))
+			if calls <= 2 {
+				busy(w, "0")
+				return
+			}
+			_, _ = io.WriteString(w, good)
+		}))
+		defer server.Close()
+
+		attached, err := Attach(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment())
+		if err != nil || attached.NodeID != "node-1" || calls != 3 {
+			t.Fatalf("attach = %+v, %v after %d calls; want it attached on the third", attached, err, calls)
+		}
+		if bodies[0] != bodies[1] || bodies[1] != bodies[2] || !strings.Contains(bodies[2], attachNonce) {
+			t.Fatal("the attach sent again was not the same attach")
+		}
+	})
+
+	t.Run("busy every time", func(t *testing.T) {
+		var calls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			busy(w, "0")
+		}))
+		defer server.Close()
+
+		_, err := Attach(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment())
+		var refused *AttachError
+		if !errors.As(err, &refused) || !refused.Busy() || calls != attachTries {
+			t.Fatalf("attach = %v after %d calls; want the busy answer after %d", err, calls, attachTries)
+		}
+		// Nothing was written: the enrolment is unspent, and that is settled.
+		if !refused.Definite() || !Unspent(err) {
+			t.Fatalf("a busy answer is definite %t, unspent %t; want both", refused.Definite(), Unspent(err))
+		}
+		if code, _ := exitcodes.Of(err); code != exitcodes.Temporary {
+			t.Fatalf("exit = %d, want the one to try again on (%d)", code, exitcodes.Temporary)
+		}
+		for _, want := range []string{"busy each time this machine asked", "the enrolment was not used", "run the same command again"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("said %q, want it to say %q", err, want)
+			}
+		}
+		// How many times it asked is not the answer's to say: the same words
+		// are a daemon's, written to a file, and a command's that was stopped
+		// after one.
+		if strings.Contains(err.Error(), strconv.Itoa(attachTries)) {
+			t.Fatalf("said %q, which counts the asks", err)
+		}
+	})
+
+	t.Run("it waits what the answer says", func(t *testing.T) {
+		var at []time.Time
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			at = append(at, time.Now())
+			if len(at) == 1 {
+				busy(w, "1")
+				return
+			}
+			_, _ = io.WriteString(w, good)
+		}))
+		defer server.Close()
+
+		if _, err := Attach(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment()); err != nil {
+			t.Fatal(err)
+		}
+		if len(at) != 2 || at[1].Sub(at[0]) < time.Second || at[1].Sub(at[0]) > 4*time.Second {
+			t.Fatalf("asked again after %v, want about the second the answer named", at[1].Sub(at[0]))
+		}
+	})
+
+	t.Run("a stopped command does not wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var calls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			// Once the answer is read and the attach is waiting to ask again.
+			time.AfterFunc(300*time.Millisecond, cancel)
+			busy(w, "5")
+		}))
+		defer server.Close()
+
+		began := time.Now()
+		_, err := Attach(ctx, server.Client(), server.URL, attachIdentity(), attachEnrollment())
+		var refused *AttachError
+		if !errors.As(err, &refused) || !refused.Busy() || calls != 1 || time.Since(began) > 3*time.Second {
+			t.Fatalf("attach = %v after %d calls and %v; want the busy answer at once", err, calls, time.Since(began))
+		}
+	})
+
+	// The word is the control plane's, with its status. Neither alone is it.
+	for name, answer := range map[string]struct {
+		status int
+		body   string
+	}{
+		"a 503 with no word":        {503, `<html>busy</html>`},
+		"a 503 with another word":   {503, `{"error":"refused"}`},
+		"the word on a 500":         {500, `{"error":"retry"}`},
+		"the word on a 429":         {429, `{"error":"retry"}`},
+		"the word on a bad gateway": {502, `{"error":"retry"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(answer.status)
+				_, _ = io.WriteString(w, answer.body)
+			}))
+			defer server.Close()
+
+			_, err := Attach(t.Context(), server.Client(), server.URL, attachIdentity(), attachEnrollment())
+			var refused *AttachError
+			if !errors.As(err, &refused) || refused.Busy() || refused.Definite() || calls != 1 {
+				t.Fatalf("attach = %v after %d calls; want one call and an answer that settles nothing", err, calls)
+			}
+		})
+	}
+}
+
+// How long a busy answer is left alone: what its Retry-After says in seconds,
+// a second where it does not say, and never long.
+func TestRetryAfter(t *testing.T) {
+	for header, want := range map[string]time.Duration{
+		"":                              attachPause,
+		"0":                             0,
+		"1":                             time.Second,
+		" 3 ":                           3 * time.Second,
+		"5":                             attachPauseMost,
+		"3600":                          attachPauseMost,
+		"-1":                            attachPause,
+		"soon":                          attachPause,
+		"Wed, 21 Oct 2026 07:28:00 GMT": attachPause,
+	} {
+		response := &http.Response{Header: http.Header{}}
+		if header != "" {
+			response.Header.Set("Retry-After", header)
+		}
+		if got := retryAfter(response); got != want {
+			t.Errorf("Retry-After %q waits %v, want %v", header, got, want)
+		}
+	}
+}
+
 func TestAttachRefusals(t *testing.T) {
 	for name, tc := range map[string]struct {
 		status   int

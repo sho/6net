@@ -41,6 +41,9 @@ func TestRenderGoldens(t *testing.T) {
 		{"revoked", revoked()},
 		{"signed_in_until", signedInUntil()},
 		{"sign_in_expired", expiredSignIns()},
+		{"no_place", noPlace()},
+		{"no_place_sign_in_expired", noPlaceSignInExpired()},
+		{"no_place_stale", noPlaceStale()},
 	}
 
 	for _, c := range cases {
@@ -440,6 +443,83 @@ func revoked() Snapshot {
 	s := joined()
 	s.State, s.Age, s.Name = Revoked, 3*time.Hour, "cedar.morgan.acme.6net.io"
 	return s
+}
+
+func noPlace() Snapshot {
+	s := joined()
+	s.State, s.Age, s.Name, s.Revision = NoPlace, 12*time.Second, "cedar.morgan.acme.6net.io", 7
+	return s
+}
+
+func noPlaceSignInExpired() Snapshot {
+	s := noPlace()
+	s.SignInExpired = []state.ExpiredSignIn{
+		{Org: "acme", Since: time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC)},
+	}
+	return s
+}
+
+func noPlaceStale() Snapshot {
+	s := noPlace()
+	s.Age, s.Stale = 4*time.Minute+12*time.Second, true
+	return s
+}
+
+// A daemon that waits for a place is not live: the state says so, with the
+// sign-ins that lapsed where that is why, and nothing of a place it does not
+// have. It is written again as the daemon waits, so it goes stale as a live
+// snapshot does when the daemon is gone. A person without sudo can read it.
+func TestLoadSaysTheDeviceHasNoPlace(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred", Hostname: "relay-1"}); err != nil {
+		t.Fatal(err)
+	}
+	lapsed := now().Add(-time.Hour)
+	if err := store.SaveStatus(state.Status{
+		WrittenAt: now().Add(-2 * time.Hour), Revision: 7, Name: "cedar.morgan.acme.6net.io",
+		Addresses:     []string{"fd06:6e7:0:1::a"},
+		Organizations: []state.OrgStatus{{Org: "acme", Address: "fd06:6e7:0:1::a", SignInExpiresAt: lapsed}},
+		Services:      []state.ServiceStatus{{Kind: "ssh", Org: "acme", Port: 22, State: "approved"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkNoPlace(now().Add(-10*time.Second), "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load(store, now())
+	if err != nil || got.State != NoPlace || got.Stale || got.Age != 10*time.Second ||
+		got.NodeID != "node-1" || got.Revision != 7 || got.Name != "cedar.morgan.acme.6net.io" {
+		t.Fatalf("Load = %+v, %v", got, err)
+	}
+	if len(got.Organizations) != 0 || len(got.Services) != 0 || len(got.PeerPaths) != 0 {
+		t.Fatalf("Load = %+v, want nothing of a place it does not have", got)
+	}
+	if len(got.SignInExpired) != 1 || got.SignInExpired[0].Org != "acme" || !got.SignInExpired[0].Since.Equal(lapsed) {
+		t.Fatalf("Load lists the lapse as %+v, want acme since %s", got.SignInExpired, lapsed)
+	}
+
+	// Marked again by a daemon that still waits, the lapse is still listed.
+	if err := store.MarkNoPlace(now().Add(-5*time.Second), "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := Load(store, now()); err != nil || again.State != NoPlace || len(again.SignInExpired) != 1 {
+		t.Fatalf("Load after a second mark = %+v, %v", again, err)
+	}
+
+	if late, err := Load(store, now().Add(StaleAfter)); err != nil || late.State != NoPlace || !late.Stale {
+		t.Fatalf("Load %s on = %+v, %v; want it stale", StaleAfter, late, err)
+	}
+
+	wire, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(wire), `"state":"no_place"`) {
+		t.Fatalf("status --json = %s, %v", wire, err)
+	}
+
+	denying(t, true, false)
+	if got, err := Load(store, now()); err != nil || got.State != NoPlace || !got.Partial {
+		t.Fatalf("Load without sudo = %+v, %v", got, err)
+	}
 }
 
 // The mark does not age into a stale live snapshot, and a person without sudo
