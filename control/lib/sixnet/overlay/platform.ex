@@ -48,11 +48,31 @@ defmodule Sixnet.Overlay.Platform do
   organization at a time and is re-run when a step in the middle of it fails,
   so "already placed" is not a refusal an operator can act on.
 
-  An approved gateway belonging to a **different** node is
-  `{:error, :gateway_already_placed}`. There is at most one per organization
-  (`node_services_one_gateway_per_org`) and replacing it is a swap — remove the
-  old listener, then place the new one — not something a placement should do
-  behind an operator's back.
+  A gateway listener belonging to a **different** node, approved or only
+  declared, is `{:error, :gateway_already_placed}`. There is at most one per
+  organization (`node_services_one_gateway_per_org`) and replacing it is a swap
+  — remove the old listener, then place the new one — not something a placement
+  should do behind an operator's back. It is refused before the node is given
+  an address, so a refused placement leaves nothing.
+
+  A listener of this node's own that was **removed** is
+  `{:error, :gateway_removed}`, also before anything is written. A removal is
+  somebody's act, and a placement, which an enrolment or a job may make, does
+  not undo it.
+
+  ## One at a time in a network
+
+  A placement holds a session lock on its network from that first look to the
+  approval, so of two placements of different nodes at once the second finds
+  the first's listener and is refused with nothing written. One that cannot
+  have the lock within five seconds is `{:error, :placement_busy}`, with
+  nothing written: to an enrolment that is a network with no gateway, and the
+  job asks again at its next pass.
+
+  The lock is a session's and not a transaction's, so it needs a session to be
+  one connection from first to last. A proxy that pools transactions in front
+  of Postgres breaks that. A placement made inside a caller's transaction takes
+  the transaction's form of the same lock, which ends with that transaction.
   """
 
   import Ecto.Query
@@ -66,6 +86,8 @@ defmodule Sixnet.Overlay.Platform do
   alias Sixnet.Overlay.Services
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
+
+  require Logger
 
   # The port a gateway answers on, in every organization. It is not a choice:
   # every node's config document says `gateway.port: 443`, the World's packet
@@ -133,21 +155,243 @@ defmodule Sixnet.Overlay.Platform do
   other caller is `Sixnet.Overlay.UserGrants.reconcile/1`, whose placement is
   a membership's consequence rather than anybody's decision.
 
-  The refusals are the writers' own, plus one of this module's:
-  `{:error, :gateway_already_placed}` when this organization's gateway is a
-  different node. `{:error, :node_not_active}` for a revoked node, and
-  `{:error, :gateway_not_platform_owned}` for a node whose machine is a
-  customer's — that last one is `Sixnet.Overlay.Services.declare/3` refusing
-  to let anything but a platform machine be a mothership, and it is the check
-  that makes this door safe to hand a node id.
+  Every refusal is answered before anything is written, so a node that is
+  refused is not left with an address in the organization:
+
+    * `{:error, :placement_busy}` when another placement in the same
+      organization holds the lock for five seconds;
+    * what `Sixnet.Overlay.Services.declare/3` would refuse the listener
+      for, asked first (`Sixnet.Overlay.Services.declarable/2`):
+      `{:error, :node_not_active}` for a revoked node,
+      `{:error, :gateway_not_platform_owned}` for a node whose machine is a
+      customer's, and `{:error, :kind_not_allowed_for_owner}` for a person's
+      device. The second is the check that makes this door safe to hand a node
+      id: nothing but a platform machine is a mothership;
+    * `{:error, :gateway_already_placed}` when this organization's gateway is
+      a different node;
+    * `{:error, :gateway_removed}` when this node's own listener there was
+      removed, which a placement does not put back;
+    * and `Sixnet.Overlay.Grants.grant/3`'s own, which writes nothing when
+      it refuses: `{:error, :node_not_claimed}`, and `{:error, changeset}` for
+      a node whose place there has ended, since a place is not given twice.
+
+  What can still leave an address and no listener is a failure and not a
+  refusal: the database lost between two of the three writes, or the node
+  revoked between them. `Sixnet.Overlay.GatewayPlacementWorker` finishes the
+  first at its next pass.
   """
   @spec place_gateway(term(), Node.t(), Network.ref()) ::
           {:ok, placement()} | {:error, term()}
-  def place_gateway(actor, %Node{} = node, %{id: _} = organization) do
-    with {:ok, grant} <- address(actor, node, organization),
-         {:ok, service} <- listener(actor, node, organization.id) do
-      {:ok, %{grant: grant, service: service}}
+  def place_gateway(actor, %Node{} = node, %{id: org_id} = organization) do
+    placing(org_id, fn ->
+      with :ok <- placeable(node, org_id),
+           {:ok, grant} <- address(actor, node, organization),
+           {:ok, service} <- listener(actor, node, org_id) do
+        {:ok, %{grant: grant, service: service}}
+      end
+    end)
+  end
+
+  # One placement at a time in a network, from the look for another node's
+  # listener to the approval. The three writers below are three transactions,
+  # so a lock that ends with a transaction cannot span them: this one is the
+  # session's, on a connection held for the whole placement.
+  #
+  # **Inside a caller's transaction it is that transaction's.** The Gentility
+  # import places from inside its own (`Sixnet.Import.Gentility.Target.write/1`).
+  # There the three writers join the caller's transaction, and a session lock
+  # could not be given back if the database aborted it: every statement after
+  # the abort is refused, the unlock and the end of the session among them, and
+  # the connection would go back to the pool holding the lock. So there the
+  # lock is `pg_try_advisory_xact_lock`, which the database ends with the
+  # transaction however that ends, and nothing is given back here. The two
+  # forms are one lock to two sessions: each excludes the other.
+  #
+  # Nothing else takes it. Every other caller places before its own
+  # transaction and its own locks, so there it is the first lock taken. The
+  # import takes it after its table locks, and a placement elsewhere takes it
+  # before it writes those tables. Neither waits for it without limit, so the
+  # two cannot hold each other for ever: the one that cannot have it within
+  # the wait gives up. It holds up nothing but another placement in the same
+  # network.
+  #
+  # **Its key meets nobody's.** It is the two-number form, `(class, key)`, and
+  # every other advisory lock here is the one-number form, which the database
+  # keeps apart from it: the ledgers', the render lock, the prefix walk, the
+  # certificate authority's, a person's grants, the feed, the idempotency
+  # keys, the traffic rollup and the relay revocations all take
+  # `hashtextextended(text, 0)`, and Oban and Ecto's migrator take one number
+  # too. `@placement_class` is the only class in use.
+  #
+  # **It is given back, or its session is ended.** A session lock outlives a
+  # transaction, so one that was never given back would stop every placement
+  # in the network. `give_back/1` runs whatever the placement did; if the
+  # database does not answer that it released the lock, the session is ended,
+  # which is what releases it. A process that dies holding the connection has
+  # it closed by the pool, with the same effect.
+  #
+  # **Its wait is bounded.** A placement that cannot have the lock within
+  # `@placement_wait_ms` is `{:error, :placement_busy}` with nothing written.
+  # It asks without waiting and, outside a caller's transaction, holds no
+  # connection between two asks: a waiter that slept on its connection would
+  # take one from the pool for the whole wait, and a few of them the pool.
+  #
+  # **A whole placement has one checkout's time.** The connection is checked
+  # out once for the three transactions, so together they have the pool's
+  # fifteen seconds where each had fifteen of its own. A placement that runs
+  # past that has its connection cut, which ends the session and the lock with
+  # it, and leaves the placement half done for the next one to finish.
+  @placement_class 6_443
+  @placement_wait_ms 5_000
+  @placement_retry_ms 100
+
+  @doc false
+  # Public, undocumented, so the tests can hold the lock around something that
+  # is not a placement: a raise, and a session that has lost the lock.
+  @spec placing(Ecto.UUID.t(), (-> result)) :: result | {:error, :placement_busy}
+        when result: term()
+  def placing(org_id, fun) do
+    placing(org_id, fun, System.monotonic_time(:millisecond) + @placement_wait_ms)
+  end
+
+  defp placing(org_id, fun, deadline) do
+    held = if Repo.in_transaction?(), do: within(org_id, fun), else: across(org_id, fun)
+
+    case held do
+      {:done, result} ->
+        result
+
+      :busy ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(@placement_retry_ms)
+          placing(org_id, fun, deadline)
+        else
+          {:error, :placement_busy}
+        end
     end
+  end
+
+  # In the caller's transaction: the lock ends when that does.
+  defp within(org_id, fun) do
+    if take("pg_try_advisory_xact_lock", org_id), do: {:done, fun.()}, else: :busy
+  end
+
+  # On a connection of its own, held from the lock to its giving back.
+  defp across(org_id, fun) do
+    Repo.checkout(fn ->
+      if take("pg_try_advisory_lock", org_id) do
+        try do
+          {:done, fun.()}
+        after
+          give_back(org_id)
+        end
+      else
+        :busy
+      end
+    end)
+  end
+
+  defp take(try_lock, org_id) do
+    %{rows: [[taken?]]} =
+      Repo.query!("SELECT #{try_lock}($1::int4, hashtext($2::text))", [@placement_class, org_id])
+
+    taken?
+  end
+
+  defp give_back(org_id) do
+    released =
+      Repo.query("SELECT pg_advisory_unlock($1::int4, hashtext($2::text))", [
+        @placement_class,
+        org_id
+      ])
+
+    case released do
+      {:ok, %{rows: [[true]]}} ->
+        :ok
+
+      _held_or_unknown ->
+        Logger.error(
+          "The placement lock of network #{org_id} was not given back; ending the session " <>
+            "that holds it"
+        )
+
+        # The answer is the connection closing under the question.
+        _closed = Repo.query("SELECT pg_terminate_backend(pg_backend_pid())")
+        :ok
+    end
+  end
+
+  # Asked before the address is given, so a placement that is going to be
+  # refused writes nothing: a node given an address in a network and no
+  # listener there is a machine with a place and no gateway rule about it.
+  #
+  # First what the declaration would be refused for, by the declaration's own
+  # rule: a node that is not the platform's machine, an operator's wrong node
+  # id among them, would otherwise be given its address and refused only then.
+  #
+  # A listener of this node's that was removed is somebody's act. Declaring
+  # another on its port is refused by the index, so it is refused here by name.
+  defp placeable(%Node{id: node_id} = node, org_id) do
+    with :ok <- Services.declarable(node, gateway(org_id)) do
+      case standing_listener(org_id) do
+        %NodeService{node_id: ^node_id} -> :ok
+        %NodeService{} -> {:error, :gateway_already_placed}
+        nil -> if removed_listener?(node_id, org_id), do: {:error, :gateway_removed}, else: :ok
+      end
+    end
+  end
+
+  defp gateway(org_id),
+    do: %{organization_id: org_id, kind: :gateway, port: @port, destination: nil}
+
+  defp removed_listener?(node_id, org_id) do
+    node_id
+    |> removed()
+    |> where([service], service.organization_id == ^org_id)
+    |> Repo.exists?()
+  end
+
+  @doc """
+  The networks in which a placement of this node is refused as
+  `{:error, :gateway_removed}`, in one query for all of them.
+
+  For `Sixnet.Overlay.GatewayPlacementWorker`, which would otherwise ask for
+  a placement in each of them every minute to be refused each time. It is the
+  query `place_gateway/3` asks of one network, so the two cannot disagree.
+  """
+  @spec gateway_removed_in(Node.t()) :: MapSet.t(Ecto.UUID.t())
+  def gateway_removed_in(%Node{id: node_id}) do
+    node_id
+    |> removed()
+    |> select([service], service.organization_id)
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  # This node's removed gateway listeners, each in a network where the node
+  # still holds its place and no gateway listener stands. A node whose place
+  # ended lost its listener with it, and is `address/3`'s to refuse: a place
+  # is not given twice. A network where another listener stands is refused
+  # for that.
+  defp removed(node_id) do
+    placed =
+      from(grant in NodeGrant,
+        where: grant.node_id == ^node_id and grant.status == :active,
+        where: grant.organization_id == parent_as(:removed).organization_id
+      )
+
+    standing =
+      from(service in NodeService,
+        where: service.organization_id == parent_as(:removed).organization_id,
+        where: service.kind == :gateway and service.status != :removed
+      )
+
+    from(service in NodeService,
+      as: :removed,
+      where: service.node_id == ^node_id,
+      where: service.kind == :gateway and service.status == :removed,
+      where: exists(placed) and not exists(standing)
+    )
   end
 
   @doc """
@@ -250,8 +494,7 @@ defmodule Sixnet.Overlay.Platform do
         {:error, :gateway_already_placed}
 
       nil ->
-        gateway = %{organization_id: org_id, kind: :gateway, port: @port, destination: nil}
-        declare_and_approve(actor, node, gateway, @reason)
+        declare_and_approve(actor, node, gateway(org_id), @reason)
     end
   end
 

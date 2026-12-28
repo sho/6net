@@ -2557,22 +2557,24 @@ denied() {
     fail "asked whether $2 may reach $3 on $4, the control plane says $(head -c 200 "$RUN/check.json")"
 }
 
-# gateway_declared NETWORK: puts the service of the organisation's gateway
-# back to `declared`, which is what it is before it is approved. Nothing a
-# tenant may ask does that, so this writes the row in the stack's own control
-# database, through the control plane's release. The control plane is told
-# nothing: each device in the organisation waits for a gateway from its next
-# render on, and holds until then what it held.
-gateway_declared() {
+# gateway_removed NETWORK: marks the service of the organisation's gateway
+# removed, on the node that is still the gateway there. A service only
+# declared would do for a moment: the control plane places the gateway again
+# each minute where a network has none, and approves it. A removed one it
+# leaves as it is. Nothing a tenant may ask removes it, so this writes the row
+# in the stack's own control database, through the control plane's release.
+# The control plane is told nothing: each device in the organisation waits
+# for a gateway from its next render on, and holds until then what it held.
+gateway_removed() {
   NETWORK=$1 control_eval '
     {:ok, 1, _started} =
       Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
         repo.query!(
           "UPDATE node_services SET status = $1 WHERE kind = $2 AND organization_id = $3",
-          ["declared", "gateway", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
+          ["removed", "gateway", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
         ).num_rows
-      end)' > "$RUN/log/gateway-declared.log" 2>&1 ||
-    fail "the gateway's service could not be put back to declared: $(tail -n 1 "$RUN/log/gateway-declared.log" | cut -c1-260)"
+      end)' > "$RUN/log/gateway-removed.log" 2>&1 ||
+    fail "the gateway's service could not be marked removed: $(tail -n 1 "$RUN/log/gateway-removed.log" | cut -c1-260)"
 }
 
 # rendered DEVICE: how the control plane's last render of the device ended,
@@ -2777,7 +2779,7 @@ scenario_v() {
 
   # A path revoked while a device waits for a gateway. A device waits when
   # any organisation it is in has no approved gateway, and two of these five
-  # are in a second organisation whose gateway is taken away (gateway_declared
+  # are in a second organisation whose gateway is taken away (gateway_removed
   # says how). Four paths are revoked: to a device that waits, from one that
   # waits, between the two that wait, and to one that waits from a device
   # that keeps another path to it. The fifth device then loses its only place
@@ -2840,7 +2842,7 @@ scenario_v() {
   reaches "and a path from it to one of the two" v12 "$r" v10 "$w1" 8085
   knocks "a device of the second organisation and that organisation's gateway" v10 "$h1" "$gate" "$gate_port"
   ok "and the second organisation's gateway answers a device of it at its listener"
-  gateway_declared "$hold"
+  gateway_removed "$hold"
   first=$SECONDS
   for path in "$path_a" "$path_b" "$path_c" "$path_d"; do
     api_ok DELETE "/networks/$net/reach/$path" > /dev/null

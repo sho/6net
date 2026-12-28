@@ -163,10 +163,12 @@ renews both.
 A device waits for a gateway while any organisation it is in has none that is
 approved, and the control plane renders it nothing new until there is one. An
 organisation is in that state between its gateway being declared and being
-approved, and nothing a tenant may ask puts it there. So scenario v writes it:
-it sets the service of one organisation's gateway back to `declared` in the
-stack's own control database, through the control plane's release, and tells
-the control plane nothing. Two of the scenario's devices are in that
+approved, which the control plane ends within a minute, and for as long as
+the gateway's service there is removed, which it leaves as it is. Nothing a
+tenant may ask puts an organisation in either. So scenario v writes the one
+that lasts: it marks the service of one organisation's gateway `removed` in
+the stack's own control database, through the control plane's release, and
+tells the control plane nothing. Two of the scenario's devices are in that
 organisation and in the one the paths are in, and wait from their next render
 on. The scenario reads how each device's last render ended from the same
 database, so that a device it takes to be waiting is.
