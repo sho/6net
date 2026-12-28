@@ -115,6 +115,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		return g.failover(ctx, a, configs.Ready(), configs.Revision(), cause)
 	}
 	configs.Log = func(format string, args ...any) { logf(format, args...) }
+	g.dropped = configs.Abandon
 
 	advertised := &advertisement{services: offers(opts)}
 
