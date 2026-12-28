@@ -83,7 +83,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     # which is every edge.
     ctx =
       case opts do
-        %{touching: %MapSet{} = touching} -> Map.put(build_ctx(policy, opts), :touching, touching)
+        %{touching: %MapSet{} = touching} -> narrowed(build_ctx(policy, opts), touching)
         _every_edge -> build_ctx(policy, opts)
       end
 
@@ -92,6 +92,19 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
       Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
+  end
+
+  # The context of a narrowed compile: the set, and the devices in it that
+  # `autogroup:self` pairs a source with, by person. They are the same for
+  # every rule, so they are found once.
+  defp narrowed(ctx, touching) do
+    held_by_user =
+      ctx
+      |> own_devices()
+      |> Enum.filter(&MapSet.member?(touching, &1.cidr))
+      |> Enum.group_by(& &1.user_id)
+
+    ctx |> Map.put(:touching, touching) |> Map.put(:held_by_user, held_by_user)
   end
 
   @typedoc """
@@ -509,14 +522,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     by_user = Enum.group_by(own_devices(ctx), & &1.user_id)
 
     case ctx do
-      %{touching: %MapSet{} = touching} ->
+      %{touching: %MapSet{} = touching, held_by_user: held_by_user} ->
         {held, others} = Enum.split_with(sources, &MapSet.member?(touching, &1.cidr))
-
-        held_by_user =
-          Map.new(by_user, fn {user_id, endpoints} ->
-            {user_id, Enum.filter(endpoints, &MapSet.member?(touching, &1.cidr))}
-          end)
-
         own_pairs(held, by_user) ++ own_pairs(others, held_by_user)
 
       _every_edge ->
@@ -541,6 +548,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       &(is_nil(&1.link_id) and not is_nil(&1.user_id) and (as_named? or not &1.gateway?))
     )
   end
+
+  # Nothing at one end is no pair, narrowed or not.
+  defp emit_pairs([], _dst_endpoints, _caps, _ctx), do: []
+  defp emit_pairs(_src_endpoints, [], _caps, _ctx), do: []
 
   # The pairs with an end in the set, and no other: those from a source in it
   # to every destination, then those from every other source to a destination

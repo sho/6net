@@ -181,21 +181,30 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
     installation = GeneratedInstallation.build(6)
     node = installation.shared
 
-    asked = compiles(fn -> assert :ok = perform_job(RenderWorker, %{node_id: node}) end)
+    compiled = compiles(fn -> assert :ok = perform_job(RenderWorker, %{node_id: node}) end)
 
     own = GeneratedInstallation.own_cidrs(GeneratedInstallation.policy_input(), node)
     assert MapSet.size(own) == 2
-    assert asked == [own, own]
+    assert Enum.map(compiled, fn {asked, _edges} -> asked end) == [own, own]
+
+    # And what it was handed back was the node's own and no more: the
+    # renderer's filter, which comes after, had nothing to drop. If the
+    # compiler built more, the filter would hide it from every World.
+    for {_asked, edges} <- compiled do
+      assert edges != []
+      assert Enum.all?(edges, fn {src, dst, _proto, _range} -> src in own or dst in own end)
+    end
   end
 
-  # What each call of `Compiler.compile/2` was given as `:touching`.
+  # What each call of `Compiler.compile/2` was given as `:touching`, and the
+  # edges it returned.
   defp compiles(render) do
     test = self()
     # A process is not sent the trace of its own calls, so another keeps them.
     tracer = spawn_link(fn -> keep_calls(test, []) end)
     target = {Compiler, :compile, 2}
     Code.ensure_loaded!(Compiler)
-    assert :erlang.trace_pattern(target, true, []) == 1
+    assert :erlang.trace_pattern(target, [{:_, [], [{:return_trace}]}], []) == 1
     :erlang.trace(self(), true, [:call, {:tracer, tracer}])
 
     try do
@@ -215,7 +224,11 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
   defp keep_calls(test, calls) do
     receive do
       {:trace, _pid, :call, {Compiler, :compile, [_policy, opts]}} ->
-        keep_calls(test, [Map.get(opts, :touching) | calls])
+        keep_calls(test, [{Map.get(opts, :touching), nil} | calls])
+
+      {:trace, _pid, :return_from, {Compiler, :compile, 2}, edges} ->
+        [{asked, nil} | earlier] = calls
+        keep_calls(test, [{asked, edges} | earlier])
 
       :calls ->
         send(test, {:calls, Enum.reverse(calls)})
@@ -245,12 +258,28 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
   # that touch it. Answers the nodes that have any, with the addresses of
   # theirs the rules are at.
   defp same!(installation, input, whole) do
+    every =
+      for {organization, policy} <- input.policies do
+        opts = opts(input, organization)
+        {policy, opts, Compiler.compile(policy, opts)}
+      end
+
     for node <- installation.nodes, reduce: %{} do
       touched ->
         own = GeneratedInstallation.own_cidrs(input, node)
         kept = Enum.filter(whole, &(&1["src"] in own or &1["dst"] in own))
 
         assert Render.filters_v2_for(Map.put(input, :node_id, node)) == kept
+
+        # The compiler's own answer is already that, before the renderer's
+        # filter: every edge of the whole compile with an end at the node, as
+        # many times each, and no other. The filter would hide one too many.
+        for {policy, opts, edges} <- every do
+          assert Enum.sort(Compiler.compile(policy, Map.put(opts, :touching, own))) ==
+                   edges
+                   |> Enum.filter(fn {src, dst, _proto, _range} -> src in own or dst in own end)
+                   |> Enum.sort()
+        end
 
         ends =
           for rule <- kept,

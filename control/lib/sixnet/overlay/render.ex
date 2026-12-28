@@ -927,11 +927,20 @@ defmodule Sixnet.Overlay.Render do
     |> filter_for_node(own_cidrs)
   end
 
-  # A render keeps the edges with an end at one of the node's own addresses,
-  # and says so to the compiler, which then builds no other
-  # (`Sixnet.Overlay.Policy.Compiler.compile/2`, `:touching`). The filter
-  # below stays: it is the rule, and the compiler's is the saving. With no
-  # node there is no set, and every edge is compiled.
+  # A render keeps the edges with an end at one of the node's own addresses.
+  # `filter_for_node/2` below is that rule, and the only place it is written
+  # as one. `:touching` is the saving: the renderer tells the compiler which
+  # addresses it will keep, and the compiler builds no pair without one
+  # (`Sixnet.Overlay.Policy.Compiler.compile/2`).
+  #
+  # So the filter now finds nothing to drop, and it stays as the guard: if
+  # the compiler ever builds more than it was asked, a World still holds only
+  # its own node's rules. It is no guard the other way. A compiler that
+  # builds less is a World missing a rule, and only the comparison of the
+  # narrowed compile with the whole one says so (`render_touching_test.exs`),
+  # which also says that the filter has nothing left to drop.
+  #
+  # With no node there is no set, and every edge is compiled.
   defp touching(nil, opts), do: opts
   defp touching(own_cidrs, opts), do: Map.put(opts, :touching, own_cidrs)
 
