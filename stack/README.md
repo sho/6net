@@ -12,9 +12,9 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about fifteen minutes on
+and the relay and takes some minutes. Later runs take about nineteen minutes on
 a Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
-about eight for g to j and p to r (`--accounts`).
+about twelve for g to j and p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -51,13 +51,14 @@ The control plane has two tenants, each made with
   credential as its `CONTROL_CREDENTIAL`. The tenant's `login_origin` is the
   accounts service's address. Scenarios g to j and p to r never use that
   credential to change anything: a person signs in, and their devices join
-  with `6net login`.
+  with `6net login`. Scenario s uses it once, [to move a sign-in's
+  time](#a-sign-in-that-runs-out).
 
-Scenarios p to r are about a device that both tenants hold: one that joined
+Scenarios p to s are about a device that both tenants hold: one that joined
 through either and was then added by the other.
 
 The accounts service and the mail server are built and started only when a
-scenario that signs a person in is to run: g to j and p to r.
+scenario that signs a person in is to run: g to j and p to s.
 
 ## Signing in
 
@@ -104,6 +105,7 @@ to another, and on the control plane's own view only where that is the point.
 | p | One device, two tenants, in either order. A device an organisation enrolled is added to a person's account with `6net login`, and a device that logged in is added with an organisation's enrolment and `6net join`, each while its daemon runs. Without `--yes` and with nobody to ask, neither is added: the login just approved is ended, and the enrolment is left unused and is the one that then adds the device. Added, each is the same node and the same daemon, keeps its address and gains one, and reaches a peer in each organisation from its address there; two peers that share no organisation reach nothing. `6net leave` on such a device, with nobody to ask and no `--yes`, refuses, says what the device was added to and removes nothing (in CI only: see below). Then each tenant takes back what it gave: the organisation releases the first device and the person removes the second on their home page. Each stays in the other's organisation on the address it had, its daemon never stops, and `6net status` says `live` |
 | q | **Expected to fail.** A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute. See "What it found" |
 | r | **Expected to fail.** A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives. See "What it found" |
+| s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -114,15 +116,26 @@ workflow sets; without it the scenario says that the check was not run.
 Scenario c ends with a device of the scripted tenant leaving, at the control
 plane itself.
 
+### A sign-in that runs out
+
+A sign-in lasts a whole number of days (`DEVICE_SIGN_IN_DAYS`), and no run
+can wait one out. So scenario s moves the time, and that is the one place the
+harness writes what a service keeps. It sets the time in the accounts
+service's row for the device, marked as not sent yet, and takes the expiry
+off the control plane's claim with the accounts service's credential. That
+is a device from before there was any expiry, and accounts' own end-to-end
+test makes one the same way.
+
+Everything after that is the services' own doing. The accounts service sends
+the time, the control plane lapses the claim when it passes, and `6net login`
+renews both.
+
 ### Planned
 
-These are not built yet. What they waited for has merged, and the two
-tenants, a person's browser, `6net login` and a device that both tenants hold
-(scenario p) are what they need, and are here.
+This is not built yet. What it waited for has merged.
 
 | Scenario | Waits for |
 |---|---|
-| A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it. Scenario m is the lapse and the renewal by one tenant | #82, for a device in two tenants (#79, #81 and #84 have merged) |
 | The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | Nothing: #80 has merged. Not built yet |
 
 Without the relay two devices on one machine still connect, directly: scenario
@@ -192,7 +205,7 @@ the machine's installed service.
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
     stack/run --no-accounts         # a to f and m: no accounts service is built or started
-    stack/run --accounts            # g to j and p to r: the scenarios that sign a person in
+    stack/run --accounts            # g to j and p to s: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
 `--client-ref` is for a change to the client or its engine: a branch that
@@ -205,7 +218,7 @@ on each pull request that touches `client/`, `control/`, `accounts/` or
 `stack/`, and by hand, where a head revision can be given. It runs as two jobs
 side by side, `--no-accounts` and `--accounts`, each with a PostgreSQL of its
 own. With its builds cached, `--no-accounts` takes about seven minutes and
-`--accounts` about ten.
+`--accounts` about fifteen.
 
 ## Bumping the lock
 

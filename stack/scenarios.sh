@@ -6,7 +6,7 @@
 # The control plane has two tenants here. Scenarios a to f and m drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
-# mail, and each of their devices joins with `6net login`. Scenarios p to r
+# mail, and each of their devices joins with `6net login`. Scenarios p to s
 # are about one device that both tenants hold.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
@@ -26,10 +26,11 @@ title_m="a tenant's claim on a device lapses and is renewed: out of the organisa
 title_p="a device on 6net is added to a second tenant's organisation, in either order, and each tenant takes it back alone"
 title_q="a device added to a second organisation while its daemon runs is told of it at once"
 title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
+title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j p q r"
+WITH_ACCOUNTS="g h i j p q r s"
 
 # Scenarios that wait for a pull request to merge are in README.md, under
 # "Planned", with what each needs. One is added by writing its scenario_<letter>
@@ -107,7 +108,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -243,6 +244,21 @@ blocked() {
     [ "$SECONDS" -lt "$deadline" ] || fail "$1: $2 still reaches [$4]:$5"
   done
   ok "$1"
+}
+
+# closes WHAT FROM FROM-ADDRESS TO-ADDRESS PORT: waits, two and a half minutes
+# at most, for a path that answers to stop answering. $took is then how many
+# seconds it was.
+closes() {
+  local began=$SECONDS deadline=$((SECONDS + 150))
+  until
+    fetch "$2" "$3" "$4" "$5" 2s > /dev/null
+    [ "$(cat "$RUN/fetch.status")" = 502 ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s after $1, $2 still reaches [$4]:$5"
+    sleep 1
+  done
+  took=$((SECONDS - began))
 }
 
 # share OWNER-DEVICE NETWORK PORT TO-DEVICE: declares and approves a service on
@@ -469,12 +485,13 @@ personal() { # DEVICE: the slug of its person's own organisation
   account "$1" orgs --json | jq -er '.orgs[] | select(.personal) | .slug'
 }
 
-# adds DEVICE WHO [ARGUMENT...]: `6net login` on a device that is on 6net
-# already and is no device of the person's: another tenant enrolled it. The
-# person approves in their browser as for a new device, and the command then
-# asks whoever is at the machine. Nobody is, so it is --yes or nothing. What
+# logs_in_again DEVICE WHO [ARGUMENT...]: `6net login` on a device that is on
+# 6net already. The person approves in their browser as for a new device.
+# Where the device is the person's already, that renews its sign-in. Where
+# another tenant enrolled it, the command then asks whoever is at the machine
+# whether to add it to the account. Nobody is, so it is --yes or nothing. What
 # it said is left in $RUN/log/add-DEVICE.log and how it ended in $code.
-adds() {
+logs_in_again() {
   local name=$1 who=$2 log=$RUN/log/add-$1.log pid
   shift 2
   [ -e "$RUN/dev/$name/node.json" ] || fail "$name is not on 6net, so it cannot be added to anything"
@@ -940,7 +957,7 @@ claim() {
 }
 
 scenario_m() {
-  local net ada bob a b node pid at began deadline lapsed
+  local net ada bob a b node pid at deadline lapsed
   net=$(net m-acme)
   ada=$(person m-ada "$net")
   bob=$(person m-bob "$net")
@@ -966,15 +983,8 @@ scenario_m() {
   [ "$(claim "$node")" = "$at false" ] || fail "the claim was given $at and is $(claim "$node")"
   ok "the tenant says its claim on the device lapses in 20 seconds"
 
-  began=$SECONDS deadline=$((SECONDS + 150))
-  until
-    fetch m1 "$a" "$b" 8080 2s > /dev/null
-    [ "$(cat "$RUN/fetch.status")" = 502 ]
-  do
-    [ "$SECONDS" -lt "$deadline" ] || fail "150 s after the claim was to lapse the device still reaches the port"
-    sleep 1
-  done
-  lapsed=$((SECONDS - began - 20))
+  closes "the claim was given 20 seconds" m1 "$a" "$b" 8080
+  lapsed=$((took - 20))
   blocked "$lapsed s after the time, the device reaches nothing" m1 "$a" "$b" 8080
   blocked "and nothing reaches it" m2 "$b" "$a" 8081
 
@@ -1040,7 +1050,7 @@ scenario_p() {
   # One order: enrolled by an organisation, then added to a person's account
   # with `6net login`, while its daemon runs. Nobody is at the machine to be
   # asked, so without --yes it is not added, and the login it made is ended.
-  adds p1 p-pat
+  logs_in_again p1 p-pat
   [ "$code" = 2 ] || fail "6net login without --yes, with nobody to ask, ended with exit code $code: $(tail -n 1 "$RUN/log/add-p1.log" | cut -c1-260)"
   grep -q 'pass --yes to agree' "$RUN/log/add-p1.log" || fail "6net login did not say that it needs --yes"
   grep -q 'the new login was ended' "$RUN/log/add-p1.log" || fail "6net login did not end the login nobody agreed to"
@@ -1048,7 +1058,7 @@ scenario_p() {
   holds p1 "$a"
   ok "6net login on a device another tenant enrolled, with nobody to ask and no --yes: not added, and the login is ended"
 
-  adds p1 p-pat --yes
+  logs_in_again p1 p-pat --yes
   [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-p1.log" | cut -c1-260)"
   grep -q "This machine ($node1) was added to the account as p1 and keeps what it already belonged to" "$RUN/log/add-p1.log" ||
     fail "6net login did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p1.log" | cut -c1-400)"
@@ -1150,7 +1160,7 @@ scenario_q() {
   node=$(node q1)
   signs_in q-quin
   logs_in q2 q-quin
-  adds q1 q-quin --yes
+  logs_in_again q1 q-quin --yes
   [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-q1.log" | cut -c1-260)"
   ok "a device an organisation enrolled is added to a person's account while its daemon runs"
 
@@ -1180,6 +1190,168 @@ scenario_r() {
   ok "a device that logged in is added with an organisation's enrolment and the organisation's origin"
 }
 
+# sign_in_until DEVICE TIME: the device's sign-in, moved to lapse at TIME. A
+# sign-in lasts a whole number of days (DEVICE_SIGN_IN_DAYS), which no run can
+# wait out, so this is the one place the harness writes what a service keeps:
+# the time in the accounts service's row for the device, marked as not sent
+# yet, and the control plane's claim left with no expiry. That is a device
+# from before there was any expiry, as accounts' own end-to-end test makes
+# one. What follows is the services' own doing.
+sign_in_until() {
+  TENANT=accounts api_ok PUT "/nodes/$(node "$1")/claim-expiry" '{"expires_at": null}' > /dev/null
+  NODE=$(node "$1") LAPSES=$2 accounts_run bin/sixnet_accounts eval '
+    Application.load(:sixnet_accounts)
+    {:ok, 1, _started} =
+      Ecto.Migrator.with_repo(SixnetAccounts.Repo, fn repo ->
+        repo.query!(
+          "UPDATE devices SET sign_in_expires_at = ($1::text)::timestamptz AT TIME ZONE $2, " <>
+            "sign_in_expiry_send = $3 WHERE node_id = $4 AND removed_at IS NULL",
+          [System.fetch_env!("LAPSES"), "UTC", "set", Ecto.UUID.dump!(System.fetch_env!("NODE"))]
+        ).num_rows
+      end)' > "$RUN/log/sign-in-$1.log" 2>&1 ||
+    fail "the device's sign-in could not be moved: $(tail -n 1 "$RUN/log/sign-in-$1.log" | cut -c1-260)"
+}
+
+# sign_in DEVICE: what the control plane holds for the accounts service's
+# claim on the device: the days it has left, to a hundredth, and whether it
+# has lapsed.
+sign_in() {
+  TENANT=accounts api_ok GET "/nodes/$(node "$1")" | jq -er '
+    "\((.claim_expires_at | sub("\\.[0-9]+Z$"; "Z") | fromdate) - now | . / 864 | round / 100) \(.claim_lapsed)"'
+}
+
+# listed DEVICE BY: whether BY's `6net devices` says DEVICE's sign-in has expired
+listed() {
+  account "$2" devices --json | jq -er --arg n "$(node "$1")" '.devices[] | select(.node_id == $n) | .expired // false'
+}
+
+scenario_s() {
+  local net bob cy a b c a2 slug node pid at began deadline sent
+  signs_in s-sam
+  logs_in s1 s-sam
+  logs_in s2 s-sam
+  a=$(held s1)
+  b=$(held s2)
+  slug=$(personal s1)
+  node=$(node s1)
+  pid=$(cat "$RUN/pids/dev-s1")
+  listen s2 "$b" 8080
+  listen s1 "$a" 8081
+  account s2 share 8080 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  account s1 share 8081 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  reaches "before: the device reaches its person's other device" s1 "$a" s2 "$b" 8080
+  reaches "and is reached by it" s2 "$b" s1 "$a" 8081
+
+  # Its other organisation is the scripted tenant's, which gives its claim no
+  # expiry.
+  net=$(net s-acme)
+  bob=$(person s-bob "$net")
+  cy=$(person s-cy "$net")
+  device s3 "$net" "$bob"
+  c=$(address s3 "$net")
+  api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "s1"}' > "$RUN/dev/s1.second"
+  joins_too s1 "$RUN/dev/s1.second" "$ACCOUNTS" --yes
+  [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
+  a2=$(address s1 "$net")
+  holds s1 "$a" "$a2"
+  knows s1 2
+  listen s3 "$c" 8080
+  listen s1 "$a2" 8082
+  share s3 "$net" 8080 s1 > /dev/null
+  share s1 "$net" 8082 s3 > /dev/null
+  reaches "it is added to an organisation of the scripted tenant's, and reaches a peer there" s1 "$a2" s3 "$c" 8080
+  reaches "and is reached by it" s3 "$c" s1 "$a2" 8082
+  reaches "and still reaches its person's other device" s1 "$a" s2 "$b" 8080
+
+  [ "$(sign_in s1)" = "180 false" ] ||
+    fail "the accounts service's claim on the device has $(sign_in s1) (days left, lapsed), and not 180 days"
+  [ "$(claim "$node")" = "null false" ] || fail "the scripted tenant's claim on the device is $(claim "$node")"
+  [ "$(listed s1 s2)" = false ] || fail "6net devices says the sign-in has expired already"
+  ok "the sign-in it joined with lasts 180 days at the control plane, and the scripted tenant's claim has no expiry"
+
+  at=$(jq -rn 'now + 70 | todate')
+  sign_in_until s1 "$at"
+  account s1 orgs > /dev/null 2> "$RUN/log/orgs-s1.log" ||
+    fail "before its sign-in lapsed the device's saved login was refused: $(head -c 260 "$RUN/log/orgs-s1.log")"
+  began=$SECONDS deadline=$((SECONDS + 68))
+  until [ "$(TENANT=accounts claim "$node" | cut -d' ' -f1)" = "$at" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "the accounts service did not tell the control plane when the sign-in lapses: its claim is $(TENANT=accounts claim "$node")"
+    sleep 1
+  done
+  sent=$((SECONDS - began))
+  ok "the sign-in is set to lapse in 70 seconds, and the accounts service tells the control plane ${sent}s later"
+
+  # From that instant the accounts service refuses the login the device saved.
+  until [ "$(jq -rn --arg t "$at" 'now >= ($t | fromdate)')" = true ]; do sleep 0.5; done
+  code=0
+  account s1 orgs > "$RUN/log/orgs-s1.log" 2>&1 || code=$?
+  [ "$code" != 0 ] || fail "the accounts service still answers the device's saved login after its sign-in lapsed"
+  grep -q "this device's sign-in has expired; sign in again with \`6net login\`" "$RUN/log/orgs-s1.log" ||
+    fail "6net orgs does not say the sign-in has expired: $(head -c 260 "$RUN/log/orgs-s1.log")"
+  ok "at that time 6net orgs on the device is refused (exit $code), and says to sign in again with 6net login"
+
+  # The paths close with the next document each end is given, which the
+  # control plane writes within a minute. The two ends are not given theirs
+  # together.
+  began=$SECONDS
+  closes "its sign-in lapsed" s1 "$a" "$b" 8080
+  blocked "${took}s after, the device reaches nothing in its person's organisation" s1 "$a" "$b" 8080
+  closes "its sign-in lapsed" s2 "$b" "$a" 8081
+  blocked "and $((SECONDS - began))s after, nothing there reaches it" s2 "$b" "$a" 8081
+  holds s1 "$a2"
+  reaches "in its other organisation it reaches its peer as before" s1 "$a2" s3 "$c" 8080
+  reaches "and is reached by it" s3 "$c" s1 "$a2" 8082
+  [ "$(TENANT=accounts claim "$node")" = "$at true" ] ||
+    fail "the control plane has the accounts service's claim as $(TENANT=accounts claim "$node")"
+  [ "$(claim "$node")" = "null false" ] || fail "the scripted tenant's claim on the device is $(claim "$node")"
+
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped when its sign-in lapsed"
+  deadline=$((SECONDS + 60))
+  until [ "$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/s1" | jq -r '[.sign_in_expired[]?.org] | join(" ")')" = "$slug" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "6net status does not say the sign-in to $slug has expired: $("$RUN/bin/6net" status --json --state-dir "$RUN/dev/s1" | head -c 300)"
+    sleep 1
+  done
+  knows s1 1
+  note "its daemon was given the configuration without the organisation $((SECONDS - began))s after the sign-in lapsed"
+  [ "$(listed s1 s2)" = true ] || fail "6net devices on the person's other device does not say the sign-in has expired"
+  [ "$(page s-sam /)" = 200 ] || fail "the home page did not load"
+  grep -q "Sign-in expired. Run 6net login on this device to bring it back." "$RUN/web/s-sam.page" ||
+    fail "the home page does not say the device's sign-in has expired"
+  ok "its daemon keeps running; 6net status, 6net devices and the person's home page each say the sign-in has expired"
+
+  # Renewed the way each of them says: 6net login on the device, approved in
+  # the person's browser. There is nothing to agree to, so no --yes.
+  logs_in_again s1 s-sam
+  [ "$code" = 0 ] || fail "6net login ended with exit code $code: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
+  grep -q "(device $node rebound)" "$RUN/log/add-s1.log" ||
+    fail "6net login does not say the device is the one it was: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
+  began=$SECONDS deadline=$((SECONDS + 70))
+  until [ "$(sign_in s1)" = "180 false" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "70 s after 6net login the accounts service's claim has $(sign_in s1) (days left, lapsed)"
+    sleep 1
+  done
+  ok "6net login on the device renews it: $((SECONDS - began))s later the control plane holds 180 days again"
+
+  holds s1 "$a" "$a2"
+  knows s1 2 30
+  reaches "the device reaches its person's other device again" s1 "$a" s2 "$b" 8080
+  reaches "and is reached again" s2 "$b" s1 "$a" 8081
+  reaches "and its other organisation is as it was" s1 "$a2" s3 "$c" 8080
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
+  account s1 orgs > /dev/null 2> "$RUN/log/orgs-s1.log" ||
+    fail "after 6net login the device's login is refused: $(head -c 260 "$RUN/log/orgs-s1.log")"
+  [ "$(listed s1 s2)" = false ] || fail "6net devices still says the sign-in has expired"
+  deadline=$((SECONDS + 60))
+  until [ "$("$RUN/bin/6net" status --json --state-dir "$RUN/dev/s1" | jq -r '.sign_in_expired | length')" = 0 ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "6net status still says a sign-in has expired"
+    sleep 1
+  done
+  ok "with the addresses it had and the daemon that never stopped; 6net orgs answers, and nothing says expired"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -1193,7 +1365,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m g h i j p q r"
+ORDER="f a b c d e m g h i j p q r s"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
