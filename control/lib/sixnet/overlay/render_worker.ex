@@ -151,9 +151,20 @@ defmodule Sixnet.Overlay.RenderWorker do
       What that costs is the way back. Nothing can be put into a World that
       cannot be rendered, so a peer that returns, by a renewed claim or a
       reopened organization, is not given its rule again in the World of a
-      node that still waits. That node lacks the rule until its own gateway
-      is there and it is rendered whole, however much sooner the peer came
-      back.
+      node that still waits. That node lacks the rule until the gateway it
+      waits for is there and it is rendered whole, however much sooner the
+      peer came back.
+
+      The gateway it waits for need not be of the organization the peer is
+      in. A node two tenants have waits while either's organization has no
+      gateway, so one tenant's missing gateway holds back the other tenant's
+      path: the first tenant's peer lapses and is renewed, and the node has
+      no rule for it until the second tenant's gateway is back. The path
+      check answers that the path is allowed all the while
+      (`Sixnet.Api.Inspection.check/3` goes by what is allowed, and not by
+      the World the node was last given), and the peer's own World has the
+      rule. It is an availability coupling between tenants, and it is not
+      removed here.
     * `:closed` — every live grant the node holds is in a closed
       organization, or in one whose tenant's claim on the node has lapsed.
       This one may write: an empty World over the one the node held, once.

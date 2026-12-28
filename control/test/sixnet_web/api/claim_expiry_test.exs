@@ -1000,6 +1000,57 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
     # The second tenant is between gateways, so the device cannot be rendered
     # whole. What it has lost in the first is taken away all the same.
+    # What that costs between tenants. The device waits for the second
+    # tenant's gateway, and a peer of the first tenant's lapses and is
+    # renewed meanwhile. The device loses its rule for the peer and is not
+    # given it back until the other tenant's gateway is, though the first
+    # tenant is told the path is allowed and the peer's own World has it.
+    test "has no rule for one tenant's peer that came back while it waits for the other's gateway, though the path is allowed",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      home = hd(one.networks)
+      phone = join!(one, %{label: "phone", claim_expires_in: 180 * @day})
+      # A service of the phone's, which its person's other device has a path
+      # to for being the same person's.
+      service!(one.credential, home, phone.id, 9000)
+      run_jobs()
+
+      [its, peers] = [addresses(one, laptop), addresses(one, phone)]
+      rule? = fn world, addresses -> Enum.any?(world["filters"], &names?(&1, addresses)) end
+      allowed = fn -> check(one, home, laptop.id, phone.id, 9000) end
+      held = head_world(laptop)
+      assert rule?.(held, peers)
+      assert rule?.(head_world(phone), its)
+      assert %{"allowed" => true} = allowed.()
+
+      # The second tenant's gateway goes. The device waits, with what it has.
+      gateway!(two, :declared)
+      assert outcome(laptop) == :awaiting_gateway
+      assert head_world(laptop) == held
+
+      # The first tenant's peer lapses, and the device's rule for it goes.
+      lapse!(one, phone)
+      refute rule?.(head_world(laptop), peers)
+      assert %{"allowed" => false, "reason" => "claim_expired"} = allowed.()
+
+      # It is renewed. The path is allowed, and the peer has its rule for the
+      # device. The device has none for the peer: it is given nothing new.
+      renew!(one, phone)
+      assert %{"allowed" => true} = allowed.()
+      assert rule?.(head_world(phone), its)
+      assert outcome(laptop) == :awaiting_gateway
+      refute rule?.(head_world(laptop), peers)
+
+      # And the first tenant reads that of the device, if it looks.
+      assert {200, %{"world" => %{"rendered" => shown}}} = world(one, laptop)
+      refute rule?.(shown, peers)
+
+      # Until the second tenant's gateway is back.
+      gateway!(two, :approved)
+      assert outcome(laptop) == :rendered
+      assert rule?.(head_world(laptop), peers)
+    end
+
     defp gateway!(tenant, status) do
       Repo.update_all(
         from(service in NodeService,

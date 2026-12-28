@@ -107,6 +107,43 @@ settings:
 - `CONNECTOR_MANIFEST_URL` is optional, and is set only together with
   `CONNECTOR_LATEST_VERSION`.
 
+### The tenant revision tables, at the deploy that first has them
+
+Migration `20261229000200` creates two tables, `overlay_tenant_revisions` and
+`overlay_tenant_revision_marks`, and their primary keys. It touches no other
+table and takes no lock on one: neither table has a foreign key. The release
+before this one runs beside it: it neither reads nor writes them.
+
+They hold the numbers a tenant reads for a device that more than one tenant
+has claimed (see [One device, two tenants](#one-device-two-tenants)). A
+device from before them has stored revisions and no numbers. Fill those once:
+
+    bin/sixnet eval 'Sixnet.Release.fill_tenant_revisions()'
+
+It prints how many devices more than one tenant has claimed, how many it
+filled and how many rows, and nothing of any device. It is safe to run
+again, and while the service runs.
+
+Run it **after the migration and before this release takes writes**, where
+that can be done. If it is not run first, nothing is wrong and nothing is
+shown that should not be: such a device is read from all its stored
+revisions, to the same answer, and the first World or config stored for it
+fills it then. But that first write pays for the fill inside the render
+transaction, under the lock every render waits on, once for each such
+device. Measured at 5,000 stored revisions of each document, with documents
+of 1.3 and 1.9 kB: 0.7 to 0.8 seconds for the command, and 0.8 to 1.3 seconds
+for a first write that fills, against 50 ms for one that does not.
+
+While an instance of the release before still writes, a revision it stores
+has no number. The device's numbers are then behind until this release next
+stores something for it, which numbers it again from the start. Reads in
+between are from the stored revisions and answer the same. So run the command
+once more when the last old instance is gone, or leave it to the next write.
+
+Rolling the release back needs nothing: the tables are left, and unread.
+Rolling the migration back drops them, and the numbers with them; they are
+filled again from the stored revisions the next time this release runs.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
@@ -1092,14 +1129,19 @@ renewed, closes or is let go of:
   has alone. The config that tells the device where it lapsed is written only
   while another tenant has the device, so showing it would say whether one
   does. The tenant learns of its own lapse from `claim_lapsed` on the node and
-  from `GET /check`. Its World is counted from the first with an address of its
-  own, and reads empty after a lapse, as it does for any device.
+  from `GET /check`. An empty `grants` does not say it: every config a tenant
+  reads of such a device lists its places, and the list is never empty. Its
+  World is counted from the first with an address of its own, and reads empty
+  after a lapse, as it does for any device.
 - Each of the enrolling tenant's `grants` has an `origin`, the document's own,
   in every revision. The device's config has one there only while a second
   tenant has it.
-- Only the newest 200 stored revisions of each document are read. A device
-  with more is numbered within those, so its numbers start from the oldest of
-  them and move down as older ones leave.
+- A number and its `at` are kept, and say the same from then on. When a World
+  or a config is stored for such a device, each tenant whose reading of it
+  changed is given its next number, with the time, in the same transaction
+  (`Sixnet.Overlay.TenantRevisions`). However many revisions are stored
+  after, and whoever's changes they are, a read finds the tenant's row and
+  the one stored revision it names.
 - `stale_config_revisions` in `health` lists the device only for a config this
   tenant would read differently from the last, under the same number. So a
   tenant does not see such a device as behind on a change to its gateway, its
@@ -1119,24 +1161,57 @@ What this reading does not do:
   out: the numbers are not those of a device the tenant has alone, they start
   again when a second tenant first attaches, `gateway` is null in every
   revision while the tenant's own networks have no gateway, and the read is
-  slower. Hiding that needs one way of reading every device, which this is
-  not.
+  slower. A tenant can also ask by letting its own claim lapse, or closing its
+  own networks: it then reads `gateway: null` on a device another tenant has
+  ever claimed, and the stored gateway on one it has alone. That says the
+  device is or was shared, and not whether the other's claim is live. Hiding
+  all of this needs one way of reading every device, which this is not.
 - **It does not hide a change in the shape of the World.** A World is written
   with `port_ranges`, under `renderer_version` 2, while any network the device
   is in has a policy, and with `ports`, under 1, when none does. So where the
   other tenant has a policy and this one has none, this tenant's rules change
   shape, under a new number, when the other's claim lapses and when it is
   renewed.
-- **A tenant's own change can wait on the other tenant's gateway.** A device
-  is given no new documents while any network it is in has no gateway, so a
-  change made meanwhile is not in what the tenant reads until the other
-  tenant's gateway is back. Only what the device has lost is written.
+- **One tenant's gateway can hold back another tenant's paths.** A device is
+  given no new documents while any network it is in has no gateway, whichever
+  tenant's. Only what it has lost is written meanwhile. So while the second
+  tenant's gateway is away, a change the first tenant makes is not in the
+  device's World, nor in what the first tenant reads of it, until that
+  gateway is back. A lapse shows it most: a peer of the first tenant's lapses
+  and is renewed while the device waits. The device's World loses its rule
+  for the peer at the lapse and does not get it back at the renewal.
+  Meanwhile the first tenant's `GET /check` answers `allowed: true` for the
+  path, and the peer's own World has the rule: the path is allowed and does
+  not work from the device's end, for as long as the other tenant's gateway
+  is away. `check` answers from what is allowed, not from what the device was
+  last given; the device's `world` shows what it has.
 - **`fan_out.lag` in `health` counts every tenant's changes.**
-- **The numbers do not survive pruning.** They are counted from the stored
-  revisions, by position. Nothing prunes revisions today
-  (`Sixnet.Overlay.Render.Store.prune_revisions/2` has no caller). Before
-  anything does, the numbers have to come from stored facts that pruning
-  leaves.
+- **It reads more.** `world` for a device one tenant has is 11 queries. For
+  one that two have it is 26, and 29 with a relay selected, whatever the
+  number of stored revisions: at 5,000 of each document it answered in 4 to
+  9 ms. `health` is 11 queries with no device behind, 14 with one of the
+  tenant's own behind, and 15 with any number of such devices behind.
+- **A device whose numbers are not kept up to its newest stored revision is
+  counted from all its stored revisions,** to the same answer. That is a
+  device a second tenant has just claimed and nothing has been stored for
+  since, or one from before the numbers were kept until it is filled (see
+  [the deploy note](#the-tenant-revision-tables-at-the-deploy-that-first-has-them)).
+  At 5,000 stored revisions of each document that read took about half a
+  second, and `health` as long, in 19 queries however many such devices
+  there are. The next World or config stored for the
+  device numbers all of it, once, inside the render transaction and so under
+  the one lock every render waits on: about a second at that size, against
+  50 ms for a write that adds to the numbers.
+- **Pruning stored revisions is not safe yet, though the numbers would now
+  survive it.** A number and its time are in the tenant's row. The document
+  is not: it is cut from the stored revision the row names when it is read.
+  So a pruned revision that a row names reads as nothing under a number the
+  tenant was given, and the tenant's newest could be among them, since it is
+  not always the device's newest. A fill also reads every stored revision,
+  and would number a pruned history differently. Nothing prunes revisions
+  today (`Sixnet.Overlay.Render.Store.prune_revisions/2` has no caller).
+  Before anything does, it has to keep each stored revision a row names, or
+  the rows have to hold the documents.
 
 A tenant that has let the device go is answered the same whether or not another
 still has it, and the same as for any node it revoked. What the node was can
@@ -1190,7 +1265,9 @@ Nor does a peer that cannot be rendered whole keep its rule for the device.
 The World it holds is written again without every rule that names an address
 no node has a live place at any more. A World that cannot be rendered is given
 nothing new, though. If the device comes back while the peer still waits for
-its own gateway, the peer has no rule for it until that gateway is there.
+a gateway, the peer has no rule for it until that gateway is there. The
+gateway it waits for need not be of the network the device is in: a peer two
+tenants have waits for either's, as above.
 
 Renewing the claim puts the device back as it was, with the same addresses,
 names, services and paths. Every change of the expiry has the device and
