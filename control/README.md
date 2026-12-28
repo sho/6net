@@ -282,6 +282,64 @@ The same release changes one answer of the API: `GET …/nodes/:node_id/world`
 is 404 for a node with no place in the network named, where the release
 before answered 200 (see `world` under [the control API](#the-control-api)).
 
+### A policy gives nothing to the gateway's old node, at the deploy that first has that rule
+
+From this release a tenant's policy gives nothing to a machine of the
+platform's that has a place in the organization and is not its gateway:
+nothing at it and nothing from it, however a rule names it (see
+[`docs/policy.md`](../docs/policy.md)). That machine is the node a move of the
+gateway took the listener from, which keeps its place while the move goes on.
+Releases before this one compiled it as a node like any other: `*` took it in
+at both ends, and a rule that named the gateway by address or by name went on
+naming it. Where no move is part done there is no such machine and nothing
+changes. The same three steps as [the rule before it](#no-policy-opens-the-gateway-at-the-deploy-that-first-has-that-rule).
+
+**1. The report, before this release takes writes:**
+
+    bin/sixnet eval 'Sixnet.Release.policy_platform_machine_report()'
+
+It reads the stored policies and writes nothing, as the other report does. It
+compiles each open organization's stored policy twice, knowing of no machine
+but the gateway and as this release does, and prints for each organization
+with anything to say:
+
+    network <id> (<slug>), tenant <id>, policy revision <n>
+      the platform's machine here that is not the gateway: gateway (fd06:6e7:0:1::1/128)
+      loses at such a machine: <n> paths
+        $.acls[0].dst[1] "fd06:6e7:0:1::1", which names nothing else
+        fd06:6e7:0:1::2/128 -> fd06:6e7:0:1::1/128 tcp 9999
+      loses from such a machine: <n> paths
+        $.acls[1].src[0] "gateway", which names nothing else
+        fd06:6e7:0:1::1/128 -> fd06:6e7:0:1::2/128 tcp 22
+    <n> policies read: <n> lose a path at a machine of the platform's that is not their gateway (<n> paths), <n> lose a path from one (<n> paths)
+
+Under each heading are the entries that name the machine, then the paths, at
+most five of each with how many more there are. A path with no entry above it
+is one that `*` or an autogroup opened.
+
+- **The last line alone, with `0 lose`**: no move is part done, or no policy
+  reaches the old node. Go on.
+- **An organization loses paths**: its devices reach the node its gateway
+  moved from, or that node reaches its devices, by its policy, and will not
+  from the first render under this release. Tell the tenant before the
+  deploy. An entry listed is a rule written for the gateway by address or by
+  name: it should name the gateway the network has now. Its next save answers
+  the warning `platform_machine_destination` or `platform_machine_source`
+  where the entry names the old node alone.
+- **`UNREAD`** is as in the other report.
+- **A line beginning `FAULT`**, or `FAULTS` in the last line, is a path this
+  release would open, or one it would close that is neither at such a machine
+  nor from one. The rule does neither: do not deploy, and report the line.
+
+**2. Deploy.** There is no migration.
+
+**3. Render every node, once only this release runs**, with
+`Sixnet.Release.rerender()`, for the reason given above: a World the release
+before stored keeps the paths until its node is next rendered.
+
+The other report, `policy_gateway_report/0`, is of the gateway alone and says
+nothing of such a machine under either release.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this

@@ -71,7 +71,6 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
-  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -477,14 +476,14 @@ defmodule Sixnet.Overlay.Grants do
   # `gateway_service/1` and `networks_without_gateway/0` cannot disagree about
   # a network.
   defp gateway_services do
+    machines =
+      from(claim in NodeClaims.of_platform_machines(), select: %{node_id: claim.node_id})
+
     from(service in NodeService,
-      join: claim in NodeClaim,
-      on: claim.node_id == service.node_id and is_nil(claim.ended_at),
-      join: machine in Subject,
-      on: machine.id == claim.machine_id,
+      join: machine in subquery(machines),
+      on: machine.node_id == service.node_id,
       where: service.kind == :gateway,
-      where: service.status == :approved,
-      where: machine.organization_id == ^Network.platform_id()
+      where: service.status == :approved
     )
   end
 

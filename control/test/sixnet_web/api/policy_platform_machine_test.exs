@@ -1,0 +1,766 @@
+defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
+  @moduledoc """
+  A tenant's policy gives nothing to a machine of the platform's that has a
+  place in its network and is not its gateway: nothing at it and nothing from
+  it, however a rule names it.
+
+  That machine is the gateway's old node part way through a move. A move takes
+  the old node's listener in a network and leaves its place there, with its
+  address and its label. Until this rule it was then a node like any other to
+  the network's policy: `*` took it in at both ends, and a rule written for
+  the gateway by address or label went on naming it.
+
+  Each case is asked through the API (`GET …/check`) and read in the World
+  rendered for each end. The old node's World is read from the store: no
+  tenant is shown it.
+
+  Which node is such a machine is one fact, read by one query, and handed to
+  the compiler by each caller that compiles a policy. The last three groups
+  hold that it is the same rule that says which listener is a gateway, that
+  no caller compiles without it, and what the report of its cost says.
+  """
+
+  # Not async, for the reason `Sixnet.Overlay.NodeLedgerTest` is not.
+  use SixnetWeb.ConnCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
+
+  # A render of the platform's own node says each time that the platform has
+  # no login origin.
+  @moduletag capture_log: true
+
+  import Ecto.Query
+  import ExUnit.CaptureIO
+  import Sixnet.AccountsFixtures, only: [machine_fixture: 1, system_org_fixture: 0]
+  import Sixnet.OverlayFixtures, only: [overlay_scope_fixture: 0, platform_scope: 1]
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NetworkPolicyEvent
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeConfigRevision
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.Render
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.Services
+  alias Sixnet.Overlay.WorldRevision
+  alias Sixnet.Release
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Tenants
+
+  # A port no service is on.
+  @door 9999
+  @all [[0, 65_535]]
+  @listener [[443, 443]]
+  @everything ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:*"] } ] })
+
+  # ── The installation ──────────────────────────────────────────────────────
+
+  # A tenant with one network the gateway is placed in, a person in it with a
+  # device, and a server.
+  defp tenant!(origin) do
+    name = "tenant-#{System.unique_integer([:positive])}"
+    {:ok, _tenant, credential} = Tenants.create(name, login_origin: origin)
+    network = network!(credential)
+    :ok = place_gateway!(credential, network)
+
+    tenant = %{
+      credential: credential,
+      network: network,
+      person: member!(credential, network),
+      server: machine_node!(credential, network)
+    }
+
+    call!(credential, :put, "/networks/#{network}/policy", 200, %{policy: @everything})
+    Map.put(tenant, :laptop, join!(tenant))
+  end
+
+  setup do
+    platform!()
+    tenants = %{one: tenant!("https://one.example"), two: tenant!("https://two.example")}
+    run_jobs()
+    Map.put(tenants, :old, Platform.gateway_node().id)
+  end
+
+  defp run_jobs,
+    do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
+
+  defp actor(network), do: Actor.system(:test, network_id: network)
+
+  # A device of the tenant's person, joined now.
+  defp join!(tenant) do
+    path = "/networks/#{tenant.network}/members/#{tenant.person}/enrollments"
+    %{"enrollment" => material} = call!(tenant.credential, :post, path, 201, %{label: "laptop"})
+    device = register!(material)
+    run_jobs()
+    device.id
+  end
+
+  # The network's gateway listener that is not removed.
+  defp listener(network) do
+    Repo.one!(
+      from(service in NodeService,
+        where: service.organization_id == ^network,
+        where: service.kind == :gateway and service.status != :removed
+      )
+    )
+  end
+
+  defp remove!(network) do
+    {:ok, _removed} = Services.remove(actor(network), listener(network), "moving the gateway")
+    run_jobs()
+    :ok
+  end
+
+  # A move of the gateway to another of the platform's machines, as far as
+  # this tenant's network: the platform's own network first, then this one's
+  # listener removed and the new node placed here. The old node keeps its
+  # place in it. The new node's id.
+  defp move!(tenant) do
+    platform = platform_scope(overlay_scope_fixture())
+    machine = machine_fixture(%{organization: system_org_fixture()})
+    node = %{name: "gateway-two", machine_id: machine.id, head_node_id: "hn-gateway-two"}
+    {:ok, new} = Overlay.enroll_node(platform, node)
+
+    :ok = remove!(Network.platform_id())
+
+    {:ok, _placed} =
+      Overlay.place_gateway(platform, new, Repo.get!(Network, Network.platform_id()))
+
+    :ok = remove!(tenant.network)
+    {:ok, _placed} = Overlay.place_gateway(platform, new, Repo.get!(Network, tenant.network))
+    run_jobs()
+
+    assert Grants.gateway_service(tenant.network).node_id == new.id
+    new.id
+  end
+
+  # ── Asking ────────────────────────────────────────────────────────────────
+
+  defp place(tenant, node),
+    do: Repo.get_by!(NodeGrant, node_id: node, organization_id: tenant.network)
+
+  defp label(tenant, node), do: place(tenant, node).dns_label
+  defp cidr(tenant, node), do: address!(tenant.network, node) <> "/128"
+
+  defp range(tenant) do
+    %Postgrex.INET{address: address, netmask: bits} =
+      Repo.get!(Network, tenant.network).overlay_prefix
+
+    "#{:inet.ntoa(address)}/#{bits}"
+  end
+
+  # A name for `node` in a rule of the tenant's. `was` is an alias for its
+  # address in every policy written here with `policy!/2`.
+  defp named(tenant, node, :address), do: address!(tenant.network, node)
+  defp named(_tenant, _node, :alias), do: "was"
+  defp named(tenant, node, :label), do: label(tenant, node)
+
+  # As the destination of an `acls` rule: an address is in brackets there.
+  defp at_door(tenant, node, :address), do: "[#{address!(tenant.network, node)}]:#{@door}"
+  defp at_door(tenant, node, naming), do: "#{named(tenant, node, naming)}:#{@door}"
+
+  defp policy!(tenant, old, policy) do
+    policy = Map.put_new(policy, :hosts, %{was: address!(tenant.network, old)})
+
+    call!(tenant.credential, :put, "/networks/#{tenant.network}/policy", 200, %{
+      policy: Jason.encode!(policy)
+    })
+  end
+
+  defp rule(src, dst), do: %{action: "accept", proto: "tcp", src: [src], dst: [dst]}
+
+  # What the tenant is answered when it asks whether `from` reaches `to` on
+  # the door.
+  defp asked(tenant, from, to) do
+    path = "/networks/#{tenant.network}/check?from=#{from}&to=#{to}&port=#{@door}&proto=tcp"
+
+    case call!(tenant.credential, :get, path, 200) do
+      %{"allowed" => true, "basis" => basis} -> "allowed, #{basis}"
+      %{"allowed" => false, "reason" => reason} -> "refused, #{reason}"
+    end
+  end
+
+  # The ports each end's World opens from `from` to `to` in the tenant's
+  # network, each rendered now: `{in the World of from, in the World of to}`.
+  defp at_both_ends(tenant, from, to) do
+    [src, dst] = for node <- [from, to], do: cidr(tenant, node)
+
+    [here, there] =
+      for reader <- [from, to] do
+        assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+
+        for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <-
+              Store.latest_world(reader).rendered["filters"],
+            range <- ranges,
+            do: range
+      end
+
+    {here, there}
+  end
+
+  @nothing {[], []}
+  @the_door {[[@door, @door]], [[@door, @door]]}
+
+  defp codes(answer), do: Enum.map(answer["warnings"], &{&1["code"], &1["path"]})
+
+  # ── The rule ──────────────────────────────────────────────────────────────
+
+  describe "the node a move took the gateway from, which keeps its place in the network" do
+    test "is given nothing by a policy that opens everything to everything, at either end",
+         %{one: one, old: old} do
+      # While it is the gateway: its own listener's port and no more, which
+      # the platform grants, and nothing from it.
+      assert at_both_ends(one, one.laptop, old) == {@listener, @listener}
+      assert at_both_ends(one, old, one.laptop) == @nothing
+      assert asked(one, one.laptop, old) == "refused, port_not_declared"
+
+      new = move!(one)
+      assert place(one, old).status == :active
+
+      for device <- [one.laptop, one.server] do
+        assert at_both_ends(one, device, old) == @nothing
+        assert at_both_ends(one, old, device) == @nothing
+        assert asked(one, old, device) == "refused, no_grant"
+      end
+
+      # A device that was there before the move had the platform's path to
+      # the old node's listener, and is told that it ended. One that joins
+      # after never had one.
+      assert asked(one, one.laptop, old) == "refused, grant_expired"
+      late = join!(one)
+      assert asked(one, late, old) == "refused, no_grant"
+      assert at_both_ends(one, late, old) == @nothing
+
+      # The gateway the network has now, and the tenant's own nodes, are as
+      # they were.
+      assert at_both_ends(one, one.laptop, new) == {@listener, @listener}
+      assert asked(one, one.laptop, new) == "refused, port_not_declared"
+      assert at_both_ends(one, one.laptop, one.server) == {@all, @all}
+      assert asked(one, one.laptop, one.server) == "allowed, acl_policy"
+    end
+
+    for naming <- [:address, :alias, :label] do
+      test "is opened nothing at by a destination that is its #{naming}, and the write says so",
+           %{one: one, old: old} do
+        move!(one)
+        answer = policy!(one, old, %{acls: [rule("*", at_door(one, old, unquote(naming)))]})
+
+        assert at_both_ends(one, one.laptop, old) == @nothing
+        assert asked(one, one.laptop, old) == "refused, grant_expired"
+        assert codes(answer) == [{"platform_machine_destination", "$.acls[0].dst[0]"}]
+      end
+
+      test "is opened nothing from by a source that is its #{naming}, and the write says so",
+           %{one: one, old: old} do
+        move!(one)
+
+        answer =
+          policy!(one, old, %{acls: [rule(named(one, old, unquote(naming)), "*:#{@door}")]})
+
+        assert at_both_ends(one, old, one.laptop) == @nothing
+        assert asked(one, old, one.laptop) == "refused, no_grant"
+        assert codes(answer) == [{"platform_machine_source", "$.acls[0].src[0]"}]
+      end
+    end
+
+    test "is told of in these words", %{one: one, old: old} do
+      move!(one)
+
+      answer =
+        policy!(one, old, %{acls: [rule("*", "was:#{@door}"), rule("was", "*:#{@door}")]})
+
+      machine = ~s("was" is a machine of the platform's that is not this organization's gateway)
+
+      assert answer["warnings"] == [
+               %{
+                 "code" => "platform_machine_destination",
+                 "path" => "$.acls[0].dst[0]",
+                 "message" =>
+                   machine <> "; a policy opens nothing at it, so this destination opens nothing"
+               },
+               %{
+                 "code" => "platform_machine_source",
+                 "path" => "$.acls[1].src[0]",
+                 "message" =>
+                   machine <> "; a policy opens nothing from it, so this source opens nothing"
+               }
+             ]
+    end
+
+    # The policy is stored once and compiled at every render. A rule from the
+    # gateway stands while the node is the gateway, and the same stored rule
+    # opens nothing once it is not: nobody writes the policy again.
+    test "had what a rule from the gateway gave it, and has nothing by the same stored rule",
+         %{one: one, old: old} do
+      answer = policy!(one, old, %{acls: [rule(label(one, old), "*:#{@door}")]})
+      assert codes(answer) == []
+      assert at_both_ends(one, old, one.laptop) == @the_door
+
+      move!(one)
+      assert at_both_ends(one, old, one.laptop) == @nothing
+    end
+
+    # What a range names beside it is opened as before, and that is no
+    # mistake to warn of. The range holds the gateway the network has now
+    # too: nothing at it, and a rule from it stands.
+    test "in a range with other nodes is given nothing, and the others what the rule says",
+         %{one: one, old: old} do
+      new = move!(one)
+      range = range(one)
+
+      answer =
+        policy!(one, old, %{acls: [rule("*", "[#{range}]:#{@door}"), rule(range, "*:#{@door}")]})
+
+      assert codes(answer) == []
+
+      assert at_both_ends(one, one.laptop, old) == @nothing
+      assert at_both_ends(one, old, one.laptop) == @nothing
+      assert at_both_ends(one, one.laptop, one.server) == @the_door
+      assert at_both_ends(one, one.server, one.laptop) == @the_door
+      assert at_both_ends(one, one.laptop, new) == {@listener, @listener}
+      assert at_both_ends(one, new, one.laptop) == @the_door
+    end
+
+    # No call of a tenant's puts a tag on a node that is not its own. One is
+    # on the platform's node only by a write made past the API, as here.
+    test "carrying a tag is given nothing by a rule to the tag or from it",
+         %{one: one, old: old} do
+      move!(one)
+      tags = %{tags: ["tag:edge"]}
+      nodes = "/networks/#{one.network}/nodes"
+
+      call!(one.credential, :put, "#{nodes}/#{old}/tags", 404, tags)
+      call!(one.credential, :put, "#{nodes}/#{one.server}/tags", 200, tags)
+
+      {:ok, _grant} =
+        Overlay.set_node_tags(
+          actor(one.network),
+          Repo.get!(Network, one.network),
+          old,
+          ["tag:edge"]
+        )
+
+      policy = %{
+        tagOwners: %{"tag:edge" => ["*"]},
+        acls: [rule("*", "tag:edge:#{@door}"), rule("tag:edge", "*:#{@door}")]
+      }
+
+      assert codes(policy!(one, old, policy)) == []
+      assert at_both_ends(one, one.laptop, old) == @nothing
+      assert at_both_ends(one, old, one.laptop) == @nothing
+      assert at_both_ends(one, one.laptop, one.server) == @the_door
+      assert at_both_ends(one, one.server, one.laptop) == @the_door
+
+      # Once the old node is all that carries it, each rule opens nothing,
+      # and the write says so of each end.
+      call!(one.credential, :put, "#{nodes}/#{one.server}/tags", 200, %{tags: []})
+
+      assert codes(policy!(one, old, policy)) == [
+               {"platform_machine_destination", "$.acls[0].dst[0]"},
+               {"platform_machine_source", "$.acls[1].src[0]"}
+             ]
+    end
+
+    test "leaves a rule from the gateway the network has now as it was", %{one: one, old: old} do
+      new = move!(one)
+      answer = policy!(one, old, %{acls: [rule(label(one, new), "*:#{@door}")]})
+
+      assert codes(answer) == []
+      assert at_both_ends(one, new, one.laptop) == @the_door
+      assert at_both_ends(one, old, one.laptop) == @nothing
+    end
+
+    # What the tenant's own reads say of it is what they said before this
+    # rule, less the paths: it is on the list of nodes with its address, its
+    # label and no service, and its World is not the tenant's to read. The
+    # tenant's device's World, which named it as the gateway, says nothing of
+    # it once it is not.
+    test "is on the tenant's list of nodes as it was, and in no World the tenant reads",
+         %{one: one, old: old} do
+      nodes = "/networks/#{one.network}/nodes"
+      at = address!(one.network, old)
+
+      listed = fn ->
+        Enum.find(call!(one.credential, :get, nodes, 200)["nodes"], &(&1["node_id"] == old))
+      end
+
+      world = fn ->
+        assert :ok = perform_job(RenderWorker, %{"node_id" => one.laptop})
+        Jason.encode!(call!(one.credential, :get, "#{nodes}/#{one.laptop}/world", 200))
+      end
+
+      names? = fn world -> world =~ ~s("#{at}") or world =~ ~s("#{at}/128") end
+
+      before = listed.()
+      assert [%{"kind" => "gateway", "state" => "approved"}] = before["services"]
+      assert names?.(world.())
+
+      move!(one)
+
+      assert listed.() == %{before | "services" => []}
+      assert call!(one.credential, :get, "#{nodes}/#{old}", 200) == listed.()
+      call!(one.credential, :get, "#{nodes}/#{old}/world", 404)
+      refute names?.(world.())
+    end
+
+    test "is the gateway still of a network the move has not reached, where nothing changes",
+         %{one: one, two: two, old: old} do
+      policy!(two, old, %{acls: [rule("*", "*:*"), rule(label(two, old), "*:#{@door}")]})
+      before = {at_both_ends(two, two.laptop, old), at_both_ends(two, old, two.laptop)}
+      assert before == {{@listener, @listener}, @the_door}
+
+      move!(one)
+
+      assert Grants.gateway_service(two.network).node_id == old
+      assert {at_both_ends(two, two.laptop, old), at_both_ends(two, old, two.laptop)} == before
+      assert asked(two, two.laptop, old) == "refused, port_not_declared"
+    end
+  end
+
+  # Five callers compile a policy: a render, a write of the policy (with its
+  # warnings and its own tests), the tenant's map, `check`, and a provider's
+  # exports. The render and `check` are every test above. Here are the others,
+  # and that a caller which hands the compiler no fact compiles nothing.
+  describe "each caller that compiles a policy knows the machine" do
+    # The one connection the map has at the old node is not the policy's: the
+    # platform grants every node with a place the gateway's listener.
+    test "the tenant's map draws no connection between it and a node of the tenant's",
+         %{one: one, old: old} do
+      new = move!(one)
+      map = call!(one.credential, :get, "/networks/#{one.network}/map", 200)
+
+      drawn =
+        for %{"source" => source, "target" => target, "port_ranges" => ranges} <-
+              map["connections"],
+            do: {source, target, ranges}
+
+      assert {one.laptop, one.server, @all} in drawn
+      assert {one.server, one.laptop, @all} in drawn
+      assert Enum.filter(drawn, &(old in [elem(&1, 0), elem(&1, 1)])) == [{old, new, @listener}]
+    end
+
+    test "a policy's own test that expects to reach it fails the write", %{one: one, old: old} do
+      move!(one)
+      laptop = label(one, one.laptop)
+
+      validate = fn status, expected ->
+        policy = %{
+          hosts: %{was: address!(one.network, old)},
+          acls: [rule("*", "*:*")],
+          tests: [Map.put(%{src: laptop, proto: "tcp"}, expected, ["was:#{@door}"])]
+        }
+
+        path = "/networks/#{one.network}/policy/validate"
+        call!(one.credential, :post, path, status, %{policy: Jason.encode!(policy)})
+      end
+
+      assert %{"valid" => true, "tests_passed" => 1} = validate.(200, :deny)
+
+      assert %{"error" => "invalid_policy", "diagnostics" => [%{"message" => message}]} =
+               validate.(422, :accept)
+
+      assert message ==
+               "expected #{laptop} -> was:#{@door} (proto 6) to be accepted, but it was denied"
+    end
+
+    test "a provider's export leaves it out", %{one: one, old: old} do
+      move!(one)
+      %{credential: credential, network: provider} = one
+      consumer = network!(credential)
+      :ok = place_gateway!(credential, consumer)
+      slug = fn network -> Repo.get!(Network, network).slug end
+
+      policy!(one, old, %{
+        exports: [%{to: slug.(consumer), dst: [range(one)], ip: ["tcp:#{@door}"]}]
+      })
+
+      %{"token" => token} =
+        call!(credential, :post, "/networks/#{provider}/links", 201, %{
+          consumer_slug: slug.(consumer)
+        })
+
+      call!(credential, :post, "/networks/#{consumer}/links/accept", 200, %{token: token})
+      run_jobs()
+
+      guests =
+        Repo.all(
+          from(grant in NodeGrant,
+            where: grant.organization_id == ^consumer and not is_nil(grant.link_id),
+            where: grant.status == :active,
+            select: grant.node_id
+          )
+        )
+
+      assert Enum.sort(guests) == Enum.sort([one.laptop, one.server])
+      refute Repo.get_by(NodeGrant, node_id: old, organization_id: consumer)
+    end
+
+    # A caller added later that forgets the fact is refused by the compiler,
+    # and so fails every test that runs it: it does not compile as if there
+    # were no such machine.
+    test "and one that hands the compiler none is refused", %{one: one} do
+      export = %{
+        "to" => "consumer",
+        "dst" => ["*"],
+        "ip" => [%{"proto" => 6, "port_ranges" => [[1, 1]]}]
+      }
+
+      policy = %{"acls" => [], "grants" => [], "exports" => [export]}
+      none = %{grants: [], services: [], claims: %{}}
+
+      for compile <- [
+            fn -> Compiler.compile(policy, none) end,
+            fn -> Compiler.compile_exports(policy, "consumer", none) end,
+            fn -> Compiler.naming_the_gateway(policy, none) end,
+            fn -> Compiler.naming_platform_machines(policy, none) end,
+            fn -> Compiler.machines_beside_the_gateway(none) end
+          ] do
+        assert_raise KeyError, ~r/platform_machines/, compile
+      end
+
+      assert Compiler.compile(policy, Map.put(none, :platform_machines, MapSet.new())) == []
+
+      inputs = %{
+        reach_grants: [],
+        grants: [place(one, one.server) |> Repo.preload(:organization)],
+        services: [],
+        policies: %{one.network => policy},
+        claims: %{},
+        links_by_org: %{},
+        link_ceilings_by_org: %{},
+        now: DateTime.utc_now()
+      }
+
+      assert_raise KeyError, fn -> Render.filters_v2_for(inputs) end
+      with_fact = Map.put(inputs, :platform_machines, Policies.platform_machines([one.network]))
+      assert Render.filters_v2_for(with_fact) == []
+    end
+  end
+
+  describe "which node is a machine of the platform's" do
+    # One query says it (`Sixnet.Overlay.NodeClaims.of_platform_machines/0`),
+    # for the policy and for which listener is a network's gateway. Here a
+    # node with a place in the network and an approved gateway listener is
+    # put through each state, and the two say the same of it in each.
+    test "is what makes a gateway listener the network's gateway, through every state here",
+         %{one: one, old: old} do
+      agree = fn node ->
+        machine? = MapSet.member?(Policies.platform_machines_of(one.network), node)
+        gateway = Grants.gateway_service(one.network)
+        assert machine? == (not is_nil(gateway) and gateway.node_id == node)
+        machine?
+      end
+
+      assert listener(one.network).status == :approved
+      assert agree.(old)
+
+      # Its claim ended, where it is stored.
+      claim = from(claim in NodeClaim, where: claim.node_id == ^old)
+      Repo.update_all(claim, set: [ended_at: DateTime.utc_now()])
+      refute agree.(old)
+      Repo.update_all(claim, set: [ended_at: nil])
+      assert agree.(old)
+
+      # Its machine no longer the platform's.
+      machine =
+        from(subject in Subject, where: subject.id in subquery(select(claim, [c], c.machine_id)))
+
+      [home] = Repo.all(select(machine, [subject], subject.organization_id))
+      assert home == Network.platform_id()
+      Repo.update_all(machine, set: [organization_id: one.network])
+      refute agree.(old)
+      Repo.update_all(machine, set: [organization_id: home])
+      assert agree.(old)
+
+      # The listener on a tenant's own node, which no door lets through.
+      Repo.update_all(
+        from(service in NodeService, where: service.id == ^listener(one.network).id),
+        set: [node_id: one.server]
+      )
+
+      refute agree.(one.server)
+    end
+
+    test "is every one of them with a place in the network, and none for the platform's own",
+         %{one: one, two: two, old: old} do
+      home = Network.platform_id()
+      networks = [one.network, two.network, home]
+      nodes = fn ids -> MapSet.new(ids) end
+
+      assert Policies.platform_machines(networks) ==
+               %{one.network => nodes.([old]), two.network => nodes.([old]), home => nodes.([])}
+
+      new = move!(one)
+
+      assert Policies.platform_machines(networks) ==
+               %{
+                 one.network => nodes.([old, new]),
+                 two.network => nodes.([old]),
+                 home => nodes.([])
+               }
+
+      # A place that has ended is no place.
+      {:ok, _ended} = Grants.deactivate(actor(one.network), place(one, old), "moved")
+      assert Policies.platform_machines_of(one.network) == nodes.([new])
+    end
+  end
+
+  describe "the report of what the rule takes away" do
+    test "has no entry, and one line, where no move is part done", %{one: one, old: old} do
+      policy!(one, old, %{
+        acls: [rule("*", "*:*"), rule("*", "was:#{@door}"), rule("was", "*:22")]
+      })
+
+      assert Policies.platform_machine_report() == %{read: 2, organizations: [], unread: []}
+
+      assert capture_io(fn -> Release.policy_platform_machine_report() end) ==
+               "2 policies read: 0 lose a path at a machine of the platform's that is not " <>
+                 "their gateway (0 paths), 0 lose a path from one (0 paths)\n"
+    end
+
+    test "lists what is lost at the machine and from it, each under its own heading, " <>
+           "and writes nothing",
+         %{one: one, old: old} do
+      policy!(one, old, %{acls: [rule("*", "was:#{@door}"), rule("was", "*:22")]})
+      move!(one)
+
+      [at_old, at_laptop, at_server] =
+        for node <- [old, one.laptop, one.server], do: cidr(one, node)
+
+      before = written()
+      report = Policies.platform_machine_report()
+      network = one.network
+
+      assert %{
+               read: 2,
+               unread: [],
+               organizations: [
+                 %{
+                   network: %Network{id: ^network},
+                   revision: 2,
+                   machines: [%{node_id: ^old, cidr: ^at_old, dns_label: label}],
+                   destinations: [
+                     %{path: "$.acls[0].dst[0]", selector: "was", side: :dst, others: 0}
+                   ],
+                   sources: [%{path: "$.acls[1].src[0]", selector: "was", side: :src, others: 0}],
+                   at_machine: at_machine,
+                   from_machine: from_machine,
+                   elsewhere: [],
+                   opened: []
+                 }
+               ]
+             } = report
+
+      assert Enum.sort(at_machine) ==
+               Enum.sort(
+                 for from <- [at_laptop, at_server], do: {from, at_old, 6, {@door, @door}}
+               )
+
+      assert Enum.sort(from_machine) ==
+               Enum.sort(for to <- [at_laptop, at_server], do: {at_old, to, 6, {22, 22}})
+
+      %Network{slug: slug, tenant_id: tenant} = Repo.get!(Network, network)
+      [first, second] = Enum.map(at_machine, &elem(&1, 0))
+      [third, fourth] = Enum.map(from_machine, &elem(&1, 1))
+
+      assert capture_io(fn -> Release.policy_platform_machine_report() end) == """
+             network #{network} (#{slug}), tenant #{tenant}, policy revision 2
+               the platform's machine here that is not the gateway: #{label} (#{at_old})
+               loses at such a machine: 2 paths
+                 $.acls[0].dst[0] "was", which names nothing else
+                 #{first} -> #{at_old} tcp #{@door}
+                 #{second} -> #{at_old} tcp #{@door}
+               loses from such a machine: 2 paths
+                 $.acls[1].src[0] "was", which names nothing else
+                 #{at_old} -> #{third} tcp 22
+                 #{at_old} -> #{fourth} tcp 22
+             2 policies read: 1 lose a path at a machine of the platform's that is not their gateway (2 paths), 1 lose a path from one (2 paths)
+             """
+
+      assert written() == before
+    end
+
+    # `*` names no node, so what it loses has no entry above it.
+    test "lists what `*` loses with no entry", %{one: one, old: old} do
+      move!(one)
+
+      assert %{
+               organizations: [
+                 %{destinations: [], sources: [], at_machine: at, from_machine: from} = entry
+               ]
+             } = Policies.platform_machine_report()
+
+      at_old = cidr(one, old)
+      assert at != [] and Enum.all?(at, &(elem(&1, 1) == at_old))
+      assert from != [] and Enum.all?(from, &(elem(&1, 0) == at_old and elem(&1, 1) != at_old))
+      assert entry.elsewhere == [] and entry.opened == []
+    end
+
+    # The other report is of the gateway alone, and says nothing of this.
+    test "is not the gateway's report, which has nothing of the machine", %{one: one, old: old} do
+      policy!(one, old, %{
+        acls: [rule("*", "*:*"), rule("*", "was:#{@door}"), rule("was", "*:22")]
+      })
+
+      move!(one)
+
+      assert [_one] = Policies.platform_machine_report().organizations
+      assert Policies.gateway_report().organizations == []
+    end
+
+    # The rule only takes away, and only at such a machine or from one, so no
+    # stored policy makes the report say either: the lines that say not to
+    # deploy are printed from a report made by hand.
+    test "prints a path the rule would open, or close elsewhere, as a FAULT, and counts both",
+         %{one: one} do
+      [opened, closed] =
+        for port <- [1, 2], do: {cidr(one, one.laptop), cidr(one, one.server), 6, {port, port}}
+
+      %Network{slug: slug, tenant_id: tenant} = network = Repo.get!(Network, one.network)
+
+      report = %{
+        read: 1,
+        unread: [],
+        organizations: [
+          %{
+            network: network,
+            revision: 4,
+            machines: [],
+            destinations: [],
+            sources: [],
+            at_machine: [],
+            from_machine: [],
+            elsewhere: [closed],
+            opened: [opened]
+          }
+        ]
+      }
+
+      path = "#{cidr(one, one.laptop)} -> #{cidr(one, one.server)} tcp"
+
+      assert Release.policy_platform_machine_lines(report) == [
+               "network #{network.id} (#{slug}), tenant #{tenant}, policy revision 4",
+               "  FAULT: the rule would close #{path} 2, which is neither at such a machine " <>
+                 "nor from one",
+               "  FAULT: the rule would open #{path} 1",
+               "1 policies read: 0 lose a path at a machine of the platform's that is not " <>
+                 "their gateway (0 paths), 0 lose a path from one (0 paths), 2 FAULTS"
+             ]
+    end
+  end
+
+  # Everything a report might have written if it wrote.
+  defp written do
+    for table <- [NetworkPolicyEvent, WorldRevision, NodeConfigRevision, Oban.Job],
+        do: Repo.aggregate(table, :count)
+  end
+end

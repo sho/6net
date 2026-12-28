@@ -40,6 +40,17 @@ and a test keeps the [worked example](#a-worked-example) and the
   grants to the gateway's own listener, and by nothing a policy says. A
   policy's own [test](#tests) that expects a way in to the gateway therefore
   fails, and the policy is refused.
+- **A policy gives nothing to another machine of the platform's.** When the
+  platform moves an organisation's gateway to another node, the node it moved
+  from keeps its place in the organisation for a time, with its address and
+  its name, and is no longer the gateway. It is the platform's machine still.
+  No rule has it as a destination or as a source, however the rule names it,
+  and `*` leaves it out at both ends. A rule that names other devices too
+  still opens those. An [export](#exports) exports nothing of it, and a
+  policy's own [test](#tests) that expects a way to it fails. A rule that was
+  written for the gateway by its address or its name names the node the
+  gateway moved from, and opens nothing until it names the gateway the
+  organisation has now.
 - **A policy cannot reach what is the gateway's alone.** A port that only the
   gateway may reach (a service of kind `site_runtime` or `vmrunner`) is taken
   out of every rule whose source is not the gateway, from the moment the
@@ -162,7 +173,7 @@ that device.
 
 | Selector | Where | What it matches |
 |---|---|---|
-| `*` | `src`, `dst`, `exports` | Every device in the organisation, except its gateway and devices that are there by a link |
+| `*` | `src`, `dst`, `exports` | Every device in the organisation, except its gateway, any other machine of the platform's, and devices that are there by a link |
 | `autogroup:member` | `src`, `dst`, `exports` | Every such device that belongs to a person |
 | `autogroup:self` | `src`, `dst` | As a destination: the other devices of the person the source device belongs to. In `src` it is allowed only when every destination of the rule is `autogroup:self` too |
 | `group:<name>` | `src`, `dst`, `exports` | The devices of the group's members. The group must be defined |
@@ -187,6 +198,11 @@ the answer carries the [warning](#warnings) `gateway_destination`. A
 destination that names the gateway among other devices opens the others and
 draws no warning. Neither does an [export](#exports) that names the gateway
 alone: it exports nothing, and the save says nothing of it.
+
+A destination or a source that names a machine of the platform's which is not
+the gateway, and nothing else, opens nothing either. The policy is saved, and
+the answer carries the warning `platform_machine_destination` or
+`platform_machine_source`.
 
 ## Ports and protocols
 
@@ -429,8 +445,8 @@ absent.
 ### Warnings
 
 A warning does not stop a save. It says a rule matches nothing yet, or, for
-`gateway_destination`, that it opens nothing while the gateway is all its
-destination names.
+the last three, that it opens nothing while a machine of the platform's is
+all that its destination or its source names.
 
 | `code` | What it means |
 |---|---|
@@ -439,6 +455,8 @@ destination names.
 | `unlinked_export_target` | An export names an organisation with no accepted link from this one |
 | `unlinked_consumer_selector` | A `link:` selector names an organisation with no accepted link to this one |
 | `gateway_destination` | A destination of a rule names the organisation's gateway and no other device now. A policy opens nothing at the gateway, so the destination opens nothing until it names another device too, as a tag does once another device carries it |
+| `platform_machine_destination` | A destination of a rule names a machine of the platform's that is not the organisation's gateway, and no other device now. A policy opens nothing at it, so the destination opens nothing. If the rule was written for the gateway, name the gateway the organisation has now |
+| `platform_machine_source` | A source of a rule names such a machine and no other device now. A policy opens nothing from it, so the source opens nothing |
 
 ## Where the code and the design differ
 

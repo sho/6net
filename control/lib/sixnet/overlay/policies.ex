@@ -120,16 +120,7 @@ defmodule Sixnet.Overlay.Policies do
           unread: [unread()]
         }
   def gateway_report do
-    stored =
-      from(policy in NetworkPolicy,
-        join: network in Network,
-        on: network.id == policy.organization_id,
-        where: not is_nil(policy.parsed_policy) and is_nil(network.closed_at),
-        where: not is_nil(network.overlay_prefix),
-        order_by: [network.tenant_id, network.slug, network.id],
-        select: {network, policy}
-      )
-      |> Repo.all()
+    stored = stored_policies()
 
     {unread, reports} =
       stored
@@ -153,7 +144,15 @@ defmodule Sixnet.Overlay.Policies do
   defp gateway_report(%Network{} = network, %NetworkPolicy{} = policy) do
     loaded = load_eval_opts(network)
     listener = Enum.find(loaded.services, &(&1.kind == :gateway and &1.status != :removed))
-    opts = %{loaded | services: Enum.map(loaded.services, &as_rendered/1)}
+
+    # This report is of the gateway alone. What a policy is not given at a
+    # machine of the platform's that is not the gateway is the other report's
+    # (`platform_machine_report/0`), so both compilations here know of none.
+    opts = %{
+      loaded
+      | services: Enum.map(loaded.services, &as_rendered/1),
+        platform_machines: MapSet.new()
+    }
 
     now = policy.parsed_policy |> Compiler.compile(opts) |> Enum.uniq()
 
@@ -191,6 +190,116 @@ defmodule Sixnet.Overlay.Policies do
   @spec gateway_difference([Compiler.edge()], [Compiler.edge()]) ::
           %{closed: [Compiler.edge()], opened: [Compiler.edge()]}
   def gateway_difference(before, now), do: %{closed: before -- now, opened: now -- before}
+
+  # Every open network's stored policy that there is an address to compile
+  # against, in the order the reports print them.
+  defp stored_policies do
+    from(policy in NetworkPolicy,
+      join: network in Network,
+      on: network.id == policy.organization_id,
+      where: not is_nil(policy.parsed_policy) and is_nil(network.closed_at),
+      where: not is_nil(network.overlay_prefix),
+      order_by: [network.tenant_id, network.slug, network.id],
+      select: {network, policy}
+    )
+    |> Repo.all()
+  end
+
+  @typedoc """
+  What a stored policy has to do with a machine of the platform's that has a
+  place in its organization and is not its gateway: the machines, the entries
+  that name one as a destination and as a source, every edge the policy
+  compiled to at such a machine and from one before no policy opened anything
+  there, and two lists there should be nothing in: an edge it no longer
+  compiles to that is neither (`elsewhere`), and an edge it compiles to now
+  and did not (`opened`).
+  """
+  @type machine_report :: %{
+          network: Network.t(),
+          revision: non_neg_integer(),
+          machines: [Compiler.machine()],
+          destinations: [Compiler.machine_naming()],
+          sources: [Compiler.machine_naming()],
+          at_machine: [Compiler.edge()],
+          from_machine: [Compiler.edge()],
+          elsewhere: [Compiler.edge()],
+          opened: [Compiler.edge()]
+        }
+
+  @doc """
+  What giving nothing to a machine of the platform's that is not the gateway
+  takes from the policies that are stored: one entry for each open
+  organization whose policy names such a machine or loses an edge, and how
+  many policies were read. It writes nothing.
+
+  Such a machine is the gateway's old node part way through a move, so in an
+  installation with no move part done there is no entry.
+
+  The difference is of two compilations of the stored policy: one that knows
+  of no machine but the gateway, as releases before this rule compiled it, and
+  one as this release does. An edge is lost `at_machine` where it ends at
+  such a machine, and `from_machine` where it starts at one and ends
+  elsewhere. The rule takes those away and nothing else, so anything in
+  `elsewhere` or in `opened` is a fault in it and a reason not to deploy.
+  """
+  @spec platform_machine_report() :: %{
+          read: non_neg_integer(),
+          organizations: [machine_report()],
+          unread: [unread()]
+        }
+  def platform_machine_report do
+    stored = stored_policies()
+
+    {unread, reports} =
+      stored
+      |> Enum.map(fn {network, policy} -> machine_report(network, policy) end)
+      |> Enum.split_with(&Map.has_key?(&1, :error))
+
+    %{
+      read: length(stored),
+      unread: unread,
+      organizations:
+        Enum.reject(
+          reports,
+          &(&1.destinations == [] and &1.sources == [] and &1.at_machine == [] and
+              &1.from_machine == [] and &1.elsewhere == [] and &1.opened == [])
+        )
+    }
+  end
+
+  defp machine_report(%Network{} = network, %NetworkPolicy{} = policy) do
+    opts = load_eval_opts(network)
+    machines = Compiler.machines_beside_the_gateway(opts)
+    at = MapSet.new(machines, & &1.cidr)
+
+    now = policy.parsed_policy |> Compiler.compile(opts) |> Enum.uniq()
+
+    before =
+      policy.parsed_policy
+      |> Compiler.compile(%{opts | platform_machines: MapSet.new()})
+      |> Enum.uniq()
+
+    named = Compiler.naming_platform_machines(policy.parsed_policy, opts)
+    closed = before -- now
+    {at_machine, others} = Enum.split_with(closed, &MapSet.member?(at, elem(&1, 1)))
+    {from_machine, elsewhere} = Enum.split_with(others, &MapSet.member?(at, elem(&1, 0)))
+
+    %{
+      network: network,
+      revision: policy.revision,
+      machines: machines,
+      destinations: Enum.filter(named, &(&1.side == :dst)),
+      sources: Enum.filter(named, &(&1.side == :src)),
+      at_machine: at_machine,
+      from_machine: from_machine,
+      elsewhere: elsewhere,
+      opened: now -- before
+    }
+  rescue
+    error ->
+      [said | _rest] = error |> Exception.message() |> String.split("\n")
+      %{network: network, revision: policy.revision, error: said}
+  end
 
   @doc """
   Validates a raw HuJSON policy string against the network's `/80` prefix and
@@ -426,6 +535,42 @@ defmodule Sixnet.Overlay.Policies do
     |> Map.new()
   end
 
+  @doc """
+  The nodes with a place in each of `org_ids` that are machines of the
+  platform's: `%{org_id => MapSet.t(node_id)}`, with a set for every id asked
+  for. One query.
+
+  This is what `Sixnet.Overlay.Policy.Compiler.compile/2` takes as
+  `:platform_machines`: an organization's policy opens nothing at one of
+  these, and nothing from one that is not its gateway. Which nodes they are
+  is `Sixnet.Overlay.NodeClaims.of_platform_machines/0`, the rule that says
+  which listener is a gateway, so the two cannot disagree about a node.
+
+  The platform's own organization is given an empty set. Its machines are its
+  own devices, and its own policy opens them.
+  """
+  @spec platform_machines([Ecto.UUID.t()]) :: %{Ecto.UUID.t() => MapSet.t(Ecto.UUID.t())}
+  def platform_machines(org_ids) when is_list(org_ids) do
+    tenants = Enum.reject(org_ids, &(&1 == Network.platform_id()))
+
+    placed =
+      from(claim in NodeClaims.of_platform_machines(),
+        join: grant in NodeGrant,
+        on: grant.node_id == claim.node_id,
+        where: grant.organization_id in ^tenants and grant.status == :active,
+        select: {grant.organization_id, claim.node_id}
+      )
+      |> Repo.all()
+      |> Enum.group_by(fn {org_id, _node_id} -> org_id end, fn {_org_id, node_id} -> node_id end)
+
+    Map.new(org_ids, &{&1, MapSet.new(Map.get(placed, &1, []))})
+  end
+
+  @doc "`platform_machines/1` for one organization: the set itself."
+  @spec platform_machines_of(Ecto.UUID.t()) :: MapSet.t(Ecto.UUID.t())
+  def platform_machines_of(org_id) when is_binary(org_id),
+    do: Map.fetch!(platform_machines([org_id]), org_id)
+
   @doc false
   @spec project(Ecto.Repo.t(), Ecto.UUID.t()) :: {:ok, NetworkPolicy.t()} | {:error, term()}
   def project(repo, org_id) do
@@ -498,6 +643,7 @@ defmodule Sixnet.Overlay.Policies do
       grants: grants,
       services: services,
       claims: claims,
+      platform_machines: platform_machines_of(org_id),
       subjects_by_handle: subjects_by_handle,
       links_by_id: link_ctx.links_by_id,
       link_ceilings: link_ctx.link_ceilings,

@@ -855,7 +855,8 @@ defmodule Sixnet.Overlay.OrgLinks do
         Compiler.compile_exports(parsed, consumer_slug, %{
           grants: grants,
           services: services,
-          claims: claims
+          claims: claims,
+          platform_machines: Policies.platform_machines_of(provider_org_id)
         })
 
       _none ->

@@ -252,7 +252,13 @@ defmodule Sixnet.Overlay.PolicyTest do
       {:ok, decoded} = HuJSON.parse(raw)
       {:ok, parsed} = Validator.validate(decoded, org.overlay_prefix)
 
-      edges = Compiler.compile(parsed, %{grants: grants, claims: claims, services: services})
+      edges =
+        Compiler.compile(parsed, %{
+          grants: grants,
+          claims: claims,
+          services: services,
+          platform_machines: MapSet.new()
+        })
 
       ada_laptop_cidr = "fd06:6e7:0:1::2/128"
       ada_phone_cidr = "fd06:6e7:0:1::3/128"
@@ -321,12 +327,19 @@ defmodule Sixnet.Overlay.PolicyTest do
       compiled = fn status, opts ->
         Compiler.compile(
           parsed,
-          Map.merge(%{grants: grants, services: [listener.(status)]}, opts)
+          Map.merge(
+            %{grants: grants, services: [listener.(status)], platform_machines: MapSet.new()},
+            opts
+          )
         )
       end
 
       named = fn status ->
-        Compiler.naming_the_gateway(parsed, %{grants: grants, services: [listener.(status)]})
+        Compiler.naming_the_gateway(parsed, %{
+          grants: grants,
+          services: [listener.(status)],
+          platform_machines: MapSet.new()
+        })
       end
 
       %{compiled: compiled, named: named, grants: grants, parsed: parsed, listener: listener}
@@ -380,7 +393,11 @@ defmodule Sixnet.Overlay.PolicyTest do
 
       from_gateway = fn status ->
         ctx.parsed
-        |> Compiler.compile(%{grants: ctx.grants, services: [ctx.listener.(status), runner]})
+        |> Compiler.compile(%{
+          grants: ctx.grants,
+          services: [ctx.listener.(status), runner],
+          platform_machines: MapSet.new()
+        })
         |> Enum.filter(&match?({@gateway, @server, 6, {22, 22}}, &1))
       end
 
@@ -413,6 +430,7 @@ defmodule Sixnet.Overlay.PolicyTest do
         parsed
         |> Compiler.compile_exports("consumer", %{
           grants: ctx.grants,
+          platform_machines: MapSet.new(),
           services: [ctx.listener.(status)]
         })
         |> Map.keys()
@@ -461,7 +479,14 @@ defmodule Sixnet.Overlay.PolicyTest do
       at_gateway = fn status, opts ->
         parsed
         |> Compiler.compile(
-          Map.merge(%{grants: ctx.grants, services: [ctx.listener.(status)]}, opts)
+          Map.merge(
+            %{
+              grants: ctx.grants,
+              services: [ctx.listener.(status)],
+              platform_machines: MapSet.new()
+            },
+            opts
+          )
         )
         |> given(@gateway)
       end
@@ -571,6 +596,7 @@ defmodule Sixnet.Overlay.PolicyTest do
                Tester.run(parsed, org, %{
                  grants: [],
                  claims: %{},
+                 platform_machines: MapSet.new(),
                  services: [],
                  subjects_by_handle: %{}
                })
@@ -595,6 +621,7 @@ defmodule Sixnet.Overlay.PolicyTest do
                Tester.run(bad_parsed, org, %{
                  grants: [],
                  claims: %{},
+                 platform_machines: MapSet.new(),
                  services: [],
                  subjects_by_handle: %{}
                })

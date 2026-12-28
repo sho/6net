@@ -184,6 +184,7 @@ defmodule Sixnet.Overlay.Inspection do
           services: services,
           policies: %{org.id => policy.parsed_policy},
           claims: %{org.id => Policies.claims_with_handles(org.id)},
+          platform_machines: Policies.platform_machines([org.id]),
           links_by_org: %{org.id => link_ctx.links_by_id},
           link_ceilings_by_org: %{org.id => link_ctx.link_ceilings},
           now: DateTime.utc_now()
@@ -612,6 +613,7 @@ defmodule Sixnet.Overlay.Inspection do
             services: services,
             policies: %{org.id => policy.parsed_policy},
             claims: %{org.id => Policies.claims_with_handles(org.id)},
+            platform_machines: Policies.platform_machines([org.id]),
             links_by_org: %{org.id => link_ctx.links_by_id},
             link_ceilings_by_org: %{org.id => link_ctx.link_ceilings},
             now: now

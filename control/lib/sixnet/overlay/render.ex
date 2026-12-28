@@ -294,6 +294,7 @@ defmodule Sixnet.Overlay.Render do
     services_by_id = by_id(services)
     policies = Map.get(opts, :policies, %{})
     claims = Map.get(opts, :claims, %{})
+    platform_machines = Map.get(opts, :platform_machines, %{})
     links_by_org = Map.get(opts, :links_by_org, %{})
     link_ceilings_by_org = Map.get(opts, :link_ceilings_by_org, %{})
     touching_reach = Enum.filter(reach_grants, &touches?(&1, node.id, services_by_id))
@@ -315,6 +316,7 @@ defmodule Sixnet.Overlay.Render do
            services: services,
            policies: policies,
            claims: claims,
+           platform_machines: platform_machines,
            links_by_org: links_by_org,
            link_ceilings_by_org: link_ceilings_by_org,
            node_id: node.id,
@@ -858,6 +860,7 @@ defmodule Sixnet.Overlay.Render do
     gateways = gateways(services)
     policies = Map.get(input, :policies, %{})
     claims = Map.get(input, :claims, %{})
+    platform_machines = Map.get(input, :platform_machines, %{})
     links_by_org = Map.get(input, :links_by_org, %{})
     link_ceilings_by_org = Map.get(input, :link_ceilings_by_org, %{})
     node_id = Map.get(input, :node_id)
@@ -874,6 +877,7 @@ defmodule Sixnet.Overlay.Render do
         grants,
         services,
         claims,
+        platform_machines,
         links_by_org,
         link_ceilings_by_org,
         node_id
@@ -883,7 +887,16 @@ defmodule Sixnet.Overlay.Render do
     |> collapse_v2()
   end
 
-  defp compile_policy_edges(policies, _grants, _services, _claims, _links, _ceilings, _node_id)
+  defp compile_policy_edges(
+         policies,
+         _grants,
+         _services,
+         _claims,
+         _machines,
+         _links,
+         _ceilings,
+         _id
+       )
        when map_size(policies) == 0,
        do: []
 
@@ -892,6 +905,7 @@ defmodule Sixnet.Overlay.Render do
          grants,
          services,
          claims,
+         platform_machines,
          links_by_org,
          link_ceilings_by_org,
          node_id
@@ -919,6 +933,9 @@ defmodule Sixnet.Overlay.Render do
           grants: org_grants,
           services: org_services,
           claims: org_claims,
+          # Fetched, not defaulted: a caller that loads a policy and not the
+          # platform's machines in its organization is refused here.
+          platform_machines: Map.fetch!(platform_machines, org_id),
           links_by_id: Map.get(links_by_org, org_id, %{}),
           link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
         })

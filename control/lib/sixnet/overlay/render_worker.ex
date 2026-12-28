@@ -847,6 +847,7 @@ defmodule Sixnet.Overlay.RenderWorker do
     services = services(node.id, reach_grants, org_egress, gateways, policy_org_ids)
     grants = grants(node.id, reach_grants, services, policy_org_ids, now)
     claims = Map.new(policy_org_ids, &{&1, Policies.claims_with_handles(&1)})
+    platform_machines = Policies.platform_machines(policy_org_ids)
 
     link_ctxs = Map.new(policy_org_ids, &{&1, OrgLinks.consumer_link_context(&1)})
     links_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.links_by_id} end)
@@ -868,6 +869,7 @@ defmodule Sixnet.Overlay.RenderWorker do
       org_egress: org_egress,
       policies: policies,
       claims: claims,
+      platform_machines: platform_machines,
       links_by_org: links_by_org,
       link_ceilings_by_org: link_ceilings_by_org,
       gateway_addresses: gateway_addresses
@@ -1205,6 +1207,7 @@ defmodule Sixnet.Overlay.RenderWorker do
         derp_map: DerpMap.build(DerpRegions.advertised()),
         policies: inputs.policies,
         claims: inputs.claims,
+        platform_machines: inputs.platform_machines,
         links_by_org: inputs.links_by_org,
         link_ceilings_by_org: inputs.link_ceilings_by_org,
         computer: computer?(node),

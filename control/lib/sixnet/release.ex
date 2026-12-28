@@ -468,6 +468,94 @@ defmodule Sixnet.Release do
   defp protocol(number), do: "protocol #{number}"
 
   @doc """
+  Says what the stored policies lose now that a policy gives nothing to a
+  machine of the platform's that has a place in the organization and is not
+  its gateway. That is the gateway's old node part way through a move, so with
+  no move part done it prints the last line and no other. Run it with the
+  release that carries the rule, before that release serves:
+
+      bin/sixnet eval 'Sixnet.Release.policy_platform_machine_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. It compiles each open organization's
+  stored policy twice, knowing of no machine but the gateway as releases
+  before the rule did and as this one does, and prints, for each organization
+  with anything to say:
+
+      network <id> (<slug>), tenant <id>, policy revision <n>
+        the platform's machine here that is not the gateway: gateway (fd06:6e7:0:1::1/128)
+        loses at such a machine: <n> paths
+          $.acls[0].dst[1] "fd06:6e7:0:1::1", which names nothing else
+          fd06:6e7:0:1::2/128 -> fd06:6e7:0:1::1/128 tcp 9999
+        loses from such a machine: <n> paths
+          $.acls[1].src[0] "gateway", which names nothing else
+          fd06:6e7:0:1::1/128 -> fd06:6e7:0:1::2/128 tcp 22
+
+  and one last line with the totals. Under each heading are the entries that
+  name the machine, then the paths, at most five of each with how many more
+  there are. A path with no entry above it is one `*` or an autogroup opened.
+
+  An organization that loses a path has a policy that reaches the node its
+  gateway moved away from, or lets that node reach its devices. From the first
+  render under this release the path is gone at both ends. Tell the tenant
+  before the deploy: a rule written for its gateway should name the gateway
+  the network has now.
+
+  `UNREAD` is a stored policy the compiler could not take: the report says
+  nothing of that organization, so read its policy by hand before the deploy,
+  and report it. `FAULT` is a path the rule would open, or one it would close
+  that is neither at such a machine nor from one: it does neither, so do not
+  deploy, and report it.
+  """
+  def policy_platform_machine_report do
+    report = with_services(fn -> Policies.platform_machine_report() end)
+    IO.puts(Enum.join(policy_platform_machine_lines(report), "\n"))
+  end
+
+  @doc false
+  # The report as lines, for `policy_platform_machine_report/0` and for the
+  # test that a fault is printed, which no stored policy makes.
+  @spec policy_platform_machine_lines(map()) :: [String.t()]
+  def policy_platform_machine_lines(%{read: read, organizations: organizations, unread: unread}) do
+    count = fn key -> Enum.count(organizations, &(Map.fetch!(&1, key) != [])) end
+    paths = fn key -> organizations |> Enum.map(&length(Map.fetch!(&1, key))) |> Enum.sum() end
+    faults = paths.(:opened) + paths.(:elsewhere)
+
+    totals =
+      "#{read} policies read: #{count.(:at_machine)} lose a path at a machine of the " <>
+        "platform's that is not their gateway (#{paths.(:at_machine)} paths), " <>
+        "#{count.(:from_machine)} lose a path from one (#{paths.(:from_machine)} paths)" <>
+        if(unread != [], do: ", #{length(unread)} UNREAD", else: "") <>
+        if(faults > 0, do: ", #{faults} FAULTS", else: "")
+
+    Enum.flat_map(organizations, &machine_lines/1) ++ Enum.map(unread, &unread_line/1) ++ [totals]
+  end
+
+  defp machine_lines(%{network: network} = report) do
+    [heading(network, report.revision)] ++
+      Enum.map(
+        report.machines,
+        &"  the platform's machine here that is not the gateway: #{&1.dns_label} (#{&1.cidr})"
+      ) ++
+      lost_at_end("at", report.destinations, report.at_machine) ++
+      lost_at_end("from", report.sources, report.from_machine) ++
+      Enum.map(
+        report.elsewhere,
+        &("  FAULT: the rule would close " <>
+            edge(&1) <> ", which is neither at such a machine nor from one")
+      ) ++
+      Enum.map(report.opened, &("  FAULT: the rule would open " <> edge(&1)))
+  end
+
+  defp lost_at_end(_end, [], []), do: []
+
+  defp lost_at_end(which, entries, paths) do
+    ["  loses #{which} such a machine: #{length(paths)} paths"] ++
+      shown(entries, &["    #{&1.path} #{inspect(&1.selector)}, #{beside(&1.others)}"], "    ") ++
+      shown(paths, &["    " <> edge(&1)], "    ")
+  end
+
+  @doc """
   Queues a render of every active node. Run it after the relay settings
   (`OVERLAY_DERP_*`) change and the service has restarted with them, so that
   every node's World takes the new map:
