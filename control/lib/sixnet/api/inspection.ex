@@ -20,6 +20,10 @@ defmodule Sixnet.Api.Inspection do
   `revision`. Only for a node the tenant has now: the gateway's name every
   network it is in, and one the tenant has let go of goes on being given more for
   as long as another tenant has it, so it is `{:error, :not_found}` from then on.
+  And only in a network the node holds an address in now: where its place there
+  has ended it is `{:error, :not_found}`, current or numbered, as it is among
+  the network's nodes. What it was last given there named the address it held,
+  and is not the network's to show once the node is not in it.
   Where the device is another tenant's too, only what is in this tenant's
   networks, with the gateway and egress those networks give it and numbered
   as this tenant has seen it change (`Sixnet.Overlay.TenantView`).

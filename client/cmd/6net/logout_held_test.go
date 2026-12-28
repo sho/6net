@@ -182,43 +182,236 @@ func TestLogoutReadsWhetherTheDeviceWasRevokedInTheDirectoryItOpened(t *testing.
 	}
 }
 
-// The key and the login are deleted under the directory's lock. A device
-// that something else is running, with no installed service to stop, is
-// busy: the account has removed it by then, which is written down, and
-// nothing is deleted. Run again once the directory is free, logout finishes
-// without asking the account.
-func TestLogoutDeletesNothingInADirectorySomethingElseHolds(t *testing.T) {
+// running holds a state directory as a program that is running the device
+// there does, until it is closed.
+func running(t *testing.T, dir string) *os.File {
+	t.Helper()
+	held, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	mustDo(t, err)
+	t.Cleanup(func() { held.Close() })
+	mustDo(t, unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	return held
+}
+
+// isHeld reports whether something holds the lock on dir, by trying it.
+func isHeld(t *testing.T, dir string) bool {
+	t.Helper()
+	try, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	mustDo(t, err)
+	defer try.Close()
+	switch err := unix.Flock(int(try.Fd()), unix.LOCK_EX|unix.LOCK_NB); err {
+	case nil:
+		return false
+	case unix.EWOULDBLOCK:
+		return true
+	default:
+		t.Fatalf("trying the lock on %s: %v", dir, err)
+		return false
+	}
+}
+
+// The directory's lock is taken before the account is asked. A device that
+// something else is running, with no installed service to stop, is busy,
+// and the account has been asked nothing: it used to be asked first, so
+// that the device was gone from the account, the key was kept, and only a
+// second run could finish. Nothing is written down, since there is nothing
+// to write. Run again once the directory is free, logout asks the account
+// and finishes.
+func TestLogoutOfADirectorySomethingElseHoldsAsksTheAccountNothing(t *testing.T) {
 	seen := &events{}
 	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
 	dir, node, auth := signedIn(t, accounts.URL)
-
-	running, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
-	mustDo(t, err)
-	defer running.Close()
-	mustDo(t, unix.Flock(int(running.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	daemon := running(t, dir)
 
 	m := noService
 	m.root = true
 	m.events = seen
 	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
-	if code == 0 || seen.all() != "DELETE /cli/v1/device" {
+	if got := seen.all(); got != "" {
+		t.Fatalf("logout of a directory that is in use did %q, want the account asked nothing: %s%s", got, out, stderr)
+	}
+	if code != 75 {
+		t.Errorf("logout of a directory that is in use exited %d, want 75, the one answer for a directory that is held", code)
+	}
+	for _, want := range []string{state.ErrBusy.Error(), "Nothing was removed, here or from your account"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("logout did not say %q:\n%s", want, stderr)
+		}
+	}
+	if !node.HoldsMachine() {
+		t.Error("the identity was deleted in a directory something else holds")
+	}
+	if creds, err := auth.Load(); err != nil || creds.RemovedNodeID != "" || creds.Token == "" {
+		t.Errorf("the login is %+v, %v: want it kept as it was, with nothing written down", creds, err)
+	}
+
+	mustDo(t, daemon.Close())
+	code, out, stderr = run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "DELETE /cli/v1/device" {
+		t.Fatalf("logout run again = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if node.HoldsMachine() || loggedIn(auth) {
+		t.Error("logout run again left the identity or the login")
+	}
+}
+
+// The lock is the command's for as long as the account takes to answer: a
+// program that starts on the directory in that time finds it held, and
+// cannot be running a device the account is in the middle of removing. It
+// is the command's still when it deletes the key, and let go when it ends.
+func TestLogoutHoldsTheDirectoryWhileTheAccountIsAsked(t *testing.T) {
+	seen := &events{}
+	a := &account{seen: seen, removes: joinedNode}
+	accounts := a.server(t)
+	dir, node, auth := signedIn(t, accounts.URL)
+	held := false
+	a.during = func() { held = isHeld(t, dir) }
+
+	m := noService
+	m.root = true
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "DELETE /cli/v1/device" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if !held {
+		t.Error("the directory was not held while the account was asked")
+	}
+	if node.HoldsMachine() || loggedIn(auth) {
+		t.Error("logout left the identity or the login")
+	}
+	if isHeld(t, dir) {
+		t.Error("the directory is still held after logout ended")
+	}
+}
+
+// A logout that an earlier one began, where the account had already removed
+// the device, has nothing to ask the account. Beside something that holds
+// the directory it is busy all the same, says what the account did and that
+// nothing was removed here, and finishes once the directory is free.
+func TestLogoutThatHasOnlyToFinishIsBusyOnAHeldDirectoryAndSaysWhatWasDone(t *testing.T) {
+	seen := &events{}
+	accounts := (&account{seen: seen, status: http.StatusUnauthorized}).server(t)
+	dir, node, auth := signedIn(t, accounts.URL)
+	creds, err := auth.Load()
+	mustDo(t, err)
+	creds.RemovedNodeID = joinedNode
+	mustDo(t, auth.Save(creds))
+	daemon := running(t, dir)
+
+	m := noService
+	m.root = true
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+	if code != 75 || seen.all() != "" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	for _, want := range []string{state.ErrBusy.Error(), "Your account removed this device when logout was last run", "nothing was removed on this machine"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("logout did not say %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "or from your account") {
+		t.Errorf("logout says nothing was removed from the account, which removed the device last time:\n%s", stderr)
+	}
+	if !node.HoldsMachine() || !loggedIn(auth) {
+		t.Error("something was deleted in a directory something else holds")
+	}
+
+	mustDo(t, daemon.Close())
+	code, out, stderr = run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "" {
+		t.Fatalf("logout run again = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if node.HoldsMachine() || loggedIn(auth) {
+		t.Error("logout run again left the identity or the login")
+	}
+}
+
+// A device that keeps its key at logout, because another organization may
+// hold it, loses its login and nothing else, and that never needed the
+// lock: the daemon that runs it for the other organization goes on running
+// it. It still does not: the account is asked, the login is deleted, the
+// key stays, and the daemon's hold is not disturbed.
+func TestLogoutOfADeviceThatKeepsItsKeyDoesNotWantTheLock(t *testing.T) {
+	seen := &events{}
+	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+	dir, node, auth := signedIn(t, accounts.URL)
+	addClaim(t, node, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+	running(t, dir)
+
+	m := noService
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "DELETE /cli/v1/device" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if !node.HoldsMachine() || loggedIn(auth) {
+		t.Fatalf("identity there %t, login there %t: want the key kept and the login gone", node.HoldsMachine(), loggedIn(auth))
+	}
+	if !isHeld(t, dir) {
+		t.Error("the daemon's hold on the directory was disturbed")
+	}
+}
+
+// Where the installed service runs this directory, its daemon is what holds
+// the lock, and it is stopped only after the account has answered. So that
+// logout does not take the lock first, which it could never get: the
+// account is asked, the service is removed, and then the directory is
+// locked and emptied.
+func TestLogoutOfTheServicesOwnDirectoryStillAsksTheAccountBeforeItStopsTheDaemon(t *testing.T) {
+	seen := &events{}
+	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+	dir, node, auth := signedIn(t, accounts.URL)
+	daemon := running(t, dir)
+
+	m := thisDirectory
+	m.events = seen
+	// The service's daemon lets the directory go when the service is stopped.
+	m.whileStopping = func() { mustDo(t, daemon.Close()) }
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "DELETE /cli/v1/device, uninstall" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if node.HoldsMachine() || loggedIn(auth) {
+		t.Error("logout left the identity or the login")
+	}
+}
+
+// What is left of the old order is a moment: the installed service ran the
+// directory, the account was asked, the service was removed, and something
+// else has the directory by the time this command comes to lock it. The key
+// and the login are still deleted only under the lock, so that is busy,
+// with the device gone from the account, which is written down, and nothing
+// deleted. Run again once the directory is free, logout finishes without
+// asking the account.
+func TestLogoutThatFindsTheDirectoryHeldAfterTheServiceWasRemovedDeletesNothing(t *testing.T) {
+	seen := &events{}
+	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+	dir, node, auth := signedIn(t, accounts.URL)
+	// It holds the directory still when the service has been removed.
+	other := running(t, dir)
+
+	m := thisDirectory
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+	if code != 75 || seen.all() != "DELETE /cli/v1/device, uninstall" {
 		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
 	}
 	if !strings.Contains(stderr, state.ErrBusy.Error()) {
 		t.Errorf("logout did not say the directory is in use:\n%s", stderr)
 	}
-	if code != 75 {
-		t.Errorf("logout of a directory that is in use exited %d, want 75, the one answer for a directory that is held", code)
-	}
 	if !node.HoldsMachine() {
 		t.Error("the identity was deleted in a directory something else holds")
 	}
 	if creds, err := auth.Load(); err != nil || creds.RemovedNodeID != joinedNode {
-		t.Errorf("the login is %v, %v: want it kept, with the account's answer written down", creds, err)
+		t.Errorf("the login is %+v, %v: want it kept, with the account's answer written down", creds, err)
 	}
 
-	mustDo(t, running.Close())
+	mustDo(t, other.Close())
 	seen.list = nil
+	// The service is gone: the first run removed it.
+	m.installed, m.supervises = false, false
 	code, out, stderr = run6net(t, m, "logout", "--state-dir", dir)
 	if code != 0 || seen.all() != "" {
 		t.Fatalf("logout run again = %d, did %q: %s%s", code, seen.all(), out, stderr)

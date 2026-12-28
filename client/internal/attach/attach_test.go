@@ -424,6 +424,18 @@ func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
 			status:  502, body: nonce,
 			result: state.AttachFailed, reason: reasonUnanswered, calls: 1,
 		},
+		// Busy every time it was asked: nothing was written, which settles it,
+		// and the daemon asked as often as an attach asks.
+		"control is busy": {
+			request: func() state.AttachRequest { return request() },
+			status:  503, body: `{"error":"retry"}`,
+			result: state.AttachRefused, reason: "retry", calls: 4,
+		},
+		"a 503 that is not control's word": {
+			request: func() state.AttachRequest { return request() },
+			status:  503, body: `<html>retry</html>`,
+			result: state.AttachFailed, reason: reasonUnanswered, calls: 1,
+		},
 		"the nonce where the request's id goes": {
 			request: func() state.AttachRequest { r := request(); r.ID = nonce; return r },
 			result:  state.AttachDiscarded, reason: reasonInvalid,
@@ -1375,6 +1387,7 @@ func TestSettledAnswers(t *testing.T) {
 		"taken too late":        {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonLate}, exitcodes.Temporary, nil},
 		"a daemon that started": {state.AttachOutcome{Result: state.AttachDiscarded, Reason: reasonDaemonStarted}, exitcodes.Temporary, nil},
 		"a 6net with no attach": {state.AttachOutcome{Result: state.AttachRefused, Reason: reasonUnsupported, Status: 404}, exitcodes.Usage, nil},
+		"a 6net that was busy":  {state.AttachOutcome{Result: state.AttachRefused, Reason: "retry", Status: 503}, exitcodes.Temporary, nil},
 		"unsettled":             {state.AttachOutcome{Result: state.AttachFailed, Reason: reasonUnreachable}, exitcodes.Temporary, nil},
 		"a result nobody knows": {state.AttachOutcome{Result: "celebrated", Reason: nonce}, exitcodes.Temporary, nil},
 	} {
@@ -1388,6 +1401,9 @@ func TestSettledAnswers(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), nonce) {
 				t.Fatalf("an outcome file's text was printed: %v", err)
+			}
+			if busy := name == "a 6net that was busy"; busy != strings.Contains(err.Error(), "the enrolment was not used; run the same command again") {
+				t.Fatalf("settled = %q", err)
 			}
 		})
 	}

@@ -1,0 +1,8 @@
+6net 0.1.0 (node_capver 1)
+state      no place in any organization, as of 4m12s ago (stale — is the daemon still running?)
+name       cedar.morgan.acme.6net.io
+node       node-1  (relay-1)
+head       https://head.example
+
+this device has no place in any organization. Nothing was removed from it. The
+daemon is waiting, and connects by itself once the device is given a place.
