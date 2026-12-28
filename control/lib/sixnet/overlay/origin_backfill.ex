@@ -3,8 +3,9 @@ defmodule Sixnet.Overlay.OriginBackfill do
   Queues one bounded organization batch of existing configs missing origin or grant organization IDs.
 
   Page with `after_node_id`; restart without it to retry unfinished renders.
-  Queue uniqueness coalesces repeats and the renderer writes only changed
-  documents. This never edits a stored revision or a node identity.
+  Called outside a transaction, a repeat joins the render already waiting for
+  a node, and the renderer writes only changed documents. This never edits a
+  stored revision or a node identity.
   """
   import Ecto.Query
 
