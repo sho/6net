@@ -151,29 +151,66 @@ func anyContains(lines []string, s string) bool {
 }
 
 func TestARejectionIsLoggedAgainAfterAMinute(t *testing.T) {
+	// The test hands the loop every reading of the clock, so a reading is the
+	// time the test means whichever goroutine runs first. A clock the test
+	// moved after a send would not be: the send returns once the loop has
+	// taken the attempt, which is before the loop reads the time for it, and a
+	// first rejection read at 59 seconds is never logged a second time.
 	var mu sync.Mutex
-	now, n := t0, 0
-	in, ticks := make(chan Attempt), make(chan time.Time)
+	n := 0
+	in, ticks, clock := make(chan Attempt), make(chan time.Time), make(chan time.Time)
 	r := &Reporter{
 		Attempts: in, Ticks: ticks,
-		Now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		Now: func() time.Time { return <-clock },
 		Log: func(string, ...any) { mu.Lock(); n++; mu.Unlock() },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
-	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
 
-	in <- Attempt{Side: Rejected, Src: mac, Dst: cedar, Port: 8080}
-	advance(59 * time.Second)
-	ticks <- now
-	in <- Attempt{Side: Rejected, Src: mac, Dst: cedar, Port: 8080}
-	advance(time.Second)
-	ticks <- now
-	in <- Attempt{Side: Rejected, Src: mac, Dst: cedar, Port: 8080}
+	// Each takes the one reading the loop makes for it. The loop reads the
+	// clock once for a rejection and once for a tick.
+	rejected := func(after time.Duration) {
+		t.Helper()
+		hand(t, in, Attempt{Side: Rejected, Src: mac, Dst: cedar, Port: 8080}, "the rejection")
+		hand(t, clock, t0.Add(after), "the time of the rejection")
+	}
+	tick := func(after time.Duration) {
+		t.Helper()
+		hand(t, ticks, t0.Add(after), "the tick")
+		hand(t, clock, t0.Add(after), "the time of the tick")
+	}
+	// A tick is taken only once the loop is done with what came before it, so
+	// the count after one is the count of everything before it.
+	logged := func(want int, when string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if n != want {
+			t.Fatalf("%s: logged %d times; want %d", when, n, want)
+		}
+	}
+
+	rejected(0)
+	tick(59 * time.Second)
+	logged(1, "the first rejection")
+	rejected(59 * time.Second)
+	tick(time.Minute)
+	logged(1, "a second inside the minute")
+	rejected(time.Minute)
 	cancel()
 	<-done
-	if n != 2 {
-		t.Fatalf("logged %d times; want twice", n)
+	logged(2, "a third a minute after the first")
+}
+
+// hand gives the reporter's loop one value on a channel it reads. A loop that
+// never takes it has stopped reading where the test expects it to, and the
+// test says so and does not hang.
+func hand[T any](t *testing.T, to chan<- T, value T, what string) {
+	t.Helper()
+	select {
+	case to <- value:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the reporter did not take %s", what)
 	}
 }
