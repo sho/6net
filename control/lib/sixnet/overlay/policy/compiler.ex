@@ -171,15 +171,19 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # Approved, a service that is not for others: the gateway's own two kinds,
   # and a kind this release has no row for.
   #
-  # Declared and not yet approved, only the kind with no row. Nothing here
-  # knows who it was meant for, so it is closed in every state a service can be
-  # in, and a later release's word is never opened by an earlier one's policy.
-  # One of the nine is as it was: until it is approved its port is a port like
-  # any other, which `Sixnet.Overlay.KindsBehaviourTest` records for `vmrunner`.
+  # Declared and not yet approved, a kind with no row that is not for others:
+  # one that carries no answer this release knows, and one that says it is the
+  # gateway's alone. Neither is opened by a policy in any state a service can
+  # be in. One of the nine is as it was: until it is approved its port is a
+  # port like any other, which `Sixnet.Overlay.KindsBehaviourTest` records for
+  # `vmrunner`.
   #
   # Removed, there is no service, and the port is a port again for every kind.
   defp closed_to_policy?(%{status: :approved} = service), do: not Kinds.for_others?(service)
-  defp closed_to_policy?(%{status: :declared} = service), do: Kinds.reach(service) == :closed
+
+  defp closed_to_policy?(%{status: :declared, kind: kind} = service),
+    do: not Kinds.known?(kind) and not Kinds.for_others?(service)
+
   defp closed_to_policy?(%{status: :removed}), do: false
 
   # Whether a rule is kept off this service's port when its source is the
@@ -188,8 +192,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # A rule that names the gateway as its source is given every port it asks
   # for: that is how the gateway reaches what is the gateway's alone, and the
   # ports `closed_to_policy?/1` keeps from everybody else are not kept from
-  # it. A service whose kind has no row is the exception. It is reached by
-  # nobody, the gateway included, in every state but removed.
+  # it. A service nobody reaches is the exception (`Kinds.reach/1` is
+  # `:closed`: of a kind with no row, carrying no `reach` this release knows).
+  # It is kept from the gateway too, in every state but removed. One that says
+  # who reaches it is as the kind in the table with the same answer is: the
+  # gateway's rule is given its port.
   defp closed_to_the_gateway?(%{status: :removed}), do: false
   defp closed_to_the_gateway?(service), do: Kinds.reach(service) == :closed
 

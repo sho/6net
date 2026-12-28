@@ -24,6 +24,12 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
   node that re-advertises after a restart is not an error and does not need a
   second row.
 
+  With the kind go the kind's own answers, `reach` and `carry`, for a kind
+  that is not in `Sixnet.Overlay.Kinds`' table: the words the `declared`
+  carried, copied as they are. A `declared` that names a kind in the table
+  leaves both empty whatever it carries, so no event gives one of those kinds
+  answers of its author's choosing.
+
   `removed` is not terminal in the sense of "nothing may follow": a re-`declared`
   re-opens the service. It is terminal in the sense that matters — while it
   stands, the renderer has nothing to point a reach grant at.
@@ -43,6 +49,8 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
     node_id: nil,
     organization_id: nil,
     kind: nil,
+    reach: nil,
+    carry: nil,
     port: nil,
     destination: nil,
     desk_machine_id: nil
@@ -62,6 +70,11 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
   end
 
   defp apply_kind("declared", payload, state) do
+    kind = service_kind(payload["kind"])
+    # The kind's answers go with the kind: each `declared` says them again,
+    # and one that names a kind in the table leaves none, whatever it carries.
+    {reach, carry} = Kinds.copied(kind, payload)
+
     %{
       state
       | status: :declared,
@@ -70,7 +83,9 @@ defmodule Sixnet.Overlay.NodeServiceReducer do
         node_id: state.node_id || payload["node_id"],
         organization_id: state.organization_id || payload["organization_id"],
         port: state.port || payload["port"],
-        kind: service_kind(payload["kind"]),
+        kind: kind,
+        reach: reach,
+        carry: carry,
         destination: payload["destination"],
         desk_machine_id: payload["desk_machine_id"]
     }

@@ -521,16 +521,17 @@ defmodule Sixnet.Overlay.Grants do
 
   # Every service this node has approved in this organization — which is the
   # second and third edges at once: a node's own `api` listener is one of them.
-  # Only the kinds the gateway is given a path to (`Sixnet.Overlay.Kinds`),
+  # Only the services the gateway is given a path to (`Sixnet.Overlay.Kinds`),
   # so the owner-only kinds are not here: see `derive_platform_defaults/3`.
-  # Named, and not every kind but those, so a kind with no row is left out too.
+  # Named, and not every kind but those, so a kind with no row that carries no
+  # `reach` the gateway is in is left out too.
   defp published(%NodeGrant{node_id: node_id, organization_id: org_id}) do
     Repo.all(
       from(service in NodeService,
         where: service.node_id == ^node_id,
         where: service.organization_id == ^org_id,
         where: service.status == :approved,
-        where: service.kind in ^Kinds.for_gateway()
+        where: ^Kinds.where_for_gateway()
       )
     )
   end
