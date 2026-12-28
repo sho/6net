@@ -223,7 +223,7 @@ In CI, [`.github/workflows/stack.yml`](../.github/workflows/stack.yml) runs it
 on each pull request that touches `client/`, `control/`, `accounts/` or
 `stack/`, and by hand, where a head revision can be given. It runs as two jobs
 side by side, `--no-accounts` and `--accounts`, each with a PostgreSQL of its
-own. With its builds cached, `--no-accounts` takes about seven minutes and
+own. With its builds cached, `--no-accounts` takes about ten minutes and
 `--accounts` about fifteen.
 
 ## Bumping the lock
