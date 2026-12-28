@@ -913,16 +913,27 @@ defmodule Sixnet.Overlay.Render do
       org_services = Map.get(services_by_org, org_id, [])
       org_claims = Map.get(claims, org_id, %{})
 
-      Compiler.compile(parsed_policy, %{
-        grants: org_grants,
-        services: org_services,
-        claims: org_claims,
-        links_by_id: Map.get(links_by_org, org_id, %{}),
-        link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
-      })
+      Compiler.compile(
+        parsed_policy,
+        touching(own_cidrs, %{
+          grants: org_grants,
+          services: org_services,
+          claims: org_claims,
+          links_by_id: Map.get(links_by_org, org_id, %{}),
+          link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
+        })
+      )
     end)
     |> filter_for_node(own_cidrs)
   end
+
+  # A render keeps the edges with an end at one of the node's own addresses,
+  # and says so to the compiler, which then builds no other
+  # (`Sixnet.Overlay.Policy.Compiler.compile/2`, `:touching`). The filter
+  # below stays: it is the rule, and the compiler's is the saving. With no
+  # node there is no set, and every edge is compiled.
+  defp touching(nil, opts), do: opts
+  defp touching(own_cidrs, opts), do: Map.put(opts, :touching, own_cidrs)
 
   defp filter_for_node(edges, nil), do: edges
 
