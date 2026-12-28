@@ -10,7 +10,7 @@
 // revocation does are the client's own code, unchanged.
 //
 // The doors the command does have, --socks5 and --forward-shares, are tested
-// with the command itself and not with this (scenarios k and l).
+// with the command itself and not with this (scenarios n and o).
 //
 // It is not part of the client. stack/run compiles it into the client module
 // with `go build -overlay`, so it is built against whichever client and
