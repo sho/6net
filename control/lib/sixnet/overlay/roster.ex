@@ -70,6 +70,7 @@ defmodule Sixnet.Overlay.Roster do
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Repo
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Membership
@@ -130,7 +131,8 @@ defmodule Sixnet.Overlay.Roster do
            {:ok, locked} <- lock_members(live_member_ids(network_id), network_id),
            {:ok, closed} <- mark_closed(network_id),
            :ok <- end_for_close(closed, locked),
-           {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
+           {:ok, _jobs} <- Overlay.enqueue_network_render(network_id),
+           {:ok, _jobs} <- OrgLinks.enqueue_consumers(network_id) do
         {:ok, closed}
       end
       |> unless_already(:already_closed)
@@ -146,7 +148,8 @@ defmodule Sixnet.Overlay.Roster do
            {:ok, locked} <- lock_members(ended_by_close_ids(network_id, closed_at), network_id),
            {:ok, reopened} <- mark_reopened(network_id),
            :ok <- restore_ended_by_close(network_id, closed_at, locked),
-           {:ok, _jobs} <- Overlay.enqueue_network_render(network_id) do
+           {:ok, _jobs} <- Overlay.enqueue_network_render(network_id),
+           {:ok, _jobs} <- OrgLinks.enqueue_consumers(network_id) do
         {:ok, reopened}
       end
       |> unless_already(:not_closed)

@@ -158,7 +158,104 @@ func TestLoginGivesUpOnAMachineTheAccountNeverSees(t *testing.T) {
 	}
 }
 
-// Only 404 not_found is waited on. Anything else is an answer.
+// An accounts service that can tell a machine it is still to list from one
+// that is another account's answers the first 503 retry, with the wait it
+// gives any caller. It is waited on as 404 not_found is: by the same waits,
+// one ask to a try, whatever wait the answer names.
+func TestLoginWaitsOnAnAccountsServiceThatSaysToAskAgain(t *testing.T) {
+	retry := func(int) (int, string) { return http.StatusServiceUnavailable, "retry" }
+	for name, c := range map[string]struct {
+		bind       func(int) (int, string)
+		retryAfter string
+		asks       int
+		waits      []time.Duration
+	}{
+		"listed at the second ask": {
+			bind: func(n int) (int, string) {
+				if n < 2 {
+					return retry(n)
+				}
+				return http.StatusOK, ""
+			},
+			retryAfter: "2", asks: 2, waits: bindWaits[:1],
+		},
+		"listed at the fourth, with no wait named": {
+			bind: func(n int) (int, string) {
+				if n < 4 {
+					return retry(n)
+				}
+				return http.StatusOK, ""
+			},
+			asks: 4, waits: bindWaits[:3],
+		},
+		// A long wait named is not waited, nor added to the command's own.
+		"listed at the last ask, each answer naming ten seconds": {
+			bind: func(n int) (int, string) {
+				if n <= len(bindWaits) {
+					return retry(n)
+				}
+				return http.StatusOK, ""
+			},
+			retryAfter: "10", asks: len(bindWaits) + 1, waits: bindWaits,
+		},
+		"the two answers in turn": {
+			bind: func(n int) (int, string) {
+				switch {
+				case n > 5:
+					return http.StatusOK, ""
+				case n%2 == 0:
+					return http.StatusNotFound, "not_found"
+				}
+				return retry(n)
+			},
+			retryAfter: "2", asks: 6, waits: bindWaits[:5],
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccounts(t)
+			a.bind, a.bindRetryAfter = c.bind, c.retryAfter
+			code, out, stderr, waits, dir := loginOnAnAttached(t, a, nil)
+			if code != 0 || strings.Contains(stderr, bindFailed) || !strings.Contains(out, "was added to the account") {
+				t.Fatalf("login = %d: %s\n%s", code, stderr, out)
+			}
+			// One ask to a try: a try that asked three times, as a bind
+			// anywhere else does, would show here as more asks than waits.
+			if a.binds != c.asks || !slices.Equal(waits, c.waits) {
+				t.Fatalf("asked %d time(s) and waited %v: want %d and %v", a.binds, waits, c.asks, c.waits)
+			}
+			if creds, err := (&accountscli.AuthStore{Dir: dir}).Load(); err != nil || creds.NodeID != joinedNode {
+				t.Fatalf("the login written down is for %q, %v", creds.NodeID, err)
+			}
+		})
+	}
+}
+
+// And one that never lists it is given up on after the same ten asks and
+// thirty seconds, with what a bind that fails has always said.
+func TestLoginGivesUpOnAnAccountsServiceThatAlwaysSaysToAskAgain(t *testing.T) {
+	a := newAccounts(t)
+	a.bind = func(int) (int, string) { return http.StatusServiceUnavailable, "retry" }
+	a.bindRetryAfter = "2"
+	code, out, stderr, waits, dir := loginOnAnAttached(t, a, nil)
+	want := "this machine was added to the account as " + joinedNode + ", but binding the CLI token failed (accounts service answered 503 retry"
+	if code == 0 || !strings.Contains(stderr, want) || !strings.Contains(stderr, "run `6net login` again to bind") {
+		t.Fatalf("login = %d and says:\n%s\nwant:\n%s", code, stderr, want)
+	}
+	if strings.Contains(out, "Logged in as") {
+		t.Fatalf("a login that was not bound was said to have worked: %s", out)
+	}
+	if a.binds != len(bindWaits)+1 || !slices.Equal(waits, bindWaits) || total(waits) != 30*time.Second {
+		t.Fatalf("asked %d time(s) and waited %v (%v): want %d asks and %v", a.binds, waits, total(waits), len(bindWaits)+1, bindWaits)
+	}
+	if strings.Count(stderr, bindWaiting) != 1 {
+		t.Fatalf("said that it was waiting other than once:\n%s", stderr)
+	}
+	if creds, err := (&accountscli.AuthStore{Dir: dir}).Load(); err != nil || creds.NodeID != "" || creds.Token == "" {
+		t.Fatalf("the login written down is %q for %q, %v", creds.Token, creds.NodeID, err)
+	}
+}
+
+// Only 404 not_found and 503 retry are waited on. Anything else is an answer.
 func TestLoginDoesNotAskAgainForAnyOtherAnswer(t *testing.T) {
 	for name, c := range map[string]struct {
 		status int
@@ -175,6 +272,9 @@ func TestLoginDoesNotAskAgainForAnyOtherAnswer(t *testing.T) {
 		"rate limited":            {http.StatusTooManyRequests, "rate_limited", "rate limited"},
 		"a server error":          {http.StatusInternalServerError, "", "500"},
 		"unavailable, no retry":   {http.StatusServiceUnavailable, "unavailable", "503 unavailable"},
+		"not ready":               {http.StatusServiceUnavailable, "not_ready", "503 not_ready"},
+		"retry, another 5xx":      {http.StatusBadGateway, "retry", "502 retry"},
+		"retry, a 4xx":            {http.StatusConflict, "retry", "409 retry"},
 		"unprocessable not_found": {http.StatusUnprocessableEntity, "not_found", "422 not_found"},
 	} {
 		t.Run(name, func(t *testing.T) {

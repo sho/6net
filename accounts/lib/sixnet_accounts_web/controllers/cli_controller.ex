@@ -327,7 +327,9 @@ defmodule SixnetAccountsWeb.CliController do
   defp refuse(conn, :not_ready),
     do: conn |> put_resp_header("retry-after", "5") |> error(503, "not_ready")
 
-  defp refuse(conn, reason) when reason in [:retry, :unknown],
+  # `:not_listed_yet` is a binding asked for before the personal network has
+  # the device the account was just given (`SixnetAccounts.Cli.Devices.bind/3`).
+  defp refuse(conn, reason) when reason in [:retry, :unknown, :not_listed_yet],
     do: conn |> put_resp_header("retry-after", "2") |> error(503, "retry")
 
   defp refuse(conn, :no_networks_left_today),

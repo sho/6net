@@ -234,9 +234,23 @@ the token the last account left bound to it is ended:
 Whose a device is, is asked in the account's personal network. A device the
 account has only in another of its organisations is answered as not its
 own: a login from it, where another account's token is bound to it, gives a
-token bound to no device, and a binding is answered `not_found`, until the
-personal network has the device. Nothing is ended by that, and nobody is
-kept out.
+token bound to no device, until the personal network has the device.
+Nothing is ended by that, and nobody is kept out.
+
+A binding (`PUT /cli/v1/device`) asked for before the personal network has
+the device is answered `503 retry`, with `Retry-After: 2`, and the CLI asks
+again. That is the state a machine that was on 6net already is in for a
+moment after it is added to the account: the control API has accepted its
+attach, so the device is the account's, and the job that gives it an
+address in the personal network has not run. `404 not_found` is the
+refusal and nothing else: the device is another account's, or was this
+account's and is no longer, or its sign-in has lapsed, or there is no such
+device. Each of those is answered the same, so a caller learns of a device
+only that it is their own. The two are told apart by asking the control API
+for the node by itself (`GET /api/v1/nodes/<id>`), which answers by this
+service's own claim on it, and by using of that answer only that the claim
+is this account's, live and not lapsed. If that call is not answered, the
+binding is `503 retry` as for any call that is not.
 
 Removing a device on the web ends the remover's own token on it and nobody
 else's. Nothing kept here is taken as proof that a device is not somebody

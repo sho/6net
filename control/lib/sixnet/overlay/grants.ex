@@ -81,6 +81,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgEgressEvent
+  alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
   alias Sixnet.Overlay.Policies
@@ -836,9 +837,17 @@ defmodule Sixnet.Overlay.Grants do
   in `OwnerReach`, and never match `*` or `autogroup:member` in the consumer's
   ACL policy. If the node already holds a regular (non-guest) grant in
   `consumer_org`, returns `{:ok, :already_member}` and leaves it untouched.
+
+  The link is read again under the consumer's grant lock, and a link that is
+  not active there, or is not into this organization, is
+  `{:error, :link_not_active}` and nothing is written. The caller's own read
+  of the link is older than the lock: `Sixnet.Overlay.OrgLinks.revoke/3`
+  ends a link's guests under this same lock, so a guest asked for while a
+  link is being revoked is either made before the revoke reads its guests,
+  and ended by it, or refused here after it.
   """
   @spec ensure_link_guest(term(), Ecto.UUID.t(), Network.t(), Ecto.UUID.t(), String.t()) ::
-          {:ok, NodeGrant.t() | :already_member} | {:error, term()}
+          {:ok, NodeGrant.t() | :already_member} | {:error, :link_not_active | term()}
   def ensure_link_guest(
         actor,
         node_id,
@@ -851,7 +860,8 @@ defmodule Sixnet.Overlay.Grants do
       AfterCommit.transact(fn ->
         with :ok <- lock_org(NodeGrantEvent, org_id),
              :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
-             :ok <- node_active(node_id) do
+             :ok <- node_active(node_id),
+             :ok <- link_active(link_id, org_id) do
           case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
             %NodeGrant{link_id: nil, status: :active} ->
               {:ok, :already_member}
@@ -891,22 +901,187 @@ defmodule Sixnet.Overlay.Grants do
     end
   end
 
-  @doc "Deactivates a link-guest `NodeGrant` and re-renders both the node and consumer org."
-  @spec deactivate_link_guest(term(), NodeGrant.t(), String.t()) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+  # Read with no row lock. A foreign key's check and a revoke's own lock on
+  # this row are both compatible with a plain read, and the consumer's grant
+  # lock, which the caller holds, is what orders this read against a revoke.
+  defp link_active(link_id, org_id) do
+    case Repo.get(OrgLink, link_id) do
+      %OrgLink{status: :active, consumer_org_id: ^org_id} -> :ok
+      _other -> {:error, :link_not_active}
+    end
+  end
+
+  @doc """
+  Ends a link-guest `NodeGrant`, and queues a render of the consumer's nodes
+  and of the guest's own node in the same transaction.
+
+  The guest's node is named apart from the consumer's because it is no longer
+  one of them once this has ended its grant:
+  `Sixnet.Overlay.RenderWorker.enqueue_organization/1` reads the nodes that
+  hold an active grant. It is the provider's host, and its World is the one
+  that admits the consumer's members.
+
+  A guest already ended is `{:ok, grant}` and writes no second `deactivated`;
+  the renders are queued all the same.
+
+  ## `:only`, for a caller that read the guest before this takes the lock
+
+  The guest is one row for a node in the consumer, whichever link holds it. A
+  new link's sync takes over a guest an older link left (`reactivated`, under
+  the consumer's grant lock), and after that the row is the new link's. A
+  caller that read the guest earlier and ends it by its id would end the new
+  link's guest. So the guest is read again under the lock, and left alone as
+  `{:ok, :left}`, with nothing written and nothing queued, unless it is still:
+
+    * `only: :under_link` — active under the link the caller read it under;
+    * `only: :stray` — that, and the link is still not active.
+  """
+  @spec deactivate_link_guest(term(), NodeGrant.t(), String.t(), only: :under_link | :stray) ::
+          {:ok, NodeGrant.t() | :left} | {:error, term()}
+  def deactivate_link_guest(actor, guest, reason, opts \\ [])
+
   def deactivate_link_guest(
         actor,
-        %NodeGrant{id: grant_id, organization_id: org_id, link_id: link_id},
-        reason
+        %NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id, link_id: link_id},
+        reason,
+        opts
       )
       when not is_nil(link_id) do
     AfterCommit.transact(fn ->
-      with :ok <- lock_org(NodeGrantEvent, org_id),
-           {:ok, grant} <- end_once(actor, grant_id, org_id, reason),
-           {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
-        {:ok, grant}
+      with :ok <- lock_org(NodeGrantEvent, org_id) do
+        if still?(Keyword.get(opts, :only), grant_id, link_id) do
+          with {:ok, grant} <- end_once(actor, grant_id, org_id, reason),
+               {:ok, _renders} <- RenderWorker.enqueue_organization(org_id),
+               {:ok, _render} <- RenderWorker.enqueue([node_id]) do
+            {:ok, grant}
+          end
+        else
+          {:ok, :left}
+        end
       end
     end)
+  end
+
+  # Read under the consumer's grant lock, which the caller holds: the same
+  # lock a sync takes a guest over under.
+  defp still?(nil, _grant_id, _link_id), do: true
+
+  defp still?(:under_link, grant_id, link_id),
+    do: match?(%NodeGrant{status: :active, link_id: ^link_id}, Repo.get(NodeGrant, grant_id))
+
+  defp still?(:stray, grant_id, link_id) do
+    still?(:under_link, grant_id, link_id) and
+      not match?(%OrgLink{status: :active}, Repo.get(OrgLink, link_id))
+  end
+
+  @doc """
+  The end of `deactivate_link_guest/4` for a caller that ends several guests
+  in one transaction and must commit the rest when one of them is refused:
+  `Sixnet.Overlay.OrgLinks.revoke/3`.
+
+  The guest's end is written under a savepoint. Refused, it is rolled back to
+  the savepoint and answered as `{:error, reason}`, and the caller's
+  transaction is as usable as it was before the call.
+
+  ## Why this does not go through `deactivate_link_guest/4`
+
+  That function, and the append under it, each open a `Repo.transact/2`
+  frame. Inside a transaction such a frame that answers `{:error, _}` marks
+  the connection rolled back, and every later statement on it is refused,
+  `ROLLBACK TO SAVEPOINT` among them (`Sixnet.Ledger`, "Transactions"). So
+  the event is appended here with `Sixnet.Ledger.append/5`, which opens no
+  frame, and nothing between the savepoint and its release does.
+
+  ## What counts as refused
+
+  An `{:error, _}` from the append or its projection, and a write of theirs
+  the database refuses, which arrives raised:
+
+    * `Postgrex.Error` — the database's own error: a trigger that raises, a
+      lock that cannot be had;
+    * `Ecto.ConstraintError` — a constraint no changeset declares, which is
+      how a check or a key the schema does not know about arrives from
+      `Repo.insert/2` and `Repo.insert_or_update/2`;
+    * `Ecto.StaleEntryError` — the grant's row was not updated, because a
+      trigger turned the update away or the row is gone.
+
+  Each is rolled back to the savepoint. Anything else that is raised is not
+  a refusal and is not caught: it fails the caller's transaction.
+
+  ## What the caller owes
+
+  It must be in a transaction and hold the consumer's grant lock, and `guest`
+  must be the row as it read it under that lock: it is not read again here,
+  which is one statement fewer for each guest while that lock is held. A
+  guest that was not active then is `:ok` and nothing is written.
+
+  No render is queued here. The caller queues the consumer's nodes and the
+  guests' own nodes once, in this transaction, however many guests it ends;
+  a guest's node is no longer one of the consumer's once its grant is ended,
+  so it has to be named.
+
+  About eleven statements a guest: the savepoint and its release, the
+  stream's two locks, two sequence reads, the event, the fold's read of the
+  stream, the grant's row read and written, and the change feed's row.
+  """
+  @spec deactivate_link_guest_under_savepoint(term(), NodeGrant.t(), String.t()) ::
+          :ok | {:error, term()}
+  def deactivate_link_guest_under_savepoint(actor, guest, reason)
+
+  def deactivate_link_guest_under_savepoint(
+        actor,
+        %NodeGrant{
+          id: grant_id,
+          node_id: node_id,
+          organization_id: org_id,
+          link_id: link_id,
+          status: :active
+        },
+        reason
+      )
+      when not is_nil(link_id) do
+    if not Repo.in_transaction?() do
+      raise ArgumentError,
+            "Sixnet.Overlay.Grants.deactivate_link_guest_under_savepoint/3 must run " <>
+              "inside a transaction: a savepoint exists only in one."
+    end
+
+    Repo.query!("SAVEPOINT link_guest_end")
+
+    case end_without_frame(actor, grant_id, org_id, reason) do
+      {:ok, _appended} ->
+        Repo.query!("RELEASE SAVEPOINT link_guest_end")
+        ResourceChanges.announce(org_id, "node_grants", node_id)
+        ResourceChanges.refusals_changed(org_id)
+        :ok
+
+      {:error, reason} ->
+        Repo.query!("ROLLBACK TO SAVEPOINT link_guest_end")
+        Repo.query!("RELEASE SAVEPOINT link_guest_end")
+        {:error, reason}
+    end
+  end
+
+  def deactivate_link_guest_under_savepoint(_actor, %NodeGrant{link_id: link_id}, _reason)
+      when not is_nil(link_id),
+      do: :ok
+
+  # The `deactivated` of `end_once/4`, with no `Repo.transact/2` frame
+  # anywhere under it.
+  defp end_without_frame(actor, grant_id, org_id, reason) do
+    append =
+      Ledger.append(
+        NodeGrantEvent.ledger_spec(),
+        grant_id,
+        actor,
+        [%{kind: "deactivated", payload: %{"reason" => reason}}],
+        organization_id: org_id
+      )
+
+    append.(Repo, %{})
+  rescue
+    refusal in [Postgrex.Error, Ecto.ConstraintError, Ecto.StaleEntryError] ->
+      {:error, refusal}
   end
 
   @doc """
