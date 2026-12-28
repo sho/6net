@@ -15,6 +15,10 @@ var (
 	ErrPlaceBinaryPath      = internal.ErrPlaceBinaryPath
 	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
 	ErrUntrustedBinary      = internal.ErrUntrustedBinary
+	// ErrUnitMasked is an Install refused, before anything is written,
+	// because the unit is masked (`systemctl mask`). `systemctl unmask`
+	// undoes that, and the error says so.
+	ErrUnitMasked = internal.ErrUnitMasked
 )
 
 type (

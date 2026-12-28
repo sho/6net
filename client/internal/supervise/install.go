@@ -773,6 +773,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("%w, so no service can be installed. Nothing was written. Run `%s serve --state-dir %s` under whatever starts programs on this machine, restarting it on any exit", ErrNotBooted, name, opts.StateDir)
 	}
 	if opts.GOOS == "linux" {
+		if err := notMasked(p.unitPath); err != nil {
+			return err
+		}
 		if err := opts.noDaemonWithoutUnit(p.unitPath); err != nil {
 			return err
 		}
@@ -966,6 +969,47 @@ func (o Options) noDaemonWithoutUnit(unitPath string) error {
 		is = fmt.Sprintf("%s, process %d", active, pid)
 	}
 	return fmt.Errorf("systemd runs a service named %s already (it is %s), and there is no unit file for it at %s: the file was removed while the service ran. An install would write the unit and leave that daemon running as it was started, on a state directory nothing here can read. Nothing was written. Stop it with `systemctl stop %s`, as root, and run install again", unit, is, unitPath, unit)
+}
+
+// ErrUnitMasked is an install refused because the unit is masked: where its
+// file goes there is a link to /dev/null, which is how systemd is told never
+// to start a service (`systemctl mask`).
+var ErrUnitMasked = errors.New("the unit is masked")
+
+// notMasked refuses an install over a masked unit, before anything is
+// written.
+//
+// A unit is written by its name, and the name of a masked one is a link to
+// /dev/null: the unit's text went through the link and was gone, the file
+// read back empty, and the install went on to place the binary, give the
+// directories away and stage an enrolment, to fail at the start with
+// systemd's own word for it. Somebody masked the service so that it would
+// not run, and an install is not what undoes that. It says what does.
+//
+// What is asked is what systemd asks: whether the name is a link that leads
+// to /dev/null, by that spelling or to the same device another way. A file
+// that is merely empty is written over, as any other unit file is.
+func notMasked(unitPath string) error {
+	info, err := os.Lstat(unitPath)
+	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		// No file, or a file: nothing is masked. What cannot be looked at
+		// is said by what reads it next.
+		return nil
+	}
+	masked := false
+	if target, err := os.Readlink(unitPath); err == nil && filepath.Clean(target) == os.DevNull {
+		masked = true
+	} else if to, err := os.Stat(unitPath); err == nil {
+		if null, err := os.Stat(os.DevNull); err == nil {
+			masked = os.SameFile(to, null)
+		}
+	}
+	if !masked {
+		return nil
+	}
+	unit := filepath.Base(unitPath)
+	return fmt.Errorf("%w: %s is a link to %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
+		ErrUnitMasked, unitPath, os.DevNull, unit, unit)
 }
 
 // loadedState is the supervisor's answer about a label: not held, held and

@@ -2006,8 +2006,8 @@ directory held:
 
 1. It refuses what it can refuse by reading: a second identity without
    `ReplaceIdentity`, an enrollment that has run out or has less than a
-   minute left, a binary or a directory root would not run a daemon from.
-   Nothing is written.
+   minute left, a binary or a directory root would not run a daemon from,
+   a unit that is masked. Nothing is written.
 2. It places the binary, makes the directories and gives them to the account
    the daemon runs as, writes the unit, and has systemd read it.
 3. It stops the service, when the service has a daemon or is between two
@@ -2038,6 +2038,13 @@ holds an identity and an enrollment that was never used, and it says what
 its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
 and install again, to become a new device; or install again once that
 enrollment has run out, to stay the device the machine is.
+
+An install over a masked unit (`systemctl mask`, which puts a link to
+`/dev/null` where the unit's file goes) is refused the same way, whether or
+not it has anything to stage, `6net install` included: `supervise.ErrUnitMasked`,
+"the unit is masked", and `systemctl unmask` with the unit's name, which is
+what undoes it. Before, the unit's text was written through the link and
+lost, and the install went on to fail at the start with systemd's own word.
 
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to

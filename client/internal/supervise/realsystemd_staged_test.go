@@ -523,8 +523,9 @@ func TestRealSystemdInstallIsFinishedByTheSameCommandWhenStagingFailed(t *testin
 
 // The start is refused: the service was masked while the install ran. The
 // identity is discarded and the enrollment staged by then, nothing is
-// running, and the error says so. Unmasked, a plain install starts the
-// daemon on what is staged.
+// running, and the error says so. An install over the mask is refused
+// before it writes anything. Unmasked, a plain install starts the daemon on
+// what is staged.
 func TestRealSystemdInstallIsFinishedByTheNextInstallWhenTheStartWasRefused(t *testing.T) {
 	m := machine(t).served(t, false)
 	runner := &between{before: func(line string) error {
@@ -544,12 +545,37 @@ func TestRealSystemdInstallIsFinishedByTheNextInstallWhenTheStartWasRefused(t *t
 	staged := loadEnrollment(t, m.dir)
 	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn)
 
+	// A person who runs a plain install to mend it: nothing in the
+	// environment, and the identity not to be replaced.
+	m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
+
+	// While the service is still masked that install is refused before it
+	// writes anything, and says what unmasks it. The mask is systemd's own
+	// (`systemctl mask`): a link to /dev/null, which is still one after.
+	masked := &between{}
+	err = m.install(t, masked)
+	plainFailure(t, err)
+	if !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("an install over the masked unit = %v, want ErrUnitMasked", err)
+	}
+	says(t, err, "the unit is masked", m.unitPath, "Nothing was written", "`systemctl unmask "+realUnit+"`")
+	if len(masked.lines) != 0 {
+		t.Errorf("the refused install ran %q", masked.lines)
+	}
+	if to, err := os.Readlink(m.unitPath); err != nil || to != os.DevNull {
+		t.Errorf("the mask after the refused install: a link to %q, %v", to, err)
+	}
+	if null, err := os.Stat(os.DevNull); err != nil || null.Mode()&os.ModeCharDevice == 0 || null.Size() != 0 {
+		t.Errorf("%s after the refused install: %v, %v", os.DevNull, null, err)
+	}
+	if got := loadEnrollment(t, m.dir); got != staged {
+		t.Errorf("the refused install changed what was staged: %+v, was %+v", got, staged)
+	}
+	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn)
+
 	if out, err := exec.Command("systemctl", "unmask", realUnit).CombinedOutput(); err != nil {
 		t.Fatalf("systemctl unmask: %v: %s", err, out)
 	}
-	// A person who runs a plain install to mend it: nothing in the
-	// environment, no flag.
-	m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
 	if err := m.install(t, &between{}); err != nil {
 		t.Fatalf("the next install: %v", err)
 	}
