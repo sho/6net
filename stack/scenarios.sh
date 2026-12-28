@@ -3,7 +3,7 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f, k to n, t and x drive it as
+# The control plane has two tenants here. Scenarios a to f, k to n, t, v and x drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`. Scenarios p to s
@@ -35,6 +35,7 @@ title_r="a device that logged in takes an organisation's enrolment with the orig
 title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
 title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
+title_v="a place two devices shared ends, by a membership, a link or a path: nothing passes between them, and neither lists the other"
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
@@ -60,6 +61,8 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # because that is something else that is wrong; and when it passes, so the
 # lines are removed with the fix. README.md has each one under "What it found".
 
+known_v_step="both ends wait for a gateway and the path between them is revoked: 30 s on"
+known_v="a device that waits for a gateway goes on being served a path that has ended: a path revoked while both its ends wait still carries traffic, while the control plane's check says it is not allowed. Behind that step, and wrong in the same way: a path to a waiting device from a peer that keeps another path to it still carries traffic, a waiting device still lists a peer whose one path to it was revoked, and a device whose last place ended and that was not removed still holds its address and lists its peers. Reported on T-1059, 2026-12-28. A fix is in hand (#133), and these lines go when it is merged"
 known_x_step="10 s after its path was revoked, the stream one is not closed at both ends"
 known_x="a connection that is open when access to it is withdrawn is not closed yet (README.md, \"What it found\")"
 
@@ -129,7 +132,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme x-north x-south"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait x-north x-south"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -2127,9 +2130,11 @@ scenario_t() {
   ok "restarted, the gateway serves a certificate that verifies under the new root alone, to both devices"
 
   # A change to each device's configuration now reaches it through that
-  # certificate. Each had a poll open through the gateway as it stopped, and
-  # asks again when that poll reaches the client's own limit of 90 seconds.
-  both_share 8082 8083 150
+  # certificate. Each had a poll open through the gateway as it stopped. A
+  # device asks again at once when another request of its own finds that the
+  # gateway dropped its connections, and one that makes no other request asks
+  # again when the poll reaches the client's bound of 33 seconds.
+  both_share 8082 8083 45
   ok "a port each device shares now is in the configuration it is given through that certificate, ${took}s later"
   reaches "and answers the other" t2 "$b" t1 "$a" 8082
   reaches "as do the paths they had" t1 "$a" t2 "$b" 8080
@@ -2387,6 +2392,388 @@ scenario_x() {
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
 }
 
+# Scenario v: what is left between devices when a place they shared ends, by
+# a person's membership ending, by a link between two organisations being
+# revoked, or by a path being revoked while a device waits for a gateway. What
+# should be so is the same each time: within seconds nothing passes between
+# them, and neither lists the other.
+
+# parts WHAT FROM FROM-ADDRESS TO-ADDRESS PORT: a path that answers stops
+# answering, in half a minute at most. A device whose daemon has stopped
+# reaches nothing, and counts. $took is then how many seconds it was.
+parts() {
+  local began=$SECONDS deadline=$((SECONDS + 30)) last
+  while :; do
+    fetch "$2" "$3" "$4" "$5" 2s > /dev/null
+    last=$(cat "$RUN/fetch.status")
+    case $last in
+      502) break ;;
+      200) ;;
+      *) kill -0 "$(cat "$RUN/pids/dev-$2")" 2> /dev/null || break ;;
+    esac
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      [ "$last" = 200 ] || fail "$1: $2's probe answered $last, so nothing was learned"
+      fail "$1: 30 s on, $2 still reaches [$4]:$5"
+    fi
+    sleep 0.5
+  done
+  took=$((SECONDS - began))
+}
+
+# lists DEVICE ADDRESS: the device's engine has a peer at the address.
+lists() {
+  probe "$1" http://probe/paths > "$RUN/paths.json" 2> /dev/null ||
+    fail "$1's probe did not say which peers it lists"
+  jq -e --arg a "$2" 'any(.[]; .address == $a)' "$RUN/paths.json" > /dev/null
+}
+
+# forgets WHAT DEVICE ADDRESS...: the device stops listing a peer at each of
+# the addresses, in half a minute at most.
+forgets() {
+  local what=$1 name=$2 deadline=$((SECONDS + 30)) address
+  shift 2
+  for address in "$@"; do
+    while lists "$name" "$address"; do
+      [ "$SECONDS" -lt "$deadline" ] || fail "$what: 30 s on, $name still lists $address as a peer"
+      sleep 0.5
+    done
+  done
+}
+
+# stops_revoked DEVICE: its daemon stops by itself, as scenario c's does, and
+# `6net status` says why.
+stops_revoked() {
+  ended "$1" 60
+  [ "$code" = 3 ] || fail "$1 was revoked and should have stopped with exit code 3, and it is: $code"
+  [ "$(client_state "$1")" = revoked ] || fail "$1 stopped, and 6net status says $(client_state "$1"), not revoked"
+}
+
+# denied NETWORK FROM TO PORT: asked, the control plane says the first device
+# may not reach that port of the second.
+denied() {
+  api_ok GET "/networks/$1/check?from=$(node "$2")&to=$(node "$3")&port=$4" > "$RUN/check.json"
+  [ "$(jq -r .allowed "$RUN/check.json")" = false ] ||
+    fail "asked whether $2 may reach $3 on $4, the control plane says $(head -c 200 "$RUN/check.json")"
+}
+
+# gateway_declared NETWORK: puts the service of the organisation's gateway
+# back to `declared`, which is what it is before it is approved. Nothing a
+# tenant may ask does that, so this writes the row in the stack's own control
+# database, through the control plane's release. The control plane is told
+# nothing: each device in the organisation waits for a gateway from its next
+# render on, and holds until then what it held.
+gateway_declared() {
+  NETWORK=$1 control_eval '
+    {:ok, 1, _started} =
+      Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
+        repo.query!(
+          "UPDATE node_services SET status = $1 WHERE kind = $2 AND organization_id = $3",
+          ["declared", "gateway", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
+        ).num_rows
+      end)' > "$RUN/log/gateway-declared.log" 2>&1 ||
+    fail "the gateway's service could not be put back to declared: $(tail -n 1 "$RUN/log/gateway-declared.log" | cut -c1-260)"
+}
+
+# rendered DEVICE: how the control plane's last render of the device ended,
+# read from the same database: `awaiting_gateway` for one that waits.
+rendered() {
+  NODE=$(node "$1") control_eval '
+    {:ok, rows, _started} =
+      Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
+        repo.query!(
+          "SELECT outcome FROM overlay_render_marks WHERE node_id = $1",
+          [Ecto.UUID.dump!(System.fetch_env!("NODE"))]
+        ).rows
+      end)
+    IO.puts(["outcome=" | List.flatten(rows)])' 2> /dev/null | sed -n 's/^outcome=//p'
+}
+
+# waits DEVICE...: each has been rendered since its gateway went, and waits.
+waits() {
+  local name deadline=$((SECONDS + 30))
+  for name in "$@"; do
+    until [ "$(rendered "$name")" = awaiting_gateway ]; do
+      [ "$SECONDS" -lt "$deadline" ] ||
+        fail "$name should be waiting for a gateway, and its last render ended: $(rendered "$name")"
+      sleep 1
+    done
+  done
+}
+
+# knocks WHAT FROM FROM-ADDRESS TO-ADDRESS PORT: something at the port answers
+# the device over the overlay, whatever it says. A gateway's listener answers
+# a request like this one that it wants TLS, and that is an answer.
+knocks() {
+  local deadline=$((SECONDS + 30))
+  until
+    fetch "$2" "$3" "$4" "$5" > /dev/null
+    [ "$(cat "$RUN/fetch.status")" = 200 ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$1: nothing at [$4]:$5 answers $2"
+    sleep 1
+  done
+}
+
+# place_ended DEVICE NETWORK: ends the device's place in the organisation and
+# leaves the device registered. Nothing a tenant may ask does that: a person
+# taken out of their last organisation has their devices removed. So this
+# calls the control plane's own Sixnet.Overlay.Grants.deactivate/3, in a
+# second process of its release on the stack's own database, started the way
+# the release's own tasks are (Sixnet.Release): nothing listens there, and
+# the renders it queues are done by the control plane that is running.
+place_ended() {
+  NODE=$(node "$1") NETWORK=$2 control_eval '
+    Application.ensure_all_started(:ssl)
+    Application.ensure_loaded(:sixnet)
+
+    for app <- Application.spec(:sixnet, :applications),
+        do: {:ok, _started} = Application.ensure_all_started(app)
+
+    oban =
+      :sixnet
+      |> Application.fetch_env!(Oban)
+      |> Keyword.merge(queues: false, plugins: false, peer: false)
+
+    {:ok, _supervisor} =
+      Supervisor.start_link(
+        [Sixnet.Vault, {Sixnet.Repo, pool_size: 2}, {Phoenix.PubSub, name: Sixnet.PubSub}, {Oban, oban}],
+        strategy: :one_for_one
+      )
+
+    network = System.fetch_env!("NETWORK")
+
+    grant =
+      Sixnet.Repo.get_by!(Sixnet.Overlay.NodeGrant,
+        node_id: System.fetch_env!("NODE"),
+        organization_id: network,
+        status: :active
+      )
+
+    actor = Sixnet.Actor.system(:overlay_membership, network_id: network)
+    {:ok, _ended} = Sixnet.Overlay.Grants.deactivate(actor, grant, "the stack ended this place")' \
+    > "$RUN/log/place-ended-$1.log" 2>&1 ||
+    fail "$1's place could not be ended: $(tail -n 1 "$RUN/log/place-ended-$1.log" | cut -c1-260)"
+}
+
+# placeless DEVICE: the device holds no address, and its daemon runs on: it
+# is not removed, so it is not told that it was.
+placeless() {
+  local deadline=$((SECONDS + 30)) got
+  until
+    got=$(probe "$1" http://probe/addresses 2> /dev/null | jq -c '. // []' 2> /dev/null)
+    [ "$got" = "[]" ]
+  do
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+      fail "$1 has no place and was not removed, and its daemon stopped: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "$1 has no place: 30 s on, it still holds ${got:-what its probe does not say}"
+    sleep 0.5
+  done
+}
+
+scenario_v() {
+  local net north south hold ada cy dee nora sam pat quin wes wyn rae a b x y n1 n2 e1 e2 s
+  local p1 p2 w1 w2 r h1 gate gate_port link path path_a path_b path_c path_d first deadline
+  net=$(net v-acme)
+
+  # One person's two devices, each sharing a port with the other, and the
+  # person's membership ended: the call a tenant makes, and no device removed.
+  # It was their only organisation, so both devices are revoked.
+  ada=$(person v-ada "$net")
+  device v1 "$net" "$ada"
+  device v2 "$net" "$ada"
+  a=$(address v1 "$net")
+  b=$(address v2 "$net")
+  listen v2 "$b" 8080
+  listen v1 "$a" 8081
+  share v2 "$net" 8080 v1 > /dev/null
+  share v1 "$net" 8081 v2 > /dev/null
+  reaches "one person's two devices: the first reaches a port the second shares" v1 "$a" v2 "$b" 8080
+  reaches "and the second a port the first shares" v2 "$b" v1 "$a" 8081
+  api_ok DELETE "/networks/$net/members/$ada" > /dev/null
+  denied "$net" v1 v2 8080
+  denied "$net" v2 v1 8081
+  parts "the person's membership ended" v1 "$a" "$b" 8080
+  first=$took
+  parts "the person's membership ended" v2 "$b" "$a" 8081
+  ok "the person's membership ends: the control plane says neither may reach the other, and ${first}s later neither does"
+  stops_revoked v1
+  stops_revoked v2
+  ok "each device's daemon has stopped by itself, exit code 3, and 6net status says revoked"
+
+  # A device of one person and a device of another, and the first person's
+  # membership ended.
+  cy=$(person v-cy "$net")
+  dee=$(person v-dee "$net")
+  device v3 "$net" "$cy"
+  device v4 "$net" "$dee"
+  x=$(address v3 "$net")
+  y=$(address v4 "$net")
+  listen v4 "$y" 8080
+  listen v3 "$x" 8081
+  share v4 "$net" 8080 v3 > /dev/null
+  share v3 "$net" 8081 v4 > /dev/null
+  reaches "two people's devices: the first reaches a port the second shares" v3 "$x" v4 "$y" 8080
+  reaches "and the second a port the first shares" v4 "$y" v3 "$x" 8081
+  api_ok DELETE "/networks/$net/members/$cy" > /dev/null
+  denied "$net" v3 v4 8080
+  denied "$net" v4 v3 8081
+  parts "the first person's membership ended" v4 "$y" "$x" 8081
+  first=$took
+  parts "the first person's membership ended" v3 "$x" "$y" 8080
+  forgets "the first person's membership ended" v4 "$x"
+  ok "the first person's membership ends: ${first}s later nothing passes either way, and the other person's device no longer lists theirs"
+  stops_revoked v3
+  holds v4 "$y"
+  ok "their device's daemon has stopped by itself, exit code 3; the other's runs on, with its address"
+
+  # Two devices one organisation exports to another, and the link between the
+  # two organisations revoked.
+  north=$(net v-north)
+  south=$(net v-south)
+  nora=$(person v-nora "$north")
+  sam=$(person v-sam "$south")
+  device v5 "$north" "$nora"
+  device v6 "$north" "$nora"
+  device v7 "$south" "$sam"
+  n1=$(address v5 "$north")
+  n2=$(address v6 "$north")
+  s=$(address v7 "$south")
+  api_ok PUT "/networks/$north/policy" "$(jq -n \
+    '{policy: "{ \"exports\": [ { \"to\": \"v-south\", \"dst\": [\"v-nora@stack.test\"], \"ip\": [\"tcp:8080\"] } ] }"}')" > /dev/null
+
+  # The offer's answer holds the token the other organisation accepts with,
+  # so it is kept with the secrets and sent from a file.
+  api_ok POST "/networks/$north/links" '{"consumer_slug": "v-south"}' > "$RUN/secrets/v-link.json"
+  link=$(jq -er .link.id "$RUN/secrets/v-link.json") || fail "the offer of a link names no link"
+  jq '{token}' "$RUN/secrets/v-link.json" > "$RUN/secrets/v-link.accept"
+  api_ok POST "/networks/$south/links/accept" "@$RUN/secrets/v-link.accept" > /dev/null
+  api_ok PUT "/networks/$south/policy" "$(jq -n \
+    '{policy: "{ \"grants\": [ { \"src\": [\"v-sam@stack.test\"], \"dst\": [\"link:v-north/*\"], \"ip\": [\"tcp:8080\"] } ] }"}')" > /dev/null
+
+  # Each exported device is given an address in the other organisation.
+  deadline=$((SECONDS + 60))
+  until [ "$(probe v5 http://probe/addresses | jq length)" = 2 ] && [ "$(probe v6 http://probe/addresses | jq length)" = 2 ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "a minute after the link, the exported devices hold $(probe v5 http://probe/addresses | jq -c .) and $(probe v6 http://probe/addresses | jq -c .)"
+    sleep 0.5
+  done
+  e1=$(probe v5 http://probe/addresses | jq -er --arg a "$n1" 'map(select(. != $a))[0]')
+  e2=$(probe v6 http://probe/addresses | jq -er --arg a "$n2" 'map(select(. != $a))[0]')
+  listen v5 "$e1" 8080
+  listen v6 "$e2" 8080
+  reaches "a link between two organisations: a device of the second reaches the first device the other exports" v7 "$s" v5 "$e1" 8080
+  reaches "and the second" v7 "$s" v6 "$e2" 8080
+  api_ok DELETE "/networks/$north/links/$link" > /dev/null
+  denied "$south" v7 v5 8080
+  denied "$south" v7 v6 8080
+  parts "the link was revoked" v7 "$s" "$e1" 8080
+  first=$took
+  parts "the link was revoked" v7 "$s" "$e2" 8080
+  forgets "the link was revoked" v7 "$e1" "$e2"
+  holds v5 "$n1"
+  holds v6 "$n2"
+  ok "the link is revoked: ${first}s later the device reaches neither and lists neither, and each exported device holds only its own organisation's address"
+
+  # A path revoked while a device waits for a gateway. A device waits when
+  # any organisation it is in has no approved gateway, and two of these five
+  # are in a second organisation whose gateway is taken away (gateway_declared
+  # says how). Four paths are revoked: to a device that waits, from one that
+  # waits, between the two that wait, and to one that waits from a device
+  # that keeps another path to it. The fifth device then loses its only place
+  # and is not removed (place_ended says how).
+  #
+  # Every device joins before the gateway is taken away: the gateway's own
+  # node is in that organisation, so it waits too, and while it does it is
+  # told of no new device.
+  hold=$(net v-wait)
+  pat=$(person v-pat "$net")
+  quin=$(person v-quin "$net")
+  wes=$(person v-wes "$net" "$hold")
+  wyn=$(person v-wyn "$net" "$hold")
+  rae=$(person v-rae "$net")
+  device v8 "$net" "$pat"
+  device v9 "$net" "$quin"
+  device v10 "$net" "$wes"
+  device v11 "$net" "$wyn"
+  device v12 "$net" "$rae"
+  p1=$(address v8 "$net")
+  p2=$(address v9 "$net")
+  w1=$(address v10 "$net")
+  w2=$(address v11 "$net")
+  r=$(address v12 "$net")
+  h1=$(address v10 "$hold")
+  api_ok GET "/networks/$hold/services" > "$RUN/v-services.json"
+  gate_port=$(jq -er '.services[] | select(.kind == "gateway") | .port' "$RUN/v-services.json")
+  gate=$(api_ok GET "/networks/$hold/nodes/$(jq -er '.services[] | select(.kind == "gateway") | .node_id' "$RUN/v-services.json")" |
+    jq -er .address)
+  listen v10 "$w1" 8080
+  listen v9 "$p2" 8080
+  listen v11 "$w2" 8081
+  listen v11 "$w2" 8082
+  listen v11 "$w2" 8083
+  listen v12 "$r" 8080
+  listen v8 "$p1" 8084
+  listen v10 "$w1" 8085
+  path_a=$(share v10 "$net" 8080 v8)
+  path_b=$(share v9 "$net" 8080 v11)
+  path_c=$(share v11 "$net" 8081 v10)
+  path_d=$(share v11 "$net" 8082 v9)
+  share v11 "$net" 8083 v9 > /dev/null
+  share v12 "$net" 8080 v8 > /dev/null
+  share v8 "$net" 8084 v12 > /dev/null
+  share v10 "$net" 8085 v12 > /dev/null
+  reaches "five devices, two of them in a second organisation too: a path to one of those two answers" v8 "$p1" v10 "$w1" 8080
+  reaches "and a path from the other" v11 "$w2" v9 "$p2" 8080
+  reaches "and a path between the two" v10 "$w1" v11 "$w2" 8081
+  reaches "and one of two paths between a pair" v9 "$p2" v11 "$w2" 8082
+  reaches "and the other" v9 "$p2" v11 "$w2" 8083
+  reaches "and a path to the fifth device" v8 "$p1" v12 "$r" 8080
+  reaches "and a path from it" v12 "$r" v8 "$p1" 8084
+  reaches "and a path from it to one of the two" v12 "$r" v10 "$w1" 8085
+  knocks "a device of the second organisation and that organisation's gateway" v10 "$h1" "$gate" "$gate_port"
+  ok "and the second organisation's gateway answers a device of it at its listener"
+  gateway_declared "$hold"
+  first=$SECONDS
+  for path in "$path_a" "$path_b" "$path_c" "$path_d"; do
+    api_ok DELETE "/networks/$net/reach/$path" > /dev/null
+  done
+  waits v10 v11
+  [ "$(rendered v8)" != awaiting_gateway ] && [ "$(rendered v9)" != awaiting_gateway ] ||
+    fail "a device that is in the one organisation waits for a gateway too"
+  denied "$net" v8 v10 8080
+  denied "$net" v11 v9 8080
+  denied "$net" v10 v11 8081
+  denied "$net" v9 v11 8082
+  ok "the second organisation's gateway is taken away and the four paths are revoked: the two devices wait, and the control plane says no path may be used"
+  parts "only the destination waits for a gateway and the path to it is revoked" v8 "$p1" "$w1" 8080
+  ok "only the destination waits: the source does not reach it, $((SECONDS - first))s after the paths were revoked"
+  parts "only the source waits for a gateway and the path from it is revoked" v11 "$w2" "$p2" 8080
+  ok "only the source waits: it does not reach the destination, $((SECONDS - first))s after"
+  knocks "a device waits for a gateway, and that gateway's listener" v10 "$h1" "$gate" "$gate_port"
+  ok "a device that waits still reaches the listener of the gateway it waits for"
+  parts "both ends wait for a gateway and the path between them is revoked" v10 "$w1" "$w2" 8081
+  ok "both ends wait: the source does not reach the destination"
+  parts "only the destination waits for a gateway, and one of the source's two paths to it is revoked" v9 "$p2" "$w2" 8082
+  reaches "the destination waits and the source keeps another path to it: the revoked one is closed, and the other still answers" v9 "$p2" v11 "$w2" 8083
+  forgets "a device waits for a gateway and the one path to it from a peer is revoked" v10 "$p1"
+  forgets "a path to a device that waits for a gateway is revoked" v8 "$w1"
+  ok "the device that waits and the peer whose one path to it was revoked no longer list each other"
+
+  # The fifth device's only place ends, and the device is not removed.
+  place_ended v12 "$net"
+  first=$SECONDS
+  parts "a device's last place ended" v8 "$p1" "$r" 8080
+  parts "a device's last place ended" v12 "$r" "$p1" 8084
+  parts "a device's last place ended, and its peer waits for a gateway" v12 "$r" "$w1" 8085
+  first=$((SECONDS - first))
+  forgets "a device's last place ended" v8 "$r"
+  forgets "a device's last place ended, and its peer waits for a gateway" v10 "$r"
+  ok "a device's last place ends and the device is not removed: ${first}s later nothing passes to it or from it, and neither peer lists it"
+  placeless v12
+  forgets "a device has no place" v12 "$p1" "$w1"
+  ok "it holds no address and lists neither peer, and its daemon runs on"
+}
+
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -2400,7 +2787,8 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e k l m n g h i j p q r s u x t"
+# Scenario v runs last: it leaves an organisation without its gateway.
+ORDER="f a b c d e k l m n g h i j p q r s u x t v"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
