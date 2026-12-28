@@ -45,7 +45,6 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # is still run. It then counts as expected while it fails, and as a failure of
 # the run when it passes, so the line is removed with the fix. README.md has
 # each one under "What it found".
-known_u="when one tenant's claim on a device lapses or is renewed, the other tenant is shown a new revision of the device, and the later tenant a gateway that comes and goes; #103 is the fix, and this line goes when it is merged"
 
 # ---------------------------------------------------------------------------
 

@@ -847,7 +847,10 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       in_native = documents(native, personal.id, laptop, &(length(&1["addresses"]) == 2))
       in_one = documents(one, one.network, laptop, &(length(&1["addresses"]) == 1))
       assert Enum.all?(in_one.world["addresses"], &in_prefix?(&1, place_of_one.prefix))
-      refute in_one.config["gateway"]
+
+      # Its gateway there, as if `one` alone had the device. That her home is
+      # Acme, in the other tenant, is not `one`'s to be shown.
+      assert in_prefix?(in_one.config["gateway"]["address"], place_of_one.prefix)
       refute_names(in_native, [place_of_one])
       refute_names(in_one, [personal, acme, beta])
       refute Jason.encode!(in_native) =~ "one.example"
