@@ -139,4 +139,47 @@ defmodule SixnetWeb.Api.InspectionCallsTest do
     for query <- ["", "from=#{other}&to=#{ctx.node}", "from=#{other}&to=#{ctx.node}&port=0"],
         do: read(ctx, "/check?" <> query, 422)
   end
+
+  test "nothing may reach anything in a closed network, and the answer says that it is closed",
+       ctx do
+    other = machine_node!(ctx.credential, ctx.network)
+    service = service!(ctx.credential, ctx.network, ctx.node, 8080)
+
+    %{"id" => reach} =
+      call!(ctx.credential, :post, ctx.base <> "/reach", 201, %{
+        node_id: other,
+        service_id: service,
+        expires_at: in_an_hour()
+      })
+
+    check = &read(ctx, "/check?" <> URI.encode_query(%{from: other, to: ctx.node, port: &1}))
+
+    # The paths the control API renders for the node the service is on.
+    paths = fn ->
+      assert :ok = perform_job(RenderWorker, %{"node_id" => ctx.node})
+      read(ctx, "/nodes/#{ctx.node}/world")["world"]["rendered"]["filters"]
+    end
+
+    assert %{"allowed" => true, "reach_grant_id" => ^reach} = check.(8080)
+    assert [_path | _] = paths.()
+
+    call!(ctx.credential, :put, ctx.base <> "/closure", 200)
+    assert paths.() == []
+    assert check.(8080) == %{"allowed" => false, "reason" => "network_closed"}
+    # Whatever it would have answered between two of the network's nodes.
+    assert check.(9090) == %{"allowed" => false, "reason" => "network_closed"}
+
+    # What it answered of a request it cannot read, or of an address that is
+    # not the network's, it still answers.
+    read(ctx, "/check?from=#{other}&to=#{ctx.node}&port=0", 422)
+    read(ctx, "/check?from=#{other}&to=#{ctx.node}&port=8080&proto=nope", 422)
+
+    assert %{"allowed" => false, "reason" => "not_in_network"} =
+             read(ctx, "/check?from=#{other}&to=#{UUIDv7.generate()}&port=8080")
+
+    call!(ctx.credential, :delete, ctx.base <> "/closure", 200)
+    assert %{"allowed" => true, "reach_grant_id" => ^reach} = check.(8080)
+    assert %{"allowed" => false, "reason" => "port_not_declared"} = check.(9090)
+    assert [_path | _] = paths.()
+  end
 end
