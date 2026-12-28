@@ -106,7 +106,7 @@ func TestDrainClosesTheLeasesBeforeItWaitsForTheDoor(t *testing.T) {
 			time.AfterFunc(100*time.Millisecond, func() { close(listening) })
 			return 0
 		},
-		time.Hour, listening, 10*time.Second, func(string, ...any) {},
+		0, listening, 10*time.Second, func(string, ...any) {},
 	)
 
 	select {
@@ -125,11 +125,16 @@ func TestDrainAddsNothingToAStopWithNoLeaseOpen(t *testing.T) {
 	listening := make(chan struct{})
 	close(listening)
 
-	began := time.Now()
-	drain(func() {}, func() int { return 0 }, time.Hour, listening, time.Hour, func(string, ...any) {})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drain(func() {}, func() int { return 0 }, time.Hour, listening, time.Hour, func(string, ...any) {})
+	}()
 
-	if took := time.Since(began); took > 5*time.Second {
-		t.Errorf("a stop with no lease open and a door that had let go took %s", took.Round(time.Millisecond))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stop with no lease open and a door that had let go was still waiting 5 s on: the linger, or the door's bound, was added to it")
 	}
 }
 

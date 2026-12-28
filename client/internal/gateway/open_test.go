@@ -557,13 +557,20 @@ func TestALeaseWhoseServiceLeftBeforeItWasOpenIsClosed(t *testing.T) {
 
 	t.Run("while it was being dialled", func(t *testing.T) {
 		directory := documented(t, approvedService())
+		// The dial answers nothing. Each attempt says how it ended: given up
+		// by the gateway, or run out of its own time, after which the gateway
+		// would try again.
+		var began sync.Once
 		dialling := make(chan struct{})
-		abandoned := make(chan struct{})
+		abandoned := make(chan error, 16)
 		log := &leaseLog{}
 		lease := NewLease([][]byte{testSecret}, directory, func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
-			close(dialling)
+			began.Do(func() { close(dialling) })
 			<-ctx.Done()
-			close(abandoned)
+			select {
+			case abandoned <- ctx.Err():
+			default:
+			}
 			return nil, ctx.Err()
 		}, log.logf)
 		lease.Grace = testGrace
@@ -573,10 +580,18 @@ func TestALeaseWhoseServiceLeftBeforeItWasOpenIsClosed(t *testing.T) {
 		<-dialling
 		c.say([]config.Service{})
 
-		select {
-		case <-abandoned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the onward dial was not given up when the lease's service left")
+		// An attempt that ran out its own time first, on a slow machine, is
+		// not the giving up: the one the gateway ended is.
+		ranOut := 0
+		for given, deadline := false, time.After(5*time.Second); !given; {
+			select {
+			case how := <-abandoned:
+				if given = errors.Is(how, context.Canceled); !given {
+					ranOut++
+				}
+			case <-deadline:
+				t.Fatalf("the onward dial was not given up when the lease's service left: %d attempt(s) ran out their own time meanwhile", ranOut)
+			}
 		}
 		if took, did := ends(caller, 5*time.Second); !did {
 			t.Fatalf("the caller's connection was still open %s on", took.Round(time.Millisecond))
