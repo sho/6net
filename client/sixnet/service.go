@@ -210,7 +210,16 @@ func Release(ctx context.Context, d *Departure, service Supervisor, out io.Write
 		return true, nil
 	}
 	if service.Installed() && out != nil {
-		fmt.Fprintln(out, "The installed service runs on another state directory, and is left as it is.")
+		if d.held && d.store.Held() != nil {
+			// The unit's directory is not the one that was opened, and the
+			// name this command was given no longer leads to the one that
+			// was opened either. Which of the two the service's daemon is
+			// on is not known from that: its own directory may be the one
+			// that was moved away. So only what is known is said.
+			fmt.Fprintf(out, "The state directory's name, %s, leads to another directory now than the one this command opened. The installed service is left as it is.\n", d.store.Dir)
+		} else {
+			fmt.Fprintln(out, "The installed service runs on another state directory, and is left as it is.")
+		}
 	}
 	return false, nil
 }

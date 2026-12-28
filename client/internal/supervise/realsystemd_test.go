@@ -1605,3 +1605,90 @@ func TestRealSystemdIsAskedAboutTheDirectoryThatIsHeld(t *testing.T) {
 		t.Fatalf("the service is %s", state)
 	}
 }
+
+// A mount is read from the kernel's list, which has one space between two
+// fields. A name on that list may hold any other character, the other
+// spaces Unicode has among them. Two things follow from reading such a name
+// short: a state directory with one in its path has the mounts inside it
+// missed, so that a daemon on another device's files passes; and a mount
+// anywhere on the machine whose source has one in its name makes the whole
+// list unreadable, so that every command is refused.
+func TestRealSystemdReadsMountsWithOtherSpacesInTheirNames(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const b = "/srv/sixnet-test-b/6net"
+	dropIn := unitPath + ".d/sixnet-test.conf"
+	identities := func(t *testing.T, a string) {
+		t.Helper()
+		fresh(t, a)
+		fresh(t, b)
+		for dir, id := range map[string]string{a: "a", b: "b"} {
+			write(t, filepath.Join(dir, "node.json"), id+"\n")
+			write(t, filepath.Join(dir, "tailscale", "key"), id+"\n")
+		}
+		t.Cleanup(func() {
+			stopped(t, a, b)
+			os.RemoveAll(filepath.Dir(dropIn))
+			os.Remove(unitPath)
+			reload(t)
+		})
+	}
+	for name, space := range map[string]string{"an ideographic space (U+3000)": "\u3000", "a no-break space (U+00A0)": "\u00a0"} {
+		t.Run("a state directory with "+name+" in its path, and BindPaths over the identity inside", func(t *testing.T) {
+			a := "/srv/sixnet-test-a" + space + "b/6net"
+			identities(t, a)
+			o := rendered(t, unitPath, a)
+			write(t, dropIn, "[Service]\nBindPaths="+b+"/node.json:"+a+"/node.json "+b+"/tailscale:"+a+"/tailscale\n")
+			reload(t)
+			if where, argv := started(t, a, b); where != a {
+				t.Fatalf("the daemon was started on %q with %q (%s)", where, argv, systemdSays(t))
+			}
+			if err := os.RemoveAll(filepath.Dir(dropIn)); err != nil {
+				t.Fatal(err)
+			}
+			reload(t)
+			got, err := UnitStateDir(o)
+			if err == nil {
+				t.Fatalf("UnitStateDir = %q, with the daemon on another device's files", got)
+			}
+			t.Logf("refused: %v", err)
+			for _, piece := range []string{"has something else at " + a + "/", "in it than is found there here", "was not restarted"} {
+				if !strings.Contains(err.Error(), piece) {
+					t.Errorf("the refusal has no %q:\n%v", piece, err)
+				}
+			}
+			if runs, err := RunsStateDir(o); runs || err == nil {
+				t.Fatalf("RunsStateDir = %t, %v", runs, err)
+			}
+			if state := is(t, "active"); state != "active" {
+				t.Fatalf("the service is %s", state)
+			}
+		})
+		t.Run("a mount elsewhere on the machine whose source has "+name+" in its name", func(t *testing.T) {
+			const a = "/srv/sixnet-test-a/6net"
+			identities(t, a)
+			source, at := "/srv/sixnet-test-x"+space+"y/src", "/mnt/sixnet-test-u"
+			fresh(t, source)
+			fresh(t, at)
+			if out, err := exec.Command("mount", "--bind", source, at).CombinedOutput(); err != nil {
+				t.Skipf("nothing can be mounted here: %v: %s", err, out)
+			}
+			t.Cleanup(func() { exec.Command("umount", at).Run() })
+			list, err := os.ReadFile("/proc/self/mountinfo")
+			if err != nil || !strings.Contains(string(list), " "+source+" "+at+" ") {
+				t.Fatalf("the kernel's list has no line for the mount as the test expects it: %v", err)
+			}
+			o := rendered(t, unitPath, a)
+			reload(t)
+			if where, argv := started(t, a, b); where != a {
+				t.Fatalf("the daemon was started on %q with %q (%s)", where, argv, systemdSays(t))
+			}
+			if got, err := UnitStateDir(o); err != nil || got != a {
+				t.Fatalf("UnitStateDir = %q, %v, with nothing of the service's changed", got, err)
+			}
+			if runs, err := RunsStateDir(o); err != nil || !runs {
+				t.Fatalf("RunsStateDir = %t, %v", runs, err)
+			}
+		})
+	}
+}

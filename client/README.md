@@ -785,9 +785,17 @@ refusal. A difference is:
 
     the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) has something else at /var/lib/6net/node.json in it than is found there here: systemd mounted something of the daemon's own over it (a setting such as BindPaths) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
 
-What this does not see is a link inside the directory, put there by whoever
-may write in it, that leads the daemon somewhere a mount of its own covers:
-only mounts at or under the directory are compared.
+What this does not see is a link that leads out of the directory. Only
+mounts at or under the directory are compared, and where a link in it leads
+is not followed. So when `node.json` or `tailscale` in the state directory
+is a link to somewhere else, and the running daemon was started with
+something else mounted over that somewhere, nothing is refused: `leave`
+stops the daemon and withdraws the device the directory names now, which is
+not the one the daemon ran. It does not take somebody planting a link; an
+operator's own layout does it. With `node.json -> /srv/ids/node.json` and a
+unit that had `BindPaths=/srv/idsb:/srv/ids` when the daemon started, taken
+out and loaded since with no restart, the daemon runs the device in
+`/srv/idsb` and `leave` withdraws the one in `/srv/ids`.
 
 Where root cannot look at the process that way, where the name cannot be
 followed in the daemon's root (a loop of links, a link that cannot be read),
@@ -1013,10 +1021,23 @@ daemon takes to stop, and only then can the directory's lock be had. So
 everything after the first look goes by the open directory and not by its
 name. The question that asks for confirmation counts the device's claims in
 it. Whether the installed service is this directory's is asked of it: the
-directory the unit names, and the one the running daemon is on, are compared
-by device and inode with the directory that is open, and not with whatever
-the name the command was given has come to lead to while the question
-waited. What the withdrawal would refuse is looked for in it. The lock is
+directory the unit names is compared by device and inode with the directory
+that is open, and not with whatever the name the command was given has come
+to lead to while the question waited; and where a daemon is running, so is
+the directory the unit's name leads to, at that moment, in the daemon's own
+root. That last is not the directory the daemon is on. A daemon takes its
+directory when it starts and keeps it, and the name is followed again when
+the command asks. A directory moved away after the daemon started, with
+another moved or copied under its name, or one bound over on a root mount
+the daemon shares with the rest of the machine, is where the name leads for
+the daemon's root as for everybody's, and is not seen: `leave` then stops a
+daemon that is on another directory than the one it goes on to withdraw, or
+leaves one alone that is on the directory in hand, and says that the
+directory's name leads elsewhere now and that the device is busy. What would
+see it is the lock a daemon keeps on its directory for as long as it runs: an
+open directory whose lock is free while the service has a process is not the
+one that process is on. That is not asked yet. What the withdrawal would
+refuse is looked for in it. The lock is
 taken on it, the identity that is withdrawn is read from it, and what is
 deleted is deleted in it; nothing is written in it, and a handoff to a
 running daemon that is left in it is deleted in it too. Under the lock, the

@@ -67,7 +67,7 @@ func TestTheServiceIsAskedAboutTheDirectoryThatWasOpened(t *testing.T) {
 			if err != nil || uninstalled || asked.uninstalled != 0 {
 				t.Fatalf("Release = %t, %v, with %d uninstall(s)", uninstalled, err, asked.uninstalled)
 			}
-			if !strings.Contains(out.String(), "runs on another state directory, and is left as it is") {
+			if !strings.Contains(out.String(), "leads to another directory now than the one this command opened. The installed service is left as it is") {
 				t.Errorf("it does not say the service was left:\n%s", out.String())
 			}
 			if _, err := os.Stat(unit); err != nil {

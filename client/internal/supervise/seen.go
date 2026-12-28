@@ -85,13 +85,21 @@ func resolveUnder(root, name string) (string, error) {
 // /proc/<pid>/mountinfo: the fifth field of each line, which is the place as
 // that process names it from its own root, with the four characters the
 // kernel writes as octal (space, tab, newline, backslash) put back.
+//
+// The kernel puts one space between two fields and a line feed after each
+// line, and those four characters are the only ones it writes otherwise. So a
+// line is cut at the space and at nothing else: every other character is
+// part of a name, the spaces Unicode has besides (a no-break space, an
+// ideographic one) and a carriage return among them. Cut at those, a place
+// with one in its name is read as ending there, and a line whose fourth
+// field has one reads as having its fifth somewhere else.
 func mountPoints(mountinfo string) ([]string, error) {
 	var points []string
 	for _, line := range strings.Split(mountinfo, "\n") {
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := strings.Split(line, " ")
 		if len(fields) < 5 || !strings.HasPrefix(fields[4], "/") {
 			return nil, fmt.Errorf("a line of it is not a mount's: %q", line)
 		}
@@ -178,8 +186,30 @@ func apart(theirRoot, theirDir string, theirMounts []string, ourDir string, ourM
 
 // apartFor is apart for a process of this machine, read from /proc.
 func apartFor(pid int, dir string) (string, error) {
-	root := fmt.Sprintf("/proc/%d/root", pid)
-	theirDir, err := resolveUnder(root, dir)
+	var lists [2]string
+	for i, file := range []string{fmt.Sprintf("/proc/%d/mountinfo", pid), "/proc/self/mountinfo"} {
+		text, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		lists[i] = string(text)
+	}
+	return apartUnder(fmt.Sprintf("/proc/%d/root", pid), dir, lists[0], lists[1])
+}
+
+// apartUnder is apart for the directory a unit names, dir, as a process with
+// the root directory theirRoot and the mounts theirList finds it, against
+// this command's own finding of it and ourList. The lists are the text of a
+// mountinfo each.
+//
+// A mount is listed by the path it is at with no link left in it, so the
+// name is followed to such a path on both sides before any mount is looked
+// for under it: inside the process's root for the process (resolveUnder),
+// and by the system for this command. A unit that names its directory
+// through a link would otherwise have no mount under the name it gives, on
+// either side, and whatever is mounted in the directory would not be seen.
+func apartUnder(theirRoot, dir, theirList, ourList string) (string, error) {
+	theirDir, err := resolveUnder(theirRoot, dir)
 	if err != nil {
 		return "", err
 	}
@@ -187,15 +217,13 @@ func apartFor(pid int, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var mounts [2][]string
-	for i, file := range []string{fmt.Sprintf("/proc/%d/mountinfo", pid), "/proc/self/mountinfo"} {
-		text, err := os.ReadFile(file)
-		if err != nil {
-			return "", err
-		}
-		if mounts[i], err = mountPoints(string(text)); err != nil {
-			return "", fmt.Errorf("%s: %w", file, err)
-		}
+	theirMounts, err := mountPoints(theirList)
+	if err != nil {
+		return "", fmt.Errorf("the mounts of the process: %w", err)
 	}
-	return apart(root, theirDir, mounts[0], ourDir, mounts[1])
+	ourMounts, err := mountPoints(ourList)
+	if err != nil {
+		return "", fmt.Errorf("the mounts of this command: %w", err)
+	}
+	return apart(theirRoot, theirDir, theirMounts, ourDir, ourMounts)
 }

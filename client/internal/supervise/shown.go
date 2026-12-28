@@ -798,6 +798,11 @@ func (o Options) seen(pid int, dir string) (os.FileInfo, error) {
 	if _, err := os.Stat(root); err != nil {
 		return nil, &unseenError{err}
 	}
+	return seenUnder(root, dir)
+}
+
+// seenUnder is what dir is for a process whose root directory is root.
+func seenUnder(root, dir string) (os.FileInfo, error) {
 	at, err := resolveUnder(root, dir)
 	if err != nil {
 		return nil, err

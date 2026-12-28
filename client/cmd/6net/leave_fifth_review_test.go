@@ -167,7 +167,7 @@ func TestLeaveAsksTheServiceAboutTheDirectoryItOpened(t *testing.T) {
 	if got := asked(); code == 0 || len(got) != 0 {
 		t.Errorf("leave = %d, withdrew %v", code, got)
 	}
-	for _, want := range []string{"was added to 6net 2 times", "runs on another state directory, and is left as it is", b, "was replaced by another directory while it was held", "Nothing was withdrawn, and nothing was removed"} {
+	for _, want := range []string{"was added to 6net 2 times", "leads to another directory now than the one this command opened. The installed service is left as it is", b, "was replaced by another directory while it was held", "Nothing was withdrawn, and nothing was removed"} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Errorf("leave does not say %q:\n%s", want, stderr.String())
 		}
