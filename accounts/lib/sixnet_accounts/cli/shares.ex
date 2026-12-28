@@ -11,7 +11,9 @@ defmodule SixnetAccounts.Cli.Shares do
   Both are commands in the organisation's lane (`PUT …/services/:port` and its
   approval, or `DELETE …/services/:id`), so neither is lost and neither passes
   a removal. Sharing needs a membership whose "add" is in force there, and a
-  device that already has its address in the organisation.
+  device that already has its address in the organisation. Neither is done
+  with a token whose device is another account's by now: it is answered
+  `not_joined`, as a token bound to no device is.
 
   Leaving the organisation, or being removed from it, withdraws the share
   (`SixnetAccounts.Orgs`), and coming back does not restore it. The shares in
@@ -30,6 +32,7 @@ defmodule SixnetAccounts.Cli.Shares do
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Membership
   alias SixnetAccounts.Orgs.Org
@@ -70,7 +73,7 @@ defmodule SixnetAccounts.Cli.Shares do
   @spec share(Account.t(), CliToken.t(), map()) ::
           {:ok, Org.t(), Share.t(), Command.t() | nil} | {:error, error()}
   def share(%Account{} = account, %CliToken{} = token, params) do
-    with {:ok, node_id} <- joined(token),
+    with {:ok, node_id} <- joined(account, token),
          {:ok, slug, port} <- place(params),
          {:ok, kind} <- kind(params["kind"]),
          {:ok, org, _role} <- Orgs.for_member(account, slug),
@@ -124,7 +127,7 @@ defmodule SixnetAccounts.Cli.Shares do
   @spec unshare(Account.t(), CliToken.t(), map()) ::
           {:ok, Org.t(), Command.t() | nil} | {:error, error()}
   def unshare(%Account{} = account, %CliToken{} = token, params) do
-    with {:ok, node_id} <- joined(token),
+    with {:ok, node_id} <- joined(account, token),
          {:ok, slug, port} <- place(params),
          {:ok, org, _role} <- Orgs.for_member(account, slug) do
       Repo.transact(fn ->
@@ -236,8 +239,20 @@ defmodule SixnetAccounts.Cli.Shares do
 
   ## Checks
 
-  defp joined(%CliToken{node_id: nil}), do: {:error, :not_joined}
-  defp joined(%CliToken{node_id: node_id}), do: {:ok, node_id}
+  defp joined(_account, %CliToken{node_id: nil}), do: {:error, :not_joined}
+
+  # A token can be left bound to a node that is another account's by now
+  # (`SixnetAccounts.Cli.Devices`). The device is then not this token's to
+  # share a port of, or to stop sharing one of, and the token is answered as
+  # one bound to no device.
+  defp joined(account, %CliToken{node_id: node_id}) do
+    anothers =
+      from(d in Device,
+        where: d.node_id == ^node_id and d.account_id != ^account.id and is_nil(d.removed_at)
+      )
+
+    if Repo.exists?(anothers), do: {:error, :not_joined}, else: {:ok, node_id}
+  end
 
   defp place(%{"org" => slug} = params) when is_binary(slug) and slug != "" do
     case port(params["port"]) do
