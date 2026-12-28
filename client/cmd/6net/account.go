@@ -1260,13 +1260,20 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// case it is nothing to do with this logout and is left as it is.
 	svc := sixnet.Service{Product: p, Output: stderr}
 	supervised := false
+	// The state directory, open, from before the account is asked until this
+	// command has finished with it.
+	var held *os.File
 	if hasLocalNode {
-		// Nothing is written through a state directory that is a symbolic
-		// link, so what logout does here would be refused part of the way
-		// through. A link earlier in the path is followed.
-		if err := state.OwnedByAnother(p.StateDir); errors.Is(err, state.ErrLinkedDir) {
+		// What logout does here is done by taking the state directory, which
+		// is refused for one that is a symbolic link, one that is another
+		// account's, root asking or not, and one that others may write in.
+		// Found after the account had answered, any of those would leave the
+		// device removed from the account and still here. A link earlier in
+		// the path is followed.
+		if held, err = state.OpenFit(p.StateDir); err != nil {
 			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 		}
+		defer held.Close()
 		if supervised, err = deps.serviceSupervises(svc); err != nil {
 			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 		}
@@ -1318,9 +1325,20 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// is stopped after this point can be run again and finish.
 	if hasLocalNode && resp.Removed == localNodeID && creds.RemovedNodeID != localNodeID {
 		creds.RemovedNodeID = localNodeID
+		// Written into the directory that was checked before the account was
+		// asked, by way of it and not by its name: the account may have been
+		// a long time answering, and the name may lead somewhere else by now.
 		// Unwritten, a logout that is stopped is one with a login that has
 		// ended and nothing written down, which is handled above.
-		_ = authStore.Save(creds)
+		_ = authStore.SaveIn(held, creds)
+	}
+	// Everything from here on goes by the directory's name. A name that has
+	// come to lead to another directory is not followed there.
+	if hasLocalNode && !state.SameDir(held, p.StateDir) {
+		if resp.Removed != "" {
+			return fmt.Errorf("the state directory, %s, was replaced by another while your account was being asked. Your account removed device %s, and nothing was removed on this machine. Run `6net logout` again on the directory that holds the device", p.StateDir, terminal.Text(resp.Removed))
+		}
+		return fmt.Errorf("the state directory, %s, was replaced by another while your account was being asked. Nothing was removed on this machine. Run `6net logout` again", p.StateDir)
 	}
 
 	// Only uninstall the system service and clear local node state when the

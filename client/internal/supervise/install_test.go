@@ -2187,24 +2187,52 @@ func TestCheckPlacementRefusesADirectoryAnotherAccountOwns(t *testing.T) {
 	}
 }
 
-// A state directory systemd could not be told of is refused before anything
-// is written or run: no unit, no service user, no directory.
-func TestInstallOnLinuxRefusesAStateDirectoryWithALineBreak(t *testing.T) {
-	opts := options(t, "linux")
-	opts.StateDir = filepath.Join(filepath.Dir(opts.StateDir), "new\nline")
-	seedEnrollment(t, opts.SourceStateDir)
-	runner := &fakeRunner{}
+// A path the supervisor's unit cannot hold, or will not start a program from,
+// is refused by install before anything is written or run: the unit is
+// rendered first.
+func TestInstallRefusesAPathTheUnitCannotHold(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos string
+		set        func(*Options)
+		wants      []string
+	}{
+		{"a line break in the state directory", "linux", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "new\nline") }, []string{"the state directory", "line break"}},
+		{"a line break in the log directory", "linux", func(o *Options) { o.LogDir = filepath.Join(filepath.Dir(o.LogDir), "cr\rhere") }, []string{"the log directory", "line break"}},
+		{"a quote in the binary's path", "linux", func(o *Options) { o.BinaryPath = `/opt/"six"/6net` }, []string{"the binary's path", `a double quote (")`}},
+		{"an apostrophe in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/it's/6net" }, []string{"the binary's path", "a single quote (')"}},
+		{"a backslash in the binary's path", "linux", func(o *Options) { o.BinaryPath = `/opt/back\slash/6net` }, []string{"the binary's path", `a backslash (\)`}},
+		{"a dollar sign in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/$x/6net" }, []string{"the binary's path", "a dollar sign ($)"}},
+		{"a tab in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/tab\there/6net" }, []string{"the binary's path", `a control character ('\t')`}},
+		{"a quote in the path the binary is placed at", "linux", func(o *Options) { o.BinaryPath, o.PlaceBinary = "", "/opt/it's/6net" }, []string{"the binary's path", "a single quote (')"}},
+		{"a line break in the state directory", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "new\nline") }, []string{"the state directory", `a control character in it ('\n')`}},
+		{"a tab in the state directory", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "tab\there") }, []string{"the state directory", `a control character in it ('\t')`}},
+		{"a state directory that is not UTF-8", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "not\xffutf8") }, []string{"the state directory", "is not UTF-8"}},
+		{"a control character in the binary's path", "darwin", func(o *Options) { o.BinaryPath = "/opt/one\x01/6net" }, []string{"the binary's path", `a control character in it ('\x01')`}},
+		{"a log directory that is not UTF-8", "darwin", func(o *Options) { o.LogDir = filepath.Join(filepath.Dir(o.LogDir), "half\xe3\x83") }, []string{"the log directory", "is not UTF-8"}},
+	} {
+		t.Run(tc.goos+", "+tc.name, func(t *testing.T) {
+			opts := options(t, tc.goos)
+			tc.set(&opts)
+			seedEnrollment(t, opts.SourceStateDir)
+			runner := &fakeRunner{}
 
-	err := Install(context.Background(), opts, runner)
-	if err == nil || !strings.Contains(err.Error(), "line break") || !strings.Contains(err.Error(), "the state directory") {
-		t.Fatalf("Install = %v, want a refusal that names the line break in the state directory", err)
-	}
-	if len(runner.calls) != 0 {
-		t.Fatalf("Install refused, and ran %v", runner.calls)
-	}
-	for _, path := range []string{opts.Root, opts.StateDir, opts.LogDir} {
-		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("Install refused, and %q is there: %v", path, err)
-		}
+			err := Install(context.Background(), opts, runner)
+			if err == nil {
+				t.Fatal("Install = nil, want a refusal")
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not say %q: %v", want, err)
+				}
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("Install refused, and ran %v", runner.calls)
+			}
+			for _, path := range []string{opts.Root, opts.StateDir, opts.LogDir} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("Install refused, and %q is there: %v", path, err)
+				}
+			}
+		})
 	}
 }

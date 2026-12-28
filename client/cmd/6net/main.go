@@ -210,11 +210,18 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		// The installed service goes only when it runs this state directory.
 		// One that runs another identity's is not this device's, and leaving
 		// from a directory of one's own then needs no root.
-		if err := sixnet.Release(ctx, p.StateDir, installed{deps: deps, svc: svc}, stderr); err != nil {
+		uninstalled, err := sixnet.Release(ctx, p.StateDir, installed{deps: deps, svc: svc}, stderr)
+		if err != nil {
 			return err
 		}
 		c.Log = log.New(out, "", 0).Printf
-		return c.Leave(ctx)
+		if err := c.Leave(ctx); err != nil && uninstalled {
+			// The service is gone, and "nothing was removed" is no longer so.
+			return sixnet.Unfinished(err)
+		} else if err != nil {
+			return err
+		}
+		return nil
 	}
 	// A device that is on 6net already does not join again. It is added to the
 	// enrollment's organization as the device it is, and only on a person's

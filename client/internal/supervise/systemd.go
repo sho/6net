@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 )
@@ -59,10 +60,17 @@ func RenderSystemd(u Unit) (string, error) {
 	}
 	// systemd reads a unit a line at a time, quotes or no quotes, so a path
 	// with a line break in it makes a unit it will not load.
-	for _, path := range []struct{ name, value string }{{"the state directory", u.StateDir}, {"the binary's path", u.BinaryPath}, {"the log directory", u.LogDir}} {
+	for _, path := range []struct{ name, value string }{{"the state directory", u.StateDir}, {"the log directory", u.LogDir}} {
 		if strings.ContainsAny(path.value, "\n\r") {
 			return "", fmt.Errorf("supervise: %s, %q, has a line break in it, which a systemd unit cannot hold. Use one without", path.name, path.value)
 		}
+	}
+	// The program is held to more than its arguments are. systemd 252, which
+	// RHEL 9 and Debian 12 have, will not start a program whose path it had
+	// to unquote ("Executable name contains special characters"), and one
+	// with a `$` in its path is started under another name than its own.
+	if what, bad := unstartable(u.BinaryPath); bad {
+		return "", fmt.Errorf("supervise: the binary's path, %q, has %s in it, and systemd does not start a program from such a path. Put the binary at a path without", u.BinaryPath, what)
 	}
 
 	var b strings.Builder
@@ -153,6 +161,28 @@ func quoteCommand(args []string) []string {
 		}
 	}
 	return out
+}
+
+// unstartable names the first character of a program's path that systemd does
+// not take in the program of a command line: a quote of either kind, a
+// backslash, a `$`, or a control character, a tab and a line break among
+// them. A space is not one, nor a `%`.
+func unstartable(path string) (string, bool) {
+	for _, r := range path {
+		switch {
+		case r == '"':
+			return `a double quote (")`, true
+		case r == '\'':
+			return "a single quote (')", true
+		case r == '\\':
+			return `a backslash (\)`, true
+		case r == '$':
+			return "a dollar sign ($)", true
+		case unicode.IsControl(r):
+			return fmt.Sprintf("a control character (%q)", r), true
+		}
+	}
+	return "", false
 }
 
 // codes renders exit codes as the words systemd's directive expects.

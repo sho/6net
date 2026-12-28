@@ -162,17 +162,22 @@ func TestLeaveOfTheServicesOwnDirectoryStopsWhenTheServiceCannotBeRemoved(t *tes
 	}
 }
 
-// account answers `logout` as the accounts service does.
+// account answers `logout` as the accounts service does. during, when set,
+// is run while the command waits for its answer.
 type account struct {
 	seen    *events
 	removes string
 	status  int
+	during  func()
 }
 
 func (a *account) server(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.seen.add(r.Method + " " + r.URL.Path)
+		if a.during != nil {
+			a.during()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if a.status != 0 {
 			w.WriteHeader(a.status)
@@ -445,5 +450,218 @@ func TestLeaveAndLogoutRefuseALinkedDirectoryBeforeAnythingIsDone(t *testing.T) 
 		if !strings.Contains(stderr, "symbolic link") || !strings.Contains(stderr, "Nothing was removed") {
 			t.Fatalf("logout by a link said %q", stderr)
 		}
+	}
+}
+
+// unfit makes a state directory that leave and logout could not take: one
+// that others may write in, or one that is another account's. The second is
+// made by running the command as another account than the one that made the
+// directory, which is what root is to a person's directory.
+var unfit = map[string]func(t *testing.T, dir string){
+	"writable by its group": func(t *testing.T, dir string) { mustDo(t, os.Chmod(dir, 0o775)) },
+	"writable by everybody": func(t *testing.T, dir string) { mustDo(t, os.Chmod(dir, 0o777)) },
+	"another account's, and the command is root": func(t *testing.T, dir string) {
+		t.Cleanup(state.As(0))
+		if os.Geteuid() == 0 {
+			t.Skip("root made the directory")
+		}
+	},
+}
+
+// Leave withdraws the device by taking its state directory. A directory it
+// would not be given is found before the service is touched, and not after
+// the service is gone and the device still on 6net.
+func TestLeaveRefusesADirectoryItCouldNotTakeBeforeTheServiceIsTouched(t *testing.T) {
+	for name, spoil := range unfit {
+		for _, m := range []machine{thisDirectory, otherDirectory, noService} {
+			t.Run(name, func(t *testing.T) {
+				seen := &events{}
+				m.events = seen
+				origin := revokingOrigin(t, seen)
+				dir := t.TempDir()
+				store := &state.Store{Dir: dir}
+				mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+				mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
+				spoil(t, dir)
+
+				code, _, stderr := run6net(t, m, "leave", "--state-dir", dir)
+
+				if code == 0 || seen.all() != "" || !store.HoldsMachine() {
+					t.Fatalf("leave = %d, did %q, identity there %t: %s", code, seen.all(), store.HoldsMachine(), stderr)
+				}
+				if !strings.Contains(stderr, "owned by the running account and writable only by it") || !strings.Contains(stderr, "Nothing was removed") {
+					t.Fatalf("leave said %q", stderr)
+				}
+			})
+		}
+	}
+}
+
+// The service is removed, and then the device cannot be withdrawn: the
+// control plane does not answer, or says no. "Nothing was removed from this
+// machine" is what a leave that touched no service says, and here it would
+// be false.
+func TestLeaveThatRemovedTheServiceAndCouldNotWithdrawSaysWhatIsLeft(t *testing.T) {
+	refusing := func(t *testing.T, seen *events) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen.add("revoke " + r.URL.Path)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	unreachable := func(t *testing.T, _ *events) string {
+		server := httptest.NewServer(http.NotFoundHandler())
+		server.Close()
+		return server.URL
+	}
+	for name, origin := range map[string]func(*testing.T, *events) string{"the control plane says no": refusing, "the control plane does not answer": unreachable} {
+		t.Run(name, func(t *testing.T) {
+			leave := func(m machine) (string, *events, *state.Store) {
+				seen := &events{}
+				m.events = seen
+				dir := t.TempDir()
+				store := &state.Store{Dir: dir}
+				mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin(t, seen)}))
+				code, _, stderr := run6net(t, m, "leave", "--state-dir", dir)
+				if code == 0 || !store.HoldsMachine() {
+					t.Fatalf("leave = %d, identity there %t: %s", code, store.HoldsMachine(), stderr)
+				}
+				return stderr, seen, store
+			}
+
+			said, seen, _ := leave(thisDirectory)
+			if !strings.HasPrefix(seen.all(), "uninstall") {
+				t.Fatalf("the service was not removed first: %q", seen.all())
+			}
+			if strings.Contains(said, "Nothing was removed") {
+				t.Fatalf("the service was removed, and leave says that nothing was: %q", said)
+			}
+			for _, want := range []string{"service had been stopped and removed", "identity was kept", "Run leave again to finish", "confirm"} {
+				if !strings.Contains(said, want) {
+					t.Fatalf("leave does not say %q: %q", want, said)
+				}
+			}
+
+			// With no service of this directory's, nothing was removed, and
+			// it says so as it always has.
+			for _, m := range []machine{noService, otherDirectory} {
+				said, seen, _ := leave(m)
+				if strings.Contains(seen.all(), "uninstall") {
+					t.Fatalf("a service that is not this directory's was removed: %q", seen.all())
+				}
+				if !strings.Contains(said, "Nothing was removed from this machine") || strings.Contains(said, "stopped and removed") {
+					t.Fatalf("leave with nothing removed said %q", said)
+				}
+			}
+		})
+	}
+}
+
+// Logout is refused a directory it could not take before the account is
+// asked: the account's answer cannot be taken back. Root on a person's
+// directory is the case that matters most. It used to have the account remove
+// the device, write the login again as root in the person's directory, and
+// then stop at the owner check.
+func TestLogoutRefusesADirectoryItCouldNotTakeBeforeTheAccountIsAsked(t *testing.T) {
+	for name, spoil := range unfit {
+		for _, m := range []machine{thisDirectory, otherDirectory, noService} {
+			t.Run(name, func(t *testing.T) {
+				seen := &events{}
+				m.events = seen
+				accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+				dir, node, auth := signedIn(t, accounts.URL)
+				login := filepath.Join(dir, "accounts", "auth.json")
+				before, err := os.ReadFile(login)
+				mustDo(t, err)
+				was, err := os.Stat(login)
+				mustDo(t, err)
+				spoil(t, dir)
+
+				code, _, stderr := run6net(t, m, "logout", "--state-dir", dir)
+
+				if code == 0 || seen.all() != "" || !node.HoldsMachine() || !loggedIn(auth) {
+					t.Fatalf("logout = %d, did %q, identity there %t, login there %t: %s", code, seen.all(), node.HoldsMachine(), loggedIn(auth), stderr)
+				}
+				if !strings.Contains(stderr, "owned by the running account and writable only by it") || !strings.Contains(stderr, "Nothing was removed, here or from your account") {
+					t.Fatalf("logout said %q", stderr)
+				}
+				// Nothing was written: the login is the file it was.
+				after, err := os.ReadFile(login)
+				mustDo(t, err)
+				now, err := os.Stat(login)
+				mustDo(t, err)
+				if string(after) != string(before) || !os.SameFile(was, now) {
+					t.Fatal("logout was refused, and wrote the login again")
+				}
+			})
+		}
+	}
+}
+
+// The account can be a long time answering, and the directory's name can come
+// to lead somewhere else meanwhile. What logout writes down of the answer
+// goes into the directory it checked, by way of that directory, and nothing
+// is done in the one the name now leads to.
+func TestLogoutWritesTheAccountsAnswerInTheDirectoryItChecked(t *testing.T) {
+	seen := &events{}
+	a := &account{seen: seen, removes: joinedNode}
+	accounts := a.server(t)
+	dir, _, _ := signedIn(t, accounts.URL)
+	moved := dir + ".moved"
+
+	// Another identity, with a login of its own, as the machine's own
+	// directory would be.
+	decoy := t.TempDir()
+	decoyNode := &state.Store{Dir: decoy}
+	decoyAuth := &accountscli.AuthStore{Dir: decoy}
+	mustDo(t, decoyNode.SaveNode(state.Node{NodeID: "01950000-0000-7000-8000-0000000000aa", NodeCredential: "other", Origin: accounts.URL}))
+	mustDo(t, decoyAuth.Save(accountscli.Credentials{Origin: accounts.URL, Token: "6nc_other", NodeID: "01950000-0000-7000-8000-0000000000aa"}))
+	decoyLogin, err := os.ReadFile(decoyAuth.Path())
+	mustDo(t, err)
+
+	a.during = func() {
+		mustDo(t, os.Rename(dir, moved))
+		mustDo(t, os.Symlink(decoy, dir))
+	}
+	m := thisDirectory
+	m.events = seen
+	code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+
+	if code == 0 || seen.all() != "DELETE /cli/v1/device" {
+		t.Fatalf("logout = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if !strings.Contains(stderr, "was replaced by another") || !strings.Contains(stderr, joinedNode) || !strings.Contains(stderr, "nothing was removed on this machine") {
+		t.Fatalf("logout said %q", stderr)
+	}
+	// The directory the name now leads to is as it was.
+	if after, err := os.ReadFile(decoyAuth.Path()); err != nil || string(after) != string(decoyLogin) {
+		t.Fatalf("the login in the directory the name now leads to was written over: %v", err)
+	}
+	if !decoyNode.HoldsMachine() {
+		t.Fatal("the identity in the directory the name now leads to is gone")
+	}
+	// The directory that was checked holds what the account said.
+	movedNode := &state.Store{Dir: moved}
+	movedAuth := &accountscli.AuthStore{Dir: moved}
+	creds, err := movedAuth.Load()
+	if err != nil || creds.RemovedNodeID != joinedNode {
+		t.Fatalf("the directory that was checked has %v, %v: want the account's answer written down", creds, err)
+	}
+	if !movedNode.HoldsMachine() {
+		t.Fatal("the identity in the directory that was checked is gone")
+	}
+
+	// Put back, logout finishes there without asking the account again.
+	mustDo(t, os.Remove(dir))
+	mustDo(t, os.Rename(moved, dir))
+	a.during, a.status = nil, http.StatusUnauthorized
+	seen.list = nil
+	code, out, stderr = run6net(t, m, "logout", "--state-dir", dir)
+	if code != 0 || seen.all() != "uninstall" {
+		t.Fatalf("logout run again = %d, did %q: %s%s", code, seen.all(), out, stderr)
+	}
+	if (&state.Store{Dir: dir}).HoldsMachine() || loggedIn(&accountscli.AuthStore{Dir: dir}) {
+		t.Fatal("logout run again left the identity or the login")
 	}
 }

@@ -2,7 +2,10 @@ package supervise
 
 import (
 	"encoding/xml"
+	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // RenderLaunchd renders the launchd daemon plist for u.
@@ -31,6 +34,14 @@ import (
 func RenderLaunchd(u Unit) (string, error) {
 	if err := u.validate(); err != nil {
 		return "", err
+	}
+	// A property list is XML, which has no way to write most control
+	// characters or text that is not UTF-8: escapeXML puts U+FFFD where one
+	// was, and the daemon would be started on a directory of another name.
+	for _, path := range []struct{ name, value string }{{"the state directory", u.StateDir}, {"the binary's path", u.BinaryPath}, {"the log directory", u.LogDir}} {
+		if what, bad := unwritable(path.value); bad {
+			return "", fmt.Errorf("supervise: %s, %q, %s, which a launchd property list cannot hold. Use one without", path.name, path.value, what)
+		}
 	}
 
 	var b strings.Builder
@@ -75,4 +86,22 @@ func escapeXML(s string) string {
 	// never does.
 	_ = xml.EscapeText(&b, []byte(s))
 	return b.String()
+}
+
+// unwritable says what in a path a property list cannot hold as it stands: a
+// control character, a line break and a tab among them, one of the two code
+// points XML leaves out, or bytes that are not UTF-8.
+func unwritable(path string) (string, bool) {
+	if !utf8.ValidString(path) {
+		return "is not UTF-8", true
+	}
+	for _, r := range path {
+		switch {
+		case unicode.IsControl(r):
+			return fmt.Sprintf("has a control character in it (%q)", r), true
+		case r == 0xFFFE || r == 0xFFFF:
+			return fmt.Sprintf("has a character in it that XML leaves out (%q)", r), true
+		}
+	}
+	return "", false
 }

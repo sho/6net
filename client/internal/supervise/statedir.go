@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // UnitStateDir reads back, from the unit that is installed, the state
@@ -44,7 +45,97 @@ func UnitStateDir(opts Options) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("the installed service's unit, %s, is not one this program wrote, so the state directory it runs on cannot be read from it: %w", p.unitPath, err)
 	}
+	if o.GOOS == "linux" {
+		// What systemd runs is the unit and every drop-in beside it.
+		if err := dropInsLeaveExecStart(o.Root, filepath.Base(p.unitPath)); err != nil {
+			return "", fmt.Errorf("the installed service's unit, %s, may not be what systemd runs, so the state directory the service runs on cannot be read from it: %w", p.unitPath, err)
+		}
+	}
 	return dir, nil
+}
+
+// unitLoadPath is where systemd looks for a system unit and for the drop-ins
+// that add to one or replace parts of it (systemd.unit(5)), less the
+// directories its generators write.
+var unitLoadPath = []string{
+	"/etc/systemd/system.control",
+	"/run/systemd/system.control",
+	"/run/systemd/transient",
+	"/etc/systemd/system",
+	"/run/systemd/system",
+	"/usr/local/lib/systemd/system",
+	"/usr/lib/systemd/system",
+	"/lib/systemd/system",
+}
+
+// dropInDirs names the directories whose *.conf files systemd reads on top of
+// the unit: `<unit>.d`, one for each shorter name the unit's ends in a dash
+// at (`6net-.service.d` for `6net-connector.service`), and the one for every
+// unit of its type (`service.d`).
+func dropInDirs(unit string) []string {
+	name, kind, _ := strings.Cut(unit, ".")
+	dirs := []string{unit + ".d"}
+	for i := len(name) - 1; i > 0; i-- {
+		if name[i] == '-' {
+			dirs = append(dirs, name[:i+1]+"."+kind+".d")
+		}
+	}
+	return append(dirs, kind+".d")
+}
+
+// dropInsLeaveExecStart is an error that names the first drop-in of the unit
+// that sets ExecStart, or that cannot be read to see whether it does.
+//
+// A drop-in that sets ExecStart replaces the command in the unit, or adds one
+// to it, so the service runs something the unit does not say. One that sets
+// anything else is passed over: a limit or an environment variable does not
+// change the directory. An Environment= or EnvironmentFile= line, in the unit
+// or in a drop-in, would matter only if the command in the unit took its
+// directory from a variable, and it never does: the renderer writes every `$`
+// of an argument as `$$`, and a unit with one that is not is refused
+// (unquoteArgs).
+func dropInsLeaveExecStart(root, unit string) error {
+	for _, base := range unitLoadPath {
+		for _, name := range dropInDirs(unit) {
+			dir := filepath.Join(root, base, name)
+			entries, err := os.ReadDir(dir)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("its drop-ins in %s cannot be listed: %w", dir, err)
+			}
+			for _, entry := range entries {
+				if !strings.HasSuffix(entry.Name(), ".conf") {
+					continue
+				}
+				path := filepath.Join(dir, entry.Name())
+				text, err := os.ReadFile(path)
+				if errors.Is(err, fs.ErrNotExist) {
+					// A link to nothing, which systemd passes over too.
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("its drop-in %s cannot be read: %w", path, err)
+				}
+				for _, line := range strings.Split(string(text), "\n") {
+					if setsExecStart(line) {
+						return fmt.Errorf("its drop-in %s sets ExecStart", path)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// setsExecStart reports whether systemd would read a line of a unit as
+// ExecStart: the key at the start of the line, after any white space, and
+// then `=`, after any more.
+func setsExecStart(line string) bool {
+	const blank = " \t\r\v\f"
+	rest, ok := strings.CutPrefix(strings.TrimLeft(line, blank), "ExecStart")
+	return ok && strings.HasPrefix(strings.TrimLeft(rest, blank), "=")
 }
 
 // stateDirOf is the word after the one `--state-dir` among a command's words.
@@ -126,28 +217,35 @@ func launchdStateDir(plist string) (string, error) {
 
 // systemdStateDir reads a unit RenderSystemd wrote: the words of ExecStart,
 // each undone as quoteCommand did it.
+//
+// The unit must set ExecStart on one line and no more, by systemd's reading
+// of a line (setsExecStart) and not only by this program's writing of one: a
+// second that is indented, or has a space before its `=`, is one systemd
+// runs. That one line must then be written as RenderSystemd writes it. Nor
+// may any line end in a backslash, which joins the next line to it, so that
+// what this reads as a line is one to systemd as well.
 func systemdStateDir(unit string) (string, error) {
-	const directive = "ExecStart="
-	command, found := "", false
-	for rest := unit; rest != ""; {
-		at := 0
-		if !strings.HasPrefix(rest, directive) {
-			if at = strings.Index(rest, "\n"+directive); at < 0 {
-				break
-			}
-			at++
+	command, found := "", 0
+	for _, line := range strings.Split(unit, "\n") {
+		if strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`) {
+			return "", errors.New("it has a line that runs on to the next")
 		}
-		if found {
-			return "", errors.New("it has ExecStart more than once")
+		if setsExecStart(line) {
+			command = line
+			found++
 		}
-		found = true
-		command = rest[at+len(directive):]
-		rest = command
 	}
-	if !found {
+	switch {
+	case found == 0:
 		return "", errors.New("it has no ExecStart")
+	case found > 1:
+		return "", errors.New("it has ExecStart more than once")
 	}
-	words, err := unquoteArgs(command)
+	value, ok := strings.CutPrefix(command, "ExecStart=")
+	if !ok {
+		return "", errors.New("its ExecStart line is not written as this program writes one")
+	}
+	words, err := unquoteArgs(value)
 	if err != nil {
 		return "", err
 	}
@@ -235,11 +333,14 @@ func undouble(s string, c byte) (string, bool) {
 // on opts.StateDir: the same directory, by whatever path either names it.
 //
 // The unit's directory is read back from the unit (UnitStateDir). The two are
-// the same when they are the same path once `..`, `.` and doubled or trailing
-// slashes are taken out, or resolve to the same real path
-// (filepath.EvalSymlinks), or are the same directory by device and inode,
-// which is what tells on a path that differs only in case on a filesystem
-// that ignores it. They differ when at least one of them is not there: a
+// the same when they are named alike, give or take a slash at the end, and
+// otherwise when the system says they are one directory: both are looked up
+// as the daemon would look its own up, and are the same by device and inode.
+// That follows a symbolic link anywhere in either path, takes `..` for the
+// directory above the one a link leads to (and not for the one above the
+// link, as striking `x/..` from the name would), and knows a path that
+// differs only in case on a filesystem that ignores it. They differ when
+// they are named differently and at least one of them is not there: a
 // directory that does not exist is not the one in hand.
 //
 // An error is not knowing: a unit that cannot be read or does not read back,
@@ -259,13 +360,15 @@ func RunsStateDir(opts Options) (bool, error) {
 	return same, nil
 }
 
+// sameDirectory decides by name only what a name can decide. Nothing is
+// worked out from the text of a path beyond that: `/var/lib/x/../6net` is
+// `/var/lib/6net` only where `x` is no link.
+//
+// The real paths (filepath.EvalSymlinks) are not compared as well. Two paths
+// with one real path are one directory by device and inode, so that
+// comparison could only ever agree with this one.
 func sameDirectory(a, b string) (bool, error) {
-	if filepath.Clean(a) == filepath.Clean(b) {
-		return true, nil
-	}
-	realA, errA := filepath.EvalSymlinks(a)
-	realB, errB := filepath.EvalSymlinks(b)
-	if errA == nil && errB == nil && realA == realB {
+	if withoutTrailingSlashes(a) == withoutTrailingSlashes(b) {
 		return true, nil
 	}
 	infoA, errA := os.Stat(a)
@@ -279,4 +382,12 @@ func sameDirectory(a, b string) (bool, error) {
 		return false, nil
 	}
 	return os.SameFile(infoA, infoB), nil
+}
+
+// withoutTrailingSlashes leaves the root as it is.
+func withoutTrailingSlashes(path string) string {
+	if trimmed := strings.TrimRight(path, "/"); trimmed != "" {
+		return trimmed
+	}
+	return path
 }

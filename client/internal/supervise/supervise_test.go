@@ -216,7 +216,7 @@ func TestQuoteArgDoublesADollarAndQuoteWordDoesNot(t *testing.T) {
 
 func TestSystemdDoublesADollarOnlyWhereSystemdReadsOne(t *testing.T) {
 	u := installed()
-	u.BinaryPath = "/opt/a$b/6net"
+	u.BinaryPath = "/opt/ab/6net"
 	u.StateDir = "/srv/${site}/6net"
 	u.LogDir = "/var/log/$x"
 
@@ -225,7 +225,7 @@ func TestSystemdDoublesADollarOnlyWhereSystemdReadsOne(t *testing.T) {
 		t.Fatalf("RenderSystemd: %v", err)
 	}
 	for _, want := range []string{
-		"\nExecStart=/opt/a$b/6net serve --state-dir /srv/$${site}/6net\n",
+		"\nExecStart=/opt/ab/6net serve --state-dir /srv/$${site}/6net\n",
 		"\nReadWritePaths=/srv/${site}/6net /var/log/$x\n",
 	} {
 		if !strings.Contains(got, want) {
@@ -238,8 +238,8 @@ func TestSystemdDoublesADollarOnlyWhereSystemdReadsOne(t *testing.T) {
 		t.Fatalf("RenderSystemd: %v", err)
 	}
 	for _, want := range []string{
-		"\nExecStart=/opt/a$b/6net serve --state-dir /srv/$${site}/6net --interface\n",
-		"\nExecStopPost=/opt/a$b/6net cleanup --interface\n",
+		"\nExecStart=/opt/ab/6net serve --state-dir /srv/$${site}/6net --interface\n",
+		"\nExecStopPost=/opt/ab/6net cleanup --interface\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("RenderSystemd() has no %q:\n%s", strings.TrimSpace(want), got)
@@ -313,8 +313,7 @@ func TestRenderRefusesAnEmptyField(t *testing.T) {
 
 // systemd reads a unit a line at a time, whatever the quotes, and will not
 // load one with a line break inside a word. Install renders before it writes
-// anything, so this is where such a path is refused. launchd's property list
-// holds one in a string, and is rendered.
+// anything, so this is where such a path is refused.
 func TestRenderSystemdRefusesALineBreakInAPath(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -323,8 +322,8 @@ func TestRenderSystemdRefusesALineBreakInAPath(t *testing.T) {
 	}{
 		{"a newline in the state directory", func(u Unit) Unit { u.StateDir = "/var/lib/new\nline/6net"; return u }, "the state directory"},
 		{"a carriage return in the state directory", func(u Unit) Unit { u.StateDir = "/var/lib/cr\rhere/6net"; return u }, "the state directory"},
-		{"a newline in the binary's path", func(u Unit) Unit { u.BinaryPath = "/opt/new\nline/6net"; return u }, "the binary's path"},
 		{"a newline in the log directory", func(u Unit) Unit { u.LogDir = "/var/log/new\nline"; return u }, "the log directory"},
+		{"a carriage return in the log directory", func(u Unit) Unit { u.LogDir = "/var/log/cr\rhere"; return u }, "the log directory"},
 	} {
 		for _, iface := range []bool{false, true} {
 			u := tc.unit(installed())
@@ -337,15 +336,115 @@ func TestRenderSystemdRefusesALineBreakInAPath(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wants) || !strings.Contains(err.Error(), "line break") {
 				t.Errorf("%s: the refusal does not say what is wrong: %v", tc.name, err)
 			}
-			if _, err := RenderLaunchd(u); err != nil {
-				t.Errorf("%s: RenderLaunchd refused what a property list holds: %v", tc.name, err)
+		}
+	}
+	// Nothing else in a directory's name is refused: systemd 252 and 257
+	// both hand the daemon each of these as it was given.
+	for _, dir := range []string{"/var/lib/tab\there/6net", `/var/lib/"q"/it's/back\slash/$x/${y}/6net`, "/var/lib/bell\a/\x01/\x7f/6net"} {
+		u := installed()
+		u.StateDir, u.LogDir = dir, dir
+		if _, err := RenderSystemd(u); err != nil {
+			t.Errorf("RenderSystemd refused the directory %q: %v", dir, err)
+		}
+	}
+}
+
+// systemd 252 does not start a program whose path it had to unquote, and
+// starts one with a `$` in its path under another name. So the program's path
+// is held to more than a directory's is, and the refusal names the character.
+func TestRenderSystemdRefusesABinaryPathSystemdWillNotStart(t *testing.T) {
+	for path, names := range map[string]string{
+		`/opt/"six"/6net`:      `a double quote (")`,
+		`/opt/it's/6net`:       `a single quote (')`,
+		`/opt/back\slash/6net`: `a backslash (\)`,
+		`/opt/$x/6net`:         `a dollar sign ($)`,
+		`/opt/${x}/6net`:       `a dollar sign ($)`,
+		`/opt/a$$b/6net`:       `a dollar sign ($)`,
+		"/opt/tab\there/6net":  `a control character ('\t')`,
+		"/opt/new\nline/6net":  `a control character ('\n')`,
+		"/opt/cr\rhere/6net":   `a control character ('\r')`,
+		"/opt/bell\a/6net":     `a control character ('\a')`,
+		"/opt/one\x01/6net":    `a control character ('\x01')`,
+		"/opt/del\x7f/6net":    `a control character ('\x7f')`,
+		"/opt/nel\u0085/6net":  `a control character ('\u0085')`,
+	} {
+		for _, iface := range []bool{false, true} {
+			u := installed()
+			u.BinaryPath, u.Interface = path, iface
+			got, err := RenderSystemd(u)
+			if err == nil || got != "" {
+				t.Errorf("binary %q, interface %t: RenderSystemd wrote a unit:\n%s", path, iface, got)
+				continue
+			}
+			if !strings.Contains(err.Error(), "the binary's path") || !strings.Contains(err.Error(), names) {
+				t.Errorf("binary %q: the refusal does not name %s: %v", path, names, err)
 			}
 		}
 	}
-	// A tab is not a line break, and systemd reads one inside quotes.
-	u := installed()
-	u.StateDir = "/var/lib/tab\there/6net"
-	if _, err := RenderSystemd(u); err != nil {
-		t.Errorf("RenderSystemd refused a tab: %v", err)
+	for _, path := range []string{"/usr/local/bin/6net", "/opt/6net tools/6net", "/opt/100%/6net", "/opt/a&b/<c>/6net", "/opt/データ/café/6net", "/opt/not\xffutf8/6net"} {
+		u := installed()
+		u.BinaryPath = path
+		if _, err := RenderSystemd(u); err != nil {
+			t.Errorf("RenderSystemd refused the binary %q: %v", path, err)
+		}
+	}
+}
+
+// A property list is XML. What XML cannot write, escapeXML writes as U+FFFD,
+// and the daemon would be started on a directory with another name than the
+// one given, and read back as running that one.
+func TestRenderLaunchdRefusesWhatAPropertyListCannotHold(t *testing.T) {
+	fields := map[string]func(*Unit, string){
+		"the state directory": func(u *Unit, bad string) { u.StateDir = "/var/lib/" + bad + "/6net" },
+		"the binary's path":   func(u *Unit, bad string) { u.BinaryPath = "/opt/" + bad + "/6net" },
+		"the log directory":   func(u *Unit, bad string) { u.LogDir = "/var/log/" + bad },
+	}
+	for bad, says := range map[string]string{
+		"new\nline":    `a control character in it ('\n')`,
+		"cr\rhere":     `a control character in it ('\r')`,
+		"tab\there":    `a control character in it ('\t')`,
+		"nul\x00":      `a control character in it ('\x00')`,
+		"one\x01":      `a control character in it ('\x01')`,
+		"escape\x1b[m": `a control character in it ('\x1b')`,
+		"del\x7f":      `a control character in it ('\x7f')`,
+		"nel\u0085":    `a control character in it ('\u0085')`,
+		"fffe\ufffe":   `a character in it that XML leaves out ('\ufffe')`,
+		"ffff\uffff":   `a character in it that XML leaves out ('\uffff')`,
+		"not\xffutf8":  "is not UTF-8",
+		"half\xe3\x83": "is not UTF-8",
+	} {
+		for name, set := range fields {
+			for _, iface := range []bool{false, true} {
+				u := installed()
+				u.Interface = iface
+				set(&u, bad)
+				got, err := RenderLaunchd(u)
+				if err == nil || got != "" {
+					t.Errorf("%s with %q, interface %t: RenderLaunchd wrote a property list:\n%s", name, bad, iface, got)
+					continue
+				}
+				if !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), says) {
+					t.Errorf("%s with %q: the refusal does not say that it %s: %v", name, bad, says, err)
+				}
+			}
+		}
+	}
+	// What it does hold comes back out of it as it went in.
+	for _, good := range []string{"6net node", "a&b", "<c>", `"q"`, "it's", `back\slash`, "$x", "${y}", "100%", "データ", "café", "fffd\ufffd", "\U0001F600"} {
+		for name, set := range fields {
+			u := installed()
+			set(&u, good)
+			got, err := RenderLaunchd(u)
+			if err != nil {
+				t.Errorf("%s with %q: RenderLaunchd refused it: %v", name, good, err)
+				continue
+			}
+			if name != "the state directory" {
+				continue
+			}
+			if dir, err := launchdStateDir(got); err != nil || dir != u.StateDir {
+				t.Errorf("a property list rendered for %q reads back as %q, %v", u.StateDir, dir, err)
+			}
+		}
 	}
 }

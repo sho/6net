@@ -3,6 +3,8 @@
 package accountscli
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +80,22 @@ func (s *AuthStore) Save(creds Credentials) error {
 	if !filepath.IsAbs(s.Dir) || filepath.Clean(s.Dir) == "/" {
 		return errors.New("use an absolute, dedicated state directory")
 	}
+	if err := os.MkdirAll(s.Dir, stateDirPerm); err != nil {
+		return fmt.Errorf("creating %s: %w", s.Dir, err)
+	}
+	stateDir, err := os.OpenFile(s.Dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", s.Dir, err)
+	}
+	defer stateDir.Close()
+	return s.SaveIn(stateDir, creds)
+}
+
+// SaveIn is Save into a state directory that is already open: stateDir, which
+// the caller opened as s.Dir and checked. Nothing is looked up by s.Dir's
+// name, so the credentials land in the directory that was opened whatever
+// that name has come to lead to since.
+func (s *AuthStore) SaveIn(stateDir *os.File, creds Credentials) error {
 	if strings.TrimSpace(creds.Token) == "" {
 		return errors.New("cannot save empty CLI token")
 	}
@@ -87,34 +105,18 @@ func (s *AuthStore) Save(creds Credentials) error {
 	}
 	creds.Origin = normOrigin
 
-	if err := os.MkdirAll(s.Dir, stateDirPerm); err != nil {
-		return fmt.Errorf("creating %s: %w", s.Dir, err)
-	}
 	accDir := s.DirPath()
-	if info, err := os.Lstat(accDir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return errors.New("CLI credentials directory must be a private directory, not a symlink")
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if err := os.Mkdir(accDir, accountsDirPerm); err != nil && !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("creating %s: %w", accDir, err)
-		}
-		if info, err := os.Lstat(accDir); err != nil {
-			return fmt.Errorf("inspecting %s: %w", accDir, err)
-		} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return errors.New("CLI credentials directory must be a private directory, not a symlink")
-		}
-	} else {
-		return fmt.Errorf("inspecting %s: %w", accDir, err)
+	if err := unix.Mkdirat(int(stateDir.Fd()), accountsSubdir, accountsDirPerm); err != nil && !errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("creating %s: %w", accDir, err)
 	}
-
-	dirFile, err := os.OpenFile(accDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Openat(int(stateDir.Fd()), accountsSubdir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 			return errors.New("CLI credentials directory must be a private directory, not a symlink")
 		}
 		return fmt.Errorf("opening %s: %w", accDir, err)
 	}
+	dirFile := os.NewFile(uintptr(fd), accDir)
 	defer dirFile.Close()
 
 	if err := dirFile.Chmod(accountsDirPerm); err != nil {
@@ -126,11 +128,12 @@ func (s *AuthStore) Save(creds Credentials) error {
 		return errors.New("encoding CLI credentials failed")
 	}
 
-	tmp, err := os.CreateTemp(accDir, "."+authFileName+".*")
+	tmp, err := createTempIn(dirFile, "."+authFileName+".")
 	if err != nil {
 		return fmt.Errorf("creating a temp file in %s: %w", accDir, err)
 	}
-	defer os.Remove(tmp.Name())
+	tmpName := filepath.Base(tmp.Name())
+	defer unix.Unlinkat(int(dirFile.Fd()), tmpName, 0)
 
 	if err := tmp.Chmod(authFilePerm); err != nil {
 		tmp.Close()
@@ -148,13 +151,34 @@ func (s *AuthStore) Save(creds Credentials) error {
 		return fmt.Errorf("closing %s: %w", tmp.Name(), err)
 	}
 
-	if err := os.Rename(tmp.Name(), s.Path()); err != nil {
+	if err := unix.Renameat(int(dirFile.Fd()), tmpName, int(dirFile.Fd()), authFileName); err != nil {
 		return fmt.Errorf("installing %s: %w", authFileName, err)
 	}
 	if err := dirFile.Sync(); err != nil {
 		return fmt.Errorf("syncing %s: %w", accDir, err)
 	}
 	return nil
+}
+
+// createTempIn makes a new private file in the open directory dir, with a
+// name that begins with prefix and that nothing had.
+func createTempIn(dir *os.File, prefix string) (*os.File, error) {
+	for range 100 {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		name := prefix + hex.EncodeToString(random[:])
+		fd, err := unix.Openat(int(dir.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, authFilePerm)
+		if errors.Is(err, unix.EEXIST) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name)), nil
+	}
+	return nil, errors.New("no free name for a temp file")
 }
 
 // Load reads stored CLI credentials, refusing symlinks or non-private permissions.

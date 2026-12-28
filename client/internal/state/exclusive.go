@@ -15,6 +15,17 @@ var ErrBusy = errors.New("device state busy, stop the running daemon first")
 // euid is the account this process acts as. A test stands in another.
 var euid = os.Geteuid
 
+// As makes every check here take uid for the account this process runs as,
+// until the function it returns is called. It is for a test, of this package
+// or of a command that asks these checks: a directory that is another
+// account's cannot be made without being root, and a test that is another
+// account to the directory it made sees the same thing. No command calls it.
+func As(uid int) (back func()) {
+	was := euid
+	euid = func() int { return uid }
+	return func() { euid = was }
+}
+
 // OtherOwnerError reports a state directory that belongs to another account
 // than the one this process runs as. Nothing in it is this process's to write.
 type OtherOwnerError struct {
@@ -74,13 +85,73 @@ func openOwned(dir string) (*os.File, error) {
 	return d, nil
 }
 
+// ErrOpenDir reports a state directory that its group, or everybody, may
+// write in.
+var ErrOpenDir = errors.New("state directory must be owned by the running account and writable only by it")
+
+// OpenFit opens a state directory that Exclusive would take, and takes
+// nothing: no lock, and nothing made or written. It applies every check
+// Exclusive makes of a directory. The path is absolute and not the root; the
+// directory is not named by a symbolic link (ErrLinkedDir), is this account's
+// (OtherOwnerError), and is writable by nobody else (ErrOpenDir). One that is
+// not there is os.ErrNotExist.
+//
+// What it returns is the directory that was checked, open. A caller that
+// goes on to write, after anything that takes time, writes by way of it and
+// not by the name, which may lead somewhere else by then (SameDir).
+func OpenFit(dir string) (*os.File, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
+		return nil, errors.New("use an absolute, dedicated state directory")
+	}
+	d, err := openOwned(dir)
+	if err != nil {
+		return nil, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if stat.Mode&0o022 != 0 {
+		d.Close()
+		return nil, ErrOpenDir
+	}
+	return d, nil
+}
+
+// Fit is the error Exclusive would refuse a state directory with, lock
+// aside, found without writing anything. A command that must undo something
+// else before it takes the directory asks first. A directory that is not
+// there is nil: Exclusive makes it.
+func Fit(dir string) error {
+	d, err := OpenFit(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return d.Close()
+}
+
+// SameDir reports whether dir still names the directory that was opened as
+// d: a directory, by no link in its last place, with d's device and inode.
+func SameDir(d *os.File, dir string) bool {
+	var opened, named unix.Stat_t
+	if unix.Fstat(int(d.Fd()), &opened) != nil || unix.Lstat(dir, &named) != nil {
+		return false
+	}
+	return named.Mode&unix.S_IFMT == unix.S_IFDIR && named.Dev == opened.Dev && named.Ino == opened.Ino
+}
+
 // Exclusive runs fn holding the state directory, and refuses with ErrBusy when
 // something else holds it.
 //
 // Ownership covers staging, the whole of a session and leaving. The lock is on
 // the directory itself, so unlinking a file in it never lets a second writer
 // slip in. The directory must be this account's and writable by nobody else,
-// which is also what makes a file found in it this account's word.
+// which is also what makes a file found in it this account's word. What it
+// refuses a directory for, OpenFit refuses it for.
 func Exclusive(dir string, fn func(*Store) error) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
 		return errors.New("use an absolute, dedicated state directory")
@@ -88,22 +159,11 @@ func Exclusive(dir string, fn func(*Store) error) error {
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return err
 	}
-	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	d, err := OpenFit(dir)
 	if err != nil {
 		return err
 	}
 	defer d.Close()
-
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
-		return err
-	}
-	if int(stat.Uid) != euid() {
-		return &OtherOwnerError{Dir: dir, UID: int(stat.Uid)}
-	}
-	if stat.Mode&0o022 != 0 {
-		return errors.New("state directory must be owned by the running account and writable only by it")
-	}
 	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return ErrBusy
 	}

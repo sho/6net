@@ -604,7 +604,7 @@ directory they were given**, and say so otherwise:
 | There is none | Withdraw the device in the directory. No root is needed for a directory the caller owns |
 | Runs this directory | Stop and remove it, then withdraw the device. Needs root |
 | Runs another directory | Leave it as it is, say so, and withdraw the device in this directory. No root is needed |
-| Its unit cannot be read, or is not one `6net install` wrote | Refuse, name the unit file, and remove nothing: which of the two it is cannot be told |
+| Its unit cannot be read, is not one `6net install` wrote, or has a drop-in that sets `ExecStart` | Refuse, name the file, and remove nothing: which of the two it is cannot be told |
 
 The service's directory is read back from its unit: the `--state-dir` in
 `ExecStart` of `/etc/systemd/system/6net-connector.service` on Linux, and in
@@ -616,6 +616,25 @@ way, one edited by hand or written by something else, is a refusal: the
 command names the file, says what in it could not be read, and removes
 nothing.
 
+On Linux, what systemd runs is the unit and whatever is laid over it, so
+both are looked at:
+
+- The unit must set `ExecStart` on exactly one line, as systemd counts them.
+  A second that is indented, or has a space before its `=`, is one systemd
+  runs, and is a refusal, as is a line that ends in a backslash and so runs
+  on to the next.
+- A drop-in that sets `ExecStart` is a refusal that names the drop-in. Those
+  looked for are `6net-connector.service.d/*.conf`, `6net-.service.d/*.conf`
+  and `service.d/*.conf` under `/etc/systemd/system`, `/run/systemd/system`,
+  `/usr/lib/systemd/system`, `/usr/local/lib/systemd/system`,
+  `/lib/systemd/system`, `/etc/systemd/system.control`,
+  `/run/systemd/system.control` and `/run/systemd/transient`. One that cannot
+  be read is a refusal too. A drop-in that sets anything else, a limit or an
+  environment variable, changes nothing here: the command in the unit takes
+  its directory from no variable.
+
+Remove the drop-in, or the edit, and run the command again.
+
 `6net install` writes a `$` in the state directory as `$$` in `ExecStart`,
 which is how systemd is told that it is not a variable: left as it stood,
 systemd would put a variable's value where the directory has `${NAME}` and
@@ -625,29 +644,64 @@ directory is not known from the unit; remove such a unit by hand (`systemctl
 disable --now 6net-connector`, then delete the file) and run `6net install`
 again.
 
-The two directories are then compared as places, not as spellings. A path
-that reaches the service's directory through a symbolic link earlier in it, a
-`..`, or a doubled or trailing slash is the service's directory, and the
-service is removed with the device: both paths are resolved, and where one
-cannot be resolved the two are compared by device and inode. A directory that
-is not there is known by its name alone. One that is there and cannot be
-looked at, as under a directory the caller may not search, is a refusal with
-nothing removed, since it might be the service's.
+The two directories are then compared as places, not as spellings. Two paths
+that are spelled alike, give or take a slash at the end, are one directory.
+Any others are one directory when the system says so: each is looked up as
+the daemon would look it up, and the two are compared by device and inode.
+So a path that reaches the service's directory through a symbolic link
+earlier in it, or a doubled slash, is the service's directory, and the
+service is removed with the device. A `..` is read as the system reads it and
+is never struck from the path: `/var/lib/x/../6net` is `/var/lib/6net` only
+where `x` is not a link, and where `x` leads to `/data/sub` it is
+`/data/6net`. Two paths spelled differently, one of which is not there, are
+two directories. A directory that is there and cannot be looked at, as under
+a directory the caller may not search, is a refusal with nothing removed,
+since it might be the service's.
 
-A state directory that is itself a symbolic link is refused, by `leave` and
-by `logout` as by everything else that writes in one: whose the link is says
-nothing about whose the directory is. It is refused first, before the service
-is looked at and before the account is asked, with nothing removed. Name the
-directory the link leads to.
+That last refusal has two halves. A second identity cannot leave as its own
+account when the service's directory sits under one that account may not
+search: whether the two are one directory cannot be told. And root, who can
+search it, is refused for another reason: the second identity's directory is
+not root's (below). Run the command as the account that owns the directory,
+on a machine where that account can look at the service's.
+
+A state directory is taken by `leave` and by `logout` only as everything
+else that writes in one takes it: it is not itself a symbolic link (whose the
+link is says nothing about whose the directory is), it belongs to the account
+the command runs as, root included, and nobody else may write in it. Each of
+those is found first, before the service is looked at and before the account
+is asked, with nothing removed: found afterwards, it would leave the service
+removed, or the device gone from the account, and the device still here.
+Name the directory a link leads to, and run the command as the account that
+owns the directory.
 
 `6net logout` decides all of this before it asks the account to remove the
-device. A unit that cannot be read, a state directory that is a symbolic
-link, or a service on this directory with the command not run as root, ends
-it there with nothing removed anywhere.
+device. A unit that cannot be read, a state directory it could not take, or a
+service on this directory with the command not run as root, ends it there
+with nothing removed anywhere. It keeps the directory open from that check
+on, and what it writes down of the account's answer goes into the directory
+it checked, whatever the directory's name has come to lead to while the
+account was answering. A name that leads somewhere else by then stops the
+command: it says what the account did, and removes nothing on the machine.
 
-`6net install` refuses, on Linux, a state directory or a binary path with a
-line break in it (a newline or a carriage return): systemd reads a unit a
-line at a time and would not load one. Nothing is written.
+`6net leave` removes the service before it withdraws the device, because the
+service's daemon holds the directory until it is stopped. When the withdrawal
+then fails, as when the control plane cannot be reached, it says what is so:
+the service was removed, the identity was kept and the machine is still on
+6net, and `leave` run again finishes. (`sudo 6net install` starts the service
+again instead.)
+
+`6net install` refuses a path that the supervisor's unit cannot hold, or
+that the supervisor will not start a program from, before anything is
+written:
+
+| | Refused in the state directory and the log directory | Refused in the binary's path as well |
+|---|---|---|
+| Linux (systemd) | A line break: a newline or a carriage return. systemd reads a unit a line at a time | A double quote, a single quote, a backslash, a `$`, and any control character, a tab among them. systemd 252 (RHEL 9, Debian 12) does not start a program whose path it had to unquote, and starts one with a `$` in its path under another name |
+| macOS (launchd) | Any control character, a line break and a tab among them, and a path that is not UTF-8. A property list is XML, which cannot write them, and the daemon would be started on a directory of another name | Nothing more |
+
+The refusal names the character. A space is fine everywhere, and so is
+anything else in a directory's name on Linux.
 
 The account removes the device and ends the login in one answer, so a logout
 that is stopped after that answer cannot ask again. It writes down that the
