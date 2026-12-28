@@ -620,12 +620,14 @@ func TestRunWaitsOnARealJoinTheHeadGivesNoAddressUntilItGivesOne(t *testing.T) {
 	// Looking costs the head nothing: it reads what the engine already holds.
 	// The engine may send the head a word of its own in that time, so what is
 	// refused is a request for each look.
+	// Ten looks, however long a loaded machine takes over them.
 	looked, asked := looks.Load(), head.Asked()
-	time.Sleep(1500 * time.Millisecond)
-	looked, asked = looks.Load()-looked, head.Asked()-asked
-	if looked < 2 {
-		t.Fatalf("the daemon looked %d times in a second and a half", looked)
+	for began := time.Now(); looks.Load()-looked < 10; time.Sleep(50 * time.Millisecond) {
+		if time.Since(began) > 30*time.Second {
+			t.Fatalf("the daemon looked %d times in %s", looks.Load()-looked, time.Since(began))
+		}
 	}
+	looked, asked = looks.Load()-looked, head.Asked()-asked
 	if asked >= looked {
 		t.Fatalf("the head was asked %d times while the daemon looked %d times: a look should ask it nothing", asked, looked)
 	}

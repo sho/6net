@@ -61,8 +61,8 @@ func (e *AttachError) Error() string {
 	}
 	switch e.Reason {
 	case "retry":
-		return fmt.Sprintf("6net was busy and did not take the enrolment, each of the %d times this machine asked. "+
-			"Nothing was added and the enrolment was not used; run the same command again", attachTries)
+		return "6net was busy each time this machine asked, and did not take the enrolment. " +
+			"Nothing was added and the enrolment was not used; run the same command again"
 	case "refused":
 		return "this enrolment cannot be used here: it may already have been used, have expired, or be for something else. Nothing was added"
 	case "compromised":
@@ -273,12 +273,28 @@ func Unexpired(e state.Enrollment, now time.Time) error {
 //
 // One attempt, unless the control plane answers that it is busy (503 `retry`):
 // it wrote nothing then and the enrolment is unspent, so the attach is sent
-// again after the time its Retry-After names, attachTries times in all, and
-// the last such answer is returned as one to try again on (exitcodes.Temporary).
-// Any other answer is returned from the first attempt. Asking again with the same enrolment answers the
-// same, so a lost response can be retried by whoever still holds the
-// material.
+// again after the time its Retry-After names, up to attachTries times in all,
+// and the last such answer is returned as one to try again on
+// (exitcodes.Temporary). Any other answer is returned from the ask it came
+// to. Asking again with the same enrolment answers the same, so a lost
+// response can be retried by whoever still holds the material.
+//
+// The whole of it, every ask and every wait between them, is inside
+// attachWhole, which is the time one ask always had: a command that waits
+// for a daemon to do this (attach.DefaultWait) is answered inside its wait
+// whatever the control plane says. An ask is not sent with less than
+// attachAskLeast of that left, since one cut short by the clock settles
+// nothing; the attach ends there on the busy answer it has, which settles
+// that nothing was spent.
 func Attach(ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment) (Attached, error) {
+	return attachWithin(ctx, client, base, identity, e, attachWhole, attachAskLeast)
+}
+
+// attachWithin is Attach in a time of the caller's choosing.
+func attachWithin(
+	ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment,
+	whole, least time.Duration,
+) (Attached, error) {
 	if e.EnrollmentID == "" || e.Nonce == "" {
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, errors.New("incomplete enrolment"))
 	}
@@ -286,13 +302,14 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 		return Attached{}, exitcodes.Wrap(exitcodes.Usage, state.ErrNotEnrolled)
 	}
 
+	ends := time.Now().Add(whole)
 	for try := 1; ; try++ {
-		attached, pause, err := attachOnce(ctx, client, base, identity, e)
+		attached, pause, err := attachOnce(ctx, client, base, identity, e, time.Until(ends))
 		var busy *AttachError
 		if !errors.As(err, &busy) || !busy.Busy() {
 			return attached, err
 		}
-		if try == attachTries {
+		if try == attachTries || time.Until(ends) < pause+least {
 			// Nothing is wrong with the enrolment or the command: the same
 			// one works when the control plane is not busy.
 			return Attached{}, exitcodes.Wrap(exitcodes.Temporary, err)
@@ -307,13 +324,24 @@ func Attach(ctx context.Context, client overlayhttp.Client, base string, identit
 	}
 }
 
+// AttachTime is the longest one Attach takes, whatever it is answered: what
+// a caller that waits for somebody else's Attach has to outwait.
+const AttachTime = exchangeTimeout
+
 const (
-	// attachTries is how many times one Attach presents an enrolment to a
+	// attachTries is the most times one Attach presents an enrolment to a
 	// control plane that answers each time that it is busy: once, and three
-	// times more. The control plane waits five seconds before it says so, so
-	// the whole of it is under half a minute, inside the minute a command
-	// waits for the daemon (attach.DefaultWait).
+	// times more.
 	attachTries = 4
+	// attachWhole is the longest one Attach takes, every ask and every wait
+	// between them: what one ask is given. The control plane waits five
+	// seconds before it says it is busy, so where it also asks to be left
+	// alone for five the time runs out after three asks and not four.
+	attachWhole = AttachTime
+	// attachAskLeast is the least of attachWhole that must be left for
+	// another ask to be sent: twice the five seconds a busy control plane
+	// takes to say so.
+	attachAskLeast = 10 * time.Second
 	// attachPause is how long Attach waits before it asks again where the
 	// answer's Retry-After is missing or unreadable, and attachPauseMost the
 	// longest it waits whatever the answer says.
@@ -334,8 +362,8 @@ func retryAfter(response *http.Response) time.Duration {
 
 // attachOnce presents the enrolment once. pause is how long a busy answer
 // asked to be left alone, and zero with any other.
-func attachOnce(ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment) (_ Attached, pause time.Duration, _ error) {
-	ctx, cancel := context.WithTimeout(ctx, exchangeTimeout)
+func attachOnce(ctx context.Context, client overlayhttp.Client, base string, identity state.Node, e state.Enrollment, within time.Duration) (_ Attached, pause time.Duration, _ error) {
+	ctx, cancel := context.WithTimeout(ctx, min(within, exchangeTimeout))
 	defer cancel()
 
 	body, err := json.Marshal(map[string]string{"enrollment_id": e.EnrollmentID, "nonce": e.Nonce})

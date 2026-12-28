@@ -198,6 +198,18 @@ func (h *Head) Address(t *testing.T) {
 	}
 }
 
+// TakeAddress is NoAddress for a node that is up already: the head sends it,
+// on the poll it is holding, a netmap with no address, as the real head does
+// when a node loses its last place.
+func (h *Head) TakeAddress(t *testing.T) {
+	t.Helper()
+	h.noAddress.Store(true)
+	if len(h.control.AllNodes()) == 0 {
+		t.Fatal("the head has no node to take an address from")
+	}
+	h.queueNoAddress()
+}
+
 // queueNoAddress has testcontrol make the netmap it would send and sends it
 // without the addresses. Once it has been given a netmap to send, testcontrol
 // sends that node no other of its own, so none with an address follows.

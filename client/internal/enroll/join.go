@@ -39,6 +39,10 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 	return JoinOrWait(ctx, env, logf, nil)
 }
 
+// up is tsnode.Up. A test puts an engine of its own here: one that comes up
+// with no address without failing is interface mode's, which needs root.
+var up = tsnode.Up
+
 // JoinOrWait is Join for a node that waits where the head gives it no overlay
 // address, which is a device with no place in any organization, instead of
 // failing with tsnode.ErrNoAddress. Only the daemon does: a command that joins
@@ -50,7 +54,7 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 func JoinOrWait(
 	ctx context.Context, env Env, logf func(string, ...any), noAddress func(context.Context) bool,
 ) (*tsnode.Node, []netip.Addr, error) {
-	node, err := tsnode.Up(ctx, tsnode.Options{
+	node, err := up(ctx, tsnode.Options{
 		Product: env.Product, ControlURL: env.HeadURL,
 		AuthKey:   env.PreauthKey,
 		Hostname:  env.Hostname,

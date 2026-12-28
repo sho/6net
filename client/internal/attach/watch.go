@@ -93,9 +93,52 @@ func (w Watcher) Run(ctx context.Context) {
 	}
 }
 
+// RunWithNoPlace is Run for a daemon whose device has no place in any
+// organization, until ctx ends. Such a daemon has no address, so it has no hop
+// to the gateway and nothing to present an enrolment from, and the control
+// plane gives a device with no place to nobody. It takes each handoff as it
+// finds it and answers at once that it presented nothing, so that the command
+// that left it is told why and does not wait out its time. HTTP and BaseURL
+// are not used.
+func (w Watcher) RunWithNoPlace(ctx context.Context) {
+	if w.Store == nil {
+		return
+	}
+	if err := w.Store.DiscardStaleAttach(); err != nil {
+		w.logf("attach: %v", err)
+	}
+	w.discard(reasonNoPlace)
+
+	ticks := w.Ticks
+	if ticks == nil {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
+	swept := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			w.discard(reasonNoPlace)
+			if time.Since(swept) >= sweepEvery {
+				swept = time.Now()
+				if err := w.Store.DiscardStaleAttach(); err != nil {
+					w.logf("attach: %v", err)
+				}
+			}
+		}
+	}
+}
+
 // discardWaiting takes the handoff a starting daemon finds and presents
 // nothing. A command that is still waiting is told so.
-func (w Watcher) discardWaiting() {
+func (w Watcher) discardWaiting() { w.discard(reasonDaemonStarted) }
+
+// discard takes the waiting handoff, if there is one, presents nothing, and
+// writes down why.
+func (w Watcher) discard(reason string) {
 	request, found, err := w.Store.TakeAttach()
 	if err != nil {
 		w.logf("attach: %v", err)
@@ -109,7 +152,7 @@ func (w Watcher) discardWaiting() {
 		ID:           enroll.Plain(request.ID, nonce),
 		EnrollmentID: enroll.Plain(request.Enrollment.EnrollmentID, nonce),
 		Result:       state.AttachDiscarded,
-		Reason:       reasonDaemonStarted,
+		Reason:       reason,
 		At:           w.now().UTC().Format(time.RFC3339),
 	}
 	if err := w.Store.SaveAttachOutcome(outcome); err != nil {

@@ -35,6 +35,7 @@ import (
 
 	"github.com/sho/6net/client/internal/product"
 
+	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/forward"
@@ -118,7 +119,8 @@ type Attendance struct {
 type Deps struct {
 	// Join brings this node up on the overlay. enroll.JoinOrWait, outside the
 	// tests: noAddress is asked each time the head gives the node no address,
-	// and the join goes on waiting for one while it answers true.
+	// and the join goes on waiting for one while it answers true. It is nil on
+	// a first start, which does not wait.
 	Join func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error)
 
 	// Exchange trades the enrollment's nonce for this node's identity and
@@ -172,8 +174,18 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	env.Product = opts.Product
 	env.Interface = opts.Interface
 
-	waiting := &placeless{store: store, opts: opts, logf: logf, every: deps.NoPlaceLook}
-	session, err := deps.Join(ctx, env, waiting.look)
+	waiting := &placeless{run: ctx, store: store, opts: opts, logf: logf, every: deps.NoPlaceLook}
+	// Only a device that has its identity waits. A first start has an
+	// enrollment to spend, whose key lasts ten minutes and whose nonce an
+	// hour, and nothing written down that `status` could show a wait by: given
+	// no address it ends, as it always has, and is started again while the
+	// enrollment lasts.
+	noAddress := waiting.look
+	if spend {
+		noAddress = nil
+	}
+	session, err := deps.Join(ctx, env, noAddress)
+	waiting.stop()
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, logf)
@@ -255,6 +267,9 @@ const noPlaceMark = 30 * time.Second
 // in the log and in status.json, and looks again until it is given a place,
 // it is stopped, or the head removes it.
 type placeless struct {
+	// run is the daemon's own context: what the wait starts beside itself
+	// runs on it, and not on a look's, which is one part of the join's.
+	run   context.Context
 	store *state.Store
 	opts  Options
 	logf  func(string, ...any)
@@ -264,6 +279,48 @@ type placeless struct {
 
 	said   bool
 	marked time.Time
+	// lapsed is the organizations the log has said this device's sign-in has
+	// lapsed in.
+	lapsed string
+
+	// stopHandoffs ends the taking of handoffs that the first look started,
+	// and waits for it. Nil until then.
+	stopHandoffs func()
+}
+
+// stop ends what a wait started beside itself. The mark is not its to take
+// back: Run does that once the device has a place.
+func (p *placeless) stop() {
+	if p.stopHandoffs != nil {
+		p.stopHandoffs()
+		p.stopHandoffs = nil
+	}
+}
+
+// refuseHandoffs answers, for as long as the daemon waits, every enrolment a
+// command leaves for it (internal/attach). The daemon holds the state
+// directory and says it takes handoffs from the moment it has it, so a
+// command leaves one; a daemon with no address has no hop to the gateway to
+// present it by, and would otherwise leave the command to wait a minute for
+// nothing. Each is taken and answered at once that the device has no place,
+// which spends nothing.
+func (p *placeless) refuseHandoffs() {
+	run := p.run
+	if run == nil {
+		run = context.Background()
+	}
+	ctx, cancel := context.WithCancel(run)
+	done := make(chan struct{})
+	// It looks once a second, as the attending daemon's does.
+	watcher := attach.Watcher{Store: p.store, Log: p.logf}
+	go func() {
+		defer close(done)
+		watcher.RunWithNoPlace(ctx)
+	}()
+	p.stopHandoffs = func() {
+		cancel()
+		<-done
+	}
 }
 
 // look is tsnode.Options.NoAddress: called each time the engine is found with
@@ -276,12 +333,21 @@ func (p *placeless) look(ctx context.Context) bool {
 	}
 	if !p.said {
 		p.said = true
+		p.lapsed = strings.Join(signInLapsed(p.store, now()), ", ")
 		p.logf("%s", noPlace(p.store, p.opts, now()))
+		p.refuseHandoffs()
 	}
 	if at := now(); p.marked.IsZero() || at.Sub(p.marked) >= noPlaceMark {
 		p.marked = at
 		if err := p.store.MarkNoPlace(at, version.Connector); err != nil {
 			p.logf("could not write down that this device has no place: %v", err)
+		}
+		// A sign-in whose time passes while the daemon waits is said when it
+		// does: by this machine's clock it had not lapsed when the wait began,
+		// and the mark that was just written lists it now.
+		if lapsed := strings.Join(signInLapsed(p.store, at), ", "); lapsed != "" && lapsed != p.lapsed {
+			p.lapsed = lapsed
+			p.logf("this device's sign-in to %s has expired: run `%s login` on it to sign in again", lapsed, p.opts.Product.Resolve().Name)
 		}
 	}
 

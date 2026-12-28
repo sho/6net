@@ -706,6 +706,28 @@ func TestAwaitHealthyWantsTheSameDaemonToStayUp(t *testing.T) {
 	if err := run(t, func(d *daemon, _ int) { write(d.store, "0.4.0") }); err != nil {
 		t.Errorf("a daemon that stays up: %v", err)
 	}
+	// A daemon whose device has no place in any organization runs the new
+	// binary and stays up, and writes that it waits as often as one with a
+	// place writes its status. The update is not what took the place away,
+	// and is not rolled back for it.
+	waits := func(d *daemon, _ int) {
+		if err := d.store.SaveStatus(state.Status{WrittenAt: time.Now(), Revision: 1, Connector: "0.4.0", State: state.StateNoPlace}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := run(t, waits); err != nil {
+		t.Errorf("a daemon that waits for a place: %v", err)
+	}
+	// A device that was revoked has no daemon that goes on: the mark is the
+	// last thing one wrote before it ended.
+	revoked := func(d *daemon, _ int) {
+		if err := d.store.SaveStatus(state.Status{WrittenAt: time.Now(), Revision: 1, Connector: "0.4.0", State: state.StateRevoked}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := run(t, revoked); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Errorf("a device that was revoked: %v, want an error that says so", err)
+	}
 	for name, tc := range map[string]struct {
 		each func(d *daemon, beat int)
 		want string

@@ -70,3 +70,45 @@ func TestUpDoesNotWaitForAnAddressWhenTheHeadHasRemovedTheNode(t *testing.T) {
 		t.Fatalf("the wait was asked %d times of a node the head had removed, want never", got)
 	}
 }
+
+// A node the head removes while the wait is inside one of its looks is
+// revoked. The daemon's look lasts five seconds, so that is where a removal
+// lands: the removal ends the look, and what Up answers is that the node was
+// removed, not that it had no address, which a supervisor would start again
+// from.
+func TestUpIsRevokedWhenTheHeadRemovesTheNodeInsideALook(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, dir)
+	head.NoAddress()
+
+	var asked atomic.Int64
+	var ended atomic.Bool
+	node, err := tsnode.Up(ctx, tsnode.Options{
+		ControlURL: head.URL, Hostname: "device", Dir: dir,
+		NoAddress: func(look context.Context) bool {
+			if asked.Add(1) == 1 {
+				head.Answer(tsnodetest.NodeNotFound)
+			}
+			// A look longer than the test: nothing ends it but the removal.
+			select {
+			case <-look.Done():
+				ended.Store(true)
+				return false
+			case <-time.After(2 * time.Minute):
+				return true
+			}
+		},
+	})
+	if err == nil {
+		node.Close()
+	}
+	if !errors.Is(err, tsnode.ErrNodeRevoked) || errors.Is(err, tsnode.ErrNoAddress) {
+		t.Fatalf("Up = %v, want ErrNodeRevoked and not ErrNoAddress", err)
+	}
+	if got := asked.Load(); got != 1 || !ended.Load() {
+		t.Fatalf("the wait was asked %d times and its look ended by the removal: %t; want one look, ended by it", got, ended.Load())
+	}
+}

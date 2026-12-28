@@ -186,10 +186,16 @@ func TestAttachAsksAgainWhenTheControlPlaneIsBusy(t *testing.T) {
 		if code, _ := exitcodes.Of(err); code != exitcodes.Temporary {
 			t.Fatalf("exit = %d, want the one to try again on (%d)", code, exitcodes.Temporary)
 		}
-		for _, want := range []string{"busy", strconv.Itoa(attachTries) + " times", "the enrolment was not used", "run the same command again"} {
+		for _, want := range []string{"busy each time this machine asked", "the enrolment was not used", "run the same command again"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("said %q, want it to say %q", err, want)
 			}
+		}
+		// How many times it asked is not the answer's to say: the same words
+		// are a daemon's, written to a file, and a command's that was stopped
+		// after one.
+		if strings.Contains(err.Error(), strconv.Itoa(attachTries)) {
+			t.Fatalf("said %q, which counts the asks", err)
 		}
 	})
 

@@ -50,8 +50,10 @@ const (
 	StateLive        StatusState = status.Live
 	StateUnreadable  StatusState = status.Unreadable
 
-	// StateNoPlace is the state of a device whose daemon is running and has
-	// no place in any organization. The daemon waits for one.
+	// StateNoPlace is the state of a device that has its identity, whose
+	// daemon is running and has no place in any organization. The daemon
+	// waits for one. A first start, which has no identity yet, does not wait,
+	// and its state stays StateEnrolled.
 	StateNoPlace StatusState = status.NoPlace
 
 	// StateRevoked is the state of a device whose daemon learned that it was
