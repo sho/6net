@@ -303,7 +303,8 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 		// Given up, and not failed: only an ask that ended because Abandon
 		// ended it. One that failed by itself is a failure whatever was said
 		// about its connection afterwards.
-		if errors.Is(err, context.Canceled) && context.Cause(ctx) == ErrAbandoned {
+		if context.Cause(ctx) == ErrAbandoned &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, ErrAbandoned)) {
 			return nil, ErrAbandoned
 		}
 

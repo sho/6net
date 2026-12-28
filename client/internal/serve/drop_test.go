@@ -181,6 +181,12 @@ func TestAReportOutOfTimeEndsNoPollAndClosesTheKeptConnections(t *testing.T) {
 	if got := d.dials.Load(); got != 3 {
 		t.Fatalf("%d connections made, want a third: the one kept beside the failure was to be closed", got)
 	}
+
+	// Nor does the answer that follows, on a new connection: the connections
+	// that went were closed by this side, and that is not the gateway going.
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("an answer after a report out of time said the gateway dropped its connections: %v", told)
+	}
 }
 
 func TestAGatewayThatWasAwayAndIsBackDroppedTheConnectionsFromBefore(t *testing.T) {
@@ -218,6 +224,190 @@ func TestAGatewayThatWasAwayAndIsBackDroppedTheConnectionsFromBefore(t *testing.
 	}
 	if told := d.dropped(); len(told) != 1 {
 		t.Fatalf("told %d times, want once", len(told))
+	}
+}
+
+// until waits for something the node does on its own time.
+func until(t *testing.T, ok func() bool, otherwise string) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal(otherwise)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// closing is a connection that says when this side closed it.
+type closing struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *closing) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// A gateway that is stopped closes the connections it has idle and says
+// nothing on the one a poll is waiting on. No report fails: the next one finds
+// the connection it would have used gone, makes a new one and is answered.
+func TestAGatewayThatClosedAKeptConnectionAndAnswersOnANewOneDroppedTheRest(t *testing.T) {
+	target, server := testGateway(t, "fd06:6e7:0:1::1", 443, func(http.ResponseWriter, *http.Request) {})
+
+	d := &droppable{}
+	first := &closing{closed: make(chan struct{})}
+	d.g = &liveGateway{
+		dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			if err != nil || d.dials.Add(1) != 1 {
+				return conn, err
+			}
+			first.Conn = conn
+			return first, nil
+		},
+		dropped: func(before time.Time) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			d.told = append(d.told, before)
+		},
+	}
+	ep, err := d.g.prepare(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.g.publish(ep)
+	t.Cleanup(ep.client.CloseIdleConnections)
+
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool {
+		d.g.mu.Lock()
+		defer d.g.mu.Unlock()
+		return len(d.g.kept) == 1
+	}, "the first report's connection was never kept")
+
+	// The gateway goes. The node drops the connection when it sees it end,
+	// and that is all that happens until it next has something to send.
+	server.CloseClientConnections()
+	select {
+	case <-first.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the node never dropped the connection the gateway closed")
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("a gateway that only went said it dropped its connections: %v", told)
+	}
+
+	before := time.Now()
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now()
+
+	told := d.dropped()
+	if len(told) != 1 || told[0].Before(before) || told[0].After(after) {
+		t.Fatalf("told %v, want once, with the moment the kept connection was found gone (%s to %s)", told, before, after)
+	}
+	if got := d.dials.Load(); got != 2 {
+		t.Fatalf("%d connections made, want two", got)
+	}
+}
+
+// What a new connection says depends on what was kept when it was made.
+func TestOnlyAConnectionThatShouldHaveBeenThereIsMissed(t *testing.T) {
+	start := time.Now()
+	at := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
+
+	for _, c := range []struct {
+		name string
+		do   func(g *liveGateway, ep *endpoint)
+		away bool
+	}{
+		{"nothing was kept", func(g *liveGateway, ep *endpoint) {
+			g.took(ep, false, at(1))
+		}, false},
+		{"one was kept and is gone ten seconds on", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.took(ep, false, at(10))
+		}, true},
+		{"the one kept is in use by another request", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.took(ep, true, at(10))
+			g.took(ep, false, at(10))
+		}, false},
+		{"the one kept is old enough for this side to have closed it", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.took(ep, false, at(61))
+		}, false},
+		{"two were kept, the newer is in use and the older is old", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.putBack(ep, at(85))
+			g.took(ep, true, at(90))
+			g.took(ep, false, at(90))
+		}, false},
+		{"this side closed what was kept, after a failure", func(g *liveGateway, ep *endpoint) {
+			g.putBack(ep, at(0))
+			g.learn(ep, context.DeadlineExceeded, keptConn, context.DeadlineExceeded, at(5))
+			g.took(ep, false, at(6))
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {})
+			c.do(d.g, d.g.current.Load())
+
+			d.g.mu.Lock()
+			defer d.g.mu.Unlock()
+			if got := !d.g.away.IsZero(); got != c.away {
+				t.Fatalf("the gateway seen to be away: %t, want %t", got, c.away)
+			}
+		})
+	}
+}
+
+// A connection found gone, and then one kept from before that still answers:
+// the gateway is the one it was, and no poll is ended when a new connection
+// is next made to it.
+func TestAGatewayThatStillAnswersOnAKeptConnectionDroppedNothing(t *testing.T) {
+	d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {})
+	ep := d.g.current.Load()
+	now := time.Now()
+
+	d.g.putBack(ep, now)
+	d.g.took(ep, false, now)
+	d.g.learn(ep, nil, keptConn, nil, now)
+	d.g.learn(ep, nil, newConn, nil, now)
+
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("told %v, want nothing", told)
+	}
+}
+
+// What is learnt through a gateway this node is not using is not about the
+// one it is.
+func TestAnotherGatewaysConnectionsSayNothing(t *testing.T) {
+	d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {})
+
+	other, _ := testGateway(t, "fd06:6e7:0:2::1", 443, func(http.ResponseWriter, *http.Request) {})
+	probe, err := d.g.prepare(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	d.g.putBack(probe, now)
+	d.g.took(probe, false, now)
+	d.g.learn(probe, nil, noConn, errors.New("refused"), now)
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("told %v, want nothing", told)
 	}
 }
 
