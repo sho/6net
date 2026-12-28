@@ -1788,7 +1788,8 @@ shown() {
 
 # lapses NODE TIME: waits, two minutes at most, for the control plane to say
 # that the asking tenant's claim on the device, given that time, has lapsed.
-# Its job for that runs every minute. $took is then how many seconds it was.
+# A job for the claim's own deadline records that, and one that runs every
+# minute records what such a job missed. $took is then how many seconds it was.
 lapses() {
   local began=$SECONDS deadline=$((SECONDS + 120))
   until [ "$(claim "$1")" = "$2 true" ]; do
