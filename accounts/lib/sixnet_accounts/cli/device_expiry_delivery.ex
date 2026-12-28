@@ -11,10 +11,11 @@ defmodule SixnetAccounts.Cli.DeviceExpiryDelivery do
   logins queue two, and the second finds nothing left.
 
   Its queue, `sign_ins`, runs two at a time. A delivery holds a database
-  connection while the control API answers, so a control API that does not
-  answer takes two connections for this and no more. What a job does not get
-  confirmed is left to the minute's worker
-  (`SixnetAccounts.Cli.DeviceExpiryWorker`).
+  connection while the control API answers, and the minute's worker
+  (`SixnetAccounts.Cli.DeviceExpiryWorker`) makes one delivery at a time
+  beside these. So a control API that does not answer takes three of an
+  instance's connections for this and no more: two jobs and the worker's
+  pass. What a job does not get confirmed is left to that worker.
   """
 
   use Oban.Worker, queue: :sign_ins

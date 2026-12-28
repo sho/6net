@@ -57,7 +57,9 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
       still has none. So a first expiry that arrives late cannot replace a
       renewal made since.
     * `:extend` is a renewal, sent plainly: the control API only moves an
-      expiry later, so a late repeat of an old one changes nothing.
+      expiry later, so a repeat of one changes nothing. A late one changes
+      nothing either unless the time was cut in between: see "One delivery
+      of a device at a time".
 
   The time is sent until the control API answers that the claim holds **that
   time**. Nothing else clears `sign_in_expiry_send`: an answer that the claim
@@ -70,10 +72,12 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
 
   ## A later time there than here
 
-  The time kept here is the one a sign-in goes by. Nothing this service does
-  leaves the control API holding a later one: a renewal never moves a time
-  earlier. So a later time there was put there by something else, and the
-  claim is brought down to ours: the same call with `shorten`, which is the
+  The time kept here is the one a sign-in goes by. A renewal never moves a
+  time earlier, so nothing this service has had confirmed leaves the control
+  API holding a later one. A later time there was put there by something
+  else, or by a call of ours that got no answer and arrived after a cut (see
+  "One delivery of a device at a time"). Whichever it was, the claim is
+  brought down to ours: the same call with `shorten`, which is the
   control API's word for a time that is meant to be earlier. It is logged with
   the device's node id.
 
@@ -104,15 +108,34 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   its second call has written the row, and the login's renewal of the row
   waits for that call, five seconds at the most.
 
+  The account's other logins wait with it. The login that waits holds a
+  connection and its account's row, and each other login of that account
+  picked up meanwhile waits for the row, holding a connection of its own. It
+  takes a delivery that makes a second call, which is one after a cut or of
+  a first expiry, and about nine polls of one account's logins in the same
+  five seconds: then every connection is held, and `/readyz` waits five
+  seconds too. The README has the measurement.
+
   The lock covers the calls that were answered. A call that got no answer in
   its five seconds may still reach the control API after the delivery has
-  ended and the lock is free. A renewal that does so is harmless, since it
-  only moves a claim later. A shorten is not: after a cut, if the worker's
-  shorten gets no answer, the person logs in and that renewal is confirmed,
-  and the shorten then arrives, the claim is at the cut time while the time
-  here is the login's, and nothing is left to send. This is not prevented
-  here. It needs the shorten to name the later time it saw and the control
-  API to apply it only if the claim still holds that time.
+  ended and the lock is free. No kind of call is harmless then:
+
+    * **Earlier there than here.** After a cut, the worker's shorten gets no
+      answer, the person logs in and that renewal is confirmed, and the
+      shorten then arrives. The claim is at the cut time while the time here
+      is the login's, and nothing is left to send.
+    * **Later there than here**, which undoes a cut. A login's renewal gets
+      no answer, an operator cuts and the shorten is confirmed, and the
+      renewal then arrives: the control API takes it, since it is later. Or
+      a cut's shorten gets no answer, a harder cut's is confirmed, and the
+      first arrives: the control API moves a claim later for a call with
+      `shorten` too. The device is refused here and is in its networks
+      there, and nothing waits to be sent, so no pass finds it and no alarm
+      sounds until its next login, or a cut that reaches it.
+
+  Neither is prevented here. It needs every delivery to name the time it saw
+  the claim hold, a renewal as well as a shorten, and the control API to
+  apply it only if the claim still holds that time.
 
   A delivery never raises. One that fails, or holds its connection for longer
   than a transaction may, is logged and answers `:unknown`, and its device
@@ -476,11 +499,13 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   # of that call: under an old key, a call made after the claim changed would
   # be told of the claim as it was, for ever. A call that got no answer keeps
   # its key, so the control API knows it for the same call. A renewal and a
-  # first expiry need no key to be safe to repeat, or to arrive late: a
-  # renewal only moves an expiry later, and a first expiry is taken only where
-  # there is none. A call that shortens is neither. Arriving after a renewal
-  # it would undo it, which is why one delivery of a device is made at a time
-  # (`lock_delivery/1`).
+  # first expiry need no key to be safe to repeat: a renewal only moves an
+  # expiry later, and a first expiry is taken only where there is none. A
+  # first expiry is safe to arrive late too. A renewal is not, after a cut,
+  # and a call that shortens is neither: arriving after a renewal it would
+  # undo it, which is why one delivery of a device is made at a time
+  # (`lock_delivery/1`). That covers the calls that were answered, and the
+  # moduledoc says what it leaves.
   #
   # `as` is the kind of call: the row's own, or `:shorten` for a claim that
   # was found to hold a later time than ours.

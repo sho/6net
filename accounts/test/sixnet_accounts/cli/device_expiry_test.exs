@@ -547,8 +547,8 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
     end
   end
 
-  # Nothing this service does leaves the control API holding a later time than
-  # the one kept here. Something else moved the claim: it is brought down.
+  # The control API holds a later time than the one kept here, and a delivery
+  # has found it. Whatever moved the claim, it is brought down.
   describe "a later time in the control API than here" do
     # The control API as it treats a claim that has an expiry: a later time
     # moves it, an earlier one only with `shorten`, and `refusing` says what
@@ -882,6 +882,51 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert [{^node, %{body: plain}}, {^node, %{body: %{"shorten" => true}}}] = expiry_calls()
       refute Map.has_key?(plain, "shorten")
       assert %Device{sign_in_expires_at: ^at, sign_in_expiry_send: nil} = row(laptop)
+    end
+
+    # A renewal that got no answer can reach the control API after a cut's
+    # shorten was confirmed, and moves the claim later again (the README's
+    # limits). This is the device as that leaves it: the cut's time here, with
+    # nothing to send, and the login's time there.
+    test "does not find a claim that was moved later since, which a cut to fewer days brings down and the same cut does not",
+         %{ada: ada} do
+      at = in_days(30)
+      laptop = device!(ada, sign_in_expires_at: at)
+      there = in_days(180)
+      control = holding(there)
+
+      # Nothing waits, so the pass sends nothing and sounds nothing.
+      {result, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert %{sent: 0, failed: 0, waiting: 0, lapsed: 0} = result
+      refute log =~ "ALARM"
+      assert expiry_calls() == []
+
+      # The same cut again reaches no device, since none runs later than it
+      # here: nothing is sent, and the claim is where it was.
+      assert DeviceExpiry.cut(30) == 0
+      assert DeviceExpiry.cut(30, ada.id) == 0
+      assert %{sent: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
+      assert held(control) == there
+
+      # A cut to fewer days writes the device again, and its delivery finds
+      # the later time there and has it shortened.
+      assert DeviceExpiry.cut(29) == 1
+      {result, log} = with_log(fn -> DeviceExpiry.deliver_waiting() end)
+      assert %{sent: 1, failed: 0, waiting: 0} = result
+      assert log =~ "holds a later sign-in expiry for device #{laptop.node_id}"
+      assert %Device{sign_in_expires_at: now_here, sign_in_expiry_send: nil} = row(laptop)
+      assert_in_delta from_now(now_here), 29 * @day, 60
+      assert held(control) == now_here
+
+      # After a cut to no days there are no fewer: the time here has passed,
+      # so no cut reaches the device.
+      bob = account!()
+      lapsed = device!(bob, sign_in_expires_at: in_days(-1))
+      control = holding(there)
+      assert DeviceExpiry.cut(0, bob.id) == 0
+      assert %{sent: 0, waiting: 0} = DeviceExpiry.deliver_waiting()
+      assert held(control) == there
+      assert DeviceExpiry.expired?(lapsed.node_id)
     end
 
     test "to no days at all refuses each device's token at once", %{ada: ada} do
