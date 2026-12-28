@@ -215,13 +215,19 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		c.Log = log.New(out, "", 0).Printf
 		departure := c.Depart()
 		defer departure.Close()
+		if deps.Departing != nil {
+			deps.Departing()
+		}
 		if err := confirmLeave(departure.Store(), yes, in, stderr, deps); err != nil {
 			return err
 		}
 		// The installed service goes only when it runs this state directory.
 		// One that runs another identity's is not this device's, and leaving
 		// from a directory of one's own then needs no root.
-		uninstalled, err := sixnet.Release(ctx, p.StateDir, installed{deps: deps, svc: svc}, stderr)
+		// It is asked about the directory that is open, and not about what
+		// that directory's name has come to lead to while a person was
+		// being asked (sixnet.Service.Of).
+		uninstalled, err := sixnet.Release(ctx, departure, installed{deps: deps, svc: svc.Of(departure)}, stderr)
 		if err != nil {
 			return err
 		}

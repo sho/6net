@@ -265,13 +265,14 @@ func TestUninstallWithNoUnitStopsNothingAndSaysSo(t *testing.T) {
 		enabled(t, o, "/etc/systemd/system/6net-connector.service")
 		var out strings.Builder
 		o.Out = &out
-		// As systemd 252 answers a disable for a unit with no file.
-		runner := &fakeRunner{fail: map[string]error{"systemctl": errors.New("Failed to disable unit: Unit file 6net-connector.service does not exist.")}}
+		runner := &fakeRunner{}
 		if err := Uninstall(context.Background(), o, runner); err != nil {
 			t.Fatalf("Uninstall = %v", err)
 		}
-		// Disabled, and not stopped: there is no --now.
-		runner.wants(t, "systemctl disable 6net-connector", "systemctl daemon-reload")
+		// systemd is not asked to disable a unit that has no file: what
+		// that removes is not the same from one systemd to the next. The
+		// link is this program's to remove, and it is told to read again.
+		runner.wants(t, "systemctl daemon-reload")
 		if _, err := os.Lstat(link(o)); !os.IsNotExist(err) {
 			t.Errorf("the link is still there: %v", err)
 		}
@@ -284,12 +285,14 @@ func TestUninstallWithNoUnitStopsNothingAndSaysSo(t *testing.T) {
 		o := options(t, "linux")
 		o.Show = stopped("MainPID=0\nActiveState=inactive\n")
 		enabled(t, o, "/usr/lib/systemd/system/6net-connector.service")
-		runner := &fakeRunner{fail: map[string]error{"systemctl": errors.New("does not exist")}}
+		runner := &fakeRunner{}
 		if err := Uninstall(context.Background(), o, runner); err != nil {
 			t.Fatalf("Uninstall = %v", err)
 		}
 		// Somebody else's unit, enabled by somebody else: not this
-		// program's to take away.
+		// program's to take away, and systemd is not asked to either,
+		// since 239 and 257 would take it wherever it leads.
+		runner.wants(t, "systemctl daemon-reload")
 		if _, err := os.Lstat(link(o)); err != nil {
 			t.Errorf("the link is gone: %v", err)
 		}

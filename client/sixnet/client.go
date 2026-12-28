@@ -343,6 +343,14 @@ type Departure struct {
 	// was none to open or none that could be taken.
 	store *state.Store
 	held  bool
+	// info is the directory that is held, as the system knows it: what the
+	// machine's service is asked about (Service.Of), whatever the name has
+	// come to lead to.
+	info os.FileInfo
+	// absent is a directory that was not there to open, and unfit is why
+	// one that was there could not be taken.
+	absent bool
+	unfit  error
 	// node is the identity that was there at the first look, and had is
 	// whether one was.
 	node string
@@ -354,8 +362,19 @@ type Departure struct {
 // may take, is not opened: Leave then says of it what it always has.
 func (c Client) Depart() *Departure {
 	d := &Departure{c: c, store: c.store()}
-	if held, err := state.Hold(d.store.Dir); err == nil {
+	held, err := state.Hold(d.store.Dir)
+	switch {
+	case err == nil:
+		if d.info, err = held.Info(); err != nil {
+			held.Close()
+			d.unfit = err
+			break
+		}
 		d.store, d.held = held, true
+	case errors.Is(err, os.ErrNotExist):
+		d.absent = true
+	default:
+		d.unfit = err
 	}
 	if node, err := d.store.LoadNode(); err == nil {
 		d.node, d.had = node.NodeID, true
@@ -369,6 +388,24 @@ func (d *Departure) Store() *state.Store { return d.store }
 
 // Close lets the state directory go.
 func (d *Departure) Close() error { return d.store.Close() }
+
+// Directory is the state directory the departure is of, for whatever is
+// asked about it by something other than a Service (Service.Of): the open
+// directory as the system knows it, by device and inode, or absent for one
+// that was not there to open. With neither, the directory was there and
+// could not be taken, which Release says.
+func (d *Departure) Directory() (held os.FileInfo, absent bool) { return d.info, d.absent }
+
+// errWithdrawnAndKept is a leave that withdrew the device and then deleted
+// nothing: the directory it held was no longer the one its name leads to.
+// What is true of the machine afterwards is not what is true after any
+// other leave that fails, so it is known for what it is (Unfinished).
+type errWithdrawnAndKept struct{ replaced error }
+
+func (e *errWithdrawnAndKept) Error() string {
+	return fmt.Sprintf("%v, as the control service was being asked. The device that was in it has been withdrawn from 6net, and nothing was removed on this machine. Run leave again on the directory that holds the device: that deletes its key", e.replaced)
+}
+func (e *errWithdrawnAndKept) Unwrap() error { return e.replaced }
 
 // Leave withdraws the device and deletes its key, or discards a staged first
 // join, in the directory the departure holds.
@@ -400,15 +437,21 @@ func (d *Departure) leave(ctx context.Context) func(*state.Store) error {
 				return fmt.Errorf("%w. Nothing was withdrawn, and nothing was removed", err)
 			}
 			// And the identity is the one that was there at the first look,
-			// which is the one a person was asked about.
-			if now, err := store.LoadNode(); err == nil && (!d.had || now.NodeID != d.node) {
+			// which is the one a person was asked about. It is read once,
+			// by the withdrawal itself, and what is checked is what is then
+			// sent: read once to check and again to send, a file written
+			// over in between would be one device agreed to and another
+			// withdrawn.
+			if err := enroll.RevokeChecked(ctx, store, func(now string) error {
+				if d.had && now == d.node {
+					return nil
+				}
 				was := "none that could be read"
 				if d.had {
 					was = d.node
 				}
-				return fmt.Errorf("the identity in the state directory, %s, is not the one that was there when this command began: it was %s, and is now %s. Nothing was withdrawn, and nothing was removed. Run leave again", store.Dir, was, now.NodeID)
-			}
-			if err := enroll.RevokeNode(ctx, store); err != nil {
+				return fmt.Errorf("the identity in the state directory, %s, is not the one that was there when this command began: it was %s, and is now %s. Nothing was withdrawn, and nothing was removed. Run leave again", store.Dir, was, now)
+			}); err != nil {
 				return err
 			}
 		}
@@ -416,7 +459,7 @@ func (d *Departure) leave(ctx context.Context) func(*state.Store) error {
 			if staged {
 				return fmt.Errorf("%w. Nothing was removed", err)
 			}
-			return fmt.Errorf("%w, as the control service was being asked. The device that was in it has been withdrawn from 6net, and nothing was removed on this machine. Run leave again on the directory that holds the device: that deletes its key", err)
+			return &errWithdrawnAndKept{replaced: err}
 		}
 		// Keep the staged file if cleanup of the partial node key fails.
 		if err := store.ClearIdentity(); err != nil {

@@ -3,6 +3,7 @@ package sixnet
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,7 +180,7 @@ func TestReleaseUninstallsOnlyTheServiceOfTheDirectoryInHand(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var out strings.Builder
 			service := tc.service
-			uninstalled, err := Release(t.Context(), t.TempDir(), &service, &out)
+			uninstalled, err := releaseOf(t, t.TempDir(), &service, &out)
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("Release = %v, want %v", err, tc.err)
 			}
@@ -222,7 +223,7 @@ func TestReleaseRefusesALinkedDirectoryBeforeTheServiceIsTouched(t *testing.T) {
 		{},
 	} {
 		var out strings.Builder
-		_, err := Release(t.Context(), link, &service, &out)
+		_, err := releaseOf(t, link, &service, &out)
 		if !errors.Is(err, state.ErrLinkedDir) || !strings.Contains(err.Error(), "Nothing was removed") {
 			t.Fatalf("Release of a linked directory, with %+v: %v", service, err)
 		}
@@ -237,14 +238,14 @@ func TestReleaseRefusesALinkedDirectoryBeforeTheServiceIsTouched(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := fakeService{installed: true, supervises: true}
-	if _, err := Release(t.Context(), filepath.Join(parent, "state"), &service, nil); err != nil || service.uninstalled != 1 {
+	if _, err := releaseOf(t, filepath.Join(parent, "state"), &service, nil); err != nil || service.uninstalled != 1 {
 		t.Fatalf("Release by a path with a link earlier in it: %v, uninstalled %d", err, service.uninstalled)
 	}
 
 	// A directory that is not there is not a link, and is the withdrawal's to
 	// speak of.
 	service = fakeService{}
-	if _, err := Release(t.Context(), filepath.Join(t.TempDir(), "absent"), &service, nil); err != nil {
+	if _, err := releaseOf(t, filepath.Join(t.TempDir(), "absent"), &service, nil); err != nil {
 		t.Fatalf("Release of a directory that is not there: %v", err)
 	}
 }
@@ -309,13 +310,13 @@ func TestAStateDirectoryIsItsPathMadePlain(t *testing.T) {
 		}
 		// Leaving by the path as given is leaving the service's directory.
 		service := onDisk{Service: serviceOn(given).loaded(root), goos: goos, root: root}
-		if uninstalled, err := Release(t.Context(), given, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
+		if uninstalled, err := releaseOf(t, given, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
 			t.Errorf("%s: Release by the path as given: %v, uninstalled %t (%d)", goos, err, uninstalled, service.uninstalled)
 		}
 		// Leaving the directory above where the link leads is not.
 		var out strings.Builder
 		service = onDisk{Service: serviceOn(reached).loaded(root), goos: goos, root: root}
-		uninstalled, err := Release(t.Context(), reached, &service, &out)
+		uninstalled, err := releaseOf(t, reached, &service, &out)
 		if err != nil || uninstalled || service.uninstalled != 0 || !strings.Contains(out.String(), "another state directory") {
 			t.Errorf("%s: Release of the directory the link leads above: %v, uninstalled %t (%d), said %q", goos, err, uninstalled, service.uninstalled, out.String())
 		}
@@ -345,7 +346,7 @@ func TestALinkedDirectoryWithASlashAfterItIsStillRefused(t *testing.T) {
 	}
 	for _, dir := range []string{link + "/", link + "//", link + "/."} {
 		service := fakeService{installed: true, supervises: true}
-		uninstalled, err := Release(t.Context(), dir, &service, nil)
+		uninstalled, err := releaseOf(t, dir, &service, nil)
 		if !errors.Is(err, state.ErrLinkedDir) || uninstalled || service.uninstalled != 0 {
 			t.Errorf("Release of %s: %v, uninstalled %t (%d)", dir, err, uninstalled, service.uninstalled)
 		}
@@ -405,7 +406,7 @@ func TestReleaseRefusesADirectoryTheWithdrawalWouldRefuse(t *testing.T) {
 			}
 			back := state.As(tc.as)
 			var out strings.Builder
-			uninstalled, err := Release(t.Context(), dir, &service, &out)
+			uninstalled, err := releaseOf(t, dir, &service, &out)
 			// What the withdrawal would have said, had it come to that.
 			withdrawal := state.Exclusive(dir, func(*state.Store) error { return nil })
 			back()
@@ -565,7 +566,7 @@ func TestReleaseRefusesAnIdentityTheWithdrawalCouldNotSend(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out strings.Builder
-			uninstalled, err := Release(t.Context(), dir, &service, &out)
+			uninstalled, err := releaseOf(t, dir, &service, &out)
 			if err == nil || !strings.Contains(err.Error(), "Nothing was removed") {
 				t.Errorf("%s, with %+v: Release = %v", name, service, err)
 			}
@@ -587,7 +588,7 @@ func TestReleaseRefusesAnIdentityTheWithdrawalCouldNotSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := fakeService{installed: true, supervises: true}
-	if uninstalled, err := Release(t.Context(), dir, &service, nil); err == nil || uninstalled || service.uninstalled != 0 {
+	if uninstalled, err := releaseOf(t, dir, &service, nil); err == nil || uninstalled || service.uninstalled != 0 {
 		t.Errorf("a directory with a key and no node: %v, uninstalled %t (%d)", err, uninstalled, service.uninstalled)
 	}
 
@@ -611,7 +612,7 @@ func TestReleaseRefusesAnIdentityTheWithdrawalCouldNotSend(t *testing.T) {
 	}
 	for name, dir := range map[string]string{"a whole identity": whole, "a staged first join": staged, "an empty directory": t.TempDir()} {
 		service := fakeService{installed: true, supervises: true}
-		if uninstalled, err := Release(t.Context(), dir, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
+		if uninstalled, err := releaseOf(t, dir, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
 			t.Errorf("%s: %v, uninstalled %t (%d)", name, err, uninstalled, service.uninstalled)
 		}
 	}
@@ -637,7 +638,7 @@ func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
 	refused := errors.New("systemctl disable --now 6net-connector: exit status 1")
 
 	service := halfDone{installed: true, fails: &supervise.StopError{Failures: []error{refused}}}
-	uninstalled, err := Release(t.Context(), t.TempDir(), &service, nil)
+	uninstalled, err := releaseOf(t, t.TempDir(), &service, nil)
 	var stop *supervise.StopError
 	if !uninstalled || !errors.As(err, &stop) {
 		t.Fatalf("the supervisor refused to stop the daemon, after the unit was removed: uninstalled %t, %v", uninstalled, err)
@@ -655,7 +656,7 @@ func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
 
 	failed := errors.New("restoring the resolver: permission denied")
 	service = halfDone{installed: true, fails: failed}
-	uninstalled, err = Release(t.Context(), t.TempDir(), &service, nil)
+	uninstalled, err = releaseOf(t, t.TempDir(), &service, nil)
 	if !uninstalled || !errors.Is(err, failed) {
 		t.Fatalf("something failed after the unit was removed: uninstalled %t, %v", uninstalled, err)
 	}
@@ -667,7 +668,7 @@ func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
 
 	// One that failed before it removed anything has removed nothing.
 	kept := fakeService{installed: true, supervises: true, uninstall: errors.New("uninstall requires root")}
-	if uninstalled, err := Release(t.Context(), t.TempDir(), &kept, nil); uninstalled || err == nil || err.Error() != "uninstall requires root" {
+	if uninstalled, err := releaseOf(t, t.TempDir(), &kept, nil); uninstalled || err == nil || err.Error() != "uninstall requires root" {
 		t.Fatalf("an uninstall that was refused: uninstalled %t, %v", uninstalled, err)
 	}
 }
@@ -691,7 +692,7 @@ func TestReleaseOfAServiceTheSupervisorWouldNotStop(t *testing.T) {
 			t.Fatal(err)
 		}
 		service := &refusesToStop{onDisk: onDisk{Service: serviceOn(dir).loaded(root), goos: goos, root: root}}
-		uninstalled, err := Release(t.Context(), dir, service, nil)
+		uninstalled, err := releaseOf(t, dir, service, nil)
 		var stop *supervise.StopError
 		if !uninstalled || !errors.As(err, &stop) || !strings.Contains(err.Error(), "may still be running") {
 			t.Errorf("%s: uninstalled %t, %v", goos, uninstalled, err)
@@ -781,3 +782,18 @@ func TestUninstallStopsNoUnitItDidNotInstall(t *testing.T) {
 		t.Errorf("nothing installed: uninstall = %v, ran %v, said %q", err, runner.ran, out.String())
 	}
 }
+
+// releaseOf is Release for a leave of dir that has just begun: the directory
+// is opened as the command opens it, and a service that reads a unit is
+// asked about what was opened.
+func releaseOf(t *testing.T, dir string, service Supervisor, out io.Writer) (bool, error) {
+	t.Helper()
+	d := (Client{Dir: dir}).Depart()
+	defer d.Close()
+	if on, ok := service.(interface{ of(*Departure) }); ok {
+		on.of(d)
+	}
+	return Release(t.Context(), d, service, out)
+}
+
+func (s *onDisk) of(d *Departure) { s.Service = s.Service.Of(d) }

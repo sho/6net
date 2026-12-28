@@ -786,7 +786,10 @@ func othersHidden() bool {
 // seen is the state directory as the daemon finds it by that name:
 // Options.Seen, or the directory under the root the process has
 // (/proc/<pid>/root), which is the file system as that process sees it, with
-// whatever systemd mounted for it alone.
+// whatever systemd mounted for it alone. The name is followed inside that
+// root, link by link (resolveUnder): a link in it whose target is absolute
+// leads, for the daemon, to that path in the daemon's file system, and not
+// to the one in this command's.
 func (o Options) seen(pid int, dir string) (os.FileInfo, error) {
 	if o.Seen != nil {
 		return o.Seen(pid, dir)
@@ -795,7 +798,25 @@ func (o Options) seen(pid int, dir string) (os.FileInfo, error) {
 	if _, err := os.Stat(root); err != nil {
 		return nil, &unseenError{err}
 	}
-	return os.Stat(root + dir)
+	at, err := resolveUnder(root, dir)
+	if err != nil {
+		return nil, err
+	}
+	return os.Lstat(root + at)
+}
+
+// apart is the first place inside the state directory where the daemon has
+// something else than is found here: Options.Apart, or what /proc says of
+// both (apartFor). With Options.Seen standing in for /proc and no
+// Options.Apart there is nothing to ask, and nothing is apart.
+func (o Options) apart(pid int, dir string) (string, error) {
+	if o.Apart != nil {
+		return o.Apart(pid, dir)
+	}
+	if o.Seen != nil {
+		return "", nil
+	}
+	return apartFor(pid, dir)
 }
 
 // unseenError is a process whose root could not be looked at, as opposed to
@@ -837,16 +858,48 @@ func (o Options) seesAsNamed(pid int, dir, restart string) error {
 	named, namedErr := os.Stat(dir)
 	switch {
 	case seenErr != nil && !errors.Is(seenErr, fs.ErrNotExist):
-		return fmt.Errorf("the service is running (process %d), and the state directory %s cannot be looked at as that process sees it: %w", pid, dir, seenErr)
+		// A name that could not be followed as the daemon follows it: a
+		// loop, a link that could not be read. Where it leads is not known.
+		return fmt.Errorf("the service is running (process %d), and the state directory %s cannot be looked at as that process sees it, so whether it is the directory that name leads to here cannot be told: %w. %s", pid, dir, seenErr, restart)
 	case namedErr != nil && !errors.Is(namedErr, fs.ErrNotExist):
 		return fmt.Errorf("the service is running (process %d), and the state directory %s cannot be looked at: %w", pid, dir, namedErr)
 	case seenErr != nil && namedErr != nil:
 		// There for neither.
 		return nil
 	case seenErr == nil && namedErr == nil && os.SameFile(seen, named):
-		return nil
+		return o.sameInside(pid, dir, restart)
 	}
 	return fmt.Errorf("the unit names the state directory %s, and for the daemon that is running (process %d) that name leads to another directory than it does here: systemd mounted something of the daemon's own there (a setting such as BindPaths or PrivateTmp) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, restart)
+}
+
+// sameInside is nil when the state directory, which is one directory for the
+// daemon and for this command, also holds the same things for both.
+//
+// One directory holds the same files for everybody, except under a name
+// that something is mounted over. systemd can mount over a name in the
+// directory for the daemon alone (BindPaths of a node.json, or of the key
+// directory, from another device's), and a unit that had such a setting,
+// was changed and loaded, and whose service was never restarted, reads as an
+// ordinary unit on the right directory while its daemon runs on another
+// device's identity. So wherever the daemon, or this command, has a mount
+// inside the directory, both must find one and the same thing there (apart).
+// A difference is a refusal for every directory, as a directory that
+// differs is.
+//
+// Who may not read the daemon's mounts is treated as seesAsNamed treats who
+// may not look at its root: for root it is not knowing, and a refusal.
+func (o Options) sameInside(pid int, dir, restart string) error {
+	differs, err := o.apart(pid, dir)
+	if err != nil {
+		if !o.root() && errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
+		return fmt.Errorf("the service is running (process %d), and what is mounted in the state directory %s for that process cannot be read, so whether it holds there what is found here cannot be told: %w. Run this again; %s", pid, dir, err, lowerFirst(restart))
+	}
+	if differs == "" {
+		return nil
+	}
+	return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) has something else at %s in it than is found there here: systemd mounted something of the daemon's own over it (a setting such as BindPaths) which the unit no longer has, because the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", dir, pid, filepath.Join(dir, differs), restart)
 }
 
 func lowerFirst(s string) string {

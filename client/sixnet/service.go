@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/sho/6net/client/internal/enroll"
-	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -35,7 +33,34 @@ type Service struct {
 	// cleanup stands in for Cleanup, which is this machine's resolver and
 	// no test's to restore.
 	cleanup func() error
+
+	// held is the state directory a leave holds open, as the system knows
+	// it, and absent is a leave whose directory was not there (Of). With
+	// neither, the directory is whatever Product's name for it leads to at
+	// the moment of asking.
+	held   os.FileInfo
+	absent bool
 }
+
+// Of is the service asked about the state directory a departure holds, and
+// not about whatever that directory's name leads to when the question is
+// put. A leave looks at a directory, may wait on a person, and only then
+// asks whether the machine's service is that directory's and removes it:
+// with the directory renamed away in between and a link to the service's
+// own put in its place, the name says the service is this device's, and the
+// service of another device is stopped and removed. So Supervises and
+// Uninstall, on what Of returns, compare the service's directory with the
+// one that is open, by device and inode. For a departure whose directory
+// was not there to open, the service is that directory's only when its unit
+// names it letter for letter.
+func (s Service) Of(d *Departure) Service {
+	s.held, s.absent = d.info, d.absent
+	return s
+}
+
+// Held is the open directory the service is asked about, when Of gave it
+// one.
+func (s Service) Held() os.FileInfo { return s.held }
 
 func (s Service) Installed() bool {
 	return supervise.UnitInstalled(runtime.GOOS, "/", s.Product.Resolve().Label)
@@ -43,7 +68,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.
@@ -102,9 +127,10 @@ type Supervisor interface {
 	Uninstall(context.Context) error
 }
 
-// Release takes a state directory out of the installed service's hands, before
-// the device in it is withdrawn. It uninstalls the service when the service
-// runs that directory, and only then, and reports whether it did.
+// Release takes the state directory a departure holds out of the installed
+// service's hands, before the device in it is withdrawn. It uninstalls the
+// service when the service runs that directory, and only then, and reports
+// whether it did.
 //
 // A machine has one installed service and may hold more than one identity:
 // the one the service runs, and others in directories of their own, run in
@@ -114,13 +140,22 @@ type Supervisor interface {
 // cannot be read nothing is done, and the error says so: the caller withdraws
 // nothing.
 //
+// Everything asked here is asked of the directory the departure opened when
+// the command began, and of nothing its name has come to lead to since: a
+// person may have been asked about the device in between, for as long as
+// they took to answer. The identity is read through the open directory, and
+// service is asked about that directory (Service.Of), which is the caller's
+// to see to. A directory that was not there to open has only its name, and
+// one that has appeared since is refused: nobody looked at it.
+//
 // Nor is anything done for a directory the withdrawal would then refuse. The
 // device is withdrawn by taking its state directory (state.Exclusive), which
 // refuses one that is itself a symbolic link, one that is another account's,
-// and one its group or everybody may write in. Each is refused here, by the
-// same check (state.Fit), before the service is looked at: found after the
-// service was gone, it would leave the machine with a device and nothing to
-// run it. A link earlier in the path is none of those, and is followed.
+// and one its group or everybody may write in. Each is refused here, as the
+// departure found it (state.Hold), before the service is looked at: found
+// after the service was gone, it would leave the machine with a device and
+// nothing to run it. A link earlier in the path is none of those, and is
+// followed.
 //
 // The same goes for an identity the withdrawal would refuse before it sent
 // anything: a node.json that is not one, or that names no control origin
@@ -135,15 +170,20 @@ type Supervisor interface {
 // then failed, because the supervisor would not stop the daemon or because
 // something after the unit could not be cleaned up, is an error that says
 // what was done and what was not, with uninstalled true.
-func Release(ctx context.Context, dir string, service Supervisor, out io.Writer) (uninstalled bool, err error) {
-	dir = filepath.Clean(dir)
-	if err := state.Fit(dir); err != nil {
-		return false, fmt.Errorf("%w. Nothing was removed", err)
+func Release(ctx context.Context, d *Departure, service Supervisor, out io.Writer) (uninstalled bool, err error) {
+	switch {
+	case d.held:
+	case d.absent:
+		if _, err := os.Lstat(d.store.Dir); !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("the state directory, %s, was not there when this command began, and something is there now. Nothing was withdrawn, and nothing was removed. Run leave again", d.store.Dir)
+		}
+	default:
+		return false, fmt.Errorf("%w. Nothing was removed", d.unfit)
 	}
 	// What the withdrawal would refuse the identity itself for, before it
 	// sent anything, as Leave decides it: a staged first join has no node to
 	// withdraw.
-	if store := (&state.Store{Dir: dir}); !store.Unexchanged() {
+	if store := d.store; !store.Unexchanged() {
 		if err := enroll.Withdrawable(store); err != nil {
 			return false, err
 		}
@@ -181,6 +221,15 @@ func Release(ctx context.Context, dir string, service Supervisor, out io.Writer)
 // it, is true of one that had no service to remove and not of this one, so
 // it is said over again here as it now stands.
 func Unfinished(err error) error {
+	// A leave that withdrew the device and then deleted nothing is not one
+	// that left the device on 6net: it is said as it stands, service gone
+	// and device withdrawn, with the one thing left to do.
+	var withdrawn *errWithdrawnAndKept
+	if errors.As(err, &withdrawn) {
+		return unfinishedError{cause: err, text: fmt.Sprintf("%v, as the control service was being asked.\n"+
+			"The installed service had been stopped and removed by then, and the device that was in the directory has been withdrawn from 6net: it is on 6net no longer, and no service runs it.\n"+
+			"Its key and its record are still on this machine, in the directory that was held, which that name no longer leads to. Run leave again on the directory that holds them: that deletes them.", withdrawn.replaced)}
+	}
 	why := err.Error()
 	for _, untrue := range []string{" Nothing was removed from this machine.", " Nothing was removed."} {
 		why = strings.ReplaceAll(why, untrue, "")

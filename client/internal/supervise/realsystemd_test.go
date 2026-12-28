@@ -1395,3 +1395,213 @@ func TestRealSystemdIsNotAskedOverABusTheEnvironmentNames(t *testing.T) {
 		t.Fatalf("UnitStateDir = %q, %v", got, err)
 	}
 }
+
+// A mount setting that was taken out of the unit and loaded, with the
+// service left running, is found where the look from outside used to miss
+// it: when the unit names the directory through a link whose target is
+// absolute, which leads for the daemon into its own file system and for
+// anybody else into theirs; and when what is mounted is not the directory
+// but the identity and the key inside it. A directory bound over itself,
+// which changes nothing the daemon finds, is no refusal.
+func TestRealSystemdFollowsTheDaemonsOwnLinksAndMounts(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const (
+		a        = "/srv/sixnet-test-a/6net"
+		b        = "/srv/sixnet-test-b/6net"
+		absolute = "/srv/sixnet-test-absolute"
+		relative = "/srv/sixnet-test-relative"
+	)
+	dropIn := unitPath + ".d/sixnet-test.conf"
+	over := "BindPaths=" + filepath.Dir(b) + ":" + filepath.Dir(a)
+	inside := "BindPaths=" + b + "/node.json:" + a + "/node.json " + b + "/tailscale:" + a + "/tailscale"
+	for name, c := range map[string]struct {
+		// dir is the directory as the unit names it.
+		dir     string
+		setting string
+		// where is the directory the daemon writes in, as this test sees it.
+		where string
+		// refusal is what is said once the setting is gone from the unit
+		// and the daemon runs on, or nothing where that is no refusal.
+		refusal []string
+	}{
+		"a link with an absolute target in the unit's path, and BindPaths over where it leads": {
+			absolute + "/6net", over, b, []string{"that name leads to another directory than it does here"}},
+		"a link with a relative target, and the same": {
+			relative + "/6net", over, b, []string{"that name leads to another directory than it does here"}},
+		"BindPaths over the identity and the key inside the directory": {
+			a, inside, a, []string{"has something else at " + a + "/", "in it than is found there here", "BindPaths"}},
+		"the directory bound over itself": {
+			a, "BindPaths=" + a + ":" + a, a, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fresh(t, a)
+			fresh(t, b)
+			for dir, id := range map[string]string{a: "a", b: "b"} {
+				write(t, filepath.Join(dir, "node.json"), id+"\n")
+				write(t, filepath.Join(dir, "tailscale", "key"), id+"\n")
+			}
+			for link, target := range map[string]string{absolute: filepath.Dir(a), relative: filepath.Base(filepath.Dir(a))} {
+				if _, err := os.Lstat(link); err == nil {
+					t.Fatalf("%s is there already", link)
+				}
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Remove(link) })
+			}
+			t.Cleanup(func() {
+				stopped(t, a, b)
+				os.RemoveAll(filepath.Dir(dropIn))
+				os.Remove(unitPath)
+				reload(t)
+			})
+			o := rendered(t, unitPath, c.dir)
+			write(t, dropIn, "[Service]\n"+c.setting+"\n")
+			reload(t)
+			where, argv := started(t, a, b)
+			if where != c.where {
+				t.Fatalf("the daemon was started on %q with %q, and the setting puts it on %q (%s)", where, argv, c.where, systemdSays(t))
+			}
+			if state := is(t, "active"); state != "active" {
+				t.Fatalf("the service is %s: %s", state, systemdSays(t))
+			}
+
+			// Taken out again and loaded, the service left running.
+			if err := os.RemoveAll(filepath.Dir(dropIn)); err != nil {
+				t.Fatal(err)
+			}
+			reload(t)
+			t.Logf("the setting removed and loaded, not restarted: %s", systemdSays(t))
+			byA, byB := o, o
+			byA.StateDir, byB.StateDir = a, b
+			got, err := UnitStateDir(o)
+			if c.refusal == nil {
+				if err != nil || got != c.dir {
+					t.Fatalf("UnitStateDir = %q, %v, and the daemon finds in the directory what everybody finds", got, err)
+				}
+				if runs, err := RunsStateDir(byA); err != nil || !runs {
+					t.Fatalf("RunsStateDir = %t, %v", runs, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("UnitStateDir = %q, with the daemon on another device's files", got)
+			}
+			t.Logf("refused: %v", err)
+			for _, piece := range append(c.refusal, unitPath, "names the state directory "+c.dir, "was not restarted", "systemctl restart 6net-connector") {
+				if !strings.Contains(err.Error(), piece) {
+					t.Errorf("the refusal has no %q:\n%v", piece, err)
+				}
+			}
+			// Whichever directory is asked about, and by whichever name.
+			for which, asked := range map[string]Options{"as the unit names it": o, "the directory by its own name": byA, "the other directory": byB} {
+				if runs, err := RunsStateDir(asked); runs || err == nil {
+					t.Fatalf("%s: RunsStateDir = %t, %v", which, runs, err)
+				}
+			}
+			if state := is(t, "active"); state != "active" {
+				t.Fatalf("the service is %s", state)
+			}
+
+			// Restarted, as the refusal says: the daemon is on the directory
+			// the unit names, as everybody finds it.
+			os.Remove(filepath.Join(a, "witness"))
+			if out, err := exec.Command("systemctl", "restart", realUnit).CombinedOutput(); err != nil {
+				t.Fatalf("systemctl restart: %v: %s", err, out)
+			}
+			for i := 0; i < 150; i++ {
+				if _, err := os.Stat(filepath.Join(a, "witness")); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got, err := UnitStateDir(o); err != nil || got != c.dir {
+				t.Fatalf("after a restart, UnitStateDir = %q, %v (%s)", got, err, systemdSays(t))
+			}
+			if runs, err := RunsStateDir(byA); err != nil || !runs {
+				t.Fatalf("after a restart, asked about the directory: RunsStateDir = %t, %v", runs, err)
+			}
+			if runs, err := RunsStateDir(byB); err != nil || runs {
+				t.Fatalf("after a restart, asked about the other directory: RunsStateDir = %t, %v", runs, err)
+			}
+		})
+	}
+}
+
+// A command that holds the directory it was asked about is told whether the
+// service runs that directory, and not whatever its name has come to lead
+// to: with the directory renamed away and a link to the service's own put
+// where it was, the name says the service is its, and systemd's daemon is on
+// another.
+func TestRealSystemdIsAskedAboutTheDirectoryThatIsHeld(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const (
+		a     = "/srv/sixnet-test-held-a/6net"
+		b     = "/srv/sixnet-test-held-b/6net"
+		moved = "/srv/sixnet-test-held-moved"
+	)
+	fresh(t, a)
+	fresh(t, b)
+	if _, err := os.Lstat(moved); err == nil {
+		t.Fatalf("%s is there already", moved)
+	}
+	t.Cleanup(func() {
+		stopped(t, a, b)
+		os.Remove(unitPath)
+		reload(t)
+		os.RemoveAll(moved)
+	})
+	o := rendered(t, unitPath, a)
+	if where, argv := started(t, a, b); where != a {
+		t.Fatalf("the daemon was started on %q with %q", where, argv)
+	}
+	if state := is(t, "active"); state != "active" {
+		t.Fatalf("the service is %s: %s", state, systemdSays(t))
+	}
+	heldA, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldB, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(dir string, held os.FileInfo, absent bool) (bool, error) {
+		asked := o
+		asked.StateDir, asked.Held, asked.Absent = dir, held, absent
+		return RunsStateDir(asked)
+	}
+	if runs, err := ask(b, heldB, false); err != nil || runs {
+		t.Fatalf("holding another directory than the service's: %t, %v", runs, err)
+	}
+
+	// As while a person is asked: b goes, and its name leads to a.
+	if err := os.Rename(filepath.Dir(b), moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(a), filepath.Dir(b)); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := ask(b, nil, false); err != nil || !runs {
+		t.Fatalf("by the name, which leads to the service's directory now: %t, %v (the test set up nothing)", runs, err)
+	}
+	runs, err := ask(b, heldB, false)
+	t.Logf("holding the directory that was renamed away, asked by its old name: runs %t, %v", runs, err)
+	if err != nil || runs {
+		t.Fatalf("holding b, whose name now leads to the service's directory: %t, %v", runs, err)
+	}
+	if runs, err := ask(b, nil, true); err != nil || runs {
+		t.Fatalf("a directory that was not there, whose name now leads to the service's: %t, %v", runs, err)
+	}
+	// And the service's own directory, held, is the service's by any name.
+	for _, name := range []string{a, b} {
+		if runs, err := ask(name, heldA, false); err != nil || !runs {
+			t.Fatalf("holding the service's directory, asked as %s: %t, %v", name, runs, err)
+		}
+	}
+	if state := is(t, "active"); state != "active" {
+		t.Fatalf("the service is %s", state)
+	}
+}

@@ -76,6 +76,9 @@ func (s *Store) writeDurable(name string, value any, mode os.FileMode) error {
 }
 
 func (s *Store) write(name string, value any, mode os.FileMode, durable bool) error {
+	if err := s.writes("writing " + name); err != nil {
+		return err
+	}
 	if s.writeJSONOverride != nil {
 		return s.writeJSONOverride(name, value, mode)
 	}

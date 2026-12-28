@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,7 +23,9 @@ import (
 // identity and what is withdrawn and emptied is another. A held store's
 // reads (LoadNode and the rest), its questions (Unexchanged, HoldsMachine,
 // Has) and its deletions (ClearIdentity, ClearEnrollment) are all of the
-// directory that was opened, whatever its name leads to. It writes nothing.
+// directory that was opened, whatever its name leads to. It writes nothing:
+// everything that would write, by the directory's name, is refused
+// (ErrHeldWrites).
 //
 // Nothing is locked until Lock, and whether the name still leads to the
 // directory is Held's to say. Close lets the directory go, and its lock.
@@ -32,6 +35,30 @@ func Hold(dir string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{Dir: dir, held: d, through: true}, nil
+}
+
+// ErrHeldWrites is a write asked of a store that Hold made. Such a store is
+// for reading an identity and deleting it, through the directory that was
+// opened. A write goes by the directory's name, which may lead to another
+// directory by then, so there is none.
+var ErrHeldWrites = errors.New("a held state directory is read and emptied, and nothing is written in it")
+
+// writes is ErrHeldWrites for a held store, with what was asked of it.
+func (s *Store) writes(what string) error {
+	if s.through {
+		return fmt.Errorf("%s: %w", what, ErrHeldWrites)
+	}
+	return nil
+}
+
+// Info is the directory a store holds open, as the system knows it: its
+// device and inode, which stay that directory's for as long as it is held,
+// whatever becomes of its name. A store that holds none has none to give.
+func (s *Store) Info() (os.FileInfo, error) {
+	if s.held == nil {
+		return nil, errors.New("the state directory is not held")
+	}
+	return s.held.Stat()
 }
 
 // Lock takes the directory a held store is on, as Exclusive takes one, and
@@ -150,6 +177,50 @@ func (s *Store) removeAll(name string) error {
 	return nil
 }
 
+// names is every name in the store's directory, read from the directory
+// that is held when there is one.
+func (s *Store) names() ([]string, error) {
+	dir, ok := s.at()
+	if !ok {
+		entries, err := os.ReadDir(s.Dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		return names, err
+	}
+	// Opened again, so that reading it does not move where the held
+	// descriptor stands.
+	fd, err := openat(dir, ".", unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: s.Dir, Err: err}
+	}
+	again := os.NewFile(uintptr(fd), s.Dir)
+	defer again.Close()
+	return again.Readdirnames(-1)
+}
+
+// modTime is when a file of the store's was last written, a link not
+// followed.
+func (s *Store) modTime(name string) (time.Time, error) {
+	dir, ok := s.at()
+	if !ok {
+		info, err := os.Lstat(filepath.Join(s.Dir, name))
+		if err != nil {
+			return time.Time{}, err
+		}
+		return info.ModTime(), nil
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return time.Time{}, &os.PathError{Op: "stat", Path: filepath.Join(s.Dir, name), Err: err}
+	}
+	return time.Unix(st.Mtim.Unix()), nil
+}
+
 func openat(dir int, name string, flags int) (int, error) {
 	for {
 		fd, err := unix.Openat(dir, name, flags|unix.O_CLOEXEC, 0)
@@ -170,7 +241,11 @@ func removeAllAt(dir int, name string) error {
 		return nil
 	}
 	// Not a file, or not one that could be unlinked: a directory says EPERM
-	// on one system and EISDIR on another, so it is opened to find out.
+	// on one system and EISDIR on another, so it is opened to find out. It is
+	// opened without following a link (O_NOFOLLOW). The unlink above has
+	// just said this name is no link, so the flag matters only when a link
+	// is put there between the two calls: without it, that link's directory
+	// would be emptied, and with it the open fails and nothing is.
 	fd, openErr := openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
 	if openErr == unix.ENOENT {
 		return nil

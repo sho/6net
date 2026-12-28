@@ -137,8 +137,9 @@ func run(ctx context.Context) int {
 // writeUnitUnder, and read by the client's own code (supervise.RunsStateDir).
 // What is done about it is the client's own decision too (sixnet.Release),
 // and then the device is withdrawn as the command withdraws it
-// (sixnet.Client.Leave). With no root there is no service to look at, and
-// only the last of those is done.
+// (sixnet.Departure.Leave): the directory is opened once, as the command
+// opens it, and the service is asked about what was opened. With no root
+// there is no service to look at, and only the last of those is done.
 //
 // Nothing is ever uninstalled. A unit that names the directory being left is
 // one the command would stop and remove, and here that is refused, which is
@@ -146,21 +147,28 @@ func run(ctx context.Context) int {
 func withdraw(ctx context.Context, dir, root string) int {
 	p := sixnet.DefaultProduct()
 	p.StateDir = dir
+	c := sixnet.Client{Product: p}
+	c.Log = log.New(os.Stdout, "", 0).Printf
+	// The directory is opened once, as the command opens it, and the
+	// service is asked about what was opened.
+	departure := c.Depart()
+	defer departure.Close()
 	if root != "" {
-		if _, err := sixnet.Release(ctx, dir, pretended{root: root, product: p}, os.Stdout); err != nil {
+		held, absent := departure.Directory()
+		if _, err := sixnet.Release(ctx, departure, pretended{root: root, product: p, held: held, absent: absent}, os.Stdout); err != nil {
 			return fail(err)
 		}
 	}
-	c := sixnet.Client{Product: p}
-	c.Log = log.New(os.Stdout, "", 0).Printf
-	return fail(c.Leave(ctx))
+	return fail(departure.Leave(ctx))
 }
 
 // pretended is a machine's installed service that exists only as a unit file
-// under root.
+// under root, asked about the state directory a departure holds.
 type pretended struct {
 	root    string
 	product sixnet.ProductConfig
+	held    os.FileInfo
+	absent  bool
 }
 
 func (s pretended) Installed() bool {
@@ -172,7 +180,7 @@ func (s pretended) Installed() bool {
 // file under a directory of the run's: what answers is a systemd that has
 // loaded that file just as it is written (systemdtest.AsWritten).
 func (s pretended) unit() supervise.Options {
-	return supervise.Options{Product: s.product, Root: s.root, Show: systemdtest.AsWritten(s.root)}
+	return supervise.Options{Product: s.product, Root: s.root, Show: systemdtest.AsWritten(s.root), Held: s.held, Absent: s.absent}
 }
 
 func (s pretended) Supervises() (bool, error) {

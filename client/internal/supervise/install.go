@@ -182,6 +182,23 @@ type Options struct {
 	// that name: the directory's own details, or the error of looking. Nil
 	// is /proc/<pid>/root.
 	Seen func(pid int, dir string) (os.FileInfo, error)
+	// Apart answers the first place inside the state directory where a
+	// running process has something else mounted than is found here, or ""
+	// for none. Nil is /proc/<pid>/mountinfo and /proc/<pid>/root, or
+	// nothing at all when Seen stands in for /proc.
+	Apart func(pid int, dir string) (string, error)
+	// Held is the state directory in hand, open, as the system knows it
+	// (state.Store.Info): its device and inode. When it is set, the unit's
+	// directory is compared with it and not with whatever StateDir's name
+	// leads to, which may be another directory by now. A command that holds
+	// the directory it was asked about, and takes time before it acts, sets
+	// it.
+	Held os.FileInfo
+	// Absent says the state directory in hand was not there when the
+	// command looked: there is nothing to hold, and nothing to compare by
+	// device and inode. Only a unit that names StateDir letter for letter is
+	// then its unit, whatever the name has come to lead to since.
+	Absent bool
 	// Found answers where the system finds a place: the path with its
 	// symbolic links followed. Empty means following them on this machine,
 	// which is the only thing a real install ever wants; naming it is how a
@@ -907,10 +924,6 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
 	}
 
-	if err := os.Remove(filepath.Join(opts.StateDir, "discovery.json")); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
 	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
 	if len(refused) > 0 {
 		return &StopError{Failures: refused}
@@ -931,9 +944,13 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 // was moved away, whatever directory that daemon runs on. So there is no
 // service of this program's here, which is said, and is no failure. What is
 // still cleared is what an install left that has no file to go with it: the
-// link that enabled the service (systemd 252 will not remove it for a unit
-// with no file, so it is removed here when it leads where `install` put the
-// unit), systemd's memory of the unit, and its record of a failure.
+// link that enabled the service, which this program removes itself when it
+// leads where `install` put the unit and leaves when it leads anywhere else
+// (systemd is not asked to disable a unit that has no file: what that
+// removes differs from one systemd to the next), systemd's memory of the
+// unit, and its record of a failure.
+//
+// Nothing in the state directory is touched, by any of this.
 //
 // On a machine systemd did not start there is nobody to ask and nothing
 // running under it: the unit is a file, and is removed as one.
@@ -968,25 +985,18 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	}
 
 	// The link `systemctl enable` made, when it is still there with no unit
-	// for it to lead to.
+	// for it to lead to. It is removed here, and only when it leads where
+	// `install` put the unit, as the system names that: the link is written
+	// without the root a test or an image is prepared under. systemd is not
+	// asked to: with no unit file, `systemctl disable` on 239 and 257
+	// removes a link by this name wherever it leads, and on 252 removes
+	// none. One that leads anywhere else is somebody else's, and stays.
 	link := filepath.Join(filepath.Dir(p.unitPath), "multi-user.target.wants", filepath.Base(p.unitPath))
-	if target, err := os.Readlink(link); err == nil {
-		if booted && !installed {
-			argv := []string{"systemctl", "disable", name}
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
-				fmt.Fprintf(opts.Out, "note: %v\n", err)
-			} else {
-				fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
-			}
-		}
-		// Where `install` put the unit, as the system names it: the link is
-		// written without the root a test or an image is prepared under.
-		if _, err := os.Lstat(link); err == nil && target == strings.TrimPrefix(p.unitPath, strings.TrimSuffix(opts.Root, "/")) {
-			if err := os.Remove(link); err != nil {
-				fmt.Fprintf(opts.Out, "note: removing %s: %v\n", link, err)
-			} else {
-				fmt.Fprintf(opts.Out, "removed %s\n", link)
-			}
+	if target, err := os.Readlink(link); err == nil && target == strings.TrimPrefix(p.unitPath, strings.TrimSuffix(opts.Root, "/")) {
+		if err := os.Remove(link); err != nil {
+			fmt.Fprintf(opts.Out, "note: removing %s: %v\n", link, err)
+		} else {
+			fmt.Fprintf(opts.Out, "removed %s\n", link)
 		}
 	}
 
@@ -1016,10 +1026,6 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		}
 	}
 
-	if err := os.Remove(filepath.Join(opts.StateDir, "discovery.json")); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
 	switch {
 	case !booted:
 		fmt.Fprintln(opts.Out, "systemd is not running here, so there was no service to stop")
@@ -1047,9 +1053,6 @@ func unloadedByNobody(ctx context.Context, opts Options, p platform, runner Runn
 	if probe(ctx, runner, p.loaded) != notLoaded {
 		stop := strings.Join(p.deactivate[0], " ")
 		return fmt.Errorf("no plist was found at %s, and launchd has a job loaded by this label all the same (%s). Nothing says which state directory that job runs, so it was not stopped, and nothing was removed. If it is this connector's, stop it with `sudo %s`", p.unitPath, opts.Label, stop)
-	}
-	if err := os.Remove(filepath.Join(opts.StateDir, "discovery.json")); err != nil && !os.IsNotExist(err) {
-		return err
 	}
 	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
 	return nil

@@ -312,3 +312,152 @@ func TestAHeldStoreAnswersForTheDirectoryThatWasOpened(t *testing.T) {
 		}
 	})
 }
+
+// A held store writes nothing. A write goes by the directory's name, so with
+// the directory renamed away it would land in whatever took the name: each
+// is refused, and the directory put in place is as it was.
+func TestAHeldStoreRefusesToWrite(t *testing.T) {
+	held, _, _, swap := twoDirectories(t)
+	store, err := Hold(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	swap()
+
+	for what, write := range map[string]func() error{
+		"SaveNode":          func() error { return store.SaveNode(Node{NodeID: "written"}) },
+		"SaveEnrollment":    func() error { return store.SaveEnrollment(Enrollment{EnrollmentID: "written"}) },
+		"SaveStatus":        func() error { return store.SaveStatus(Status{State: StateRevoked}) },
+		"StartClaims":       func() error { return store.StartClaims("written", Claim{Via: ViaLogin}) },
+		"AdvanceRevision":   func() error { return store.AdvanceRevision(99) },
+		"SaveAttachOutcome": func() error { return store.SaveAttachOutcome(AttachOutcome{}) },
+		"OfferAttach":       func() error { return store.OfferAttach(AttachRequest{}) },
+		"TakeAttach":        func() error { _, _, err := store.TakeAttach(); return err },
+		"LockAttach": func() error {
+			release, err := store.LockAttach()
+			if err == nil {
+				release()
+			}
+			return err
+		},
+	} {
+		if err := write(); !errors.Is(err, ErrHeldWrites) {
+			t.Errorf("%s on a held store = %v, want ErrHeldWrites", what, err)
+		}
+	}
+	// What took the name is the other device's, whole, and has nothing new.
+	whole(t, held, "device-other")
+	entries, err := os.ReadDir(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case nodeFile, statusFile, claimsFile, TSNetDir:
+		default:
+			t.Errorf("%s was made in the directory put in place", entry.Name())
+		}
+	}
+	// A store that goes by its path writes as it always has.
+	if err := (&Store{Dir: held}).SaveStatus(Status{State: StateRevoked}); err != nil {
+		t.Errorf("a store that is not held: %v", err)
+	}
+}
+
+// What a leave deletes of a handoff is deleted in the directory that is
+// held: the offers a stopped command left, the handoff, its outcome. The
+// directory put in place keeps its own.
+func TestAHeldStoreDeletesAHandoffInTheDirectoryThatWasOpened(t *testing.T) {
+	held, other, aside, swap := twoDirectories(t)
+	leftovers := []string{attachFile, attachOutcomeFile, attachTakenFile, ".attach.offer", attachOfferPrefix + "abc", "..attach.offer.123"}
+	for _, dir := range []string{held, other} {
+		for _, name := range leftovers {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	store, err := Hold(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	swap()
+
+	if err := store.ClearIdentity(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range leftovers {
+		if _, err := os.Lstat(filepath.Join(aside, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still in the directory that was held: %v", name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(held, name)); err != nil {
+			t.Errorf("%s was deleted in the directory put in place: %v", name, err)
+		}
+	}
+	whole(t, held, "device-other")
+}
+
+// A link that leads nowhere is something the store has, held or not: it is
+// looked at and not followed. And a name that cannot be looked at is an
+// error, never "nothing there".
+func TestHasLooksAtALinkAndReportsWhatItCannotLookAt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), filepath.Join(dir, TSNetDir)); err != nil {
+		t.Fatal(err)
+	}
+	held, err := Hold(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	// Longer than any name a file system takes: not "no such file".
+	unlookable := string(make([]byte, 0, 0))
+	for len(unlookable) < 4096 {
+		unlookable += "name"
+	}
+	for which, store := range map[string]*Store{"held": held, "by its path": {Dir: dir}} {
+		if has, err := store.Has(TSNetDir); !has || err != nil {
+			t.Errorf("%s: a link that leads nowhere: Has = %t, %v, want it there", which, has, err)
+		}
+		if has, err := store.Has("absent"); has || err != nil {
+			t.Errorf("%s: nothing by that name: Has = %t, %v", which, has, err)
+		}
+		if has, err := store.Has(unlookable); has || err == nil {
+			t.Errorf("%s: a name that cannot be looked at: Has = %t, %v, want an error", which, has, err)
+		}
+		// So the directory still holds a machine's node key, as far as a
+		// leave can tell, and is not taken for a staged join.
+		if store.Unexchanged() {
+			t.Errorf("%s: a directory with a node key link in it reads as a staged join", which)
+		}
+	}
+}
+
+// The directory a held store is on is told by its device and inode, which
+// do not change when its name comes to lead elsewhere.
+func TestInfoIsOfTheDirectoryThatWasOpened(t *testing.T) {
+	held, _, aside, swap := twoDirectories(t)
+	store, err := Hold(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	swap()
+	info, err := store.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	was, _ := os.Stat(aside)
+	named, _ := os.Stat(held)
+	if !os.SameFile(info, was) || os.SameFile(info, named) {
+		t.Errorf("Info is of the directory now named, and not of the one that was opened")
+	}
+	if _, err := (&Store{Dir: held}).Info(); err == nil {
+		t.Error("a store that holds no directory gave one")
+	}
+}

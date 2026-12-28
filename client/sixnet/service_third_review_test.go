@@ -135,7 +135,7 @@ func TestAServiceRunningAnOlderUnitsDaemonIsNotTouched(t *testing.T) {
 		if err := service.uninstall(t.Context(), "linux", root, 0, runner); err == nil || len(runner.ran) != 0 {
 			t.Errorf("%s: uninstall = %v, ran %v", name, err, runner.ran)
 		}
-		uninstalled, err := Release(t.Context(), dir, &onDisk{Service: service, goos: "linux", root: root}, nil)
+		uninstalled, err := releaseOf(t, dir, &onDisk{Service: service, goos: "linux", root: root}, nil)
 		if uninstalled || err == nil || !strings.HasSuffix(err.Error(), ". Nothing was removed") {
 			t.Errorf("%s: Release = %t, %v", name, uninstalled, err)
 		}
@@ -187,7 +187,7 @@ func TestAUnitWithNoSystemdRunningIsSaidPlainlyAndRemovedByUninstall(t *testing.
 	}
 	_, err := service.supervises("linux", root)
 	check(t, "supervises", err)
-	uninstalled, err := Release(t.Context(), dir, &onDisk{Service: service, goos: "linux", root: root}, nil)
+	uninstalled, err := releaseOf(t, dir, &onDisk{Service: service, goos: "linux", root: root}, nil)
 	check(t, "Release", err)
 	if uninstalled {
 		t.Error("Release says it removed a service")

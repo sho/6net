@@ -146,8 +146,9 @@ func TestUninstallOnMacOSBootsOutNothingWithNoPlist(t *testing.T) {
 		if !strings.Contains(out.String(), "no unit at") {
 			t.Errorf("not told that there is no plist:\n%s", out.String())
 		}
-		if _, err := os.Stat(left); !os.IsNotExist(err) {
-			t.Errorf("discovery.json was left: %v", err)
+		// Nothing in the state directory is this command's to remove.
+		if _, err := os.Stat(left); err != nil {
+			t.Errorf("a file in the state directory was removed: %v", err)
 		}
 	})
 

@@ -224,7 +224,7 @@ func UnitFileNamesStateDir(opts Options) (bool, error) {
 	if !filepath.IsAbs(command.dir) || filepath.Clean(command.dir) != command.dir {
 		return false, notOurs(p.unitPath, errors.New("its --state-dir is not a plain absolute path"))
 	}
-	same, err := sameDirectory(command.dir, o.StateDir)
+	same, err := o.isStateDir(command.dir)
 	if err != nil {
 		return false, fmt.Errorf("the installed service's unit, %s, names %s, and whether that is %s cannot be told: %w", p.unitPath, command.dir, o.StateDir, err)
 	}
@@ -655,6 +655,15 @@ func undouble(s string, c byte) (string, bool) {
 // They differ when they are named differently and at least one of them is
 // not there: a directory that does not exist is not the one in hand.
 //
+// That is for a command that asks once and acts at once. One that holds the
+// directory it was asked about (Options.Held) has the unit's directory
+// compared with what it holds, by device and inode alone, and opts.StateDir
+// is not looked at: by the time it asks, that name may lead to another
+// directory, the service's own among them. And where a daemon is running,
+// the directory that daemon is on must itself be the one held. A command
+// that found no directory to hold (Options.Absent) has only the name: the
+// unit is its directory's when it names it letter for letter.
+//
 // An error is not knowing: a unit that cannot be read or does not read back,
 // one systemd does not run as it is written, or a directory that is there
 // and cannot be looked at. The caller must remove nothing.
@@ -664,12 +673,71 @@ func RunsStateDir(opts Options) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	same, err := sameDirectory(unitDir, o.StateDir)
+	p, _ := platformFor(o)
+	same, err := o.isStateDir(unitDir)
 	if err != nil {
-		p, _ := platformFor(o)
 		return false, fmt.Errorf("the installed service's unit, %s, runs on %s, and whether that is %s cannot be told: %w", p.unitPath, unitDir, o.StateDir, err)
 	}
+	if same && o.Held != nil && o.GOOS == "linux" {
+		if err := o.daemonOnHeld(filepath.Base(p.unitPath), unitDir); err != nil {
+			return false, err
+		}
+	}
 	return same, nil
+}
+
+// isStateDir reports whether unitDir, the directory a unit names, is the
+// state directory in hand: the directory that is held when one is, the name
+// alone when there was none to hold, and otherwise whatever opts.StateDir
+// leads to now (sameDirectory).
+func (o Options) isStateDir(unitDir string) (bool, error) {
+	switch {
+	case o.Held != nil:
+		named, err := os.Stat(unitDir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return os.SameFile(named, o.Held), nil
+	case o.Absent:
+		return unitDir == o.StateDir, nil
+	}
+	return sameDirectory(unitDir, o.StateDir)
+}
+
+// daemonOnHeld is nil when the service has no daemon running, or the daemon
+// that is running is on the directory this command holds.
+//
+// The unit's directory has just been found, by its name, to be the one that
+// is held, and a little before that (UnitStateDir) to be the one the daemon
+// is on. Those are two looks at one name, and a name can be made to lead
+// somewhere else between two looks. So the daemon's own directory is looked
+// at once more and compared with what is held, with no name of this
+// command's in between: the service is stopped only for a daemon that is on
+// the very directory in hand.
+func (o Options) daemonOnHeld(unit, unitDir string) error {
+	_, pid, err := o.running(unit)
+	if err != nil {
+		return fmt.Errorf("systemd could not be asked whether the service is running: %w", err)
+	}
+	if pid == 0 {
+		return nil
+	}
+	seen, err := o.seen(pid, unitDir)
+	var unseen *unseenError
+	if errors.As(err, &unseen) && !o.root() && errors.Is(err, fs.ErrPermission) {
+		// As seesAsNamed: an account that may not look can stop nothing.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the service is running (process %d), and the directory its daemon is on, %s, cannot be looked at as that process sees it: %w. Nothing was stopped. Run this again", pid, unitDir, err)
+	}
+	if !os.SameFile(seen, o.Held) {
+		return fmt.Errorf("the service is running (process %d) on %s, and that is no longer the state directory this command was given: a name in its path came to lead somewhere else while this command ran. Nothing was stopped. Run this again", pid, unitDir)
+	}
+	return nil
 }
 
 // sameDirectory decides by name only what a name can decide: two plain paths

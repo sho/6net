@@ -51,6 +51,10 @@ type accountDeps struct {
 	// when standard input is taken up by something else. Nil, or an error, is
 	// no terminal.
 	OpenTTY func() (io.ReadWriteCloser, error)
+	// Departing is told when `leave` has opened the state directory and
+	// has not yet read anything from it. Nil in the command: it is how a
+	// test changes what the directory's name leads to at that moment.
+	Departing func()
 	// Owned reports a state directory that is not this account's to write in.
 	// Nil is attach.Owned.
 	Owned func(dir string) error
