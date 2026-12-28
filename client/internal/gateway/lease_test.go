@@ -553,7 +553,7 @@ func TestLeaseListenerRefusesAConnectionFromAnotherSource(t *testing.T) {
 	held := make(chan struct{})
 	go func() {
 		defer close(held)
-		lease.hold(t.Context(), listener, netip.MustParseAddr("10.9.9.9"), reachable().target, time.Now().Add(5*time.Second))
+		lease.hold(t.Context(), listener, netip.MustParseAddr("10.9.9.9"), leasedService, reachable().target, time.Now().Add(5*time.Second))
 	}()
 
 	for attempt := range 2 {

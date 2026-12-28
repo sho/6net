@@ -1,0 +1,934 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"tailscale.com/tailcfg"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/tsnode"
+)
+
+// What the gateway does with a lease that is open already (open.go).
+
+// testGrace is the grace the tests below give a lease, where the real one
+// would make each of them three seconds long.
+const testGrace = 300 * time.Millisecond
+
+// pair is a TCP connection over loopback, both ends: what a lease's onward
+// connection is in these tests, with the far end in the test's hands.
+func pair(t *testing.T) (near, far net.Conn) {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for a pair: %v", err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			close(accepted)
+			return
+		}
+		accepted <- conn
+	}()
+
+	near, err = net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dialling a pair: %v", err)
+	}
+	far, ok := <-accepted
+	if !ok {
+		t.Fatal("a pair was not accepted")
+	}
+	t.Cleanup(func() { near.Close(); far.Close() })
+
+	return near, far
+}
+
+// order is what was closed, in the order it was.
+type order struct {
+	mu     sync.Mutex
+	closed []string
+}
+
+func (o *order) note(what string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.closed = append(o.closed, what)
+}
+
+func (o *order) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return strings.Join(o.closed, ", ")
+}
+
+// noted is a connection that says when it is closed.
+type noted struct {
+	net.Conn
+	name  string
+	order *order
+	once  sync.Once
+}
+
+func (n *noted) Close() error {
+	n.once.Do(func() { n.order.note(n.name) })
+	return n.Conn.Close()
+}
+
+func (n *noted) CloseWrite() error {
+	if half, ok := n.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
+}
+
+// carrying is a gateway with one directory, and what its leases dial.
+type carrying struct {
+	t         *testing.T
+	lease     *Lease
+	directory *Services
+	api       string
+	log       *leaseLog
+
+	mu  sync.Mutex
+	far []net.Conn
+}
+
+// carries builds a gateway whose directory holds what is given, with a grace
+// of testGrace. Every onward dial opens a pair and keeps the far end.
+func carries(t *testing.T, leasable ...config.Service) *carrying {
+	t.Helper()
+
+	c := &carrying{t: t, log: &leaseLog{}, directory: &Services{}}
+	c.say(leasable)
+	c.lease = NewLease([][]byte{testSecret}, c.directory, func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		near, far := pair(t)
+		c.mu.Lock()
+		c.far = append(c.far, far)
+		c.mu.Unlock()
+		return near, nil
+	}, c.log.logf)
+	c.lease.Grace = testGrace
+	c.api = leaseAPI(t, c.lease).URL
+
+	return c
+}
+
+// say gives the gateway a document whose directory is what is given. A nil
+// directory is a document that carries none.
+func (c *carrying) say(leasable []config.Service) {
+	c.t.Helper()
+	c.apply(&config.Document{Leasable: leasable}, gatewaySource)
+}
+
+func (c *carrying) apply(document *config.Document, source string) {
+	c.t.Helper()
+
+	grants, err := tsnode.ParseGrants([]tsnode.ConfigGrant{{Org: leasedOrg, Address: source, Label: "gateway"}})
+	if err != nil {
+		c.t.Fatalf("parsing the grants: %v", err)
+	}
+	c.directory.Apply(document, grants)
+}
+
+// opened asks for a lease to the service every test leases, connects to it,
+// and answers the caller's end and the service's end once a line has gone
+// each way.
+func (c *carrying) opened() (caller, service net.Conn) {
+	c.t.Helper()
+
+	caller = c.connected(c.asked())
+	service = c.farEnd()
+	flows(c.t, caller, service)
+
+	return caller, service
+}
+
+func (c *carrying) asked() leaseGranted {
+	c.t.Helper()
+
+	request, err := http.NewRequest(http.MethodPost, c.api+LeasePath,
+		strings.NewReader(fmt.Sprintf(`{"node_service_id":%q}`, leasedService)))
+	if err != nil {
+		c.t.Fatalf("building the lease request: %v", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+mintLeaseBearer(c.t, testSecret, time.Now(), leasedService))
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		c.t.Fatalf("asking for a lease: %v", err)
+	}
+	defer response.Body.Close()
+
+	return granted(c.t, response)
+}
+
+func (c *carrying) connected(answer leaseGranted) net.Conn {
+	c.t.Helper()
+
+	caller, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
+	if err != nil {
+		c.t.Fatalf("dialling the lease: %v", err)
+	}
+	c.t.Cleanup(func() { caller.Close() })
+
+	return caller
+}
+
+// farEnd is the service's end of the onward connection dialled last.
+func (c *carrying) farEnd() net.Conn {
+	c.t.Helper()
+
+	var far net.Conn
+	settled(c.t, "the lease dials onward", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if len(c.far) == 0 {
+			return false
+		}
+		far = c.far[len(c.far)-1]
+		return true
+	})
+
+	return far
+}
+
+// settled waits until what was asked for is so, and fails if it never is.
+func settled(t *testing.T, what string, so func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if so() {
+			return
+		}
+	}
+	t.Fatalf("never so: %s", what)
+}
+
+// flows sends a line each way and fails unless both arrive.
+func flows(t *testing.T, caller, service net.Conn) {
+	t.Helper()
+
+	for _, way := range []struct {
+		name     string
+		from, to net.Conn
+	}{{"from the caller to the service", caller, service}, {"from the service to the caller", service, caller}} {
+		if _, err := way.from.Write([]byte("line\n")); err != nil {
+			t.Fatalf("writing %s: %v", way.name, err)
+		}
+		got := make([]byte, 5)
+		_ = way.to.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(way.to, got); err != nil || string(got) != "line\n" {
+			t.Fatalf("nothing arrived %s: %q, %v", way.name, got, err)
+		}
+		_ = way.to.SetReadDeadline(time.Time{})
+	}
+}
+
+// ends reads conn until it ends, and answers how long that took and whether
+// it did inside the time given. A connection that is closed ends with EOF or
+// with a reset; one that is open ends with the deadline.
+func ends(conn net.Conn, within time.Duration) (time.Duration, bool) {
+	began := time.Now()
+	_ = conn.SetReadDeadline(began.Add(within))
+	defer conn.SetReadDeadline(time.Time{})
+
+	_, err := io.Copy(io.Discard, conn)
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return time.Since(began), false
+	}
+	return time.Since(began), true
+}
+
+// bothEnd fails unless the caller's end and the service's end are both ended
+// inside the time given, and answers how long the later one took.
+func bothEnd(t *testing.T, caller, service net.Conn, within time.Duration) time.Duration {
+	t.Helper()
+
+	type ended struct {
+		took time.Duration
+		did  bool
+	}
+	results := make(chan ended, 2)
+	for _, conn := range []net.Conn{caller, service} {
+		go func() {
+			took, did := ends(conn, within)
+			results <- ended{took, did}
+		}()
+	}
+	first, second := <-results, <-results
+	if !first.did || !second.did {
+		t.Fatalf("the lease was not closed at both ends inside %s", within)
+	}
+
+	return max(first.took, second.took)
+}
+
+func moved(service config.Service, change func(*config.Service)) config.Service {
+	change(&service)
+	return service
+}
+
+// A lease is closed, at both ends, when the directory would no longer make
+// it: after the grace and not before, and the gateway says which service.
+func TestALeaseIsClosedAtBothEndsWhenItsServiceLeavesTheDirectory(t *testing.T) {
+	another := moved(approvedService(), func(s *config.Service) { s.ID = "0198f3c1-0000-0000-0000-00000000000a"; s.Port = 4445 })
+
+	for name, leaves := range map[string]func(*carrying){
+		"the directory is empty":               func(c *carrying) { c.say([]config.Service{}) },
+		"it holds other services and not this": func(c *carrying) { c.say([]config.Service{another}) },
+		"the service is there and was removed": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.State = "removed" })})
+		},
+		"the service is there and waits": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.State = "declared" })})
+		},
+		"the service is at another address": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.Address = "fd06:6e7:0:1::a" })})
+		},
+		"the service is on another port": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.Port = 4445 })})
+		},
+		"the gateway has another address there": func(c *carrying) {
+			c.apply(&config.Document{Leasable: []config.Service{approvedService()}}, "fd06:6e7:0:1::2")
+		},
+		"another service has taken its id's row": func(c *carrying) {
+			c.say([]config.Service{another, moved(approvedService(), func(s *config.Service) { s.State = "removed" })})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c := carries(t, approvedService())
+			caller, service := c.opened()
+
+			left := time.Now()
+			leaves(c)
+
+			if took, did := ends(service, testGrace/2); did {
+				t.Fatalf("the lease was closed %s after its service left, inside a grace of %s", took.Round(time.Millisecond), testGrace)
+			}
+			bothEnd(t, caller, service, 5*time.Second)
+			if took := time.Since(left); took < testGrace {
+				t.Errorf("the lease was closed %s after its service left, before the grace of %s was over", took.Round(time.Millisecond), testGrace)
+			}
+
+			settled(t, "the gateway says which lease it closed", func() bool {
+				said := c.log.String()
+				return strings.Contains(said, "was closed") && strings.Contains(said, leasedService) &&
+					strings.Contains(said, "out of this gateway's directory")
+			})
+			settled(t, "the lease gives its slot back", func() bool { return len(c.lease.slots) == 0 })
+		})
+	}
+}
+
+// What cannot be read is no change, never a withdrawal: a lease stays open,
+// and goes on carrying, through everything that does not say its service has
+// left.
+func TestALeaseIsLeftOpenByWhatDoesNotSayItsServiceLeft(t *testing.T) {
+	another := moved(approvedService(), func(s *config.Service) { s.ID = "0198f3c1-0000-0000-0000-00000000000a"; s.Port = 4445 })
+
+	decoded := func(text string) func(*carrying) {
+		return func(c *carrying) {
+			var document config.Document
+			if err := json.Unmarshal([]byte(text), &document); err != nil {
+				c.t.Fatalf("decoding %s: %v", text, err)
+			}
+			c.apply(&document, gatewaySource)
+		}
+	}
+
+	for name, happens := range map[string]func(*carrying){
+		"no document comes at all":                 func(*carrying) {},
+		"the same directory comes again":           func(c *carrying) { c.say([]config.Service{approvedService()}) },
+		"the directory gains a service":            func(c *carrying) { c.say([]config.Service{another, approvedService()}) },
+		"a document with no directory in it":       func(c *carrying) { c.say(nil) },
+		"a document as text, with no leasable key": decoded(`{"revision": 7}`),
+		"a document as text, with leasable null":   decoded(`{"revision": 7, "leasable": null}`),
+		"no directory, and then none again":        func(c *carrying) { c.say(nil); c.say(nil) },
+		"the entry's address cannot be read": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.Address = "" })})
+		},
+		"the entry's address is not an address": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.Address = "half a docu" })})
+		},
+		"the entry's port cannot be read": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.Port = 0 })})
+		},
+		"the document names no grant for its organisation": func(c *carrying) {
+			c.directory.Apply(&config.Document{Leasable: []config.Service{approvedService()}}, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c := carries(t, approvedService())
+			caller, service := c.opened()
+
+			happens(c)
+
+			if took, did := ends(service, 3*testGrace); did {
+				t.Fatalf("the lease was closed %s after it", took.Round(time.Millisecond))
+			}
+			flows(t, caller, service)
+			if said := c.log.String(); strings.Contains(said, "was closed") {
+				t.Errorf("the gateway says it closed a lease:\n%s", said)
+			}
+		})
+	}
+}
+
+// A document with no directory in it changes nothing for a lease that is
+// open, and it does not undo a directory that said the service had left
+// either: the count that was running goes on.
+func TestADocumentWithNoDirectoryNeitherStartsNorStopsTheCount(t *testing.T) {
+	c := carries(t, approvedService())
+	caller, service := c.opened()
+
+	c.say([]config.Service{})
+	c.say(nil)
+
+	bothEnd(t, caller, service, 5*time.Second)
+}
+
+// The decoder is what tells a directory that is empty from a document that
+// has none, so what it makes of each is pinned here: the control planes in
+// the field (874aae7, e3335f2 and main) all write `leasable` as a list in
+// every document, `[]` for a node that is not a gateway and for a gateway
+// with nothing to reach. Only that reads as "every service left".
+func TestOnlyADirectoryThatWasWrittenReadsAsADirectory(t *testing.T) {
+	for text, carried := range map[string]bool{
+		`{"revision": 3, "services": [], "leasable": []}`: true,
+		`{"revision": 3, "services": [], "leasable": [{"id": "` + leasedService + `", "kind": "api", "org": "acme", "port": 4444, "state": "approved", "address": "fd06:6e7:0:1::9"}]}`: true,
+		`{"revision": 3, "services": []}`:                   false,
+		`{"revision": 3, "services": [], "leasable": null}`: false,
+		`{}`: false,
+	} {
+		var document config.Document
+		if err := json.Unmarshal([]byte(text), &document); err != nil {
+			t.Fatalf("decoding %s: %v", text, err)
+		}
+		if got := document.Leasable != nil; got != carried {
+			t.Errorf("%s reads as carrying a directory: %t, want %t", text, got, carried)
+		}
+
+		// And a document that was stored and read back says the same.
+		stored, err := json.Marshal(&document)
+		if err != nil {
+			t.Fatalf("storing %s: %v", text, err)
+		}
+		var again config.Document
+		if err := json.Unmarshal(stored, &again); err != nil {
+			t.Fatalf("reading back %s: %v", stored, err)
+		}
+		if got := again.Leasable != nil; got != carried {
+			t.Errorf("%s, stored and read back, reads as carrying a directory: %t, want %t", text, got, carried)
+		}
+	}
+}
+
+// The first document after a start has nothing to close: a gateway that has
+// just started carries no lease, whatever its directory says, and the first
+// lease made under it is held to it like any other.
+func TestTheFirstDocumentAfterAStartClosesNothing(t *testing.T) {
+	c := &carrying{t: t, log: &leaseLog{}, directory: &Services{}}
+	c.lease = NewLease([][]byte{testSecret}, c.directory, func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		near, far := pair(t)
+		c.mu.Lock()
+		c.far = append(c.far, far)
+		c.mu.Unlock()
+		return near, nil
+	}, c.log.logf)
+	c.lease.Grace = testGrace
+	c.api = leaseAPI(t, c.lease).URL
+
+	// Before any document the directory keeps whatever it is asked about.
+	if !c.directory.Keeps(leasedService, reachable().target) {
+		t.Error("a directory that has read nothing says a service has left it")
+	}
+
+	c.say([]config.Service{})
+	c.say([]config.Service{approvedService()})
+	time.Sleep(2 * testGrace)
+	if said := c.log.String(); said != "" {
+		t.Errorf("the gateway said something of its first documents:\n%s", said)
+	}
+
+	caller, service := c.opened()
+	if took, did := ends(service, 2*testGrace); did {
+		t.Fatalf("the first lease was closed %s after it opened", took.Round(time.Millisecond))
+	}
+	flows(t, caller, service)
+}
+
+// A service that is back inside the grace closes nothing, and one that goes
+// again starts the count again: it is the time out of the directory running
+// that closes a lease.
+func TestAServiceThatComesBackInsideTheGraceClosesNothing(t *testing.T) {
+	const grace = time.Second
+
+	c := carries(t, approvedService())
+	c.lease.Grace = grace
+	caller, service := c.opened()
+
+	c.say([]config.Service{})
+	time.Sleep(grace / 2)
+	c.say([]config.Service{approvedService()})
+
+	if took, did := ends(service, 2*grace); did {
+		t.Fatalf("the lease was closed %s after its service came back", took.Round(time.Millisecond))
+	}
+	flows(t, caller, service)
+
+	// Out, back, and out again: closed a grace after the last time it left.
+	c.say([]config.Service{})
+	time.Sleep(grace * 3 / 4)
+	c.say([]config.Service{approvedService()})
+	c.say([]config.Service{})
+	left := time.Now()
+
+	bothEnd(t, caller, service, 10*time.Second)
+	if took := time.Since(left); took < grace {
+		t.Errorf("the lease was closed %s after its service last left, and the grace is %s: the count did not start again", took.Round(time.Millisecond), grace)
+	}
+}
+
+// The directory can change between a lease being asked for and its caller
+// connecting, and while the onward dial is being made. The lease is held to
+// the directory from the moment its caller connects.
+func TestALeaseWhoseServiceLeftBeforeItWasOpenIsClosed(t *testing.T) {
+	t.Run("before its caller connected", func(t *testing.T) {
+		c := carries(t, approvedService())
+		answer := c.asked()
+		c.say([]config.Service{})
+
+		caller := c.connected(answer)
+		service := c.farEnd()
+		bothEnd(t, caller, service, 5*time.Second)
+	})
+
+	t.Run("while it was being dialled", func(t *testing.T) {
+		directory := documented(t, approvedService())
+		dialling := make(chan struct{})
+		abandoned := make(chan struct{})
+		log := &leaseLog{}
+		lease := NewLease([][]byte{testSecret}, directory, func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+			close(dialling)
+			<-ctx.Done()
+			close(abandoned)
+			return nil, ctx.Err()
+		}, log.logf)
+		lease.Grace = testGrace
+		c := &carrying{t: t, lease: lease, directory: directory, log: log, api: leaseAPI(t, lease).URL}
+
+		caller := c.connected(c.asked())
+		<-dialling
+		c.say([]config.Service{})
+
+		select {
+		case <-abandoned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the onward dial was not given up when the lease's service left")
+		}
+		if took, did := ends(caller, 5*time.Second); !did {
+			t.Fatalf("the caller's connection was still open %s on", took.Round(time.Millisecond))
+		}
+		settled(t, "the lease gives its slot back", func() bool { return len(lease.slots) == 0 })
+		if said := log.String(); strings.Contains(said, "could not be dialled") {
+			t.Errorf("the gateway says the dial failed, of a lease it closed itself:\n%s", said)
+		}
+	})
+}
+
+// A directory that cannot say whether it still makes a lease closes none.
+func TestADirectoryThatCannotSayKeepsEveryLease(t *testing.T) {
+	near, far := pair(t)
+	lease := NewLease([][]byte{testSecret}, reachable(), func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		return near, nil
+	}, nil)
+	lease.Grace = testGrace
+	c := &carrying{t: t, lease: lease, log: &leaseLog{}, api: leaseAPI(t, lease).URL}
+
+	caller := c.connected(c.asked())
+	flows(t, caller, far)
+	lease.settle()
+	if took, did := ends(far, 2*testGrace); did {
+		t.Fatalf("the lease was closed %s on", took.Round(time.Millisecond))
+	}
+}
+
+// A gateway told to leave withdrawn connections open leaves a lease open
+// whose service has left its directory. Its stop still closes it.
+func TestTheSwitchLeavesALeaseOpenWhoseServiceLeftAndAStopStillClosesIt(t *testing.T) {
+	c := carries(t, approvedService())
+	c.lease.LeaveWithdrawnOpen = true
+	caller, service := c.opened()
+
+	c.say([]config.Service{})
+	if took, did := ends(service, 3*testGrace); did {
+		t.Fatalf("the lease was closed %s after its service left, on a gateway told to leave it open", took.Round(time.Millisecond))
+	}
+	flows(t, caller, service)
+
+	if open := c.lease.Stop(); open != 1 {
+		t.Errorf("Stop says %d lease(s) were open, want 1", open)
+	}
+	bothEnd(t, caller, service, 5*time.Second)
+}
+
+// At a stop every open lease is closed at both ends, the far end first, and
+// the gateway carries nothing new.
+func TestAStopClosesEveryLeaseTheFarEndFirst(t *testing.T) {
+	closes := &order{}
+	directory := documented(t, approvedService())
+	var (
+		mu  sync.Mutex
+		far []net.Conn
+	)
+	log := &leaseLog{}
+	lease := NewLease([][]byte{testSecret}, directory, func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		near, service := pair(t)
+		mu.Lock()
+		far = append(far, service)
+		n := len(far)
+		mu.Unlock()
+		return &noted{Conn: near, name: fmt.Sprintf("far end %d", n), order: closes}, nil
+	}, log.logf)
+	c := &carrying{t: t, lease: lease, directory: directory, log: log, api: leaseAPI(t, lease).URL}
+
+	// Two leases open, and one asked for that nobody has connected to.
+	callers := []net.Conn{c.connected(c.asked()), nil}
+	settled(t, "the first lease dials", func() bool { mu.Lock(); defer mu.Unlock(); return len(far) == 1 })
+	callers[1] = c.connected(c.asked())
+	settled(t, "the second lease dials", func() bool { mu.Lock(); defer mu.Unlock(); return len(far) == 2 })
+	for i := range callers {
+		flows(t, callers[i], far[i])
+	}
+	unused := c.asked()
+
+	// Each lease's own caller's end is the gateway's to close as well; it is
+	// noted through the table the gateway holds.
+	lease.mu.Lock()
+	for held := range lease.open {
+		held.client = &noted{Conn: held.client, name: "caller of " + held.upstream.(*noted).name, order: closes}
+	}
+	lease.mu.Unlock()
+
+	if open := lease.Stop(); open != 2 {
+		t.Errorf("Stop says %d lease(s) were open, want 2", open)
+	}
+
+	for i := range callers {
+		bothEnd(t, callers[i], far[i], 5*time.Second)
+	}
+	got := closes.String()
+	for _, n := range []string{"1", "2"} {
+		farEnd, caller := strings.Index(got, "far end "+n), strings.Index(got, "caller of far end "+n)
+		if farEnd < 0 || caller < 0 || farEnd > caller {
+			t.Errorf("lease %s was closed in the order %q, want its far end and then its caller", n, got)
+		}
+	}
+	if said := log.String(); !strings.Contains(said, "2 lease(s) were open when this gateway began to stop") {
+		t.Errorf("the gateway did not say how many leases it closed:\n%s", said)
+	}
+
+	// The lease nobody connected to has no listener any more.
+	if !refusesConnections(t, net.JoinHostPort(unused.Host, strconv.Itoa(unused.Port))) {
+		t.Error("the listener of an unused lease still takes a connection after the stop")
+	}
+
+	// Nothing new is carried, and a second stop has nothing to close.
+	response := askForLease(t, leaseAPI(t, lease), leasedService)
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("a lease asked for after the stop was answered %d, want 503", response.StatusCode)
+	}
+	if open := lease.Stop(); open != 0 {
+		t.Errorf("a second Stop says %d lease(s) were open, want none", open)
+	}
+	settled(t, "every slot is given back", func() bool { return len(lease.slots) == 0 })
+}
+
+// A lease that is being dialled when the gateway stops is given up, and its
+// caller is told.
+func TestAStopGivesUpALeaseThatIsBeingDialled(t *testing.T) {
+	dialling := make(chan struct{})
+	lease := NewLease([][]byte{testSecret}, documented(t, approvedService()), func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+		close(dialling)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, nil)
+	c := &carrying{t: t, lease: lease, log: &leaseLog{}, api: leaseAPI(t, lease).URL}
+
+	caller := c.connected(c.asked())
+	<-dialling
+	if open := lease.Stop(); open != 1 {
+		t.Errorf("Stop says %d lease(s) were open, want the one being dialled", open)
+	}
+	if took, did := ends(caller, 5*time.Second); !did {
+		t.Fatalf("the caller's connection was still open %s after the stop", took.Round(time.Millisecond))
+	}
+	settled(t, "the slot is given back", func() bool { return len(lease.slots) == 0 })
+}
+
+// A caller that connects to a lease as the gateway stops is not carried.
+func TestALeaseThatBeginsAfterTheStopIsNotCarried(t *testing.T) {
+	dialled := make(chan struct{}, 1)
+	lease := NewLease([][]byte{testSecret}, documented(t, approvedService()), func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		dialled <- struct{}{}
+		return nil, errors.New("nothing to dial")
+	}, nil)
+
+	lease.mu.Lock()
+	lease.stopped = true
+	lease.mu.Unlock()
+
+	near, far := pair(t)
+	lease.forward(t.Context(), far, leasedService, reachable().target)
+
+	select {
+	case <-dialled:
+		t.Fatal("a lease that began after the stop was dialled onward")
+	default:
+	}
+	if took, did := ends(near, 5*time.Second); !did {
+		t.Fatalf("its caller's connection was still open %s on", took.Round(time.Millisecond))
+	}
+}
+
+// withdrawing is an onward connection the gateway's node closes for a
+// withdrawal: reading it then gives the node's error for that, and so does
+// writing to it.
+type withdrawing struct {
+	net.Conn
+	gone chan struct{}
+	once sync.Once
+}
+
+func (w *withdrawing) withdraw() { w.once.Do(func() { close(w.gone); w.Conn.Close() }) }
+
+func (w *withdrawing) Read(p []byte) (int, error) {
+	n, err := w.Conn.Read(p)
+	select {
+	case <-w.gone:
+		return n, fmt.Errorf("%w (a flow)", tsnode.ErrWithdrawn)
+	default:
+		return n, err
+	}
+}
+
+func (w *withdrawing) Write(p []byte) (int, error) {
+	select {
+	case <-w.gone:
+		return 0, fmt.Errorf("%w (a flow)", tsnode.ErrWithdrawn)
+	default:
+		return w.Conn.Write(p)
+	}
+}
+
+func (w *withdrawing) CloseWrite() error {
+	if half, ok := w.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
+}
+
+// A lease whose onward connection the node closed for a withdrawal is closed
+// towards its caller too, and gives its slot back, though the caller never
+// hangs up. A far end that ends its stream in the ordinary way still leaves
+// the other direction open.
+func TestALeaseTheNodeClosedForAWithdrawalIsClosedTowardsItsCaller(t *testing.T) {
+	open := func(t *testing.T) (*Lease, net.Conn, net.Conn, *withdrawing) {
+		near, far := pair(t)
+		onward := &withdrawing{Conn: near, gone: make(chan struct{})}
+		lease := NewLease([][]byte{testSecret}, reachable(), func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+			return onward, nil
+		}, nil)
+		c := &carrying{t: t, lease: lease, log: &leaseLog{}, api: leaseAPI(t, lease).URL}
+		caller := c.connected(c.asked())
+		flows(t, caller, far)
+		return lease, caller, far, onward
+	}
+
+	t.Run("withdrawn", func(t *testing.T) {
+		lease, caller, _, onward := open(t)
+		onward.withdraw()
+
+		if took, did := ends(caller, 5*time.Second); !did {
+			t.Fatalf("the caller's connection was still open %s after the withdrawal", took.Round(time.Millisecond))
+		}
+		settled(t, "the lease gives its slot back with its caller still connected", func() bool { return len(lease.slots) == 0 })
+	})
+
+	t.Run("the far end ends its stream", func(t *testing.T) {
+		lease, caller, far, _ := open(t)
+		if err := far.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatalf("ending the far end's stream: %v", err)
+		}
+
+		if took, did := ends(caller, 5*time.Second); !did {
+			t.Fatalf("the caller was not told the stream had ended, %s on", took.Round(time.Millisecond))
+		}
+		// The caller can still send, and the service still hears it.
+		if _, err := caller.Write([]byte("line\n")); err != nil {
+			t.Fatalf("the caller could not write after the far end ended its stream: %v", err)
+		}
+		got := make([]byte, 5)
+		_ = far.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(far, got); err != nil {
+			t.Fatalf("the service did not hear the caller after ending its own stream: %v", err)
+		}
+		if len(lease.slots) != 1 {
+			t.Error("the lease gave its slot back while its caller could still send")
+		}
+	})
+}
+
+// The gateway closes a lease by two rules: its node's, which is the head's
+// word, and the directory's, which is the control plane's. They are the same
+// length, and what one keeps the other keeps: a service that is back inside
+// the grace keeps its lease under both, and one that stays away loses it
+// under both, at about the same time. Each sequence below is run twice, once
+// with only the node's rule changing and once with only the directory.
+func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
+	if DirectoryGrace != tsnode.Grace {
+		t.Fatalf("the directory's grace is %s and the node's rule's is %s: one would close what the other keeps", DirectoryGrace, tsnode.Grace)
+	}
+
+	type step struct {
+		after   time.Duration
+		present bool
+	}
+	sequences := map[string]struct {
+		steps []step
+		// closed is whether the lease is closed by the end, and since is the
+		// step that closes it.
+		closed bool
+		since  int
+	}{
+		"away for a second and back":              {steps: []step{{0, false}, {time.Second, true}}},
+		"away twice for a second, a second apart": {steps: []step{{0, false}, {time.Second, true}, {time.Second, false}, {time.Second, true}}},
+		"away for good":                           {steps: []step{{0, false}}, closed: true, since: 0},
+		"away, back, and away for good":           {steps: []step{{0, false}, {time.Second, true}, {time.Second, false}}, closed: true, since: 2},
+	}
+
+	admitting := []tailcfg.FilterRule{{
+		SrcIPs:   []string{gatewaySource + "/128"},
+		DstPorts: []tailcfg.NetPortRange{{IP: leasedAddress + "/128", Ports: tailcfg.PortRange{First: leasedPort, Last: leasedPort}}},
+		IPProto:  []int{6},
+	}}
+
+	// run plays one sequence against one of the two rules, and answers
+	// whether the lease was closed and how long after the step that should
+	// have closed it.
+	run := func(t *testing.T, byDirectory bool, steps []step, since int) (bool, time.Duration) {
+		var (
+			mu  sync.Mutex
+			far net.Conn
+		)
+		node, rule := tsnode.SeamedRuled(func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+			near, service := pair(t)
+			mu.Lock()
+			far = service
+			mu.Unlock()
+			return near, nil
+		}, nil, tsnode.Options{})
+		t.Cleanup(node.Close)
+		grants, err := tsnode.ParseGrants([]tsnode.ConfigGrant{{Org: leasedOrg, Address: gatewaySource, Label: "gateway"}})
+		if err != nil {
+			t.Fatalf("parsing the grants: %v", err)
+		}
+		node.SetGrants(grants)
+		if err := rule(admitting); err != nil {
+			t.Fatalf("giving the node its rules: %v", err)
+		}
+
+		directory := documented(t, approvedService())
+		lease := NewLease([][]byte{testSecret}, directory, node.DialBound, nil)
+		c := &carrying{t: t, lease: lease, directory: directory, log: &leaseLog{}, api: leaseAPI(t, lease).URL}
+
+		caller := c.connected(c.asked())
+		settled(t, "the lease dials onward", func() bool { mu.Lock(); defer mu.Unlock(); return far != nil })
+		flows(t, caller, far)
+		// The node has read its rules and admits the connection before
+		// anything is taken away: a connection it never admitted is not its
+		// to close.
+		time.Sleep(time.Second)
+
+		var decisive time.Time
+		for i, s := range steps {
+			time.Sleep(s.after)
+			switch {
+			case byDirectory && s.present:
+				c.say([]config.Service{approvedService()})
+			case byDirectory:
+				c.say([]config.Service{})
+			case s.present:
+				err = rule(admitting)
+			default:
+				err = rule(nil)
+			}
+			if err != nil {
+				t.Fatalf("giving the node its rules: %v", err)
+			}
+			if i == since {
+				decisive = time.Now()
+			}
+		}
+
+		took, did := ends(far, tsnode.Grace+4*time.Second)
+		_ = took
+		return did, time.Since(decisive)
+	}
+
+	for name, sequence := range sequences {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			type outcome struct {
+				closed bool
+				after  time.Duration
+			}
+			outcomes := make(chan outcome, 2)
+			for _, byDirectory := range []bool{false, true} {
+				go func() {
+					closed, after := run(t, byDirectory, sequence.steps, sequence.since)
+					outcomes <- outcome{closed, after}
+				}()
+			}
+			one, other := <-outcomes, <-outcomes
+
+			if one.closed != other.closed {
+				t.Fatalf("one rule closed the lease and the other kept it")
+			}
+			if one.closed != sequence.closed {
+				t.Fatalf("both rules closed the lease: %t, want %t", one.closed, sequence.closed)
+			}
+			if !sequence.closed {
+				return
+			}
+			for _, o := range []outcome{one, other} {
+				if o.after < tsnode.Grace || o.after > tsnode.Grace+3*time.Second {
+					t.Errorf("a rule closed the lease %s after its service left for good, want between %s and %s",
+						o.after.Round(10*time.Millisecond), tsnode.Grace, tsnode.Grace+3*time.Second)
+				}
+			}
+		})
+	}
+}

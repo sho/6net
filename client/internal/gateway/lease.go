@@ -199,6 +199,17 @@ type Services struct {
 	held     bool
 	leasable []config.Service
 	grants   []tsnode.Grant
+
+	// read is the directory of the last document that carried one, with the
+	// grants that came with it, and carried says there has been one. Open
+	// leases are held to this (Keeps), and new ones are made from the last
+	// document whatever it carried (Lookup).
+	carried    bool
+	read       []config.Service
+	readGrants []tsnode.Grant
+
+	// changed is who is told after every Apply.
+	changed []func()
 }
 
 // Apply records the leasable services from the document this gateway is now
@@ -220,10 +231,64 @@ func (s *Services) Apply(document *config.Document, grants []tsnode.Grant) {
 	granted := slices.Clone(grants)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.held = true
 	s.leasable = cloned
 	s.grants = granted
+	// A document with no `leasable`, or a null one, decodes to no slice at
+	// all, and one with an empty directory to an empty slice. Only the
+	// second says that every service has left.
+	if document.Leasable != nil {
+		s.carried = true
+		s.read = cloned
+		s.readGrants = granted
+	}
+	changed := slices.Clone(s.changed)
+	s.mu.Unlock()
+
+	for _, tell := range changed {
+		tell()
+	}
+}
+
+// Changed has f called after every Apply.
+func (s *Services) Changed(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.changed = append(s.changed, f)
+}
+
+// Keeps reports whether the last directory this gateway read still makes a
+// lease to that node service the connection it made when target was the
+// answer: the entry is there, it is approved, and it resolves to the same
+// destination from the same source.
+//
+// It answers true where it cannot say: before any document has carried a
+// directory, and for an entry that is there and approved whose address, port
+// or source cannot be read. Only a directory that was read and says no closes
+// a lease.
+func (s *Services) Keeps(nodeServiceID string, target Target) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if !s.carried {
+		return true
+	}
+
+	for _, service := range s.read {
+		if service.ID != nodeServiceID {
+			continue
+		}
+		if service.State != "approved" {
+			return false
+		}
+		now, err := resolve(service, s.readGrants)
+		if err != nil {
+			return true
+		}
+		return now.Source == target.Source && now.Dest == target.Dest
+	}
+
+	return false
 }
 
 // Lookup resolves a node service id to the one connection a lease would make.
@@ -248,20 +313,20 @@ func (s *Services) Lookup(nodeServiceID string) (Target, error) {
 			return Target{}, fmt.Errorf("%w: it is %s, not approved", ErrNotReachable, service.State)
 		}
 
-		return s.target(service)
+		return resolve(service, s.grants)
 	}
 
 	return Target{}, ErrUnknownService
 }
 
-// target is the address half: where the service listens, and which of this
-// gateway's own addresses may dial it.
+// resolve is the address half: where the service listens, and which of this
+// gateway's own addresses, of the grants given, may dial it.
 //
 // The organization is decided by the destination's /80 and not by the
 // document's `org` label — `tsnode.SourceFor` is the authority on that, and it
 // is the same function every other outbound connection in this binary goes
 // through. The label is carried onto the Target for diagnostics only.
-func (s *Services) target(service config.Service) (Target, error) {
+func resolve(service config.Service, grants []tsnode.Grant) (Target, error) {
 	address, err := netip.ParseAddr(service.Address)
 	if err != nil {
 		return Target{}, fmt.Errorf("%w: it carries no overlay address", ErrNotReachable)
@@ -271,7 +336,7 @@ func (s *Services) target(service config.Service) (Target, error) {
 		return Target{}, fmt.Errorf("%w: %d is not a port", ErrNotReachable, service.Port)
 	}
 
-	source, err := tsnode.SourceFor(s.grants, address)
+	source, err := tsnode.SourceFor(grants, address)
 	if err != nil {
 		return Target{}, fmt.Errorf("%w: %s", ErrNotReachable, err)
 	}
@@ -308,6 +373,26 @@ type Lease struct {
 	DialTimeout time.Duration
 	DialAttempt time.Duration
 
+	// Grace is how long a lease's service has to have been out of the
+	// directory before the lease is closed (open.go). Exported so a test need
+	// not spend three seconds on each case.
+	Grace time.Duration
+
+	// LeaveWithdrawnOpen leaves a lease open whose service has left the
+	// directory, as the node of a gateway told the same leaves open a
+	// connection its rules stop admitting. It is set before the door serves.
+	LeaveWithdrawnOpen bool
+
+	// mu guards what the gateway holds of leases under way (open.go): the
+	// ones whose caller has connected, the listeners of the ones whose caller
+	// has not, whether the gateway is stopping, and the timer that looks
+	// again at a lease whose service is out of the directory.
+	mu      sync.Mutex
+	open    map[*carried]struct{}
+	unused  map[net.Listener]struct{}
+	stopped bool
+	again   *time.Timer
+
 	secrets   [][]byte
 	directory Directory
 	dial      Dialer
@@ -336,6 +421,7 @@ func NewLease(secrets [][]byte, directory Directory, dial Dialer, logf func(stri
 		TTL:         leaseTTL,
 		DialTimeout: leaseDialTimeout,
 		DialAttempt: leaseDialAttempt,
+		Grace:       DirectoryGrace,
 
 		secrets:   secrets,
 		directory: directory,
@@ -348,6 +434,12 @@ func NewLease(secrets [][]byte, directory Directory, dial Dialer, logf func(stri
 	// wrong path is a 404 without this handler having an opinion about either.
 	lease.mux = http.NewServeMux()
 	lease.mux.HandleFunc(http.MethodPost+" "+LeasePath, lease.handle)
+
+	// A directory that can say whether it still makes a lease is asked every
+	// time it changes (open.go).
+	if keeper, ok := directory.(Keeper); ok {
+		keeper.Changed(lease.settle)
+	}
 
 	return lease
 }
@@ -459,9 +551,17 @@ func (l *Lease) handle(writer http.ResponseWriter, request *http.Request) {
 	// read in one place — and it is given back only when the lease is really
 	// over, the piped connection included: what leaseSlots bounds is what this
 	// gateway is carrying, and a connection still open is still being carried.
+	if !l.awaits(listener) {
+		_ = listener.Close()
+		<-l.slots
+		l.refuse(writer, http.StatusServiceUnavailable, "this gateway is stopping")
+		return
+	}
+
 	go func() {
 		defer func() { <-l.slots }()
-		l.hold(context.WithoutCancel(request.Context()), listener, requester.Addr(), target, time.Now().Add(l.TTL))
+		defer l.awaited(listener)
+		l.hold(context.WithoutCancel(request.Context()), listener, requester.Addr(), asked, target, time.Now().Add(l.TTL))
 	}()
 
 	writer.Header().Set("Content-Type", "application/json")
@@ -489,7 +589,7 @@ func (l *Lease) handle(writer http.ResponseWriter, request *http.Request) {
 // is over before the lease begins — so what bounds this is the expiry the
 // caller was told about and, at the outside, the process exiting. Ten seconds
 // is short enough that "at the outside" never matters.
-func (l *Lease) hold(ctx context.Context, listener net.Listener, requester netip.Addr, target Target, expiry time.Time) {
+func (l *Lease) hold(ctx context.Context, listener net.Listener, requester netip.Addr, nodeServiceID string, target Target, expiry time.Time) {
 	defer listener.Close()
 
 	if deadlined, ok := listener.(interface{ SetDeadline(time.Time) error }); ok {
@@ -525,7 +625,8 @@ func (l *Lease) hold(ctx context.Context, listener net.Listener, requester netip
 		if refusedCount > 0 {
 			l.logf("gateway: a lease bound to %s refused %d connection(s) from other sources", requester, refusedCount)
 		}
-		l.forward(ctx, conn, target)
+		l.awaited(listener)
+		l.forward(ctx, conn, nodeServiceID, target)
 
 		return
 	}
@@ -533,7 +634,10 @@ func (l *Lease) hold(ctx context.Context, listener net.Listener, requester netip
 
 // forward is the lease's one connection: dial the service on the overlay from
 // this gateway's address in that service's organization, and copy.
-func (l *Lease) forward(ctx context.Context, client net.Conn, target Target) {
+//
+// From here on the gateway holds the lease (open.go): it is closed when its
+// service leaves the directory, and when the gateway stops.
+func (l *Lease) forward(ctx context.Context, client net.Conn, nodeServiceID string, target Target) {
 	defer client.Close()
 
 	// Its own deadline, and not the process's: a dial either answers or is
@@ -542,12 +646,26 @@ func (l *Lease) forward(ctx context.Context, client net.Conn, target Target) {
 	dialCtx, cancel := context.WithTimeout(ctx, l.DialTimeout)
 	defer cancel()
 
+	held, ok := l.carry(nodeServiceID, target, client, cancel)
+	if !ok {
+		// The gateway is stopping, and carries nothing new.
+		return
+	}
+	defer l.drop(held)
+
 	upstream, attempts, err := l.dialOnward(dialCtx, target)
 	if err != nil {
-		l.logf("gateway: a lease to %s in %s could not be dialled in %d attempt(s): %v", target.Dest, target.Org, attempts, err)
+		if !l.closedByGateway(held) {
+			l.logf("gateway: a lease to %s in %s could not be dialled in %d attempt(s): %v", target.Dest, target.Org, attempts, err)
+		}
 		return
 	}
 	defer upstream.Close()
+
+	if !l.onward(held, upstream) {
+		// Closed while it was being dialled.
+		return
+	}
 
 	if attempts > 1 {
 		// Said out loud because it is the only trace of a source port the far
@@ -596,18 +714,31 @@ func (l *Lease) dialOnward(ctx context.Context, target Target) (net.Conn, int, e
 // Each direction closes only its own write half when its source reaches EOF,
 // so a protocol that half-closes — which is most of them — is not cut short in
 // the direction that is still talking. Nothing here reads what it copies.
+//
+// A copy that ends because the gateway's node closed the onward connection
+// for a withdrawal is not a half-close: nothing more goes either way. The
+// caller is told the stream has ended and then both connections are closed,
+// so the other copy ends too and the lease does not go on holding its slot
+// for a caller that never hangs up.
 func pipe(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	copyOneWay := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_, err := io.Copy(dst, src)
 		if half, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = half.CloseWrite()
+			if withdrawn(err) {
+				_ = a.Close()
+				_ = b.Close()
+			}
 			return
 		}
 		_ = dst.Close()
+		if withdrawn(err) {
+			_ = src.Close()
+		}
 	}
 
 	go copyOneWay(a, b)
