@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"tailscale.com/tailcfg"
-
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -911,10 +909,8 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 		"away, back, and away for good":           {steps: []step{{0, false}, {time.Second, true}, {time.Second, false}}, closed: true, since: 2},
 	}
 
-	admitting := []tailcfg.FilterRule{{
-		SrcIPs:   []string{gatewaySource + "/128"},
-		DstPorts: []tailcfg.NetPortRange{{IP: leasedAddress + "/128", Ports: tailcfg.PortRange{First: leasedPort, Last: leasedPort}}},
-		IPProto:  []int{6},
+	admitting := []tsnode.SeamedRule{{
+		From: netip.MustParseAddr(gatewaySource), To: netip.MustParseAddr(leasedAddress), Port: leasedPort,
 	}}
 
 	// run plays one sequence against one of the two rules, and answers

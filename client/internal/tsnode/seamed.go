@@ -25,6 +25,14 @@ func Seamed(
 	return n
 }
 
+// SeamedRule is one rule a SeamedRuled node is given: TCP from the one
+// address to the one port of the other. It is this package's own, so that a
+// test elsewhere says a rule without the engine's types.
+type SeamedRule struct {
+	From, To netip.Addr
+	Port     uint16
+}
+
 // SeamedRuled is Seamed with rules the caller gives it. What it answers
 // second gives the node other rules, as a map from its head would, and the
 // node reads them as it reads an engine's: when its stamp changes. It starts
@@ -33,7 +41,7 @@ func SeamedRuled(
 	dial func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error),
 	listen func(network, addr string) (net.Listener, error),
 	opts Options,
-) (*Node, func(rules []tailcfg.FilterRule) error) {
+) (*Node, func(rules []SeamedRule) error) {
 	// One of these for each set of rules given, so its address is the stamp.
 	type given struct{ nm *netmap.NetworkMap }
 
@@ -57,8 +65,19 @@ func SeamedRuled(
 	}
 	n.holdToRules(opts)
 
-	return n, func(rules []tailcfg.FilterRule) error {
-		matches, err := filter.MatchesFromFilterRules(rules)
+	return n, func(rules []SeamedRule) error {
+		engines := make([]tailcfg.FilterRule, 0, len(rules))
+		for _, r := range rules {
+			engines = append(engines, tailcfg.FilterRule{
+				SrcIPs: []string{netip.PrefixFrom(r.From, r.From.BitLen()).String()},
+				DstPorts: []tailcfg.NetPortRange{{
+					IP:    netip.PrefixFrom(r.To, r.To.BitLen()).String(),
+					Ports: tailcfg.PortRange{First: r.Port, Last: r.Port},
+				}},
+				IPProto: []int{6},
+			})
+		}
+		matches, err := filter.MatchesFromFilterRules(engines)
 		if err != nil {
 			return err
 		}
