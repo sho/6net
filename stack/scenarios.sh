@@ -3,13 +3,13 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f and m to o drive it
+# The control plane has two tenants here. Scenarios a to f and k to m drive it
 # as the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
-# that this file asks to listen and to fetch. In scenarios n and o one device
+# that this file asks to listen and to fetch. In scenarios k and l one device
 # is `6net serve --userspace` itself, and what is asked of it is asked by a
 # program on this machine: curl through its proxy, and a listener behind a
 # port it shares.
@@ -24,9 +24,9 @@ title_g="a person signs in, and their devices join with 6net login and reach eac
 title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login leaves, and its person's other device stays"
+title_k="a device with no interface: a program on its machine reaches 6net through its proxy, and nothing else"
+title_l="a device with no interface: a port it shares reaches the program behind it"
 title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
-title_n="a device with no interface: a program on its machine reaches 6net through its proxy, and nothing else"
-title_o="a device with no interface: a port it shares reaches the program behind it"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -106,7 +106,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme n-acme o-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -931,6 +931,99 @@ scenario_j() {
   ok "the person's other device is still listed, still live, and still holds $a"
 }
 
+scenario_k() {
+  local net ada bob a b socket mode
+  net=$(net k-acme)
+  ada=$(person k-ada "$net")
+  bob=$(person k-bob "$net")
+  device k2 "$net" "$bob"
+  client k1 "$net" "$ada" --socks5 "127.0.0.1:$SOCKS_PORT"
+  echo "socks5://127.0.0.1:$SOCKS_PORT" > "$RUN/dev/k1.proxy"
+  a=$(address k1 "$net")
+  b=$(address k2 "$net")
+  listen k2 "$b" 8080
+  listen k2 "$b" 8081
+  ok "6net serve --userspace --socks5 joined as $a"
+
+  grep -q 'with no password: any user or process on this machine can act as this device' "$RUN/log/dev-k1.log" ||
+    fail "it did not say who can use a proxy on a loopback port with no password"
+  ok "it says that any user or process on the machine can use a loopback port with no password"
+
+  refused "nothing is reachable through the proxy before anything is shared" k1 "http://[$b]:8080/"
+  share k2 "$net" 8080 k1 > /dev/null
+  carried "a program reaches the shared port through the proxy" k1 k2 "$b" 8080
+  refused "a port that was not shared does not answer through it" k1 "http://[$b]:8081/"
+
+  # The control plane answers on this machine, so only the proxy stands
+  # between a program and it.
+  curl -fsS --max-time 10 -o /dev/null "$CONTROL/healthz" || fail "the control plane does not answer directly"
+  refused "an address outside 6net's range is refused: this machine" k1 "$CONTROL/healthz"
+  refused "and so is a name, which the proxy does not look up" k1 "http://localhost:$CONTROL_PORT/healthz" \
+    --proxy "socks5h://127.0.0.1:$SOCKS_PORT"
+  refused "and an IPv4 address written as IPv6" k1 "http://[::ffff:127.0.0.1]:$CONTROL_PORT/healthz"
+  carried "the shared port still answers after the refusals" k1 k2 "$b" 8080
+
+  # Again, on a unix socket and with a password.
+  stops k1
+  socket=$RUN/dev/k1.socks
+  secret socks-k1 24
+  serves k1 --socks5 "unix:$socket" --socks5-password-file "$RUN/secrets/socks-k1"
+  up k1
+  mode=$(stat -c %a "$socket" 2> /dev/null || stat -f %Lp "$socket")
+  [ -S "$socket" ] && [ "$mode" = 600 ] || fail "the proxy's socket has mode $mode, not 600"
+  ok "started again on a unix socket, which only its owner can open (mode $mode)"
+
+  echo "socks5://localhost$socket" > "$RUN/dev/k1.proxy"
+  refused "a program without the password is refused" k1 "http://[$b]:8080/"
+  printf 'proxy-user = "6net:%s"\n' "$(cat "$RUN/secrets/socks-k1")" > "$RUN/dev/k1.curlrc"
+  carried "a program with the password reaches the shared port" k1 k2 "$b" 8080
+  if grep -qF "$(cat "$RUN/secrets/socks-k1")" "$RUN/log/dev-k1.log"; then
+    fail "the password is in the device's log"
+  fi
+}
+
+scenario_l() {
+  local net ada bob a b port=$LOCAL_PORT service deadline
+  net=$(net l-acme)
+  ada=$(person l-ada "$net")
+  bob=$(person l-bob "$net")
+  device l2 "$net" "$bob"
+  b=$(address l2 "$net")
+
+  # A program on this machine that knows nothing of 6net.
+  "$RUN/bin/stackprobe" --answer "127.0.0.1:$port" --say "l1:$port" >> "$RUN/log/dev-l1-program.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-l1-program"
+
+  client l1 "$net" "$ada" --forward-shares
+  a=$(address l1 "$net")
+  ok "6net serve --userspace --forward-shares joined as $a"
+
+  blocked "nothing is reachable before anything is shared" l2 "$b" "$a" "$port"
+  share l1 "$net" "$port" l2 > /dev/null
+  reaches "the shared port reaches the program on this machine's port $port" l2 "$b" l1 "$a" "$port"
+
+  service=$(api_ok GET "/networks/$net/services" |
+    jq -er --arg n "$(node l1)" --argjson p "$port" '.services[] | select(.node_id == $n and .port == $p) | .id')
+  api_ok DELETE "/networks/$net/services/$service" > /dev/null
+  blocked "the port closes when the share is removed" l2 "$b" "$a" "$port"
+  deadline=$((SECONDS + 30))
+  until grep -qF "share: [$a]:$port is no longer shared, closed" "$RUN/log/dev-l1.log"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the device did not say that it stopped carrying the port"
+    sleep 0.3
+  done
+  ok "the device stopped carrying it, and says so"
+
+  share l1 "$net" "$port" l2 > /dev/null
+  reaches "shared again, it answers again" l2 "$b" l1 "$a" "$port"
+
+  # The same device without --forward-shares: the share and the path are
+  # still there, and nothing on the machine can hear them.
+  stops l1
+  serves l1
+  up l1
+  blocked "without --forward-shares the same share reaches nothing" l2 "$b" "$a" "$port"
+}
+
 # claim NODE: the tenant's claim on the device as the control plane has it,
 # as "<when it lapses, to the second, or null> <whether it has>".
 claim() {
@@ -1004,99 +1097,6 @@ scenario_m() {
   ok "with the address it had, the same paths, and the daemon that never stopped"
 }
 
-scenario_n() {
-  local net ada bob a b socket mode
-  net=$(net n-acme)
-  ada=$(person n-ada "$net")
-  bob=$(person n-bob "$net")
-  device n2 "$net" "$bob"
-  client n1 "$net" "$ada" --socks5 "127.0.0.1:$SOCKS_PORT"
-  echo "socks5://127.0.0.1:$SOCKS_PORT" > "$RUN/dev/n1.proxy"
-  a=$(address n1 "$net")
-  b=$(address n2 "$net")
-  listen n2 "$b" 8080
-  listen n2 "$b" 8081
-  ok "6net serve --userspace --socks5 joined as $a"
-
-  grep -q 'with no password: any user or process on this machine can act as this device' "$RUN/log/dev-n1.log" ||
-    fail "it did not say who can use a proxy on a loopback port with no password"
-  ok "it says that any user or process on the machine can use a loopback port with no password"
-
-  refused "nothing is reachable through the proxy before anything is shared" n1 "http://[$b]:8080/"
-  share n2 "$net" 8080 n1 > /dev/null
-  carried "a program reaches the shared port through the proxy" n1 n2 "$b" 8080
-  refused "a port that was not shared does not answer through it" n1 "http://[$b]:8081/"
-
-  # The control plane answers on this machine, so only the proxy stands
-  # between a program and it.
-  curl -fsS --max-time 10 -o /dev/null "$CONTROL/healthz" || fail "the control plane does not answer directly"
-  refused "an address outside 6net's range is refused: this machine" n1 "$CONTROL/healthz"
-  refused "and so is a name, which the proxy does not look up" n1 "http://localhost:$CONTROL_PORT/healthz" \
-    --proxy "socks5h://127.0.0.1:$SOCKS_PORT"
-  refused "and an IPv4 address written as IPv6" n1 "http://[::ffff:127.0.0.1]:$CONTROL_PORT/healthz"
-  carried "the shared port still answers after the refusals" n1 n2 "$b" 8080
-
-  # Again, on a unix socket and with a password.
-  stops n1
-  socket=$RUN/dev/n1.socks
-  secret socks-n1 24
-  serves n1 --socks5 "unix:$socket" --socks5-password-file "$RUN/secrets/socks-n1"
-  up n1
-  mode=$(stat -c %a "$socket" 2> /dev/null || stat -f %Lp "$socket")
-  [ -S "$socket" ] && [ "$mode" = 600 ] || fail "the proxy's socket has mode $mode, not 600"
-  ok "started again on a unix socket, which only its owner can open (mode $mode)"
-
-  echo "socks5://localhost$socket" > "$RUN/dev/n1.proxy"
-  refused "a program without the password is refused" n1 "http://[$b]:8080/"
-  printf 'proxy-user = "6net:%s"\n' "$(cat "$RUN/secrets/socks-n1")" > "$RUN/dev/n1.curlrc"
-  carried "a program with the password reaches the shared port" n1 n2 "$b" 8080
-  if grep -qF "$(cat "$RUN/secrets/socks-n1")" "$RUN/log/dev-n1.log"; then
-    fail "the password is in the device's log"
-  fi
-}
-
-scenario_o() {
-  local net ada bob a b port=$LOCAL_PORT service deadline
-  net=$(net o-acme)
-  ada=$(person o-ada "$net")
-  bob=$(person o-bob "$net")
-  device o2 "$net" "$bob"
-  b=$(address o2 "$net")
-
-  # A program on this machine that knows nothing of 6net.
-  "$RUN/bin/stackprobe" --answer "127.0.0.1:$port" --say "o1:$port" >> "$RUN/log/dev-o1-program.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-o1-program"
-
-  client o1 "$net" "$ada" --forward-shares
-  a=$(address o1 "$net")
-  ok "6net serve --userspace --forward-shares joined as $a"
-
-  blocked "nothing is reachable before anything is shared" o2 "$b" "$a" "$port"
-  share o1 "$net" "$port" o2 > /dev/null
-  reaches "the shared port reaches the program on this machine's port $port" o2 "$b" o1 "$a" "$port"
-
-  service=$(api_ok GET "/networks/$net/services" |
-    jq -er --arg n "$(node o1)" --argjson p "$port" '.services[] | select(.node_id == $n and .port == $p) | .id')
-  api_ok DELETE "/networks/$net/services/$service" > /dev/null
-  blocked "the port closes when the share is removed" o2 "$b" "$a" "$port"
-  deadline=$((SECONDS + 30))
-  until grep -qF "share: [$a]:$port is no longer shared, closed" "$RUN/log/dev-o1.log"; do
-    [ "$SECONDS" -lt "$deadline" ] || fail "the device did not say that it stopped carrying the port"
-    sleep 0.3
-  done
-  ok "the device stopped carrying it, and says so"
-
-  share o1 "$net" "$port" o2 > /dev/null
-  reaches "shared again, it answers again" o2 "$b" o1 "$a" "$port"
-
-  # The same device without --forward-shares: the share and the path are
-  # still there, and nothing on the machine can hear them.
-  stops o1
-  serves o1
-  up o1
-  blocked "without --forward-shares the same share reaches nothing" o2 "$b" "$a" "$port"
-}
-
 # ---------------------------------------------------------------------------
 
 stop_devices() {
@@ -1110,7 +1110,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m n o g h i j"
+ORDER="f a b c d e k l m g h i j"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
