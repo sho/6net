@@ -134,9 +134,17 @@ defmodule Sixnet.Overlay.RenderWorker do
     * `:revoked` — a revoked node has no place anywhere (design §3). Its
       removal is written by `Nodes.revoke/3` in the revocation transaction,
       as a durable `removed` change. The head DELETE is the fast path.
-    * `:ungranted` — a node that has been enrolled and granted nothing has no
-      address, no name and no path. There is no document to write, and the
-      grant that gives it one enqueues the render that writes it.
+    * `:ungranted` — a node with no place in any organization has no
+      address, no name and no path. One that has been enrolled and granted
+      nothing has no document to write, and the grant that gives it one
+      enqueues the render that writes it. One that had a World, and whose last
+      grant has been ended, is written that World again with nothing of any
+      organization in it, once: no address, no name, no rule, and of its
+      records the public ones. That is a `world` change and not a `removed`
+      one: the node is still the head's, and a grant gives it a whole World
+      again. A node left with only the places it holds through a link is
+      `:ungranted` too, and its World is cut down to what those places give
+      it.
     * `:awaiting_gateway` — an organization the node holds a live grant in has
       no gateway listener yet, which is the ordinary state of a dev worktree
       before S4. Both documents name the gateway — the World resolves the
@@ -173,29 +181,39 @@ defmodule Sixnet.Overlay.RenderWorker do
       `awaiting_gateway` for exactly these nodes, on every pass, for as long as
       it lasts.
 
-      **What the node has lost is still taken away.** Waiting for one
-      organization's gateway must not keep a node in another it is out of: a
-      laptop two tenants have, whose claim in the first lapses while the
-      second is between gateways, would otherwise keep the first's addresses
-      for as long as the swap took. So when the World the node holds names an
-      address it has no live place for any more — the claim lapsed or was
-      released, the organization closed, the grant ended — that World is
-      written again without it (`Sixnet.Overlay.Render.without/3`): the
-      address, its name, its organization's records and every filter rule it
-      is an end of. Everything else stays as it was, the waiting
-      organization's part included, and the outcome is still
-      `awaiting_gateway`. The config is not written: it names a gateway, and
-      it is rendered whole when there is one. The same holds for a node left
-      with only places it holds through a link, which is `:ungranted`.
+      **What has ended is still taken away.** A node that waits goes on
+      holding the World it was last given, and that World must not carry what
+      has ended since. So a render of a waiting node works out the World it
+      would be given now, as far as that can be done without the gateway, and
+      writes the held World again cut down to it
+      (`Sixnet.Overlay.Render.within/3`): an address and its name where the
+      node has no live place for it any more, a port of a rule where the path
+      it was for has ended, the whole rule when it is left with none, and a
+      record of what is gone. It does not matter how the path ended: a reach
+      grant revoked or run out, a listener removed, a policy edited, a tag
+      taken off, a link revoked, a claim lapsed or released, an organization
+      closed, a grant ended. Each of those queues a render of both ends of
+      the path in its own transaction, as it does for nodes rendered whole,
+      and that render takes the path out at whichever end waits. A stored
+      World may be narrower than a whole render would write now and is never
+      wider: nothing is added to it, and it is written only when the cut
+      changes it. The outcome is still `awaiting_gateway`. The config is not
+      written: it names a gateway, and it is rendered whole when there is
+      one.
 
-      **What a peer has lost is taken away too.** A rule in the World it
-      holds that names a peer's address stays only while that address is some
-      node's live place. Once the peer's claim has lapsed or been released,
-      its organization closed or its grant ended, the World is written again
-      without every rule that address is an end of, as it is for an address
-      of the node's own. A path is closed at both its ends, or a node that
-      waits would go on admitting whatever came from an address its tenant
-      had been told was out.
+      One part cannot be worked out without the gateway: the platform's name
+      in the organization that waits, and the rule to that gateway's
+      listener. There is no approved listener, so a render now has neither,
+      and to cut them would be to write the empty document the swap above
+      decided against. They stay as they are held for as long as the address
+      they name is some node's live place, and go when it is not
+      (`Sixnet.Overlay.Render.awaited/3`).
+
+      **A peer is taken away the same way.** The head tells a node of a peer
+      by the rules of its World, so the rule is what has to go, at the node
+      that waits as much as at the one that does not. A path is closed at
+      both its ends, or a node that waits would go on admitting whatever came
+      from an address its tenant had been told was out.
 
       Leaving the rule would be safe only if three things held of the head,
       and the third does not. They are as its source reads
@@ -594,15 +612,18 @@ defmodule Sixnet.Overlay.RenderWorker do
       {:ok, inputs} ->
         {:ok, %{world: world(node, inputs, nil), config: config(node, inputs, nil)}}
 
-      :closed ->
-        {:closed, empty_world(node, now, nil)}
-
       {:skip, reason} ->
         {:skip, reason}
 
       # It would be given no new document. What it has lost is taken out of
       # the one it holds, which is not a document to compare.
-      {:narrow, reason, _places} ->
+      {:narrow, reason, _held} ->
+        {:skip, reason}
+
+      {:withdraw, :closed} ->
+        {:closed, empty_world(node, now, nil)}
+
+      {:withdraw, reason} ->
         {:skip, reason}
     end
   end
@@ -644,7 +665,8 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp home(%Node{} = node, now, tenant_id) do
     with {:ok, places, _lapsed} <- live_places(node.id, now, tenant_id),
          [home | _rest] = direct_places <- Enum.filter(places, &is_nil(&1.link_id)),
-         {:ok, gateways} <- gateways(direct_places, places) do
+         gateways = gateways(direct_places),
+         false <- Enum.any?(gateways, fn {_org_id, service} -> is_nil(service) end) do
       gateway = Map.fetch!(gateways, home.organization_id)
       org_egress = EgressSelection.get(home.organization_id)
       relay = selected(org_egress)
@@ -711,8 +733,8 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp documents(%Node{} = node, now) do
     case inputs(node, now) do
       {:ok, inputs} -> write(node, inputs)
-      :closed -> withdraw(node, now)
-      {:narrow, reason, places} -> narrow(node, places, reason, now)
+      {:withdraw, reason} -> withdraw(node, reason, now)
+      {:narrow, reason, inputs} -> narrow(node, inputs, reason)
       {:skip, reason} -> {:ok, reason}
     end
   end
@@ -731,56 +753,75 @@ defmodule Sixnet.Overlay.RenderWorker do
   defp inputs(%Node{status: :revoked}, _now, _tenant), do: {:skip, :revoked}
 
   defp inputs(%Node{} = node, now, tenant) do
-    with {:ok, places, lapsed} <- live_places(node.id, now, tenant),
-         direct_places = Enum.filter(places, &is_nil(&1.link_id)),
-         true <- direct_places != [] || {:narrow, :ungranted, places},
-         {:ok, gateways} <- gateways(direct_places, places) do
-      home = hd(direct_places)
-      org_ids = Enum.map(places, & &1.organization_id)
-      policies = Policies.parsed_by_org(org_ids)
-      policy_org_ids = Map.keys(policies)
-      reach_grants = ReachGrants.active_for_node(node.id, now)
-      org_egress = EgressSelection.get(home.organization_id)
-      services = services(node.id, reach_grants, org_egress, gateways, policy_org_ids)
-      grants = grants(node.id, reach_grants, services, policy_org_ids, now)
-      claims = Map.new(policy_org_ids, &{&1, Policies.claims_with_handles(&1)})
+    with {:ok, places, lapsed} <- live_places(node.id, now, tenant) do
+      direct_places = Enum.filter(places, &is_nil(&1.link_id))
+      gateways = gateways(direct_places)
+      awaited = for {org_id, nil} <- gateways, do: org_id
+      loaded = load(node, now, places, lapsed, Map.drop(gateways, awaited))
 
-      link_ctxs = Map.new(policy_org_ids, &{&1, OrgLinks.consumer_link_context(&1)})
-      links_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.links_by_id} end)
-      link_ceilings_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.link_ceilings} end)
-
-      gateway_addresses =
-        Map.new(gateways, fn {org_id, service} ->
-          {org_id, Render.address(place!(grants, service.node_id, org_id))}
-        end)
-
-      {:ok,
-       %{
-         now: now,
-         grants: grants,
-         lapsed: lapsed,
-         services: services,
-         nodes: hosts(services),
-         reach_grants: reach_grants,
-         org_egress: org_egress,
-         policies: policies,
-         claims: claims,
-         links_by_org: links_by_org,
-         link_ceilings_by_org: link_ceilings_by_org,
-         gateway_addresses: gateway_addresses,
-         gateway: %{
-           address: Map.fetch!(gateway_addresses, home.organization_id),
-           port: Map.fetch!(gateways, home.organization_id).port,
-           # The CA's rows rather than a configured PEM: S4 mints the root the
-           # gateway's leaf chains to, and `trust_pem/0` mints it on first ask,
-           # so the first document ever written already carries the bytes a
-           # node will pin. A `gateway_ca_pem` setting alongside it would be a
-           # second answer to what a node should trust. It is two certificates
-           # while one root is replacing another (`Sixnet.Overlay.CA`).
-           ca_pem: CA.trust_pem()
-         }
-       }}
+      cond do
+        direct_places == [] -> {:narrow, :ungranted, loaded}
+        awaited != [] -> {:narrow, :awaiting_gateway, Map.put(loaded, :awaited, awaited)}
+        true -> {:ok, Map.put(loaded, :gateway, gateway(loaded, hd(direct_places), gateways))}
+      end
     end
+  end
+
+  # Everything but the config's own gateway. It is loaded for a node that
+  # cannot be rendered too, with the gateways there are: what the World it
+  # holds is cut down to is what this load would write
+  # (`Sixnet.Overlay.Render.within/3`), and a gateway is needed for none of
+  # that but the platform's record in its own organization.
+  defp load(%Node{} = node, now, places, lapsed, gateways) do
+    home = Enum.find(places, &is_nil(&1.link_id))
+    org_ids = Enum.map(places, & &1.organization_id)
+    policies = Policies.parsed_by_org(org_ids)
+    policy_org_ids = Map.keys(policies)
+    reach_grants = ReachGrants.active_for_node(node.id, now)
+    # A node with only a guest's places has no home, and no relay to load.
+    org_egress = home && EgressSelection.get(home.organization_id)
+    services = services(node.id, reach_grants, org_egress, gateways, policy_org_ids)
+    grants = grants(node.id, reach_grants, services, policy_org_ids, now)
+    claims = Map.new(policy_org_ids, &{&1, Policies.claims_with_handles(&1)})
+
+    link_ctxs = Map.new(policy_org_ids, &{&1, OrgLinks.consumer_link_context(&1)})
+    links_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.links_by_id} end)
+    link_ceilings_by_org = Map.new(link_ctxs, fn {oid, ctx} -> {oid, ctx.link_ceilings} end)
+
+    gateway_addresses =
+      Map.new(gateways, fn {org_id, service} ->
+        {org_id, Render.address(place!(grants, service.node_id, org_id))}
+      end)
+
+    %{
+      now: now,
+      places: places,
+      grants: grants,
+      lapsed: lapsed,
+      services: services,
+      nodes: hosts(services),
+      reach_grants: reach_grants,
+      org_egress: org_egress,
+      policies: policies,
+      claims: claims,
+      links_by_org: links_by_org,
+      link_ceilings_by_org: link_ceilings_by_org,
+      gateway_addresses: gateway_addresses
+    }
+  end
+
+  defp gateway(loaded, home, gateways) do
+    %{
+      address: Map.fetch!(loaded.gateway_addresses, home.organization_id),
+      port: Map.fetch!(gateways, home.organization_id).port,
+      # The CA's rows rather than a configured PEM: S4 mints the root the
+      # gateway's leaf chains to, and `trust_pem/0` mints it on first ask,
+      # so the first document ever written already carries the bytes a
+      # node will pin. A `gateway_ca_pem` setting alongside it would be a
+      # second answer to what a node should trust. It is two certificates
+      # while one root is replacing another (`Sixnet.Overlay.CA`).
+      ca_pem: CA.trust_pem()
+    }
   end
 
   # This node's live grants, home first. Home is whose gateway and egress the
@@ -808,8 +849,8 @@ defmodule Sixnet.Overlay.RenderWorker do
       open |> ClaimExpiry.view(now) |> Enum.split_with(&(&1.status == :active))
 
     case {places, lapsed ++ closed} do
-      {[], []} -> {:skip, :ungranted}
-      {[], [_ | _]} -> :closed
+      {[], []} -> {:withdraw, :ungranted}
+      {[], [_ | _]} -> {:withdraw, :closed}
       {places, _out} -> {:ok, home_first(places, node_id, tenant), lapsed}
     end
   end
@@ -831,18 +872,11 @@ defmodule Sixnet.Overlay.RenderWorker do
     end)
   end
 
-  # One gateway per organization the node is live in, or nothing to render:
-  # only what the node has lost is taken out of the World it holds.
-  defp gateways(direct_places, places) do
-    gateways =
-      Map.new(direct_places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
-
-    if Enum.any?(gateways, fn {_org_id, service} -> is_nil(service) end) do
-      {:narrow, :awaiting_gateway, places}
-    else
-      {:ok, gateways}
-    end
-  end
+  # The gateway of each organization the node is live in, and nil for one
+  # that has none: then there is nothing to render, and the World the node
+  # holds is cut down to what it may still have.
+  defp gateways(direct_places),
+    do: Map.new(direct_places, &{&1.organization_id, Grants.gateway_service(&1.organization_id)})
 
   # Everything both documents read a port, a kind or a status off: this node's
   # own listeners, the far end of every path it is an end of, every gateway,
@@ -851,7 +885,7 @@ defmodule Sixnet.Overlay.RenderWorker do
     named =
       Enum.map(reach_grants, & &1.service_id) ++
         Enum.map(gateways, fn {_org_id, service} -> service.id end) ++
-        List.wrap(org_egress.selected_service_id)
+        List.wrap(org_egress && org_egress.selected_service_id)
 
     # What a policy is compiled against is the same at both ends of a rule, or
     # one end is told of a port the other keeps shut.
@@ -923,22 +957,40 @@ defmodule Sixnet.Overlay.RenderWorker do
   # The config document is left as it is. It names the home gateway and its
   # CA, which `config_for/6` cannot render without a place, and the node's
   # polls for it are refused while closed (`Sixnet.Overlay.Ingress`).
-  defp withdraw(%Node{} = node, now) do
+  defp withdraw(%Node{} = node, reason, now) do
     case Store.latest_world(node.id) do
       nil ->
-        {:ok, :closed}
+        {:ok, reason}
 
       latest ->
-        world = empty_world(node, now, latest)
+        {version, world} = withdrawn(node, reason, now, latest)
 
         if moved?(world, latest) do
-          with {:ok, {_revision, _change}} <-
-                 Store.put_world(Repo, node.id, Render.renderer_version(), world),
-               do: {:ok, {:closed, true}}
+          with {:ok, {_revision, _change}} <- Store.put_world(Repo, node.id, version, world),
+               do: {:ok, {reason, true}}
         else
-          {:ok, :closed}
+          {:ok, reason}
         end
     end
+  end
+
+  defp withdrawn(%Node{} = node, :closed, now, latest),
+    do: {Render.renderer_version(), empty_world(node, now, latest)}
+
+  # A node with no place and none lapsed or closed: its last grant was ended.
+  # It may be given a place again, or be revoked, and until then the World it
+  # holds is cut down to what one with no place carries: no address, no name,
+  # no rule, and of its records the public ones. That is a cut and not a new
+  # World, so the rest stays as it was held, the relay map among it: a node
+  # nothing renders is still one that has not been given the newest map
+  # (`Sixnet.Overlay.DerpConvergence`).
+  defp withdrawn(%Node{} = node, :ungranted, now, latest) do
+    world =
+      latest.rendered
+      |> Render.within(empty_world(node, now, latest))
+      |> Map.put("revision", next_revision(latest))
+
+    {world["renderer_version"], world}
   end
 
   # ── What cannot be rendered, less what was lost ───────────────────────────
@@ -948,13 +1000,11 @@ defmodule Sixnet.Overlay.RenderWorker do
   # address of a peer that is no live place any more, and is otherwise left as
   # it is: see `:awaiting_gateway` in the moduledoc. A node whose World names
   # nothing that is gone writes nothing, as before.
-  defp narrow(%Node{} = node, places, reason, now) do
-    kept = Enum.map(places, &Render.address/1)
-
-    with %{rendered: %{"addresses" => held_addresses} = held} = latest <-
-           Store.latest_world(node.id),
-         [_ | _] = gone <- (held_addresses -- kept) ++ ended(held, held_addresses, now) do
-      world = held |> Render.without(gone, kept) |> Map.put("revision", next_revision(latest))
+  defp narrow(%Node{} = node, inputs, reason) do
+    with %{rendered: %{"addresses" => _held} = held} = latest <- Store.latest_world(node.id),
+         world = cut(node, held, inputs, latest),
+         true <- world != held do
+      world = Map.put(world, "revision", next_revision(latest))
 
       with {:ok, {_revision, _change}} <-
              Store.put_world(Repo, node.id, world["renderer_version"], world),
@@ -962,6 +1012,18 @@ defmodule Sixnet.Overlay.RenderWorker do
     else
       _nothing_lost -> {:ok, reason}
     end
+  end
+
+  # The World the node holds, less what a render of it now would not write,
+  # and less every rule to an address that is no node's live place.
+  defp cut(%Node{} = node, held, inputs, latest) do
+    awaited = Map.get(inputs, :awaited, [])
+    waiting = Enum.filter(inputs.places, &(&1.organization_id in awaited))
+    spared = Render.awaited(held, waiting, setting(:platform_hostname))
+    world = Render.within(held, world(node, inputs, latest), spared)
+    kept = world["addresses"]
+
+    Render.without(world, ended(world, kept, inputs.now), kept)
   end
 
   # The addresses a held World's rules name, other than the node's own, that
@@ -1061,6 +1123,7 @@ defmodule Sixnet.Overlay.RenderWorker do
         links_by_org: inputs.links_by_org,
         link_ceilings_by_org: inputs.link_ceilings_by_org,
         computer: computer?(node),
+        awaited: Map.get(inputs, :awaited, []),
         now: inputs.now
       }
     )

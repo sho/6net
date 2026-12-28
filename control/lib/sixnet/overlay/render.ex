@@ -234,7 +234,11 @@ defmodule Sixnet.Overlay.Render do
     * `:public_records` — `{name, ip_address}` pairs mirroring the public
       DNS for names under the base domain; see "Public records" below.
     * `:derp_map` — rendered verbatim, it is configuration;
-    * `:now` — the clock the liveness gate is judged against.
+    * `:now` — the clock the liveness gate is judged against;
+    * `:awaited` — the organizations the node is live in that have no gateway,
+      where there are any. Then this is not a World to write: it has no
+      platform record for those, and `within/3` cuts the World the node holds
+      down to it. Without the key a gateway that is missing raises, as above.
 
   `org_egress` is not read. It is in the signature so the worker holds one
   input tuple for both documents: an egress path is an ordinary reach grant
@@ -328,17 +332,176 @@ defmodule Sixnet.Overlay.Render do
       "addresses" => Enum.map(own, &address/1),
       "names" => Enum.map(own, &name(&1, opts.base_domain)),
       "dns" =>
-        Enum.map(
-          own_direct,
-          &%{
-            "name" => opts.platform_hostname,
-            "addr" => fetch_gateway!(opts.gateway_addresses, &1.organization_id)
-          }
-        ) ++ Enum.map(opts.public_records, &public_record!(&1, opts.base_domain)) ++ link_dns,
+        (own_direct
+         |> Enum.reject(&(&1.organization_id in Map.get(opts, :awaited, [])))
+         |> Enum.map(
+           &%{
+             "name" => opts.platform_hostname,
+             "addr" => fetch_gateway!(opts.gateway_addresses, &1.organization_id)
+           }
+         )) ++ Enum.map(opts.public_records, &public_record!(&1, opts.base_domain)) ++ link_dns,
       "filters" => filters,
       "derp_map" => opts.derp_map
     }
     |> computer(opts.computer)
+  end
+
+  @doc """
+  A World as it was rendered, cut down to what `now` carries: the World
+  `world_for/6` makes of the node today. Nothing is added to it.
+
+  For `Sixnet.Overlay.RenderWorker` when it cannot render the node whole. A
+  node goes on holding the World it was last given, and that World must not
+  admit what has ended since. Section by section:
+
+    * `addresses` and `names` — those `now` has. They are the node's live
+      places, a place it holds as a guest through a link among them.
+    * `filters` — of each rule, the ports `now` has a rule for between the
+      same two ends. A rule left with none goes. This is where a peer is
+      taken away too: the head tells a node of a peer by the rules of its
+      World, and has nothing else to go by.
+    * `dns` — the records `now` has: the platform's name in each
+      organization, the public records, and a linked organization's names,
+      which `now` writes only where a rule reaches them.
+
+  Everything else is configuration and stays as it was: the relay map, the
+  base domain, the node's id on the head, whether it is a computer's.
+
+  ## What cannot be asked of `now`
+
+  `spared` are the addresses the held World resolves the platform's name to
+  in the organizations that have no gateway (`awaited/3`). Those gateways are
+  what the node is waiting for, so `now` has no record for them and no rule
+  to them: a path to a gateway is one to its approved listener, and there is
+  none. A record that resolves to one of them, and a rule to one of them,
+  stays as it is. It is the way back to the mothership that a node keeps
+  through a gateway's replacement (`Sixnet.Overlay.RenderWorker`,
+  `:awaiting_gateway`), and what ends it is that address being no node's live
+  place any more, which the worker looks up for itself. A rule *from* one of
+  them is not spared: the gateway's paths to a node's listeners are the
+  node's own listeners' to lose, and `now` has them for as long as they
+  stand.
+
+  ## Two shapes of rule
+
+  The held World and `now` may be of different versions, since a policy can
+  come or go while a node waits. A rule is compared as what it lets through.
+  One with no `protos` lets every protocol through, so it keeps a port only
+  where `now` has a rule with none; one with `protos` keeps what `now` lets
+  each of them through, by a rule for that protocol or by one for all. The
+  rule that is left is in the shape it was held in. A rule in neither shape
+  stays only if `now` has the same one.
+  """
+  @spec within(map(), map(), [String.t()]) :: map()
+  def within(held, now, spared \\ []) do
+    spared = MapSet.new(spared)
+    live = MapSet.new(Map.get(now, "addresses", []))
+    addresses = Map.get(held, "addresses", [])
+    names = Map.get(held, "names", [])
+    records = MapSet.new(Map.get(now, "dns", []))
+
+    names =
+      if length(names) == length(addresses),
+        do: for({address, name} <- Enum.zip(addresses, names), address in live, do: name),
+        else: []
+
+    Map.merge(held, %{
+      "addresses" => Enum.filter(addresses, &(&1 in live)),
+      "names" => names,
+      "dns" => Enum.filter(Map.get(held, "dns", []), &(&1 in records or &1["addr"] in spared)),
+      "filters" => cut(Map.get(held, "filters", []), Map.get(now, "filters", []), spared)
+    })
+  end
+
+  @doc """
+  The addresses a held World resolves the platform's name to in the
+  organizations of `places`: the node's live places in organizations that
+  have no gateway. See `within/3`.
+  """
+  @spec awaited(map(), [NodeGrant.t()], String.t()) :: [String.t()]
+  def awaited(held, places, platform_hostname) do
+    waiting = MapSet.new(places, &net80(address(&1)))
+
+    for %{"name" => ^platform_hostname, "addr" => addr} <- Map.get(held, "dns", []),
+        net80(addr) in waiting,
+        uniq: true,
+        do: addr
+  end
+
+  defp cut(held, now, spared) do
+    passes = passes(now)
+
+    Enum.flat_map(held, fn rule ->
+      if to?(rule, spared),
+        do: [rule],
+        else: cut_rule(rule, Map.get(passes, {rule["src"], rule["dst"]}, %{}), now)
+    end)
+  end
+
+  defp to?(rule, addresses) do
+    rule["dst"]
+    |> List.wrap()
+    |> Enum.any?(&(is_binary(&1) and hd(String.split(&1, "/")) in addresses))
+  end
+
+  # What `now` lets through between each two ends: by protocol, and under
+  # `nil` for every protocol, the ranges of ports.
+  defp passes(rules) do
+    for rule <- rules, ranges = ranges(rule), proto <- rule["protos"] || [nil], reduce: %{} do
+      passes ->
+        Map.update(passes, {rule["src"], rule["dst"]}, %{proto => ranges}, fn by_proto ->
+          Map.update(by_proto, proto, ranges, &(&1 ++ ranges))
+        end)
+    end
+  end
+
+  defp ranges(%{"port_ranges" => ranges}) when is_list(ranges),
+    do: for([first, last] <- ranges, do: {first, last})
+
+  defp ranges(%{"ports" => ports}) when is_list(ports), do: Enum.map(ports, &{&1, &1})
+  defp ranges(_rule), do: nil
+
+  defp cut_rule(%{"ports" => ports} = rule, passes, _now) when is_list(ports) do
+    let = let_through(rule, passes)
+
+    case Enum.filter(ports, fn port -> Enum.any?(let, fn {a, b} -> port in a..b//1 end) end) do
+      [] -> []
+      left -> [%{rule | "ports" => left}]
+    end
+  end
+
+  defp cut_rule(%{"port_ranges" => held} = rule, passes, _now) when is_list(held) do
+    let = let_through(rule, passes)
+
+    left =
+      for [first, last] <- held,
+          {a, b} <- let,
+          max(first, a) <= min(last, b),
+          do: {max(first, a), min(last, b)}
+
+    case Compiler.merge_port_ranges(left) do
+      [] -> []
+      left -> [%{rule | "port_ranges" => Enum.map(left, fn {a, b} -> [a, b] end)}]
+    end
+  end
+
+  defp cut_rule(rule, _passes, now), do: if(rule in now, do: [rule], else: [])
+
+  # The ranges every protocol of the rule is let through on.
+  defp let_through(rule, passes) do
+    every = Map.get(passes, nil, [])
+
+    case rule["protos"] do
+      protos when is_list(protos) and protos != [] ->
+        protos
+        |> Enum.map(&Compiler.merge_port_ranges(every ++ Map.get(passes, &1, [])))
+        |> Enum.reduce(fn ranges, let ->
+          for {a, b} <- ranges, {c, d} <- let, max(a, c) <= min(b, d), do: {max(a, c), min(b, d)}
+        end)
+
+      _every_protocol ->
+        Compiler.merge_port_ranges(every)
+    end
   end
 
   @doc """
