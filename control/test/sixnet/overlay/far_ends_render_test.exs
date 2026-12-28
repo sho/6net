@@ -34,6 +34,8 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.ReconcileWorker
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
@@ -53,6 +55,13 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
 
   defp network! do
     platform!()
+    placed!()
+  end
+
+  # A network of another tenant on the platform that is there: two machines'
+  # nodes, and the platform's gateway placed in it, which is one node whatever
+  # the number of networks.
+  defp placed! do
     credential = credential!()
     network = network!(credential)
     place_gateway!(credential, network)
@@ -149,6 +158,49 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert Renders.stale_node_ids(slack_seconds: 0) == []
 
       assert declared_by_heartbeat(ctx) == :declared
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+    end
+  end
+
+  describe "the reconciler's comparison, of an organization with more doors than one" do
+    setup ctx do
+      open_every_port(ctx)
+      run_queue()
+      door!(ctx)
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+      :ok
+    end
+
+    # It keeps one moment for an organization, the latest at which any door
+    # on a port the policy names was declared or removed. An earlier door,
+    # rendered since, must not hide a later one.
+    test "a later door on the same port, on another machine: every node again", ctx do
+      appended!(ctx, ctx.other, @door)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+
+      run_all(network(ctx))
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+    end
+
+    test "a later door on another port the policy names: every node again", ctx do
+      appended!(ctx, ctx.other, @door + 10)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+
+      run_all(network(ctx))
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+    end
+
+    test "the first door removed, with a later one standing: every node again", ctx do
+      appended!(ctx, ctx.other, @door + 10)
+      run_all(network(ctx))
+
+      [id] =
+        Repo.all(
+          from(s in NodeService, where: s.node_id == ^ctx.node and s.port == @door, select: s.id)
+        )
+
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
       Repo.delete_all(Oban.Job)
       assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
     end
@@ -430,6 +482,26 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert Compiler.names_port?(later, 7470)
       refute Compiler.names_port?(later, 7471)
 
+      # So is the second `ip` of a grants rule or an exports rule, which is
+      # what `"ip": ["tcp:22", "tcp:7470"]` compiles to.
+      for key <- ["grants", "exports"] do
+        two = %{
+          key => [
+            %{
+              "dst" => ["*"],
+              "ip" => [
+                %{"proto" => "tcp", "port_ranges" => [[22, 22]]},
+                %{"proto" => "tcp", "port_ranges" => [[7470, 7470]]}
+              ]
+            }
+          ]
+        }
+
+        assert Compiler.names_port?(two, 7470)
+        assert Compiler.names_port?(two, 22)
+        refute Compiler.names_port?(two, 7471)
+      end
+
       # A stored policy carries every key, the empty ones as empty lists.
       empty = %{"acls" => [], "grants" => [], "exports" => [], "tests" => [], "hosts" => %{}}
       refute Compiler.names_port?(empty, 7470)
@@ -437,6 +509,230 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       refute Compiler.names_port?(%{}, 7470)
       refute Compiler.names_port?(%{"acls" => nil}, 7470)
       refute Compiler.names_port?(nil, 7470)
+    end
+  end
+
+  describe "whether a rule names a port, of a policy the parser did not write" do
+    @describetag linked: true
+
+    # The question is asked inside the transaction that declares a service, so
+    # it has an answer for any document: a range it cannot read names every
+    # port, which queues renders that change nothing and fails no declaration.
+    test "a range that is not two ports, or ranges that are no list, name every port" do
+      acls = fn ranges ->
+        %{"acls" => [%{"dst" => [%{"target" => "*", "port_ranges" => ranges}]}]}
+      end
+
+      grants = fn ranges ->
+        %{"grants" => [%{"dst" => ["*"], "ip" => [%{"proto" => "tcp", "port_ranges" => ranges}]}]}
+      end
+
+      for policy <- [acls, grants],
+          ranges <- [
+            [[22]],
+            [[22, 22, 22]],
+            [[]],
+            [22],
+            [["22", "22"]],
+            [[22, nil]],
+            [%{"first" => 22, "last" => 22}],
+            [nil],
+            "22",
+            22,
+            nil,
+            %{}
+          ] do
+        assert Compiler.names_port?(policy.(ranges), 7470), inspect(ranges)
+      end
+
+      # One that can be read is, beside one that cannot.
+      assert Compiler.names_port?(acls.([[22, 22], [7470]]), 7470)
+      refute Compiler.names_port?(acls.([[22, 22]]), 7470)
+    end
+
+    test "a declaration under such a policy is made, and queues every node", ctx do
+      ctx = Map.merge(ctx, network!())
+      open_every_port(ctx)
+      run_queue()
+
+      {1, _} =
+        Repo.update_all(
+          from(p in "network_policies",
+            where: p.organization_id == type(^ctx.network, Ecto.UUID)
+          ),
+          set: [
+            parsed_policy: %{
+              "acls" => [
+                %{
+                  "action" => "accept",
+                  "src" => ["*"],
+                  "dst" => [%{"target" => "*", "port_ranges" => [[22]]}]
+                }
+              ]
+            }
+          ]
+        )
+
+      assert declared_by_heartbeat(ctx) == :declared
+      assert queued() == network(ctx)
+    end
+  end
+
+  describe "two organizations whose policies differ on the port" do
+    # This one's policy opens every port, the door's among them; the other's
+    # opens 22 and no more. Each organization's door is answered by its own
+    # policy, in the queue and in the reconciler's comparison alike.
+    setup ctx do
+      there = placed!()
+      open_every_port(ctx)
+      policy!(there, ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:22"] } ] }))
+      run_queue()
+      assert there.gateway == ctx.gateway
+      {:ok, there: there}
+    end
+
+    test "a door where the policy names its port: every node of that organization, and no " <>
+           "machine of the other",
+         %{there: there} = ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      assert queued() == network(ctx)
+
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+      run_all(network(ctx))
+
+      # And the other's door, declared after: the first organization's policy
+      # is not what answers for it.
+      assert declared_by_heartbeat(there) == :declared
+      assert queued() == [there.node]
+      Repo.delete_all(Oban.Job)
+      assert Renders.stale_node_ids(slack_seconds: 0) == [there.node]
+    end
+
+    test "a door where the policy does not: its host alone", %{there: there} do
+      assert declared_by_heartbeat(there) == :declared
+      assert queued() == [there.node]
+
+      Repo.delete_all(Oban.Job)
+      assert Renders.stale_node_ids(slack_seconds: 0) == [there.node]
+    end
+  end
+
+  describe "which render a queue takes first" do
+    setup ctx do
+      open_every_port(ctx)
+      run_queue()
+      {:ok, there: placed!()}
+    end
+
+    test "the far ends of a shut port wait behind the host's own render and behind another " <>
+           "organization's, though that one was queued after them",
+         %{there: there} = ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+
+      # Another organization's render, queued once the far ends are waiting.
+      path = "#{there.base}/nodes/#{there.other}/services/9100"
+      call!(there.credential, :put, path, 200, %{kind: "api"})
+
+      assert priorities() == %{ctx.node => 0, ctx.gateway => 1, ctx.other => 1, there.other => 0}
+
+      assert [ctx.node, there.other] == Enum.take(taken_in_order(), 2)
+    end
+
+    test "every one of a burst's far ends waits behind a render queued last of all",
+         %{there: there} = ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      [id] = Repo.all(from(s in NodeService, where: s.port == @door, select: s.id))
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      assert declared_by_heartbeat(ctx) == :declared
+
+      path = "#{there.base}/nodes/#{there.node}/services/9100"
+      call!(there.credential, :put, path, 200, %{kind: "api"})
+
+      order = taken_in_order()
+      assert Enum.sort(Enum.take(order, 2)) == Enum.sort([ctx.node, there.node])
+      assert Enum.sort(Enum.drop(order, 2)) == Enum.sort([ctx.other, ctx.gateway])
+    end
+
+    test "a node waiting as a far end is brought forward by a render of its own, queued in " <>
+           "a transaction",
+         ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      assert priorities()[ctx.other] == 1
+
+      path = "#{ctx.base}/nodes/#{ctx.other}/services/9100"
+      call!(ctx.credential, :put, path, 200, %{kind: "api"})
+      assert priorities() == %{ctx.node => 0, ctx.gateway => 1, ctx.other => 0}
+    end
+
+    # A sweep is not a fact. The reconciler's pass names a far end within its
+    # slack because its render is waiting, and must not bring it forward.
+    test "a sweep outside a transaction leaves a waiting far end where it is, and queues " <>
+           "a node with no job waiting first of all",
+         %{there: there} = ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      assert priorities() == %{ctx.node => 0, ctx.gateway => 1, ctx.other => 1}
+
+      refute Repo.in_transaction?()
+
+      assert {:ok, [%Oban.Job{priority: 1, conflict?: true}, %Oban.Job{priority: 0}]} =
+               RenderWorker.enqueue([ctx.other, there.other])
+
+      assert priorities() ==
+               %{ctx.node => 0, ctx.gateway => 1, ctx.other => 1, there.other => 0}
+    end
+
+    test "the reconciler's pass does the same: every far end keeps its place", ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      before = priorities()
+      assert before == %{ctx.node => 0, ctx.gateway => 1, ctx.other => 1}
+
+      # It names all three, the far ends among them, and joins their jobs.
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+      assert :ok = perform_job(ReconcileWorker, %{})
+      assert Map.take(priorities(), network(ctx)) == before
+    end
+
+    test "inside a transaction a node joined to a waiting job is left with the smaller " <>
+           "number of the two",
+         ctx do
+      {:ok, :ok} =
+        Repo.transaction(fn ->
+          assert {:ok, [%Oban.Job{priority: 2}]} =
+                   RenderWorker.enqueue([ctx.other], Oban, priority: 2)
+
+          assert {:ok, [%Oban.Job{priority: 1, conflict?: true}]} =
+                   RenderWorker.enqueue([ctx.other], Oban, priority: 1)
+
+          assert priorities() == %{ctx.other => 1}
+
+          assert {:ok, [%Oban.Job{priority: 1, conflict?: true}]} =
+                   RenderWorker.enqueue([ctx.other], Oban, priority: 2)
+
+          assert priorities() == %{ctx.other => 1}
+
+          assert {:ok, [%Oban.Job{priority: 0, conflict?: true}, %Oban.Job{priority: 0}]} =
+                   RenderWorker.enqueue([ctx.other, ctx.node])
+
+          :ok
+        end)
+
+      assert priorities() == %{ctx.other => 0, ctx.node => 0}
+    end
+
+    test "a node waiting for a render of its own is not put back by being a far end", ctx do
+      path = "#{ctx.base}/nodes/#{ctx.other}/services/9100"
+      call!(ctx.credential, :put, path, 200, %{kind: "api"})
+      assert priorities() == %{ctx.other => 0}
+
+      assert declared_by_heartbeat(ctx) == :declared
+      assert priorities() == %{ctx.node => 0, ctx.gateway => 1, ctx.other => 0}
+
+      # Nor by a render that may wait, asked for by itself.
+      assert {:ok, [%Oban.Job{priority: 0}]} =
+               RenderWorker.enqueue([ctx.other], Oban, RenderWorker.behind())
+
+      assert priorities()[ctx.other] == 0
     end
   end
 
@@ -452,9 +748,42 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert beat(link.partner, host, node_credential!(host), body).status == 204
       assert link.ada_laptop in queued()
 
+      # They wait behind the host's own render, as the far ends at home do.
+      assert priorities()[host] == 0
+      assert priorities()[link.ada_laptop] == 1
+
+      # For a queue that lost them, the reconciler's comparison names the
+      # other organization's nodes too: every one the event queued.
+      owed = queued()
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == owed
+      {:ok, _jobs} = RenderWorker.enqueue(owed)
+
       run_queue()
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
       assert ranges(link.ada_laptop, to) == [[7460, 7469], [7471, 7480]]
       assert ranges(host, to) == [[7460, 7469], [7471, 7480]]
+    end
+
+    test "once the link is revoked: the other organization's nodes are neither queued nor " <>
+           "named by the reconciler's comparison" do
+      %{link: link, host: host} = exported!("tcp:7460-7480")
+      runner = node_credential!(host)
+      {:ok, _revoked} = OrgLinks.revoke(Actor.system(:test), link.partner_org, link.link_id)
+      run_all(Renders.stale_node_ids(slack_seconds: 0))
+      Repo.delete_all(Oban.Job)
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+
+      body = %{version: "0.4.1", services: [%{kind: "vmrunner", port: @door}]}
+      assert beat(link.partner, host, runner, body).status == 204
+
+      # The exporting organization's own, whose policy names the port still.
+      owed = queued()
+      assert host in owed
+      assert link.ada_laptop not in owed
+
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == owed
     end
 
     test "on a port the export does not name: the other organization's nodes are not " <>
@@ -466,6 +795,7 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       body = %{version: "0.4.1", services: [%{kind: "vmrunner", port: @door}]}
       assert beat(link.partner, host, node_credential!(host), body).status == 204
       assert queued() == [host]
+      assert Renders.stale_node_ids(slack_seconds: 0) == [host]
 
       run_all([host, link.ada_laptop])
       assert Store.latest_world(link.ada_laptop).id == before
@@ -550,6 +880,36 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     %{link: link, host: host, to: "#{guest_address(guest)}/128"}
   end
 
+  # A runner's door as its ledger records one declared, which queues nothing:
+  # what the reconciler's comparison alone can find.
+  defp appended!(ctx, node, port) do
+    {:ok, _appended, %NodeService{}} =
+      Ledger.append_now_projected(
+        Repo,
+        NodeServiceEvent.ledger_spec(),
+        UUIDv7.generate(),
+        Actor.system(:test, network_id: ctx.network),
+        [
+          %{
+            kind: "declared",
+            payload: %{
+              "node_id" => node,
+              "organization_id" => ctx.network,
+              "kind" => "vmrunner",
+              "port" => port,
+              "destination" => nil,
+              "desk_machine_id" => nil,
+              "reach" => nil,
+              "carry" => nil
+            }
+          }
+        ],
+        organization_id: ctx.network
+      )
+
+    :ok
+  end
+
   # ── Asking ────────────────────────────────────────────────────────────────
 
   # The network's nodes: the two machines and its gateway.
@@ -600,6 +960,43 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     for(%{args: args} <- all_enqueued(worker: RenderWorker), do: args["node_id"])
     |> Enum.uniq()
     |> Enum.sort()
+  end
+
+  # The priority of every render job waiting, by its node. One job a node.
+  defp priorities do
+    jobs = all_enqueued(worker: RenderWorker)
+    by_node = Map.new(jobs, &{&1.args["node_id"], &1.priority})
+    assert map_size(by_node) == length(jobs)
+    by_node
+  end
+
+  # Has the queue take every job that waits, one at a time, and answers the
+  # nodes in the order their renders ran. One at a time because that is the
+  # order Oban fetches in: of the jobs it takes together, which a queue then
+  # runs side by side, it promises no order.
+  defp taken_in_order do
+    test = self()
+    handler = "taken-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:sixnet, :overlay, :render],
+      fn _event, _measured, %{node_id: node}, _config -> send(test, {:rendered, node}) end,
+      nil
+    )
+
+    waiting = length(all_enqueued(worker: RenderWorker))
+    one_at_a_time = [queue: :overlay, with_limit: 1, with_recursion: true]
+
+    assert %{success: ^waiting, failure: 0} =
+             Oban.drain_queue(one_at_a_time ++ [with_safety: false])
+
+    :telemetry.detach(handler)
+
+    for _job <- 1..waiting//1 do
+      assert_received {:rendered, node}
+      node
+    end
   end
 
   # Runs the render jobs that wait, those and no others, and leaves the queue

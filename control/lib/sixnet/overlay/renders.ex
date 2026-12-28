@@ -47,10 +47,11 @@ defmodule Sixnet.Overlay.Renders do
       arrival and its end move the rule in every node's copy. A port no rule
       names is in nobody's copy (`names_port?/2` there; here a path over the
       stored policy, true of a port any `port_ranges` in it holds). By the
-      service's kind and the policy as they are now.
+      service's kind and the policy as they are now. It reaches the nodes of
+      every organization this one exports to over an active link as well,
+      whose ceiling is compiled from the same ports.
       `Sixnet.Overlay.Services` queues the same nodes in the transaction that
-      writes the event, and the nodes of the organizations this one exports
-      to, which this comparison does not reach.
+      writes the event.
 
   The other two are not events at all, and that is the point of them: they are
   the two ways a node's World can stop being true while every ledger stays
@@ -163,6 +164,37 @@ defmodule Sixnet.Overlay.Renders do
   @kinds Enum.map_join(Kinds.names(), ", ", &"'#{&1}'")
   @for_others Enum.map_join(Kinds.for_others(), ", ", &"'#{&1}'")
 
+  # The three sets at the head are the last signal of a policy, worked out
+  # once for the statement and not once for each node, which is what the
+  # other arms do and what this one cannot afford: asked of each node it read
+  # every service of the node's organizations and walked the policy for each,
+  # and a pass over four hundred nodes ran past the statement's timeout, so
+  # that no render owed for any reason was found.
+  #
+  #   * `doors`: each port a service that is not for others holds or has held
+  #     in an organization that has a policy, with the latest moment an event
+  #     took it out of the rules or put it back. It starts from the policies,
+  #     of which there are few, takes their services of those kinds, and reads
+  #     each one's own events by `(node_service_id, seq)`: a service has a
+  #     handful, since a declaration that finds it standing appends nothing.
+  #     The events of every other service, which are most of the ledger, are
+  #     not read, so it grows with the doors and not with the ledger. No time
+  #     bounds it, because the time that matters is each node's own mark; the
+  #     comparison against the mark is made per node below, as for every arm.
+  #   * `shut`: of those, the ports a rule of the policy names, to one moment
+  #     for each organization. The policy is walked once for each port, after
+  #     the kinds have left few. The path is true of a port that any
+  #     `port_ranges` anywhere in the stored document holds, whichever grant
+  #     it belongs to and whether or not `Compiler.names_port?/2` would read
+  #     that grant. That can only name a port the compiler would not, which
+  #     costs a render that changes nothing and loses none.
+  #   * `far_ends`: the organization itself, and every organization it exports
+  #     to over an active link. A link to a closed organization is not left
+  #     out, as it is where the event is queued: that too only names more.
+  #
+  # `MATERIALIZED`, so that the planner cannot fold a set back into the
+  # per-node question.
+  #
   # `EXISTS` rather than `max(...)`: the question is whether ANY signal
   # outruns the mark, so the predicate goes inside and Postgres stops at the
   # first row that answers it. The arms are `UNION ALL` and not `UNION` for the
@@ -183,6 +215,37 @@ defmodule Sixnet.Overlay.Renders do
   # fixed for each outer row, so `reach_grants_expires_at_index` is driven from
   # there and the volatile upper bound only rejects the tail.
   @stale_sql """
+  WITH doors AS MATERIALIZED (
+    SELECT s.organization_id, s.port, max(e.inserted_at) AS at
+      FROM network_policies np
+      JOIN node_services s ON s.organization_id = np.organization_id
+      JOIN node_service_events e ON e.node_service_id = s.id
+     WHERE np.parsed_policy IS NOT NULL
+       AND s.kind NOT IN (#{@for_others})
+       AND (s.kind IN (#{@kinds}) OR s.reach IS NULL OR s.reach NOT IN ('open', 'owner'))
+       AND e.kind IN ('declared', 'removed')
+     GROUP BY s.organization_id, s.port
+  ),
+  shut AS MATERIALIZED (
+    SELECT d.organization_id, max(d.at) AS at
+      FROM doors d
+      JOIN network_policies np ON np.organization_id = d.organization_id
+     WHERE jsonb_path_exists(
+             np.parsed_policy,
+             '$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)',
+             jsonb_build_object('port', d.port)
+           )
+     GROUP BY d.organization_id
+  ),
+  far_ends AS MATERIALIZED (
+    SELECT sh.organization_id, sh.at
+      FROM shut sh
+    UNION ALL
+    SELECT l.consumer_org_id, sh.at
+      FROM shut sh
+      JOIN org_links l ON l.provider_org_id = sh.organization_id
+     WHERE l.status = 'active'
+  )
   SELECT n.id
   FROM nodes n
   LEFT JOIN overlay_render_marks m ON m.node_id = n.id
@@ -235,22 +298,10 @@ defmodule Sixnet.Overlay.Renders do
              AND g.node_id = n.id
              AND g.status = 'active'
           UNION ALL
-          SELECT e.inserted_at
-            FROM node_service_events e
-            JOIN node_services s ON s.id = e.node_service_id
-            JOIN network_policies np ON np.organization_id = s.organization_id
-            JOIN node_grants g ON g.organization_id = s.organization_id
-           WHERE np.parsed_policy IS NOT NULL
-             AND e.kind IN ('declared', 'removed')
-             AND s.kind NOT IN (#{@for_others})
-             AND (s.kind IN (#{@kinds}) OR s.reach IS NULL OR s.reach NOT IN ('open', 'owner'))
-             AND jsonb_path_exists(
-                   np.parsed_policy,
-                   '$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)',
-                   jsonb_build_object('port', s.port)
-                 )
-             AND g.node_id = n.id
-             AND g.status = 'active'
+          SELECT f.at
+            FROM far_ends f
+            JOIN node_grants g ON g.organization_id = f.organization_id
+           WHERE g.node_id = n.id AND g.status = 'active'
           UNION ALL
           SELECT k.inserted_at
             FROM overlay_ca_keys k

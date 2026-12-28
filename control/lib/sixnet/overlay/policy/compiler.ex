@@ -203,6 +203,12 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, of every
   `port_ranges` in it wherever it is; the three places here are where the
   compiler reads one.
+
+  It is asked inside the transaction that declares a service, so it answers
+  for any policy and raises for none. A range that is not two ports, or a
+  `port_ranges` that is no list, is nothing the parser writes; it is read as
+  naming every port, which costs renders that change nothing, where passing
+  it over could leave a World open.
   """
   @spec names_port?(map() | nil, non_neg_integer()) :: boolean()
   def names_port?(nil, _port), do: false
@@ -216,8 +222,18 @@ defmodule Sixnet.Overlay.Policy.Compiler do
           %{"port_ranges" => r} <- ips,
           do: r
 
-    Enum.any?(Enum.concat(acls ++ ips), fn [first, last] -> first <= port and port <= last end)
+    Enum.any?(acls ++ ips, &holds?(&1, port))
   end
+
+  # Whether one `port_ranges` holds the port.
+  defp holds?(ranges, port) when is_list(ranges) do
+    Enum.any?(ranges, fn
+      [first, last] when is_integer(first) and is_integer(last) -> first <= port and port <= last
+      _not_a_range -> true
+    end)
+  end
+
+  defp holds?(_not_a_list, _port), do: true
 
   defp rules(policy, key) do
     case Map.get(policy, key) do

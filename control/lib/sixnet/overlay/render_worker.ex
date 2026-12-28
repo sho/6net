@@ -445,26 +445,79 @@ defmodule Sixnet.Overlay.RenderWorker do
   The transaction's id, inside one; the waiting jobs it may join, in one
   statement whatever the number of nodes; and one `Oban.insert_all/2` for
   each thousand of the rest.
+
+  ## Which goes first
+
+  `priority:` is Oban's, 0 to 9, and 0, which is what a call that names none
+  asks for, is taken first: a queue takes every waiting job of a smaller
+  number before any of a larger one, whichever organization each is for. A
+  render a fact owes the nodes it is about is 0. One that may wait asks for
+  `behind/0`: the other ends of a port a service shuts
+  (`Sixnet.Overlay.Services`), of which there is a whole network for each
+  event, so that a burst of them delays no other render.
+
+  Inside a transaction a node joined to a waiting job is left with the
+  smaller number of the two, the job's and the one asked for here: a render
+  that may wait never holds back one that may not, whichever of them the
+  transaction queued first.
+
+  Outside a transaction a joined job is left as it is. Such a call is a
+  sweep and not a fact: the reconciler's pass
+  (`Sixnet.Overlay.ReconcileWorker`) names a node within its slack most
+  often because the node's render is waiting, and if joining brought that
+  job forward a pass would move a batch of far ends in front of every other
+  render once a minute. A node the sweep finds with no job waiting, which is
+  a render that was lost, is queued with the number asked for.
   """
   @spec enqueue([Ecto.UUID.t()]) :: {:ok, [Oban.Job.t()]}
   @spec enqueue([Ecto.UUID.t()], Oban.name()) :: {:ok, [Oban.Job.t()]}
-  def enqueue(node_ids, oban \\ Oban) when is_list(node_ids) do
+  @spec enqueue([Ecto.UUID.t()], Oban.name(), priority: 0..9) :: {:ok, [Oban.Job.t()]}
+  def enqueue(node_ids, oban \\ Oban, opts \\ []) when is_list(node_ids) and is_list(opts) do
     case Enum.uniq(node_ids) do
       [] ->
         {:ok, []}
 
       node_ids ->
         repo = Oban.config(oban).repo
+        priority = Keyword.get(opts, :priority, 0)
         queued_in = transaction_id(repo)
-        joined = joinable(repo, node_ids, queued_in)
+
+        joined =
+          repo |> joinable(node_ids, queued_in) |> brought_forward(repo, queued_in, priority)
 
         inserted =
           node_ids
           |> Enum.reject(&is_map_key(joined, &1))
-          |> Enum.map(&new(%{node_id: &1}, meta: marker(queued_in)))
+          |> Enum.map(&new(%{node_id: &1}, meta: marker(queued_in), priority: priority))
           |> insert_all(oban)
 
         {:ok, Enum.map(node_ids, &(joined[&1] || Map.fetch!(inserted, &1)))}
+    end
+  end
+
+  @doc """
+  The options of a render that may wait behind every render a fact queues for
+  the nodes it is about. See "Which goes first" in `enqueue/3`.
+  """
+  @spec behind() :: [priority: 1]
+  def behind, do: [priority: 1]
+
+  # The joined jobs, each with the smaller of its priority and the one asked
+  # for, inside a transaction; as they are, outside one. A transaction's own
+  # jobs are held by nobody, so the update waits for nothing.
+  defp brought_forward(joined, _repo, nil, _priority), do: joined
+
+  defp brought_forward(joined, repo, _queued_in, priority) do
+    case for {_node_id, job} <- joined, job.priority > priority, do: job.id do
+      [] ->
+        joined
+
+      ids ->
+        repo.update_all(from(job in Oban.Job, where: job.id in ^ids), set: [priority: priority])
+
+        Map.new(joined, fn {node_id, job} ->
+          {node_id, %{job | priority: min(job.priority, priority)}}
+        end)
     end
   end
 
@@ -583,16 +636,19 @@ defmodule Sixnet.Overlay.RenderWorker do
   find it stale: the close of an organization, whose grants, services and
   paths drop out of every document (see "A closed organization" above), and
   its reopen, which brings them back.
+
+  `opts` are `enqueue/3`'s.
   """
   @spec enqueue_organization(Ecto.UUID.t()) :: {:ok, [Oban.Job.t()]}
-  def enqueue_organization(organization_id) when is_binary(organization_id) do
+  @spec enqueue_organization(Ecto.UUID.t(), priority: 0..9) :: {:ok, [Oban.Job.t()]}
+  def enqueue_organization(organization_id, opts \\ []) when is_binary(organization_id) do
     from(grant in NodeGrant,
       where: grant.organization_id == ^organization_id and grant.status == :active,
       distinct: true,
       select: grant.node_id
     )
     |> Repo.all()
-    |> enqueue()
+    |> enqueue(Oban, opts)
   end
 
   @doc """

@@ -1315,17 +1315,25 @@ defmodule Sixnet.Overlay.Services do
   # other ports costs its host's render and no more. A declaration that finds
   # its service standing appends nothing and so never comes here, which is
   # every heartbeat of a runner but its first.
+  #
+  # They are queued behind every other render (`RenderWorker.behind/0`). The
+  # host's own, queued before these, is what stops the port being reached: its
+  # filter is the one that enforces. A far end's World says only where it may
+  # go, and until its render runs it is told of a port its packets are dropped
+  # at. There is one of these for every node of the network for each such
+  # event, so ten runners declaring in a network of three hundred queue three
+  # thousand, and at the same priority as everything else another
+  # organization's render would wait behind all of them.
   defp enqueue_far_ends(previous, %NodeService{organization_id: org_id} = service) do
     moved = Enum.uniq([Compiler.shut_port(previous), Compiler.shut_port(service)])
 
     with [_before, _after] <- moved,
          policy = Policies.parsed_by_org([org_id])[org_id],
          true <- Enum.any?(moved, &names_shut_port?(policy, &1)),
-         {:ok, own} <- RenderWorker.enqueue_organization(org_id),
-         {:ok, linked} <- OrgLinks.enqueue_consumers(org_id) do
+         {:ok, own} <- RenderWorker.enqueue_organization(org_id, RenderWorker.behind()),
+         {:ok, linked} <- OrgLinks.enqueue_consumers(org_id, RenderWorker.behind()) do
       {:ok, own ++ linked}
     else
-      {:error, reason} -> {:error, reason}
       _nothing_moved -> {:ok, []}
     end
   end
