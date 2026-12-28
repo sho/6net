@@ -41,10 +41,11 @@ and a test keeps the [worked example](#a-worked-example) and the
   policy's own [test](#tests) that expects a way in to the gateway therefore
   fails, and the policy is refused.
 - **A policy cannot reach what is the gateway's alone.** A port that only the
-  gateway may reach (a service of kind `site_runtime` or `vmrunner`) is taken
-  out of every rule whose source is not the gateway, from the moment the
-  service is declared, approved or not, until it is removed. A rule may name
-  the gateway as its source; `*` as a source does not include it.
+  gateway may reach (a service of kind `site_runtime` or `vmrunner`, or of a
+  kind the tenant defined with `reach` `gateway`) is taken out of every rule
+  whose source is not the gateway, from the moment the service is declared,
+  approved or not, until it is removed. A rule may name the gateway as its
+  source; `*` as a source does not include it.
 - **A policy cannot reach a service of a kind this release does not know.** A
   later release may have written a service whose kind this one has no answers
   for. Its port is taken out of every rule, whatever the rule's source, the
