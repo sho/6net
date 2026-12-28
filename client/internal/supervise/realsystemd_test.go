@@ -83,11 +83,32 @@ func putStandIn(t *testing.T, path string) {
 	if text, err := os.ReadFile(path); err == nil && !strings.Contains(string(text), standInMark) {
 		t.Fatalf("%s is there already, and is not this test's: this machine has a 6net", path)
 	}
+	madeDir(t, filepath.Dir(path))
 	write(t, path, standIn)
 	if err := os.Chmod(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(path) })
+}
+
+// madeDir makes dir and whatever is missing above it, and when the test ends
+// takes away the topmost directory it made, with what is in it. A directory
+// that was there already is left as it was.
+func madeDir(t *testing.T, dir string) {
+	t.Helper()
+	top := ""
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		if _, err := os.Lstat(d); err == nil || d == filepath.Dir(d) {
+			break
+		}
+		top = d
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if top != "" {
+		t.Cleanup(func() { os.RemoveAll(top) })
+	}
 }
 
 // started starts the service and says which of dirs the daemon wrote its
@@ -216,9 +237,7 @@ func TestRealSystemdRunsWhatIsReadBack(t *testing.T) {
 				// And it is the directory the daemon is started on, word for
 				// word: systemd runs the unit, and the daemon says.
 				for _, made := range []string{dir, unit.LogDir} {
-					if err := os.MkdirAll(made, 0o755); err != nil {
-						t.Fatal(err)
-					}
+					madeDir(t, made)
 				}
 				want := []string{"serve", "--state-dir", dir}
 				if iface {
