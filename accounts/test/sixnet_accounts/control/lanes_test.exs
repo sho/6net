@@ -532,6 +532,20 @@ defmodule SixnetAccounts.Control.LanesTest do
       assert [%{removing: false, needs_attention: true}] =
                SixnetAccounts.Cli.Devices.list(account, live: false)
     end
+
+    # A removal of it was refused once. The control API names the enrolment
+    # now, she asks again, and this time the claim is let go of.
+    test "takes off the mark an earlier refusal left, when it takes effect", %{
+      account: account,
+      org: org
+    } do
+      device = device!(account, removal_refused_at: DateTime.utc_now())
+      command!(fn -> Commands.remove_device(org, device, nil) end)
+      network_with([ControlStub.node(device.node_id, account.id, "fd06::1")])
+      deliver!(org)
+
+      assert %{removed_at: %DateTime{}, removal_refused_at: nil} = Repo.reload!(device)
+    end
   end
 
   describe "a share" do

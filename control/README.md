@@ -794,6 +794,26 @@ A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
 The last one goes back to `LOGIN_ORIGIN`. Set either before the first device
 joins, and do not change it after.
 
+A device withdraws itself at the origin it holds, with its node id and its
+own credential (`POST /overlay/self/revoke`, which `6net leave` calls). The
+credential is checked first, and one that is right is always answered
+`revoked`. Only a request whose credential fails is counted, thirty a minute
+for the address it came from, and then answered `429` in place of `401`. So
+nobody without a node's credential can use this count to keep that node from
+leaving, however many addresses share it behind a proxy or behind the
+accounts service, which passes these on for the devices that signed in
+there. That is this service's count and no other: the accounts service
+keeps one of its own, of every request it is sent, and a stranger who shares
+a device's address can use that one up (`accounts/README.md`, "A device
+that leaves").
+
+The count does not bound work. Every request costs one read of the node by
+its key and one hash and comparison of at most 512 bytes, the same for a
+node that is not there or was never issued a credential, and a node that is
+revoked already is answered from that read alone, however often it asks.
+The route's requests are not logged, however its path is spelled. A request
+for a path that is no route is logged, as on any service.
+
 A device given a config that names another origin stays joined. It refuses
 that config and every one after it, logging `origin mismatch` each time, so
 its revision stops moving and nothing a config carries reaches it.
@@ -887,7 +907,7 @@ How a network is doing, under the same path:
 | Call | What it answers |
 |---|---|
 | `GET /map` | The nodes and the connections policy permits |
-| `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not |
+| `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not. In a closed network nothing may: between two of its nodes it is `allowed: false` with `reason` `network_closed`, until the network is reopened |
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only: 404 once it has let the node go |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |

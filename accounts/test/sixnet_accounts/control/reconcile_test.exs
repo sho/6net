@@ -93,6 +93,38 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       assert {"GET", "/networks/#{org.id}"} in ControlStub.calls()
     end
 
+    # A database that has no state row yet, or one with no tenant recorded:
+    # the report still reads, and still leaves it so.
+    test "writes nothing where no tenant is recorded yet, and shows the credential's" do
+      {account, org} = settled!()
+
+      Repo.update_all(State, set: [tenant_id: nil])
+      before = Repo.get!(State, 1)
+      assert %{tenant: :ok, networks_found: 1} = seen = report()
+      assert seen.tenant_id == ControlStub.tenant_id()
+      assert Repo.get!(State, 1) == before
+
+      Repo.delete_all(State)
+      assert %{tenant: :ok, paused: nil, networks_found: 1} = seen = report()
+      assert seen.tenant_id == ControlStub.tenant_id()
+      assert Repo.all(State) == []
+      assert {"GET", "/networks/#{org.id}"} in ControlStub.calls()
+
+      # And so does the list of what joined in a historical hold.
+      now = DateTime.utc_now()
+
+      account
+      |> Ecto.Changeset.change(
+        enrolment_hold_historical_from: DateTime.add(now, -600),
+        enrolment_hold_historical_until: now
+      )
+      |> Repo.update!()
+
+      assert %{accounts: 1, unanswered: []} = SixnetAccounts.Control.HistoricalHolds.report()
+      assert {"GET", "/networks/#{org.id}/nodes"} in ControlStub.calls()
+      assert Repo.all(State) == []
+    end
+
     test "reads while paused, and only reads" do
       settled!()
       ControlStub.full_calls()

@@ -143,6 +143,49 @@ defmodule SixnetAccountsWeb.SharesWebTest do
                text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(409)
     end
 
+    # Bob had the laptop before her, and the token he left on it is still
+    # bound to it. The device is hers, and so are its shares.
+    test "and unsharing need the device to be the token's account's", ctx do
+      assert %{"in_force" => true} =
+               ctx.text
+               |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+               |> json_response(200)
+
+      # Her own token on it has ended since.
+      Repo.update_all(from(t in CliToken, where: t.node_id == ^ctx.laptop),
+        set: [revoked_at: DateTime.utc_now()]
+      )
+
+      {his_text, his} = cli_login!(ctx.bob)
+      bind!(his, ctx.laptop)
+      before = Repo.aggregate(Command, :count)
+      ControlStub.full_calls()
+
+      assert %{"error" => "not_joined"} =
+               his_text
+               |> share(%{"org" => ctx.acme.slug, "port" => 8080, "kind" => "api"})
+               |> json_response(409)
+
+      assert %{"error" => "not_joined"} =
+               his_text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(409)
+
+      assert [%Share{port: 22, account_id: hers, removed_at: nil}] = Repo.all(Share)
+      assert hers == ctx.ada.id
+      assert Repo.aggregate(Command, :count) == before
+      assert ControlStub.full_calls() == []
+
+      # Once the row says the device has left her, it is not hers to keep
+      # him from: that is for the control API to say.
+      Repo.update_all(from(d in SixnetAccounts.Orgs.Device, where: d.node_id == ^ctx.laptop),
+        set: [removed_at: DateTime.utc_now()]
+      )
+
+      assert %{"in_force" => _either} =
+               his_text
+               |> share(%{"org" => ctx.acme.slug, "port" => 8080, "kind" => "api"})
+               |> json_response(200)
+    end
+
     test "needs her membership to be in force there", ctx do
       eve = account!()
       {:ok, _invite, invite} = Invites.create(ctx.bob, ctx.acme.id, nil)

@@ -55,6 +55,9 @@ jobs:
     env:
       STACK_DATABASE_URL: ecto://postgres:postgres@127.0.0.1:5432/sixnet_stack
       HEAD_REF: ${{ inputs.head_ref }}
+      # A runner has no 6net of its own, so the one check that runs `6net leave`
+      # itself may run here. See scenario p in stack/scenarios.sh.
+      STACK_LEAVE_COMMAND: '1'
     steps:
       - uses: actions/checkout@v4
 
