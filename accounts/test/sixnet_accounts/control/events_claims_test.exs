@@ -7,6 +7,8 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
 
   use SixnetAccounts.DataCase, async: false
 
+  import ExUnit.CaptureIO
+
   alias SixnetAccounts.Accounts.EnrolmentHold
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolling
@@ -19,6 +21,7 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
+  alias SixnetAccounts.Release
 
   setup do
     ControlStub.answer_with(fn _call -> :ok end)
@@ -72,10 +75,13 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
   # The control API as the test says it is. `lists!/2` sets the nodes each
   # network lists, by network, and puts one `nodes` event about each in the
   # feed; `finds!/2` sets what reading one node answers when that is to differ
-  # from the list, which is a list read a moment too early.
+  # from the list, which is a list read a moment too early; `meanwhile!/3`
+  # sets what happens, once, as one node is read by itself.
   defp control! do
     {:ok, world} =
-      Agent.start_link(fn -> %{lists: %{}, finds: nil, news: [], fails: [], silent: []} end)
+      Agent.start_link(fn ->
+        %{lists: %{}, finds: nil, news: [], fails: [], silent: [], meanwhile: nil}
+      end)
 
     ControlStub.answer_with(fn
       %{method: "GET", path: "/events", query: query} ->
@@ -103,6 +109,7 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
         end
 
       %{method: "GET", path: "/networks/" <> rest} = call ->
+        with [_network, "nodes", id] <- String.split(rest, "/"), do: meanwhile(world, id)
         %{lists: lists, finds: finds, fails: fails, silent: silent} = Agent.get(world, & &1)
 
         [network | _more] = String.split(rest, "/")
@@ -142,6 +149,22 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
   end
 
   defp finds!(world, nodes), do: Agent.update(world, &%{&1 | finds: nodes})
+
+  # What happens while the reader reads this node by itself, the first time.
+  defp meanwhile!(world, node_id, fun),
+    do: Agent.update(world, &%{&1 | meanwhile: {node_id, fun}})
+
+  defp meanwhile(world, id) do
+    world
+    |> Agent.get_and_update(fn
+      %{meanwhile: {^id, fun}} = state -> {fun, %{state | meanwhile: nil}}
+      state -> {nil, state}
+    end)
+    |> case do
+      nil -> :ok
+      fun -> fun.()
+    end
+  end
 
   # The control API answers for this network's nodes with a failure.
   defp fails!(world, org), do: Agent.update(world, &%{&1 | fails: [org.id]})
@@ -1369,6 +1392,80 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       refute Tokens.live?(his.id)
     end
 
+    # The row was written as hers before the reader ended such tokens, so
+    # the reader does not come to it again. The pass that is run once after
+    # that release is deployed ends it, as the reader would have.
+    defp hers_before!(%{ada: ada, personal: personal, node: node, claim: claim}) do
+      at = DateTime.utc_now()
+
+      Repo.update_all(from(d in Device, where: d.node_id == ^node),
+        set: [account_id: ada.id, name: "laptop.ada", enrollment_id: claim]
+      )
+
+      Repo.delete_all(from(a in DeviceAddress, where: a.node_id == ^node))
+
+      Repo.insert_all(DeviceAddress, [
+        %{
+          node_id: node,
+          org_id: personal.id,
+          address: "fd06::ada",
+          inserted_at: at,
+          updated_at: at
+        }
+      ])
+    end
+
+    test "is ended by the pass run once, when the node was hers already and the control API says so",
+         %{ada: ada, bob: bob, node: node} = context do
+      his = bound!(bob, node, key: true)
+      hers_before!(context)
+      assert Events.poll(wait: 0) == :ok
+      assert Tokens.live?(his.id)
+
+      assert {1, said} = with_io(&Release.end_left_tokens/0)
+      assert said == "ended: 1 tokens; left as they are: 0\n"
+
+      refute Tokens.live?(his.id)
+      assert [%EnrolmentHold{account_id: held}] = Repo.all(EnrolmentHold)
+      assert held == bob.id
+      assert sent() == []
+      assert removed() == []
+      assert %Device{account_id: owner, removed_at: nil} = Repo.get!(Device, node)
+      assert owner == ada.id
+
+      assert {0, "ended: 0 tokens; left as they are: 0\n"} = with_io(&Release.end_left_tokens/0)
+      assert [%EnrolmentHold{}] = Repo.all(EnrolmentHold)
+      assert sent() == []
+    end
+
+    test "is left by that pass when the control API does not say the node is hers",
+         %{bob: bob, bobs: bobs, node: node, personal: personal, world: world} = context do
+      his = bound!(bob, node, key: true)
+      hers_before!(context)
+
+      # His again, in his network; gone; and a failure to answer.
+      back = fn ->
+        lists!(world, %{personal => [], bobs => [ControlStub.node(node, bob.id, "fd06::b0b")]})
+      end
+
+      for change <- [back, fn -> finds!(world, []) end, fn -> fails!(world, personal) end] do
+        change.()
+        assert {0, "ended: 0 tokens; left as they are: 1\n"} = with_io(&Release.end_left_tokens/0)
+        assert Tokens.live?(his.id)
+        assert Repo.all(EnrolmentHold) == []
+        assert sent() == []
+      end
+
+      # A row that says the device has left her is nobody's, and is not
+      # looked at.
+      Repo.update_all(from(d in Device, where: d.node_id == ^node),
+        set: [removed_at: DateTime.utc_now()]
+      )
+
+      assert {0, "ended: 0 tokens; left as they are: 0\n"} = with_io(&Release.end_left_tokens/0)
+      assert Tokens.live?(his.id)
+    end
+
     # The list was read a moment before the node went back to him, or was
     # never right. The reader ends a token on what the node says when it is
     # read again, and not on the list.
@@ -1540,6 +1637,121 @@ defmodule SixnetAccounts.Control.EventsClaimsTest do
       assert Events.poll(wait: 0) == :ok
       hers_untouched(context)
       assert sent() == []
+    end
+  end
+
+  describe "a CLI token its owner binds while the reader is reading" do
+    # Bob's token, and the enrolment he takes a node by.
+    setup %{} do
+      bob = account!("bob@example.com")
+      bobs = request_network!(bob)
+      assert Lanes.deliver(bobs.id) == :done
+      {_text, his} = cli_login!(bob)
+      {:ok, _answer} = Enrolling.enrol(bob, his, "laptop", "his-key")
+      flush_mail()
+      %{bob: bob, bobs: Repo.reload!(bobs), his: Repo.reload!(his)}
+    end
+
+    # The node as the control API has it once it is Bob's: by a claim made
+    # now, after his enrolment began.
+    defp his_now(node, bob) do
+      ControlStub.node(node, bob.id, "fd06::b0b", %{
+        "name" => "laptop.bob",
+        "enrollment_id" => Ecto.UUID.generate(),
+        "registered_at" => DateTime.to_iso8601(DateTime.utc_now())
+      })
+    end
+
+    # The list the reader reads says the laptop is Ada's, by a new claim: a
+    # node it does not read again. While it reads another node of the page
+    # again, the laptop goes to Bob on the control API, and his token is
+    # bound to it on the control API's word. That token was not there when
+    # the reader looked, on a node the reader did not ask about afterwards.
+    test "to a node of the page that is not read again, is left",
+         %{ada: ada, personal: personal, bob: bob, bobs: bobs, his: his} do
+      laptop = ControlStub.node_id_at(DateTime.add(DateTime.utc_now(), -3_600))
+      device!(bob, node_id: laptop, name: "laptop.bob", enrollment_id: Ecto.UUID.generate())
+
+      # Another node of hers on the page, which the reader has to read again:
+      # its row is marked removed and names no claim.
+      desk = ControlStub.node_id_at(DateTime.add(DateTime.utc_now(), -7_200))
+      device!(ada, node_id: desk, name: "desk.ada", removed_at: DateTime.utc_now())
+
+      hers =
+        ControlStub.node(laptop, ada.id, "fd06::ada", %{
+          "enrollment_id" => Ecto.UUID.generate(),
+          "registered_at" => DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), -2))
+        })
+
+      her_desk =
+        ControlStub.node(desk, ada.id, "fd06::de5c", %{"enrollment_id" => Ecto.UUID.generate()})
+
+      world = control!()
+      lists!(world, %{personal => [hers, her_desk]})
+      test = self()
+
+      meanwhile!(world, desk, fn ->
+        Agent.update(world, fn state ->
+          %{state | lists: %{personal.id => [her_desk], bobs.id => [his_now(laptop, bob)]}}
+        end)
+
+        send(test, {:bound, Devices.bind(bob, his, laptop)})
+      end)
+
+      assert Events.poll(wait: 0) == :ok
+      assert_received {:bound, {:ok, :bound}}
+
+      assert Tokens.live?(his.id)
+      assert Repo.reload!(his).node_id == laptop
+      assert Repo.all(EnrolmentHold) == []
+
+      # The events that follow list it as his. Nothing of his is removed,
+      # and he is told of no removal.
+      Agent.update(world, &%{&1 | news: [bobs.id, personal.id]})
+      assert Events.poll(wait: 0) == :ok
+
+      assert %Device{account_id: owner, removed_at: nil} = Repo.get!(Device, laptop)
+      assert owner == bob.id
+      assert removed() == []
+      assert Tokens.live?(his.id)
+      assert Repo.all(EnrolmentHold) == []
+      refute Enum.any?(sent(), fn {_to, subject} -> subject =~ "removed" end)
+    end
+
+    # Her hold is set against two claims of hers, each read again in turn.
+    # While the second is read, the first goes to Bob on the control API and
+    # his token is bound to it. The reader read that node before his token
+    # was there, and what it was told then says nothing about him.
+    test "to a node a hold covers, after that node was read again, is left",
+         %{ada: ada, personal: personal, now: now, bob: bob, bobs: bobs, his: his} do
+      first = ControlStub.node_id_at(DateTime.add(now, -30))
+      second = ControlStub.node_id_at(DateTime.add(now, -20))
+      true = first < second
+      hold!(ada, DateTime.add(now, -120), DateTime.add(now, 480))
+
+      her_first = ControlStub.node(first, ada.id, "fd06::1")
+      her_second = ControlStub.node(second, ada.id, "fd06::2")
+      world = control!()
+      lists!(world, %{personal => [her_first, her_second]})
+      test = self()
+
+      meanwhile!(world, second, fn ->
+        Agent.update(world, fn state ->
+          %{state | lists: %{personal.id => [her_second], bobs.id => [his_now(first, bob)]}}
+        end)
+
+        send(test, {:bound, Devices.bind(bob, his, first)})
+      end)
+
+      flush_mail()
+      assert Events.poll(wait: 0) == :ok
+      assert_received {:bound, {:ok, :bound}}
+
+      assert Tokens.live?(his.id)
+      assert Repo.reload!(his).node_id == first
+      assert Repo.all(EnrolmentHold) -- holds(ada) == []
+      assert [%EnrolmentHold{assessed_at: %DateTime{}}] = holds(ada)
+      refute Enum.any?(sent(), fn {to, _subject} -> to == bob.email end)
     end
   end
 

@@ -52,10 +52,13 @@ defmodule SixnetAccounts.Control.Events do
 
   A CLI token of the last account's that is still bound to the node is ended
   in that transaction too, so that it does not keep the account that has the
-  node now from binding its own (`SixnetAccounts.Cli.Devices`). The node is
-  read again first, and the token is ended on that later answer. If it had a
-  key out, its own account's enrolling is held: that window is the last
-  account's, and is set against that account's devices and nobody else's.
+  node now from binding its own (`SixnetAccounts.Cli.Devices`). The tokens
+  are looked for once, before the node is read again, and one is ended on
+  that later answer. A token bound after that look is left: its binding had
+  the control API's word, which may be newer than what was read here. If the
+  token ended had a key out, its own account's enrolling is held: that
+  window is the last account's, and is set against that account's devices
+  and nobody else's.
 
   A row is marked removed when the node is in none of its owner's
   organisations, read afresh, or when our own removal of that claim was
@@ -300,10 +303,9 @@ defmodule SixnetAccounts.Control.Events do
     orgs = named_orgs(events)
 
     with {:ok, lists} <- read_lists(orgs),
-         {:ok, lists, arrived, late} <- confirm(known_owners(lists)),
+         {:ok, lists, arrived, late, left} <- confirm(known_owners(lists)),
          {:ok, gone} <- gone_everywhere(lists) do
       held = MapSet.union(held(lists, arrived), late)
-      left = left_behind(Enum.filter(listed(lists), &(&1.node_id in arrived)))
 
       case Repo.transact(fn ->
              write(events, from, token, lists, gone, arrived, held, left)
@@ -463,15 +465,24 @@ defmodule SixnetAccounts.Control.Events do
   # there (`late`): made in their owner's hold, live, and with no removal on
   # its way. The hold was set against the account's devices before this one
   # could be found.
+  #
+  # The fourth is the tokens to end (`left_behind/1`): those of the new
+  # claims. They are looked for once, here, before any node is read again,
+  # so each is of a node that was read again after its token was seen. A
+  # token bound later than that look is on a node nobody asked about since,
+  # and is left: its binding had the control API's word, which may be newer
+  # than the list.
   defp confirm(lists) do
     nodes = listed(lists)
     rows = rows(nodes)
     holds = holds(nodes)
-    bound = MapSet.new(left_behind(nodes), &elem(&1, 0))
+    left = left_behind(nodes)
+    bound = MapSet.new(left, &elem(&1, 0))
     org_of = for {org_id, in_org} <- lists, id <- Map.keys(in_org), into: %{}, do: {id, org_id}
     none = MapSet.new()
 
-    Enum.reduce_while(nodes, {:ok, lists, none, none}, fn node, {:ok, lists, arrived, late} ->
+    nodes
+    |> Enum.reduce_while({:ok, lists, none, none}, fn node, {:ok, lists, arrived, late} ->
       row = rows[node.node_id]
       standing = standing(row, node)
 
@@ -507,6 +518,13 @@ defmodule SixnetAccounts.Control.Events do
           {:cont, {:ok, lists, MapSet.put(arrived, node.node_id), late}}
       end
     end)
+    |> case do
+      {:ok, lists, arrived, late} ->
+        {:ok, lists, arrived, late, Enum.filter(left, &(elem(&1, 0) in arrived))}
+
+      :unknown ->
+        :unknown
+    end
   end
 
   # Whether a listed node needs nothing asked of it: it is the claim its row
@@ -742,8 +760,9 @@ defmodule SixnetAccounts.Control.Events do
   #
   # These are those tokens, each as its node and its account: the ones bound
   # to one of `nodes` that are not the owner's the control API names for it.
-  # They are read before the transaction, so that their accounts' rows can
-  # be taken with the others, in order (`lock_owners/2`).
+  # They are read before any node is read again (`confirm/1`, `covered/3`),
+  # and so before the transaction, where their accounts' rows are taken with
+  # the others, in order (`lock_owners/2`).
   #
   # A device that is only gone, from every organisation of its owner's, is
   # not another account's: its owner's token is left, as it is when the
@@ -767,6 +786,76 @@ defmodule SixnetAccounts.Control.Events do
   defp end_left(left, now) do
     for {node_id, account_id} <- left, do: :ok = Tokens.end_bound(node_id, [account_id], now)
     :ok
+  end
+
+  @doc """
+  Ends the tokens that were left bound to devices before the reader ended
+  such tokens: every token not ended that is bound to a node whose row, not
+  removed, is another account's. A row written before then is the claim it
+  already is, so the reader does not come to it again.
+
+  It is done as the reader does it for a node that changes account. Each
+  node is read again first, in the organisations its owner has it in, and
+  its token is ended only if the control API says there and then that the
+  node is that owner's. Then the accounts' rows in the order of their ids,
+  then the tokens; an account whose token had a key out is held by a window
+  of its own; nobody is sent a mail.
+
+  Returns `{ended, left}`: how many tokens were ended, and how many were
+  left because the control API did not say the node is its row's account's.
+  Run again, it ends none it ended before.
+  """
+  @spec end_left_before() :: {non_neg_integer(), non_neg_integer()}
+  def end_left_before do
+    found = left_on_anothers()
+
+    confirmed =
+      for {device, account_id} <- found,
+          match?(
+            {:ok, _fresh},
+            anywhere(places(device), %{node_id: device.node_id, owner: device.account_id})
+          ),
+          do: {device.node_id, account_id}
+
+    {:ok, ended} =
+      Repo.transact(fn ->
+        lock_owners([], confirmed)
+        still = for {device, account_id} <- left_on_anothers(), do: {device.node_id, account_id}
+        left = Enum.filter(confirmed, &(&1 in still))
+        end_left(left, DateTime.utc_now())
+        {:ok, length(left)}
+      end)
+
+    {ended, length(found) - ended}
+  end
+
+  # Each token not ended that is bound to a node whose live row is another
+  # account's: the row, and the token's account.
+  defp left_on_anothers do
+    Repo.all(
+      from(t in CliToken,
+        join: d in Device,
+        on: d.node_id == t.node_id,
+        where: is_nil(t.revoked_at) and is_nil(d.removed_at) and d.account_id != t.account_id,
+        order_by: [t.account_id, t.id],
+        select: {d, t.account_id}
+      )
+    )
+  end
+
+  # The organisations to read a device in: every one it has an address in,
+  # or its owner's personal one where we have none for it.
+  defp places(%Device{node_id: node_id, account_id: owner}) do
+    case Repo.all(
+           from(a in DeviceAddress,
+             where: a.node_id == ^node_id,
+             order_by: a.org_id,
+             select: a.org_id
+           )
+         ) do
+      [] -> [Orgs.personal(%Account{id: owner}).id]
+      org_ids -> org_ids
+    end
   end
 
   # Writes each node as its owner's claim from now, and returns the rows.
@@ -1061,9 +1150,8 @@ defmodule SixnetAccounts.Control.Events do
           )
 
         case covered(account, Enum.map(windows, &elem(&1, 1)), places) do
-          {:ok, covered} ->
+          {:ok, covered, left} ->
             ids = Enum.map(windows, &elem(&1, 0))
-            left = left_behind(covered)
 
             case Repo.transact(fn -> assess(account, ids, covered, left, token) end) do
               {:ok, told} -> tell(told)
@@ -1125,6 +1213,9 @@ defmodule SixnetAccounts.Control.Events do
   # others is read again before it is removed on what the list or the row
   # said, and the later answer is the one believed, as for a page
   # (`confirm/1`).
+  #
+  # With them, the tokens of other accounts bound to them, to be ended. As
+  # for a page, they are looked for before any node is read again.
   defp covered(account, windows, places) do
     places =
       Enum.filter(places, fn {_orgs, node} ->
@@ -1132,8 +1223,10 @@ defmodule SixnetAccounts.Control.Events do
       end)
 
     rows = rows(Enum.map(places, &elem(&1, 1)))
+    left = left_behind(Enum.map(places, &elem(&1, 1)))
 
-    Enum.reduce_while(places, {:ok, []}, fn {org_ids, node}, {:ok, covered} ->
+    places
+    |> Enum.reduce_while({:ok, []}, fn {org_ids, node}, {:ok, covered} ->
       row = rows[node.node_id]
 
       if row && row.removed_at && standing(row, node) == :same do
@@ -1153,6 +1246,14 @@ defmodule SixnetAccounts.Control.Events do
         end
       end
     end)
+    |> case do
+      {:ok, covered} ->
+        read = MapSet.new(covered, & &1.node_id)
+        {:ok, covered, Enum.filter(left, &(elem(&1, 0) in read))}
+
+      :unknown ->
+        :unknown
+    end
   end
 
   # A node read again in each organisation it may be in, until one has it.
