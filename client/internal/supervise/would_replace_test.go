@@ -1,0 +1,74 @@
+package supervise
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/sho/6net/client/internal/state"
+)
+
+// wouldReplace is the refusal err is, as a caller takes it: by its type, and
+// through whatever it has been wrapped in.
+func wouldReplace(t *testing.T, err error) *WouldReplaceError {
+	t.Helper()
+	var would *WouldReplaceError
+	if !errors.As(fmt.Errorf("install: %w", err), &would) {
+		t.Fatalf("the refusal is %T (%v), want a *WouldReplaceError a caller can take with errors.As", err, err)
+	}
+	// The library says what it was not told to do. How a person asks for it
+	// is the calling program's to say: `6net install` has no flag for it.
+	if strings.Contains(err.Error(), "--") {
+		t.Fatalf("the refusal names a command-line flag, which its reader may not have: %v", err)
+	}
+	return would
+}
+
+// `6net install` names the daemon's own directory as the place an enrollment
+// comes from and hands over no environment (sixnet.Service.Install). An
+// enrollment left beside an identity there, by a daemon that ended between
+// writing the one and clearing the other, is then the offer that is refused.
+// The refusal says so with the directory named once as both, and with when
+// the enrollment runs out, which is what `6net install` tells its user to
+// wait for; and once it has run out the same install is a reinstall that
+// keeps the device.
+func TestAnEnrollmentBesideAnIdentityInTheDaemonsOwnDirectoryIsTheSameRefusal(t *testing.T) {
+	opts := options(t, "darwin")
+	opts.SourceStateDir = opts.StateDir
+	node := exchanged(t, opts.StateDir)
+	seedEnrollment(t, opts.StateDir)
+	runner := &fakeRunner{}
+
+	err := Install(context.Background(), opts, runner)
+	if err == nil {
+		t.Fatal("Install on an identity with an unused enrollment beside it = nil error, want a refusal")
+	}
+	would := wouldReplace(t, err)
+	if *would != (WouldReplaceError{StateDir: opts.StateDir, NodeID: node.NodeID, Offered: opts.StateDir, ExpiresAt: enrollment().ExpiresAt}) {
+		t.Fatalf("the refusal carries %+v", *would)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("a refused install ran commands: %v", runner.argv())
+	}
+	if _, err := os.Stat(opts.Root); !os.IsNotExist(err) {
+		t.Fatalf("a refused install wrote under %s: %v", opts.Root, err)
+	}
+	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
+		t.Fatalf("a refused install disturbed the identity: %+v (%v)", got, err)
+	}
+	if got := loadEnrollment(t, opts.StateDir); got != enrollment() {
+		t.Fatalf("a refused install disturbed the enrollment: %+v", got)
+	}
+
+	// The enrollment has run out: it is no offer, and nothing is refused.
+	save(t, opts.StateDir, expiredEnrollment())
+	if err := Install(context.Background(), opts, runner); err != nil {
+		t.Fatalf("Install once the enrollment has run out: %v", err)
+	}
+	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
+		t.Fatalf("the reinstall did not keep the identity: %+v (%v)", got, err)
+	}
+}

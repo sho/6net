@@ -822,7 +822,7 @@ func TestInstallLeavesBothDirectoriesAloneWhenNothingFreshIsOnOffer(t *testing.T
 
 // Fresh material for a machine that already has a node is somebody re-enrolling
 // it, and that ends the node the mothership knows. The install will not decide
-// it: it names the node that is at stake and the flag that says go ahead.
+// it: it names the node that is at stake and what it was not told to do.
 func TestInstallRefusesFreshSourceMaterialForANodeThatHasAlreadyExchanged(t *testing.T) {
 	opts := options(t, "darwin")
 	node := exchanged(t, opts.StateDir)
@@ -833,10 +833,13 @@ func TestInstallRefusesFreshSourceMaterialForANodeThatHasAlreadyExchanged(t *tes
 	if err == nil {
 		t.Fatal("Install over an identity = nil error, want a refusal")
 	}
-	for _, want := range []string{node.NodeID, opts.SourceStateDir, "--replace"} {
+	for _, want := range []string{node.NodeID, opts.SourceStateDir, "replace the identity"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Install error = %v, want it to mention %q", err, want)
 		}
+	}
+	if would := wouldReplace(t, err); would.StateDir != opts.StateDir || would.NodeID != node.NodeID || would.Offered != opts.SourceStateDir || would.ExpiresAt != enrollment().ExpiresAt {
+		t.Fatalf("the refusal carries %+v, want the directory, the node, where the enrollment is and when it runs out", *would)
 	}
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("a refused install disturbed the identity: %+v (%v)", got, err)
@@ -979,10 +982,13 @@ func TestInstallRefusesTheEnvironmentForAMachineThatAlreadyHasANode(t *testing.T
 	if err == nil {
 		t.Fatal("Install over an identity = nil error, want a refusal")
 	}
-	for _, want := range []string{node.NodeID, "OVERLAY_", "--replace"} {
+	for _, want := range []string{node.NodeID, "OVERLAY_", "replace the identity"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Install error = %v, want it to mention %q", err, want)
 		}
+	}
+	if would := wouldReplace(t, err); would.NodeID != node.NodeID || !strings.Contains(would.Offered, "OVERLAY_") {
+		t.Fatalf("the refusal carries %+v, want the node and the environment", *would)
 	}
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("a refused install disturbed the identity: %+v (%v)", got, err)
@@ -1233,7 +1239,7 @@ func TestInstallLeavesAnAlreadyExchangedNodeAlone(t *testing.T) {
 // no --source-state-dir. The person's directory is then whatever $HOME names —
 // theirs, root's, or none at all — and with an identity in hand, nothing there
 // is a reinstall that keeps it. Material left there is refused rather than
-// traded for the identity, because Desk never passes --replace.
+// traded for the identity, because Desk never asks for it to be replaced.
 func TestRootsReinstallWithoutSudoKeepsTheIdentityWhateverHomeHolds(t *testing.T) {
 	t.Setenv("SUDO_USER", "")
 	t.Setenv("SIXNET_STATE_DIR", "")
@@ -1262,9 +1268,10 @@ func TestRootsReinstallWithoutSudoKeepsTheIdentityWhateverHomeHolds(t *testing.T
 	opts, node := rootInstall(t)
 	seedEnrollment(t, state.DefaultDir())
 	_, err := settleEnrollment(opts)
-	if err == nil || !strings.Contains(err.Error(), "--replace") {
-		t.Fatalf("handoff with material in $HOME's directory = %v, want the --replace refusal", err)
+	if err == nil {
+		t.Fatal("handoff with material in $HOME's directory = nil error, want the refusal to replace the identity")
 	}
+	wouldReplace(t, err)
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("a refused handoff disturbed the identity: %+v (%v)", got, err)
 	}

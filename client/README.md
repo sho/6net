@@ -2000,9 +2000,9 @@ what `6net join --stage` left there. A program that calls
 `supervise.Install` itself can hand it an enrollment, as the `OVERLAY_*`
 variables (`Options.LookupEnv`) or in a person's state directory
 (`Options.SourceStateDir`), and can say that the identity the machine has is
-discarded for it (`Options.ReplaceIdentity`, `--replace` in such a
-program). That install changes the daemon's state directory, and it does so
-with the daemon stopped and the directory held:
+discarded for it (`Options.ReplaceIdentity`). That install changes the
+daemon's state directory, and it does so with the daemon stopped and the
+directory held:
 
 1. It refuses what it can refuse by reading: a second identity without
    `ReplaceIdentity`, an enrollment that has run out or has less than a
@@ -2026,6 +2026,18 @@ Before, steps 6 and 7 were done under the daemon that was running, which was
 restarted after. That daemon went on as the node it had in memory over a
 directory that held another, and could write its key and its status back
 into it.
+
+The refusal of a second identity is a `*supervise.WouldReplaceError`
+(`errors.As`), which carries the state directory, the node the machine is,
+where the enrollment is and when it runs out. Its text says what the install
+was not told to do and names no command-line flag: a program that gives its
+user one for `ReplaceIdentity` says how to pass it, in its own words, from
+the error. The `6net` binary has no such flag, and nothing it prints names
+one. `6net install` meets this refusal only when the daemon's directory
+holds an identity and an enrollment that was never used, and it says what
+its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
+and install again, to become a new device; or install again once that
+enrollment has run out, to stay the device the machine is.
 
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to

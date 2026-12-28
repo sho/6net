@@ -24,6 +24,11 @@ type (
 	Exec       = internal.Exec
 	StopError  = internal.StopError
 	Activation = internal.Activation
+	// WouldReplaceError is an Install refused because going on would replace
+	// the identity the machine holds, and Options.ReplaceIdentity was not
+	// set. Its text names no command-line flag: a program that gives its
+	// user one says so itself, from what the error carries (errors.As).
+	WouldReplaceError = internal.WouldReplaceError
 )
 
 // Install installs and activates the connector's system service unit.

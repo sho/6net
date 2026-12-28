@@ -17,7 +17,7 @@ import (
 type staging struct {
 	offer offer
 	// discard says whatever identity the directory holds is discarded first:
-	// `--replace`. It is said of every staging such an install makes, and not
+	// Options.ReplaceIdentity. It is said of every staging such an install makes, and not
 	// only of one that found a node: the half of an identity that tsnet
 	// keeps outlives a node.json that is gone, and a daemon that joined on
 	// fresh material over it would be refused (tsnode.ErrRejoinRefused).
@@ -152,7 +152,7 @@ type stagedRun struct {
 //     daemon, and anything else that runs the device, has let go of it
 //     (state.Occupy): a stop that returned says less;
 //  4. the enrollment is looked at again, for the time the stop took;
-//  5. the identity is discarded, when `--replace` said so;
+//  5. the identity is discarded, when Options.ReplaceIdentity said so;
 //  6. the enrollment is staged, given to the account the daemon runs as, and
 //     cleared from where it came;
 //  7. the lock is let go and the service is started.

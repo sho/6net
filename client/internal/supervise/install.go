@@ -139,10 +139,11 @@ type Options struct {
 	// with the process's.
 	LookupEnv func(string) (string, bool)
 	// ReplaceIdentity discards the identity this state directory already holds
-	// before staging the new material — `--replace`. Without it, an install
-	// offered a fresh enrollment for a machine that already has a node refuses,
-	// because choosing between two identities on an operator's behalf means
-	// ending one of them.
+	// before staging the new material. Without it, an install offered a fresh
+	// enrollment for a machine that already has a node refuses
+	// (WouldReplaceError), because choosing between two identities on an
+	// operator's behalf means ending one of them. A program that calls Install
+	// gives it whatever spelling it likes, or none: `6net install` has none.
 	ReplaceIdentity bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
@@ -1609,6 +1610,40 @@ func expiresAt(opts Options) (string, error) {
 	return value, nil
 }
 
+// WouldReplaceError is an install refused because going on would replace the
+// identity this machine holds: its state directory has a node, a fresh
+// enrollment is on offer, and the install was not told to replace the one with
+// the other (Options.ReplaceIdentity). It is made by reading, before anything
+// is written or stopped.
+//
+// What it says names the option by what it does. How a person asks for it is
+// the calling program's to say, and a program that gives its user no way to
+// ask says what they can do instead: the error carries what either needs
+// (errors.As).
+type WouldReplaceError struct {
+	// StateDir is the daemon's state directory, which holds the identity.
+	StateDir string
+	// NodeID is the node this machine is.
+	NodeID string
+	// Offered is where the fresh enrollment is, as a sentence names it: a
+	// state directory, which is StateDir when it is staged beside the
+	// identity, or the environment.
+	Offered string
+	// ExpiresAt is when the enrollment on offer runs out, as it is written
+	// in it. After that it is no offer, and the same install is a reinstall
+	// that keeps the identity.
+	ExpiresAt string
+}
+
+func (e *WouldReplaceError) Error() string {
+	return fmt.Sprintf(
+		"supervise: %s already holds the identity of node %s, and %s offers a fresh enrollment — "+
+			"an install will not choose between two identities, and nothing was changed. It discards the node "+
+			"this machine is and joins the overlay as the one the new enrollment names only when it is told "+
+			"to replace the identity",
+		e.StateDir, e.NodeID, e.Offered)
+}
+
 // settleReplace is what an install means for a machine that has already
 // exchanged.
 //
@@ -1617,10 +1652,11 @@ func expiresAt(opts Options) (string, error) {
 // `6net install` has always meant. Fresh material on offer is somebody
 // re-enrolling this machine, and that has a cost the install will not pay
 // quietly — the node the mothership knows stops existing, and every service
-// approved for it goes with it. So it is refused unless `--replace` says so out
-// loud, and the refusal names the node that is at stake.
+// approved for it goes with it. So it is refused unless Options.ReplaceIdentity
+// says so out loud, and the refusal names the node that is at stake
+// (WouldReplaceError).
 //
-// With `--replace` the answer is a staging that discards the node first. The
+// With it the answer is a staging that discards the node first. The
 // discard is not made here, nor anywhere the daemon still runs: see
 // installStaged.
 func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, error) {
@@ -1630,11 +1666,12 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 	}
 
 	if !opts.ReplaceIdentity {
-		return nil, fmt.Errorf(
-			"supervise: %s already holds the identity of node %s, and %s offers a fresh enrollment — "+
-				"an install will not choose between two identities: pass --replace to discard the node "+
-				"this machine is and join the overlay as the one the new enrollment names",
-			opts.StateDir, node.NodeID, offered.origin)
+		return nil, &WouldReplaceError{
+			StateDir:  opts.StateDir,
+			NodeID:    node.NodeID,
+			Offered:   offered.origin,
+			ExpiresAt: offered.enrollment.ExpiresAt,
+		}
 	}
 
 	return &staging{offer: *offered, discard: true, node: &node}, nil
@@ -1642,7 +1679,7 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 
 // offeredEnrollment is the fresh material an install would have to discard this
 // machine's identity to use, and nil when there is none. It is the one question
-// `--replace` exists to answer.
+// Options.ReplaceIdentity exists to answer.
 //
 // The environment first, then the person's directory — the same precedence the
 // rest of the handoff runs on. Expired material is not an offer: a trio whose
