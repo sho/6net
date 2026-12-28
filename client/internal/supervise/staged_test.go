@@ -333,6 +333,31 @@ func TestAServiceBetweenTwoStartsIsStoppedToo(t *testing.T) {
 	}
 }
 
+// Under a root that is not this machine's, no systemd knows the unit. One
+// that was there before the install is taken to have a service, which is
+// stopped; with none there, nothing is.
+func TestUnderAnotherRootAUnitThatWasThereIsTakenToHaveAService(t *testing.T) {
+	for name, had := range map[string]bool{"a unit was there": true, "no unit was there": false} {
+		t.Run(name, func(t *testing.T) {
+			opts := options(t, "linux")
+			if had {
+				writeUnit(t, opts, unitOf(opts))
+			}
+			opts.LookupEnv = environment(minted(t))
+			runner := &stepped{fakeRunner: &fakeRunner{}}
+			if err := Install(context.Background(), opts, runner); err != nil {
+				t.Fatal(err)
+			}
+			if wasRun(runner, "systemctl stop 6net-connector") != had {
+				t.Errorf("a unit was there: %t, and the service was told to stop: %t\n%v", had, !had, runner.argv())
+			}
+			if ranLast(runner) != "systemctl enable --now 6net-connector" {
+				t.Errorf("the last command was %q", ranLast(runner))
+			}
+		})
+	}
+}
+
 // An enrollment with less than a minute left is refused before anything is
 // written or stopped: the daemon would be stopped for material it could not
 // join on.
@@ -708,6 +733,49 @@ func TestStagingThatFailsWithNothingDiscardedStartsTheServiceAgain(t *testing.T)
 	}
 	if everything(t, opts.StateDir) != before {
 		t.Error("the state directory changed")
+	}
+}
+
+// The enrollment is cleared from the person's directory only once it is
+// staged: staging that fails leaves it there, for the same command again.
+func TestStagingThatFailsLeavesTheEnrollmentWhereItCameFrom(t *testing.T) {
+	opts, runner := served(t, "linux")
+	opts.ReplaceIdentity = true
+	exchanged(t, opts.StateDir)
+	seedEnrollment(t, opts.SourceStateDir)
+	if err := os.MkdirAll(filepath.Join(opts.StateDir, "enrollment.json", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Install(context.Background(), opts, runner)
+	says(t, err, "staging the enrollment in "+opts.StateDir, "The enrollment is still where it came from, "+opts.SourceStateDir)
+	if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
+		t.Errorf("the person's directory holds %+v, want the enrollment as it was", got)
+	}
+}
+
+// The state directory is there before it is given to the account the daemon
+// runs as, on a first install too: giving away a directory that is not there
+// fails, on a machine that has a chown.
+func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T) {
+	opts := options(t, "linux")
+	opts.LookupEnv = environment(minted(t))
+	runner := &stepped{fakeRunner: &fakeRunner{}}
+	chowns := 0
+	runner.before = func(line string) error {
+		if strings.HasPrefix(line, "chown ") {
+			chowns++
+			if _, err := os.Stat(opts.StateDir); err != nil {
+				t.Errorf("when %q was run: %v", line, err)
+			}
+		}
+		return nil
+	}
+	if err := Install(context.Background(), opts, runner); err != nil {
+		t.Fatal(err)
+	}
+	if chowns != 2 {
+		t.Errorf("the directories were given to the daemon's account %d times, want before the stop and after the staging:\n%v", chowns, runner.argv())
 	}
 }
 

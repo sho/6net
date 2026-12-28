@@ -1279,8 +1279,9 @@ up and keeps it until it returns: `6net serve` (`sixnet.Client.Run`),
 `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `6net-gateway`, and
 `embedded.Join` and `embedded.Rejoin`, which keep it until the application
 calls `Close` on the node. Each command that changes
-the identity takes it while it works: `join`, `leave`, `logout`, and `login`
-when it adds the device. Before, the daemon and the commands took it, and a
+the identity takes it while it works: `join`, `leave`, `logout`, `login`
+when it adds the device, and an install that puts an enrollment in the
+directory ([below](#an-install-that-stages-an-enrollment)). Before, the daemon and the commands took it, and a
 relay, a proxy, a gateway or an embedded node started on a directory in use
 brought a second node up on the same key.
 
@@ -1305,6 +1306,7 @@ everywhere: an error that is `state.ErrBusy`
 | `6net leave`, `6net logout`, `6net join --stage`, a first `6net join` | Exit 75. It was 1. |
 | `6net join` and `6net login` adding a device that is on 6net already | The enrollment is left for the daemon that holds the directory. When what holds it takes none, exit 75 after about five seconds ([below](#one-device-more-than-one-organization)). |
 | `6net-gateway` | Exit 75. |
+| `supervise.Install` with an enrollment to stage | `state.ErrBusy`, 75, with nothing in the directory changed and the service started again if the install had stopped it ([below](#an-install-that-stages-an-enrollment)). |
 | `Client.Run`, `Client.Stage`, `Client.Leave`, `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin` | An error for which `errors.Is(err, state.ErrBusy)` holds and `exitcodes.Of(err)` is 75. What to do with it is the caller's. |
 
 75 is none of the codes that mean do not start again (2, 3, 4 and 5), so a
@@ -1990,6 +1992,95 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 
 Platform gateways should run the standalone `6net-gateway` binary / image
 (`cmd/6net-gateway`) rather than embedding a gateway subcommand.
+
+### An install that stages an enrollment
+
+`6net install` puts nothing in the state directory: it starts the daemon on
+what `6net join --stage` left there. A program that calls
+`supervise.Install` itself can hand it an enrollment, as the `OVERLAY_*`
+variables (`Options.LookupEnv`) or in a person's state directory
+(`Options.SourceStateDir`), and can say that the identity the machine has is
+discarded for it (`Options.ReplaceIdentity`, `--replace` in such a
+program). That install changes the daemon's state directory, and it does so
+with the daemon stopped and the directory held:
+
+1. It refuses what it can refuse by reading: a second identity without
+   `ReplaceIdentity`, an enrollment that has run out or has less than a
+   minute left, a binary or a directory root would not run a daemon from.
+   Nothing is written.
+2. It places the binary, makes the directories and gives them to the account
+   the daemon runs as, writes the unit, and has systemd read it.
+3. It stops the service, when the service has a daemon or is between two
+   starts.
+4. It takes the state directory's lock. A stop that returned says less: the
+   lock is the proof that the daemon, and anything else that runs the
+   device, has let go.
+5. It looks at the enrollment again, for the time the stop took, and wants a
+   minute of life left.
+6. It discards the identity, when it was told to.
+7. It stages the enrollment, gives it to the account the daemon runs as, and
+   clears it from where it came.
+8. It lets the lock go and starts the service.
+
+Before, steps 6 and 7 were done under the daemon that was running, which was
+restarted after. That daemon went on as the node it had in memory over a
+directory that held another, and could write its key and its status back
+into it.
+
+Every install that has an enrollment to stage goes this way, with or without
+an identity to discard, a first install included. An install with nothing to
+stage is as it was: it enables the service, and restarts it when the unit or
+the binary changed.
+
+Up to the discard a failure leaves the directory as it was, and the service
+is started again if this install stopped it. From the discard on the service
+is left stopped, since what the directory holds is no longer something a
+daemon can come up on, and the error says what is left and what to run.
+
+| Fails at | The state directory | The service | The error |
+| --- | --- | --- | --- |
+| 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
+| 2, the binary, a directory, the unit, systemd reading it, or systemd not answering whether the service runs | As it was. | Never stopped. | Plain. |
+| 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. | Plain. |
+| 4, the directory is held by something that is not the service | As it was. | Started again if it was stopped. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
+| 6, before anything was removed | As it was. | Started again. | Plain. |
+| 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
+| 7, staging | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
+| 7, giving it to the daemon's account | The enrollment is staged, and is root's. | Left stopped. | Plain. Install again hands it over and starts the service. |
+| 7, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand. |
+| 8, the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
+
+"As it was" is about what the directory holds. Step 2 makes the directory
+when it is not there, and gives it and the log directory to the account the
+daemon is to run as, root for a daemon with an interface, as an install
+always has. Where neither the account nor the mode changes, that changes
+nothing.
+
+Plain is an error with no exit code of its own, which a command ends on as 1.
+Only the held directory is 75, the code for trying again: it is free once
+whatever holds it has gone, and nothing was changed. The others have a cause
+that does not go away by itself, so running the install again unattended
+would do the same thing again.
+
+An identity that has been discarded is not put back. After the discard has
+begun, the way on is the same command while the enrollment is alive. Once it
+has run out, the machine needs a new enrollment.
+
+The unit is written and read by systemd at step 2, before the stop. When the
+install then fails at steps 3 to 5, a service it stopped is started again
+and runs as the new unit says. A daemon that was never stopped runs on as it
+was started, under a unit file that has changed, and takes the new unit up
+the next time it is started, by a restart, a crash or a reboot. That is left
+as it is. The unit is what the install was asked to write, and the same
+install run again writes the same one. The identity is not in it. And a unit
+put back as it was would be a second write that can fail, after which nothing
+says which of the two the machine has.
+
+On macOS the stop is `launchctl bootout` and the start `launchctl
+bootstrap`, with the same order. That path is tested with a stand-in for
+`launchctl` only. The Linux path is also run against systemd 239, 252 and
+257.
 
 ## Licence
 
