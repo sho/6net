@@ -16,6 +16,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -149,9 +153,16 @@ func stage(p sixnet.ProductConfig, file, origin string) error {
 //	GET  /paths                       how the node reaches each peer: direct, or by which relay
 //	POST /listen?addr=A&port=P&say=T  serve HTTP on A:P of the overlay, answering T
 //	GET  /fetch?from=A&to=[B]:P       GET http://[B]:P/ over the overlay from A
+//	POST /verify?from=A&to=[B]:P      a TLS handshake with B:P from A, checked against the roots in the body
 //
 // /fetch answers 200 with the body the peer sent, or 502 with why not. It
 // gives up after timeout=, four seconds unless said.
+//
+// /verify is what control/README.md has an operator do with openssl s_client
+// to see which root signed the certificate a gateway serves: the roots are
+// PEM, and the certificate has to verify under them alone, for the address
+// dialled, as the client's own hop to the gateway checks it. It answers 200
+// with the SHA-256 of the root the chain ended at, or 502 with why not.
 func handler(node *atomic.Pointer[tsnode.Node]) http.Handler {
 	mux := http.NewServeMux()
 	up := func(w http.ResponseWriter) *tsnode.Node {
@@ -244,6 +255,49 @@ func handler(node *atomic.Pointer[tsnode.Node]) http.Handler {
 		}
 		defer resp.Body.Close()
 		io.Copy(w, io.LimitReader(resp.Body, 4096))
+	})
+
+	mux.HandleFunc("POST /verify", func(w http.ResponseWriter, r *http.Request) {
+		n := up(w)
+		if n == nil {
+			return
+		}
+		from, err := netip.ParseAddr(r.FormValue("from"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		to, err := netip.ParseAddrPort(r.FormValue("to"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		pem, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			http.Error(w, "no certificate in the roots given", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		conn, err := n.DialBound(ctx, from, to)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer conn.Close()
+		session := tls.Client(conn, &tls.Config{RootCAs: roots, ServerName: to.Addr().String()})
+		if err := session.HandshakeContext(ctx); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		chain := session.ConnectionState().VerifiedChains[0]
+		sum := sha256.Sum256(chain[len(chain)-1].Raw)
+		io.WriteString(w, hex.EncodeToString(sum[:]))
 	})
 
 	return mux
