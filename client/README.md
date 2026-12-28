@@ -1309,10 +1309,23 @@ everywhere: an error that is `state.ErrBusy`
 
 75 is none of the codes that mean do not start again (2, 3, 4 and 5), so a
 supervisor with `Restart=on-failure` starts the program again and finds the
-directory free once whatever held it is gone. `logout` asks the account
-before it takes the lock, so one that ends busy has had the account remove
-the device and has kept the key and the login: run it again when the
-directory is free.
+directory free once whatever held it is gone.
+
+`logout` takes the lock before it asks the account, so one that ends busy
+has asked the account nothing and removed nothing, here or there: run it
+again when the directory is free. It used to ask first, and a busy directory
+then left the device removed from the account with its key kept. Two cases
+are apart from that:
+
+- A logout that keeps the device's key, because another organization may
+  hold it, deletes the login and nothing else. It takes no lock and is not
+  busy beside the daemon that runs the device.
+- Where the installed service runs the directory, the service's daemon is
+  what holds the lock, and the service is stopped only after the account
+  has answered. So that logout asks first, removes the service, and then
+  takes the lock. Something else taking the directory in the moment after
+  the service stops still ends it busy with the device removed; it says so,
+  and run again it finishes without asking.
 
 What only reads a directory takes no lock and is refused by none: `6net
 status`, `Client.Status`, `Client.Diagnostics`, and a program that reads the
