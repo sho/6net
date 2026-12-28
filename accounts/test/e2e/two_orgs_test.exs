@@ -1330,7 +1330,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   # The token is ended while its material may still work, so enrolling is held.
   defp end_spare!(ctx, spare) do
     assert {204, _} = cli(ctx, spare.token, :delete, "/token")
-    assert %{enrolment_hold_until: %DateTime{}} = Repo.reload!(spare.account)
+    assert [%{held_until: %DateTime{}}] = holds(spare.account)
   end
 
   # The device brings the material itself, from the address it has in `from`.
@@ -1560,7 +1560,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     end
 
     # The account is told it is gone, and does not list it.
-    assert Repo.reload!(ada).enrolment_hold_until == nil
+    assert holds(ada) == []
 
     read_events_until(fn -> not lists?(ctx, watching, node) end)
 

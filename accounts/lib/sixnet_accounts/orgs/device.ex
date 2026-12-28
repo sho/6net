@@ -17,8 +17,11 @@ defmodule SixnetAccounts.Orgs.Device do
 
   `removal_refused_at` is when a removal of this claim was refused, because
   the control API did not say which enrolment made it. The device is still
-  there. It is cleared when a removal of the claim is written, and a new claim
-  on the node starts without it.
+  there. It is cleared when a removal of the claim is written or takes
+  effect, when the row is marked removed, when the control API names the
+  claim's enrolment, and when the last hold the claim was made in is deleted
+  (`SixnetAccounts.Control.Events`). A new claim on the node starts without
+  it.
 
   `sign_in_expires_at` is when its sign-in lapses, `sign_in_expiry_send` that
   the control API has yet to be told, and `sign_in_expiry_call` how many of

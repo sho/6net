@@ -171,12 +171,12 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       refute live?(text)
       assert Repo.reload!(token).revoked_at
       assert %{state: :denied} = Repo.get!(DeviceAuthorization, claimed.id)
-      assert Repo.reload!(ada).enrolment_hold_until == nil
+      assert holds(ada) == []
     end
 
     test "a token whose key was never minted ends without a hold", %{ada: ada, token: token} do
       assert :ok = Tokens.revoke(ada, token.id)
-      assert Repo.reload!(ada).enrolment_hold_until == nil
+      assert holds(ada) == []
       assert {:error, :not_found} = Tokens.revoke(ada, token.id)
     end
 
@@ -191,12 +191,11 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       started = Repo.reload!(enrolment).started_at
 
       assert :ok = Tokens.revoke(ada, token.id)
-      ada = Repo.reload!(ada)
-      assert ada.enrolment_hold_from == started
-      assert DateTime.compare(ada.enrolment_hold_until, Repo.reload!(enrolment).expires_at) == :eq
+      assert [%{held_from: ^started, held_until: until}] = holds(ada)
+      assert DateTime.compare(until, Repo.reload!(enrolment).expires_at) == :eq
     end
 
-    test "a hold already on is widened to the earliest key, never narrowed", %{
+    test "a hold already on stays as it is, and the new one is a window beside it", %{
       ada: ada,
       token: token
     } do
@@ -205,17 +204,27 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       age(enrolment, [:started_at, :minted_at], 30)
       now = DateTime.utc_now()
 
-      ada
-      |> Ecto.Changeset.change(
-        enrolment_hold_from: DateTime.add(now, -10),
-        enrolment_hold_until: DateTime.add(now, 3_600)
-      )
-      |> Repo.update!()
+      {from, until} = {DateTime.add(now, -10), DateTime.add(now, 3_600)}
+      hold!(ada, from, until)
 
       assert :ok = Tokens.revoke(ada, token.id)
-      ada = Repo.reload!(ada)
-      assert ada.enrolment_hold_from == Repo.reload!(enrolment).started_at
-      assert DateTime.compare(ada.enrolment_hold_until, DateTime.add(now, 3_600)) == :eq
+      enrolment = Repo.reload!(enrolment)
+
+      # The earliest first: the one that reaches back to when the key was
+      # asked for, and then the one that was on, unchanged.
+      assert [
+               %{held_from: started, held_until: expires},
+               %{held_from: ^from, held_until: ^until}
+             ] = holds(ada)
+
+      assert started == enrolment.started_at
+      assert DateTime.compare(expires, enrolment.expires_at) == :eq
+
+      # She may enrol when the last of them is over.
+      assert DateTime.compare(
+               Tokens.held_until(ada),
+               DateTime.add(until, Tokens.settle_seconds())
+             ) == :eq
     end
 
     test "a token bound to its device holds from when it ends", %{ada: ada, token: token} do
@@ -228,7 +237,8 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       before = DateTime.utc_now()
 
       assert :ok = Tokens.revoke(ada, token.id)
-      assert DateTime.compare(Repo.reload!(ada).enrolment_hold_from, before) != :lt
+      assert [%{held_from: from}] = holds(ada)
+      assert DateTime.compare(from, before) != :lt
     end
 
     test "nobody ends another account's token", %{token: token} do
@@ -373,7 +383,7 @@ defmodule SixnetAccounts.Cli.TokensAndDevicesTest do
       refute live?(text)
 
       # Its key was minted moments ago and may still work: enrolling is held.
-      assert Repo.reload!(ada).enrolment_hold_until
+      assert [_hold] = holds(ada)
 
       ControlStub.answer_with(fn _call -> :ok end)
       ControlStub.full_calls()

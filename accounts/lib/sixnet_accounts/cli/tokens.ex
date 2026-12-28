@@ -48,15 +48,21 @@ defmodule SixnetAccounts.Cli.Tokens do
   control API itself. But when only a token ends, or the person signs out
   everywhere, the person is still a member and the key would still work. So
   ending a token that has such a key out holds the account's enrolling until
-  the key expires (`enrolment_hold_from`, `enrolment_hold_until`), and the
-  events reader removes any device that registered in that window
+  the key expires (`SixnetAccounts.Accounts.EnrolmentHold`), and the events
+  reader removes any device that registered in that window
   (`SixnetAccounts.Control.Events`): one it has not seen yet when it sees it,
   and one it had seen already when it next polls.
+
+  Each hold is a window of its own, written once. A second one does not
+  change the first or join it: an account is held while any of its windows is
+  on, and a device is held if it registered in any of them. The time between
+  two, when the account could enrol, is in neither.
   """
 
   import Ecto.Query
 
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Accounts.EnrolmentHold
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceAuthorization
   alias SixnetAccounts.Cli.DeviceExpiry
@@ -394,58 +400,59 @@ defmodule SixnetAccounts.Cli.Tokens do
     end
   end
 
-  # A hold that is still on is widened, never narrowed. So is one that is over
-  # and has not been set against the account's devices yet: the reader was not
-  # there for it, and replacing it would lose the devices that joined in it.
-  # The new hold then runs from the start of the old one, the time between
-  # them included.
-  #
-  # Either way the devices the account already has are to be set against the
-  # window again (`SixnetAccounts.Control.Events`): one of them may have
-  # registered in it and been seen before there was a hold.
+  # A window of its own, whatever others the account has: none is widened,
+  # joined or replaced. The devices the account already has are set against
+  # it by the events reader (`SixnetAccounts.Control.Events`): one of them may
+  # have registered in it and been seen before there was a hold.
   defp hold(account_id, from, until) do
-    account =
-      Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
+    :ok = lock_account(account_id)
 
-    {from, until} =
-      if account.enrolment_hold_until &&
-           (is_nil(account.enrolment_hold_assessed_at) or
-              DateTime.compare(account.enrolment_hold_until, from) == :gt),
-         do:
-           {earliest(account.enrolment_hold_from || from, from),
-            latest(account.enrolment_hold_until, until)},
-         else: {from, until}
-
-    Repo.update_all(from(a in Account, where: a.id == ^account_id),
-      set: [
-        enrolment_hold_from: from,
-        enrolment_hold_until: until,
-        enrolment_hold_assessed_at: nil,
-        updated_at: DateTime.utc_now()
-      ]
-    )
-
+    Repo.insert!(%EnrolmentHold{account_id: account_id, held_from: from, held_until: until})
     :ok
   end
 
   defp earliest(a, b), do: if(DateTime.compare(a, b) == :gt, do: b, else: a)
-  defp latest(a, b), do: if(DateTime.compare(a, b) == :lt, do: b, else: a)
 
   @doc """
   When the account may enrol again, or `nil` if it may now.
 
-  That is a little after the hold ends. The events consumer removes a device
-  that registered in the hold, allowing for the control API's clock to be a
-  few seconds from this one's either way (`Devices.registered_within?/3`). So
-  the end is padded by twice that, and a second more, so that a device which
-  joins as soon as it is allowed to is never taken for one that joined in the
-  hold.
+  That is a little after its last hold ends (`settle_seconds/0`), so that a
+  device which joins as soon as it is allowed to is never taken for one that
+  joined in the hold.
+
+  A hold the release before this one has written on the account's own row
+  counts from when it is written, before the events reader has made a
+  window of it.
   """
   @spec held_until(Account.t()) :: DateTime.t() | nil
-  def held_until(%Account{enrolment_hold_until: nil}), do: nil
+  def held_until(%Account{id: id}) do
+    windows =
+      Repo.one(from(h in EnrolmentHold, where: h.account_id == ^id, select: max(h.held_until)))
 
-  def held_until(%Account{enrolment_hold_until: until}) do
-    until = DateTime.add(until, 2 * Devices.skew_seconds() + 1)
-    if DateTime.compare(until, DateTime.utc_now()) == :gt, do: until
+    # One the release before this one wrote on the account's own row, while
+    # both run. It holds from when it is written, and not only from when the
+    # events reader has made a window of it.
+    row = Repo.one(from(a in Account, where: a.id == ^id, select: a.enrolment_hold_until))
+
+    case Enum.max(Enum.reject([windows, row], &is_nil/1), DateTime, fn -> nil end) do
+      nil ->
+        nil
+
+      until ->
+        until = DateTime.add(until, settle_seconds())
+        if DateTime.compare(until, DateTime.utc_now()) == :gt, do: until
+    end
   end
+
+  @doc """
+  How long after a hold's end nothing more can be taken to have registered
+  in it, in seconds.
+
+  The events reader removes a device that registered in a hold, allowing for
+  the control API's clock to be a few seconds from this one's either way
+  (`Devices.registered_within?/3`). So the end is padded by twice that, and
+  a second more.
+  """
+  @spec settle_seconds() :: pos_integer()
+  def settle_seconds, do: 2 * Devices.skew_seconds() + 1
 end

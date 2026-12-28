@@ -406,7 +406,8 @@ defmodule SixnetAccounts.Control.Lanes do
         do: where(theirs, [d], is_nil(d.enrollment_id) or d.enrollment_id == ^released),
         else: where(theirs, [d], is_nil(d.enrollment_id))
 
-    Repo.update_all(theirs, set: [removed_at: now, updated_at: now])
+    # A removal that was refused before is not what the row has to say now.
+    Repo.update_all(theirs, set: [removed_at: now, removal_refused_at: nil, updated_at: now])
   end
 
   defp took_effect(_command, _org, _body), do: :ok

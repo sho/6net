@@ -21,14 +21,40 @@ defmodule Sixnet.Overlay.SelfRevocation do
 
   @dummy_hash String.duplicate("0", 64)
 
-  def revoke(id, credential) when is_binary(id) and is_binary(credential) do
+  # A credential is 43 characters. One that is longer than any could be is
+  # not hashed: what a request costs before its credential is known good
+  # would otherwise be as large as its sender cared to make it.
+  @longest_credential 512
+
+  @doc """
+  Revokes the node `id` names, for whoever holds its credential.
+
+  What is done before the credential is known to be good is the same for a
+  node that is there, one that is not, and one that was never issued a
+  credential: at most one read by the key, and one hash and comparison,
+  against a dummy where there is no hash to compare with. An id that is not
+  one is not read, and a credential too long to be one is neither read nor
+  hashed. Nothing answers this route sooner, and nothing counts a caller out
+  before it, so that is all that bounds it
+  (`SixnetWeb.NodeRevokeController`).
+
+  A node that is revoked already keeps its hash, and its credential is good
+  for as long as the row is. Asked again it is answered at once, by that
+  first read and no more: the locks and the transaction are for a
+  revocation that has still to be made.
+  """
+  def revoke(id, credential)
+      when is_binary(id) and is_binary(credential) and
+             byte_size(credential) <= @longest_credential do
     with {:ok, id} <- Ecto.UUID.cast(id),
-         %Node{} = node <- Repo.get(Node, id),
-         true <- Credentials.verify(credential, node.node_credential_hash) do
-      revoke_confirmed(node, credential)
+         %Node{node_credential_hash: hash} = node when is_binary(hash) <- Repo.get(Node, id),
+         true <- Credentials.verify(credential, hash) do
+      if node.status == :revoked, do: {:ok, :revoked}, else: revoke_confirmed(node, credential)
     else
       :error -> unknown_identity(credential)
       nil -> unknown_identity(credential)
+      # Never issued a credential: nothing matches, at the cost of a match.
+      %Node{} -> unknown_identity(credential)
       false -> {:error, :unauthorized}
     end
   end
