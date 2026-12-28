@@ -33,6 +33,12 @@ import (
 
 // Each server has an independent trust anchor and a certificate for its
 // overlay IP. Only TCP routing is substituted. TLS still verifies the IP.
+// always is one dial for the client of every gateway address: a test's own,
+// which is asked for an address and goes where the test says.
+func always(dial dialFunc) func(netip.AddrPort) dialFunc {
+	return func(netip.AddrPort) dialFunc { return dial }
+}
+
 func testGateway(t *testing.T, ip string, port int, h http.HandlerFunc) (config.Gateway, *httptest.Server) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -179,7 +185,7 @@ func TestLiveGatewayRotation(t *testing.T) {
 	attempts := make(chan refusal.Attempt)
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Interface: true, Lifecycle: hook}, attendance, logf, dial, reportTicks{presence: beat, refusal: flush, traffic: batch, attempts: attempts})
+		done <- runDaemon(ctx, Options{Interface: true, Lifecycle: hook}, attendance, logf, always(dial), reportTicks{presence: beat, refusal: flush, traffic: batch, attempts: attempts})
 	}()
 	defer func() {
 		cancel()
@@ -240,9 +246,9 @@ func TestCAOnlyRotationAndEgress(t *testing.T) {
 	b, s2 := testGateway(t, address, 443, handler)
 	var route atomic.Value
 	route.Store(s1.Listener.Addr().String())
-	g := &liveGateway{dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	g := &liveGateway{dialTo: always(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, route.Load().(string))
-	}}
+	})}
 	first, err := g.prepare(a)
 	if err != nil {
 		t.Fatal(err)
@@ -397,14 +403,14 @@ func TestDaemonHomeRemoval(t *testing.T) {
 				if addr == "["+acme+"]:443" {
 					dst = sb.Listener.Addr()
 				} else if tc.offline {
-					return enroll.Dialer(node)(ctx, network, addr)
+					return enroll.Dialer(node, netip.MustParseAddrPort("["+beta+"]:443"))(ctx, network, addr)
 				}
 				return (&net.Dialer{}).DialContext(ctx, network, dst.String())
 			}
 			ticks := make(chan time.Time, 1)
 			done := make(chan error, 1)
 			go func() {
-				done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, dial, reportTicks{presence: ticks})
+				done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, always(dial), reportTicks{presence: ticks})
 			}()
 			select {
 			case err := <-done:
@@ -444,7 +450,7 @@ func TestDaemonHomeRemoval(t *testing.T) {
 }
 
 func TestTransportErrorsNameCurrentGateway(t *testing.T) {
-	g := &liveGateway{dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("offline") }}
+	g := &liveGateway{dialTo: always(func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("offline") })}
 	target, _ := testGateway(t, "fd06:6e7:0:2::1", 443, func(http.ResponseWriter, *http.Request) {})
 	ep, err := g.prepare(target)
 	if err != nil {
@@ -532,7 +538,7 @@ func TestFailoverBacksOffWhenHomeGatewayStillNamed(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- runDaemon(ctx, Options{Interface: true}, att, logf, dial, reportTicks{})
+		done <- runDaemon(ctx, Options{Interface: true}, att, logf, always(dial), reportTicks{})
 	}()
 	select {
 	case <-errLogged:
@@ -612,7 +618,7 @@ func TestFailoverSurvivesRenderLagAndClosedHomeAbsentFromMap(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, dial, reportTicks{})
+			done <- runDaemon(ctx, Options{Interface: true}, att, t.Logf, always(dial), reportTicks{})
 		}()
 		select {
 		case err := <-done:
@@ -684,7 +690,7 @@ func TestFailoverSurvivesRenderLagAndClosedHomeAbsentFromMap(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			done <- runDaemon(ctx, Options{Interface: true}, att, logf, dial, reportTicks{})
+			done <- runDaemon(ctx, Options{Interface: true}, att, logf, always(dial), reportTicks{})
 		}()
 		select {
 		case err := <-done:

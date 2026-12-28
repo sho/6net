@@ -14,6 +14,7 @@ defmodule Sixnet.Api.Policy do
   alias Sixnet.Api.Lookup
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
@@ -84,19 +85,27 @@ defmodule Sixnet.Api.Policy do
     end
   end
 
+  # Only a Desk core's door names an install (`Sixnet.Overlay.FirstClient`).
   defp install(_kind, nil), do: {:ok, nil}
-  defp install(:desk, id), do: Params.uuid(id)
-  defp install(_kind, _id), do: {:error, :invalid}
+
+  defp install(kind, id),
+    do: if(FirstClient.names_install?(kind), do: Params.uuid(id), else: {:error, :invalid})
 
   defp rekind(asked) do
     with {:ok, rekind?} <- Params.flag(asked),
          do: {:ok, if(rekind?, do: [rekind: :listener], else: [])}
   end
 
-  defp approve_at_once(:desk, %{"approve" => "desk_door"} = attrs),
-    do: {:ok, [approve: Params.reason(attrs, "a desk door, approved for its owner")]}
+  # A Desk core's door, asked with the door's own word, first
+  # (`Sixnet.Overlay.FirstClient`).
+  defp approve_at_once(kind, attrs) do
+    case FirstClient.approval_word(kind, attrs["approve"]) do
+      {:ok, for_its_owner} -> {:ok, [approve: Params.reason(attrs, for_its_owner)]}
+      :error -> approve_flag(attrs)
+    end
+  end
 
-  defp approve_at_once(_kind, attrs) do
+  defp approve_flag(attrs) do
     with {:ok, approve?} <- Params.flag(attrs["approve"]),
          do: {:ok, if(approve?, do: [approve: reason(attrs, "approved")], else: [])}
   end
@@ -160,11 +169,13 @@ defmodule Sixnet.Api.Policy do
     end
   end
 
-  defp still_dedicated(network, %NodeService{kind: :site_runtime, id: id}) do
-    with {:ok, %NodeService{id: ^id}} <- Overlay.site_runtime_service(network.id), do: :ok
+  # The service placed on the network's Sites computer is leased only while it
+  # is still that computer's (`Sixnet.Overlay.FirstClient`).
+  defp still_dedicated(network, %NodeService{id: id} = service) do
+    if FirstClient.placed?(service),
+      do: with({:ok, %NodeService{id: ^id}} <- Overlay.site_runtime_service(network.id), do: :ok),
+      else: :ok
   end
-
-  defp still_dedicated(_network, %NodeService{}), do: :ok
 
   @doc """
   Places the `site_runtime` service on the network's dedicated Sites computer,

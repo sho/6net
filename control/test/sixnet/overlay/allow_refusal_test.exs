@@ -260,6 +260,37 @@ defmodule Sixnet.Overlay.AllowRefusalTest do
     assert id == ssh.service.id
   end
 
+  # Only a Desk door is kept from an Allow. A withdrawn `api` is offered as
+  # itself, on the page and in the list, and an Allow brings it back.
+  test "a withdrawn api is no door: it is offered as itself and an Allow brings it back", ctx do
+    {:ok, api} = Overlay.declare_own_service(ctx.grace, ctx.ryzen.id, %{kind: :api, port: 4040})
+    {:ok, _removed} = Overlay.remove_own_service(ctx.grace, ctx.ryzen.id, %{port: 4040})
+    refusal = reach_refusal_fixture(ctx.ryzen, ctx.mac_grant, ctx.ryzen_grant, port: 4040)
+
+    assert {:ok, page} = Overlay.refusal_page(ctx.grace, refusal.id)
+    assert %{withdrawn: %NodeService{kind: :api}, kinds: [:api], proposed_kind: :api} = page
+    assert page.edge.can_allow == true
+
+    {:ok, edges} = Overlay.refused_edges(ctx.grace)
+    assert %{can_allow: true} = Enum.find(edges, &(&1.id == refusal.id))
+
+    assert {:error, {:port_taken, %{kind: :api, withdrawn: true}}} =
+             Overlay.allow_refusal(ctx.grace, refusal.id, %{
+               reach: :all_my_machines,
+               kind: :desk,
+               expires_at: nil
+             })
+
+    assert {:ok, %{service: %NodeService{id: id, kind: :api, status: :approved}}} =
+             Overlay.allow_refusal(ctx.grace, refusal.id, %{
+               reach: :all_my_machines,
+               kind: :api,
+               expires_at: nil
+             })
+
+    assert id == api.service.id
+  end
+
   test "a pending service of another kind on the port is not approved by an Allow", ctx do
     {:ok, db} =
       Overlay.declare_service(ctx.grace, ctx.server, %{
