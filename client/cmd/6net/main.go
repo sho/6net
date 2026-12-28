@@ -227,8 +227,13 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	// say-so. Decided before anything below claims the machine's interface or
 	// refuses an installed service, because neither is what is being asked for.
 	if cmd == "join" && !stage {
-		if node, err := (&state.Store{Dir: p.StateDir}).LoadNode(); err == nil {
+		switch node, err := (&state.Store{Dir: p.StateDir}).LoadNode(); {
+		case err == nil:
 			return joinAttach(ctx, p, node, path, origin, yes, in, out, stderr, deps)
+		case !state.IsNotEnrolled(err):
+			// Not "no device here": a device this command could not read,
+			// which is not one to join over.
+			return unreadIdentity(p.StateDir, err)
 		}
 	}
 	// A userspace session does not claim host routes or DNS.
@@ -306,6 +311,13 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 		return err
 	}
 
+	// The origin is for a machine that is not on 6net yet: it is where that
+	// machine would send its credential to leave. This one keeps the origin it
+	// has, and the one given is not used and goes no further than this. Where
+	// the two differ that is said, before anything is asked.
+	kept := keptOrigin(node, e.Origin)
+	e.Origin = ""
+
 	// Nobody to ask and no --yes: said now, before the machine is brought up
 	// to ask 6net what the enrollment is for.
 	if !yes && (asked == nil || deps.IsTerminal == nil || !deps.IsTerminal(asked)) {
@@ -316,8 +328,8 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 	// Asked once 6net itself has said what the enrollment is for, and before
 	// the enrollment is used. With --yes the same is said and not asked.
 	confirm := func(description attach.Description) error {
-		what := fmt.Sprintf("This machine is on 6net already, as device %s.\n%s",
-			terminal.Text(node.NodeID), describeEnrollment(description))
+		what := fmt.Sprintf("This machine is on 6net already, as device %s.\n%s%s",
+			terminal.Text(node.NodeID), kept, describeEnrollment(description))
 		if yes {
 			fmt.Fprintln(stderr, what)
 			return nil
@@ -375,6 +387,23 @@ const attachFollows = "From then on the machine follows those memberships, and n
 // to, in 6net's own words where it gave them: every network the machine would
 // be put in, and, for a person's enrollment, that the machine goes on to follow
 // that person.
+// keptOrigin is the line that says a machine on 6net keeps its origin, for a
+// `--origin` that names another: "" where the one given is the one it has.
+// A machine that joined with `6net login` and has been given no configuration
+// yet has none, and takes the one in the first it is given.
+func keptOrigin(node state.Node, given string) string {
+	// Both are written the one way an origin is written: the one given by
+	// DecodeEnrollment, and the one held by whatever stored it.
+	switch node.Origin {
+	case given:
+		return ""
+	case "":
+		return fmt.Sprintf("This machine takes its origin from 6net. The one given (%s) is not used.\n", terminal.Text(given))
+	default:
+		return fmt.Sprintf("This machine keeps the origin it has (%s). The one given (%s) is not used.\n", terminal.Text(node.Origin), terminal.Text(given))
+	}
+}
+
 func describeEnrollment(d attach.Description) string {
 	home := attach.Network{ID: d.NetworkID, Name: d.NetworkName, Slug: d.NetworkSlug}
 	if !d.Person {

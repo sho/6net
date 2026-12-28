@@ -107,6 +107,57 @@ settings:
 - `CONNECTOR_MANIFEST_URL` is optional, and is set only together with
   `CONNECTOR_LATEST_VERSION`.
 
+### The tenant revision tables, at the deploy that first has them
+
+Migration `20261229000200` creates two tables, `overlay_tenant_revisions` and
+`overlay_tenant_revision_marks`, and their primary keys. It touches no other
+table and takes no lock on one: neither table has a foreign key. The release
+before this one runs beside it: it neither reads nor writes them.
+
+They hold the numbers a tenant reads for a device that more than one tenant
+has claimed (see [One device, two tenants](#one-device-two-tenants)). A
+device from before them has stored revisions and no numbers. Fill those once:
+
+    bin/sixnet eval 'Sixnet.Release.fill_tenant_revisions()'
+
+It prints how many devices more than one tenant has claimed, how many it
+filled and how many rows, how many it could not fill, and nothing of any
+device but the id of one that failed. It is safe to run again, and while the
+service runs. Each device is filled in a transaction of its own, under the
+lock every render takes, with thirty minutes for each of its queries. A
+device that fails is rolled back and named, with the database's words or the
+error's name, and the rest are still filled.
+
+Run it **after the migration and before this release takes writes**, where
+that can be done. If it is not run first, nothing is wrong and nothing is
+shown that should not be: such a device is read from all its stored
+revisions, to the same answer, and the first World or config stored for it
+fills both its documents then, whichever of them the write stores. But that
+first write pays for the fill inside the render transaction, under the lock
+every render waits on, once for each such device. Measured at 5,000 stored
+revisions of each document, with documents of 1.3 and 1.9 kB: 0.7 to 0.8
+seconds for the command, and 0.8 to 1.3 seconds for a first write that
+fills, against 50 ms for one that does not.
+
+**A write does not fill a document with more than 5,000 stored revisions.**
+A query in a render has fifteen seconds, and the fill reads every stored
+revision of the document. Such a document is left as it is: it goes on being
+read from all its stored revisions, slowly and to the same answer, and each
+render that stores a config or a World for the device and finds it so logs
+one warning, `tenant revisions not filled in a render`, that names the node
+and this command. Only the command fills it. So after a deploy that did not
+run the command first, look for that warning.
+
+While an instance of the release before still writes, a revision it stores
+has no number. The device's numbers are then behind until this release next
+stores something for it, which numbers it again from the start. Reads in
+between are from the stored revisions and answer the same. So run the command
+once more when the last old instance is gone, or leave it to the next write.
+
+Rolling the release back needs nothing: the tables are left, and unread.
+Rolling the migration back drops them, and the numbers with them; they are
+filled again from the stored revisions the next time this release runs.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
@@ -1073,6 +1124,113 @@ Each tenant sees the device as its own, with its own owner and name for it, and
 nothing that says another has it. That covers every call above, `world`
 included.
 
+For such a device `world` is each tenant's own reading of the stored documents,
+and nothing in it moves when another tenant's claim on the device lapses, is
+renewed, closes or is let go of, except the shape of its World's rules where
+the other tenant has a policy and this one has none (the third limit below):
+
+- `gateway` and `egress` in the config are the ones the tenant's own networks
+  give the device now, in every revision, whichever tenant's gateway the device
+  itself uses. Both are null where those networks alone would give it no config.
+  Reading them writes nothing: the gateway's `ca_pem` is null until a render
+  has made the root.
+- `revision` and `at` count and date the changes to what this tenant is shown,
+  from 1, and `?revision=` takes that number. A change to `gateway` or `egress`
+  alone is not counted.
+- A revision counts only if the tenant has a place in it. So nothing from
+  before the tenant had the device is counted or dated. And a tenant whose own
+  claim has lapsed, or whose own networks have closed, reads the last config it
+  had a place in, with its `grants` and no `lapsed`, as it does of a device it
+  has alone. The config that tells the device where it lapsed is written only
+  while another tenant has the device, so showing it would say whether one
+  does. The tenant learns of its own lapse from `claim_lapsed` on the node and
+  from `GET /check`. An empty `grants` does not say it: every config a tenant
+  reads of such a device lists its places, and the list is never empty. Its
+  World is counted from the first with an address of its own, and reads empty
+  after a lapse, as it does for any device.
+- Each of the enrolling tenant's `grants` has an `origin`, the document's own,
+  in every revision. The device's config has one there only while a second
+  tenant has it.
+- A number and its `at` are kept, and say the same from then on. When a World
+  or a config is stored for such a device, each tenant whose reading of it
+  changed is given its next number, with the time, in the same transaction
+  (`Sixnet.Overlay.TenantRevisions`). However many revisions are stored
+  after, and whoever's changes they are, a read finds the tenant's row and
+  the one stored revision it names.
+- `stale_config_revisions` in `health` lists the device only for a config this
+  tenant would read differently from the last, under the same number. So a
+  tenant does not see such a device as behind on a change to its gateway, its
+  egress or the root alone.
+
+What this reading does not do:
+
+- **It says what the tenant's own networks give the device, and not what the
+  device does.** The device has one config, with one `gateway` and one
+  `egress`: those of the tenant that has had it longest. A tenant that came to
+  it later is shown its own, and the device uses neither. Such a tenant must
+  not treat its egress allowlist as a control on that device. The device's
+  traffic leaves through the other tenant's exit, under the other tenant's
+  list.
+- **It does not hide that another tenant has, or has had, the device.** What
+  the other's claim is doing is not shown. That there is one can be worked
+  out: a change to the tenant's `gateway` or `egress` alone takes no number
+  there and takes one on a device it has alone, `gateway` is null in every
+  revision while the tenant's own networks have no gateway, the enrolling
+  tenant's grants carry `origin`, and the read is slower. The numbers do not
+  say it by where they start: the first tenant reads on from the numbers and
+  times it had when a second attaches, and the second counts from 1 as it
+  would for a new device. A tenant can also ask by letting its own claim lapse, or closing its
+  own networks: it then reads `gateway: null` on a device another tenant has
+  ever claimed, and the stored gateway on one it has alone. That says the
+  device is or was shared, and not whether the other's claim is live. Hiding
+  all of this needs one way of reading every device, which this is not.
+- **It does not hide a change in the shape of the World.** A World is written
+  with `port_ranges`, under `renderer_version` 2, while any network the device
+  is in has a policy, and with `ports`, under 1, when none does. So where the
+  other tenant has a policy and this one has none, this tenant's rules change
+  shape, under a new number, when the other's claim lapses and when it is
+  renewed.
+- **One tenant's gateway can hold back another tenant's paths.** A device is
+  given no new documents while any network it is in has no gateway, whichever
+  tenant's. Only what it has lost is written meanwhile. So while the second
+  tenant's gateway is away, a change the first tenant makes is not in the
+  device's World, nor in what the first tenant reads of it, until that
+  gateway is back. A lapse shows it most: a peer of the first tenant's lapses
+  and is renewed while the device waits. The device's World loses its rule
+  for the peer at the lapse and does not get it back at the renewal.
+  Meanwhile the first tenant's `GET /check` answers `allowed: true` for the
+  path, and the peer's own World has the rule: the path is allowed and does
+  not work from the device's end, for as long as the other tenant's gateway
+  is away. `check` answers from what is allowed, not from what the device was
+  last given; the device's `world` shows what it has.
+- **`fan_out.lag` in `health` counts every tenant's changes.**
+- **It reads more.** `world` for a device one tenant has is 11 queries. For
+  one that two have it is 26, and 29 with a relay selected, whatever the
+  number of stored revisions: at 5,000 of each document it answered in 4 to
+  9 ms. `health` is 11 queries with no device behind, 14 with one of the
+  tenant's own behind, and 15 with any number of such devices behind.
+- **A device whose numbers are not kept up to its newest stored revision is
+  counted from all its stored revisions,** to the same answer. That is a
+  device a second tenant has just claimed and nothing has been stored for
+  since, or one from before the numbers were kept until it is filled (see
+  [the deploy note](#the-tenant-revision-tables-at-the-deploy-that-first-has-them)).
+  At 5,000 stored revisions of each document that read took about half a
+  second, and `health` as long, in 19 queries however many such devices
+  there are. The next World or config stored for the
+  device numbers both its documents, once, inside the render transaction and
+  so under the one lock every render waits on: about a second at that size,
+  against 50 ms for a write that adds to the numbers. A document with more
+  stored revisions than that is not numbered by a write at all, and is read
+  this way until the release command is run.
+- **The stored revisions of such a device are kept for good.**
+  `Sixnet.Overlay.Render.Store.prune_revisions/2` prunes nothing of a node
+  that more than one tenant has ever claimed, or that has a row here, and
+  says how many it passed over (`kept_whole`). A number and its time are in
+  the tenant's row, and the document is not: it is cut from the stored
+  revision the row names when it is read, the next append compares with it,
+  and a fill reads them all. Pruning that knows which stored revisions the
+  rows need is not built. Nothing calls `prune_revisions/2` today.
+
 A tenant that has let the device go is answered the same whether or not another
 still has it, and the same as for any node it revoked. What the node was can
 still be read: `GET /nodes/:node_id`, the timeline, and its services and paths,
@@ -1121,6 +1279,14 @@ tenant's networks: a device that cannot be rendered whole, because another
 network it is in has no gateway for the moment, is still written without
 what it lost. That is so too for a closed network and a removed device.
 
+Nor does a peer that cannot be rendered whole keep its rule for the device.
+The World it holds is written again without every rule that names an address
+no node has a live place at any more. A World that cannot be rendered is given
+nothing new, though. If the device comes back while the peer still waits for
+a gateway, the peer has no rule for it until that gateway is there. The
+gateway it waits for need not be of the network the device is in: a peer two
+tenants have waits for either's, as above.
+
 Renewing the claim puts the device back as it was, with the same addresses,
 names, services and paths. Every change of the expiry has the device and
 every node of those networks rendered again, whichever side of the time the
@@ -1156,6 +1322,11 @@ claim now stands.
 | 404 | `not_found` | The tenant has no claim on the node |
 | 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
 | 422 | `invalid` | `expires_at` is absent, or not a time or null |
+
+Deploy this service before a tenant's that sets expiries, `accounts/` among
+them. One that is deployed first is answered 404 to no route, which changes
+nothing here: its times wait there, and it alarms each minute until this
+service has the route (`accounts/README.md`, "Deploying it").
 
 The device's config says what it holds. Each entry in `grants` in a network
 whose claim has an expiry carries `expires_at`. `lapsed` lists the networks a

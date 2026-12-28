@@ -1,4 +1,6 @@
-ExUnit.start()
+# A test tagged `:long` takes minutes and is left out of the default run. Each
+# says in its own comment what it is for and how to run it.
+ExUnit.start(exclude: [:long])
 
 # The platform network is one fixed row. It is committed here, once, so that
 # tests read it rather than each inserting it and queueing behind the others.
