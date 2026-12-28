@@ -1,11 +1,14 @@
 package enroll
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // rejoinEnvironment is environment() with its state directory a real one,
@@ -152,14 +155,55 @@ func TestJoinStartsTheNodeWithWhatTheEnvironmentSays(t *testing.T) {
 		for _, iface := range []bool{true, false} {
 			env := Env{HeadURL: "https://head.example", Hostname: "shipyard", StateDir: "/var/lib/x", PreauthKey: "k",
 				Ephemeral: true, Interface: iface, LeaveWithdrawnOpen: leave}
-			got := options(env, nil)
+			got := options(env, nil, nil)
 			if got.LeaveWithdrawnOpen != leave || got.Interface != iface {
 				t.Errorf("leave open %t, interface %t: the node is started with %t and %t", leave, iface, got.LeaveWithdrawnOpen, got.Interface)
+			}
+			if got.NoAddress != nil {
+				t.Error("a join that was not asked to wait for an address starts a node that waits")
+			}
+
+			// A join that waits for an address starts the same node, and
+			// one that waits.
+			waits := options(env, nil, func(context.Context) bool { return false })
+			if waits.LeaveWithdrawnOpen != leave || waits.Interface != iface || waits.NoAddress == nil {
+				t.Errorf("leave open %t, interface %t, waiting: the node is started with %t and %t, waiting %t",
+					leave, iface, waits.LeaveWithdrawnOpen, waits.Interface, waits.NoAddress != nil)
 			}
 			if got.ControlURL != env.HeadURL || got.Hostname != env.Hostname || got.AuthKey != "k" || !got.Ephemeral ||
 				got.Dir != "/var/lib/x/"+state.TSNetDir {
 				t.Errorf("the rest of the start is %+v", got)
 			}
+		}
+	}
+}
+
+// And the join hands the engine those options, on the path that waits for an
+// address as on the one that does not.
+func TestJoinAndJoinOrWaitStartTheNodeWithWhatTheEnvironmentSays(t *testing.T) {
+	stop := errors.New("far enough")
+	var got []tsnode.Options
+	real := up
+	t.Cleanup(func() { up = real })
+	up = func(_ context.Context, opts tsnode.Options) (*tsnode.Node, error) {
+		got = append(got, opts)
+		return nil, stop
+	}
+
+	for _, leave := range []bool{true, false} {
+		env := Env{HeadURL: "https://head.example", Hostname: "shipyard", StateDir: "/var/lib/x", LeaveWithdrawnOpen: leave}
+		got = nil
+		if _, _, err := Join(t.Context(), env, nil); !errors.Is(err, stop) {
+			t.Fatalf("Join = %v", err)
+		}
+		if _, _, err := JoinOrWait(t.Context(), env, nil, func(context.Context) bool { return false }); !errors.Is(err, stop) {
+			t.Fatalf("JoinOrWait = %v", err)
+		}
+		if len(got) != 2 || got[0].LeaveWithdrawnOpen != leave || got[1].LeaveWithdrawnOpen != leave {
+			t.Fatalf("leave open %t: the engine was started with %+v", leave, got)
+		}
+		if got[0].NoAddress != nil || got[1].NoAddress == nil {
+			t.Errorf("Join waits for an address: %t, JoinOrWait: %t; want false and true", got[0].NoAddress != nil, got[1].NoAddress != nil)
 		}
 	}
 }

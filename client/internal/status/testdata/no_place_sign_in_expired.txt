@@ -1,0 +1,15 @@
+6net 0.1.0 (node_capver 1)
+state      no place in any organization, as of 12s ago
+name       cedar.morgan.acme.6net.io
+node       node-1  (relay-1)
+head       https://head.example
+
+sign-in expired
+  acme  since 2026-09-06 11:00 UTC
+
+this device is out of each organization above until its sign-in there is
+renewed, and is in no other. Nothing was removed, and it comes back to each as
+it was. The daemon is waiting and connects by itself. Signing in on this
+device renews the organizations of the account that signs in:
+
+  6net login

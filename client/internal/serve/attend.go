@@ -31,8 +31,8 @@ func Default(log func(format string, args ...any)) Deps {
 	}
 
 	return Deps{
-		Join: func(ctx context.Context, env enroll.Env) (Session, error) {
-			node, addresses, err := enroll.Join(ctx, env, overlay(logf))
+		Join: func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
+			node, addresses, err := enroll.JoinOrWait(ctx, env, overlay(logf), noAddress)
 			if err != nil {
 				return Session{}, err
 			}

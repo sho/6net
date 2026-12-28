@@ -64,6 +64,11 @@ const (
 	Joined State = "joined"
 	// Live: an identity and a snapshot. Everything below is populated.
 	Live State = "live"
+	// NoPlace: the daemon is running and the head gives this device no
+	// address, because it has no place in any organization. The daemon waits
+	// and writes this again as it does, so Age and Stale say whether it still
+	// is. SignInExpired is filled where a lapsed sign-in is why.
+	NoPlace State = "no_place"
 	// Revoked: an identity that was withdrawn, as the daemon wrote down when it
 	// learned so and stopped. Age is how long ago that was.
 	Revoked State = "revoked"
@@ -240,6 +245,12 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 		return snapshot, nil
 	}
 	snapshot.Stale = snapshot.Age >= StaleAfter
+	if last.State == state.StateNoPlace {
+		snapshot.State = NoPlace
+		snapshot.Name = last.Name
+		snapshot.SignInExpired = last.ExpiredSignIns(now)
+		return snapshot, nil
+	}
 	if !last.UnheardSince.IsZero() {
 		if unheard := age(last.UnheardSince, now); unheard >= StaleAfter {
 			snapshot.Unheard = unheard
@@ -389,6 +400,33 @@ on this device renews the organizations of the account that signs in:
 		}
 		section(&b, "services", services(snapshot), "none advertised")
 		section(&b, "egress", egress(snapshot), "no relay selected")
+
+	case NoPlace:
+		waiting := fmt.Sprintf("no place in any organization, as of %s ago", snapshot.Age)
+		if snapshot.Stale {
+			waiting += " (stale — is the daemon still running?)"
+		}
+		field(&b, "state", waiting)
+		if snapshot.Name != "" {
+			field(&b, "name", snapshot.Name)
+		}
+		identity(&b, snapshot)
+		if len(snapshot.SignInExpired) > 0 {
+			section(&b, "sign-in expired", signIns(snapshot), "")
+			fmt.Fprintf(&b, `
+this device is out of each organization above until its sign-in there is
+renewed, and is in no other. Nothing was removed, and it comes back to each as
+it was. The daemon is waiting and connects by itself. Signing in on this
+device renews the organizations of the account that signs in:
+
+  %s login
+`, name)
+		} else {
+			fmt.Fprint(&b, `
+this device has no place in any organization. Nothing was removed from it. The
+daemon is waiting, and connects by itself once the device is given a place.
+`)
+		}
 
 	case Revoked:
 		field(&b, "state", fmt.Sprintf("revoked, noticed %s ago", snapshot.Age))
