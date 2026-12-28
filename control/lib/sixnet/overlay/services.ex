@@ -56,6 +56,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.ComputerNodes
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.EgressSelection
+  alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
@@ -429,40 +430,33 @@ defmodule Sixnet.Overlay.Services do
     AfterCommit.transact(fn ->
       with :ok <- Grants.lock_org(NodeServiceEvent, org_id),
            :ok <- lock_install_links(kind, node.id, org_id) do
-        case existing_on_port(node, org_id, port) do
-          %NodeService{kind: :site_runtime} ->
-            {:error, {:port_taken, %{kind: :site_runtime}}}
+        on_port = existing_on_port(node, org_id, port)
 
-          %NodeService{status: :removed, kind: ^kind, id: service_id} ->
+        # The Sites computer's service first: it keeps its port, live or
+        # withdrawn (`Sixnet.Overlay.FirstClient`).
+        case {FirstClient.placed?(on_port), on_port} do
+          {true, %NodeService{kind: placed}} ->
+            {:error, {:port_taken, %{kind: placed}}}
+
+          {false, %NodeService{status: :removed, kind: ^kind, id: service_id}} ->
             reenter(actor, node, service_id, attrs)
 
-          %NodeService{status: :removed, kind: held, id: service_id} ->
+          {false, %NodeService{status: :removed, kind: held, id: service_id}} ->
             if Keyword.get(opts, :rekind) == :listener and Kinds.rekindable?(held),
               do: reenter(actor, node, service_id, Map.put(attrs, :rekinded_from, held)),
               else: {:error, {:port_taken, %{kind: held, withdrawn: true}}}
 
-          %NodeService{} = live ->
-            if reclaimed?(live, attrs) and may_reclaim?(node, attrs),
+          {false, %NodeService{} = live} ->
+            if FirstClient.taken_over?(live, attrs) and may_reclaim?(node, attrs),
               do: reenter(actor, node, live.id, attrs),
               else: {:ok, live}
 
-          nil ->
+          {false, nil} ->
             declare(actor, node, attrs)
         end
       end
     end)
   end
-
-  # A door alone: it has no destination. Declaring any other kind afresh could
-  # move its destination with the paths to it still open.
-  defp reclaimed?(%NodeService{kind: :desk, desk_machine_id: held}, %{
-         kind: :desk,
-         desk_machine_id: claim
-       })
-       when is_binary(claim),
-       do: held != claim
-
-  defp reclaimed?(%NodeService{}, _attrs), do: false
 
   # Whether this install may take its predecessor's service is the client's
   # to decide before it declares: the record of which install is linked to
@@ -562,8 +556,8 @@ defmodule Sixnet.Overlay.Services do
     end)
   end
 
-  defp door_kind(%NodeService{kind: :desk}), do: :ok
-  defp door_kind(%NodeService{kind: held}), do: {:error, {:kind_mismatch, %{kind: held}}}
+  defp door_kind(%NodeService{kind: held} = service),
+    do: if(FirstClient.door?(service), do: :ok, else: {:error, {:kind_mismatch, %{kind: held}}})
 
   defp declared_by(%NodeService{desk_machine_id: nil}, _desk_machine_id), do: :ok
   defp declared_by(%NodeService{desk_machine_id: id}, id), do: :ok
@@ -645,9 +639,9 @@ defmodule Sixnet.Overlay.Services do
     end)
   end
 
-  defp stale(%NodeService{kind: :desk, status: status, port: port}, door_port)
+  defp stale(%NodeService{status: status, port: port} = service, door_port)
        when status != :removed and port != door_port,
-       do: :ok
+       do: if(FirstClient.door?(service), do: :ok, else: {:error, :not_stale})
 
   defp stale(%NodeService{}, _door_port), do: {:error, :not_stale}
 
@@ -824,24 +818,27 @@ defmodule Sixnet.Overlay.Services do
   # its door is `Sixnet.Overlay.RunnerDoorWorker`'s, from configuration. It
   # is not refused, because a refusal would fail every heartbeat of a host that
   # is doing what it was set up to do.
-  defp configured_runner?(places, "vmrunner") do
-    Enum.any?(places, fn {organization_id, node} ->
-      organization_id == Network.platform_id() and ComputerRunners.host_node?(node.id) and
-        platform_machine?(node)
-    end)
+  defp configured_runner?(places, raw_kind) do
+    match?({:ok, _runner}, FirstClient.runner_word(raw_kind)) and
+      Enum.any?(places, fn {organization_id, node} ->
+        organization_id == Network.platform_id() and ComputerRunners.host_node?(node.id) and
+          platform_machine?(node)
+      end)
   end
-
-  defp configured_runner?(_places, _kind), do: false
 
   # The advertised kind is a string off the wire, looked up in the table of
   # kinds (`Sixnet.Overlay.Kinds.fetch/1`) and never turned into an atom from
   # node input. An unknown word is `:refused`, not a crash. A runner's door is
   # asked about first and separately: where the runner is registered decides
   # it, not who owns the node.
-  defp declarable_kind(%Node{} = node, org_id, "vmrunner"),
-    do: if(tenant_runner?(node, org_id), do: {:ok, :vmrunner}, else: :refused)
+  defp declarable_kind(%Node{} = node, org_id, word) do
+    case FirstClient.runner_word(word) do
+      {:ok, runner} -> if(tenant_runner?(node, org_id), do: {:ok, runner}, else: :refused)
+      :error -> declarable_by_owner(node, word)
+    end
+  end
 
-  defp declarable_kind(%Node{} = node, _org_id, word) do
+  defp declarable_by_owner(%Node{} = node, word) do
     with {:ok, kind} <- Kinds.fetch(word),
          true <- kind in self_declarable(node) do
       {:ok, kind}
@@ -1033,9 +1030,13 @@ defmodule Sixnet.Overlay.Services do
   # otherwise re-approve a listener that is gone.
   defp approvable(service_id) do
     case Repo.get!(NodeService, service_id) do
-      %NodeService{status: :removed} -> {:error, :service_removed}
-      %NodeService{kind: :site_runtime} -> {:error, :server_only}
-      %NodeService{} = standing -> {:ok, standing}
+      %NodeService{status: :removed} ->
+        {:error, :service_removed}
+
+      # No call approves the Sites computer's service
+      # (`Sixnet.Overlay.FirstClient`).
+      %NodeService{} = standing ->
+        if FirstClient.placed?(standing), do: {:error, :server_only}, else: {:ok, standing}
     end
   end
 
@@ -1064,7 +1065,11 @@ defmodule Sixnet.Overlay.Services do
   # `Sixnet.Overlay.ComputerRunners` names, whose machine is the platform's,
   # in the platform organization (T-642 D3, X5), and on a tenant's own server
   # in its own network. Anything else is `{:error, :runner_not_registered}`.
-  defp registered_runner(%Node{} = node, %{kind: :vmrunner, organization_id: org_id}) do
+  defp registered_runner(%Node{} = node, attrs) do
+    if FirstClient.runner_door?(attrs), do: registered_in(node, attrs.organization_id), else: :ok
+  end
+
+  defp registered_in(%Node{} = node, org_id) do
     registered? =
       if org_id == Network.platform_id(),
         do: ComputerRunners.host_node?(node.id) and platform_machine?(node),
@@ -1072,8 +1077,6 @@ defmodule Sixnet.Overlay.Services do
 
     if registered?, do: :ok, else: {:error, :runner_not_registered}
   end
-
-  defp registered_runner(%Node{}, _attrs), do: :ok
 
   # `node` is as the organization sees it, so its machine is that tenant's. A
   # computer is what a runner hosts and never one itself.
@@ -1232,25 +1235,29 @@ defmodule Sixnet.Overlay.Services do
     end
   end
 
-  defp lock_previous_install(%NodeService{kind: :desk, node_id: node_id}, _events, org_id),
-    do: lock_install_links(:desk, node_id, org_id)
+  # A Desk core's door, standing or about to be declared
+  # (`Sixnet.Overlay.FirstClient`).
+  defp lock_previous_install(previous, events, org_id) do
+    if FirstClient.door?(previous),
+      do: lock_install_links(previous.kind, previous.node_id, org_id),
+      else: lock_declared_install(previous, events, org_id)
+  end
 
-  defp lock_previous_install(_previous, [%{kind: "declared", payload: payload} | _], org_id) do
-    if payload["kind"] == "desk",
-      do: lock_install_links(:desk, payload["node_id"], org_id),
+  defp lock_declared_install(_previous, [%{kind: "declared", payload: payload} | _], org_id) do
+    if FirstClient.door_word?(payload["kind"]),
+      do: lock_door_organizations([org_id]),
       else: :ok
   end
 
-  defp lock_previous_install(%NodeService{}, _events, _org_id), do: :ok
+  defp lock_declared_install(%NodeService{}, _events, _org_id), do: :ok
 
   # Approval and withdrawal can reach both ledgers after the service append.
   # Take them before the per-node link lock, as node revocation does.
-  defp lock_install_links(:desk, node_id, org_id) do
-    _ = node_id
-    lock_door_organizations([org_id])
+  defp lock_install_links(kind, _node_id, org_id) do
+    if FirstClient.locks_install_links?(kind),
+      do: lock_door_organizations([org_id]),
+      else: :ok
   end
-
-  defp lock_install_links(_kind, _node_id, _org_id), do: :ok
 
   @doc "Takes the organization locks preceding Desk link changes; see Machines' lock order."
   def lock_door_organizations(org_ids) do
