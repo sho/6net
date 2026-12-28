@@ -2037,7 +2037,41 @@ func personsBinary(t *testing.T) string {
 	if err := os.WriteFile(path, []byte("connector"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Run as root, the file just written is root's, and is no person's
+	// binary until it is given to one.
+	if os.Geteuid() == 0 {
+		if err := os.Chown(path, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return path
+}
+
+// A refusal for a directory says what the directory is as `ls -l` shows it:
+// /tmp with its kind and its sticky bit, and not as a file everybody may
+// write.
+func TestARefusedDirectoryIsShownAsItIsListed(t *testing.T) {
+	for want, mode := range map[string]fs.FileMode{
+		"drwxrwxrwt": fs.ModeDir | fs.ModeSticky | 0o777,
+		"drwxrwxrwT": fs.ModeDir | fs.ModeSticky | 0o776,
+		"drwxrwsr-x": fs.ModeDir | fs.ModeSetgid | 0o775,
+		"drwxrwSr-x": fs.ModeDir | fs.ModeSetgid | 0o765,
+		"-rwsrwxr-x": fs.ModeSetuid | 0o775,
+		"-rwxrwxr-x": 0o775,
+		"drwxrwxr-x": fs.ModeDir | 0o775,
+		"lrwxrwxrwx": fs.ModeSymlink | 0o777,
+	} {
+		if got := listed(mode); got != want {
+			t.Errorf("listed(%v) = %q, want %q", mode, got, want)
+		}
+	}
+	err := trustedForRoot([]dirOwner{
+		{path: "/tmp/x", uid: 0, mode: fs.ModeDir | 0o755},
+		{path: "/tmp", uid: 0, mode: fs.ModeDir | fs.ModeSticky | 0o777},
+	})
+	if err == nil || !strings.Contains(err.Error(), "/tmp: it is drwxrwxrwt, writable by accounts other than root") {
+		t.Fatalf("the refusal for /tmp is %v", err)
+	}
 }
 
 // An interface daemon runs as root. Run from a path the person can rewrite, it
