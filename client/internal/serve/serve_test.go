@@ -412,6 +412,112 @@ func TestRunRevokedWhileItWaitsForAPlaceIsRevoked(t *testing.T) {
 	}
 }
 
+// A device the head removes at the moment its waiting daemon is stopped is
+// revoked all the same: the stop does not hide it.
+func TestRunRevokedAndStoppedWhileItWaitsForAPlaceIsRevoked(t *testing.T) {
+	store := enrolledStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &spy{looks: 1 << 30, join: exitcodes.Wrap(exitcodes.EnrollRefused, tsnode.ErrNodeRevoked)}
+	deps := s.deps()
+	deps.NoPlaceLook = time.Millisecond
+	base := deps.Join
+	deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
+		return base(ctx, env, func(ctx context.Context) bool {
+			if s.asked == 5 {
+				cancel()
+			}
+			return noAddress(ctx)
+		})
+	}
+
+	err := Run(ctx, Options{StateDir: store.Dir}, deps)
+
+	assertFatal(t, err, exitcodes.EnrollRefused, "revoked")
+	if got, err := store.LoadStatus(); err != nil || got.State != state.StateRevoked {
+		t.Fatalf("status.json = %+v, %v; want the revocation written over the wait", got, err)
+	}
+}
+
+// A join that waited for a place and then failed for another reason, with
+// nothing having stopped the daemon, has failed: the error is kept for the
+// supervisor, and is not passed off as a clean stop.
+func TestRunKeepsAnErrorThatEndsTheWaitForAPlace(t *testing.T) {
+	store := enrolledStore(t)
+	down := errors.New("tsnode: joining https://head.example: the head went away")
+	s := &spy{looks: 2, join: down}
+	deps := s.deps()
+	deps.NoPlaceLook = time.Millisecond
+
+	err := Run(context.Background(), Options{StateDir: store.Dir}, deps)
+
+	if !errors.Is(err, down) {
+		t.Fatalf("Run = %v, want the join's error kept", err)
+	}
+	if s.asked != 2 || s.attended.Store != nil {
+		t.Fatalf("looked %d times, attended %v; want two looks and no serving", s.asked, s.attended.Store != nil)
+	}
+}
+
+// The clean stop is the wait's alone. A daemon stopped while it joins, with no
+// wait said, ends with the join's error as it did before there was a wait.
+func TestRunStoppedWhileItJoinsWithNoWaitKeepsTheError(t *testing.T) {
+	store := enrolledStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	deps := (&spy{}).deps()
+	deps.Join = func(ctx context.Context, _ enroll.Env, _ func(context.Context) bool) (Session, error) {
+		cancel()
+		return Session{}, fmt.Errorf("tsnode: joining https://head.example: %w", ctx.Err())
+	}
+
+	err := Run(ctx, Options{StateDir: store.Dir}, deps)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want the join's error kept", err)
+	}
+	if _, err := store.LoadStatus(); !errors.Is(err, state.ErrNoStatus) {
+		t.Fatalf("status.json = %v, want nothing written of a wait that never was", err)
+	}
+}
+
+// A waiting daemon writes its wait down at the first look and again once the
+// mark is thirty seconds old, and at no look between: often enough that its
+// status never goes stale while it runs, and no oftener.
+func TestAWaitingDaemonWritesItsWaitDownAgainEveryThirtySeconds(t *testing.T) {
+	store := enrolledStore(t)
+	start := time.Now().Add(-time.Hour).Truncate(time.Second).UTC()
+	at := start
+	waiting := &placeless{
+		store: store, logf: func(string, ...any) {}, every: time.Millisecond,
+		now: func() time.Time { return at },
+	}
+
+	for _, look := range []struct {
+		after time.Duration
+		want  time.Duration
+	}{
+		{0, 0},
+		{5 * time.Second, 0},
+		{noPlaceMark - time.Second, 0},
+		{noPlaceMark, noPlaceMark},
+		{noPlaceMark + 5*time.Second, noPlaceMark},
+		{2*noPlaceMark - time.Second, noPlaceMark},
+		{2 * noPlaceMark, 2 * noPlaceMark},
+	} {
+		at = start.Add(look.after)
+		if !waiting.look(context.Background()) {
+			t.Fatalf("the look %s in gave up, and nothing stopped the daemon", look.after)
+		}
+		got, err := store.LoadStatus()
+		if err != nil || got.State != state.StateNoPlace {
+			t.Fatalf("status.json %s in = %+v, %v; want the wait written down", look.after, got, err)
+		}
+		if !got.WrittenAt.Equal(start.Add(look.want)) {
+			t.Fatalf("status.json %s in was written %s in, want %s in",
+				look.after, got.WrittenAt.Sub(start), look.want)
+		}
+	}
+}
+
 // A join that fails with no address and was never asked to wait fails as it
 // did: the error is kept, and is one a supervisor starts again on.
 func TestRunKeepsAJoinThatGaveUpOnAnAddress(t *testing.T) {
