@@ -14,7 +14,10 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
 
   The whole compile is the comparison, not a stored answer, so the tests say
   nothing of what a selector covers. They say that narrowing changes nothing,
-  whatever it covers.
+  whatever it covers. What the installation says of itself is checked first,
+  so that the comparison is of something: each kind of selector has a device
+  it covers and one it does not, and the gateway is named every way it can be
+  and, as a destination, opened by none of them.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -46,12 +49,28 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
                "#{kind.kind}, as #{kind.end}: a rule on #{kind.port} has #{kind.uncovered}"
       end
 
+      # And the gateway, named every way it can be: what each rule opens,
+      # which as a destination is never the gateway itself.
+      for kind <- installation.gateway do
+        for address <- kind.opened do
+          assert GeneratedInstallation.covers?(whole, kind, address),
+                 "#{kind.kind}, as #{kind.end}: no rule on #{kind.port} has #{address}"
+        end
+
+        for address <- kind.shut do
+          refute GeneratedInstallation.covers?(whole, kind, address),
+                 "#{kind.kind}, as #{kind.end}: a rule on #{kind.port} has #{address}"
+        end
+      end
+
       touched = same!(installation, input, whole)
 
-      # Not an empty agreement: most nodes have rules, and a node with a place
-      # in two organizations has rules at both addresses.
+      # Not an empty agreement: most nodes have rules, a node with a place in
+      # two organizations has rules at both addresses, and so has the gateway
+      # that is named.
       assert map_size(touched) > div(length(installation.nodes), 2)
       assert Enum.any?(touched, fn {_node, ends} -> MapSet.size(ends) > 1 end)
+      assert MapSet.size(Map.fetch!(touched, installation.gateway_node)) > 1
 
       installation.later.()
       later = GeneratedInstallation.policy_input()
@@ -133,9 +152,11 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
         ~s({"action": "accept", "proto": "tcp", "src": ["autogroup:self"], "dst": ["autogroup:self:22"]})
       )
 
+    # The gateway is nobody's device here, whoever has a claim on its node.
     by_person =
       opts.grants
       |> Enum.filter(&(is_nil(&1.link_id) and opts.claims[&1.node_id][:user_id]))
+      |> Enum.reject(&(&1.node_id == installation.gateway_node))
       |> Enum.group_by(&opts.claims[&1.node_id].user_id)
 
     assert Enum.any?(by_person, fn {_person, devices} -> length(devices) > 2 end)

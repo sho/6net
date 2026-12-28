@@ -31,6 +31,26 @@ defmodule Sixnet.GeneratedInstallation do
   (`covers?/3`), and so that the question was asked of a selector with
   something inside it and something outside.
 
+  ## `gateway`
+
+  `acme`'s gateway, named by every kind of selector that can name it, one rule
+  each at each end, on a port no other rule names:
+
+      %{kind: "a tag it carries", end: :dst, port: 22011,
+        opened: ["fd06:…::1b"], shut: ["fd06:…::1", "fd06:…::12"]}
+
+  `opened` are addresses the rule opens at that end and `shut` addresses it
+  does not: the gateway's own where it is a destination, since no rule opens
+  anything at an organization's gateway, and a device the selector does not
+  name. Two things about the gateway are put there by hand, for no door of an
+  organization's makes them: a tag on its place, and a person's claim on its
+  node, by which that person's id and handle name it and `autogroup:self`
+  would count it among the person's devices.
+
+  The other organizations name their gateways too: `waiting` and `closing`
+  each by label, alias and range, and `side` both its own and `acme`'s, which
+  has a second place there and is a device like any other in it.
+
   ## `shared`
 
   The device of `acme` that has a second place in `side`: one node, two
@@ -63,6 +83,7 @@ defmodule Sixnet.GeneratedInstallation do
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OrgLinks
@@ -115,6 +136,8 @@ defmodule Sixnet.GeneratedInstallation do
       organizations: organizations,
       nodes: nodes(Map.values(organizations)),
       kinds: acme.kinds,
+      gateway: acme.gateway_kinds,
+      gateway_node: acme.gateway,
       shared: acme.shared,
       later: fn -> later(one, acme, waiting, closing) end
     }
@@ -226,6 +249,25 @@ defmodule Sixnet.GeneratedInstallation do
     call!(tenant.credential, :put, path, 200, %{tags: tags})
   end
 
+  # The gateway is the platform's machine, and no door of an organization's
+  # tags it or gives a person a claim on it: both rows are made here.
+  defp tag_gateway!(network, node, tags) do
+    place = from(grant in NodeGrant, where: grant.node_id == ^node)
+    {1, _} = Repo.update_all(where(place, organization_id: ^network), set: [tags: tags])
+    :ok
+  end
+
+  defp claim_gateway!(network, node, person) do
+    Repo.insert!(%NodeClaim{
+      id: UUIDv7.generate(),
+      node_id: node,
+      tenant_id: Repo.get!(Network, network).tenant_id,
+      user_id: person.id,
+      name: "gateway",
+      claimed_at: DateTime.utc_now()
+    })
+  end
+
   defp policy!(tenant, network, policy) do
     text = Jason.encode!(policy, pretty: true)
     answer = call(tenant.credential, :put, "/networks/#{network}/policy", %{policy: text})
@@ -255,7 +297,7 @@ defmodule Sixnet.GeneratedInstallation do
     lapsing = join!(tenant, id, cy, %{label: "lapsing", claim_expires_in: 180 * @day})
 
     # Enough machines that a /124 has devices outside it.
-    [m1, m2, m3, m4, m5, m6, m7, m8 | _] =
+    [m1, m2, m3, m4, m5, m6, m7, m8, m9 | _] =
       machines = machines!(tenant, id, 8 * scale + 12 + :rand.uniform(6))
 
     extras = for _ <- 1..(scale + :rand.uniform(2)), do: person!(tenant, [id])
@@ -264,9 +306,16 @@ defmodule Sixnet.GeneratedInstallation do
     for node <- [m1, m2], do: tag!(tenant, id, node, ["tag:db"])
     for node <- [m3, a2], do: tag!(tenant, id, node, ["tag:web"])
 
-    for node <- Enum.drop(machines, 8),
+    for node <- Enum.drop(machines, 9),
         :rand.uniform(3) == 1,
         do: tag!(tenant, id, node, ["tag:spare"])
+
+    tag!(tenant, id, m9, ["tag:gw"])
+    tag_gateway!(id, acme.gateway, ["tag:gw"])
+
+    gail = person!(tenant, [id])
+    [g1, g2] = devices!(id, gail, 2)
+    claim_gateway!(id, acme.gateway, gail)
 
     # A port that is the gateway's alone, and an ordinary one somebody shared.
     {:ok, _runner} =
@@ -377,29 +426,150 @@ defmodule Sixnet.GeneratedInstallation do
       acl(["tag:web"], ["#{label.(acme.gateway)}:21500"], "tcp")
     ]
 
+    gw = acme.gateway
+    near = inside(id, address.(gw), ada_devices ++ machines)
+    far = outside.(gw)
+
+    # A selector that names the gateway, the other devices it names that are
+    # asked about, and a device it does not name.
+    gateway_selectors = [
+      {"its address", address.(gw), [], m7},
+      {"a range it is in", prefix(address.(gw), 124), [near], far},
+      {"a host that is its address", "door", [], m7},
+      {"a host that is a range it is in", "porch", [near], far},
+      {"its label", label.(gw), [], m7},
+      {"a tag it carries", "tag:gw", [m9], m7},
+      {"a group with its label in it", "group:gwlabel", [b2], m7},
+      {"a group with its address in it", "group:gwaddress", [], m7},
+      {"a group with a host that is it in it", "group:gwhost", [m5], m7},
+      {"the organization's whole prefix", whole, [m1, m9], h1},
+      {"the id of a person with a claim on it", "user:#{gail.id}", [g1], m7},
+      {"the handle of a person with a claim on it", gail.handle, [g1], m7}
+    ]
+
+    gateway_ports = Stream.iterate(22_000, &(&1 + 1))
+
+    gateway_rules =
+      gateway_selectors
+      |> Enum.flat_map(fn selector -> [{:src, selector}, {:dst, selector}] end)
+      |> Enum.zip(gateway_ports)
+      |> Enum.map(fn
+        {{:src, {kind, selector, others, not_named}}, port} ->
+          # A rule from the gateway stays a rule from the gateway.
+          {%{
+             kind: kind,
+             end: :src,
+             port: port,
+             opened: Enum.map([gw | others], address),
+             shut: [address.(not_named)]
+           }, acl([selector], ["#{label.(m8)}:#{port}"], "tcp")}
+
+        {{:dst, {kind, selector, others, not_named}}, port} ->
+          # Nothing is opened at the gateway; what else is named is opened.
+          {%{
+             kind: kind,
+             end: :dst,
+             port: port,
+             opened: Enum.map(others, address),
+             shut: Enum.map([gw, not_named], address)
+           }, acl(["user:#{cy.id}"], ["#{bracketed(selector)}:#{port}"], "tcp")}
+      end)
+
+    gateway_grants = [
+      {%{
+         kind: "its label, its tag and its host in one grant",
+         end: :dst,
+         port: 22_900,
+         opened: [address.(m9)],
+         shut: [address.(gw), address.(m7)]
+       }, grant(["group:eng"], [label.(gw), "tag:gw", "door"], ["tcp:22900"])},
+      {%{
+         kind: "its label, in a grant",
+         end: :src,
+         port: 22_901,
+         opened: [address.(gw)],
+         shut: [address.(m7)]
+       }, grant([label.(gw)], ["tag:db"], ["tcp:22901"])}
+    ]
+
+    # `autogroup:self` is each device with the others its person has. The
+    # gateway is not one of those, whoever has a claim on its node; where the
+    # rule's sources name it, it is still a source.
+    gateway_self = [
+      {[
+         %{
+           kind: "the other devices of a person with a claim on it",
+           end: :dst,
+           port: 22_950,
+           opened: [address.(g1), address.(g2)],
+           shut: [address.(gw), address.(m7)]
+         },
+         %{
+           kind: "it, a source to the other devices of a person with a claim on it",
+           end: :src,
+           port: 22_950,
+           opened: [address.(gw), address.(g1)],
+           shut: [address.(m7)]
+         }
+       ], acl(["user:#{gail.id}"], ["autogroup:self:22950"], "tcp")},
+      {[
+         %{
+           kind: "a person's own devices at both ends, the person with a claim on it",
+           end: :dst,
+           port: 22_951,
+           opened: [address.(g1), address.(g2)],
+           shut: [address.(gw), address.(m7)]
+         },
+         %{
+           kind: "a person's own devices at both ends, the person with a claim on it",
+           end: :src,
+           port: 22_951,
+           opened: [address.(g1), address.(g2)],
+           shut: [address.(gw), address.(m7)]
+         }
+       ], acl(["autogroup:self"], ["autogroup:self:22951"], "tcp")}
+    ]
+
+    named = [label.(gw), "tag:gw", "door", "porch", "group:gwlabel", "user:#{gail.id}"]
+
     pool = %{
       src:
         ["*", "autogroup:member", "group:eng", "tag:db", "tag:web", "tag:spare", bob.handle] ++
-          ["user:#{dee.id}", label.(m4), label.(acme.gateway), "box", "lab", whole],
+          ["user:#{dee.id}", label.(m4), "box", "lab", whole] ++ named,
       dst:
         ["*", "autogroup:member", "group:eng", "tag:db", "tag:web", "tag:spare", bob.handle] ++
-          ["user:#{dee.id}", label.(m4), "box", "lab", "link:#{vendor.slug}/*"]
+          ["user:#{dee.id}", label.(m4), "box", "lab", "link:#{vendor.slug}/*"] ++ named
     }
 
     policy!(tenant, id, %{
       "groups" => %{
         "group:eng" => [ada.handle, bob.handle],
-        "group:ops" => ["user:#{cy.id}"]
+        "group:ops" => ["user:#{cy.id}"],
+        "group:gwlabel" => [label.(gw), bob.handle],
+        "group:gwaddress" => [address.(gw)],
+        "group:gwhost" => ["door", "box"]
       },
-      "tagOwners" => %{"tag:db" => ["*"], "tag:web" => ["*"], "tag:spare" => ["*"]},
-      "hosts" => %{"box" => address.(m5), "lab" => prefix(address.(m6), 124)},
+      "tagOwners" => %{
+        "tag:db" => ["*"],
+        "tag:web" => ["*"],
+        "tag:spare" => ["*"],
+        "tag:gw" => ["*"]
+      },
+      "hosts" => %{
+        "box" => address.(m5),
+        "lab" => prefix(address.(m6), 124),
+        "door" => address.(gw),
+        "porch" => prefix(address.(gw), 124)
+      },
       "acls" =>
         acls ++
+          Enum.map(gateway_rules ++ gateway_self, &elem(&1, 1)) ++
           for({_kind, %{"action" => _} = rule} <- particular, do: rule) ++
           for(%{"action" => _} = rule <- unasserted, do: rule) ++
           random(pool, 6, &random_acl/1),
       "grants" =>
-        for({_kind, %{"ip" => _} = rule} <- particular, do: rule) ++
+        Enum.map(gateway_grants, &elem(&1, 1)) ++
+          for({_kind, %{"ip" => _} = rule} <- particular, do: rule) ++
           for(%{"ip" => _} = rule <- unasserted, do: rule) ++
           random(pool, 6, &random_grant/1)
     })
@@ -416,6 +586,11 @@ defmodule Sixnet.GeneratedInstallation do
       lapsing: lapsing,
       placeless: List.last(machines),
       exported: h2,
+      gateway: gw,
+      gail: gail,
+      gateway_kinds:
+        Enum.map(gateway_rules ++ gateway_grants, &elem(&1, 0)) ++
+          Enum.flat_map(gateway_self, &elem(&1, 0)),
       kinds: kinds ++ Enum.map(particular, &elem(&1, 0))
     }
   end
@@ -458,7 +633,10 @@ defmodule Sixnet.GeneratedInstallation do
   defp side!(tenant, acme, scale) do
     side = organization!(tenant)
     id = side.id
-    call!(tenant.credential, :put, members(id, acme.ada.id), 200)
+
+    for person <- [acme.ada, acme.gail],
+        do: call!(tenant.credential, :put, members(id, person.id), 200)
+
     [s1, s2 | _] = machines!(tenant, id, 3 * scale + :rand.uniform(3))
     tag!(tenant, id, s1, ["tag:side"])
 
@@ -469,9 +647,28 @@ defmodule Sixnet.GeneratedInstallation do
         Repo.get!(Network, id)
       )
 
+    {:ok, _place} =
+      Overlay.grant_address(
+        Actor.system(:test, network_id: id),
+        Repo.get!(Node, acme.gateway),
+        Repo.get!(Network, id)
+      )
+
+    visiting = address!(id, acme.gateway)
+    own = Repo.get_by!(NodeGrant, node_id: side.gateway, organization_id: id).dns_label
+
     policy!(tenant, id, %{
       "tagOwners" => %{"tag:side" => ["*"]},
       "acls" => [
+        # Another organization's gateway is a device like any other here.
+        acl(["*"], ["#{bracketed(visiting)}:9300"], "tcp"),
+        acl([visiting], ["tag:side:9301"], "tcp"),
+        acl(
+          ["*"],
+          ["#{own}:9302", "#{bracketed(prefix(address!(id, side.gateway), 124))}:9303"],
+          "tcp"
+        ),
+        acl([own], ["tag:side:9304"], "tcp"),
         acl(["*"], ["*:22,443"], nil),
         acl([acme.ada.handle], ["tag:side:53"], "udp"),
         acl(["tag:side"], ["#{bracketed(address!(id, acme.shared))}:9000-9010"], "tcp"),
@@ -507,9 +704,17 @@ defmodule Sixnet.GeneratedInstallation do
     web = service!(tenant.credential, id, w1, 8080)
     reach!(tenant, id, %{node_id: device, service_id: web, expires_at: in_an_hour()})
 
+    gateway = Repo.get_by!(NodeGrant, node_id: small.gateway, organization_id: id).dns_label
+    around = prefix(address!(id, small.gateway), 124)
+
     policy!(tenant, id, %{
       "tagOwners" => %{"tag:db" => ["*"]},
+      "hosts" => %{"door" => address!(id, small.gateway)},
       "acls" => [
+        acl(["*"], ["#{gateway}:22", "door:23"], "tcp"),
+        acl([gateway], ["tag:db:5433", "*:8080"], "tcp"),
+        acl(["tag:db"], ["#{bracketed(around)}:9100"], "tcp"),
+        acl([around], ["*:9200"], "tcp"),
         acl(["*"], ["*:22"], nil),
         acl([person.handle], ["tag:db:5432"], "tcp"),
         acl(["tag:db"], ["#{bracketed(address!(id, w2))}:9000"], "tcp")
@@ -683,6 +888,15 @@ defmodule Sixnet.GeneratedInstallation do
 
   defp cidr(%Postgrex.INET{address: address, netmask: netmask}),
     do: "#{:inet.ntoa(address)}/#{netmask}"
+
+  # One of these devices whose address is inside the /124 of `address`.
+  defp inside(network, address, nodes) do
+    around = prefix(address, 124)
+
+    found = Enum.find(nodes, &(prefix(address!(network, &1), 124) == around))
+    assert found, "no other device of the organization is inside #{around}"
+    found
+  end
 
   # One of these devices whose address is outside the /124 of `address`.
   defp outside(network, address, nodes) do
