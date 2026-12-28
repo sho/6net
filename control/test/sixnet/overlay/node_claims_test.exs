@@ -305,6 +305,32 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
       assert [%{user_id: ^person}] = Nodes.active_for_user(ctx.two.person)
     end
 
+    # A tenant reads a node only by its own live claim, and a second claim is
+    # refused on the platform's nodes, a runtime's and a computer's ("what may
+    # not be attached"). So this is the one node with a claim of no tenant
+    # that a tenant comes to read: a person's device that joined a network
+    # with no tenant, and that a tenant then claims. It is another's as well
+    # to that tenant, which is what it is.
+    test "count a claim with no tenant as another's, on the one node a tenant can then read",
+         ctx do
+      stub_head!()
+      scope = overlay_scope_fixture()
+      %{node: node} = registered_enrollment_fixture(scope)
+      assert is_nil(NodeClaims.tenant_of(scope.network_id))
+      assert [%NodeClaim{tenant_id: nil, user_id: user}] = NodeClaims.live(node.id)
+      assert is_binary(user)
+      refute NodeClaims.another?(node.id, nil)
+
+      assert {:ok, _claimed} = claim(ctx.two, node)
+      assert Enum.sort(NodeClaims.claimants(node.id)) == Enum.sort([nil, ctx.two.id])
+      assert NodeClaims.another?(node.id, ctx.two.id)
+      assert node.id in NodeClaims.shared()
+
+      # And not the platform's gateway, which every tenant's network lists.
+      refute NodeClaims.another?(ctx.gateway.id, nil)
+      assert {:error, :node_not_shareable} = claim(ctx.two, ctx.gateway)
+    end
+
     test "leave the platform's gateway the platform's in every network", ctx do
       for network <- [ctx.one.network, ctx.two.network] do
         seen = NodeClaims.seen_in(ctx.gateway, network)

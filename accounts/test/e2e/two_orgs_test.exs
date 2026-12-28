@@ -335,16 +335,24 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
   # Where the filters into `dst`'s `port` come from, in a World.
   defp into(world, dst, port) do
-    for %{"src" => src, "dst" => to, "ports" => ports} <- world["filters"],
+    for %{"src" => src, "dst" => to} = filter <- world["filters"],
         parse(to) == parse(dst),
-        port in ports,
+        opens?(filter, port),
         do: parse(src)
   end
 
   # Whether any filter opens `port` on an address in the organisation's /80.
   defp opened_in?(world, org, port) do
-    Enum.any?(world["filters"], &(in_prefix?(&1["dst"], org.prefix) and port in &1["ports"]))
+    Enum.any?(world["filters"], &(in_prefix?(&1["dst"], org.prefix) and opens?(&1, port)))
   end
+
+  # A filter names its ports as a list or as ranges. A tenant reads ranges of
+  # a device another tenant has too, whichever the head was given: see "One
+  # device, two tenants" in control's README.
+  defp opens?(%{"ports" => ports}, port), do: port in ports
+
+  defp opens?(%{"port_ranges" => ranges}, port),
+    do: Enum.any?(ranges, fn [first, last] -> port in first..last end)
 
   defp address_in(world, org), do: Enum.find(world["addresses"], &in_prefix?(&1, org.prefix))
 
@@ -999,7 +1007,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       documents(native, personal.id, laptop, &addressed_in?(&1, &2, [personal], personal))
 
     assert only_personal.world["head_node_id"] == head_node
-    refute Enum.any?(only_personal.world["filters"], &(22 in &1["ports"]))
+    refute Enum.any?(only_personal.world["filters"], &opens?(&1, 22))
 
     {:ok, _invite, invite} = Invites.create(bob, acme.id, nil)
     assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())

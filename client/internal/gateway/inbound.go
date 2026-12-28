@@ -42,14 +42,23 @@ const (
 	// a minute before refusing it.
 	attributeTimeout = 5 * time.Second
 
-	// shutdownGrace is how long a listener's in-flight requests have to finish
-	// once the gateway is on its way out.
+	// InboundGrace is how long a request in flight on the inbound door has to
+	// finish once the gateway is on its way out. When it is up the gateway
+	// closes every connection it still holds, and only then closes its node
+	// (cmd/6net-gateway waits for Listen).
 	//
-	// A few seconds and not a minute: SIGTERM has a deadline of its own from
-	// whatever sent it, and a node whose long poll is cut short reconnects.
-	// What this buys is the request that was nearly done finishing rather than
-	// arriving at the node as a truncated body.
-	shutdownGrace = 5 * time.Second
+	// A second and not five: a report or a traffic post is answered in
+	// milliseconds, so a second lets the one that was nearly done finish and
+	// not arrive at the node as a truncated body. A config poll is answered
+	// only when something changes, so it almost never finishes in any grace,
+	// and every device holds one. What the grace costs is how long each of
+	// them waits to be told the gateway has gone, and to ask again.
+	InboundGrace = time.Second
+
+	// LeaseGrace is the same for the lease API, which is local: its callers
+	// are this machine's, and SIGTERM has a deadline of its own from whatever
+	// sent it.
+	LeaseGrace = 5 * time.Second
 )
 
 // peerKey carries the attributed address from the handler, where a refusal is
@@ -252,9 +261,12 @@ func localAddr(request *http.Request) (netip.Addr, error) {
 //   - the listener closed under us, which is a revocation, and the accepted
 //     connections are exactly what has to stop: Close, at once;
 //   - ctx is done, which is this process shutting down and nobody's access
-//     being withdrawn: Shutdown, so what is in flight has shutdownGrace to
-//     finish.
-func Serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
+//     being withdrawn: Shutdown, so what is in flight has grace to finish.
+//
+// Serve returns once every connection it accepted is closed: at once for a
+// closed listener, and for a context that is done when the last request has
+// finished or the grace is up, whichever is first.
+func Serve(ctx context.Context, ln net.Listener, handler http.Handler, grace time.Duration) error {
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -268,13 +280,13 @@ func Serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
 		// WithoutCancel because ctx is already done: the grace period is the
 		// whole point and a deadline derived from a cancelled parent is no
 		// grace at all.
-		grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
+		graced, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
 		defer cancel()
 
 		// Grace, then not. A request still running when the grace is up is one
-		// that was never going to finish, and shutdownGrace is a bound or it
-		// is nothing.
-		if err := server.Shutdown(grace); err != nil {
+		// that was never going to finish, and the grace is a bound or it is
+		// nothing.
+		if err := server.Shutdown(graced); err != nil {
 			_ = server.Close()
 		}
 	})

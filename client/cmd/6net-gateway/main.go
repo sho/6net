@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
@@ -62,10 +63,48 @@ one-shot variables may be unset.
 `
 
 func main() {
+	os.Exit(underSignals(func(ctx context.Context) int {
+		return run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	}))
+}
+
+// underSignals runs f on a context that SIGINT or SIGTERM ends, and answers
+// what f answers.
+//
+// The signals stay taken until f has returned. A second one, from whoever
+// tired of waiting, therefore ends nothing: f is on its way out already, its
+// way out is bounded (drain), and it ends with the node being closed. What
+// stops a gateway that will not stop is SIGKILL, as it always was.
+func underSignals(f func(context.Context) int) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	defer stop()
+
+	return f(ctx)
+}
+
+// drain is the gateway's last step before its node is closed. It ends the
+// gateway's context, if nothing has yet, and waits for the inbound door to
+// have closed every connection it accepted (gateway.Listen), which takes it
+// gateway.InboundGrace at most.
+//
+// Closing the node first is what the gateway used to do. A device's poll, or
+// a report it was part-way through, then got neither an answer nor a close,
+// and the device found out when its own request ran out.
+//
+// bound is a bound. A door that has not let go by then is logged and left,
+// and the node is closed under it as before: whatever sent SIGTERM has a
+// deadline of its own.
+func drain(stop context.CancelFunc, listening <-chan struct{}, bound time.Duration, say func(string, ...any)) {
 	stop()
-	os.Exit(code)
+
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+
+	select {
+	case <-listening:
+	case <-timer.C:
+		say("the inbound door still held connections %s after the gateway began to stop, and the node is closed under them", bound)
+	}
 }
 
 // run parses the command line and, unless it was asked only for help or the
@@ -196,7 +235,16 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 	// speaks: Inbound is an httputil.ReverseProxy over http.Transport, so a
 	// client that negotiated h2 would be talking a protocol nothing here
 	// serves.
-	go gateway.Listen(ctx, node, gatewayTLS(certs.GetCertificate), inbound, say)
+	listening := make(chan struct{})
+	go func() {
+		defer close(listening)
+		gateway.Listen(ctx, node, gatewayTLS(certs.GetCertificate), inbound, say)
+	}()
+
+	// Whichever way this function returns from here on, the inbound door
+	// closes its connections before the node is closed (the first defer
+	// above, which runs last).
+	defer drain(stop, listening, gateway.InboundGrace+time.Second, say)
 
 	// The outbound door. It is bound before the config loop starts so that an
 	// address already in use is a refusal at boot rather than a gateway that
@@ -214,7 +262,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 	say("lease API on %s", leaseListener.Addr())
 
 	go func() {
-		if err := gateway.Serve(ctx, leaseListener, leases); err != nil && ctx.Err() == nil {
+		if err := gateway.Serve(ctx, leaseListener, leases, gateway.LeaseGrace); err != nil && ctx.Err() == nil {
 			say("the lease API stopped: %v", err)
 		}
 	}()

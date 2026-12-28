@@ -598,7 +598,7 @@ func TestServeClosesTheConnectionsItAlreadyAccepted(t *testing.T) {
 	}
 	address := ln.Addr().String()
 
-	go Serve(context.Background(), ln, inbound)
+	go Serve(context.Background(), ln, inbound, InboundGrace)
 
 	// One request, read to the end and its body closed, so the connection goes
 	// back in the pool and the next request would reuse it.
@@ -720,7 +720,7 @@ func TestServeLetsAnInFlightRequestFinishOnShutdown(t *testing.T) {
 			close(started)
 			<-release
 			fmt.Fprint(w, "finished")
-		}))
+		}), InboundGrace)
 	}()
 
 	transport := &http.Transport{}
@@ -773,5 +773,81 @@ func TestServeLetsAnInFlightRequestFinishOnShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("Serve never returned after ctx was done")
+	}
+}
+
+// The grace is a bound from both sides. A request that is still running has
+// all of it, and when it is up the connection is closed and Serve returns,
+// whatever the handler is doing: the gateway closes its node next, and a
+// device must have been told by then.
+func TestServeHoldsARequestInFlightForItsGraceAndNoLonger(t *testing.T) {
+	const grace = 300 * time.Millisecond
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("binding: %v", err)
+	}
+	address := ln.Addr().String()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	served := make(chan error, 1)
+	go func() {
+		served <- Serve(ctx, ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+		}), grace)
+	}()
+
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	ended := make(chan error, 1)
+	go func() {
+		response, err := (&http.Client{Transport: transport}).Get("http://" + address + "/overlay/self/config")
+		if err == nil {
+			response.Body.Close()
+		}
+		ended <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the handler")
+	}
+
+	stopped := time.Now()
+	cancel()
+
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("Serve answered %v, want nil for a shutdown", err)
+		}
+	case <-time.After(grace + 5*time.Second):
+		t.Fatal("Serve had not returned five seconds after its grace was up")
+	}
+
+	took := time.Since(stopped)
+	if took < grace {
+		t.Errorf("Serve returned %s after ctx was done, with a request in flight and a grace of %s", took.Round(time.Millisecond), grace)
+	}
+	if took > grace+3*time.Second {
+		t.Errorf("Serve held a request for %s after ctx was done, with a grace of %s", took.Round(time.Millisecond), grace)
+	}
+
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Error("the request that never finished was answered")
+		}
+	case <-time.After(time.Second):
+		t.Error("Serve returned and the connection with the request in flight was not closed")
 	}
 }

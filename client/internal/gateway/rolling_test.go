@@ -69,7 +69,7 @@ func rolling(t *testing.T, upstream string) gatewayUnderTest {
 	t.Cleanup(cancel)
 
 	stopped := make(chan error, 1)
-	go func() { stopped <- Serve(ctx, tls.NewListener(ln, serverTLS), inbound) }()
+	go func() { stopped <- Serve(ctx, tls.NewListener(ln, serverTLS), inbound, InboundGrace) }()
 
 	clientTLS := nodeTLS(roots)
 
