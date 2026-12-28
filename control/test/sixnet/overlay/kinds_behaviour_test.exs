@@ -748,7 +748,8 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
   defp approved(ctx, "site_runtime") do
     %{node: node} = site_computer!(ctx.credential, ctx.network)
-    %{"id" => id} = call!(ctx.credential, :put, "#{ctx.base}/site-runtime", 200)
+    # It takes neither a node nor a port: the port is the kind's own.
+    %{"id" => id, "port" => 7471} = call!(ctx.credential, :put, "#{ctx.base}/site-runtime", 200)
     %{id: id, node: node.id}
   end
 
