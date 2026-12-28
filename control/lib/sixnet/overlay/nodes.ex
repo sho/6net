@@ -31,6 +31,11 @@ defmodule Sixnet.Overlay.Nodes do
   import Ecto.Query
   require Logger
 
+  # How long a claim waits for the render lock, in milliseconds. A third of
+  # what a query gets, so a claim that cannot have it is refused and not
+  # raised, and what waits behind the claim on the node's lock waits no longer.
+  @render_wait 5_000
+
   alias Sixnet.Subjects.Subject
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Connections
@@ -117,6 +122,10 @@ defmodule Sixnet.Overlay.Nodes do
   :node_not_shareable}` for one that is the platform's, a runtime's or a
   computer's, and `{:error, :already_claimed}` where the tenant has a live claim
   on it, all read under the node's lock.
+
+  `{:error, :render_busy}` where the claim could not have the render lock in
+  five seconds (`stored/1`). Nothing is written, and the same claim is good
+  again.
   """
   @spec claim(Actor.t(), Node.t(), map()) :: {:ok, Node.t()} | {:error, term()}
   def claim(%Actor{} = actor, %Node{id: node_id}, attrs) do
@@ -128,7 +137,10 @@ defmodule Sixnet.Overlay.Nodes do
            {:ok, _locked} <- lock_node(node_id),
            :ok <- active(node_id),
            :ok <- shareable(node_id),
-           nil <- NodeClaims.live_for(node_id, tenant_id) do
+           nil <- NodeClaims.live_for(node_id, tenant_id),
+           {:ok, stored} <- stored(node_id) do
+        payload = Map.put(payload, "stored", stored)
+
         actor
         |> append(node_id, [%{kind: "claimed", payload: payload}], tenant_id)
         |> lapse_at_deadline(attrs[:claim_expires_at])
@@ -137,6 +149,33 @@ defmodule Sixnet.Overlay.Nodes do
         {:error, reason} -> {:error, reason}
       end
     end)
+  end
+
+  # The numbers of the node's newest stored World and config, read under the
+  # render lock, which this transaction then holds to its end. So no revision
+  # is stored between this read and the claim: every stored revision is
+  # either one of these or older, or is written after the claim is there to
+  # be seen. It is where the enrolling tenant's stored numbers stop
+  # (`Sixnet.Overlay.TenantView`, "What was stored before another claimed the
+  # device"), and a line drawn by two clocks would move.
+  #
+  # The render lock is the last this transaction waits for, as the order has
+  # it (`Sixnet.Overlay`). A claim with a near deadline is given its job after
+  # it (`lapse_at_deadline/2`), and the lock that insert asks for is one it
+  # tries and does not wait for.
+  #
+  # A claim is a request a device waits on, so it waits `@render_wait` for
+  # the lock and no longer, and is then `{:error, :render_busy}`: nothing is
+  # written, and the same claim can be made again.
+  defp stored(node_id) do
+    case Store.lock(Repo, @render_wait) do
+      :ok ->
+        %{world: world, config: config} = Store.newest(Repo, node_id)
+        {:ok, %{"world" => world, "config" => config}}
+
+      {:error, :busy} ->
+        {:error, :render_busy}
+    end
   end
 
   # A device somebody carries or keeps: a tenant's person's or its machine's.
