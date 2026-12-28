@@ -4,7 +4,8 @@ defmodule Sixnet.Overlay.Health do
 
   `report/1` answers head reachability, fan-out lag, nodes below the capability
   floor, config revisions a node has not come back for, recent enrollment
-  refusals, and a count of registered enrollments stalled short of exchange.
+  refusals, a count of registered enrollments stalled short of exchange, and
+  whether the network has its gateway.
   Every read but one is a projection; the single live call is
   `Sixnet.Overlay.Head.Client.ping/0` (a 2 s probe through the one net door),
   whose timeout answers `reachable: false` with the elapsed time rather than
@@ -30,6 +31,7 @@ defmodule Sixnet.Overlay.Health do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Capver
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Head.Client
   alias Sixnet.Overlay.Head.Cursor
   alias Sixnet.Overlay.Node
@@ -37,6 +39,7 @@ defmodule Sixnet.Overlay.Health do
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
+  alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Repo
 
@@ -65,8 +68,40 @@ defmodule Sixnet.Overlay.Health do
       below_capver_floor: below_capver_floor(org),
       stale_config_revisions: stale_config_revisions(org),
       enrollment_refusals_24h: enrollment_refusals(org),
-      stalled_enrollments: stalled_enrollments(org)
+      stalled_enrollments: stalled_enrollments(org),
+      gateway: %{status: gateway_status(org)}
     }
+  end
+
+  # `:approved` is `Sixnet.Overlay.Grants.gateway_service/1`, the question a
+  # render asks, and no other reading of the rows: a network a render treats as
+  # having its gateway says so here, and one it waits for never does.
+  #
+  # Past that it is the network's gateway listeners as they stand. One that is
+  # not removed is at most one (`node_services_one_gateway_per_org`). A removed
+  # one counts only on a node that still holds its place: that is the network
+  # `Sixnet.Overlay.GatewayPlacementWorker` leaves alone.
+  defp gateway_status(org) do
+    if Grants.gateway_service(org.id), do: :approved, else: unserved(org)
+  end
+
+  defp unserved(org) do
+    listeners =
+      NodeService
+      |> join(:inner, [service], grant in NodeGrant,
+        on:
+          grant.node_id == service.node_id and
+            grant.organization_id == service.organization_id and grant.status == :active
+      )
+      |> where([service], service.organization_id == ^org.id and service.kind == :gateway)
+      |> select([service], service.status)
+      |> Repo.all()
+
+    cond do
+      Enum.any?(listeners, &(&1 != :removed)) -> :declared
+      listeners != [] -> :removed
+      true -> :none
+    end
   end
 
   defp head_report do

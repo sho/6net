@@ -22,6 +22,8 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias Sixnet.Actor
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.GatewayPlacementWorker
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
@@ -36,6 +38,7 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
 
   setup do
     discard_commits_on_exit()
+    :persistent_term.erase({GatewayPlacementWorker, :causes})
 
     # Whatever this makes is committed, so what removes it is here first, and
     # goes by what was there before: nothing else commits while an unboxed
@@ -58,6 +61,8 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
     assert was.slots == 0, "the platform's network has host slots another test committed"
 
     on_exit(fn ->
+      :persistent_term.erase({GatewayPlacementWorker, :causes})
+
       unboxed(fn ->
         Repo.delete_all(from(n in Node, where: n.id not in ^was.nodes))
         Repo.delete_all(from(s in Subject, where: s.id not in ^was.subjects))
@@ -189,6 +194,25 @@ defmodule Sixnet.Overlay.GatewayPlacementConcurrencyTest do
     assert is_nil(place_of(other, network))
     assert %NodeGrant{status: :active} = place_of(gateway, network)
     assert facts(network) == @placed
+  end
+
+  test "a pass of the job and an enrolment's placement at once in one network leave one of " <>
+         "each fact, and neither is refused",
+       %{gateway: gateway, network: network, elsewhere: elsewhere} do
+    {pass, pid} = stopped(fn -> GatewayPlacementWorker.perform(%Oban.Job{}) end)
+    enrolment = in_task(fn -> Overlay.ensure_gateway(network) end)
+    assert Task.yield(enrolment, 1_000) == nil
+
+    send(pid, :go_on)
+    assert Task.await(pass, 20_000) == :ok
+    assert {:ok, %{port: 443}} = Task.await(enrolment, 20_000)
+
+    assert %NodeGrant{status: :active} = place_of(gateway, network)
+    assert facts(network) == @placed
+    # The pass went on to the other network.
+    assert facts(elsewhere) == @placed
+    assert unboxed(fn -> Grants.networks_without_gateway() end) == []
+    assert :persistent_term.get({GatewayPlacementWorker, :causes}, []) == []
   end
 
   describe "the placement lock" do
