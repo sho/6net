@@ -220,7 +220,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		}
 		return svc.Cleanup()
 	case "install":
-		return svc.Install(ctx, place)
+		return installSays(installService(ctx, svc, place))
 	case "uninstall":
 		return svc.Uninstall(ctx)
 	case "leave":

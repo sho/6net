@@ -270,7 +270,9 @@ defmodule Sixnet.Overlay.UserGrants do
       else
         Logger.warning(
           "UserGrants: could not place the platform gateway #{gateway.id} in organization " <>
-            "#{organization.id}: #{inspect(reason)}; it stays off 6net until an operator places one"
+            "#{organization.id}: #{inspect(reason)}; the network has no gateway until one is " <>
+            "placed there. The placement job tries again each minute, and leaves a listener " <>
+            "that was removed for an operator to put back"
         )
       end
     end

@@ -79,6 +79,17 @@ func As(uid int) (back func()) {
 	return func() { euid = was }
 }
 
+// Answering makes every lock here answer err in place of asking the system,
+// until the function it returns is called. It is for a test of something
+// that takes these locks: a file system that takes none (ENOLCK, ENOSYS)
+// cannot be made without one, and a test that stands the answer in sees what
+// a caller on such a file system sees. No command calls it.
+func Answering(err error) (back func()) {
+	was := flock
+	flock = func(int, int) error { return err }
+	return func() { flock = was }
+}
+
 // OtherOwnerError reports a state directory that belongs to another account
 // than the one this process runs as. Nothing in it is this process's to write.
 type OtherOwnerError struct {
@@ -349,6 +360,39 @@ func Occupy(dir string) (release func(), err error) {
 			d.Close()
 		})
 	}, nil
+}
+
+// Unoccupied reports whether nothing holds the lock on a state directory, and
+// takes nothing: the lock is tried, shared, and let go at once. Like Occupy
+// it applies none of Exclusive's rules about the directory, follows links,
+// and makes nothing: a directory that is not there is held by nobody.
+//
+// It is for a caller that is about to stop a service and write beside the
+// directory before it takes the lock (an install that stages an enrollment),
+// and wants to know first what the lock would answer: a file system that
+// takes no locks is ErrNoLocks here as it would be there, with nothing
+// stopped for it, and a directory that is held is false. The try is shared so
+// that two asking at once do not each find the other (Store.Free).
+func Unoccupied(dir string) (bool, error) {
+	if dir == "" {
+		return false, errors.New("no state directory was given")
+	}
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer d.Close()
+	switch err := lock(d, unix.LOCK_SH); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrBusy):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // occupant is a directory as the system knows it.

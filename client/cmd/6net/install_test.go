@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/sixnet"
+	"github.com/sho/6net/client/sixnet/supervise"
+)
+
+// An install that would replace the identity the machine holds is refused by
+// the library, which says what it was not told to do. `6net install` cannot
+// be told: it has no flag for it. So it says what its user can do, with
+// commands this binary has, and does not send them to a flag.
+func TestInstallSaysWhatA6netUserCanDoAboutAnIdentityInTheWay(t *testing.T) {
+	refusal := &supervise.WouldReplaceError{
+		StateDir:  "/var/lib/6net",
+		NodeID:    "node_01",
+		Offered:   "/var/lib/6net",
+		ExpiresAt: "2026-09-06T12:00:00Z",
+	}
+	// As Service.Install hands it back, and wrapped once more for good measure.
+	err := installSays(fmt.Errorf("install: %w", refusal))
+	if err == nil {
+		t.Fatal("installSays swallowed the refusal")
+	}
+	said := err.Error()
+	for _, want := range []string{
+		"/var/lib/6net", "node_01", "nothing was changed",
+		"`sudo 6net leave`", "`6net logout`", "`sudo 6net install`",
+		"2026-09-06T12:00:00Z",
+	} {
+		if !strings.Contains(said, want) {
+			t.Errorf("the refusal does not say %q:\n%s", want, said)
+		}
+	}
+	// Neither the flag, nor the library's own sentence beside this one.
+	for _, not := range []string{"--replace", "supervise:", "told to replace"} {
+		if strings.Contains(said, not) {
+			t.Errorf("the refusal says %q, which is not this command's to say:\n%s", not, said)
+		}
+	}
+	// It is still the refusal it was, for a caller that asks, and it has no
+	// exit code of its own: nothing a restart or a retry mends.
+	var would *supervise.WouldReplaceError
+	if !errors.As(err, &would) || would != refusal {
+		t.Errorf("the refusal is no longer a *supervise.WouldReplaceError: %T", err)
+	}
+	if code, coded := exitcodes.Of(err); coded {
+		t.Errorf("the refusal carries exit code %d, want none", code)
+	}
+
+	// An enrollment that does not say when it runs out is still waited out.
+	undated := *refusal
+	undated.ExpiresAt = ""
+	if said := installSays(&undated).Error(); !strings.Contains(said, "once that enrollment has run out") || strings.Contains(said, "after ,") {
+		t.Errorf("with no expiry to name, the refusal says:\n%s", said)
+	}
+}
+
+// The same through the command as a person runs it: `6net install` on a
+// machine whose install is refused that way prints this command's words and
+// ends 1, and `6net install --replace` is a flag this command does not have,
+// which is a usage error before anything is installed.
+func TestTheInstallCommandNeverNamesAReplaceFlag(t *testing.T) {
+	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
+	asked := 0
+	installService = func(_ context.Context, svc sixnet.Service, _ string) error {
+		asked++
+		return &supervise.WouldReplaceError{StateDir: svc.Product.StateDir, NodeID: "node_01", Offered: svc.Product.StateDir, ExpiresAt: "2026-09-06T12:00:00Z"}
+	}
+	defer func() {
+		installService = func(ctx context.Context, svc sixnet.Service, place string) error { return svc.Install(ctx, place) }
+	}()
+
+	var out bytes.Buffer
+	code := run(t.Context(), []string{"install"}, nil, &out, &out)
+	said := out.String()
+	if code != 1 || asked != 1 {
+		t.Fatalf("`6net install` = exit %d after %d installs, want 1 after one:\n%s", code, asked, said)
+	}
+	for _, want := range []string{"6net: ", "node_01", "`sudo 6net leave`", "`6net logout`", "nothing was changed"} {
+		if !strings.Contains(said, want) {
+			t.Errorf("`6net install` does not say %q:\n%s", want, said)
+		}
+	}
+	if strings.Contains(said, "--replace") || strings.Contains(said, "supervise:") {
+		t.Errorf("`6net install` names a flag it does not have, or says the library's sentence:\n%s", said)
+	}
+
+	out.Reset()
+	code = run(t.Context(), []string{"install", "--replace"}, nil, &out, &out)
+	if code != exitcodes.Usage || asked != 1 {
+		t.Fatalf("`6net install --replace` = exit %d after %d installs, want the usage code and nothing installed:\n%s", code, asked-1, out.String())
+	}
+}
+
+// Whatever else an install ends with is this command's as it is: the same
+// error, the same exit code, and no error where there was none.
+func TestInstallSaysEverythingElseAsItWas(t *testing.T) {
+	if err := installSays(nil); err != nil {
+		t.Fatalf("installSays(nil) = %v", err)
+	}
+	plain := errors.New("install requires root")
+	if err := installSays(plain); err != plain {
+		t.Fatalf("installSays reworded %v as %v", plain, err)
+	}
+	busy := exitcodes.Wrap(exitcodes.Temporary, errors.New("held"))
+	if err := installSays(busy); err != busy {
+		t.Fatalf("installSays reworded %v as %v", busy, err)
+	}
+}
+
+// No sentence this client can say names `--replace`. Nothing built from this
+// module has such a flag: an install replaces an identity only for a program
+// that calls supervise.Install with Options.ReplaceIdentity, and that program
+// words its own advice. So no string in the module's own code, outside its
+// tests, holds the flag's spelling, which is every word either binary can
+// print that this repository wrote.
+//
+// It reads the sources, and is skipped where a test binary is run without
+// them.
+func TestNothingTheClientSaysNamesAReplaceFlag(t *testing.T) {
+	root := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Skipf("the client's sources are not beside this test: %v", err)
+	}
+	files := 0
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		parsed, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		files++
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			text, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				text = lit.Value
+			}
+			if strings.Contains(text, "--replace") {
+				t.Errorf("%s names --replace in a string: %q", fset.Position(lit.Pos()), text)
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The usage text, at least, was among what was read.
+	if files < 50 {
+		t.Fatalf("read %d source files under %s, which is not the client", files, root)
+	}
+	if strings.Contains(usage, "--replace") || !strings.Contains(usage, "6net install [--place-binary") {
+		t.Fatalf("the usage text names --replace, or is not the usage text:\n%s", usage)
+	}
+}

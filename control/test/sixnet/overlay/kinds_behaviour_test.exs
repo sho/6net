@@ -1408,13 +1408,13 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       assert [[0, 65_535]] = opened(ctx, node)
     end
 
-    # The node that holds the door is the one that enforces it, and the
-    # declaration queues a render of that node: once it has run, the World the
-    # node holds shuts the door. The other machine's World is its own copy of
-    # the rule, and nothing here renders it again: it says the port is open
-    # until something else renders that machine, as it does today when a
-    # runner's door is approved. Recorded, and the next change's to mend.
-    test "of vmrunner: its declaration renders its own node, whose World then shuts the door",
+    # The node that holds the door is the one that enforces it, and every other
+    # node the policy joins to it holds its own copy of the rule. The
+    # declaration queues a render of them all, and once those have run each
+    # stored World shuts the door. `Sixnet.Overlay.FarEndsRenderTest` asks the
+    # same of every event of such a service.
+    test "of vmrunner: its declaration renders every node that holds the rule, and each " <>
+           "stored World then shuts the door",
          ctx do
       %{node: node, stranger: stranger} = ctx
       open_every_port(ctx)
@@ -1425,14 +1425,14 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         for %{args: args} <- all_enqueued(worker: RenderWorker), do: args["node_id"]
       end
 
-      before = queued.()
+      Repo.delete_all(Oban.Job)
       assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
-      assert queued.() -- before == [node]
-      assert stored(ctx, node, stranger) == [[0, 65_535]]
-
-      assert :ok = perform_job(RenderWorker, %{"node_id" => node})
-      assert stored(ctx, node, stranger) == [[0, 7469], [7471, 65_535]]
+      assert stranger in queued.()
       assert stored(ctx, stranger, stranger) == [[0, 65_535]]
+
+      for id <- queued.(), do: assert(:ok = perform_job(RenderWorker, %{"node_id" => id}))
+      assert stored(ctx, node, stranger) == [[0, 7469], [7471, 65_535]]
+      assert stored(ctx, stranger, stranger) == [[0, 7469], [7471, 65_535]]
     end
 
     # No call leaves a Sites computer's service declared: the one that places
