@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -850,9 +851,16 @@ func TestMain(m *testing.M) {
 }
 
 // daemonStandIn is the stand-in as a program: what the script does, the
-// lock a daemon holds on its state directory, and one thing more. With a file named `fail` in its directory it ends with status
+// lock a daemon holds on its state directory, and two things more. With a file named `fail` in its directory it ends with status
 // 3, as the daemon of a device that was refused or revoked does, which
-// systemd does not restart and leaves failed.
+// systemd does not restart and leaves failed. And where there is a directory
+// for it (standInRecord), it writes down what its state directory held when
+// it started and when it was told to stop: that is how a test knows what a
+// daemon ran on, and what was under it when it ended. It writes that it
+// started once it has the lock, so a test that reads "start" there knows the
+// directory is held without trying the lock itself, which the daemon would
+// find taken. There it also ends as the daemon does on a directory something
+// else holds: with status 75, which systemd starts again.
 func daemonStandIn(args []string) {
 	if args[0] != "serve" || len(args) < 3 {
 		os.Exit(0)
@@ -866,6 +874,10 @@ func daemonStandIn(args []string) {
 		os.Stdout.WriteString("arg=" + arg + "\n")
 	}
 	os.Stdout.WriteString("saw=" + saw + "\nend\n")
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, unix.SIGTERM)
+	_, err := os.Stat(filepath.Dir(standInRecord))
+	recording := err == nil
 	if os.MkdirAll(dir, 0o755) == nil {
 		// As the daemon does before anything else: the lock on its state
 		// directory, kept until it ends. With a file named `late` there it
@@ -874,15 +886,52 @@ func daemonStandIn(args []string) {
 			time.Sleep(time.Second)
 		}
 		if held, err := os.Open(dir); err == nil {
-			_ = unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil && recording {
+				recordStandIn("busy", dir)
+				os.Exit(75)
+			}
 			defer held.Close()
 		}
+		recordStandIn("start", dir)
 		os.WriteFile(filepath.Join(dir, "witness"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "fail")); err == nil {
 		os.Exit(3)
 	}
-	time.Sleep(10 * time.Minute)
+	select {
+	case <-stop:
+		recordStandIn("stop", dir)
+	case <-time.After(10 * time.Minute):
+	}
+}
+
+// standInRecord is where the stand-in writes down what it found, when a test
+// has made the directory for it. It is outside every state directory, so
+// that nothing a test does to one hides it.
+const standInRecord = "/run/sixnet-test-record/record"
+
+// standInUnit is a variable a test's unit may set for its daemon, so that
+// the record says which unit a daemon was started under.
+const standInUnit = "SIXNET_TEST_UNIT"
+
+// recordStandIn adds a line to the record: the moment, what the unit the
+// daemon was started under set for it (standInUnit) between brackets, and
+// the names the state directory holds, in order.
+func recordStandIn(moment, dir string) {
+	if _, err := os.Stat(filepath.Dir(standInRecord)); err != nil {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	f, err := os.OpenFile(standInRecord, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.WriteString(moment + " [" + os.Getenv(standInUnit) + "] " + strings.Join(names, " ") + "\n")
 }
 
 // putProgram puts this program where a unit says the daemon is.
