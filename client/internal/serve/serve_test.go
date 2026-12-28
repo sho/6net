@@ -540,6 +540,63 @@ func TestRunWaitsOnARealJoinTheHeadGivesNoAddressUntilItGivesOne(t *testing.T) {
 	}
 }
 
+// The head removes a device while its daemon waits for a place: the daemon
+// ends as a revoked one does, on the real engine, and status.json says so.
+func TestRunOnARealJoinIsRevokedWhenTheHeadRemovesItWhileItWaits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, filepath.Join(dir, state.TSNetDir))
+	head.NoAddress()
+
+	store := &state.Store{Dir: dir}
+	if err := store.SaveNode(state.Node{
+		NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision,
+		HeadURL: head.URL, Hostname: "device",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waiting := make(chan struct{})
+	var once sync.Once
+	deps := Default(func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "It is waiting") {
+			once.Do(func() { close(waiting) })
+		}
+	})
+	deps.NoPlaceLook = 50 * time.Millisecond
+	deps.Attend = func(context.Context, Options, Attendance) error {
+		t.Error("the daemon went on to serve")
+		return nil
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, Options{StateDir: dir}, deps) }()
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("Run = %v before it said it was waiting", err)
+	case <-ctx.Done():
+		t.Fatal("the daemon never said it was waiting")
+	}
+
+	head.Answer(tsnodetest.NodeNotFound)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, tsnode.ErrNodeRevoked) {
+			t.Fatalf("Run = %v, want the device revoked", err)
+		}
+		assertFatal(t, err, exitcodes.EnrollRefused, "")
+	case <-ctx.Done():
+		t.Fatal("the daemon went on waiting for a place on a head that had removed it")
+	}
+	if got, err := store.LoadStatus(); err != nil || got.State != state.StateRevoked {
+		t.Fatalf("status.json = %+v, %v; want it to say the device was revoked", got, err)
+	}
+}
+
 // Every other refusal ends Run too, and says nothing about a revocation.
 func TestRunDoesNotMarkAnotherRefusal(t *testing.T) {
 	for _, attend := range []error{
