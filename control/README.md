@@ -1133,13 +1133,22 @@ renewed, closes or is let go of:
   itself uses. Both are null where those networks alone would give it no config.
   Reading them writes nothing: the gateway's `ca_pem` is null until a render
   has made the root.
-- `revision` and `at` count and date the changes to what this tenant is shown,
-  from 1, and `?revision=` takes that number. A change to `gateway` or `egress`
-  alone is not counted.
+- `revision` and `at` number and date the changes to what this tenant is shown,
+  and `?revision=` takes that number. A change to `gateway` or `egress` alone
+  is not counted, nor is a change of the World's shape alone.
+- What was stored while the device was the tenant's alone keeps its stored
+  number and time, whatever it changed: each revision of a document up to the
+  first that names a network of another tenant's. So the tenant that had the
+  device first reads on from the numbers and times it had, and each number it
+  could read before a second tenant claimed the device still reads the same
+  World or config. The rule above applies from that revision on, and from 1
+  for a tenant that came to the device later.
 - The World's rules are read in one shape, each with `port_ranges`, under
-  `renderer_version` 2, whichever shape the device was given. The device's
-  World is written in that shape only while a network it is in has a policy,
-  the other tenant's among them.
+  `renderer_version` 2, whichever shape the device was given, in every
+  revision. Ports next to each other are one range: `ports: [22, 8080, 8081,
+  8082]` reads `port_ranges: [[22, 22], [8080, 8082]]`. The device's World is
+  written in that shape only while a network it is in has a policy, the other
+  tenant's among them.
 - A revision counts only if the tenant has a place in it. So nothing from
   before the tenant had the device is counted or dated. And a tenant whose own
   claim has lapsed, or whose own networks have closed, reads the last config it
@@ -1179,11 +1188,17 @@ What this reading does not do:
   out: a change to the tenant's `gateway` or `egress` alone takes no number
   there and takes one on a device it has alone, `gateway` is null in every
   revision while the tenant's own networks have no gateway, the enrolling
-  tenant's grants carry `origin`, and the read is slower. The numbers do not
-  say it by where they start: the first tenant reads on from the numbers and
-  times it had when a second attaches, and the second counts from 1 as it
-  would for a new device. A tenant can also ask by letting its own claim lapse, or closing its
-  own networks: it then reads `gateway: null` on a device another tenant has
+  tenant's grants carry `origin`, and the read is slower. The shape of the
+  World says it too. A tenant with no policy in the device's networks reads
+  rules with `ports` under `renderer_version` 1 on a device it has alone, and
+  rules with `port_ranges` under 2 on one another tenant has ever claimed, in
+  every revision, those from before the other came included. And putting or
+  removing a policy that changes no rule takes a number on a device it has
+  alone and none there. The numbers do not say it by where they start: the
+  first tenant reads on from the numbers and times it had when a second
+  attaches, and the second counts from 1 as it would for a new device. A
+  tenant can also ask by letting its own claim lapse, or closing its own
+  networks: it then reads `gateway: null` on a device another tenant has
   ever claimed, and the stored gateway on one it has alone. That says the
   device is or was shared, and not whether the other's claim is live. Hiding
   all of this needs one way of reading every device, which this is not.
