@@ -256,6 +256,55 @@ defmodule SixnetAccountsWeb.CliWebTest do
       end
     end
 
+    # `503 retry` is what the CLI asks again for; `404 not_found` is a refusal.
+    test "a binding before the personal network lists the account's device is to be sent again" do
+      ada = account!("ada@example.com")
+      bob = account!("bob@example.com")
+      {text, _token} = cli_login!(ada)
+
+      text
+      |> cli()
+      |> put_req_header("idempotency-key", "enrol-1")
+      |> post("/cli/v1/devices", %{"label" => "laptop"})
+      |> json_response(201)
+
+      [mine, bobs, nobodys] = for _n <- 1..3, do: UUIDv7.generate()
+      listed = :counters.new(1, [])
+
+      ControlStub.answer_with(fn
+        %{method: "GET", path: "/nodes/" <> id} ->
+          cond do
+            id == mine -> {200, ControlStub.claimed(mine, ada.id)}
+            id == bobs -> {200, ControlStub.claimed(bobs, bob.id)}
+            true -> {404, %{error: "not_found"}}
+          end
+
+        %{method: "GET", path: "/networks/" <> rest} = call ->
+          if String.ends_with?(rest, "/nodes/" <> mine) and :counters.get(listed, 1) == 1,
+            do: {200, ControlStub.node(mine, ada.id, "fd06::1")},
+            else: ControlStub.success(call)
+
+        call ->
+          ControlStub.success(call)
+      end)
+
+      bind = fn node -> text |> cli() |> put("/cli/v1/device", %{"node_id" => node}) end
+
+      waiting = bind.(mine)
+      assert json_response(waiting, 503) == %{"error" => "retry"}
+      assert get_resp_header(waiting, "retry-after") == ["2"]
+
+      # Somebody else's and nobody's are answered alike, to the byte.
+      [theirs, missing] = for node <- [bobs, nobodys], do: bind.(node)
+      assert json_response(theirs, 404) == %{"error" => "not_found"}
+      assert theirs.resp_body == missing.resp_body
+      assert get_resp_header(theirs, "retry-after") == []
+      assert get_resp_header(missing, "retry-after") == []
+
+      :counters.add(listed, 1, 1)
+      assert %{"node_id" => ^mine} = json_response(bind.(mine), 200)
+    end
+
     test "me, enrolling, binding, listing, and removing the device" do
       ada = account!("ada@example.com")
       {text, _token} = cli_login!(ada)

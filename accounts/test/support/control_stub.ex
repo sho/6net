@@ -116,6 +116,10 @@ defmodule SixnetAccounts.ControlStub do
       {"GET", ["networks", _id, "nodes", _node]} ->
         {404, %{error: "not_found"}}
 
+      # A node the tenant has never had.
+      {"GET", ["nodes", _node]} ->
+        {404, %{error: "not_found"}}
+
       {_change, ["networks", id, "members", person]} ->
         {200, %{network_id: id, person_id: person}}
 
@@ -248,6 +252,27 @@ defmodule SixnetAccounts.ControlStub do
         "address" => address,
         "tags" => [],
         "status" => "active",
+        "presence" => %{"path" => "direct", "last_seen_at" => nil}
+      },
+      fields
+    )
+  end
+
+  @doc """
+  A node as `GET /nodes/N` answers for it: the tenant's own claim on it, in
+  whatever networks, here in none. `fields` says otherwise.
+  """
+  def claimed(node_id, owner, fields \\ %{}) do
+    Map.merge(
+      %{
+        "id" => node_id,
+        "name" => "laptop.ada",
+        "status" => "active",
+        "owner" => %{"kind" => "user", "id" => owner, "name" => "ada"},
+        "network_ids" => [],
+        "control_closed" => false,
+        "claim_expires_at" => nil,
+        "claim_lapsed" => false,
         "presence" => %{"path" => "direct", "last_seen_at" => nil}
       },
       fields

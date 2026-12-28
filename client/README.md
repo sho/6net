@@ -1094,6 +1094,25 @@ The one given (https://control.example) is not used.`
   needs `--yes` when it has none. Declining changes nothing. A declined
   `6net login` ends the login that was just approved and keeps the one the
   machine had.
+- **`6net login` waits for the account to see the machine.** Adding the
+  machine is answered before it is finished: its address in the account's
+  network is given a moment later, and the login can be bound to the machine
+  only once it has one. Until then the accounts service answers the bind
+  `503 retry` (and one from before it could tell that apart from a machine
+  that is another account's answered `404 not_found`), and the command asks
+  again for either, at growing intervals, for up to 30 seconds: ten asks at
+  most, one at a time, by its own intervals whatever wait the answer names.
+  It says nothing if that takes under two seconds and one line (`Waiting for
+  the account's network to give this machine its address`) if it takes
+  longer; Ctrl-C ends the wait at once. After the 30 seconds it stops with
+  what it said before there was a wait: ``this machine was added to the
+  account as <device>, but binding the CLI token failed (accounts service
+  answered 503 retry); run `6net login` again to bind``. That is still
+  right, and nothing is lost: the machine is in the account and the login is
+  kept, so `6net login` again, once the address has been given (it can take
+  a minute or more on a busy control plane), binds it. No other answer is
+  asked again. The bind of a machine's first join, which cannot meet this,
+  is asked three times when it is answered `503 retry`, as it always was.
 - **What was agreed to is what is added.** The agreement is for one device.
   If the identity in the state directory is another one by the time the
   enrollment would be used, it is not used. An enrollment that does not name

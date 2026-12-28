@@ -20,7 +20,7 @@ p to s (`--accounts`).
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
-[wrong](#what-it-found) (scenario q is, now). It exits 0 only if nothing failed, and
+[wrong](#what-it-found) (none is, now). It exits 0 only if nothing failed, and
 an `XFAIL` scenario that passes is a failure: its mark is removed with the
 fix.
 
@@ -105,7 +105,7 @@ to another, and on the control plane's own view only where that is the point.
 | m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
 | n | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. A second device's daemon is started by a path with `x/..` in it, where `x` is a link: its identity is kept in the directory the path names once `x/..` is struck from it, and not where the link and `..` lead; the unit written for that path names the plain one, and `leave` by either way of writing the path goes to uninstall that service, with nothing withdrawn. With the unit on another directory the first device leaves, the control plane lists it no longer, and the unit is as it was |
 | p | One device, two tenants, in either order. A device an organisation enrolled is added to a person's account with `6net login`, and a device that logged in is added with an organisation's enrolment and `6net join`, each while its daemon runs. Without `--yes` and with nobody to ask, neither is added: the login just approved is ended, and the enrolment is left unused and is the one that then adds the device. Added, each is the same node and the same daemon, keeps its address and gains one, and reaches a peer in each organisation from its address there; two peers that share no organisation reach nothing. `6net leave` on such a device, with nobody to ask and no `--yes`, refuses, says what the device was added to and removes nothing (in CI only: see below). Then each tenant takes back what it gave: the organisation releases the first device and the person removes the second on their home page. Each stays in the other's organisation on the address it had, its daemon never stops, and `6net status` says `live` |
-| q | **Expected to fail.** A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute. See "What it found" |
+| q | A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute: `6net login` leaves the enrolment for the daemon, which presents it and says so in its log |
 | r | A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives, which is the control plane's and not the accounts service's that the device holds. It is not refused: the command says that the machine keeps the origin it has and that the one given is not used, and adds the device. It is the same node and the same daemon, holds the origin it held, keeps its address and gains one, and reaches a peer in the organisation from its address there |
 | s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
 | t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. The control plane is restarted too, as a deploy of it during a replacement would: it comes back with the same two roots, still counts both devices as holding the staged one, and gives each device a configuration made after it. Every certificate from there on is signed by a control plane that read the new root's key back from its database. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs last |
@@ -175,13 +175,11 @@ ten without.
 - **Only one of the two ways a device is added to a second organisation.**
   `6net login` and `6net join` on a device that is on 6net hand the enrolment
   to the device's running daemon, or, with no daemon running, bring the node
-  up themselves for the length of the call. The probe's daemon takes no lock
-  on its state directory, as `6net serve` does, so the command finds no
-  daemon and takes the second way while the probe's daemon runs beside it
-  (`6net join` says so, "No 6net daemon is running here"; `6net login` takes
-  the same way and does not say it). Scenarios p, q, r and s add their
-  devices that way and no other. The handoff to a daemon is the client's own
-  tests' (`client/internal/attach`).
+  up themselves for the length of the call. A command tells which by the lock
+  a daemon holds on its state directory, and [the probe](#the-probe) holds
+  it as `6net serve` does. Scenarios p, q, r, s and u add their devices while
+  the daemon runs, so by the handoff and no other way. Adding a device whose
+  daemon is stopped is the client's own tests' (`client/internal/attach`).
 - **Not all of a root's replacement.** Scenario t forces `ca_activate` past
   the fifteen minutes a planned replacement waits, since no run can wait
   them. The control plane is restarted once, between the stage and the
@@ -205,6 +203,15 @@ unix socket through which the scenarios ask the node that daemon joined with
 to listen on an overlay address or to fetch from one. Joining, the exchange,
 the config channel, presence and what a revocation does are the client's own
 code.
+
+It holds its state directory for as long as it runs, as the daemon does
+(`state.Exclusive`, which `sixnet.Client.Run` takes round `serve.Run`). That
+lock is the only thing that tells a `6net` command a daemon is running. A
+probe that did not hold it had `6net login` bring the node up a second time
+beside it, on the same key: the head gave the node's place to the newcomer
+for the seconds the command ran, and the daemon's open poll for its
+configuration then carried nothing until the client's own limit of 90
+seconds. That was this harness's fault and looked like the product's.
 
 It is compiled into the client module with `go build -overlay`, as
 `client/cmd/6net-stackprobe`, so it uses the client's own packages and the
@@ -292,26 +299,51 @@ listen on this machine only. The ports are eleven in a row between 20000 and
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
 
-**A device added to a second organisation while its daemon runs learns of it
-late (scenario q).** The control plane writes the device's new configuration
-as it is added, and the head gives the device its new address within a
-second. The daemon applies that configuration 50 to 90 seconds later: when
-its poll for it, which was open as the device was added, reaches the client's
-own limit of 90 seconds and is asked again. Until then `6net status` names
-one organisation, and the device will not dial from its new address, since
-its configuration does not grant it. A change made through the first
-organisation in that time is not delivered either, and one made after the
-poll is asked again arrives within a second, so it is the open poll that
-stops carrying anything, and not the control plane that fails to say. The
-gateway's rules for the device's first address are unchanged by the attach.
-Restarting the daemon gives it the configuration at once. Seen on every
-attach here, in both orders. What stops that one connection is not found.
+**A device's open poll for its configuration can carry nothing until the
+client's own limit of 90 seconds (scenarios t and s).** The control plane
+answers a poll within a second of a change, and a device whose poll is alive
+has its new configuration that soon: scenario q's device has it a second
+after it is added to a second organisation. Two things leave the poll open
+and dead, and the client has nothing that notices before its limit. When the
+gateway restarts, a request in flight is reset and is made again, and the
+idle poll is not: in scenario t each device is given its next configuration
+when that poll times out, up to 90 seconds after the gateway is back. The
+device's log says so 92 seconds after the poll began (`config: pulling: ...
+context deadline exceeded`), and the configuration follows on the next ask.
+And when a device asks again between a sign-in's lapse and the configuration
+that says so (the next finding), it is refused, waits longer each time before
+it asks again (0.6, 1.9, 3.4, 6.3, 10.4 and then 31.1 seconds in one log),
+and the ask that falls after the configuration is written goes through the
+lapsed organisation's gateway, on a path that has just closed. Nothing
+answers it, and it ends at the client's 90 seconds. In one lapse of six on a
+kept stack the configuration was written at 16:10:01.204; the device had said
+at 16:09:32.5 that it would ask again in 31.1 seconds, by 16:10:20 no longer
+held its address there (`bad local address`), and applied the configuration
+at 16:11:34.300, 93 seconds after it was written. The other five, whose poll
+was open across the lapse, applied theirs 0.7 to 1.7 seconds after.
 
-Two more things leave a device's open poll hanging until the same limit, and
-in each the cause is plain. When the gateway restarts, a request in flight is
-reset and is made again, and the idle poll is not: in scenario t each device
-is given its next configuration when that poll times out, up to 90 seconds
-after the gateway is back. And when a sign-in lapses in the organisation
-whose gateway carries a device's poll, the poll is left on an address the
-device no longer holds: scenario s prints how long the device then waited for
-its configuration, and that has been 29 to 101 seconds.
+**From the instant a sign-in lapses the control plane answers the device 401,
+up to a minute before it writes the configuration that takes the device out
+(scenario s).** A job that runs on the minute
+(`Sixnet.Overlay.ClaimExpirySweeper`) is what takes the device out of its
+person's organisation, so the configuration without the organisation is
+written 0 to 60 seconds after the lapse: 8 to 60 seconds in those six lapses,
+each in the second the job ran. Until then the device holds a configuration
+that names the organisation and its gateway, asks through that gateway, and
+is refused, though it is in another organisation throughout. Its log, for a
+sign-in that lapsed at 16:09:01:
+
+    16:09:03 error: config: the mothership answered 401 claim_expired; trying again in 582.312325ms
+    16:09:06 traffic: the mothership answered 401; kept 11 second(s) for the next
+    16:09:21 report: the mothership answered 401 to a heartbeat
+
+The requests are `GET /overlay/self/config`, `POST /overlay/self/traffic` and
+`POST /overlay/self/presence` to `https://[fd06:6e7:0:1:2::1]:443`, the
+gateway's address in the lapsed organisation. They are in the device's log
+only: the control plane's and the gateway's logs here record neither the
+requests nor the answers. Scenario s prints how long the device waited from
+the lapse for its configuration, which is both delays together: 8 to 62
+seconds in the runs without the second delay, and 126 to 153 in the four with
+it. One of the four is the lapse above. The other three were in CI (126, 134
+and 139), where no log is kept: there the cause is what the figure fits, not
+what a log says.
