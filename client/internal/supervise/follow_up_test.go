@@ -146,3 +146,75 @@ func TestInstallRefusesAServiceThatRunsWithNoUnitFile(t *testing.T) {
 		}
 	})
 }
+
+// An install over a service is for the service's own directory when it
+// names the directory the unit names, by whatever name: one directory, by
+// device and inode, is one device. A name that leads to another directory
+// is another device's, however alike it is written.
+func TestAUnitIsADirectorysByWhateverNameLeadsToIt(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b := filepath.Join(base, "a", "6net"), filepath.Join(base, "b", "6net")
+			for _, dir := range []string{a, b} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for link, target := range map[string]string{"link": "a", "other": "b", "nowhere": "gone"} {
+				if err := os.Symlink(target, filepath.Join(base, link)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The service is installed on a, by that name.
+			o := Options{GOOS: goos, Root: t.TempDir(), StateDir: a, Interface: true, BinaryPath: "/usr/bin/6net"}.withDefaults()
+			p, err := platformFor(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit, err := o.unit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, err := p.render(unit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(p.unitPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p.unitPath, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]bool{
+				a:                                   true,
+				filepath.Join(base, "link/6net"):    true,
+				b:                                   false,
+				filepath.Join(base, "other/6net"):   false,
+				filepath.Join(base, "nowhere/6net"): false,
+				filepath.Join(base, "a/6netx"):      false,
+				filepath.Join(base, "a"):            false,
+			} {
+				asked := o
+				asked.StateDir = name
+				if got, err := OwnsState(asked); err != nil || got != want {
+					t.Errorf("OwnsState for %s = %t, %v, want %t", name, got, err, want)
+				}
+			}
+			// The unit's own directory gone: only its name is its.
+			if err := os.RemoveAll(a); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]bool{a: true, filepath.Join(base, "link/6net"): false, b: false} {
+				asked := o
+				asked.StateDir = name
+				if got, err := OwnsState(asked); err != nil || got != want {
+					t.Errorf("with the unit's directory gone, OwnsState for %s = %t, %v, want %t", name, got, err, want)
+				}
+			}
+		})
+	}
+}

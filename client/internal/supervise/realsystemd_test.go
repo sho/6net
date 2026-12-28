@@ -1876,3 +1876,94 @@ func TestRealSystemdStillRunsAServiceWhoseUnitFileIsGone(t *testing.T) {
 		t.Fatalf("after the stop: %v (%s)", err, systemdSays(t))
 	}
 }
+
+// A unit that names its directory through a process's root in /proc is
+// followed as text: the link `root` there reads as "/", and is taken up from
+// the daemon's own root. For /proc/self/root that is where the daemon goes,
+// and a stale setting under it is the refusal it should be. For another
+// process's root (/proc/1/root) the daemon goes to that process's file
+// system, past whatever was mounted for the daemon, so the daemon is on the
+// directory everybody sees and is refused all the same while a setting is
+// stale. That refusal is not needed, and is accepted: it errs toward
+// refusing, and passes once the service is restarted or when nothing is
+// stale.
+func TestRealSystemdRefusesAStaleSettingReachedThroughProc(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const (
+		a        = "/srv/sixnet-test-pa/6net"
+		b        = "/srv/sixnet-test-pb/6net"
+		byFirst  = "/srv/sixnet-test-p1"
+		bySelf   = "/srv/sixnet-test-ps"
+		theirOwn = "that name leads to another directory than it does here"
+	)
+	dropIn := unitPath + ".d/sixnet-test.conf"
+	over := "BindPaths=" + filepath.Dir(b) + ":" + filepath.Dir(a)
+	for name, c := range map[string]struct {
+		dir, setting string
+		// where is the directory the daemon is on.
+		where   string
+		refusal string
+	}{
+		"through the daemon's own root, a setting stale: the daemon is on the other, and it is refused": {
+			bySelf + "/6net", over, b, theirOwn},
+		"through the first process's root, a setting stale: the daemon is on this one, and it is refused all the same": {
+			byFirst + "/6net", over, a, theirOwn},
+		"through the first process's root, nothing stale": {
+			byFirst + "/6net", "BindPaths=" + a + ":" + a, a, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fresh(t, a)
+			fresh(t, b)
+			for link, target := range map[string]string{byFirst: "/proc/1/root" + filepath.Dir(a), bySelf: "/proc/self/root" + filepath.Dir(a)} {
+				if _, err := os.Lstat(link); err == nil {
+					t.Fatalf("%s is there already", link)
+				}
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Remove(link) })
+			}
+			t.Cleanup(func() {
+				stopped(t, a, b)
+				os.RemoveAll(filepath.Dir(dropIn))
+				os.Remove(unitPath)
+				reload(t)
+			})
+			o := rendered(t, unitPath, c.dir)
+			write(t, dropIn, "[Service]\n"+c.setting+"\n")
+			reload(t)
+			if where, argv := started(t, a, b); where != c.where {
+				t.Fatalf("the daemon was started on %q with %q, want %q (%s)", where, argv, c.where, systemdSays(t))
+			}
+			if err := os.RemoveAll(filepath.Dir(dropIn)); err != nil {
+				t.Fatal(err)
+			}
+			reload(t)
+			got, err := UnitStateDir(o)
+			if c.refusal == "" {
+				if err != nil || got != c.dir {
+					t.Fatalf("UnitStateDir = %q, %v", got, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.refusal) || !strings.Contains(err.Error(), "systemctl restart 6net-connector") {
+				t.Fatalf("UnitStateDir = %q, %v, want a refusal that says %q and to restart", got, err, c.refusal)
+			}
+			// Restarted, as it says, it passes.
+			os.Remove(filepath.Join(a, "witness"))
+			if out, err := exec.Command("systemctl", "restart", realUnit).CombinedOutput(); err != nil {
+				t.Fatalf("systemctl restart: %v: %s", err, out)
+			}
+			for i := 0; i < 150; i++ {
+				if _, err := os.Stat(filepath.Join(a, "witness")); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got, err := UnitStateDir(o); err != nil || got != c.dir {
+				t.Fatalf("after a restart, UnitStateDir = %q, %v (%s)", got, err, systemdSays(t))
+			}
+		})
+	}
+}
