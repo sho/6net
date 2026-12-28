@@ -67,10 +67,11 @@ func secret(t *testing.T, content string, mode os.FileMode) string {
 
 func TestThePasswordIsReadFromAPrivateFile(t *testing.T) {
 	for content, want := range map[string]string{
-		"open sesame\n":   "open sesame",
-		"open sesame\r\n": "open sesame",
-		"open sesame":     "open sesame",
-		" padded \n":      " padded ",
+		"open sesame, open sesame\n":   "open sesame, open sesame",
+		"open sesame, open sesame\r\n": "open sesame, open sesame",
+		"open sesame, open sesame":     "open sesame, open sesame",
+		" padded with spaces \n":       " padded with spaces ",
+		"sixteen bytes it":             "sixteen bytes it",
 	} {
 		spec, err := Parse("127.0.0.1:1080", secret(t, content, 0o600))
 		if err != nil || spec.Password != want {
@@ -84,19 +85,23 @@ func TestThePasswordIsReadFromAPrivateFile(t *testing.T) {
 
 func TestAPasswordFileThatIsNotPrivateOrNotOneLineIsRefusedWithoutSayingWhatItHolds(t *testing.T) {
 	link := filepath.Join(t.TempDir(), "hunter2-path")
-	if err := os.Symlink(secret(t, "open sesame\n", 0o600), link); err != nil {
+	if err := os.Symlink(secret(t, "open sesame, open sesame\n", 0o600), link); err != nil {
 		t.Fatal(err)
 	}
 	for name, path := range map[string]string{
-		"readable by the group": secret(t, "open sesame\n", 0o640),
-		"readable by everyone":  secret(t, "open sesame\n", 0o604),
+		"readable by the group": secret(t, "open sesame, open sesame\n", 0o640),
+		"readable by everyone":  secret(t, "open sesame, open sesame\n", 0o604),
 		"a symlink":             link,
 		"a directory":           t.TempDir(),
 		"missing":               filepath.Join(t.TempDir(), "hunter2-path"),
 		"empty":                 secret(t, "", 0o600),
 		"only a line ending":    secret(t, "\n", 0o600),
-		"two lines":             secret(t, "open sesame\nopen sesame\n", 0o600),
+		"two lines":             secret(t, "open sesame, open sesame\nopen sesame, open sesame\n", 0o600),
 		"too long":              secret(t, strings.Repeat("open sesame", 30), 0o600),
+		// Nothing slows a client that guesses, so a short one is not taken.
+		"one a person chose":      secret(t, "open sesame\n", 0o600),
+		"a byte short of sixteen": secret(t, "fifteen bytes..\n", 0o600),
+		"sixteen with its ending": secret(t, "fifteen bytes..\r\n", 0o600),
 	} {
 		spec, err := Parse("127.0.0.1:1080", path)
 		if err == nil {
@@ -113,7 +118,7 @@ func TestAPasswordFileThatIsNotPrivateOrNotOneLineIsRefusedWithoutSayingWhatItHo
 }
 
 func TestAPasswordFileNeedsAProxy(t *testing.T) {
-	if _, err := Parse("", secret(t, "open sesame\n", 0o600)); err == nil {
+	if _, err := Parse("", secret(t, "open sesame, open sesame\n", 0o600)); err == nil {
 		t.Fatal("a password file with no --socks5 was taken")
 	}
 }
@@ -356,57 +361,62 @@ func TestOnlyTCPIsCarried(t *testing.T) {
 	}
 }
 
-// The library's server answers a UDP ASSOCIATE on a TCP port. What a client
-// then sends goes nowhere: not to an overlay address, and not to the
-// internet.
-func TestADatagramSentThroughTheProxyGoesNowhere(t *testing.T) {
-	address, node, log := loopback(t, "")
-	conn, err := net.Dial("tcp", address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if err := greet(conn, ""); err != nil {
-		t.Fatal(err)
-	}
-	// UDP ASSOCIATE, from any address.
-	if _, err := conn.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
-		t.Fatal(err)
-	}
-	answer := make([]byte, 10)
-	if _, err := io.ReadFull(conn, answer); err != nil || answer[1] != 0 || answer[3] != 1 {
-		t.Fatalf("the association: %v, %v", answer, err)
-	}
-	relay := net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4([4]byte(answer[4:8])), binary.BigEndian.Uint16(answer[8:])))
-	if !relay.IP.IsLoopback() {
-		t.Fatalf("the datagram port is on %s, not this machine", relay)
-	}
-
-	out, err := net.DialUDP("udp", nil, relay)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	for _, target := range []netip.AddrPort{netip.MustParseAddrPort(peer), netip.MustParseAddrPort("192.0.2.1:53")} {
-		datagram := []byte{0, 0, 0, 4}
-		if target.Addr().Is4() {
-			datagram[3] = 1
+// The engine's server would answer a UDP ASSOCIATE by opening a UDP port on
+// this machine, which then takes datagrams from any process, password or not.
+// The proxy carries no UDP, so the request is refused and no port is opened.
+func TestUDPAssociateIsRefusedAndOpensNoPort(t *testing.T) {
+	for name, password := range map[string]string{"with no password": "", "with a password": "open sesame, open sesame"} {
+		address, node, log := loopback(t, password)
+		// Each way an address can be written, and the request sent whole and
+		// a byte at a time: the proxy sees it however it arrives.
+		for _, associate := range [][]byte{
+			{5, 3, 0, 1, 0, 0, 0, 0, 0, 0},
+			append(append([]byte{5, 3, 0, 4}, netip.MustParseAddr("::").AsSlice()...), 0, 0),
+			append(append([]byte{5, 3, 0, 3, 9}, "localhost"...), 0, 0),
+		} {
+			for _, whole := range []bool{true, false} {
+				conn, err := net.Dial("tcp", address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := greet(conn, password); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				step := 1
+				if whole {
+					step = len(associate)
+				}
+				for at := 0; at < len(associate); at += step {
+					if _, err := conn.Write(associate[at : at+step]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				answer := make([]byte, 10)
+				if _, err := io.ReadFull(conn, answer); err != nil {
+					t.Fatalf("%s: the answer to %v: %v", name, associate, err)
+				}
+				// 7 is "command not supported". A port would come with 0.
+				if answer[1] != 7 || binary.BigEndian.Uint16(answer[8:]) != 0 {
+					t.Fatalf("%s: UDP ASSOCIATE %v was answered %v, want reply 7 and no port", name, associate, answer)
+				}
+				if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("%s: after the refusal the connection was not closed: %v", name, err)
+				}
+				_ = conn.Close()
+			}
 		}
-		datagram = binary.BigEndian.AppendUint16(append(datagram, target.Addr().AsSlice()...), target.Port())
-		if _, err := out.Write(append(datagram, "hello"...)); err != nil {
-			t.Fatal(err)
+		if said := log.all(); !strings.Contains(said, "refused UDP ASSOCIATE: only TCP is carried") {
+			t.Fatalf("%s: the refusal was not said:\n%s", name, said)
 		}
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for strings.Count(log.all(), "only TCP is carried") < 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the datagrams were not refused:\n%s", log.all())
+		// A CONNECT is still a CONNECT.
+		conn, err := through(t, "tcp", address, password, peer)
+		if err != nil {
+			t.Fatalf("%s: connect after the refusals: %v", name, err)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := node.dials(); len(got) != 0 {
-		t.Fatalf("the node was asked for %v", got)
+		shout(t, conn)
+		if got := node.dials(); len(got) != 1 {
+			t.Fatalf("%s: the node was asked for %v", name, got)
+		}
 	}
 }
 

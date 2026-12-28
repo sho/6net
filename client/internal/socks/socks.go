@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -42,6 +43,14 @@ const Username = "6net"
 
 // maxPassword is the longest password RFC 1929 can carry.
 const maxPassword = 255
+
+// MinPassword is the shortest password taken. Nothing counts the wrong ones a
+// client tries or slows it down, and nothing can log them: the server answers
+// a wrong password and a right one from the same place, and says nothing of
+// either. What stands between a program on this machine and the proxy is how
+// long the password is, so it is one made by a generator
+// (`openssl rand -hex 32`), not one a person chose.
+const MinPassword = 16
 
 // Spec is where the proxy listens and what a client must present. The zero
 // Spec is no proxy.
@@ -80,6 +89,9 @@ func Parse(address, passwordFile string) (Spec, error) {
 	if path, ok := strings.CutPrefix(address, "unix:"); ok {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n") {
 			return Spec{}, usage("--socks5 unix: wants an absolute socket path, not %q", path)
+		}
+		if err := fits(path); err != nil {
+			return Spec{}, usage("--socks5 %v", err)
 		}
 		spec = Spec{Network: "unix", Address: path}
 	} else {
@@ -120,15 +132,18 @@ func readPassword(path string) (string, error) {
 		return "", usage("cannot read the SOCKS5 password file")
 	}
 	password := strings.TrimSuffix(strings.TrimSuffix(string(content), "\n"), "\r")
-	if password == "" || len(password) > maxPassword || strings.ContainsAny(password, "\r\n") {
-		return "", usage("the SOCKS5 password file must hold one line of 1 to %d bytes", maxPassword)
+	if len(password) < MinPassword || len(password) > maxPassword || strings.ContainsAny(password, "\r\n") {
+		return "", usage("the SOCKS5 password file must hold one line of %d to %d bytes; make one with `openssl rand -hex 32`",
+			MinPassword, maxPassword)
 	}
 	return password, nil
 }
 
 // Dial opens one connection from this node to an overlay address.
-// tsnode.Node.DialInOrg, outside the tests: it picks this node's address in
-// the destination's organization and dials from that.
+// tsnode.Node.DialPeer, outside the tests: it picks this node's address in
+// the destination's organization and dials from that, and refuses this node's
+// own addresses, which a connection would reach without leaving the process
+// or meeting the head's rules.
 type Dial func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 
 // Proxy is a proxy that is listening.
@@ -139,8 +154,14 @@ type Proxy struct {
 
 // Start binds where spec says and serves until Close. It says where it
 // listens, and on a loopback port with no password that every user and
-// process on the machine can use it.
+// process on the machine can use it. It says so to logf and nowhere else:
+// with a nil logf nothing says it.
 func Start(spec Spec, dial Dial, logf func(format string, args ...any)) (*Proxy, error) {
+	return serve(spec, dial, logf, MaxConnections, HandshakeTimeout)
+}
+
+// serve is Start with its two limits named, which a test makes small.
+func serve(spec Spec, dial Dial, logf func(format string, args ...any), limit int, handshake time.Duration) (*Proxy, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -163,22 +184,46 @@ func Start(spec Spec, dial Dial, logf func(format string, args ...any)) (*Proxy,
 		logf("socks5: listening on %s", at)
 	}
 
+	// A client decides what is refused and how often, so what it can make
+	// this node write is limited: five lines of a kind, then one every ten
+	// seconds. It also decides part of what a line says (a name it asked for
+	// is quoted back), so a line is made first and written as one line.
+	limited := tsnode.RateLimit(func(format string, args ...any) {
+		logf("socks5: %s", oneLine(fmt.Sprintf(format, args...)))
+	}, 10*time.Second, 5, 10)
+
 	server := tsnode.Socks5{
 		Dial:     only(dial),
 		Password: spec.Password,
-		// A client decides what is refused and how often, so what it can make
-		// this node write is limited: five lines, then one every ten seconds.
-		Logf: tsnode.RateLimit(func(format string, args ...any) { logf("socks5: "+format, args...) }, 10*time.Second, 5, 10),
+		Logf:     limited,
 	}
 	if spec.Password != "" {
 		server.Username = Username
 	}
-	p := &Proxy{ln: ln, done: make(chan struct{})}
+	guarded := &guard{
+		Listener:  ln,
+		password:  spec.Password != "",
+		limit:     limit,
+		handshake: handshake,
+		logf:      limited,
+	}
+	p := &Proxy{ln: guarded, done: make(chan struct{})}
 	go func() {
 		defer close(p.done)
-		_ = server.Serve(ln)
+		_ = server.Serve(guarded)
 	}()
 	return p, nil
+}
+
+// oneLine is s with every control character written as a space, so that what
+// a client sent cannot start a line of its own in this node's log.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // Port is the TCP port the proxy listens on, and 0 on a unix socket.
@@ -197,8 +242,9 @@ func (p *Proxy) Close() {
 }
 
 // only is the whole of what the proxy will dial: TCP, to an address written
-// as an address, inside 6net's range. Everything else is refused here, before
-// the node is asked for anything.
+// as an address, inside 6net's range, on a port. Everything else is refused
+// here, before the node is asked for anything. The node then refuses its own
+// addresses (Dial).
 func only(dial Dial) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network != "tcp" {
@@ -211,7 +257,14 @@ func only(dial Dial) func(ctx context.Context, network, addr string) (net.Conn, 
 		if _, err := tsnode.OrgPrefix(dst.Addr()); err != nil {
 			return nil, fmt.Errorf("refused %s: outside %s", dst, tsnode.OverlayRange())
 		}
-		return dial(ctx, dst)
+		if dst.Port() == 0 {
+			return nil, fmt.Errorf("refused %s: port 0 is no port", dst)
+		}
+		conn, err := dial(ctx, dst)
+		if errors.Is(err, tsnode.ErrOwnAddress) {
+			return nil, fmt.Errorf("refused %s: it is this device's own address, and the proxy reaches other devices", dst)
+		}
+		return conn, err
 	}
 }
 
@@ -238,34 +291,43 @@ func listen(spec Spec) (net.Listener, error) {
 // So the socket is bound inside a new directory nobody else can enter, closed
 // to group and others there, and only then moved to its path.
 //
-// A socket left at the path by a process that is gone is replaced. One that
-// still answers is somebody's, and is left alone.
+// A socket left at the path by a process that is gone is replaced, and gone
+// means one thing: the system says nothing is listening on it (ECONNREFUSED).
+// One that answers is somebody's. So is one that cannot be asked, for
+// instance a socket its owner has closed to everybody: it is left alone, and
+// the proxy does not start.
+//
+// Between looking at the path and moving the new socket onto it, somebody who
+// can write the directory can put something else there, which the move then
+// replaces. Only they can, and they could remove the socket afterwards as
+// well: a directory others can write is not a place for it.
 func listenUnix(path string) (net.Listener, error) {
+	if err := fits(path); err != nil {
+		return nil, err
+	}
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)
 		}
-		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		switch {
+		case err == nil:
 			_ = conn.Close()
 			return nil, fmt.Errorf("%s is in use", path)
+		case !errors.Is(err, unix.ECONNREFUSED):
+			return nil, fmt.Errorf("%s is a socket that could not be asked whether it is in use, so it is left as it is: %w", path, err)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err
 		}
 	}
 
-	// Not os.MkdirTemp: a socket path is short (104 bytes on macOS), and its
-	// names are long.
-	var suffix [4]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return nil, err
-	}
-	private := filepath.Join(filepath.Dir(path), ".6net-"+hex.EncodeToString(suffix[:]))
-	if err := os.Mkdir(private, 0o700); err != nil {
+	private, err := privateDir(filepath.Dir(path))
+	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(private)
-	bound := filepath.Join(private, "s")
+	bound := filepath.Join(private, boundName)
 
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: bound, Net: "unix"})
 	if err != nil {
@@ -284,6 +346,48 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, err
 	}
 	return &socket{UnixListener: ln, path: path}, nil
+}
+
+// boundName is the socket's name inside its private directory.
+const boundName = "s"
+
+// privateName is as long as a private directory's name is: ".6net-" and
+// eight hexadecimal digits.
+const privateName = len(".6net-") + 8
+
+// privateDir makes a directory in dir that only this user can enter, and
+// names it. Not os.MkdirTemp: a socket's path is short, and its names are
+// long.
+func privateDir(dir string) (string, error) {
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	private := filepath.Join(dir, ".6net-"+hex.EncodeToString(suffix[:]))
+	if err := os.Mkdir(private, 0o700); err != nil {
+		return "", err
+	}
+	return private, nil
+}
+
+// MaxSocketPath is the longest path a unix socket can have on this system:
+// the size of the address the kernel takes, less the byte that ends it.
+var MaxSocketPath = len(unix.RawSockaddrUnix{}.Path) - 1
+
+// fits is whether a socket can be bound at path. The system's own refusal is
+// "bind: invalid argument", and it names the private path the socket is
+// bound under first, so this refuses before, naming the path that was given.
+// That first path is in the same directory and can be the longer of the two.
+func fits(path string) error {
+	dir := filepath.Dir(path)
+	under := len(filepath.Join(dir, strings.Repeat("x", privateName), boundName))
+	if len(path) <= MaxSocketPath && under <= MaxSocketPath {
+		return nil
+	}
+	return fmt.Errorf(
+		"unix:%s is too long for a socket: a socket's path can be %d bytes here and this one is %d, "+
+			"and its directory can be %d bytes and is %d",
+		path, MaxSocketPath, len(path), MaxSocketPath-(under-len(dir)), len(dir))
 }
 
 // socket is a unix listener that removes its path when it closes, once.

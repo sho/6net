@@ -395,16 +395,33 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 	both(local, peer)
 }
 
-// both copies each way until either side ends, which ends both, as the egress
-// relay's tunnel does.
+// both copies each way until both sides have finished, and then closes both.
+//
+// A side that has sent all it has to send, and says so by closing its sending
+// half, is still owed the reply: `ssh host command < file` and a request sent
+// with `nc -N` both work that way. So when one direction ends cleanly only
+// that direction is ended on the other connection, and the other direction
+// goes on until it ends too. A direction that ends with an error, or on a
+// connection that cannot end one direction alone, ends both at once.
 func both(local, peer net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(local, peer); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(peer, local); done <- struct{}{} }()
-	<-done
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); one(local, peer) }()
+	go func() { defer wg.Done(); one(peer, local) }()
+	wg.Wait()
 	_ = local.Close()
 	_ = peer.Close()
-	<-done
+}
+
+// one copies from src to dst until src has no more, and passes that on to
+// dst.
+func one(dst, src net.Conn) {
+	_, err := io.Copy(dst, src)
+	if half, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && half.CloseWrite() == nil {
+		return
+	}
+	_ = dst.Close()
+	_ = src.Close()
 }
 
 // admit is the second check after the reach rules: the head attributes the

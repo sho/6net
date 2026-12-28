@@ -147,7 +147,16 @@ type Client struct {
 	// Socks5 is where programs on this machine reach the overlay through a
 	// userspace node: a loopback address and port, or `unix:` and an absolute
 	// socket path. Empty is no proxy. Socks5PasswordFile, if set, holds the
-	// password a client must present. Mutually exclusive with Interface.
+	// password a client must present: one line of at least 16 bytes, in a
+	// file only its owner can read. Mutually exclusive with Interface.
+	//
+	// The proxy reaches other devices and never this node's own addresses,
+	// whatever else the node does (a relay on EgressPort included).
+	//
+	// On a loopback port with no password, every user and process on the
+	// machine can act as this device through the proxy. The proxy says so
+	// when it starts, and it says it through Log and nowhere else: with a nil
+	// Log nothing says it, and it is for the embedder to know.
 	Socks5, Socks5PasswordFile string
 	// ForwardShares carries each port a userspace node shares to the same
 	// port on this machine. Mutually exclusive with Interface, Forward and

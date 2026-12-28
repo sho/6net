@@ -126,10 +126,18 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 	check := func(sixnet.Service) error { return nil }
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
 	password := filepath.Join(t.TempDir(), "password")
-	if err := os.WriteFile(password, []byte("open sesame\n"), 0o600); err != nil {
+	if err := os.WriteFile(password, []byte("open sesame, open sesame\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Short enough to be one a person chose, and so to be guessed: nothing
+	// counts the wrong ones.
+	chosen := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(chosen, []byte("open sesame\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
+		{"serve", "--userspace", "--socks5", "127.0.0.1:1080", "--socks5-password-file", chosen},
+		{"serve", "--userspace", "--socks5", "unix:/" + strings.Repeat("a-long-directory/", 8) + "socks"},
 		{"serve", "--socks5", "127.0.0.1:1080"},
 		{"serve", "--interface", "--socks5", "127.0.0.1:1080"},
 		{"serve", "--forward-shares"},
@@ -144,8 +152,10 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		err := command(t.Context(), args, strings.NewReader(""), &out, &out, check, accountDeps{})
-		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
-			t.Errorf("%v: %v, want a usage error", args, err)
+		// Not being enrolled is a usage error too, and is not the one meant:
+		// these are refused before the state directory is looked at.
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage || strings.Contains(err.Error(), "not enrolled") {
+			t.Errorf("%v: %v, want a usage error about the flags", args, err)
 		}
 		if strings.Contains(fmt.Sprint(err), "sesame") {
 			t.Errorf("%v: the refusal carries the password: %v", args, err)

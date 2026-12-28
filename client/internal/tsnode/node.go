@@ -353,6 +353,26 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 	return n.DialBound(ctx, src.Address, dst)
 }
 
+// ErrOwnAddress is DialPeer's refusal of one of this node's own addresses.
+var ErrOwnAddress = errors.New("it is one of this node's own addresses")
+
+// DialPeer is DialInOrg for a destination somebody else chose: a program on
+// this machine, through the SOCKS5 proxy. It refuses this node's own
+// addresses.
+//
+// A connection from a node to itself never leaves the process. The engine
+// hands it straight to the node's own listeners, so the head's rules, which
+// are applied to what arrives from the network, are not asked; and WhoIs
+// attributes it to this node, which every listener's own check then admits.
+// Whatever the node listens on for its peers (a shared port carried to this
+// machine, an egress relay) would answer whoever can reach the proxy.
+func (n *Node) DialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	if n.granted(dst.Addr()) == nil {
+		return nil, fmt.Errorf("tsnode: dial %s: %w", dst, ErrOwnAddress)
+	}
+	return n.DialInOrg(ctx, dst)
+}
+
 // WhoIs attributes a peer by its overlay address and holds the node's own
 // second boundary, applied before it trusts anything a connection says about
 // itself.

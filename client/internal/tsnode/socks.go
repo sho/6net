@@ -21,7 +21,10 @@ import (
 //     server looks nothing up.
 //   - UDP ASSOCIATE is answered, on a TCP listener, with a UDP port beside it,
 //     and every datagram's destination is handed to Dial as "udp". A Dial that
-//     refuses "udp" sends none.
+//     refuses "udp" sends none, but the port is open all the same, to anybody
+//     on the machine. internal/socks lets no such request reach the server.
+//   - It waits for ever on a client that says nothing, and has as many clients
+//     as connect. internal/socks limits both on the listener it hands over.
 //   - With a Password set a client must give Username and Password (RFC 1929).
 //     The comparison is not constant-time.
 //   - A connection ends when either side ends. A client that closes its

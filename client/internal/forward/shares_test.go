@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 )
@@ -30,32 +31,85 @@ type shared struct {
 	dialed []uint16
 	lines  []string
 	down   bool
+	// whose is each question Attribute was asked: the peer, and the address
+	// of the listener it reached.
+	whose []attributed
+	// program, when set, is what answers on this machine in place of the
+	// one that says lines back.
+	program func(port uint16) (net.Conn, error)
 }
+
+type attributed struct {
+	peer     netip.AddrPort
+	listener netip.Addr
+}
+
+// overlaid is a loopback listener whose connections say what a connection on
+// the overlay says: that they reached the address the listener was bound for,
+// from a peer's address. Over loopback both ends are 127.0.0.1, and a check
+// that mixed the two up would pass.
+type overlaid struct {
+	net.Listener
+	at netip.AddrPort
+}
+
+func (l overlaid) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	from := netip.MustParseAddrPort(conn.RemoteAddr().String())
+	return fromPeer{
+		Conn:   conn,
+		local:  net.TCPAddrFromAddrPort(l.at),
+		remote: net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(otherAddress), from.Port())),
+	}, nil
+}
+
+type fromPeer struct {
+	net.Conn
+	local, remote net.Addr
+}
+
+func (c fromPeer) LocalAddr() net.Addr  { return c.local }
+func (c fromPeer) RemoteAddr() net.Addr { return c.remote }
+
+// CloseWrite ends the sending half, as a connection on the overlay can.
+func (c fromPeer) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }
 
 func newShared(t *testing.T) *shared {
 	t.Helper()
 	h := &shared{t: t, bound: map[netip.AddrPort]net.Listener{}}
 	h.shares = &Shares{
 		Listen: func(addr netip.Addr, port uint16) (net.Listener, error) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			loopback, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				return nil, err
 			}
+			ln := overlaid{Listener: loopback, at: netip.AddrPortFrom(addr, port)}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.asked = append(h.asked, netip.AddrPortFrom(addr, port))
 			h.bound[netip.AddrPortFrom(addr, port)] = ln
 			return ln, nil
 		},
-		Attribute: func(context.Context, netip.AddrPort, netip.Addr) (netip.Addr, error) {
-			return netip.MustParseAddr(otherAddress), h.refuse
+		Attribute: func(_ context.Context, peer netip.AddrPort, listener netip.Addr) (netip.Addr, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.whose = append(h.whose, attributed{peer, listener})
+			return peer.Addr(), h.refuse
 		},
 		Dial: func(_ context.Context, port uint16) (net.Conn, error) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			program := h.program
 			h.dialed = append(h.dialed, port)
-			if h.down {
+			down := h.down
+			h.mu.Unlock()
+			if down {
 				return nil, errors.New("connection refused")
+			}
+			if program != nil {
+				return program(port)
 			}
 			near, far := net.Pipe()
 			go func() {
@@ -365,5 +419,141 @@ func TestTheLoopbackDialFindsAProgramOnEitherLoopbackAddress(t *testing.T) {
 	if conn, err := dialLoopback(t.Context(), port); err == nil {
 		conn.Close()
 		t.Fatal("a port nothing listens on answered")
+	}
+}
+
+func (h *shared) attributed() []attributed {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]attributed(nil), h.whose...)
+}
+
+// The head is asked about the peer's address and port, and about the address
+// of the listener the peer reached, which is what says which organization the
+// peer has to be in. Asked about the peer's address twice, it would answer
+// for whichever organization the peer chose.
+func TestTheHeadIsAskedAboutThePeerAndTheListenerItReached(t *testing.T) {
+	h := newShared(t)
+	elsewhere := share("ssh", 22, "approved")
+	elsewhere.Org = "elsewhere"
+	h.apply(document(share("api", 8080, "approved"), elsewhere))
+
+	for _, listener := range []netip.AddrPort{
+		netip.MustParseAddrPort("[" + nodeAddress + "]:8080"),
+		netip.MustParseAddrPort("[fd06:6e7:0:b::5]:22"),
+	} {
+		conn := h.connect(listener.Addr().String(), listener.Port())
+		if _, err := roundTrip(conn, "hello"); err != nil {
+			t.Fatal(err)
+		}
+		asked := h.attributed()
+		from := netip.MustParseAddrPort(conn.LocalAddr().String())
+		want := attributed{
+			peer:     netip.AddrPortFrom(netip.MustParseAddr(otherAddress), from.Port()),
+			listener: listener.Addr(),
+		}
+		if got := asked[len(asked)-1]; got != want {
+			t.Fatalf("the head was asked about %+v, want %+v", got, want)
+		}
+	}
+}
+
+// carriedBy waits until a connection can be carried: the count of open ones
+// falls when the carrier has finished with one, a moment after it is closed.
+func (h *shared) carriedBy(address string, port uint16) net.Conn {
+	h.t.Helper()
+	var err error
+	for range 100 {
+		conn := h.connect(address, port)
+		if _, err = roundTrip(conn, "hello"); err == nil {
+			return conn
+		}
+		conn.Close()
+		time.Sleep(20 * time.Millisecond)
+	}
+	h.t.Fatalf("no connection was carried: %v", err)
+	return nil
+}
+
+func TestOnlySoManyConnectionsAreCarriedAtOnce(t *testing.T) {
+	if MaxShareConnections != 1024 {
+		t.Fatalf("the most at once is %d, want 1024", MaxShareConnections)
+	}
+	h := newShared(t)
+	h.shares.max = 2
+	h.apply(document(share("api", 8080, "approved"), share("ssh", 22, "approved")))
+
+	// The count is over every port, not each.
+	first, second := h.connect(nodeAddress, 8080), h.connect(nodeAddress, 22)
+	for _, conn := range []net.Conn{first, second} {
+		if _, err := roundTrip(conn, "hello"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !closed(h.connect(nodeAddress, 8080)) {
+		t.Fatal("a third connection was held with two as the most")
+	}
+	// Closed as it arrived: the head was not asked and nothing was dialled.
+	if asked, dials := h.attributed(), h.dials(); len(asked) != 2 || len(dials) != 2 {
+		t.Fatalf("the head was asked %d times and this machine dialled %d times, want two of each", len(asked), len(dials))
+	}
+	said := h.said()
+	if last := said[len(said)-1]; !strings.Contains(last, "2 connections are open already, which is the most at once") {
+		t.Fatalf("log = %q", said)
+	}
+	// The two that were open are not disturbed.
+	if got, err := roundTrip(second, "still"); err != nil || got != "22 STILL\n" {
+		t.Fatalf("a connection that was open: %q, %v", got, err)
+	}
+
+	// One that ends makes room for another, and one that was turned away
+	// never counted.
+	first.Close()
+	h.carriedBy(nodeAddress, 8080)
+	if !closed(h.connect(nodeAddress, 22)) {
+		t.Fatal("a third connection was held after one ended and another took its place")
+	}
+}
+
+// A share can end while the port on this machine is still being dialled. The
+// connection that the dial then gives is closed, and carries nothing.
+func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
+	h := newShared(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dialling, finish := make(chan struct{}), make(chan struct{})
+	h.program = func(uint16) (net.Conn, error) {
+		close(dialling)
+		<-finish
+		return net.Dial("tcp", ln.Addr().String())
+	}
+	h.apply(document(share("api", 8080, "approved")))
+
+	peer := h.connect(nodeAddress, 8080)
+	<-dialling
+	// Ending a share waits for what it was carrying, the dial among it.
+	withdrawn := make(chan struct{})
+	go func() { h.apply(document()); close(withdrawn) }()
+	if !closed(peer) {
+		t.Fatal("the peer's connection was left open after the share ended")
+	}
+	close(finish)
+
+	program, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer program.Close()
+	if !closed(program) {
+		t.Fatal("the connection to this machine was left open after the share ended")
+	}
+	select {
+	case <-withdrawn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the share did not finish ending")
 	}
 }

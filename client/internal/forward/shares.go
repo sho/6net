@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
@@ -16,6 +17,12 @@ import (
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
+
+// MaxShareConnections is how many connections a node carries to this machine
+// at once, over every port it shares. One more is closed as it arrives. There
+// is no limit on how long one may be quiet: an ssh session that nobody types
+// in is still a session.
+const MaxShareConnections = 1024
 
 // ShareKinds is every service kind `serve --forward-shares` carries: the ones
 // that are the node's own listener. It is a positive list, as Kinds is. An
@@ -65,6 +72,11 @@ type Shares struct {
 
 	limit   sync.Once
 	limited func(format string, args ...any)
+
+	// open is how many connections are being carried, and max the most there
+	// may be: MaxShareConnections, when zero.
+	open atomic.Int64
+	max  int64
 
 	mu    sync.Mutex
 	bound map[target]*binding
@@ -179,6 +191,17 @@ func (s *Shares) wait(t target, reason string) {
 func (s *Shares) carry(ctx context.Context, b *binding, peer net.Conn) {
 	defer b.untrack(peer)
 	defer peer.Close()
+
+	most := s.max
+	if most == 0 {
+		most = MaxShareConnections
+	}
+	defer s.open.Add(-1)
+	if s.open.Add(1) > most {
+		s.connf("share: closed %s on port %d: %d connections are open already, which is the most at once",
+			peer.RemoteAddr(), b.target.port, most)
+		return
+	}
 
 	if err := s.admit(ctx, peer); err != nil {
 		s.connf("share: closed %s on port %d: %v", peer.RemoteAddr(), b.target.port, err)

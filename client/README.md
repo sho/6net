@@ -88,7 +88,14 @@ for other applications. [Userspace mode](#userspace-mode) says how a program
 in the same container, or one that shares a unix socket with it, uses the
 device all the same. The image does not turn that on: once the node has
 joined, start the container with the arguments yourself, as
-`serve --userspace --socks5 unix:/var/lib/6net/socks --forward-shares`.
+`serve --userspace --socks5 unix:/run/6net-socks/socks --forward-shares`.
+
+Give the socket a directory of its own, as there: a second volume mounted at
+`/run/6net-socks`, owned by uid 65534 and closed to group and others, and
+shared with the container that is to use the proxy. Do not put the socket in
+`/var/lib/6net`. That is the state directory, and it holds the node's keys: a
+container given that volume for the sake of the socket could be the device
+anywhere, not only through the proxy.
 
 ```sh
 docker run -d --name 6net --restart on-failure:5 \
@@ -614,10 +621,12 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
 - `ADDR` is `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/socket`. Any
   other address is refused, and so is a name, `localhost` included. The socket
   is made with mode 0600; put it in a directory only you can write to.
-- The destination is an address in `fd06:6e7::/48`, written as an address.
-  Everything else is refused: the proxy does not reach the internet or this
-  machine, looks up no names (so not `socks5h://` with a name), and carries
-  TCP only.
+- The destination is another device's address in `fd06:6e7::/48`, written as
+  an address, and a port. Everything else is refused: the proxy does not
+  reach the internet or this machine, looks up no names (so not `socks5h://`
+  with a name), and carries TCP only. This device's own addresses are refused
+  too, so the proxy is no way in to what this machine shares. `UDP ASSOCIATE`
+  is answered "command not supported", and no UDP port is opened.
 - Whoever can connect to the proxy is this device, to every peer it may
   reach. On a loopback port that is every user and process on the machine,
   and `serve` says so when it starts. A unix socket narrows it to the user
@@ -625,13 +634,35 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
   owner can read (`chmod 600`), holding one line. A program then signs in as
   user `6net` with that password, for example with
   `proxy-user = "6net:..."` in a private `curl --config` file.
+- Make the password, do not choose it:
+  `(umask 077; openssl rand -hex 32 > PATH)`. One shorter than 16 bytes is
+  refused. Wrong passwords are not counted, slowed down or logged, so its
+  length is all that stands between a program on this machine and the proxy.
+- The proxy has at most 256 clients at once, and closes one more as it
+  connects. A client has 10 seconds from connecting to say where it wants to
+  go. A connection that is carrying something is never closed for being
+  quiet.
+
+Two limits come from the engine's SOCKS5 server, and stay until the engine is
+updated:
+
+- The password is not compared in constant time. A program on this machine
+  that can time its attempts closely may learn it faster than by guessing.
+  Where that matters, use a unix socket, which other users cannot open at all.
+- A connection through the proxy is closed as soon as either side has no more
+  to send. A program that sends everything, ends its sending half and then
+  waits for the answer (`nc -N`, or `ssh host command < file`) can lose the
+  answer. `--forward-shares` does not have this limit.
 
 **In: `--forward-shares`.** Each port this device shares (`6net share PORT`,
 or an `api`, `ssh` or `desk` service its organisation approved) is carried
 from the device's 6net address to the same port on `127.0.0.1`, or on `::1`
 when nothing answers there. Without it a share on a userspace device reaches
 nothing, because no program on the machine can listen on the device's
-address. The share ending closes the port and its open connections.
+address. The share ending closes the port and its open connections. A side
+that has no more to send can say so and still be answered. At most 1024
+connections are carried at once, over every shared port together, and one
+more is closed as it arrives; a quiet one is never closed for being quiet.
 
 ```sh
 6net serve --userspace --forward-shares
