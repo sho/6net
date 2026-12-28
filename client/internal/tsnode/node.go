@@ -56,6 +56,17 @@ type Node struct {
 	status  func(ctx context.Context) (*ipnstate.Status, error)
 	probe   func(context.Context) *netcheck.Report
 	peerMap func(context.Context) (*netmap.NetworkMap, error)
+	// stamp is a value that is another one whenever the engine's rules may
+	// have changed, and costs nothing to ask for: what lets a node whose map
+	// is dear to read (peerMap, in userspace mode, is the whole map copied)
+	// read it when there is something to read and not every second. It is
+	// nil where the map is cheap, and that node reads it every second.
+	stamp func() any
+
+	// standing holds the node's open connections to its rules (standing.go).
+	// It is nil for a node nothing asked that of: New, and Up with
+	// Options.LeaveWithdrawnOpen.
+	standing *standing
 
 	// close shuts the engine down. It is set only where this Node built the
 	// engine (Up, upInterface), and is nil for a Node wrapped around somebody
@@ -132,6 +143,17 @@ func New(srv *tsnet.Server) (*Node, error) {
 				return nil, err
 			}
 			return initial.NetMap, nil
+		},
+		stamp: func() any {
+			// The filter the engine has in place is replaced when the rules
+			// of a map are other than the last one's, and when the engine
+			// stops or starts carrying traffic; it is not replaced for a peer
+			// that came, went or moved.
+			engine, ok := srv.Sys().Engine.GetOK()
+			if !ok {
+				return nil
+			}
+			return engine.GetFilter()
 		},
 		listeners: map[netip.Addr]net.Listener{},
 		probe: func(ctx context.Context) *netcheck.Report {
@@ -238,6 +260,11 @@ func (n *Node) ListenAll(addresses []netip.Addr, port uint16) (map[netip.Addr]ne
 		if err != nil {
 			return opened, fmt.Errorf("tsnode: listen on [%s]:%d: %w", a, port, err)
 		}
+		// Not held to the node's rules (standing.go). The one caller is the
+		// gateway, and this is its own listener: the far end of every node's
+		// channel to the platform, which is not closed for want of a rule
+		// at either end (DialGateway). What a node may ask here is decided
+		// request by request, by what answers it.
 		n.listeners[a] = ln
 		opened[a] = ln
 	}
@@ -265,7 +292,20 @@ func (n *Node) Listen(addr netip.Addr, port uint16) (net.Listener, error) {
 				"multi-address node answers on only one of them", addr,
 		)
 	}
-	return n.listen("tcp", netip.AddrPortFrom(addr, port).String())
+	ln, err := n.listen("tcp", netip.AddrPortFrom(addr, port).String())
+	if err != nil {
+		return nil, err
+	}
+	return n.heldListener(ln), nil
+}
+
+// heldListener is ln with every connection it accepts held to the node's
+// rules, where the node holds its connections to them at all.
+func (n *Node) heldListener(ln net.Listener) net.Listener {
+	if n.standing == nil {
+		return ln
+	}
+	return accepted{Listener: ln, set: n.standing}
 }
 
 // DialBound opens a TCP connection to dst FROM src: through the netstack in
@@ -278,7 +318,26 @@ func (n *Node) Listen(addr netip.Addr, port uint16) (net.Listener, error) {
 // makes netstack skip its local-address check and bind the wildcard, which is
 // primary-source dialling under another name; an address no grant gave this
 // node is a claim to speak into an org from outside it.
+//
+// The connection is held to the node's rules (standing.go), and they are
+// asked as the dial begins as well as when it returns: a dial that begins
+// under a rule and returns after the map that took the rule away was
+// admitted, and is closed like any other.
 func (n *Node) DialBound(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error) {
+	if n.standing == nil {
+		return n.dialBound(ctx, src, dst)
+	}
+	f := flow{src: src.Unmap().WithZone(""), dst: dst.Addr().Unmap().WithZone(""), port: dst.Port()}
+	before := n.standing.asks(f)
+	conn, err := n.dialBound(ctx, src, dst)
+	if err != nil {
+		return conn, err
+	}
+	return n.standing.holdDialled(conn, f, before), nil
+}
+
+// dialBound is DialBound, with the connection not held to the node's rules.
+func (n *Node) dialBound(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error) {
 	if !src.IsValid() {
 		return nil, fmt.Errorf(
 			"tsnode: dial %s: no source address. An empty bind is a WILDCARD bind — "+
@@ -351,6 +410,29 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 	}
 
 	return n.DialBound(ctx, src.Address, dst)
+}
+
+// DialGateway is DialInOrg for the one connection that is the node's own
+// channel to the platform: to the gateway it was enrolled through, where it
+// asks for its configuration and reports. That connection is not held to the
+// node's rules, and is never closed for want of one.
+//
+// It is how the node learns that access was withdrawn and that it came back.
+// A node whose rules are all gone, because its claim lapsed or it has no
+// place yet, has no rule for its gateway either; closing the channel then
+// would leave it to find out by a timeout. Nothing is given away by keeping
+// it: what the node may ask of the gateway is decided at the gateway.
+func (n *Node) DialGateway(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	n.mu.Lock()
+	grants := n.grants
+	n.mu.Unlock()
+
+	src, err := SourceFor(grants, dst.Addr())
+	if err != nil {
+		return nil, err
+	}
+
+	return n.dialBound(ctx, src.Address, dst)
 }
 
 // ErrOwnAddress is DialPeer's refusal of one of this node's own addresses.

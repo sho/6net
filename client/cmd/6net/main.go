@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/sho/6net/client/internal/attach"
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -187,6 +188,16 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	p.StateDir = filepath.Clean(p.StateDir)
 	svc := sixnet.Service{Product: p, Output: stderr}
 	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares}
+	// The daemon's way back to how it was before it closed connections whose
+	// access was withdrawn, without another build. Read before anything is
+	// done, so that a mistyped value starts nothing.
+	if cmd == "serve" || cmd == "daemon" || cmd == "join" {
+		leave, err := enroll.LeaveWithdrawnOpen(os.LookupEnv)
+		if err != nil {
+			return err
+		}
+		c.LeaveWithdrawnOpen = leave
+	}
 	switch cmd {
 	case "version":
 		fmt.Fprintln(out, version.String())
@@ -307,6 +318,9 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		}
 	}
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
+	if c.LeaveWithdrawnOpen {
+		logger.Printf(enroll.WithdrawnLeftOpen, enroll.VarLeaveWithdrawnOpen)
+	}
 	debug := os.Getenv(p.NetDebugEnv) == "1"
 	c.Log = func(format string, args ...any) {
 		if debug || !strings.HasPrefix(format, "overlay: ") {
