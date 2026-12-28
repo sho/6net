@@ -27,14 +27,21 @@ defmodule SixnetWeb.NodeRevokeController do
   - one read of the node by its primary key, on a pooled connection, and
     none at all for an id that is not a UUID;
   - one SHA-256 of what was sent and one constant-time comparison, against
-    the node's hash or a dummy when there is no such node;
+    the node's hash, or a dummy when there is no such node or the node was
+    never issued a credential. What is hashed is at most 512 bytes: a
+    credential longer than that is not one, and fails unread and unhashed;
   - for a failure, one call to the limiter's process.
 
-  No lock is taken, nothing is written, and nothing is logged: a failure has
-  no line of its own, and the endpoint does not log this route's requests
-  (`SixnetWeb.Endpoint.log_level/1`), so there is no line here for a caller
-  to fill a disk with. Anything heavier belongs after the credential is known
-  good, where the revocation's locks and writes already are.
+  No lock is taken and nothing is written. Anything heavier belongs after
+  the credential is known good, where the revocation's locks and writes
+  already are. And a credential that is good costs that only once: a node
+  that is revoked already is answered `revoked` from the one read, with no
+  transaction, however often it asks.
+
+  A failure has no log line of its own, and the endpoint does not log this
+  route's requests, however the path is spelled
+  (`SixnetWeb.Endpoint.log_level/1`). That is about this route alone: a
+  request for a path that is no route is logged, as everywhere.
 
   A failure is the same whether there is such a node or not: the same status
   and body, and the same read, hash, comparison and count.

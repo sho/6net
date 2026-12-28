@@ -53,12 +53,32 @@ defmodule SixnetWeb.Endpoint do
   1ms"): `:info`, and not at all for a node's own withdrawal.
 
   That route looks at every request before anything has said who sent it, and
-  nothing counts a sender out first (`SixnetWeb.NodeRevokeController`). Two
-  lines for each would be a way for anybody to fill a disk. A withdrawal that
-  is made is in the node's ledger; one that is refused changes nothing. A
-  route's own `log: false` is about another line, the router's.
+  nothing counts a sender out first (`SixnetWeb.NodeRevokeController`). A
+  withdrawal that is made is in the node's ledger; one that is refused
+  changes nothing. So its requests are not worth two lines each, and it has
+  none. A route's own `log: false` is about another line, the router's.
+
+  The route is known as the router knows it, by its segments with their
+  percent-encoding undone, and not by how the path was spelled:
+  `/overlay/self/revoke/`, `//overlay/self/revoke` and
+  `/overlay/self/%72evoke` all reach it.
+
+  This does not make the service one that cannot be made to log. A request
+  for any path that is no route still writes its two lines, as it does on
+  every service of this kind, and what bounds those is in front of the
+  service and not here.
   """
   @spec log_level(Plug.Conn.t()) :: Logger.level() | false
-  def log_level(%Plug.Conn{request_path: "/overlay/self/revoke"}), do: false
-  def log_level(%Plug.Conn{}), do: :info
+  def log_level(%Plug.Conn{path_info: path_info}) do
+    if self_revoke?(path_info), do: false, else: :info
+  end
+
+  defp self_revoke?([_overlay, _self, _revoke] = path_info) do
+    Enum.map(path_info, &URI.decode/1) == ["overlay", "self", "revoke"]
+  rescue
+    # A segment that is no percent-encoding of anything is no route's.
+    ArgumentError -> false
+  end
+
+  defp self_revoke?(_path_info), do: false
 end

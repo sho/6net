@@ -799,11 +799,20 @@ own credential (`POST /overlay/self/revoke`, which `6net leave` calls). The
 credential is checked first, and one that is right is always answered
 `revoked`. Only a request whose credential fails is counted, thirty a minute
 for the address it came from, and then answered `429` in place of `401`. So
-nobody without a node's credential can keep that node from leaving, however
-many addresses share one count behind a proxy or behind the accounts
-service, which passes these on for the devices that signed in there. The
-count does not bound work: every request costs one read of the node by its
-key and one comparison, and the route's requests are not logged.
+nobody without a node's credential can use this count to keep that node from
+leaving, however many addresses share it behind a proxy or behind the
+accounts service, which passes these on for the devices that signed in
+there. That is this service's count and no other: the accounts service
+keeps one of its own, of every request it is sent, and a stranger who shares
+a device's address can use that one up (`accounts/README.md`, "A device
+that leaves").
+
+The count does not bound work. Every request costs one read of the node by
+its key and one hash and comparison of at most 512 bytes, the same for a
+node that is not there or was never issued a credential, and a node that is
+revoked already is answered from that read alone, however often it asks.
+The route's requests are not logged, however its path is spelled. A request
+for a path that is no route is logged, as on any service.
 
 A device given a config that names another origin stays joined. It refuses
 that config and every one after it, logging `origin mismatch` each time, so

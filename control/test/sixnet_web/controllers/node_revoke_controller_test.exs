@@ -28,7 +28,13 @@ defmodule SixnetWeb.NodeRevokeControllerTest do
     %{node: node, credential: credential, from: address()}
   end
 
-  defp address, do: {198, 51, 100, rem(System.unique_integer([:positive]), 250) + 1}
+  # An address no other request in this run has come from. The limiter is one
+  # process for the whole run and time stands still in it, so a count that
+  # one test emptied stays empty for any that came from the same address.
+  defp address do
+    n = System.unique_integer([:positive, :monotonic])
+    {10, rem(div(n, 62_500), 250), rem(div(n, 250), 250), rem(n, 250) + 1}
+  end
 
   defp leave(from, body) do
     %{build_conn() | remote_ip: from}
@@ -109,55 +115,180 @@ defmodule SixnetWeb.NodeRevokeControllerTest do
     # of the node by its key and one comparison, and nothing heavier. The
     # limiter no longer stands in front of this, so this is all there is to
     # bound it.
-    test "the same work: one read by the key, one comparison, no lock and no write", ctx do
-      for body <- [wrong(ctx.node), %{node_id: UUIDv7.generate(), credential: ctx.credential}] do
-        {queries, verifications} = work(fn -> assert answer(address(), body) == @unauthorized end)
+    test "the same work: one read by the key, one hash, no lock and no write", ctx do
+      # A node that was enrolled and never issued a credential.
+      {bare, _grant} = user_node_fixture(overlay_scope_fixture())
+      assert bare.node_credential_hash == nil
+
+      bodies = [
+        wrong(ctx.node),
+        %{node_id: UUIDv7.generate(), credential: ctx.credential},
+        %{node_id: bare.id, credential: ctx.credential}
+      ]
+
+      for body <- bodies do
+        {queries, hashes} = work(fn -> assert answer(address(), body) == @unauthorized end)
 
         assert [query] = queries, inspect(body)
         assert query =~ ~r/^SELECT .* FROM "nodes" AS \w+ WHERE \(\w+\."id" = \$1\)$/s
         refute query =~ ~r/FOR UPDATE|FOR SHARE|pg_advisory/i
-        assert verifications == 1, inspect({verifications, body})
+        assert hashes == 1, inspect({hashes, body})
       end
 
-      # An id that is not one is not looked for, and is compared all the same.
-      {queries, verifications} =
+      # An id that is not one is not looked for, and is hashed all the same.
+      {queries, hashes} =
         work(fn ->
           assert answer(address(), %{node_id: "not-a-uuid", credential: "x"}) == @unauthorized
         end)
 
-      assert {queries, verifications} == {[], 1}
+      assert {queries, hashes} == {[], 1}
 
       # Counted out, it is the same work again: the count bounds none of it.
       from = address()
       empty(from, ctx.node)
 
-      {queries, verifications} =
+      {queries, hashes} =
         work(fn -> assert answer(from, wrong(ctx.node)) == @counted_out end)
 
-      assert {length(queries), verifications} == {1, 1}
+      assert {length(queries), hashes} == {1, 1}
+    end
+
+    # What is hashed is what the sender chose to send, so there is a longest.
+    test "a credential longer than any is a failure, counted, and is not read or hashed", ctx do
+      longest = String.duplicate("c", 512)
+      too_long = longest <> "c"
+
+      for id <- [ctx.node.id, UUIDv7.generate(), "not-a-uuid"] do
+        body = %{node_id: id, credential: too_long}
+        from = address()
+
+        assert work(fn -> assert answer(from, body) == @unauthorized end) == {[], 0}
+        for _ <- 1..2, do: assert(answer(from, body) == @unauthorized)
+        assert answer(from, body) == @counted_out
+      end
+
+      # The longest that is one is looked at as any other.
+      {queries, hashes} =
+        work(fn ->
+          assert answer(address(), %{node_id: ctx.node.id, credential: longest}) == @unauthorized
+        end)
+
+      assert {length(queries), hashes} == {1, 1}
+      assert %Node{status: :active} = Repo.reload!(ctx.node)
     end
   end
 
-  test "a failure writes no line for a caller to fill a disk with", ctx do
-    level = Logger.level()
-    Logger.configure(level: :info)
-    on_exit(fn -> Logger.configure(level: level) end)
+  # A revoked node keeps its hash, so its credential is good for as long as
+  # the row is, and nothing counts a good credential. Asked again, it must
+  # not cost the transaction and the locks a revocation takes.
+  test "a node that is revoked already is answered from the one read, however often", ctx do
+    good = %{node_id: ctx.node.id, credential: ctx.credential}
 
-    log =
-      capture_log(fn ->
-        from = address()
-        for _ <- 1..8, do: leave(from, wrong(ctx.node))
-        leave(from, %{node_id: UUIDv7.generate(), credential: "x"})
-        leave(from, %{node_id: "not-a-uuid", credential: "x"})
-      end)
+    # The withdrawal itself: more than a read.
+    {queries, _hashes} = work(fn -> assert answer(ctx.from, good) == @revoked end)
+    assert length(queries) > 1
+    assert Enum.any?(queries, &(&1 =~ "pg_advisory_xact_lock"))
+    assert %Node{status: :revoked} = Repo.reload!(ctx.node)
 
-    assert log == ""
+    for _ <- 1..5 do
+      {queries, hashes} = work(fn -> assert answer(ctx.from, good) == @revoked end)
 
-    # It is this route that is quiet, and not the service.
-    assert capture_log(fn -> get(build_conn(), "/healthz") end) =~ "GET /healthz"
+      assert [query] = queries
+      assert query =~ ~r/^SELECT .* FROM "nodes" AS \w+ WHERE \(\w+\."id" = \$1\)$/s
+      assert hashes == 1
+    end
+
+    # A wrong credential for it is a failure as for any node.
+    assert answer(ctx.from, wrong(ctx.node)) == @unauthorized
   end
 
-  # The statements a request made, and how often it compared a credential.
+  describe "the route's requests are not logged," do
+    setup do
+      level = Logger.level()
+      Logger.configure(level: :info)
+      on_exit(fn -> Logger.configure(level: level) end)
+    end
+
+    test "made or refused", ctx do
+      log =
+        capture_log(fn ->
+          from = address()
+          for _ <- 1..8, do: leave(from, wrong(ctx.node))
+          leave(from, %{node_id: UUIDv7.generate(), credential: "x"})
+          leave(from, %{node_id: "not-a-uuid", credential: "x"})
+          leave(from, %{node_id: ctx.node.id, credential: ctx.credential})
+        end)
+
+      assert log == ""
+    end
+
+    # The router knows the route by its segments, decoded. Known by the
+    # spelling of its path, each of these would reach it and be logged.
+    test "however the path is spelled", ctx do
+      for path <- [
+            "/overlay/self/revoke",
+            "/overlay/self/revoke/",
+            "//overlay/self/revoke",
+            "/overlay/self//revoke",
+            "/overlay/self/%72evoke",
+            "/%6Fverlay/%73elf/%72%65voke//"
+          ] do
+        {conn, log} = with_log(fn -> spelled(path, address(), wrong(ctx.node)) end)
+
+        # It is the route that answered.
+        assert {conn.status, Jason.decode!(conn.resp_body)} == @unauthorized, path
+        assert log == "", path
+      end
+    end
+
+    # It is this route that is quiet, and not the service: any other request
+    # has its two lines, one that is no route's among them.
+    test "and every other request is", ctx do
+      assert capture_log(fn -> get(build_conn(), "/healthz") end) =~ "GET /healthz"
+
+      for path <- [
+            "/overlay/self/revoke/more",
+            "/overlay/self",
+            "/overlay/self/revok",
+            "/overlay/self/%zzrevoke",
+            "/x/overlay/self/revoke"
+          ] do
+        {conn, log} = with_log(fn -> spelled(path, address(), wrong(ctx.node)) end)
+
+        assert conn.status in [400, 404], path
+        assert log =~ "POST #{path}", path
+        assert log =~ "Sent #{conn.status}", path
+      end
+    end
+  end
+
+  # A request as the web server hands one over: the path as it was sent, and
+  # its segments as the server splits them, with the empty ones dropped.
+  defp spelled(path, from, body) do
+    conn =
+      :post
+      |> Plug.Test.conn("/", Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+
+    conn = %{
+      conn
+      | remote_ip: from,
+        request_path: path,
+        path_info: for(segment <- :binary.split(path, "/", [:global]), segment != "", do: segment)
+    }
+
+    try do
+      SixnetWeb.Endpoint.call(conn, SixnetWeb.Endpoint.init([]))
+    rescue
+      error in [Plug.Conn.WrapperError] ->
+        # What the server makes of an error raised on the way: its status.
+        %{error.conn | status: Plug.Exception.status(error.reason)}
+    end
+  end
+
+  # The statements a request made, and how often it hashed a credential. The
+  # hash is what a comparison costs, and is counted where it is made: a
+  # comparison that returned without one would be told apart by its time.
   defp work(request) do
     test = self()
     handler = {__MODULE__, make_ref()}
@@ -171,7 +302,7 @@ defmodule SixnetWeb.NodeRevokeControllerTest do
 
     # A process is not sent the trace of its own calls, so another counts them.
     tracer = spawn_link(fn -> count_calls(test, 0) end)
-    target = {Sixnet.Overlay.Credentials, :verify, 2}
+    target = {Sixnet.Overlay.Credentials, :hash, 1}
     Code.ensure_loaded!(Sixnet.Overlay.Credentials)
     assert :erlang.trace_pattern(target, true, [:local]) == 1
     :erlang.trace(self(), true, [:call, {:tracer, tracer}])
