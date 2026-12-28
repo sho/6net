@@ -295,3 +295,46 @@ func TestClientRunEndsWhenTheHeadNoLongerHoldsTheNode(t *testing.T) {
 		t.Fatal("the identity was changed")
 	}
 }
+
+// A node that carries its shared ports to this machine does nothing else with
+// them: it forwards no service to a socket and offers no relay. Each refusal
+// is a usage error made before anything is joined, and is an embedder's as
+// much as the command's, which has neither option.
+func TestClientRunRefusesForwardSharesWithAForwardOrARelay(t *testing.T) {
+	deps := serve.Deps{
+		Join: func(context.Context, enroll.Env) (serve.Session, error) {
+			t.Error("the node was joined")
+			return serve.Session{}, errors.New("joined")
+		},
+	}
+	runner := ForwardSpec{Kind: "vmrunner", Socket: "/run/runner.sock"}
+	for name, c := range map[string]Client{
+		"with a forward":      {ForwardShares: true, Forward: runner},
+		"with a relay port":   {ForwardShares: true, EgressPort: DefaultEgressPort},
+		"with both":           {ForwardShares: true, Forward: runner, EgressPort: DefaultEgressPort},
+		"and a proxy besides": {ForwardShares: true, Socks5: "127.0.0.1:1080", EgressPort: DefaultEgressPort},
+	} {
+		c.Dir, c.Hostname = t.TempDir(), "srv-1"
+		err := c.run(t.Context(), deps)
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage ||
+			!strings.Contains(err.Error(), "--forward-shares cannot be used on a node that forwards a service or offers an egress relay") {
+			t.Errorf("%s: %v, want the usage error that names --forward-shares", name, err)
+		}
+	}
+
+	// Each on its own is not refused here, and neither is the proxy on a node
+	// that offers a relay: what the proxy may not reach is the node's own
+	// address, and that is the node's refusal (tsnode.Node.DialPeer).
+	for name, c := range map[string]Client{
+		"shares alone":        {ForwardShares: true},
+		"a forward alone":     {Forward: runner},
+		"a relay alone":       {EgressPort: DefaultEgressPort},
+		"a proxy and a relay": {Socks5: "127.0.0.1:1080", EgressPort: DefaultEgressPort},
+	} {
+		c.Dir, c.Hostname = t.TempDir(), "srv-1"
+		err := c.run(t.Context(), deps)
+		if err == nil || !strings.Contains(err.Error(), "not enrolled") {
+			t.Errorf("%s: %v, want it to get as far as the state directory, which holds no enrolment", name, err)
+		}
+	}
+}

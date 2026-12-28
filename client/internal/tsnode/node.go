@@ -353,6 +353,55 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 	return n.DialBound(ctx, src.Address, dst)
 }
 
+// ErrOwnAddress is DialPeer's refusal of one of this node's own addresses.
+var ErrOwnAddress = errors.New("it is one of this node's own addresses")
+
+// DialPeer is DialInOrg for a destination somebody else chose: a program on
+// this machine, through the SOCKS5 proxy. It refuses this node's own
+// addresses (Holds), and dials nothing when it cannot tell.
+//
+// A connection from a node to itself never leaves the process. The engine
+// hands it straight to the node's own listeners, so the head's rules, which
+// are applied to what arrives from the network, are not asked; and WhoIs
+// attributes it to this node, which every listener's own check then admits.
+// Whatever the node listens on for its peers (a shared port carried to this
+// machine, an egress relay) would answer whoever can reach the proxy.
+func (n *Node) DialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	own, err := n.Holds(ctx, dst.Addr())
+	if err != nil {
+		return nil, fmt.Errorf("tsnode: dial %s: whether it is one of this node's own addresses is not known: %w", dst, err)
+	}
+	if own {
+		return nil, fmt.Errorf("tsnode: dial %s: %w", dst, ErrOwnAddress)
+	}
+	return n.DialInOrg(ctx, dst)
+}
+
+// Holds reports that addr is one of this node's own addresses: one the last
+// config document grants it, or one the engine says it holds.
+//
+// The two are asked because they are two records of one thing and are not
+// written together. The grants are what this client was told. The engine's are
+// what it delivers to itself, whatever this client was told: an address the
+// head has given the node and no document has named yet is the node's own all
+// the same. An engine that cannot say is an error, and not a no.
+func (n *Node) Holds(ctx context.Context, addr netip.Addr) (bool, error) {
+	addr = addr.WithZone("").Unmap()
+	if n.granted(addr) == nil {
+		return true, nil
+	}
+	status, err := n.selfStatus(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, held := range status.Self.TailscaleIPs {
+		if held.WithZone("").Unmap() == addr {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // WhoIs attributes a peer by its overlay address and holds the node's own
 // second boundary, applied before it trusts anything a connection says about
 // itself.
