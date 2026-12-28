@@ -776,6 +776,276 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     end
   end
 
+  # ── A kind with no row that carries its own answers ───────────────────────
+
+  describe "a service whose kind has no row and which carries its own answers" do
+    # Each pair of answers a service may carry, beside the one of the nine
+    # that has the same pair. It must answer every question as that one was
+    # recorded answering, but where the table below says otherwise: answers
+    # that belong to the nine's own rows and are never carried.
+    @never_another_kind [withdrawn_then_a_desk_door_on_its_port: "409 port_taken"]
+
+    for {reach, carry, twin, owner, apart} <- [
+          {"open", "none", "api, on a person's device", :person, @never_another_kind},
+          {"owner", "none", "ssh", :person, @never_another_kind},
+          {"gateway", "socket", "vmrunner", :machine, []},
+          # The gateway's alone and not carried: as the runner's door, unmarked.
+          {"gateway", "none", "vmrunner", :machine, [forwardable: false]},
+          # A socket is the gateway's alone: beside any other reach it is not
+          # carried, and the service is otherwise what its reach says.
+          {"open", "socket", "api, on a person's device", :person, @never_another_kind},
+          {"owner", "socket", "ssh", :person, @never_another_kind},
+          # A word for `carry` this release does not know is not `socket`.
+          {"gateway", "pipe", "vmrunner", :machine, [forwardable: false]}
+        ] do
+      test "reach #{reach}, carry #{carry}: as #{twin}", ctx do
+        {reach, carry, twin} = {unquote(reach), unquote(carry), unquote(twin)}
+        %{id: id, node: node} = of_its_own(ctx, "printer", reach, carry, unquote(owner))
+
+        assert %NodeService{kind: "printer", reach: ^reach, carry: ^carry, status: :approved} =
+                 Repo.get!(NodeService, id)
+
+        answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
+        told(:service, "printer #{reach} #{carry}", answers)
+        assert answers == Map.merge(@service[twin], Map.new(unquote(apart)))
+      end
+    end
+
+    # A word this release does not know for `reach`, or none at all, is the
+    # closed answer: what a service with no row answered before any could
+    # carry one.
+    for {reach, carry} <- [{"team", "none"}, {nil, "socket"}, {nil, nil}] do
+      test "reach #{inspect(reach)}, carry #{inspect(carry)}: closed", ctx do
+        {reach, carry} = {unquote(reach), unquote(carry)}
+        %{id: id, node: node} = of_its_own(ctx, "printer", reach, carry, :machine)
+        assert %NodeService{reach: ^reach, carry: ^carry} = Repo.get!(NodeService, id)
+
+        answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
+
+        closed = %{
+          paths: [],
+          from_the_gateway: "refused, no_grant",
+          from_a_peer: "refused, no_grant",
+          forwardable: false,
+          in_the_gateways_directory: false,
+          lease_request: 409,
+          a_path_for_a_peer: "409 gateway_only",
+          an_operators_path: "409 gateway_only",
+          by_the_writers_own_door: :gateway_only,
+          a_path_written_past_every_door: "refused, grant_expired",
+          from_a_stranger_under_an_open_policy: "refused, port_not_declared",
+          withdrawn_then_a_desk_door_on_its_port: "409 port_taken"
+        }
+
+        assert Map.take(answers, Map.keys(closed)) == closed
+      end
+    end
+
+    # The answers are the table's for a kind in the table, whatever an event
+    # says. One of each reach, declared again by an event that carries the
+    # widest answers there are.
+    for {kind, kept} <- [
+          {"ssh", [from_the_gateway: "refused, no_grant", in_the_gateways_directory: false]},
+          {"vmrunner", [a_path_for_a_peer: "409 gateway_only"]},
+          {"api", [forwardable: false]}
+        ] do
+      test "an event cannot give #{kind} answers of its own", ctx do
+        kind = unquote(kind)
+        %{id: id, node: node} = approved(ctx, kind)
+
+        declared =
+          ctx
+          |> Map.put(:node, node)
+          |> declaration(kind, Repo.get!(NodeService, id).port)
+          |> Map.merge(%{"reach" => "open", "carry" => "socket"})
+
+        events = [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}]
+
+        assert a_later_release_writes(ctx, id, events) ==
+                 {String.to_existing_atom(kind), :approved}
+
+        assert %NodeService{reach: nil, carry: nil} = Repo.get!(NodeService, id)
+
+        answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
+        assert answers == @service[kind]
+        assert Map.take(answers, Keyword.keys(unquote(kept))) == Map.new(unquote(kept))
+      end
+    end
+
+    # The columns themselves, for a kind in the table: no fold fills them, so
+    # they are written here past it, with the answers each kind does not have.
+    # `ssh` is the owner's and the gateway is kept out; `db` is a server's
+    # kind, put on a person's device past the door, which the gateway reaches
+    # and the owner's other devices do not.
+    test "a service of a kind in the table is answered by the table, whatever its row holds",
+         ctx do
+      person = member!(ctx.credential, ctx.network)
+      sibling = node!(ctx.network, %{user_id: person})
+      node = node!(ctx.network, %{user_id: person})
+      ctx = Map.put(ctx, :node, node)
+
+      ssh = service!(ctx.credential, ctx.network, node, 22, "ssh")
+      db = UUIDv7.generate()
+      declared = Map.put(declaration(ctx, "db", 5432), "destination", "10.9.9.9:5432")
+
+      assert a_later_release_writes(ctx, db, [%{kind: "declared", payload: declared}]) ==
+               {:db, :declared}
+
+      call!(ctx.credential, :put, "#{ctx.base}/services/#{db}/approval", 200)
+
+      held = fn ->
+        %{
+          ssh: paths(ctx, ssh, node),
+          db: paths(ctx, db, node),
+          the_gateway: {check(ctx, ctx.gateway, node, ssh), check(ctx, ctx.gateway, node, db)},
+          the_other_device: {check(ctx, sibling, node, ssh), check(ctx, sibling, node, db)},
+          forwardable: {forwardable?(node, ssh), forwardable?(node, db)}
+        }
+      end
+
+      as_the_table_says = %{
+        ssh: [same_owner: :the_owners_other_device],
+        db: [platform_default: :the_gateway],
+        the_gateway: {"refused, port_not_declared", "allowed, platform_default"},
+        the_other_device: {"allowed, same_owner", "refused, port_not_declared"},
+        forwardable: {false, false}
+      }
+
+      assert held.() == as_the_table_says
+
+      for {id, reach} <- [{ssh, "open"}, {db, "owner"}] do
+        Repo.query!("UPDATE node_services SET reach = $1, carry = 'socket' WHERE id = $2", [
+          reach,
+          Ecto.UUID.dump!(id)
+        ])
+      end
+
+      # Both derivations run again: an approval on the node draws the
+      # gateway's paths to it, and a device the owner adds is given the
+      # owner's.
+      service!(ctx.credential, ctx.network, node, 8080, "api")
+      later = node!(ctx.network, %{user_id: person})
+
+      assert held.() == %{
+               as_the_table_says
+               | ssh: [same_owner: :the_owners_other_device, same_owner: :the_owners_other_device]
+             }
+
+      assert {check(ctx, later, node, ssh), check(ctx, later, node, db)} ==
+               {"allowed, same_owner", "refused, port_not_declared"}
+    end
+
+    test "the row is what its stream folds to, and a later declaration replaces the answers",
+         ctx do
+      %{id: id} = of_its_own(ctx, "printer", "gateway", "socket", :machine)
+      spec = NodeServiceEvent.ledger_spec()
+
+      parity = fn ->
+        folded = Ledger.replay(spec, id, organization_id: ctx.network)
+        {:ok, %NodeService{} = row} = Services.project(Repo, id, ctx.network)
+
+        assert Map.take(row, [:kind, :reach, :carry, :status]) ==
+                 Map.take(folded, [:kind, :reach, :carry, :status])
+
+        Map.take(folded, [:kind, :reach, :carry])
+      end
+
+      assert parity.() == %{kind: "printer", reach: "gateway", carry: "socket"}
+
+      again = fn word, answers ->
+        payload =
+          Map.merge(declaration(Map.put(ctx, :node, node_of_service(id)), word, 9300), answers)
+
+        a_later_release_writes(ctx, id, [%{kind: "declared", payload: payload}])
+        parity.()
+      end
+
+      # Each declaration says the answers again: none carried is none kept.
+      assert again.("printer", %{}) == %{kind: "printer", reach: nil, carry: nil}
+
+      assert again.("scanner", %{"reach" => "owner", "carry" => "none"}) ==
+               %{kind: "scanner", reach: "owner", carry: "none"}
+
+      # Not a word: dropped. A kind in the table: none, whatever is carried.
+      assert again.("scanner", %{"reach" => 7, "carry" => ["socket"]}) ==
+               %{kind: "scanner", reach: nil, carry: nil}
+
+      assert again.("api", %{"reach" => "gateway", "carry" => "socket"}) ==
+               %{kind: :api, reach: nil, carry: nil}
+    end
+
+    # The other way a person's devices come to reach each other: the service
+    # stands first, and the second device joins afterwards.
+    test "a device its owner adds later is given a path where the owner's devices are let in",
+         ctx do
+      for {reach, let_in?} <- [
+            {"open", true},
+            {"owner", true},
+            {"gateway", false},
+            {"team", false}
+          ] do
+        person = member!(ctx.credential, ctx.network)
+        node = node!(ctx.network, %{user_id: person})
+        id = UUIDv7.generate()
+
+        declared =
+          ctx
+          |> Map.put(:node, node)
+          |> declaration("printer", 9100)
+          |> Map.merge(%{"reach" => reach, "carry" => "none"})
+
+        a_later_release_writes(ctx, id, [%{kind: "declared", payload: declared}])
+        call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+        refute {:same_owner, :the_owners_other_device} in paths(ctx, id, node)
+
+        later = node!(ctx.network, %{user_id: person})
+
+        assert {:same_owner, :the_owners_other_device} in paths(ctx, id, node) == let_in?,
+               "reach #{reach}"
+
+        assert match?("allowed, " <> _basis, check(ctx, later, node, id)) == let_in?
+      end
+    end
+
+    test "a policy does not open the gateway's alone before it is approved, nor after", ctx do
+      node = machine_node!(ctx.credential, ctx.network)
+      ctx = Map.merge(ctx, %{node: node, stranger: machine_node!(ctx.credential, ctx.network)})
+      id = UUIDv7.generate()
+
+      declared =
+        Map.merge(declaration(ctx, "printer", 9300), %{"reach" => "gateway", "carry" => "socket"})
+
+      assert a_later_release_writes(ctx, id, [%{kind: "declared", payload: declared}]) ==
+               {"printer", :declared}
+
+      open_every_port(ctx)
+      assert shut_to_everybody(ctx, 9300)
+
+      call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+
+      # Approved, the gateway has its path, and nobody else has anything.
+      assert asked_for(ctx, 9300) == {"refused, port_not_declared", "allowed, platform_default"}
+      assert opened(ctx, ctx.node) == [[0, 9299], [9301, 65_535]]
+    end
+
+    test "a policy opens one that is for others, as it opens any port", ctx do
+      node = machine_node!(ctx.credential, ctx.network)
+      ctx = Map.merge(ctx, %{node: node, stranger: machine_node!(ctx.credential, ctx.network)})
+      id = UUIDv7.generate()
+
+      declared =
+        Map.merge(declaration(ctx, "printer", 9300), %{"reach" => "owner", "carry" => "none"})
+
+      a_later_release_writes(ctx, id, [%{kind: "declared", payload: declared}])
+      open_every_port(ctx)
+      assert {"allowed, acl_policy", _gateway} = asked_for(ctx, 9300)
+
+      call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+      assert {"allowed, acl_policy", _gateway} = asked_for(ctx, 9300)
+      assert opened(ctx, ctx.node) == [[0, 65_535]]
+    end
+  end
+
   describe "a policy that opens every port, and a service that is on one of them" do
     setup ctx do
       node = machine_node!(ctx.credential, ctx.network)
@@ -1121,6 +1391,38 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     :ok
   end
 
+  # A service of a kind with no row, carrying these answers, on a node of
+  # this owner (a person's has a second device of theirs beside it). Declared
+  # as a release that lets a tenant define kinds would declare it, since
+  # nothing here writes one, and then approved through the API as any service
+  # is, so its paths are the ones an approval derives.
+  defp of_its_own(ctx, word, reach, carry, owner) do
+    node =
+      case owner do
+        :machine ->
+          machine_node!(ctx.credential, ctx.network)
+
+        :person ->
+          person = member!(ctx.credential, ctx.network)
+          _sibling = node!(ctx.network, %{user_id: person})
+          node!(ctx.network, %{user_id: person})
+      end
+
+    id = UUIDv7.generate()
+
+    declared =
+      ctx
+      |> Map.put(:node, node)
+      |> declaration(word, 9100)
+      |> Map.merge(%{"reach" => reach, "carry" => carry})
+
+    {^word, :declared} = a_later_release_writes(ctx, id, [%{kind: "declared", payload: declared}])
+    call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+    %{id: id, node: node}
+  end
+
+  defp node_of_service(id), do: Repo.get!(NodeService, id).node_id
+
   defp declaration(ctx, word, port) do
     %{
       "node_id" => ctx.node,
@@ -1353,12 +1655,15 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     # service declared once more as the kind it is, naming a destination, as
     # a writer that asked no door would leave it. A node's heartbeat is such a
     # writer: it may name one for any kind it may claim.
-    %NodeService{kind: kind, port: port} = Repo.get!(NodeService, id)
+    %NodeService{kind: kind, port: port} = held = Repo.get!(NodeService, id)
 
     declared = %{
       "node_id" => node,
       "organization_id" => ctx.network,
       "kind" => to_string(kind),
+      # The answers it carries, said again as every declaration says them.
+      "reach" => held.reach,
+      "carry" => held.carry,
       "port" => port,
       "destination" => "10.9.9.9:99",
       "desk_machine_id" => nil

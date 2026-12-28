@@ -109,6 +109,12 @@ defmodule Sixnet.Overlay.NodeService do
     # One of `kinds/0` as an atom, or the word itself when a later release
     # wrote a kind this one has no row for (`Sixnet.Overlay.Kinds`).
     field :kind, Kinds.Type
+    # Who reaches it and what its node may do with it, for a kind that is not
+    # one of `kinds/0`: the words its `declared` event carried. Null for one of
+    # `kinds/0`, which the table answers for. Read through
+    # `Sixnet.Overlay.Kinds.reach/1` and `forwardable?/1`, never directly.
+    field :reach, :string
+    field :carry, :string
     field :port, :integer
     field :destination, :string
     field :status, Ecto.Enum, values: @statuses, default: :declared
@@ -131,6 +137,8 @@ defmodule Sixnet.Overlay.NodeService do
       :node_id,
       :organization_id,
       :kind,
+      :reach,
+      :carry,
       :port,
       :destination,
       :status,
