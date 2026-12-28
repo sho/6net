@@ -32,6 +32,7 @@ defmodule Sixnet.Overlay.Refusals do
 
   alias Sixnet.Subjects.Subject
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
@@ -322,18 +323,20 @@ defmodule Sixnet.Overlay.Refusals do
   end
 
   # Every port in an organization that no Allow opens, by node and port: a
-  # withdrawn Desk door's, and one that holds a live service nobody reaches
+  # withdrawn Desk door's (`Sixnet.Overlay.FirstClient.where_door/0`), and
+  # one that holds a live service nobody reaches
   # (`Sixnet.Overlay.Kinds.where_closed/0`): of a kind with no row, carrying
   # no `reach` somebody is in.
   defp never_allowed(org_id) do
     closed = Kinds.where_closed()
+    door = FirstClient.where_door()
 
     from(service in NodeService,
       where: service.organization_id == ^org_id,
       where:
         ^dynamic(
           [service],
-          (service.kind == :desk and service.status == :removed) or
+          (service.status == :removed and ^door) or
             (service.status != :removed and ^closed)
         ),
       select: {service.node_id, service.port}
@@ -490,14 +493,15 @@ defmodule Sixnet.Overlay.Refusals do
 
   @doc "Whether a withdrawn service is a Desk door, which no Allow brings back."
   @spec desk_door?(NodeService.t() | nil) :: boolean()
-  def desk_door?(%NodeService{kind: :desk}), do: true
-  def desk_door?(_withdrawn), do: false
+  def desk_door?(withdrawn), do: FirstClient.door?(withdrawn)
 
   defp kinds_for(destination, nil), do: allowable_kinds(destination)
-  defp kinds_for(_destination, %NodeService{kind: :desk}), do: []
 
-  defp kinds_for(destination, %NodeService{kind: kind}),
-    do: Enum.filter(allowable_kinds(destination), &(&1 == kind))
+  defp kinds_for(destination, %NodeService{kind: kind} = withdrawn) do
+    if desk_door?(withdrawn),
+      do: [],
+      else: Enum.filter(allowable_kinds(destination), &(&1 == kind))
+  end
 
   defp live_service(%NodeGrant{node_id: node_id, organization_id: org_id}, port) do
     case Services.live_on_port(node_id, org_id, port) do
