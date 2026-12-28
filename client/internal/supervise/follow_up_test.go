@@ -101,7 +101,10 @@ func TestInstallRefusesAServiceThatRunsWithNoUnitFile(t *testing.T) {
 			if err := Install(context.Background(), opts, runner); err != nil {
 				t.Fatalf("Install = %v", err)
 			}
-			if _, err := os.Stat(unitOn(opts)); err != nil || asked != 1 {
+			// Asked twice: before anything is written, for a service with
+			// no unit, and again before the enrollment is staged, for a
+			// daemon to stop first.
+			if _, err := os.Stat(unitOn(opts)); err != nil || asked != 2 {
 				t.Errorf("the unit: %v; systemd asked %d times", err, asked)
 			}
 		})

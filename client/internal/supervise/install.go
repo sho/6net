@@ -591,10 +591,12 @@ type platform struct {
 	// A changed unit is the same problem one level up: `--interface` changes
 	// who the daemon runs as and what it may write, and a process started
 	// under the old unit keeps the old answers until it is started again. So
-	// an install runs this when it staged material or when the unit it wrote
-	// differs from the one already on disk. A reinstall whose unit is
-	// unchanged and whose material is unchanged drops nothing: it has no
-	// reason to cut the connections a healthy daemon is carrying.
+	// an install runs this when the unit it wrote differs from the one
+	// already on disk, or the binary it placed from the one that was there. A
+	// reinstall that changes neither drops nothing: it has no reason to cut
+	// the connections a healthy daemon is carrying. An install that stages
+	// material does not run it: it stops the daemon first and starts it
+	// after (installStaged).
 	restart [][]string
 	// unload is what a supervisor that caches a unit's definition needs before
 	// it will read a changed one. launchd keeps the plist it bootstrapped,
@@ -626,6 +628,26 @@ type platform struct {
 	// a file that is gone, and answers for the name from then on. launchd's
 	// bootout is the whole of it there, so macOS has none.
 	forget [][]string
+	// reload, stop, start and resume are what an install that puts an
+	// enrolment in the daemon's state directory runs in place of the
+	// activation above (installStaged). Such an install stops the daemon
+	// before it changes anything, and starts it after, so it runs the steps
+	// one at a time and says which of them failed.
+	//
+	// reload has the supervisor read a unit file just written, where it keeps
+	// one it has read: systemd. launchd reads the plist when the label is
+	// bootstrapped, and the stop here is a bootout, so macOS has none.
+	reload [][]string
+	// stop ends the daemon and waits for it: `systemctl stop` returns once
+	// the service's processes are gone, and launchd's bootout is waited for
+	// (awaitUnloaded).
+	stop [][]string
+	// start brings the service up as an install leaves it: enabled, on
+	// systemd.
+	start [][]string
+	// resume starts again a service this install stopped and then changed
+	// nothing for. It enables nothing, since nothing was installed.
+	resume [][]string
 	// needsServiceUser is Linux's: the systemd unit names User=6net, so
 	// the install owes that user's existence. launchd daemons run as root.
 	needsServiceUser bool
@@ -649,6 +671,9 @@ func platformFor(o Options) (platform, error) {
 			restart: [][]string{{"launchctl", "kickstart", "-k", "system/" + o.Label}},
 			unload:  [][]string{{"launchctl", "bootout", "system/" + o.Label}},
 			loaded:  []string{"launchctl", "print", "system/" + o.Label},
+			stop:    [][]string{{"launchctl", "bootout", "system/" + o.Label}},
+			start:   [][]string{{"launchctl", "bootstrap", "system", plist}},
+			resume:  [][]string{{"launchctl", "bootstrap", "system", plist}},
 		}, nil
 
 	case "linux":
@@ -662,6 +687,10 @@ func platformFor(o Options) (platform, error) {
 			deactivate:       [][]string{{"systemctl", "disable", "--now", name}},
 			restart:          [][]string{{"systemctl", "restart", name}},
 			forget:           [][]string{{"systemctl", "daemon-reload"}},
+			reload:           [][]string{{"systemctl", "daemon-reload"}},
+			stop:             [][]string{{"systemctl", "stop", name}},
+			start:            [][]string{{"systemctl", "enable", "--now", name}},
+			resume:           [][]string{{"systemctl", "start", name}},
 			needsServiceUser: true,
 		}, nil
 
@@ -716,6 +745,12 @@ func serviceName(label string) string {
 // The order is the order of what cannot be undone: everything that can refuse
 // refuses before anything is written, so a machine that is not enrolled or not
 // supported ends the command exactly as it began it.
+//
+// An install that has an enrolment to put in the daemon's state directory
+// (settleEnrollment) puts it there with the daemon stopped and the directory
+// held, and only after every step that can fail without it: installStaged.
+// One that has none writes the unit and has the supervisor take it up, and
+// touches nothing in the directory.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 	if opts.BinaryPath != "" && opts.PlaceBinary != "" {
@@ -776,11 +811,19 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("supervise: reading %s: %w", p.unitPath, err)
 	}
-	changed := err == nil && string(previous) != text
+	hadUnit := err == nil
+	changed := hadUnit && string(previous) != text
 
-	handoff, err := handoffEnrollment(opts)
+	// Read, and nothing written: which enrolment this install puts in the
+	// daemon's state directory, if any, and whether an identity goes first.
+	staged, err := settleEnrollment(opts)
 	if err != nil {
 		return err
+	}
+	if staged != nil {
+		if err := staged.inTime(opts); err != nil {
+			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
+		}
 	}
 
 	var placed bool
@@ -794,6 +837,15 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// userspace install hands it to that user.
 	if err := os.MkdirAll(opts.LogDir, 0o755); err != nil {
 		return fmt.Errorf("supervise: creating %s: %w", opts.LogDir, err)
+	}
+	// The state directory is there before it is given to whoever the daemon
+	// runs as, a first install's included: the enrolment is staged in it
+	// later, with the daemon stopped. Staging sets the mode it is kept at
+	// (state.Store.SaveEnrollment).
+	if staged != nil {
+		if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
+			return fmt.Errorf("supervise: creating %s: %w", opts.StateDir, err)
+		}
 	}
 	// An interface unit runs as root and names no user, so it is owed none.
 	// It is owed root's directories instead: a machine switched from a
@@ -819,7 +871,35 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
 	}
 
-	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed, len(handoff) > 0 || placed, opts.Out)
+	if staged != nil {
+		done, err := installStaged(ctx, opts, runner, p, *staged, written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath})
+		if done == nil {
+			return err
+		}
+		// The daemon is up on the enrolment. What was done is said, and then
+		// what was not (the person's copy that could not be cleared).
+		if placed {
+			fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
+		}
+		fmt.Fprintf(opts.Out, "wrote %s\n", p.unitPath)
+		for _, line := range done.lines {
+			fmt.Fprintln(opts.Out, line)
+		}
+		fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
+		if opts.GOOS == "linux" && unit.stateInTmp() {
+			fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
+		}
+		for _, argv := range done.ran {
+			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+		}
+		if done.wasUp {
+			fmt.Fprintf(opts.Out, "stopped %s before anything in %s was changed and started it after, so it comes up on the enrollment just staged and nothing was changed under a daemon that was running\n", opts.Label, opts.StateDir)
+		}
+		fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
+		return err
+	}
+
+	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed, placed, opts.Out)
 	if err != nil {
 		return err
 	}
@@ -828,18 +908,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
 	}
 	fmt.Fprintf(opts.Out, "wrote %s\n", p.unitPath)
-	for _, line := range handoff {
-		fmt.Fprintln(opts.Out, line)
-	}
 	fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
 	if opts.GOOS == "linux" && unit.stateInTmp() {
 		fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
 	}
 	for _, argv := range activate {
 		fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
-	}
-	if len(handoff) > 0 {
-		fmt.Fprintf(opts.Out, "restarted %s, so it comes up on the enrollment just staged rather than on whatever it was already holding\n", opts.Label)
 	}
 	if placed {
 		fmt.Fprintf(opts.Out, "restarted %s, so it runs the binary just placed rather than the one it was started from\n", opts.Label)
@@ -1198,9 +1272,11 @@ func configDir(goos, home string) string {
 	return filepath.Join(home, ".config")
 }
 
-// handoffEnrollment settles which enrollment the daemon is going to join on,
-// puts it where the daemon will look for it, and returns the lines the summary
-// says about that.
+// settleEnrollment settles which enrollment the daemon is going to join on,
+// and whether this install has one to put where the daemon will look for it.
+// It reads, and writes nothing: what it answers is carried out later, with
+// the daemon stopped and the directory held (installStaged). Nil is an
+// install with nothing to stage, which leaves both directories as they are.
 //
 // There are three places material can come from, and they are tried in that
 // order: the OVERLAY_* environment, an enrollment already staged for the
@@ -1217,7 +1293,7 @@ func configDir(goos, home string) string {
 // install is the moment, and an install that skipped it would hand the
 // supervisor a service that comes up refusing to serve, forever, in a log
 // nobody is reading.
-func handoffEnrollment(opts Options) ([]string, error) {
+func settleEnrollment(opts Options) (*staging, error) {
 	daemon := &state.Store{Dir: opts.StateDir}
 
 	fromEnv, err := environmentOffer(opts)
@@ -1229,23 +1305,20 @@ func handoffEnrollment(opts Options) ([]string, error) {
 	// enrollment it was bought with was consumed and purged. The only question
 	// left is whether anybody is offering this machine a new one.
 	if node, err := daemon.LoadNode(); err == nil {
-		return replaceIdentity(opts, daemon, node, fromEnv)
+		return settleReplace(opts, node, fromEnv)
 	} else if !state.IsNotEnrolled(err) {
 		return nil, err
 	}
 
 	if fromEnv != nil {
-		if err := stage(opts, daemon, *fromEnv); err != nil {
-			return nil, err
-		}
-		return []string{fromEnv.staged(opts.StateDir)}, nil
+		return &staging{offer: *fromEnv, discard: opts.ReplaceIdentity}, nil
 	}
 
 	// Something is already staged where the daemon will look — including the
 	// case where the person's state directory is the daemon's. Whether that
 	// ends the handoff depends on whether the material is still alive.
 	if staged, err := daemon.LoadEnrollment(); err == nil {
-		return restage(opts, daemon, staged)
+		return settleRestage(opts, staged)
 	} else if !state.IsNoEnrollment(err) {
 		return nil, err
 	}
@@ -1273,11 +1346,7 @@ func handoffEnrollment(opts Options) ([]string, error) {
 			source, enrolling.ExpiresAt, joinAgain(opts.Product))
 	}
 
-	offered := offer{enrollment: enrolling, from: source, origin: source}
-	if err := stage(opts, daemon, offered); err != nil {
-		return nil, err
-	}
-	return []string{offered.staged(opts.StateDir)}, nil
+	return &staging{offer: offer{enrollment: enrolling, from: source, origin: source}, discard: opts.ReplaceIdentity}, nil
 }
 
 // offer is fresh enrollment material and where an install got it.
@@ -1540,7 +1609,7 @@ func expiresAt(opts Options) (string, error) {
 	return value, nil
 }
 
-// replaceIdentity is what an install means for a machine that has already
+// settleReplace is what an install means for a machine that has already
 // exchanged.
 //
 // Nothing on offer is a plain reinstall of the unit: the node keeps the
@@ -1550,7 +1619,11 @@ func expiresAt(opts Options) (string, error) {
 // quietly — the node the mothership knows stops existing, and every service
 // approved for it goes with it. So it is refused unless `--replace` says so out
 // loud, and the refusal names the node that is at stake.
-func replaceIdentity(opts Options, daemon *state.Store, node state.Node, fromEnv *offer) ([]string, error) {
+//
+// With `--replace` the answer is a staging that discards the node first. The
+// discard is not made here, nor anywhere the daemon still runs: see
+// installStaged.
+func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, error) {
 	offered, err := offeredEnrollment(opts, fromEnv)
 	if err != nil || offered == nil {
 		return nil, err
@@ -1564,14 +1637,7 @@ func replaceIdentity(opts Options, daemon *state.Store, node state.Node, fromEnv
 			opts.StateDir, node.NodeID, offered.origin)
 	}
 
-	// The discard is stage's, immediately before it writes: see stage.
-	if err := stage(opts, daemon, *offered); err != nil {
-		return nil, err
-	}
-	return []string{
-		fmt.Sprintf("discarded node %s, its tsnet state and its status snapshot in %s", node.NodeID, opts.StateDir),
-		offered.staged(opts.StateDir),
-	}, nil
+	return &staging{offer: *offered, discard: true, node: &node}, nil
 }
 
 // offeredEnrollment is the fresh material an install would have to discard this
@@ -1615,8 +1681,8 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 	return &offered, nil
 }
 
-// restage decides what to do about material already sitting in the daemon's
-// state directory, and is the whole of what a second install means.
+// settleRestage decides what to do about material already sitting in the
+// daemon's state directory, and is the whole of what a second install means.
 //
 // A preauth key lives ten minutes. Keeping a staged enrollment unexamined
 // makes the documented recovery — `serve` says the material expired, the
@@ -1625,7 +1691,7 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 // dead material stays in the daemon's, and the service never joins. So the
 // staged copy is only kept when it is still alive and nothing newer is
 // offered; anything else prefers the source's.
-func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]string, error) {
+func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 	alive := unexpired(staged, opts.Now())
 
 	source, err := sourceStateDir(opts)
@@ -1663,10 +1729,7 @@ func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]stri
 			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
 	}
 
-	if err := stage(opts, daemon, *offered); err != nil {
-		return nil, err
-	}
-	return []string{fmt.Sprintf("replaced the enrollment staged in %s with the one from %s", opts.StateDir, source)}, nil
+	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
 }
 
 // unexpired reports whether e still has time on it at now.
@@ -1679,37 +1742,6 @@ func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]stri
 func unexpired(e state.Enrollment, now time.Time) bool {
 	expires, err := time.Parse(time.RFC3339, e.ExpiresAt)
 	return err == nil && now.Before(expires)
-}
-
-// stage writes the enrollment where the daemon will look and clears it from
-// where it came, in that order: material lost between the two steps is a
-// re-login, material duplicated is a second copy of two secrets.
-//
-// An install told to --replace discards the identity first, and only here —
-// the one place fresh material is about to land. Both halves go, because the
-// node key tsnet persisted is the half that survives a missing node.json, and
-// a rejoin on a key the head has forgotten is exactly the refusal that sends
-// an operator here (tsnode.ErrRejoinRefused). Doing it in stage rather than
-// wherever --replace is read is what keeps an install that ends in a refusal
-// from having wiped an identity on its way to saying no.
-func stage(opts Options, daemon *state.Store, o offer) error {
-	if opts.ReplaceIdentity {
-		if err := daemon.ClearIdentity(); err != nil {
-			return fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
-		}
-	}
-	// SaveEnrollment creates the directory 0711 and the file 0600, which is
-	// the whole of what the material needs.
-	if err := daemon.SaveEnrollment(o.enrollment); err != nil {
-		return fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
-	}
-	if o.from == "" {
-		return nil
-	}
-	if err := (&state.Store{Dir: o.from}).ClearEnrollment(); err != nil {
-		return fmt.Errorf("supervise: clearing the enrollment from %s: %w", o.from, err)
-	}
-	return nil
 }
 
 // ownByRoot gives a Linux interface daemon's two directories back to root,
@@ -1736,9 +1768,16 @@ func ensureServiceUser(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// Recursive: the state directory already holds the enrollment the handoff
-	// just put there, and a daemon that cannot read its own material is a
-	// daemon that never joins.
+	return ownByServiceUser(ctx, opts, runner)
+}
+
+// ownByServiceUser gives the service user the daemon's two directories.
+//
+// Recursive: the state directory holds the identity, or the enrollment an
+// install has just staged there, and a daemon that cannot read its own
+// material is a daemon that never joins.
+func ownByServiceUser(ctx context.Context, opts Options, runner Runner) error {
+	serviceUser := opts.Product.Resolve().ServiceUser
 	owner := serviceUser + ":" + serviceUser
 	if err := runner.Run(ctx, "chown", "-R", owner, opts.StateDir, opts.LogDir); err != nil {
 		return fmt.Errorf("supervise: giving %s its directories: %w", serviceUser, err)
