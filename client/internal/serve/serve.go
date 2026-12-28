@@ -37,6 +37,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/forward"
+	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -71,6 +72,14 @@ type Options struct {
 	// local socket (internal/forward). The zero Spec forwards nothing. A node
 	// that forwards offers nothing on its heartbeat and runs no relay.
 	Forward forward.Spec
+	// Socks5 is `--socks5`: where programs on this machine reach the overlay
+	// through this node (internal/socks). The zero Spec is no proxy. Only a
+	// node in userspace has one.
+	Socks5 socks.Spec
+	// ForwardShares is `--forward-shares`: carry each port this node shares to
+	// the same port on this machine (forward.Shares). Only a node in userspace
+	// does, and not one that forwards or runs a relay.
+	ForwardShares bool
 }
 
 // Session is a node that is up on the overlay: the tsnet node and the addresses

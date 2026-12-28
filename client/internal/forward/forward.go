@@ -155,6 +155,10 @@ type Forwarder struct {
 	// Log is where the forwarder says what it is doing. Nil is silence.
 	Log func(format string, args ...any)
 
+	// linger is how long the gateway has once the socket has finished: Linger,
+	// when zero.
+	linger time.Duration
+
 	// mu orders Apply and Stop. The gateway has its own atomic, because a
 	// connection reads it while Apply, holding mu, waits for connections.
 	mu      sync.Mutex
@@ -207,7 +211,7 @@ func (f *Forwarder) Apply(ctx context.Context, document *config.Document) {
 		f.wait(fmt.Sprintf("could not bind [%s]:%d: %v", want.address, want.port, err))
 		return
 	}
-	f.current = f.serve(ctx, want, ln)
+	f.current = serve(ctx, want, ln, f.carry)
 	f.reason = ""
 	f.logf("forward %s: serving [%s]:%d", f.Spec, want.address, want.port)
 }
@@ -332,7 +336,9 @@ type binding struct {
 	wg     sync.WaitGroup
 }
 
-func (f *Forwarder) serve(ctx context.Context, t target, ln net.Listener) *binding {
+// serve accepts on ln until ctx ends or the binding is stopped, and hands each
+// connection to carry.
+func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Context, *binding, net.Conn)) *binding {
 	ctx, cancel := context.WithCancel(ctx)
 	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]struct{}{}}
 
@@ -358,7 +364,7 @@ func (f *Forwarder) serve(ctx context.Context, t target, ln net.Listener) *bindi
 			b.wg.Add(1)
 			go func() {
 				defer b.wg.Done()
-				f.carry(ctx, b, peer)
+				carry(ctx, b, peer)
 			}()
 		}
 	}()
@@ -390,14 +396,80 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 	defer b.untrack(local)
 	defer local.Close()
 
-	// Either side ending ends both, as the egress relay's tunnel does.
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(local, peer); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(peer, local); done <- struct{}{} }()
-	<-done
+	both(local, peer, lingerOr(f.linger))
+}
+
+// Linger is how long the peer may go on sending once the program on this
+// machine has finished sending. Then the connection is closed, whatever the
+// peer is doing.
+//
+// What is owed after the program's last byte is what the peer had still to
+// send when it heard that: the end of a reply, its own goodbye. Thirty seconds
+// carries that over a relayed path that loses packets (four retransmissions
+// take fifteen). It is not minutes, because a peer that says nothing and
+// never closes would otherwise keep its connection for as long as it liked
+// after the program had hung up on it, and a program's own time limits, sshd's
+// two minutes to log in for one, would end nothing.
+const Linger = 30 * time.Second
+
+// lingerOr is d, and Linger when d is not set.
+func lingerOr(d time.Duration) time.Duration {
+	if d == 0 {
+		return Linger
+	}
+	return d
+}
+
+// both copies each way until both sides have finished, and then closes both.
+//
+// A side that has sent all it has to send, and says so by closing its sending
+// half, is still owed the reply: `ssh host command < file` and a request sent
+// with `nc -N` both work that way. So when one direction ends cleanly only
+// that direction is ended on the other connection, and the other direction
+// goes on until it ends too. A direction that ends with an error, or on a
+// connection that cannot end one direction alone, ends both at once.
+//
+// The two sides are not held to the same thing. The program on this machine
+// may take as long as it likes over its reply once the peer has finished: it
+// is this machine's own, and it has its own limits. The peer has linger, and
+// no longer, once the program has finished: a program that has hung up looks
+// the same from here as one that has only finished sending, and a peer that
+// then says nothing would keep the connection for ever.
+func both(local, peer net.Conn, linger time.Duration) {
+	peerDone := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer close(peerDone)
+		one(local, peer)
+	}()
+	go func() {
+		defer wg.Done()
+		one(peer, local)
+		timer := time.NewTimer(linger)
+		defer timer.Stop()
+		select {
+		case <-peerDone:
+		case <-timer.C:
+			_ = local.Close()
+			_ = peer.Close()
+		}
+	}()
+	wg.Wait()
 	_ = local.Close()
 	_ = peer.Close()
-	<-done
+}
+
+// one copies from src to dst until src has no more, and passes that on to
+// dst.
+func one(dst, src net.Conn) {
+	_, err := io.Copy(dst, src)
+	if half, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && half.CloseWrite() == nil {
+		return
+	}
+	_ = dst.Close()
+	_ = src.Close()
 }
 
 // admit is the second check after the reach rules: the head attributes the
