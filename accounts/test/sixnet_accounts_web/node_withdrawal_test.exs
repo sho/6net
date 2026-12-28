@@ -131,46 +131,61 @@ defmodule SixnetAccountsWeb.NodeWithdrawalTest do
     assert Repo.reload!(account).state == :active
   end
 
-  test "it is passed on while the service is paused: the pause holds back what this service asks" do
-    control_says(200, ~s({"status":"revoked"}))
-    State.pause("an operator is looking")
-
-    assert leave().status == 200
-    assert_received {:passed_on, _conn, _body}
-  end
-
-  # The other pauses are about a control plane that is not as we left it. This
-  # one is about what answers at its address not being the control plane.
-  describe "while the service is paused because an answer was not recognised" do
-    test "nothing is sent, and leave is told there was no answer" do
-      {:pause, reason} =
+  # A pause says that what answers at the control plane's address is not
+  # known to be the control plane as we left it. A wrong host can answer in
+  # any of the ways that pause, so no pause lets a node's credential through.
+  describe "while the service is paused, whatever for," do
+    test "nothing is sent, and leave is told to come back" do
+      {:pause, unrecognised} =
         Verdict.decide(:other, {:ok, %Answer{status: 200, body: nil}}, fn _body -> true end, %{})
 
-      for reason <- [reason, reason <> ", for device_remove 0193a000-0000-7000-8000-0000000000bb"] do
+      {:pause, refused} =
+        Verdict.decide(:other, {:ok, %Answer{status: 401, body: %{}}}, fn _body -> true end, %{})
+
+      reasons = [
+        unrecognised,
+        unrecognised <> ", for device_remove 0193a000-0000-7000-8000-0000000000bb",
+        refused,
+        "the credential was refused (403)",
+        "the credential was refused (401) while enrolling",
+        "something we know of was not found",
+        "something we know of was not found, for device_remove 0193a000-0000-7000-8000-0000000000bb",
+        "a network we know of was not found",
+        "the events cursor is unknown (410)",
+        "the last event read has changed",
+        "the last event read is gone",
+        "the credential names another tenant",
+        "an operator is looking"
+      ]
+
+      assert unrecognised == "an answer was not recognised"
+      assert refused == "the credential was refused (401)"
+
+      for {reason, n} <- Enum.with_index(reasons, 1) do
         Repo.delete_all("control_state")
         # It would say yes, if it were asked.
         control_says(200, ~s({"status":"revoked"}))
         State.pause(reason)
-        assert State.unrecognised?()
 
-        assert json_response(leave(), 503) == %{"error" => "revocation_unavailable"}
-        refute_received {:passed_on, _conn, _body}
+        # Each from an address of its own: the count of callers is not this
+        # test's subject.
+        conn = leave(from_address(build_conn(), "192.0.2.#{n}"))
+
+        assert json_response(conn, 503) == %{"error" => "revocation_unavailable"}, reason
+        assert get_resp_header(conn, "retry-after") == ["300"], reason
+        refute_received {:passed_on, _conn, _body}, reason
       end
     end
 
-    test "it is that pause and no other" do
-      refute State.unrecognised?()
+    test "and it is sent again once the service has been resumed" do
+      control_says(200, ~s({"status":"revoked"}))
+      State.pause("the credential was refused (401)")
+      assert leave().status == 503
+      refute_received {:passed_on, _conn, _body}
 
-      for reason <- [
-            "the credential was refused (401)",
-            "something we know of was not found",
-            "the last event read has changed",
-            "an operator saw that an answer was not recognised"
-          ] do
-        Repo.delete_all("control_state")
-        State.pause(reason)
-        refute State.unrecognised?()
-      end
+      Repo.delete_all("control_state")
+      assert leave().status == 200
+      assert_received {:passed_on, _conn, _body}
     end
   end
 

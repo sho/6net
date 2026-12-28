@@ -97,24 +97,26 @@ defmodule SixnetAccounts.Control.Client do
   itself to the control plane with its own credential, which this service has
   no way to check. The credential is given to nothing but the request.
 
-  It is not held back by a pause, which is about what this service asks for,
-  with one exception: a pause for an answer that was not recognised
-  (`SixnetAccounts.Control.State.unrecognised?/0`). What answers at the
-  control API's address may then be something else, and a node's credential is
-  not sent to it.
+  It is held back by a pause, whatever the pause is for, as every call of
+  this service's is (`{:error, :paused}`). A pause says that what answers at
+  the control API's address is not known to be the control API as we left it:
+  an answer was not recognised, our credential was refused, something we know
+  of was not found. A host that is not the control plane can answer in any of
+  those ways, and a node's credential is not sent to it. The device is told
+  to try again later, and leaves once the service has been resumed.
 
-  `{:error, :no_answer}` is anything that is not an answer to the node: that
-  pause, no reply within four seconds, a failed connection, a redirect, which
-  is not followed, an answer that is not JSON or is compressed, or a body
-  longer than any answer is. No more of a body is read than that length, and
+  `{:error, :no_answer}` is anything else that is not an answer to the node:
+  no reply within four seconds, a failed connection, a redirect, which is not
+  followed, an answer that is not JSON or is compressed, or a body longer
+  than any answer is. No more of a body is read than that length, and
   compression is not asked for, so an answer cannot be made to take more room
   here than it has on the wire.
   """
   @spec withdraw_node(String.t(), String.t()) ::
-          {:ok, {status :: 200..599, body :: binary()}} | {:error, :no_answer}
+          {:ok, {status :: 200..599, body :: binary()}} | {:error, :no_answer | :paused}
   def withdraw_node(node_id, credential) when is_binary(node_id) and is_binary(credential) do
-    if State.unrecognised?(),
-      do: {:error, :no_answer},
+    if State.paused?(),
+      do: {:error, :paused},
       else: send_withdrawal(node_id, credential)
   end
 

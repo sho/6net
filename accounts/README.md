@@ -153,17 +153,19 @@ control plane's route of the same name at `CONTROL_URL`.
   unpacked, and no more than 4096 bytes of one are read, so it cannot be made
   to take more room here than it took on the way.
 - **It is the node's request, not this service's.** It is sent without
-  `CONTROL_CREDENTIAL`, it is passed on while the service is paused, and it
-  writes nothing here. One pause holds it back: "an answer was not
-  recognised". What answers at `CONTROL_URL` may then not be the control
-  plane, and a node's credential is not sent to it; the device is answered
-  `503 revocation_unavailable` and can leave when an operator has looked. The
-  other pauses are about a control plane that is not as this service left
-  it, and that is still the one a node withdraws at. The device goes from
-  its owner's home page and from `6net devices` when the control API's
-  events say so, as after any other change. The login the device had is not
-  ended by this, here or on the device: `6net logout` ends it, before
-  `leave` or after.
+  `CONTROL_CREDENTIAL`, and it writes nothing here. The device goes from its
+  owner's home page and from `6net devices` when the control API's events
+  say so, as after any other change. The login the device had is not ended
+  by this, here or on the device: `6net logout` ends it, before `leave` or
+  after.
+- **While the service is paused, for whatever reason, nothing is passed
+  on.** A pause says that what answers at `CONTROL_URL` is not known to be
+  the control plane as this service left it, and a host that is not the
+  control plane can answer in any of the ways that pause: with something not
+  recognised, by refusing the credential, by not finding what this service
+  knows of. So a node's credential is not sent there. The device is answered
+  `503 revocation_unavailable` with `Retry-After: 300`, removes nothing, and
+  can leave once an operator has looked and resumed the service.
 - **Nobody is signed in, and nothing is checked here.** This service cannot
   check a node credential: only the control plane holds what it is checked
   against. A node of another tenant that calls this route gains nothing it
@@ -176,12 +178,22 @@ control plane's route of the same name at `CONTROL_URL`.
 - **One caller is passed on ten times in ten minutes**, then answered `429`
   with `Retry-After`. That count is this service's, and it is of every
   request, since nothing here can tell a right credential from a wrong one.
-  The control plane counts only withdrawals whose credential failed, thirty
-  a minute for the address they come from, and every one passed on comes
-  from this service's address. So what fails through this service shares
-  that thirty and is answered `429` in place of `401` once it is spent; a
-  device with its credential is not counted there and is not refused for it
-  (`control/README.md`, "The origin a device holds").
+  A caller is an IPv4 address or an IPv6 `/64`.
+- **So a stranger who shares a device's address can stop it leaving.**
+  Anybody behind the same NAT, or in the same `/64`, who sends this route
+  one request a minute, with any body of the right shape, keeps that count
+  used up, and a device at that address is answered `429` for as long as it
+  goes on. The device removes nothing and can run `leave` again, from
+  another network if need be. This is so with `TRUSTED_PROXY` set
+  correctly; without it, it is so for everybody at once (below). Counting
+  only the requests whose credential fails, as the control plane does, would
+  mean passing every stranger's request on, and is not done.
+- **The control plane counts only withdrawals whose credential failed**,
+  thirty a minute for the address they come from, and every one passed on
+  comes from this service's address. So what fails through this service
+  shares that thirty and is answered `429` in place of `401` once it is
+  spent; a device with its credential is not counted there and is not
+  refused for it (`control/README.md`, "The origin a device holds").
 - **`TRUSTED_PROXY` must be set when this service is behind a proxy**, as it
   is wherever TLS ends in front of it. Without it every request comes from
   the proxy's address, so everyone is one caller and shares one count of ten

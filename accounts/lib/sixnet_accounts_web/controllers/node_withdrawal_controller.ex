@@ -36,17 +36,22 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
     one.
   - `429 rate_limited` with `Retry-After`, without asking, to a caller who has
     asked ten times in ten minutes. It is a count of every request, since
-    nothing here can tell a right credential from a wrong one. The control
-    plane counts only those whose credential failed, thirty a minute for the
-    address they come from, which for all of these is this service's; a
-    node with its credential is not counted there.
+    nothing here can tell a right credential from a wrong one. So anybody who
+    shares a caller's address, behind the same NAT or in the same IPv6 `/64`,
+    can use the count up with one request a minute, and a device there is
+    then told 429 until they stop: it removes nothing and can be run again.
+    The control plane counts only those whose credential failed, thirty a
+    minute for the address they come from, which for all of these is this
+    service's; a node with its credential is not counted there.
   - `503 revocation_unavailable` when the control plane did not answer, or
     answered with a redirect, with something that is not JSON, or at more
-    length than any answer of its has. The same, with nothing sent, while the
-    service is paused because an answer was not recognised: what is at the
-    control plane's address may not be the control plane, and is not given a
-    node's credential. `6net leave` then removes nothing and can be run
-    again.
+    length than any answer of its has. `6net leave` then removes nothing and
+    can be run again.
+  - `503 revocation_unavailable` with `Retry-After`, and nothing sent, while
+    the service is paused, for whatever reason. What is at the control
+    plane's address is then not known to be the control plane, and is not
+    given a node's credential. The device leaves when the service has been
+    resumed.
   """
 
   use SixnetAccountsWeb, :controller
@@ -58,6 +63,9 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
   # A node id is a UUID, and a credential 43 characters.
   @node_id_bytes 64
   @credential_bytes 512
+
+  # A pause lasts until somebody has looked: no sooner than this.
+  @paused_retry_seconds "300"
 
   def revoke(conn, _params) do
     with {:ok, node_id, credential} <- asked(conn.body_params),
@@ -78,6 +86,11 @@ defmodule SixnetAccountsWeb.NodeWithdrawalController do
 
       {:error, :no_answer} ->
         error(conn, 503, "revocation_unavailable")
+
+      {:error, :paused} ->
+        conn
+        |> put_resp_header("retry-after", @paused_retry_seconds)
+        |> error(503, "revocation_unavailable")
     end
   end
 

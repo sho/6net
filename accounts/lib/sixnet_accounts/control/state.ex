@@ -96,28 +96,6 @@ defmodule SixnetAccounts.Control.State do
     end
   end
 
-  # What a pause for an answer that was not the control API's begins with,
-  # wherever it was made (`SixnetAccounts.Control.Verdict` and the events
-  # reader). A command's pause goes on to name the command.
-  @unrecognised "an answer was not recognised"
-
-  @doc """
-  Whether the service is paused because an answer was not recognised.
-
-  The other pauses are about a control API that is not as we left it: a
-  database put back, a credential refused. This one is about what answers at
-  its address not being the control API at all, and so nothing of anyone's is
-  sent there, not even what a pause otherwise lets through: a node's own
-  credential (`SixnetAccounts.Control.Client.withdraw_node/2`).
-  """
-  @spec unrecognised?() :: boolean()
-  def unrecognised? do
-    case get() do
-      %{paused_at: %DateTime{}, paused_reason: @unrecognised <> _rest} -> true
-      _other -> false
-    end
-  end
-
   @doc "Stops everything that is sent. One that is paused keeps its first reason."
   @spec pause(String.t()) :: :ok
   def pause(reason) when is_binary(reason) do
