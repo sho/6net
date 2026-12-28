@@ -2039,13 +2039,19 @@ both_share() {
 }
 
 scenario_t() {
-  local net ada bob cy a b c old new pid both others deadline
+  local net ada bob cy dee a b c old new pid both others deadline
   net=$(net t-acme)
   ada=$(person t-ada "$net")
   bob=$(person t-bob "$net")
   cy=$(person t-cy "$net")
+  dee=$(person t-dee "$net")
   device t1 "$net" "$ada"
   device t2 "$net" "$bob"
+  # A third is switched off from here on. It is never told of a root, and is
+  # the device the activation below is forced past. The devices of earlier
+  # scenarios were that until the harness began removing them.
+  device t4 "$net" "$dee"
+  stops t4
   a=$(address t1 "$net")
   b=$(address t2 "$net")
   pid=$(cat "$RUN/pids/dev-t1")
@@ -2109,9 +2115,11 @@ scenario_t() {
   ca "ca_activate(\"$new\", force: true)" || fail "ca_activate with force failed: $(tail -n 2 "$RUN/ca.out" | cut -c1-260)"
   ! grep -q "node $(node t1) \|node $(node t2) " "$RUN/ca.out" ||
     fail "ca_activate was forced past a device that held the root: $(grep 'does not hold it' "$RUN/ca.out" | cut -c1-260)"
+  grep -q "node $(node t4) .*does not hold it" "$RUN/ca.out" ||
+    fail "ca_activate was forced, and did not name t4, switched off since before the stage, as not holding the root: $(tail -n 3 "$RUN/ca.out" | cut -c1-260)"
   others=$(grep -c "does not hold it" "$RUN/ca.out" || true)
   [ "$(root issuing) $(root superseded)" = "$new $old" ] || fail "after ca_activate the roots are: $(head -c 400 "$RUN/ca.out")"
-  ok "issuance moves to the new root: refused first, then forced past the fifteen minutes a planned one waits and $others device(s) of earlier scenarios that are switched off, and past neither of these two"
+  ok "issuance moves to the new root: refused first, then forced past the fifteen minutes a planned one waits and the device that has been switched off since before the stage ($others named as not holding the root), and past neither of these two"
   serves t1 "$old" || fail "the gateway changed certificate before it was restarted: $(head -c 200 "$RUN/verify.body")"
   ! ca "ca_retire(\"$old\")" || fail "ca_retire retired the old root while the gateway still serves its certificate"
   ok "the gateway serves the certificate it had, and the old root cannot be retired while it does"
@@ -2785,6 +2793,53 @@ stop_devices() {
   done
 }
 
+# remove_devices: lets go of every device the scenarios so far have left, for
+# each tenant that has it. The control plane then takes the node from the head
+# too. Without this a scenario's devices stay registered when it ends, stopped
+# and never asked after again, and the head goes on reading the World of every
+# one of them from the control plane each time it builds a map: by the middle
+# of a whole run it asked more often than the control plane answers it, and a
+# scenario failed for what an earlier one had left (README.md, "What it
+# found").
+#
+# It runs as the next scenario begins and not as one ends, so a stack that is
+# kept still has the devices of its last scenario. Letting go of a device that
+# is revoked already answers as the first time did, and a tenant that never
+# had it answers 404.
+remove_devices() {
+  local f id tenant
+  for f in "$RUN"/dev/*.node; do
+    [ -e "$f" ] || continue
+    id=$(cat "$f")
+    for tenant in stack accounts; do
+      [ -e "$RUN/secrets/tenant-$tenant.header" ] || continue
+      TENANT=$tenant api DELETE "/nodes/$id" > /dev/null
+      case $(cat "$RUN/api.status") in
+        2* | 404) ;;
+        *) say "stack: $(basename "$f" .node) of an earlier scenario was not removed: DELETE /nodes/$id answered $(cat "$RUN/api.status")" >&2 ;;
+      esac
+    done
+    rm -f "$f"
+  done
+}
+
+# head_calls: how often the head asked the control plane in this run, how
+# often in its busiest minute, and how often it was refused. It is said at the
+# end of every run and fails nothing. The control plane answers the head 600
+# times a minute (control/config/config.exs) and refuses it after that, so the
+# figures are printed where a rise in them is seen before it is a failure.
+# They are counted from the control plane's log.
+head_calls() {
+  [ -s "$RUN/log/control.log" ] || return 0
+  LC_ALL=C awk '
+    / GET \/overlay\/head\// { asked[$2] = 1; minute[substr($1, 1, 5)]++; total++ }
+    / Sent 429 / && ($2 in asked) { refused++ }
+    END {
+      for (m in minute) if (minute[m] > most) most = minute[m]
+      printf "HEAD  asked the control plane %d times: %d in its busiest minute, of the 600 a minute it is answered, and %d refused\n", total, most, refused
+    }' "$RUN/log/control.log"
+}
+
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
 # Scenario v runs last: it leaves an organisation without its gateway.
@@ -2804,6 +2859,7 @@ run_scenarios() { # "a,c" or nothing for all
     [ -z "$step" ] || [ -n "$known" ] ||
       die "known_${id}_step has no known_$id: a mark says what is wrong, and where it is reported"
     say "$id. $title"
+    remove_devices
     rm -f "$RUN/failed"
     # In the background and waited for, so that a signal to this script is
     # acted on at once and not when the scenario ends.
@@ -2851,5 +2907,7 @@ run_scenarios() { # "a,c" or nothing for all
     say "Known defects that showed in this run (README.md, \"What it found\"):"
     sed 's/^/SEEN  /' "$RUN/seen"
   fi
+  say
+  head_calls
   return "$failed"
 }

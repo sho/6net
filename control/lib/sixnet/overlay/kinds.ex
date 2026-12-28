@@ -33,26 +33,46 @@ defmodule Sixnet.Overlay.Kinds do
       elsewhere on its node's own network.
     * `port` is the kind's one port, where it has one.
 
-  ## A word this release does not know
+  ## A word with no row
 
-  A service's kind is stored as a word, and a later release may write a word
-  this one has no row for. Such a service loads and folds, as a string where a
-  known kind is an atom (`from_word/1`), and gets the closed answer to every
-  question: `reach/1` is `:closed`, so no path to it is derived, granted,
-  opened by policy or rendered, not even the gateway's, and not by a rule
-  that names the gateway as its source; a path that stands to it is not an
-  open one and no Allow opens its port; nothing is carried; nobody may declare
-  it and it is never turned into another kind. Nothing in this release writes
-  one.
+  A service's kind is stored as a word, and it need not be one of the nine
+  here. A tenant may have a kind of its own (`Sixnet.Overlay.ServiceKind`),
+  and a later release may write a word this one has never heard of. Either
+  loads and folds as a string, where a kind in the table is an atom
+  (`from_word/1`).
 
-  That holds for what is rendered from now on. A World stored before this
-  release ran is as the release that stored it wrote it, until its node is
-  rendered again: `Sixnet.Release.rerender/0` follows a rollback.
+  Such a service carries two of the answers itself: `reach` and `carry`,
+  copied onto it by the `declared` event that named its kind, and kept in the
+  row's columns of those names. `reach/1` and `forwardable?/1` read them off
+  the service. What they may say is narrower than the table:
+
+    * `reach` is `"open"`, `"owner"` or `"gateway"`. Anything else, and a
+      service that carries none, is `:closed`: no path to it is derived,
+      granted, opened by policy or rendered, not even the gateway's, and not
+      by a rule that names the gateway as its source; a path that stands to
+      it is not an open one and no Allow opens its port.
+    * `carry` is `"socket"` only beside `reach` `"gateway"`. Anything else is
+      not carried.
+
+  Every other answer is the closed one, whatever the service carries: it
+  names no destination, no heartbeat claims it, and it is never turned into
+  another kind.
+
+  A service of a kind in the table never reads its own columns. The table
+  answers for it, so a `declared` event cannot give `vmrunner` or `api`
+  answers of its author's choosing, and the reducer copies none onto it
+  (`copied/2`).
+
+  All of this holds for what is rendered from now on. A World stored before
+  this release ran is as the release that stored it wrote it, until its node
+  is rendered again: `Sixnet.Release.rerender/0` follows a rollback.
 
   The atom is also the mark of a kind the control plane itself defines: a
   clause that matches `kind: :desk` can never match a word that arrived as
   data.
   """
+
+  import Ecto.Query, only: [dynamic: 2]
 
   @type known ::
           :db | :preview | :egress | :api | :gateway | :ssh | :desk | :vmrunner | :site_runtime
@@ -154,6 +174,10 @@ defmodule Sixnet.Overlay.Kinds do
   @names Keyword.keys(@table)
   @by_word Map.new(@names, &{Atom.to_string(&1), &1})
 
+  # The words a service of a kind with no row may carry, and what each means.
+  @carried_reach %{"open" => :open, "owner" => :owner, "gateway" => :gateway}
+  @carried_socket "socket"
+
   @doc "The table itself, a row per kind in the order the kinds are listed."
   @spec table() :: keyword(map())
   def table, do: @table
@@ -188,11 +212,17 @@ defmodule Sixnet.Overlay.Kinds do
   def known?(kind), do: kind in @names
 
   @doc """
-  Who reaches an approved service of this kind; `:closed`, nobody, for a kind
-  with no row. Takes a kind or anything that has one.
+  Who reaches an approved service; `:closed` is nobody.
+
+  Takes a service, or a kind. A kind in the table is answered by the table. A
+  service of any other kind is answered by the `reach` it carries, and is
+  closed when it carries none or a word that is not one of the three. A bare
+  word that is not in the table has nothing to carry an answer, and is closed.
   """
   @spec reach(kind() | %{kind: kind()}) :: reach()
-  def reach(%{kind: kind}), do: reach(kind)
+  def reach(%{kind: kind}) when kind in @names, do: answer(kind, :reach, :closed)
+  def reach(%{kind: _word, reach: carried}), do: Map.get(@carried_reach, carried, :closed)
+  def reach(%{kind: _word}), do: :closed
   def reach(kind), do: answer(kind, :reach, :closed)
 
   @doc "Whether the organization's gateway is given a path to this kind."
@@ -206,10 +236,37 @@ defmodule Sixnet.Overlay.Kinds do
   @spec for_others?(kind() | %{kind: kind()}) :: boolean()
   def for_others?(kind), do: reach(kind) in [:open, :owner]
 
-  @doc "Whether the node's connector may hand this kind to a local socket."
+  @doc """
+  Whether the node's connector may hand this service to a local socket.
+
+  Takes a service, or a kind, as `reach/1` does. A service of a kind with no
+  row is carried only when it says `"socket"` and is the gateway's alone.
+  """
   @spec forwardable?(kind() | %{kind: kind()}) :: boolean()
-  def forwardable?(%{kind: kind}), do: forwardable?(kind)
+  def forwardable?(%{kind: kind}) when kind in @names, do: forwardable?(kind)
+
+  def forwardable?(%{kind: _word, carry: @carried_socket} = service),
+    do: reach(service) == :gateway
+
+  def forwardable?(%{kind: _word}), do: false
   def forwardable?(kind), do: answer(kind, :carry, :none) == :socket
+
+  @doc """
+  The `reach` and `carry` a `declared` event leaves on its service, as
+  `{reach, carry}`.
+
+  For a kind in the table, neither: `{nil, nil}`, whatever the event says,
+  since the table answers for it. For any other word, what the event carries
+  under those two names, each kept as the word it is or dropped when it is not
+  a word. Not checked against the words this release knows: a later release's
+  word is stored, and read as the closed answer.
+  """
+  @spec copied(kind(), map()) :: {String.t() | nil, String.t() | nil}
+  def copied(kind, _payload) when kind in @names, do: {nil, nil}
+  def copied(_word, payload), do: {carried(payload["reach"]), carried(payload["carry"])}
+
+  defp carried(word) when is_binary(word), do: word
+  defp carried(_not_a_word), do: nil
 
   @doc "Whether a service of this kind may name a destination."
   @spec forwards?(kind()) :: boolean()
@@ -234,9 +291,58 @@ defmodule Sixnet.Overlay.Kinds do
   @spec rekindable?(kind()) :: boolean()
   def rekindable?(kind), do: answer(kind, :placed_by, :server) == :client
 
-  @doc "The kinds the gateway is given a path to, for a query."
+  @doc "The kinds in the table the gateway is given a path to."
   @spec for_gateway() :: [known()]
   def for_gateway, do: Enum.filter(@names, &for_gateway?/1)
+
+  @doc """
+  `for_gateway?/1` as a condition on a query whose first binding is the
+  service: a kind in the table that the gateway is given a path to, or a
+  service of another kind that carries a `reach` the gateway is in.
+  """
+  @spec where_for_gateway() :: Ecto.Query.dynamic_expr()
+  def where_for_gateway do
+    dynamic(
+      [service],
+      service.kind in ^for_gateway() or
+        (service.kind not in ^@names and service.reach in ["open", "gateway"])
+    )
+  end
+
+  @doc """
+  The services a person's other devices reach, as a condition on a query whose
+  first binding is the service: one of `kinds`, which are kinds in the table,
+  or a service of another kind that carries a `reach` other nodes are in.
+  """
+  @spec where_for_owners_devices([known()]) :: Ecto.Query.dynamic_expr()
+  def where_for_owners_devices(kinds) do
+    dynamic(
+      [service],
+      service.kind in ^kinds or
+        (service.kind not in ^@names and service.reach in ["open", "owner"])
+    )
+  end
+
+  @doc """
+  `reach/1` being `:closed`, as a condition on a query whose first binding is
+  the service: a service of a kind with no row that carries no `reach`, or a
+  word that is not one of the three. Nobody reaches it.
+  """
+  @spec where_closed() :: Ecto.Query.dynamic_expr()
+  def where_closed do
+    dynamic(
+      [service],
+      service.kind not in ^@names and
+        (is_nil(service.reach) or service.reach not in ^Map.keys(@carried_reach))
+    )
+  end
+
+  @doc """
+  The kinds a node other than the gateway may be given a path to, for a
+  query.
+  """
+  @spec for_others() :: [known()]
+  def for_others, do: Enum.filter(@names, &for_others?/1)
 
   @doc "The kind's one port, or nil."
   @spec port(known()) :: pos_integer() | nil

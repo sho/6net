@@ -21,8 +21,10 @@ defmodule Sixnet.Overlay.UserGrantWorkerTest do
     job
   end
 
+  # The run raises, as these tests mean it to: the drain catches it and counts
+  # it a failure, as the queue does.
   defp run!(job) do
-    counts = Oban.drain_queue(queue: :overlay)
+    counts = Oban.drain_queue(queue: :overlay, with_safety: true)
     {counts, Repo.get!(Oban.Job, job.id)}
   end
 

@@ -97,7 +97,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     Map.merge(laptop, %{credential: credential, material: material})
   end
 
-  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   # Every call the control plane makes to the head is sent to the test.
   defp watch_head do

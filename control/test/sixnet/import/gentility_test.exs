@@ -273,7 +273,7 @@ defmodule Sixnet.Import.GentilityTest do
   end
 
   defp render_all do
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
     for %{id: id} <- Repo.all(Node),
         do: :ok = perform_job(RenderWorker, %{node_id: id})
@@ -524,7 +524,7 @@ defmodule Sixnet.Import.GentilityTest do
         assert %{"enrollment" => material} = call!(credential, :post, path, 201)
         "hskey-auth-" <> _ordinal = material["preauth_key"]
         node = register!(material).id
-        Oban.drain_queue(queue: :overlay, with_recursion: true)
+        Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
         assert %{"address" => "fd06:" <> _} =
                  call!(credential, :get, "/networks/#{old}/nodes/#{node}", 200)

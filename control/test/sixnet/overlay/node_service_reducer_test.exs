@@ -77,6 +77,40 @@ defmodule Sixnet.Overlay.NodeServiceReducerTest do
     assert state.port == 5432
   end
 
+  test "a kind with no row keeps the answers its declaration carries, said again each time" do
+    printer = %{"kind" => "printer", "reach" => "gateway", "carry" => "socket"}
+    state = NodeServiceReducer.reduce([declared(printer)])
+    assert %{kind: "printer", reach: "gateway", carry: "socket"} = state
+
+    # Approving and removing change neither.
+    later = NodeServiceReducer.reduce([declared(printer), event("approved", %{})])
+    assert %{later | status: :declared} == state
+
+    # A later declaration that carries none leaves none, and one that carries
+    # others replaces them: they go with the kind it names.
+    again = declared(%{"kind" => "printer"})
+    assert %{reach: nil, carry: nil} = NodeServiceReducer.reduce([declared(printer), again])
+
+    other = declared(%{"kind" => "scanner", "reach" => "owner", "carry" => "none"})
+
+    assert %{kind: "scanner", reach: "owner", carry: "none"} =
+             NodeServiceReducer.reduce([declared(printer), other])
+  end
+
+  test "a kind in the table keeps none, whatever its declaration carries" do
+    for kind <- ~w(db preview egress api gateway ssh desk vmrunner site_runtime) do
+      smuggled = declared(%{"kind" => kind, "reach" => "open", "carry" => "socket"})
+      state = NodeServiceReducer.reduce([smuggled])
+      assert %{reach: nil, carry: nil} = state
+      assert state == NodeServiceReducer.reduce([declared(%{"kind" => kind})])
+    end
+
+    # And it clears what an earlier declaration of another word left.
+    printer = declared(%{"kind" => "printer", "reach" => "gateway", "carry" => "socket"})
+    api = declared(%{"kind" => "api", "reach" => "gateway", "carry" => "socket"})
+    assert %{kind: :api, reach: nil, carry: nil} = NodeServiceReducer.reduce([printer, api])
+  end
+
   test "a node that re-advertises after a restart re-opens the service" do
     state =
       NodeServiceReducer.reduce([

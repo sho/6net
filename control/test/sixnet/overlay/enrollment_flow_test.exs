@@ -73,7 +73,8 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
   # The grant is deferred to `GrantWorker`, which shares the `:overlay` queue
   # with `RenderWorker` — so one recursive drain grants the node and then runs
   # the render the grant enqueues.
-  defp drain_overlay, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp drain_overlay,
+    do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   defp grant_of(node_id, org_id),
     do: Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id)

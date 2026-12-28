@@ -54,7 +54,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
 
   defp join!(tenant) do
     %{id: id} = tenant |> mint!() |> register!()
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
     id
   end
 
@@ -62,7 +62,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     material = mint!(tenant)
     request = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
     {:ok, _attached} = Overlay.attach_node(Repo.get!(Node, node), request)
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
     material["enrollment_id"]
   end
 

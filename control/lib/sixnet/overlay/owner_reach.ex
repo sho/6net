@@ -47,6 +47,7 @@ defmodule Sixnet.Overlay.OwnerReach do
   import Ecto.Query
 
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
@@ -120,11 +121,18 @@ defmodule Sixnet.Overlay.OwnerReach do
   # service is an approved one of `kinds/0` on a person's active node whose own
   # grant here is active: the joins say the rest, so a host failing any of them
   # simply matches nothing.
-  defp siblings_of_host(%NodeService{status: :approved, kind: kind} = service) do
-    if kind in kinds(), do: Repo.all(siblings_query(service)), else: []
+  defp siblings_of_host(%NodeService{status: :approved} = service) do
+    if for_owners_devices?(service), do: Repo.all(siblings_query(service)), else: []
   end
 
   defp siblings_of_host(%NodeService{}), do: []
+
+  # One of `kinds/0`; or a service of a kind with no row in
+  # `Sixnet.Overlay.Kinds` whose own `reach` lets other nodes in, which a
+  # person's other devices are. `Kinds.where_for_owners_devices/1` asks the
+  # same of a query.
+  defp for_owners_devices?(%NodeService{kind: kind} = service),
+    do: kind in kinds() or (not Kinds.known?(kind) and Kinds.for_others?(service))
 
   defp siblings_query(%NodeService{} = service) do
     owned = NodeClaims.live_in(service.organization_id)
@@ -182,7 +190,8 @@ defmodule Sixnet.Overlay.OwnerReach do
         on:
           host_grant.node_id == host.id and host_grant.organization_id == service.organization_id,
         where: service.organization_id == ^org_id,
-        where: service.status == :approved and service.kind in ^kinds(),
+        where: service.status == :approved,
+        where: ^Kinds.where_for_owners_devices(kinds()),
         where: host_claim.user_id == ^owner_id and host.id != ^node_id,
         where: host.status == :active and host_grant.status == :active,
         order_by: [asc: host.inserted_at, asc: host.id, asc: service.port, asc: service.id]
