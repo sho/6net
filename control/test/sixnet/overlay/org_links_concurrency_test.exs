@@ -1,9 +1,10 @@
 defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
   @moduledoc """
-  A link's revocation across real transactions, on connections of their own.
+  A link's revocation, and the close of its provider, across real
+  transactions, on connections of their own.
 
-  Two things a sandboxed test cannot show, because it has one connection and
-  one transaction:
+  Three things a sandboxed test cannot show, because it has one connection
+  and one transaction:
 
     * that a revoke is all or nothing. Stopped before its commit it has
       changed nothing; stopped the moment it has committed, the link is
@@ -12,6 +13,10 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
       and that the two do not deadlock. The guest's insert checks its foreign
       key on the link's row while holding the consumer's grant lock, and the
       revoke holds that row while it waits for that lock.
+    * that the close of a provider's network queues the consumer's nodes in
+      the transaction that closes it: none when the close does not commit,
+      and all of them by its commit, with no moment between at which the
+      network is closed and they are owed nothing.
 
   So this runs unsandboxed and deletes what it committed.
   """
@@ -32,6 +37,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.Roster
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
 
@@ -142,6 +148,48 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
     end
   end
 
+  describe "the close of a provider's network, and its reopen" do
+    test "stopped before it commits, it has closed nothing and queued nobody", ctx do
+      jobs = renders()
+
+      # The network is marked closed by then, in a transaction that never
+      # commits.
+      killed_at(&(&1.query =~ "oban_jobs"), fn -> Roster.close_network(ctx.provider) end)
+
+      refute closed?(ctx.provider)
+      assert renders() == jobs
+    end
+
+    test "stopped the moment it has committed, the consumer's node is in the queue", ctx do
+      jobs = renders()
+
+      killed_at(&(&1.query == "commit"), fn -> Roster.close_network(ctx.provider) end)
+
+      assert closed?(ctx.provider)
+
+      # The provider's own, as before, and the consumer's member with them.
+      queued = renders() -- jobs
+      assert ctx.db.id in queued
+      assert ctx.member.id in queued
+
+      # Nothing of the link is ended by it.
+      assert status(ctx.link) == :active
+      assert guests(ctx) == %{ctx.db.id => :active, ctx.cache.id => :active}
+    end
+
+    test "a reopen stopped the moment it has committed has queued it again", ctx do
+      assert {:ok, _closed} = unboxed(fn -> Roster.close_network(ctx.provider) end)
+      jobs = renders()
+
+      killed_at(&(&1.query == "commit"), fn ->
+        Roster.reopen_network(Repo.get!(Network, ctx.provider.id))
+      end)
+
+      refute closed?(ctx.provider)
+      assert ctx.member.id in (renders() -- jobs)
+    end
+  end
+
   describe "a guest asked for while its link is being revoked" do
     test "made first, it is ended by the revoke, and neither waits for ever", ctx do
       # The guest's writer holds the consumer's grant lock and has read the
@@ -212,6 +260,9 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
   defp revoke(ctx), do: OrgLinks.revoke(actor(), ctx.provider, ctx.link.id)
 
   defp status(%OrgLink{id: id}), do: unboxed(fn -> Repo.get!(OrgLink, id).status end)
+
+  defp closed?(%Network{id: id}),
+    do: unboxed(fn -> Repo.get!(Network, id).closed_at != nil end)
 
   # Every guest in the consumer, by its node.
   defp guests(ctx) do
