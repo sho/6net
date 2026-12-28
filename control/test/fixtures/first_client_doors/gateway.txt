@@ -19,6 +19,10 @@ approved_by_a_call | {404, %{"error" => "not_found"}}
 lease_request | 404
 heartbeat_claims_it | {422, %{"detail" => %{"kind" => "gateway"}, "error" => "kind_refused"}, [gateway: :approved, gateway: :approved]}
 heartbeat_claims_a_runner_beside_it | {422, %{"detail" => %{"kind" => "vmrunner"}, "error" => "kind_refused"}, []}
+stale_off_another_port_while_it_stands | {:error, :not_stale}
+row_after_stale_while_it_stood | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
+over_it_as_a_door_again | {404, %{"error" => "not_found"}}
+row_once_put_back | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}
 withdrawn_as_a_door_by_another_install | {:error, {:kind_mismatch, %{kind: :gateway}}}
 stale_off_another_port | {:error, :not_stale}
 row_after_stale | %{desk_machine_id: nil, destination: nil, kind: :gateway, status: :approved}

@@ -19,6 +19,10 @@ approved_by_a_call | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil
 lease_request | 409
 heartbeat_claims_it | {422, %{"detail" => %{"kind" => "ssh"}, "error" => "kind_refused"}, [ssh: :approved]}
 heartbeat_claims_a_runner_beside_it | {422, %{"detail" => %{"kind" => "vmrunner"}, "error" => "kind_refused"}, []}
+stale_off_another_port_while_it_stands | {:error, :not_stale}
+row_after_stale_while_it_stood | %{desk_machine_id: nil, destination: nil, kind: :ssh, status: :approved}
+over_it_as_a_door_again | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "ssh"}}
+row_once_put_back | %{desk_machine_id: nil, destination: nil, kind: :ssh, status: :approved}
 withdrawn_as_a_door_by_another_install | {:error, {:kind_mismatch, %{kind: :ssh}}}
 stale_off_another_port | {:error, :not_stale}
 row_after_stale | %{desk_machine_id: nil, destination: nil, kind: :ssh, status: :approved}

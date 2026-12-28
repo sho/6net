@@ -3,7 +3,8 @@ defmodule Sixnet.Overlay.OwnDoorTest do
   A person's own service through `Sixnet.Overlay.declare_own_service/4`, asked
   for as a Desk core asks, for each kind a person may declare: what is approved
   for its owner, which install holds it, what a later install takes over, and
-  what is withdrawn as a door.
+  what another kind declared over it by a later install is answered, and what
+  is withdrawn as a door.
 
   The answers were recorded before the rules of the Desk door were gathered in
   `Sixnet.Overlay.FirstClient`, and are written out as literals: the same
@@ -38,6 +39,9 @@ defmodule Sixnet.Overlay.OwnDoorTest do
       member_another_install: {:ok, :api, :declared, %{approved?: false}},
       member_row_another_install: {:api, :declared, :a},
       member_events_another_install: ["declared"],
+      an_api_on_the_port_by_another_install: {:ok, :api, :declared, %{approved?: false}},
+      member_row_after_the_api: {:api, :declared, :a},
+      member_events_after_the_api: ["declared"],
       member_another_install_not_asking_approval: {:ok, :api, :declared, %{approved?: false}},
       member_row_7001: {:api, :declared, nil},
       earlier_doors_withdrawn: {:raised, FunctionClauseError},
@@ -59,6 +63,9 @@ defmodule Sixnet.Overlay.OwnDoorTest do
       member_another_install: {:ok, :ssh, :declared, %{approved?: false}},
       member_row_another_install: {:ssh, :declared, :a},
       member_events_another_install: ["declared"],
+      an_api_on_the_port_by_another_install: {:error, :port_taken, %{kind: :ssh}},
+      member_row_after_the_api: {:ssh, :declared, :a},
+      member_events_after_the_api: ["declared"],
       member_another_install_not_asking_approval: {:ok, :ssh, :declared, %{approved?: false}},
       member_row_7001: {:ssh, :declared, nil},
       earlier_doors_withdrawn: {:raised, FunctionClauseError},
@@ -80,6 +87,9 @@ defmodule Sixnet.Overlay.OwnDoorTest do
       member_another_install: {:ok, :desk, :approved, %{approved?: true}},
       member_row_another_install: {:desk, :approved, :b},
       member_events_another_install: ["declared", "approved", "declared", "approved"],
+      an_api_on_the_port_by_another_install: {:error, :port_taken, %{kind: :desk}},
+      member_row_after_the_api: {:desk, :approved, :b},
+      member_events_after_the_api: ["declared", "approved", "declared", "approved"],
       member_another_install_not_asking_approval: {:ok, :desk, :declared, %{approved?: false}},
       member_row_7001: {:desk, :declared, :b},
       earlier_doors_withdrawn: {:ok, [{:desk, 7001, :removed}]},
@@ -128,6 +138,13 @@ defmodule Sixnet.Overlay.OwnDoorTest do
         member_another_install: fn -> own.(ada, box, 7002, as_another) end,
         member_row_another_install: fn -> row(box, 7002) end,
         member_events_another_install: fn -> events(box, 7002) end,
+        # Another kind declared on the port by another install takes nothing
+        # over: only a door declared over a door does.
+        an_api_on_the_port_by_another_install: fn ->
+          said(Overlay.declare_own_service(ada, box.id, %{kind: :api, port: 7002}, as_a_core))
+        end,
+        member_row_after_the_api: fn -> row(box, 7002) end,
+        member_events_after_the_api: fn -> events(box, 7002) end,
         member_another_install_not_asking_approval: fn ->
           own.(ada, box, 7001, desk_machine_id: @install_b)
         end,

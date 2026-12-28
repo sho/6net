@@ -10,8 +10,9 @@ defmodule Sixnet.Overlay.FirstClientDoorsTest do
   One approved service of each of the nine kinds, and `api` a second time on
   a person's device, is taken through the same steps: put again as itself,
   with an install, with the door's word for an approval, as each of the three
-  kinds over it, claimed by a heartbeat, withdrawn as a door and as a
-  service, and put again once withdrawn. Everything a step answers, and the
+  kinds over it, claimed by a heartbeat, withdrawn as a stale door while it
+  stands and put back, withdrawn as a door and as a service, and put again
+  once withdrawn. Everything a step answers, and the
   row and its events between steps, is written out with ids, times and
   addresses taken off, and must be the text under
   `test/fixtures/first_client_doors/`, one file a kind.
@@ -109,6 +110,15 @@ defmodule Sixnet.Overlay.FirstClientDoorsTest do
         lease_request: fn -> call(ctx.credential, :get, "#{service}/lease-request").status end,
         heartbeat_claims_it: fn -> heartbeat(ctx, node, word, port) end,
         heartbeat_claims_a_runner_beside_it: fn -> heartbeat(ctx, node, "vmrunner", port + 1) end,
+        # A door that stands off the port the doors are on is stale, and no
+        # other kind is. The door is then put back as it was, so that what
+        # follows is asked of a door that stands.
+        stale_off_another_port_while_it_stands: fn ->
+          door(Services.withdraw_stale_door(id, port + 7))
+        end,
+        row_after_stale_while_it_stood: row,
+        over_it_as_a_door_again: fn -> put.(door) end,
+        row_once_put_back: row,
         withdrawn_as_a_door_by_another_install: fn ->
           door(Overlay.withdraw_door(actor, Repo.get!(Node, node), ctx.network, port, @install_a))
         end,

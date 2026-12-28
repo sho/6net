@@ -19,6 +19,10 @@ approved_by_a_call | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil
 lease_request | 200
 heartbeat_claims_it | {422, %{"detail" => %{"kind" => "site_runtime"}, "error" => "kind_refused"}, [site_runtime: :approved]}
 heartbeat_claims_a_runner_beside_it | {422, %{"detail" => %{"kind" => "vmrunner"}, "error" => "kind_refused"}, []}
+stale_off_another_port_while_it_stands | {:error, :not_stale}
+row_after_stale_while_it_stood | %{desk_machine_id: nil, destination: nil, kind: :site_runtime, status: :approved}
+over_it_as_a_door_again | {409, %{"error" => "port_taken", "kind" => "site_runtime"}}
+row_once_put_back | %{desk_machine_id: nil, destination: nil, kind: :site_runtime, status: :approved}
 withdrawn_as_a_door_by_another_install | {:error, {:kind_mismatch, %{kind: :site_runtime}}}
 stale_off_another_port | {:error, :not_stale}
 row_after_stale | %{desk_machine_id: nil, destination: nil, kind: :site_runtime, status: :approved}

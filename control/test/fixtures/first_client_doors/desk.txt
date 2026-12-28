@@ -19,6 +19,10 @@ approved_by_a_call | {200, %{"approved_at" => "<time>", "desk_machine_id" => "<i
 lease_request | 409
 heartbeat_claims_it | {422, %{"detail" => %{"kind" => "desk"}, "error" => "kind_refused"}, [desk: :approved]}
 heartbeat_claims_a_runner_beside_it | {422, %{"detail" => %{"kind" => "vmrunner"}, "error" => "kind_refused"}, []}
+stale_off_another_port_while_it_stands | {:ok, :desk, :removed}
+row_after_stale_while_it_stood | %{desk_machine_id: "<install a>", destination: nil, kind: :desk, status: :removed}
+over_it_as_a_door_again | {200, %{"approved_at" => "<time>", "desk_machine_id" => "<install a>", "destination" => nil, "id" => "<id>", "kind" => "desk", "node_id" => "<id>", "node_name" => "node-<n>", "port" => 9100, "selected_for_egress" => false, "state" => "approved"}}
+row_once_put_back | %{desk_machine_id: "<install a>", destination: nil, kind: :desk, status: :approved}
 withdrawn_as_a_door_by_another_install | {:ok, :desk, :removed}
 stale_off_another_port | {:error, :not_stale}
 row_after_stale | %{desk_machine_id: "<install a>", destination: nil, kind: :desk, status: :removed}
@@ -32,4 +36,4 @@ row_after_rekinding | %{desk_machine_id: nil, destination: nil, kind: :api, stat
 as_a_door_once_withdrawn | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "api"}}
 as_itself_once_withdrawn | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "api"}}
 row_at_the_end | %{desk_machine_id: nil, destination: nil, kind: :api, status: :declared}
-events_at_the_end | ["declared", "approved", "declared", "declared", "approved", "declared", "approved", "removed", "declared"]
+events_at_the_end | ["declared", "approved", "declared", "declared", "approved", "declared", "approved", "removed", "declared", "approved", "removed", "declared"]
