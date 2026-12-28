@@ -491,7 +491,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     # on the platform's node only by a write made past the API, as here.
     test "carrying a tag is given nothing by a rule to the tag or from it",
          %{one: one, old: old} do
-      move!(one)
+      new = move!(one)
       tags = %{tags: ["tag:edge"]}
       nodes = "/networks/#{one.network}/nodes"
 
@@ -525,6 +525,25 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                {"platform_machine_destination", "$.acls[0].dst[0]"},
                {"platform_machine_source", "$.acls[1].src[0]"}
              ]
+
+      # With the gateway carrying it too, the destination still opens nothing,
+      # at either of them, and is told of both. The source opens what a rule
+      # from the gateway opens, and is told of nothing.
+      {:ok, _grant} =
+        Overlay.set_node_tags(
+          actor(one.network),
+          Repo.get!(Network, one.network),
+          new,
+          ["tag:edge"]
+        )
+
+      assert Enum.sort(codes(policy!(one, old, policy))) == [
+               {"gateway_destination", "$.acls[0].dst[0]"},
+               {"platform_machine_destination", "$.acls[0].dst[0]"}
+             ]
+
+      assert at_both_ends(one, new, one.laptop) == @the_door
+      assert at_both_ends(one, old, one.laptop) == @nothing
     end
 
     # No door of a tenant's gives a person a claim on the platform's machine.
@@ -562,6 +581,11 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert at_both_ends(one, one.laptop, one.server) == @the_door
       assert at_both_ends(one, old, one.server) == @nothing
 
+      # The autogroup does not name the machine, so the report of what the
+      # rule takes away has the paths and no entry for them.
+      assert [%{sources: [], destinations: [], from_machine: [_ | _]}] =
+               Policies.platform_machine_report().organizations
+
       # The person's own devices to each other: the machine is not one.
       second = join!(one)
       own = %{acls: [rule("autogroup:member", "autogroup:self:#{@door}")]}
@@ -569,6 +593,19 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert at_both_ends(one, one.laptop, second) == @the_door
       assert at_both_ends(one, one.laptop, old) == @nothing
       assert at_both_ends(one, old, one.laptop) == @nothing
+
+      # And written with `autogroup:self` at both ends, which is the one
+      # source it may be.
+      each = %{acls: [rule("autogroup:self", "autogroup:self:#{@door}")]}
+      assert codes(policy!(one, old, each)) == []
+      assert at_both_ends(one, second, one.laptop) == @the_door
+      assert at_both_ends(one, one.laptop, old) == @nothing
+      assert at_both_ends(one, old, one.laptop) == @nothing
+
+      # As a source it does not name the machine. As a destination it is
+      # whatever its rule would pair a source with, the machine among them.
+      assert [%{sources: [], destinations: [%{selector: "autogroup:self", others: 2}]}] =
+               Policies.platform_machine_report().organizations
     end
 
     test "leaves a rule from the gateway the network has now as it was", %{one: one, old: old} do
@@ -871,6 +908,45 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       )
 
       refute agree.(one.server)
+    end
+
+    # A tenant writes neither half of the fact. The node is not one of its
+    # nodes and the machine not one of its subjects, so each door that would
+    # end the claim, move the machine, or end or change the place answers
+    # that there is no such thing, and the node is the platform's machine in
+    # the network as it was.
+    test "is not changed by any door of the tenant's", %{one: one, old: old} do
+      new = move!(one)
+      network = one.network
+      claim = Repo.one!(from(claim in NodeClaim, where: claim.node_id == ^old))
+      machine = claim.machine_id
+
+      held = fn ->
+        {Policies.platform_machines_of(network), Repo.get!(Subject, machine).organization_id,
+         Repo.all(from(claim in NodeClaim, where: claim.node_id == ^old)), place(one, old)}
+      end
+
+      before = held.()
+      assert {MapSet.new([old, new]), Network.platform_id()} == {elem(before, 0), elem(before, 1)}
+
+      doors = [
+        {:put, "/networks/#{network}/subjects/#{machine}", %{kind: "machine", label: "box"}},
+        {:post, "/networks/#{network}/subjects/#{machine}/enrollments", %{}},
+        {:delete, "/networks/#{network}/subjects/#{machine}", %{}},
+        {:put, "/networks/#{network}/nodes/#{old}/services/9999", %{kind: "service"}},
+        {:put, "/networks/#{network}/nodes/#{old}/tags", %{tags: ["tag:edge"]}},
+        {:delete, "/networks/#{network}/nodes/#{old}", %{}},
+        {:put, "/nodes/#{old}/claim-expiry",
+         %{expires_at: "2020-01-01T00:00:00Z", shorten: true}},
+        {:delete, "/nodes/#{old}", %{}},
+        {:put, "/networks/#{Network.platform_id()}/subjects/#{UUIDv7.generate()}",
+         %{kind: "machine", label: "box"}}
+      ]
+
+      for {method, path, body} <- doors do
+        assert call!(one.credential, method, path, 404, body) == %{"error" => "not_found"}
+        assert held.() == before, "#{method} #{path} changed it"
+      end
     end
 
     test "is every one of them with a place in the network, and none for the platform's own",

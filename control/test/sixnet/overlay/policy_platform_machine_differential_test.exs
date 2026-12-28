@@ -94,6 +94,13 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
       assert Compiler.compile(policy, away) == now,
              "the policy compiles otherwise than with the machine's place taken away"
 
+      # The compile a report makes as releases before the gateway's rule did
+      # knows of no such machine, whatever it is handed.
+      earlier = &Map.put(&1, :gateway_as_named, true)
+
+      assert Compiler.compile(policy, earlier.(opts)) ==
+               Compiler.compile(policy, earlier.(%{opts | platform_machines: MapSet.new()}))
+
       if machines == [] do
         assert now == before
       else
