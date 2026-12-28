@@ -170,6 +170,33 @@ func TestALinkWhereTheWatchLockGoesIsNotFollowed(t *testing.T) {
 	if _, err := store.LockWatch(); err == nil {
 		t.Error("the lock was taken through a link")
 	}
+
+	// Nor through a link to a file nothing has locked, which could be
+	// taken, or to a place where there is no file, which would be made.
+	for name, target := range map[string]string{"a file that is free": filepath.Join(base, "free"), "nothing": filepath.Join(base, "absent")} {
+		if name != "nothing" {
+			if err := os.WriteFile(target, nil, filePerm); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Remove(filepath.Join(dir, watchLockFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, watchLockFile)); err != nil {
+			t.Fatal(err)
+		}
+		release, err := store.LockWatch()
+		if err == nil {
+			release()
+			t.Errorf("a link to %s: the lock was taken through it", name)
+		}
+		if watched, err := store.Watched(); watched || err == nil {
+			t.Errorf("a link to %s: Watched = %v, %v, want an error and no daemon", name, watched, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(base, "absent")); err == nil {
+		t.Error("a file was made where the link leads")
+	}
 }
 
 // A directory that is another account's, or named by a link, has no lock

@@ -70,7 +70,9 @@ func TestARunningServiceWhoseDaemonDoesNotHoldTheDirectoryIsNotItsService(t *tes
 		if runs || !errors.Is(err, ErrDaemonElsewhere) {
 			t.Fatalf("RunsStateDir = %t, %v, want ErrDaemonElsewhere", runs, err)
 		}
-		if elapsed := time.Since(started); elapsed < o.FreeWait || elapsed > o.FreeWait+3*time.Second {
+		// As long as it was told to, and not the three seconds it waits
+		// when it is told nothing.
+		if elapsed := time.Since(started); elapsed < o.FreeWait || elapsed > o.FreeWait+2*time.Second {
 			t.Errorf("the daemon was given %s to take its directory, want about %s", elapsed, o.FreeWait)
 		}
 		for _, said := range []string{"process 4242", dir, "Nothing was stopped", "run this again"} {
