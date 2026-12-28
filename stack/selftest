@@ -24,6 +24,10 @@ die() { printf 'stack: %s\n' "$*" >&2; exit 1; }
 # The made-up scenarios need no organisations.
 prepare_networks() { :; }
 
+# They are x and y, whatever the real scenarios of those letters are, and
+# begin with no mark: a real one's mark is not theirs.
+unset known_x known_x_step known_y known_y_step
+
 title_x="a made-up scenario"
 title_y="another made-up scenario"
 

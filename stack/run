@@ -228,8 +228,9 @@ build_client() {
     src=$RUN/client-src/client
   fi
   say "building the client${CLIENT_REF:+ at $CLIENT_REF}"
-  jq -n --arg to "$src/cmd/6net-stackprobe/main.go" --arg from "$HERE/probe/main.go" \
-    '{Replace: {($to): $from}}' > "$RUN/overlay.json"
+  jq -n --arg to "$src/cmd/6net-stackprobe" --arg from "$HERE/probe" \
+    '{Replace: {($to + "/main.go"): ($from + "/main.go"), ($to + "/streams.go"): ($from + "/streams.go")}}' \
+    > "$RUN/overlay.json"
   (cd "$src" && export CGO_ENABLED=0 &&
     quietly build-client.log go build -tags "$TAGS" -o "$RUN/bin/6net" ./cmd/6net &&
     quietly build-gateway.log go build -tags "$TAGS" -o "$RUN/bin/6net-gateway" ./cmd/6net-gateway &&

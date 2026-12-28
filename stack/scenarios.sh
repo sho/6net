@@ -3,7 +3,7 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f, k to n and t drive it as
+# The control plane has two tenants here. Scenarios a to f, k to n, t and x drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`. Scenarios p to s
@@ -35,6 +35,7 @@ title_r="a device that logged in takes an organisation's enrolment with the orig
 title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
 title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
+title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -58,6 +59,9 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # the run when it fails anywhere else, or stops without a step saying why,
 # because that is something else that is wrong; and when it passes, so the
 # lines are removed with the fix. README.md has each one under "What it found".
+
+known_x_step="10 s after its path was revoked, the stream one is not closed at both ends"
+known_x="a connection that is open when access to it is withdrawn is not closed yet (README.md, \"What it found\")"
 
 # ---------------------------------------------------------------------------
 
@@ -125,7 +129,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme x-north x-south"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -2155,6 +2159,234 @@ scenario_t() {
 }
 
 # ---------------------------------------------------------------------------
+# Scenario x: a connection that is open already when access to it is
+# withdrawn.
+#
+# Every other scenario asks whether a connection can be opened: fetch makes a
+# new one each time. This one opens connections once and holds them (the
+# probe's /streams and /stream, stack/probe/streams.go): each end sends a line
+# a second, and writes what it sees to $RUN/streams/NAME.dial.json or
+# NAME.listen.json as it happens. From those two files a scenario can tell a
+# stream that flows, one that has gone quiet with neither end told, and one
+# that was closed at an end, and when.
+
+# How long an open connection may last after access to it is withdrawn, in
+# seconds, with the control plane and the head both answering.
+BOUND=10
+
+clock() { jq -n now; } # seconds since 1970, with a fraction
+
+# accepts DEVICE ADDRESS PORT: the device accepts streams there.
+accepts() {
+  [ "$(probe "$1" -o /dev/null -w '%{http_code}' -X POST -G http://probe/streams \
+    --data-urlencode "addr=$2" --data-urlencode "port=$3" --data-urlencode "dir=$RUN/streams")" = 200 ] ||
+    fail "$1 could not accept streams on [$2]:$3"
+}
+
+# flowing NAME: each end of the stream has had a line in the last three
+# seconds, neither has had an error, and no two lines at either end were more
+# than five seconds apart since it was opened. The last is what says a stream
+# flowed all through a time and did not stall and catch up: what was written
+# while it stalled arrives together afterwards, so a count of lines does not
+# show it.
+flowing() {
+  jq -es --argjson now "$(clock)" 'length == 2 and all(.[];
+      (.read_err // "") == "" and (.write_err // "") == "" and .rx > 0 and
+      $now - .last_rx_at < 3 and .longest_gap < 5)' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1
+}
+
+# ends NAME: what each end of the stream has seen, in words. A time is in
+# seconds from $withdrawn, when that is set.
+ends() {
+  jq -rs --argjson now "$(clock)" --argjson w "${withdrawn:-0}" '
+    def at: . - $w | . * 10 | round / 10;
+    def seen:
+      if (.read_err // "") != "" or (.write_err // "") != "" then
+        [ (select((.read_err // "") != "") | "reading ended at \(.read_err_at | at) s with \"\(.read_err)\""),
+          (select((.write_err // "") != "") | "writing at \(.write_err_at | at) s with \"\(.write_err)\"") ] | join(", ")
+      elif $now - .last_rx_at < 3 then
+        "lines still arrive" + (if .longest_gap >= 5 then ", after \(.longest_gap | round) s with none" else "" end)
+      else "no line for \($now - .last_rx_at | round) s, and no error" end;
+    map("at the \(if .side == "dial" then "dialling" else "listening" end) end \(seen)") | join("; ")' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" 2> /dev/null | cut -c1-600 | grep . ||
+    echo "there is no record of it"
+}
+
+# stream NAME FROM FROM-ADDRESS TO-ADDRESS PORT: the device opens a stream of
+# that name and holds it. Tried for half a minute, as reaches is, and then
+# both ends have had a line.
+stream() {
+  local deadline=$((SECONDS + 30))
+  until [ "$(probe "$2" -o "$RUN/stream.body" -w '%{http_code}' -X POST -G http://probe/stream \
+    --data-urlencode "from=$3" --data-urlencode "to=[$4]:$5" --data-urlencode "name=$1" \
+    --data-urlencode "dir=$RUN/streams")" = 200 ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$2 could not open the stream $1 to [$4]:$5 ($(head -c 200 "$RUN/stream.body"))"
+    sleep 0.5
+  done
+  deadline=$((SECONDS + 15))
+  until flowing "$1"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the stream $1 was opened and does not flow: $(ends "$1")"
+    sleep 0.3
+  done
+}
+
+# leased NAME NETWORK SERVICE: a program on this machine that is no device
+# opens a stream of that name to the service through a gateway lease, as a
+# tenant's own server does: the control plane says where to ask and with what,
+# the gateway answers with an address on this machine, and the program
+# connects there. Tried for a minute: the gateway learns of a new service a
+# moment after the control plane does, and refuses the lease until then.
+leased() {
+  local deadline=$((SECONDS + 60)) pid
+  until flowing "$1"; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "no stream $1 through a lease: $(tail -n 1 "$RUN/log/dev-$1-program.log" 2> /dev/null | cut -c1-200) ($(ends "$1"))"
+    pid=$(cat "$RUN/pids/dev-$1-program" 2> /dev/null) || pid=
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then
+      api GET "/networks/$2/services/$3/lease-request" > "$RUN/streams/$1.lease"
+      if [ "$(cat "$RUN/api.status")" = 200 ]; then
+        "$RUN/bin/stackprobe" --lease "$RUN/streams/$1.lease" --name "$1" --streams "$RUN/streams" \
+          >> "$RUN/log/dev-$1-program.log" 2>&1 &
+        echo $! > "$RUN/pids/dev-$1-program"
+      fi
+    fi
+    sleep 1
+  done
+}
+
+# flows WHAT NAME...: every one of the streams flows, and has since it was
+# opened. Given six seconds, for a line that is late on a busy machine.
+flows() {
+  local what=$1 name deadline
+  shift
+  for name in "$@"; do
+    deadline=$((SECONDS + 6))
+    until flowing "$name"; do
+      [ "$SECONDS" -lt "$deadline" ] || fail "$what: the stream $name does not, or did not all the while: $(ends "$name")"
+      sleep 0.5
+    done
+  done
+  ok "$what"
+}
+
+# severed WHEN NAME: within $BOUND seconds of $withdrawn, each end of the
+# stream was told: reading or writing ended with an error there. WHEN is
+# what was withdrawn, as "after ...". A second more is waited than the
+# bound, for the file to be written, and the times in the files are what
+# counts.
+severed() {
+  until jq -es --argjson w "$withdrawn" --argjson bound "$BOUND" 'length == 2 and all(.[];
+      [(.read_err_at // empty), (.write_err_at // empty)] | length > 0 and min - $w <= $bound)' \
+    "$RUN/streams/$2.dial.json" "$RUN/streams/$2.listen.json" > /dev/null 2>&1; do
+    [ "$(jq -n --argjson w "$withdrawn" --argjson bound "$BOUND" 'now - $w > $bound + 1')" = false ] ||
+      fail "$BOUND s $1, the stream $2 is not closed at both ends: $(ends "$2")"
+    sleep 0.5
+  done
+  ok "$1, the stream $2 is closed at both ends: $(ends "$2")"
+}
+
+# paused PART URL SECONDS: the process of that part of the stack (control,
+# head) is stopped where it stands for that long, and goes on. Before it goes
+# on it is asked for URL, which it answers when it runs: a part that answers
+# was not stopped, and what follows would say nothing about a part that cannot
+# be asked. Nothing between the stop and the going on can end the scenario, so
+# the part is never left stopped.
+paused() {
+  local answered=
+  kill -STOP "$(cat "$RUN/pids/$1")"
+  sleep "$3"
+  curl -s -o /dev/null --max-time 2 "$2" && answered=1
+  kill -CONT "$(cat "$RUN/pids/$1")"
+  [ -z "$answered" ] || fail "the $1 process was stopped, and $2 still answered: nothing was learned"
+}
+
+scenario_x() {
+  local north south ada bob a_n a_s b_n b_s node revoked at given running service withdrawn all="one kept two lease-north lease-south"
+  north=$(net x-north)
+  south=$(net x-south)
+  ada=$(person x-ada "$north" "$south")
+  bob=$(person x-bob "$north" "$south")
+  device x1 "$north" "$ada"
+  device x2 "$north" "$bob"
+  a_n=$(address x1 "$north")
+  a_s=$(address x1 "$south")
+  b_n=$(address x2 "$north")
+  b_s=$(address x2 "$south")
+  node=$(node x1)
+  mkdir -p "$RUN/streams"
+
+  # Two devices that are each in two organisations. Between them: two streams
+  # in the first organisation, each on a path of its own, and one in the
+  # second. And into the second device from a program on this machine: a
+  # stream through a gateway lease in each organisation.
+  accepts x2 "$b_n" 9101
+  accepts x2 "$b_n" 9102
+  accepts x2 "$b_n" 9103
+  accepts x2 "$b_s" 9201
+  accepts x2 "$b_s" 9203
+  revoked=$(share x2 "$north" 9101 x1)
+  share x2 "$north" 9102 x1 > /dev/null
+  share x2 "$south" 9201 x1 > /dev/null
+  stream one x1 "$a_n" "$b_n" 9101
+  stream kept x1 "$a_n" "$b_n" 9102
+  stream two x1 "$a_s" "$b_s" 9201
+  service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
+  leased lease-north "$north" "$service"
+  leased lease-south "$south" \
+    "$(api_ok PUT "/networks/$south/nodes/$(node x2)/services/9203" '{"kind": "api", "approve": true}' | jq -er .id)"
+  flows "five streams are open: three between two devices, two in one organisation and one in another, and one through a gateway lease into each" $all
+
+  # What must not close a connection comes first, so that it is tried on
+  # every run, whatever comes of the rest.
+
+  # A claim that is renewed before its time was never withdrawn. Whether
+  # that held is asked below, once the control plane's job that finds a claim
+  # due, which runs every minute, has had the minute.
+  at=$(jq -rn 'now + 20 | todate')
+  given=$(clock)
+  api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
+  sleep 10
+  api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
+  [ "$(claim "$node")" = "null false" ] || fail "the renewed claim is $(claim "$node")"
+  ok "the tenant gave its claim on the dialling device 20 seconds, and renewed it after 10"
+
+  # A part of the stack that cannot be asked is not a withdrawal either.
+  paused control "$CONTROL/healthz" 30
+  running=$(clock)
+  flows "with the control plane stopped for 30 seconds, every stream flowed throughout" $all
+  paused head "$HEAD/health" 30
+  flows "and with the head stopped for 30 seconds" $all
+
+  sleep "$(jq -n --argjson r "$running" '[$r + 65 - now, 0] | max | ceil')"
+  flows "the renewed claim closed nothing: $(jq -n --argjson g "$given" 'now - $g - 20 | round') s after the time it had been given, the last 65 with the control plane running, every stream flows" $all
+
+  # Then what must. A path is revoked while another still joins the same two
+  # addresses, so the two devices stay peers and no new connection to the
+  # port is let in.
+  withdrawn=$(clock)
+  api_ok DELETE "/networks/$north/reach/$revoked" > /dev/null
+  severed "after its path was revoked" one
+  blocked "and no new connection is let in on that port" x1 "$a_n" "$b_n" 9101
+  flows "the stream on the path that was not revoked, the other organisation's, and both leases go on" kept two lease-north lease-south
+
+  # The dialling device's person leaves the first organisation. The device
+  # stays up: it is still in the second.
+  withdrawn=$(clock)
+  api_ok DELETE "/networks/$north/members/$ada" > /dev/null
+  severed "after the device's person left the organisation" kept
+  flows "the same device's stream in its other organisation goes on, and both leases" two lease-north lease-south
+  kill -0 "$(cat "$RUN/pids/dev-x1")" 2> /dev/null || fail "the device's daemon stopped when its person left one of its two organisations"
+
+  # A service a lease is open to is removed. The device that had it is still
+  # the gateway's peer, through its other services.
+  withdrawn=$(clock)
+  api_ok DELETE "/networks/$north/services/$service" > /dev/null
+  severed "after the service it was leased to was removed" lease-north
+  flows "the lease into the other organisation goes on, and the stream there" lease-south two
+}
+
+# ---------------------------------------------------------------------------
 
 stop_devices() {
   local f
@@ -2167,7 +2399,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e k l m n g h i j p q r s u t"
+ORDER="f a b c d e k l m n g h i j p q r s u x t"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=

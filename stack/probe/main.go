@@ -18,9 +18,10 @@
 // enrolment for the daemon to present when the directory is held, and brings
 // the node up a second time itself when it is not.
 //
-// It is not part of the client. stack/run compiles it into the client module
-// with `go build -overlay`, so it is built against whichever client and
-// engine are under test and nothing in client/ is touched.
+// It is not part of the client. stack/run compiles it, this file and
+// streams.go, into the client module with `go build -overlay`, so it is built
+// against whichever client and engine are under test and nothing in client/
+// is touched.
 package main
 
 import (
@@ -65,7 +66,7 @@ func main() {
 }
 
 func run(ctx context.Context) int {
-	var dir, socket, origin, file, hostname, answer, say string
+	var dir, socket, origin, file, hostname, answer, say, lease, name, streams string
 	var leave, writeUnit bool
 	var serviceRoot string
 	flag.StringVar(&dir, "state-dir", "", "device state directory (absolute)")
@@ -78,9 +79,15 @@ func run(ctx context.Context) int {
 	flag.BoolVar(&writeUnit, "write-unit", false, "write under --service-root the unit `6net install` writes for --state-dir, start nothing, and stop")
 	flag.StringVar(&answer, "answer", "", "be a program on this machine and no device: serve HTTP on this address")
 	flag.StringVar(&say, "say", "", "what --answer answers")
+	flag.StringVar(&lease, "lease", "", "be a program on this machine and no device: hold a stream through the gateway lease this file asks for")
+	flag.StringVar(&name, "name", "", "the name of --lease's stream")
+	flag.StringVar(&streams, "streams", "", "the directory --lease's end of the stream is written to")
 	flag.Parse()
 	if answer != "" {
 		return fail(local(ctx, answer, say))
+	}
+	if lease != "" {
+		return fail(leased(ctx, lease, name, streams))
 	}
 	if writeUnit && dir != "" && serviceRoot != "" {
 		return fail(writeUnitUnder(serviceRoot, dir))
@@ -289,6 +296,8 @@ func stage(p sixnet.ProductConfig, file, origin string) error {
 // /fetch answers 200 with the body the peer sent, or 502 with why not. It
 // gives up after timeout=, four seconds unless said.
 //
+// The two that hold a stream open, /streams and /stream, are in streams.go.
+//
 // /verify is what control/README.md has an operator do with openssl s_client
 // to see which root signed the certificate a gateway serves: the roots are
 // PEM, and the certificate has to verify under them alone, for the address
@@ -431,5 +440,6 @@ func handler(node *atomic.Pointer[tsnode.Node]) http.Handler {
 		io.WriteString(w, hex.EncodeToString(sum[:]))
 	})
 
+	streamHandlers(mux, node)
 	return mux
 }

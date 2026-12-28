@@ -23,10 +23,30 @@ import (
 const Path = "/overlay/self/config"
 
 const (
-	// pullTimeout bounds one request. The mothership holds a poll open for up
-	// to sixty seconds, so anything near that is a normal answer and only a
-	// margin above it is a hung connection.
-	pullTimeout = 90 * time.Second
+	// pollWindow is how long the mothership is asked to hold one poll open
+	// (`timeout_ms`), and it is the client that names it because the client is
+	// the one that cannot tell a quiet poll from a dead one. The poll is one
+	// request on one connection through the overlay, already written; a gateway
+	// that restarts forgets the connection, and nothing is ever sent on it
+	// again that the gateway could refuse. The overlay's connections carry no
+	// keep-alive and the gateway speaks HTTP/1.1, which has no ping. So the
+	// only thing that ends such a poll is its bound, and the window is what
+	// the bound is counted from.
+	//
+	// Thirty seconds is two asks a minute from an idle node where the
+	// mothership's own ceiling of sixty would be one. Keep-alive on the
+	// connections the overlay makes would let this go back to sixty.
+	pollWindow = 30 * time.Second
+
+	// pollMargin is what one ask is allowed beyond its window: the answer to a
+	// poll that closed with nothing to say still has to cross the overlay.
+	// Past the window and this, nothing is coming.
+	pollMargin = 3 * time.Second
+
+	// abandonGap is the least time between two asks given up on somebody
+	// else's word (Abandon). It is what keeps a gateway that drops its
+	// connections over and over from turning this loop into one ask each time.
+	abandonGap = 5 * time.Second
 
 	// defaultMinPoll is the floor between two pulls. The long poll is what
 	// paces this loop, and this is only what keeps a mothership answering
@@ -47,6 +67,12 @@ var ErrUnchanged = errors.New("config: unchanged")
 // node yet. Also not a failure — the render is queued, and a node serves
 // nothing until it holds a document.
 var ErrNotRendered = errors.New("config: nothing rendered for this node yet")
+
+// ErrAbandoned is an ask this client gave up itself, on being told the
+// connection it was made on is gone (Abandon). Nothing was learnt about the
+// mothership or this node's place, so it is neither a failure nor an answer:
+// Run asks again at once.
+var ErrAbandoned = errors.New("config: the poll's connection was dropped; asking again")
 
 // CapverTooOldError is a 426: this binary speaks a node_capver below the
 // mothership's floor. The floor is in the body because it is the one refusal
@@ -129,10 +155,21 @@ type Client struct {
 	// intends to retry. Nil is silence, which is what a test wants.
 	Log func(format string, args ...any)
 
+	// window is what `timeout_ms` names and bound is what one ask is given;
+	// gap is the least time between two abandoned asks. Fields and not the
+	// constants so the tests do not spend half a minute proving each.
+	window, bound, gap time.Duration
+
 	mu       sync.Mutex
 	revision int64
 	ready    bool
 	retry    backoff
+
+	// The ask in flight: when it was sent and how to end it. give is nil
+	// between asks and once an ask has been answered.
+	asked     time.Time
+	give      context.CancelCauseFunc
+	abandoned time.Time
 }
 
 // New builds a client for one node.
@@ -163,7 +200,7 @@ type Client struct {
 // resume point and nothing here reads it as one.
 func New(baseURL string, node state.Node, store *state.Store, hop overlayhttp.Hop) *Client {
 	if hop == nil {
-		hop = overlayhttp.Unpinned(&http.Client{Timeout: pullTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }})
+		hop = overlayhttp.Unpinned(&http.Client{Timeout: pollWindow + pollMargin, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }})
 	}
 
 	return &Client{
@@ -173,6 +210,9 @@ func New(baseURL string, node state.Node, store *state.Store, hop overlayhttp.Ho
 		http:       hop,
 		MinPoll:    defaultMinPoll,
 		revision:   state.NoRevision,
+		window:     pollWindow,
+		bound:      pollWindow + pollMargin,
+		gap:        abandonGap,
 	}
 }
 
@@ -205,7 +245,13 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	// client's: the connector's HTTP client dials through the overlay and has
 	// no Timeout of its own, so without this a pull that never answers is a
 	// loop that never turns again.
-	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
+	//
+	// Under it, the handle Abandon ends this ask by. It is taken before the
+	// request is made and given back as soon as there is an answer, so an ask
+	// is only ever given up while it is still waiting for one.
+	ctx, give := context.WithCancelCause(ctx)
+	defer give(nil)
+	ctx, cancel := context.WithTimeout(ctx, c.bound)
 	defer cancel()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+Path, nil)
@@ -220,6 +266,11 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	if revision >= 0 {
 		query.Set("since", strconv.FormatInt(revision, 10))
 	}
+
+	// How long to hold this ask open when there is nothing to say. Named on
+	// every ask, so the bound above is the window plus a margin whatever the
+	// mothership's own ceiling is; see pollWindow.
+	query.Set("timeout_ms", strconv.FormatInt(c.window.Milliseconds(), 10))
 
 	// The roots this request is about to be verified with. 6net replaces its
 	// gateway's root only once every node has named the new one here, so this
@@ -245,7 +296,22 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	request.Header.Set("X-Node-Capver", strconv.Itoa(version.NodeCapver))
 	request.Header.Set("Accept", "application/json")
 
+	c.asking(give)
 	response, err := c.http.Do(request)
+	c.answered()
+
+	// Given up, and not failed: an ask that ended because Abandon ended it,
+	// or one whose answer began to arrive in the instant it did, which can no
+	// longer be read. One that failed by itself is a failure whatever was said
+	// about its connection afterwards.
+	if context.Cause(ctx) == ErrAbandoned &&
+		(err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrAbandoned)) {
+		if response != nil {
+			response.Body.Close()
+		}
+		return nil, ErrAbandoned
+	}
+
 	if err != nil {
 		// A transport failure is the overlay being unreachable, which is the
 		// thing the backoff exists for.
@@ -254,6 +320,51 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 	defer response.Body.Close()
 
 	return decode(response)
+}
+
+func (c *Client) asking(give context.CancelCauseFunc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked, c.give = time.Now(), give
+}
+
+func (c *Client) answered() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.give = nil
+}
+
+// Abandon ends the ask in flight, if it was sent before `before`, and has Run
+// ask again at once.
+//
+// It is for whoever shares this client's way to the gateway and has just seen
+// that way fail: another request reset on a connection kept from before, or
+// answered on a new connection after one could not be made. A gateway that
+// dropped one connection dropped them all, and the poll is the one that cannot
+// find out for itself (see pollWindow). `before` is when the request that
+// found out was sent: an ask sent since then is left alone, because it went
+// out after the gateway had gone and finds out as that request did.
+//
+// It does nothing between asks, to an ask that has been answered, or within
+// abandonGap of the last ask it ended, so the most it adds is one ask in that
+// gap however often it is called. An ask it leaves alone still ends at its own
+// bound.
+func (c *Client) Abandon(before time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.give == nil || !c.asked.Before(before) {
+		return
+	}
+
+	now := time.Now()
+	if !c.abandoned.IsZero() && now.Sub(c.abandoned) < c.gap {
+		return
+	}
+
+	c.abandoned = now
+	c.give(ErrAbandoned)
+	c.give = nil
 }
 
 func decode(response *http.Response) (*Document, error) {
@@ -411,8 +522,11 @@ func (c *Client) Run(ctx context.Context, apply func(*Document) error) error {
 		// report anywhere else: it comes back, waits, and comes back again. A
 		// node whose gateway has stopped signing peer headers would otherwise
 		// sit silent for as long as it takes somebody to notice.
-		if err != nil && !errors.Is(err, ErrUnchanged) && !errors.Is(err, ErrNotRendered) &&
-			ctx.Err() == nil {
+		switch {
+		case ctx.Err() != nil, err == nil, errors.Is(err, ErrUnchanged), errors.Is(err, ErrNotRendered):
+		case errors.Is(err, ErrAbandoned):
+			c.logf("%v", err)
+		default:
 			c.logf("error: %v; trying again in %s", err, wait)
 		}
 
@@ -436,6 +550,14 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 		revision = state.NoRevision
 	}
 	doc, err := c.pull(ctx, revision)
+	if errors.Is(err, ErrAbandoned) {
+		// Straight back, with no wait and no probe of another gateway: the
+		// ask was given up because its connection was, which says nothing
+		// about this gateway or this node's place behind it. If the gateway
+		// is not back, the ask that follows fails as any other does.
+		return 0, err
+	}
+
 	var transport *url.Error
 	if c.Failover != nil && ctx.Err() == nil && (UnknownPeer(err) || OrganizationClosed(err) || ClaimExpired(err) || errors.As(err, &transport)) {
 		doc, err = c.Failover(ctx, err)
