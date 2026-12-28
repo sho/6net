@@ -52,6 +52,38 @@ defmodule SixnetWeb.Api.LockOrderTest do
     end
   end
 
+  # A Desk door takes the locks that changes to a Desk's links take
+  # (`Sixnet.Overlay.Services.lock_door_organizations/1`), the organization's
+  # exits' among them, which nothing else about declaring or approving a
+  # service takes. Counted, since a door takes them at two places: before it
+  # reads the port, and before it appends. Withdrawing any service takes the
+  # exits' lock once more, for the exit it may have been.
+  test "a Desk door takes its links' locks where no other kind does", ctx do
+    links = fn taken -> Enum.count(taken, &(&1 == "org_egress_events:org:")) end
+
+    for {kind, port, expected} <- [
+          {"desk", 7443, [declared: 4, approved: 2, removed: 3, declared_again: 4]},
+          {"ssh", 22, [declared: 0, approved: 0, removed: 1, declared_again: 0]},
+          {"api", 8080, [declared: 0, approved: 0, removed: 1, declared_again: 0]}
+        ] do
+      path = "#{ctx.base}/nodes/#{ctx.node}/services/#{port}"
+      declared = locks(ctx, :put, path, %{kind: kind})
+      %{"services" => services} = call!(ctx.credential, :get, "#{ctx.base}/services", 200)
+      %{"id" => id} = Enum.find(services, &(&1["port"] == port))
+      approved = locks(ctx, :put, "#{ctx.base}/services/#{id}/approval", %{})
+      removed = locks(ctx, :delete, "#{ctx.base}/services/#{id}", %{})
+      again = locks(ctx, :put, path, %{kind: kind})
+
+      assert {kind,
+              [
+                declared: links.(declared),
+                approved: links.(approved),
+                removed: links.(removed),
+                declared_again: links.(again)
+              ]} == {kind, expected}
+    end
+  end
+
   test "opening an operator's path and ending it", ctx do
     service = service!(ctx.credential, ctx.network, ctx.machine, 22, "ssh")
 
