@@ -2,8 +2,12 @@ package egress
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -158,4 +162,132 @@ func TestServiceStopsOnContextCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("relays did not drain after ctx cancel")
 	}
+}
+
+// One service is started by itself, and only if the document approves it:
+// the caller names an organization and a port, and a service the document
+// does not hold there, holds unapproved, or holds as another kind is not
+// bound. Serving it would be the node approving its own exit.
+func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T) {
+	cfg := Config{
+		Services: []ServiceConfig{
+			{Kind: "egress", Org: "acme", Port: 8443, State: "declared"},
+			{Kind: "gateway", Org: "acme", Port: 443, State: "approved"},
+			{Kind: "egress", Org: "beta", Port: 9443, State: "approved"},
+			{Kind: "egress", Org: "gamma", Port: 9443, State: "approved"},
+		},
+		Addresses: map[string]string{"acme": "fd06:6e7:0:1::a", "beta": "fd06:6e7:0:2::a"},
+	}
+
+	for what, asked := range map[string]struct {
+		org  string
+		port int
+	}{
+		"an egress service that is only declared":        {"acme", 8443},
+		"an approved service of another kind":            {"acme", 443},
+		"another port than the approved service's":       {"beta", 8443},
+		"an organization the document has no service in": {"delta", 9443},
+		"an organization this node has no address in":    {"gamma", 9443},
+	} {
+		fake := &fakeListenerFactory{}
+		if serving, err := StartService(cfg, fake, asked.org, asked.port); err == nil {
+			serving.Stop()
+			t.Errorf("%s was served", what)
+		}
+		if fake.ln != nil {
+			t.Errorf("%s was bound, on %s", what, fake.listened)
+		}
+	}
+
+	fake := &fakeListenerFactory{}
+	serving, err := StartService(cfg, fake, "beta", 9443)
+	if err != nil {
+		t.Fatalf("the approved service was not served: %v", err)
+	}
+	defer serving.Stop()
+	if fake.listened != "[fd06:6e7:0:2::a]:9443" {
+		t.Errorf("the approved service was bound on %q, want this node's address in its organization and its port", fake.listened)
+	}
+}
+
+// loopbackListeners binds on loopback where the overlay would be, and keeps
+// the listener it gave.
+type loopbackListeners struct{ ln net.Listener }
+
+func (l *loopbackListeners) Listen(netip.Addr, uint16) (net.Listener, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	l.ln = ln
+	return ln, err
+}
+
+// Stop is what lets one listener be ended while others serve, and its address
+// and port be bound again at once: when it returns nothing answers there, the
+// tunnel that was open is closed, and its close has been reported.
+func TestStopHasClosedTheListenerAndItsTunnelsWhenItReturns(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		for {
+			conn, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(conn, conn) }()
+		}
+	}()
+
+	relay, reports, unused := newTestRelay(t, `{"decision":"admit","fact_id":"f-1"}`)
+	_ = unused.Close()
+
+	factory := &loopbackListeners{}
+	serving, err := StartService(Config{
+		Services:  []ServiceConfig{{Kind: "egress", Org: "acme", Port: 8443, State: "approved"}},
+		Addresses: map[string]string{"acme": "fd06:6e7:0:1::a"},
+		Admit:     relay.Admit,
+		Peers:     func(netip.Addr) PeerResolver { return relay.Peers },
+		Lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("2606:4700::1111")}, nil
+		},
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", upstream.Addr().String())
+		},
+	}, factory, "acme", 8443)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader, tunnel, status := connect(t, factory.ln, "example.test:443")
+	defer tunnel.Close()
+	if !strings.Contains(status, "200") {
+		t.Fatalf("the tunnel was answered %q, want 200", status)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		serving.Stop()
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop had not returned five seconds on, with one tunnel open")
+	}
+
+	if reports.seen() == "" {
+		t.Error("Stop returned before the open tunnel's close was reported")
+	}
+	if conn, err := net.DialTimeout("tcp", factory.ln.Addr().String(), time.Second); err == nil {
+		conn.Close()
+		t.Error("the listener still took a connection after Stop returned")
+	}
+	_ = tunnel.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadAll(reader); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Error("the tunnel was still open after Stop returned")
+	}
+
+	// A second Stop finds nothing to do.
+	serving.Stop()
 }

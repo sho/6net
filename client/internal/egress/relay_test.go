@@ -151,6 +151,51 @@ func TestRelayRefusesAnUnallowlistedLiteralBeforeAdmit(t *testing.T) {
 	}
 }
 
+// The literals a relay may be asked for change while it serves. The list it
+// is given then judges the next request, whatever the caller does with its
+// own copy afterwards. Admit refuses everything here, so a request that got
+// as far as being asked is told apart from one the list stopped by its reason.
+func TestALiteralListGivenToAServingRelayJudgesTheNextRequest(t *testing.T) {
+	relay, _, ln := newTestRelay(t, `{"decision":"refuse","reason":"asked"}`)
+	go relay.Serve(ln)
+
+	reason := func(target string) string {
+		t.Helper()
+		reader, conn, status := connect(t, ln, target)
+		defer conn.Close()
+		if !strings.Contains(status, "403") {
+			t.Fatalf("%s was answered %q, want 403", target, status)
+		}
+		line, _ := reader.ReadString('\n')
+		return line
+	}
+	stoppedByTheList := func(target, when string) {
+		t.Helper()
+		if got := reason(target); !strings.Contains(got, "not allowlisted as a literal") {
+			t.Errorf("%s: %s was not stopped by the list: %q", when, target, got)
+		}
+	}
+	asked := func(target, when string) {
+		t.Helper()
+		if got := reason(target); !strings.Contains(got, "refused: asked") {
+			t.Errorf("%s: %s did not get as far as being asked: %q", when, target, got)
+		}
+	}
+
+	stoppedByTheList("93.184.216.34:443", "with no list")
+
+	given := []string{"93.184.216.34"}
+	relay.SetLiteralAllow(given)
+	asked("93.184.216.34:443", "with the literal on the list")
+
+	given[0] = "93.184.216.35"
+	asked("93.184.216.34:443", "after the caller changed its own copy")
+	stoppedByTheList("93.184.216.35:443", "after the caller changed its own copy")
+
+	relay.SetLiteralAllow(nil)
+	stoppedByTheList("93.184.216.34:443", "with the list taken away")
+}
+
 // A WhoIs that answers an invalid/zero address is an unattributable peer: the
 // relay refuses it before asking Admit, so an invalid src can never be judged
 // against — and misattributed to — an org's egress policy. Admit points at an

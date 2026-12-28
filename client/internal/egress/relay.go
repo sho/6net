@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -54,7 +55,9 @@ type Relay struct {
 	// LiteralAllow are the org's allowlist entries that are IP literals; an
 	// IP-literal CONNECT target is refused unless it is one of these. It is
 	// sourced from the config document's egress.literal_allow by the service
-	// wiring — the relay itself caches no allowlist.
+	// wiring — the relay itself caches no allowlist. Set it here before the
+	// relay serves; once it serves, a document that changes the list is given
+	// to it with SetLiteralAllow.
 	LiteralAllow []string
 
 	// HeaderDeadline bounds how long an accepted connection may take to send its
@@ -62,7 +65,8 @@ type Relay struct {
 	// so the test can drive the path in milliseconds — nothing configures it.
 	HeaderDeadline time.Duration
 
-	// mu guards the two connection sets, the in-flight counter, and the shutdown flag.
+	// mu guards the two connection sets, the in-flight counter, the shutdown
+	// flag, and LiteralAllow once the relay serves.
 	//
 	// accepted holds every connection the accept loop has handed to handle,
 	// from the moment it is accepted until handle returns. A connection blocked
@@ -136,6 +140,22 @@ func (r *Relay) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// SetLiteralAllow replaces the literals this relay may be asked for, while it
+// serves. The next request is judged by the new list. A tunnel that is open
+// is left as it is: the list is asked when a tunnel is asked for, and not
+// again.
+func (r *Relay) SetLiteralAllow(literals []string) {
+	r.mu.Lock()
+	r.LiteralAllow = slices.Clone(literals)
+	r.mu.Unlock()
+}
+
+func (r *Relay) literalAllow() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.LiteralAllow
 }
 
 // accept registers a freshly accepted connection and increments the in-flight
@@ -246,7 +266,7 @@ func (r *Relay) handle(client net.Conn) {
 	// An IP literal is refused before anything else is asked, unless the org
 	// allowlisted that exact literal, so a bare literal never even reaches the
 	// mothership as a question.
-	if err := CheckTarget(host, r.LiteralAllow); err != nil {
+	if err := CheckTarget(host, r.literalAllow()); err != nil {
 		writeStatus(client, http.StatusForbidden, err.Error())
 		return
 	}
