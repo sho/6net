@@ -235,14 +235,24 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		// that directory's name has come to lead to while a person was
 		// being asked (sixnet.Service.Of).
 		uninstalled, err := sixnet.Release(ctx, departure, installed{deps: deps, svc: svc.Of(departure)}, stderr)
-		if err != nil {
+		// The service removed and the resolver not put back after it is no
+		// reason to leave the device on 6net: the leave goes on, and ends
+		// with that.
+		var resolver *sixnet.ResolverError
+		if err != nil && !errors.As(err, &resolver) {
 			return err
 		}
 		if err := departure.Leave(ctx); err != nil && uninstalled {
 			// The service is gone, and "nothing was removed" is no longer so.
+			if resolver != nil {
+				return fmt.Errorf("%w\nAnd %w", sixnet.Unfinished(err), resolver)
+			}
 			return sixnet.Unfinished(err)
 		} else if err != nil {
 			return err
+		}
+		if resolver != nil {
+			return resolver
 		}
 		return nil
 	}

@@ -61,6 +61,12 @@ func (s *Store) Info() (os.FileInfo, error) {
 	return s.held.Stat()
 }
 
+// Directory is the directory a store holds open, for a caller that keeps a
+// file of its own beside the store's and writes or deletes it by way of what
+// was opened (accountscli.AuthStore.SaveIn and ClearIn), as the store reads
+// and deletes its own. A store that holds none has none to give.
+func (s *Store) Directory() *os.File { return s.held }
+
 // Lock takes the directory a held store is on, as Exclusive takes one, and
 // is ErrBusy when something else has it. It is kept until Close.
 func (s *Store) Lock() error {

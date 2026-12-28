@@ -13,14 +13,14 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about twenty-seven minutes
-on a Mac: about fourteen for scenarios a to f, k to n, t and x
-(`--no-accounts`), of which t is about four and x a little over two, and about
+on a Mac: about fifteen for scenarios a to f, k to n, t, v and x
+(`--no-accounts`), of which v is about three and x a little over two, and about
 twelve for g to j and p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
-[wrong](#what-it-found) (scenario x is, now). It exits 0 only if nothing failed.
+[wrong](#what-it-found) (scenarios v and x are, now). It exits 0 only if nothing failed.
 
 A mark names the step that is expected to fail, and says what is wrong. The
 scenario is `XFAIL` only when it fails at that step. If it fails at another
@@ -48,7 +48,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n, t and x drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n, t, v and x drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -118,9 +118,10 @@ and holds open, and not on requests.
 | q | A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute: `6net login` leaves the enrolment for the daemon, which presents it and says so in its log |
 | r | A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives, which is the control plane's and not the accounts service's that the device holds. It is not refused: the command says that the machine keeps the origin it has and that the one given is not used, and adds the device. It is the same node and the same daemon, holds the origin it held, keeps its address and gains one, and reaches a peer in the organisation from its address there |
 | s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
-| t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. The control plane is restarted too, as a deploy of it during a replacement would: it comes back with the same two roots, still counts both devices as holding the staged one, and gives each device a configuration made after it. Every certificate from there on is signed by a control plane that read the new root's key back from its database. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs last |
+| t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. The control plane is restarted too, as a deploy of it during a replacement would: it comes back with the same two roots, still counts both devices as holding the staged one, and gives each device a configuration made after it. Every certificate from there on is signed by a control plane that read the new root's key back from its database. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs after every other but v |
 | u | One device, two tenants, and each tenant's claim on it lapses and is renewed in turn. A device the scripted tenant enrolled is added to a person's account, so the scripted tenant's claim is the older and the device's gateway is its. That claim lapses: the device is out of the scripted tenant's organisation, and its traffic in the person's goes on. The accounts tenant is asked what it is shown of the device (`GET /networks/N/nodes/ID/world`: its configuration and rules, with their revisions and times) before the lapse, during it and after the renewal, and the three answers must be the same to the byte. Then the other way round: the accounts tenant's claim lapses and is renewed, the device's traffic in the scripted tenant's organisation goes on, and the scripted tenant's three readings must be the same. The device's daemon runs throughout and ends holding both addresses. |
 
+| v | A place two devices shared ends, and each time nothing should pass between them and neither should list the other, within the half minute the harness allows; the seconds it took are printed. A person with two devices has their membership ended, by the call a tenant makes and with no device removed: the control plane says neither device may reach the other, neither does, and both stop by themselves as revoked. One of two people has theirs ended: nothing passes either way, the other person's device stops listing theirs and runs on. An organisation exports two devices to another over a [link](../docs/policy.md#links-between-organisations), and the link is revoked: the device that reached them reaches and lists neither, and each holds only its own organisation's address again. Paths are revoked while a device [waits for a gateway](#a-gateway-that-is-not-there): to a device that waits, from one that waits, between two that wait, and to one that waits from a device that keeps another path to it; the device that waits should stop listing a peer it has no path with, and should still reach the listener of the gateway it waits for. Last, a device's only place is ended and the device is [not removed](#a-gateway-that-is-not-there): nothing should pass to it or from it, no peer should list it, and it should hold no address and list no peer while its daemon runs on. It is expected to fail at the path between two devices that wait until a fix lands: see [what it found](#what-it-found). This scenario runs last |
 | x | A connection that is open already when access to it is withdrawn. Two devices are each in two organisations. Five streams are opened and held, with a line each way every second: two between the devices in the first organisation, each on a path of its own, one between them in the second, and one from a program on this machine through a gateway lease into each organisation. First what must close nothing. The tenant gives its claim on the dialling device twenty seconds and renews it after ten; the control plane is stopped where it stands for thirty seconds, and then the head; and after the control plane's job that finds a claim due has had its minute, all five streams still flow and none has gone five seconds without a line. Then what must close a connection, within ten seconds and at both ends, with an error at each. A path is revoked while the other still joins the two devices: its stream is closed and no new connection is let in on the port, while the stream on the other path, the other organisation's, and both leases go on. The dialling device's person leaves the first organisation: the remaining stream there is closed, the same device's stream in the second organisation goes on, and its daemon keeps running. A service a lease is open to is removed: that lease's stream is closed, and the lease into the other organisation goes on. It is [marked](#what-it-found): no connection is closed today, and it fails at the first of those three |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
@@ -135,8 +136,9 @@ plane itself.
 ### A sign-in that runs out
 
 A sign-in lasts a whole number of days (`DEVICE_SIGN_IN_DAYS`), and no run
-can wait one out. So scenario s moves the time, and that is the one place the
-harness writes what a service keeps. It sets the time in the accounts
+can wait one out. So scenario s moves the time, and that is one of the
+places the harness writes what a service keeps (the others are
+[below](#a-gateway-that-is-not-there)). It sets the time in the accounts
 service's row for the device, marked as not sent yet, and takes the expiry
 off the control plane's claim with the accounts service's credential. That
 is a device from before there was any expiry, and accounts' own end-to-end
@@ -145,6 +147,33 @@ test makes one the same way.
 Everything after that is the services' own doing. The accounts service sends
 the time, the control plane lapses the claim when it passes, and `6net login`
 renews both.
+
+### A gateway that is not there
+
+A device waits for a gateway while any organisation it is in has none that is
+approved, and the control plane renders it nothing new until there is one. An
+organisation is in that state between its gateway being declared and being
+approved, and nothing a tenant may ask puts it there. So scenario v writes it:
+it sets the service of one organisation's gateway back to `declared` in the
+stack's own control database, through the control plane's release, and tells
+the control plane nothing. Two of the scenario's devices are in that
+organisation and in the one the paths are in, and wait from their next render
+on. The scenario reads how each device's last render ended from the same
+database, so that a device it takes to be waiting is.
+
+The gateway's own node is in that organisation too, so it waits as well, and
+while it does it is told of no new device: one that joins then cannot reach
+it to enrol. Every device of the scenario joins before the gateway is taken
+away, and the scenario runs last, because it leaves that organisation without
+its gateway.
+
+The scenario's last device loses its only place and is not removed. Nothing a
+tenant may ask does that either: a person taken out of their last organisation
+has their devices removed. So the scenario calls the control plane's own
+`Sixnet.Overlay.Grants.deactivate/3`, in a second process of the release on
+the stack's database, started the way the release's own tasks are: nothing
+listens there, and the control plane that is running does the renders it
+queues.
 
 Without the relay two devices on one machine still connect, directly: scenario
 a reports its path as `direct`. The relay is there because a relayed path is
@@ -228,8 +257,8 @@ lock is the only thing that tells a `6net` command a daemon is running. A
 probe that did not hold it had `6net login` bring the node up a second time
 beside it, on the same key: the head gave the node's place to the newcomer
 for the seconds the command ran, and the daemon's open poll for its
-configuration then carried nothing until the client's own limit of 90
-seconds. That was this harness's fault and looked like the product's.
+configuration then carried nothing until the client's own limit, 90 seconds
+then. That was this harness's fault and looked like the product's.
 
 It is compiled into the client module with `go build -overlay`, as
 `client/cmd/6net-stackprobe`, so it uses the client's own packages and the
@@ -276,7 +305,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f, k to n, t and x: no accounts service is built or started
+    stack/run --no-accounts         # a to f, k to n, t, v and x: no accounts service is built or started
     stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -343,28 +372,34 @@ run. Each was tried on a kept stack and fails as the first does: neither end
 of its stream is told within the ten seconds. The steps before, which are
 about what must not close a connection, run and pass on every run.
 
-**A device's open poll for its configuration can carry nothing until the
-client's own limit of 90 seconds (scenarios t and s).** The control plane
-answers a poll within a second of a change, and a device whose poll is alive
-has its new configuration that soon: scenario q's device has it a second
-after it is added to a second organisation. Two things leave the poll open
-and dead, and the client has nothing that notices before its limit. When the
-gateway restarts, a request in flight is reset and is made again, and the
-idle poll is not: in scenario t each device is given its next configuration
-when that poll times out, up to 90 seconds after the gateway is back. The
-device's log says so 92 seconds after the poll began (`config: pulling: ...
-context deadline exceeded`), and the configuration follows on the next ask.
-And when a device asks again between a sign-in's lapse and the configuration
-that says so (the next finding), it is refused, waits longer each time before
-it asks again (0.6, 1.9, 3.4, 6.3, 10.4 and then 31.1 seconds in one log),
-and the ask that falls after the configuration is written goes through the
-lapsed organisation's gateway, on a path that has just closed. Nothing
-answers it, and it ends at the client's 90 seconds. In one lapse of six on a
-kept stack the configuration was written at 16:10:01.204; the device had said
-at 16:09:32.5 that it would ask again in 31.1 seconds, by 16:10:20 no longer
-held its address there (`bad local address`), and applied the configuration
-at 16:11:34.300, 93 seconds after it was written. The other five, whose poll
-was open across the lapse, applied theirs 0.7 to 1.7 seconds after.
+**A device that waits for a gateway goes on being served a path that has
+ended (scenario v).** A path revoked while both its ends wait still carries
+traffic, and so does a path to a waiting device from a peer that keeps another
+path to it, while the control plane's `check` says neither is allowed. Where
+only one end waits and the pair has no other path, the path closes, because
+the end that does not wait is rendered without it; the end that waits goes on
+listing the other as a peer. A device whose last place ended and that was not
+removed is rendered nothing either: nothing passes to it or from it, and it
+goes on holding its address and listing its peers. The scenario is marked as
+expected to fail at the path between two waiting devices, and the rest is
+behind that step; a fix is in hand, and the mark goes with it.
+
+**A device that is refused while its sign-in has lapsed can be late with
+the configuration that follows (scenario s).** The control plane answers a
+poll within a second of a change, and a device whose poll is alive has its
+new configuration that soon: scenario q's device has it a second after it is
+added to a second organisation. A device that asks between a sign-in's lapse
+and the configuration that says so (the next finding) is refused, and waits
+longer each time before it asks again (0.6, 1.9, 3.4, 6.3, 10.4 and then 31.1
+seconds in one log). An ask that falls after the configuration is written can
+go through the lapsed organisation's gateway, on a path that has just closed.
+Nothing answers it, and it ends at the client's bound for one ask. That bound
+was 90 seconds when this was measured: in one lapse of six on a kept stack
+the device applied the configuration 93 seconds after it was written, and the
+other five, whose poll was open across the lapse, applied theirs 0.7 to 1.7
+seconds after. The bound is 33 seconds now, and a connection that has failed
+a request is no longer kept for the next; the lapse has not been measured
+again since.
 
 **From the instant a sign-in lapses the control plane answers the device 401,
 up to a minute before it writes the configuration that takes the device out

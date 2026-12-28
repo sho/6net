@@ -1,19 +1,32 @@
 package supervise
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-// OwnsState checks the exact argument emitted by our unit renderers. A
-// mismatched --state-dir must never remove a different device's supervisor.
+// OwnsState reports whether the installed unit is this state directory's, for
+// an `install` that is about to write it over. A mismatched --state-dir
+// must never replace a different device's supervisor.
 //
-// A unit that a client before this one wrote may name the directory by a
-// path that is not plain: with a slash at its end, say. The daemon keeps its
-// identity by the plain path whichever wrote the unit, so that unit is this
-// directory's too, and `install` may write it over, which is what a person
-// is told to do about one (UnitStateDir).
+// A unit the renderers wrote for the directory, by the path it is given
+// here, is its unit. So is one that names it by a path that is not plain: a
+// client before this one may have written one with a slash at its end, the
+// daemon keeps its identity by the plain path whichever wrote the unit, and
+// `install` is what a person is told to run about such a unit
+// (UnitStateDir).
+//
+// And so is one that names the same directory by another name: the service
+// installed on /srv/a/6net and an install asked for /srv/link/6net, with
+// /srv/link a link to /srv/a, are of one directory, by device and inode,
+// and one device. Told apart by their names alone, that install is refused
+// as being for "a different state directory", which it is not. It writes
+// the unit again with the name it was given.
+//
+// An error is a unit that cannot be read, or two names that are not alike
+// and cannot be looked at to compare.
 func OwnsState(opts Options) (bool, error) {
 	o := opts.withDefaults()
 	p, err := platformFor(o)
@@ -33,12 +46,23 @@ func OwnsState(opts Options) (bool, error) {
 	if strings.Contains(string(content), needle) {
 		return true, nil
 	}
+	var dir string
 	if o.GOOS == "darwin" {
-		dir, err := launchdStateDir(string(content))
-		return err == nil && filepath.Clean(dir) == o.StateDir, nil
+		if dir, err = launchdStateDir(string(content)); err != nil {
+			return false, nil
+		}
+	} else {
+		c, err := systemdCommand(string(content))
+		if err != nil || !c.iface {
+			return false, nil
+		}
+		dir = c.dir
 	}
-	c, err := systemdCommand(string(content))
-	return err == nil && c.iface && filepath.Clean(c.dir) == o.StateDir, nil
+	same, err := sameDirectory(filepath.Clean(dir), o.StateDir)
+	if err != nil {
+		return false, fmt.Errorf("the installed service runs on %s, and whether that is %s cannot be told: %w", dir, o.StateDir, err)
+	}
+	return same, nil
 }
 
 // launchdNames is how a plist RenderLaunchd wrote names dir as its state

@@ -183,9 +183,10 @@ type Options struct {
 	// is /proc/<pid>/root.
 	Seen func(pid int, dir string) (os.FileInfo, error)
 	// Apart answers the first place inside the state directory where a
-	// running process has something else mounted than is found here, or ""
-	// for none. Nil is /proc/<pid>/mountinfo and /proc/<pid>/root, or
-	// nothing at all when Seen stands in for /proc.
+	// running process has something else than is found here, under a mount
+	// or at the end of a link, or "" for none. Nil is /proc/<pid>/mountinfo
+	// and /proc/<pid>/root, or nothing at all when Seen stands in for
+	// /proc.
 	Apart func(pid int, dir string) (string, error)
 	// Held is the state directory in hand, open, as the system knows it
 	// (state.Store.Info): its device and inode. When it is set, the unit's
@@ -697,6 +698,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		name := opts.Product.Resolve().Name
 		return fmt.Errorf("%w, so no service can be installed. Nothing was written. Run `%s serve --state-dir %s` under whatever starts programs on this machine, restarting it on any exit", ErrNotBooted, name, opts.StateDir)
 	}
+	if opts.GOOS == "linux" {
+		if err := opts.noDaemonWithoutUnit(p.unitPath); err != nil {
+			return err
+		}
+	}
 	unit, err := opts.unit()
 	if err != nil {
 		return err
@@ -808,6 +814,45 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	}
 	fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
 	return nil
+}
+
+// noDaemonWithoutUnit is nil unless there is no unit file at unitPath and
+// systemd runs a service by that name all the same.
+//
+// A unit whose file was taken away while its service ran, with systemd then
+// told to read its units again, is a service systemd still runs and has no
+// unit for. An install over it would write the unit and enable the service,
+// which starts nothing, since the service is running: it would say the
+// machine is supervised and leave the old daemon on whatever directory, and
+// with whatever binary, it was started with, which nothing can now read. So
+// with no unit file, systemd is asked whether it runs the service, before
+// anything is written, and one that runs is a refusal that says how to stop
+// it. It is not restarted here: nothing says whose daemon it is. Not being
+// able to ask is a refusal too.
+//
+// With a unit file there, what is running is the unit's, and an install
+// that changes the unit restarts it. Under a root that is not the machine's
+// own nobody can be asked, and nobody is (onThisMachine).
+func (o Options) noDaemonWithoutUnit(unitPath string) error {
+	if _, err := os.Lstat(unitPath); !errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if o.Show == nil && o.onThisMachine() != nil {
+		return nil
+	}
+	unit := filepath.Base(unitPath)
+	active, pid, err := o.running(unit)
+	if err != nil {
+		return fmt.Errorf("there is no unit file at %s, and systemd could not be asked whether it runs a service named %s all the same: %w. Nothing was written", unitPath, unit, err)
+	}
+	if pid == 0 && (active == "inactive" || active == "failed") {
+		return nil
+	}
+	is := active
+	if pid != 0 {
+		is = fmt.Sprintf("%s, process %d", active, pid)
+	}
+	return fmt.Errorf("systemd runs a service named %s already (it is %s), and there is no unit file for it at %s: the file was removed while the service ran. An install would write the unit and leave that daemon running as it was started, on a state directory nothing here can read. Nothing was written. Stop it with `systemctl stop %s`, as root, and run install again", unit, is, unitPath, unit)
 }
 
 // loadedState is the supervisor's answer about a label: not held, held and
