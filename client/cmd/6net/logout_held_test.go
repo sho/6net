@@ -207,6 +207,9 @@ func TestLogoutDeletesNothingInADirectorySomethingElseHolds(t *testing.T) {
 	if !strings.Contains(stderr, state.ErrBusy.Error()) {
 		t.Errorf("logout did not say the directory is in use:\n%s", stderr)
 	}
+	if code != 75 {
+		t.Errorf("logout of a directory that is in use exited %d, want 75, the one answer for a directory that is held", code)
+	}
 	if !node.HoldsMachine() {
 		t.Error("the identity was deleted in a directory something else holds")
 	}
