@@ -708,6 +708,156 @@ func TestAnAcceptedConnectionsSourceIsWhoeverConnected(t *testing.T) {
 	}
 }
 
+// A node is asked to dial before its own map has the rule: a gateway is asked
+// for a lease the moment a service is approved, and the host's rules let the
+// connection in while the gateway's own map is still on its way. Until this
+// node's rules have once admitted a connection it dialled, their not admitting
+// it closes nothing, however many maps say so and however long it lasts.
+func TestADialledConnectionItsNodesRulesNeverAdmittedIsClosedByNothing(t *testing.T) {
+	for _, before := range []string{"a map that does not admit it", "no map at all"} {
+		t.Run("held under "+before, func(t *testing.T) {
+			s, clock := record()
+			if before != "no map at all" {
+				s.learn(rules(t, rule(peer+"/128", 443, 443, device+"/128")))
+			}
+			conn := &stub{}
+			s.holdDialled(conn, fl(device, peer, 9301))
+
+			// Ten maps, each with other rules than the last, none of them
+			// for this connection, and a second's sweep between them.
+			for i := range 10 {
+				port := uint16(9400 + i)
+				s.learn(rules(t, rule(peer+"/128", port, port, device+"/128")))
+				clock.pass(Grace)
+				s.sweep()
+			}
+			s.learn(rules(t)) // and a map with no rule at all
+			clock.pass(time.Hour)
+			s.sweep()
+			if conn.isClosed() {
+				t.Fatal("a dialled connection this node's rules never admitted was closed for want of a rule")
+			}
+			if s.count() != 1 {
+				t.Fatalf("the record holds %d connection(s), and it was given one", s.count())
+			}
+			s.mu.Lock()
+			counted := len(s.waiting)
+			s.mu.Unlock()
+			if counted != 0 {
+				t.Fatal("it is being counted towards a close")
+			}
+		})
+	}
+}
+
+// Once its node's rules have admitted it, however late, a dialled connection
+// is held to them like any other: it is closed a grace after they stop.
+func TestADialledConnectionAdmittedLateIsThenHeldToTheRule(t *testing.T) {
+	for _, late := range []time.Duration{0, 5 * time.Second, time.Minute} {
+		t.Run(fmt.Sprintf("admitted after %s", late), func(t *testing.T) {
+			s, clock := record()
+			without := rules(t, rule(peer+"/128", 443, 443, device+"/128"))
+			with := rules(t, rule(peer+"/128", 443, 443, device+"/128"), rule(peer+"/128", 9301, 9301, device+"/128"))
+			conn := &stub{}
+			if late == 0 {
+				s.learn(with) // the rule is there as it is dialled
+				s.holdDialled(conn, fl(device, peer, 9301))
+			} else {
+				s.learn(without)
+				s.holdDialled(conn, fl(device, peer, 9301))
+				for range int(late / time.Second) {
+					clock.pass(time.Second)
+					s.sweep()
+				}
+				s.learn(with)
+			}
+			clock.pass(time.Hour)
+			s.sweep()
+			if conn.isClosed() {
+				t.Fatal("closed while a rule admits it")
+			}
+
+			s.learn(without) // the rule is taken away
+			clock.pass(Grace - time.Millisecond)
+			s.sweep()
+			if conn.isClosed() {
+				t.Fatal("closed inside the grace")
+			}
+			clock.pass(time.Millisecond)
+			s.sweep()
+			if !conn.isClosed() {
+				t.Fatalf("a dialled connection that was admitted is still open %s after its rule went", Grace)
+			}
+		})
+	}
+}
+
+// The two ends of one connection, each with its own record and its own maps.
+// The far end let the connection in by its rules, and closes it by them; the
+// dialling end, whose map with the rule never came, closes nothing and takes
+// nothing away from that.
+func TestTheListeningEndOfAConnectionClosesItByItsOwnRulesWhateverTheDiallingEndKnows(t *testing.T) {
+	dialler, diallerClock := record()
+	listener, listenerClock := record()
+	flow := fl(device, peer, 9301)
+	with := rules(t, rule(peer+"/128", 9301, 9301, device+"/128"))
+
+	dialler.learn(rules(t)) // the dialling node has not been given the rule
+	listener.learn(with)
+	near, far := &stub{}, &stub{}
+	dialler.holdDialled(near, flow)
+	listener.hold(far, flow)
+
+	listener.learn(rules(t)) // access is withdrawn, and the far end learns
+	for _, c := range []*clock{diallerClock, listenerClock} {
+		c.pass(Grace)
+	}
+	dialler.sweep()
+	listener.sweep()
+	if !far.isClosed() {
+		t.Fatalf("the listening end is still open %s after its rules stopped admitting the connection", Grace)
+	}
+	if near.isClosed() {
+		t.Fatal("the dialling end closed a connection its rules never admitted")
+	}
+}
+
+// An accepted connection is held to the rules from the moment it is held,
+// admitted yet or not: a listener's connection that no rule admits when it is
+// accepted is closed a grace later.
+func TestAnAcceptedConnectionNoRuleAdmitsAsItIsAcceptedIsClosedAfterTheGrace(t *testing.T) {
+	s, clock := record()
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := accepted{Listener: inner, set: s}
+	defer ln.Close()
+	s.learn(rules(t, rule("127.0.0.1/32", 1, 1, "127.0.0.1/32"))) // a rule, and not for this port
+
+	dialled, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialled.Close()
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	clock.pass(Grace - time.Millisecond)
+	s.sweep()
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatalf("closed inside the grace: %v", err)
+	}
+	clock.pass(time.Millisecond)
+	s.sweep()
+	if _, err := conn.Write([]byte("x")); !errors.Is(err, ErrWithdrawn) {
+		t.Fatalf("an accepted connection no rule admitted was kept: %v", err)
+	}
+}
+
 // heldNode is a Node whose engine is a listener and a dialler on this machine.
 func heldNode(t *testing.T, opts Options) (*Node, *[]netip.AddrPort) {
 	t.Helper()
@@ -785,16 +935,22 @@ func TestANodeHoldsWhatItDialsAndAcceptsAndNotTheChannelToTheGatewayAtEitherEnd(
 		t.Fatalf("the node's own channel to its gateway was put in the record (%d held)", n.standing.count())
 	}
 
-	// With no rule at all, which is what a device whose claim has lapsed or
-	// that has no place yet is given, everything it dialled is closed and its
-	// channel to its gateway is not.
+	// The node's rules admit the first of the two it dialled and have never
+	// admitted the second. With no rule at all, which is what a device whose
+	// claim has lapsed is given, the first is closed; the second, which only
+	// the far end's rules ever let in, is the far end's to close; and the
+	// channel to the gateway is not closed.
 	clock := &clock{at: time.Unix(1_800_000_000, 0)}
 	n.standing.now = clock.now
+	n.standing.learn(rules(t, rule(peer+"/128", 9301, 9301, device+"/128")))
 	n.standing.learn(nil)
 	clock.pass(Grace)
 	n.standing.sweep()
 	if _, err := dialled.Write([]byte("x")); !errors.Is(err, ErrWithdrawn) {
 		t.Fatalf("a dialled connection outlived every rule: %v", err)
+	}
+	if _, err := inOrg.Write([]byte("x")); err != nil {
+		t.Fatalf("a dialled connection the node's rules never admitted was closed for want of a rule: %v", err)
 	}
 	if _, err := channel.Write([]byte("x")); err != nil {
 		t.Fatalf("the channel to the gateway was closed for want of a rule: %v", err)

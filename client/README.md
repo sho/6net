@@ -1573,10 +1573,12 @@ a device removed.
 
 - **How soon.** Within ten seconds of the control plane recording the
   withdrawal, at each end that runs this client. On the stack it took between
-  3.6 and 5.5 seconds. A claim's lapse is recorded at its time by a job of
-  the control plane, or within a minute if that job was lost; a path's expiry
-  is recorded by a job that runs every minute. A device that is removed stops
-  within fifteen seconds, and its own connections end with it.
+  3.6 and 6 seconds. A claim's lapse is recorded at its time by a job of
+  the control plane, or within a minute if that job was lost, and on the
+  stack its connections were closed between 5.1 and 6 seconds after the
+  claim's time; a path's expiry is recorded by a job that runs every minute.
+  A device that is removed stops within fifteen seconds, and its own
+  connections end with it.
 - **What a program sees.** At the end that closes, the read that was waiting
   and every read and write after it fail with an error that says so:
   `tsnode: the connection was closed: access to it was withdrawn (from A to B
@@ -1593,6 +1595,14 @@ a device removed.
   an outage carries on when it is over, and delivers what was written to it
   meanwhile. A rule that is taken away and put back inside three seconds
   closes nothing.
+- **What the dialling end does not close.** A connection a node dialled is
+  held to its rules from the first time they admit it: until then the far
+  end's rules let it in, and the node's own map with the rule may not have
+  come (a gateway is asked for a lease the moment a service is approved). So
+  a connection dialled after the dialling node learned of a withdrawal, and
+  accepted by a far end that had not yet learned, is not closed by the
+  dialling end; the far end closes it by its own rules when it learns, and an
+  older client at the far end leaves it open, as before.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.

@@ -28,6 +28,20 @@ import (
 // address to the same destination address and port. A connection that no
 // rule admits, for Grace running, is closed.
 //
+// With one difference between the two ends. A connection the node accepted is
+// held to that from the moment it is held: the engine let its first packet in
+// by these same rules. A connection the node dialled is held to it from the
+// first time the node's rules admit it. Its first packet was let in by the far
+// end's rules, and the far end can have a new rule before this node has: a
+// gateway is asked for a lease to a service the moment the service is
+// approved, and its own map with the rule comes after. Until this node's
+// rules have once admitted a connection it dialled, their not admitting it
+// says that a map has not come yet, not that anything was withdrawn, and it
+// is not closed for that however long it lasts. What is given up is the
+// connection dialled after this node learned of a withdrawal and accepted by
+// a far end that had not yet learned: the far end closes that one when it
+// learns, by its own rules, and that is where access is enforced.
+//
 // The rules are the node's own: the packet filter of the map the head last
 // gave it, which names every rule the node is either end of. They are asked
 // with the engine's own matching (wgengine/filter), so a range, a prefix or
@@ -104,8 +118,14 @@ type held struct {
 	set  *standing
 	flow flow
 
-	// since is when no rule first admitted it, and zero while one does. It is
-	// the record's, under its lock.
+	// dialled says the node dialled it; it accepted the others.
+	dialled bool
+	// admitted says the node's rules have admitted it at least once since it
+	// was held. It is the record's, under its lock.
+	admitted bool
+	// since is when no rule first admitted it, and zero while one does, and
+	// zero for a dialled connection that none has admitted yet. It is the
+	// record's, under its lock.
 	since time.Time
 	// withdrawn is set before the connection is closed for that reason, so
 	// that what its holder is then told says why.
@@ -156,16 +176,26 @@ func (c *held) Close() error {
 // The question is asked here too. A connection can be let in by a rule and
 // reach its holder after the map that took the rule away, and that map's
 // asking would have missed it.
+//
+// hold is for a connection a listener accepted, and holdDialled for one the
+// node dialled.
 func (s *standing) hold(conn net.Conn, f flow) net.Conn {
+	return s.put(conn, f, false)
+}
+
+func (s *standing) holdDialled(conn net.Conn, f flow) net.Conn {
+	return s.put(conn, f, true)
+}
+
+func (s *standing) put(conn net.Conn, f flow, dialled bool) net.Conn {
 	if !f.src.IsValid() || !f.dst.IsValid() {
 		return conn
 	}
-	c := &held{Conn: conn, set: s, flow: f}
+	c := &held{Conn: conn, set: s, flow: f, dialled: dialled}
 	s.mu.Lock()
 	s.open[c] = struct{}{}
-	if s.admits != nil && !s.admits(f) {
-		c.since = s.now()
-		s.waiting[c] = struct{}{}
+	if s.admits != nil {
+		s.answered(c, s.admits(f), s.now())
 	}
 	s.mu.Unlock()
 	if half, ok := conn.(interface {
@@ -369,18 +399,29 @@ func (s *standing) learn(rules []filter.Match) {
 		if _, still := s.open[c]; !still {
 			continue
 		}
-		switch {
-		case answers[c.flow]:
-			c.since = time.Time{}
-			delete(s.waiting, c)
-		case c.since.IsZero():
-			c.since = now
-			s.waiting[c] = struct{}{}
-		}
+		s.answered(c, answers[c.flow], now)
 	}
 	s.mu.Unlock()
 
 	s.sweep()
+}
+
+// answered takes the answer the rules gave for one connection. It is called
+// with the record's lock held.
+func (s *standing) answered(c *held, admitted bool, now time.Time) {
+	switch {
+	case admitted:
+		c.admitted = true
+		c.since = time.Time{}
+		delete(s.waiting, c)
+	case c.dialled && !c.admitted:
+		// Dialled, and this node's rules have not admitted it yet: the far
+		// end let it in, and this node's map may not have come. Nothing is
+		// counted.
+	case c.since.IsZero():
+		c.since = now
+		s.waiting[c] = struct{}{}
+	}
 }
 
 // sweep closes the connections that nothing has admitted for Grace. It is

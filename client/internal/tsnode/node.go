@@ -323,7 +323,7 @@ func (n *Node) DialBound(ctx context.Context, src netip.Addr, dst netip.AddrPort
 	if err != nil || n.standing == nil {
 		return conn, err
 	}
-	return n.standing.hold(conn, flow{src: src.Unmap().WithZone(""), dst: dst.Addr().Unmap().WithZone(""), port: dst.Port()}), nil
+	return n.standing.holdDialled(conn, flow{src: src.Unmap().WithZone(""), dst: dst.Addr().Unmap().WithZone(""), port: dst.Port()}), nil
 }
 
 // dialBound is DialBound, with the connection not held to the node's rules.
