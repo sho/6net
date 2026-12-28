@@ -1,13 +1,16 @@
 // Command stackprobe is a 6net device the stack harness can send traffic
 // through.
 //
-// `6net serve --userspace` joins the overlay and opens no door a test can
-// use: it binds no listener for a shared port and gives no program a way to
-// dial out. So this runs the same daemon, serve.Run with serve.Default, as
-// `6net serve --userspace` does, and adds a control socket beside it that
-// listens on, and dials from, the node the daemon brought up. Joining, the
-// exchange, the config channel, presence and what a revocation does are the
-// client's own code, unchanged.
+// `6net serve --userspace`, as it starts by default, joins the overlay and
+// opens no door a test can use: it binds no listener for a shared port and
+// gives no program a way to dial out. So this runs the same daemon, serve.Run
+// with serve.Default, as `6net serve --userspace` does, and adds a control
+// socket beside it that listens on, and dials from, the node the daemon
+// brought up. Joining, the exchange, the config channel, presence and what a
+// revocation does are the client's own code, unchanged.
+//
+// The doors the command does have, --socks5 and --forward-shares, are tested
+// with the command itself and not with this (scenarios k and l).
 //
 // It holds the state directory for as long as it runs, as the daemon does
 // (sixnet.Client.Run). That lock is how a `6net` command tells that a daemon
@@ -62,7 +65,7 @@ func main() {
 }
 
 func run(ctx context.Context) int {
-	var dir, socket, origin, file, hostname string
+	var dir, socket, origin, file, hostname, answer, say string
 	var leave, writeUnit bool
 	var serviceRoot string
 	flag.StringVar(&dir, "state-dir", "", "device state directory (absolute)")
@@ -73,7 +76,12 @@ func run(ctx context.Context) int {
 	flag.BoolVar(&leave, "leave", false, "withdraw the device in --state-dir, as `6net leave` does, and stop")
 	flag.StringVar(&serviceRoot, "service-root", "", "a directory that stands for / where the machine's installed service is looked for")
 	flag.BoolVar(&writeUnit, "write-unit", false, "write under --service-root the unit `6net install` writes for --state-dir, start nothing, and stop")
+	flag.StringVar(&answer, "answer", "", "be a program on this machine and no device: serve HTTP on this address")
+	flag.StringVar(&say, "say", "", "what --answer answers")
 	flag.Parse()
+	if answer != "" {
+		return fail(local(ctx, answer, say))
+	}
 	if writeUnit && dir != "" && serviceRoot != "" {
 		return fail(writeUnitUnder(serviceRoot, dir))
 	}
@@ -218,6 +226,26 @@ func writeUnitUnder(root, dir string) error {
 		return err
 	}
 	return os.WriteFile(path, []byte(text), 0o644)
+}
+
+// local is a program on this machine that knows nothing of 6net: what a port
+// shared by a device with no interface is carried to.
+func local(ctx context.Context, address, say string) error {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, say)
+	})}
+	go func() {
+		<-ctx.Done()
+		server.Close()
+	}()
+	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // fail turns the daemon's error into the exit code `6net` gives for it.

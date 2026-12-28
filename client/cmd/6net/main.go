@@ -35,7 +35,7 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser] 
 6net link list|offer|accept|revoke --org SLUG [TARGET]
 6net logout
 6net join --origin https://control.example [--stage] [--yes] [--file] PATH|-
-6net serve [--userspace]
+6net serve [--userspace [--socks5 ADDR [--socks5-password-file PATH]] [--forward-shares]]
 6net status [--json]
 6net update [--check] [--pre]
 6net net check [--json] [--endpoints]
@@ -62,6 +62,10 @@ Status says when the control plane advertises a newer release. Update installs
 it once its signed manifest verifies, restarts the service, and puts the old
 binary back if the service does not come up; --check only reports.
 SIXNET_UPDATE=off silences the notice.
+Serve --userspace sets up no routes. With it, --socks5 127.0.0.1:PORT (or
+[::1]:PORT, or unix:/absolute/socket) gives programs on this machine a SOCKS5
+proxy into 6net and nowhere else, and --forward-shares carries each port this
+device shares to the same port on this machine.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
 Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
@@ -123,8 +127,8 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	var path, origin, dir, place string
-	var stage, userspace, iface, asJSON, yes, check, pre bool
+	var path, origin, dir, place, proxy, proxyPassword string
+	var stage, userspace, iface, asJSON, yes, check, pre, shares bool
 	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
 	switch cmd {
 	case "join":
@@ -138,6 +142,9 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	case "serve", "daemon":
 		f.BoolVar(&iface, "interface", false, "use a system interface (default)")
 		f.BoolVar(&userspace, "userspace", false, "run without a system interface")
+		f.StringVar(&proxy, "socks5", "", "with --userspace: let programs on this machine reach 6net through a SOCKS5 proxy at 127.0.0.1:PORT, [::1]:PORT or unix:/absolute/socket")
+		f.StringVar(&proxyPassword, "socks5-password-file", "", "with --socks5: a private file holding the password a program must give, as user 6net")
+		f.BoolVar(&shares, "forward-shares", false, "with --userspace: carry each port this device shares to the same port on this machine")
 	case "status":
 		f.BoolVar(&asJSON, "json", false, "emit JSON")
 	case "update":
@@ -179,7 +186,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	// asked about (state.ErrUncleanDir).
 	p.StateDir = filepath.Clean(p.StateDir)
 	svc := sixnet.Service{Product: p, Output: stderr}
-	c := sixnet.Client{Product: p, Interface: !userspace}
+	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares}
 	switch cmd {
 	case "version":
 		fmt.Fprintln(out, version.String())

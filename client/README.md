@@ -84,7 +84,18 @@ a root daemon from a binary another account could replace. Pass
 The image runs one node in userspace, as `nobody` (uid and gid 65534), with no
 TUN device and no added capability. As under
 [Join and reconnect](#join-and-reconnect), userspace mode sets up no routes
-for other applications.
+for other applications. [Userspace mode](#userspace-mode) says how a program
+in the same container, or one that shares a unix socket with it, uses the
+device all the same. The image does not turn that on: once the node has
+joined, start the container with the arguments yourself, as
+`serve --userspace --socks5 unix:/run/6net-socks/socks --forward-shares`.
+
+Give the socket a directory of its own, as there: a second volume mounted at
+`/run/6net-socks`, owned by uid 65534 and closed to group and others, and
+shared with the container that is to use the proxy. Do not put the socket in
+`/var/lib/6net`. That is the state directory, and it holds the node's keys: a
+container given that volume for the sake of the socket could be the device
+anywhere, not only through the proxy.
 
 ```sh
 docker run -d --name 6net --restart on-failure:5 \
@@ -579,7 +590,8 @@ Ctrl-C. Resume with `sudo ./6net serve` using the saved key. Keep the source
 file private and remove it after exchange. The client clears its own staged
 copy. For unprivileged userspace operation, set `SIXNET_STATE_DIR` to an
 absolute, dedicated directory and pass `--userspace` to join and serve.
-This mode does not configure routes for other applications.
+This mode does not configure routes for other applications; see
+[Userspace mode](#userspace-mode) for how they use the device then.
 
 For a persistent service, stage before starting the daemon. Use a trusted
 root-owned binary and directories, or specify where install should copy it.
@@ -1085,6 +1097,121 @@ written is the last of these when no daemon is running to record the
 revocation: the account has removed the device, nothing here says so, and
 `logout` run again does not finish by itself. It offers the same two ways
 on.
+
+### Userspace mode
+
+`--userspace` keeps the device inside the `6net` process: no TUN device, no
+routes, no DNS and no root. It is for containers, and for hosts where the
+client may not have a TUN device or root. The device is on 6net and its
+organisations see it, but the machine's other programs are not: its addresses
+exist only inside that one process. Two settings of `6net serve --userspace`
+join the two up. Both are off unless given, and both are refused without
+`--userspace`.
+
+**Out: `--socks5 ADDR`.** A SOCKS5 proxy. A program that connects through it
+gets a TCP connection that leaves from this device.
+
+```sh
+6net serve --userspace --socks5 127.0.0.1:1080
+curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
+```
+
+- `ADDR` is `127.0.0.1:PORT`, `[::1]:PORT` or `unix:/absolute/socket`. Any
+  other address is refused, and so is a name, `localhost` included. The socket
+  is made with mode 0600; put it in a directory only you can write to.
+- The destination is another device's address in `fd06:6e7::/48`, written as
+  an address, and a port. Everything else is refused: the proxy does not
+  reach the internet or this machine, looks up no names (so not `socks5h://`
+  with a name), and carries TCP only. This device's own addresses are refused
+  too, so the proxy is no way in to what this machine shares, and so are the
+  parts of the range the engine keeps for itself, where no device has an
+  address. `UDP ASSOCIATE` is answered "command not supported", and no UDP
+  port is opened.
+- Whoever can connect to the proxy is this device, to every peer it may
+  reach. On a loopback port that is every user and process on the machine,
+  and `serve` says so when it starts. A unix socket narrows it to the user
+  the client runs as. So does `--socks5-password-file PATH`: a file only its
+  owner can read (`chmod 600`), holding one line. A program then signs in as
+  user `6net` with that password, for example with
+  `proxy-user = "6net:..."` in a private `curl --config` file.
+- Make the password, do not choose it:
+  `(umask 077; openssl rand -hex 32 > PATH)`. One shorter than 16 bytes is
+  refused. Wrong passwords are not counted, slowed down or logged, so its
+  length is all that stands between a program on this machine and the proxy.
+- The proxy has at most 256 clients at once, and closes one more as it
+  connects. A client has 10 seconds from connecting to say where it wants to
+  go. A connection that is carrying something is never closed for being
+  quiet. So whoever can connect can keep others out: a program that connects
+  again every 10 seconds and asks for nothing holds a place each time,
+  password or not, and one that has signed in and opened a connection holds
+  its place for as long as it likes. On a loopback port that is any program
+  on the machine. A unix socket is the answer to that too: only the user the
+  client runs as can connect at all.
+- Access that ends does not end a connection that is already open, here or
+  on a device with an interface. A connection ends when either side closes
+  it, or when the device stops.
+- Each refusal is one line in the log, and a client decides how many there
+  are. So after five lines of a kind the log says `[RATELIMIT]` and writes no
+  more of that kind for twenty seconds. The next one after that is written,
+  below a line that says how many were not (`(35 dropped)`). Every refusal
+  the proxy itself makes is of one kind, so a client that is refused often
+  hides which of its refusals were which: they are counted, and not recorded.
+
+Two limits come from the engine's SOCKS5 server, and stay until the engine is
+updated:
+
+- The password is not compared in constant time. A program on this machine
+  that can time its attempts closely may learn it faster than by guessing.
+  Where that matters, use a unix socket, which other users cannot open at all.
+- A connection through the proxy is closed as soon as either side has no more
+  to send. A program that sends everything, ends its sending half and then
+  waits for the answer (`nc -N`, or `ssh host command < file`) can lose the
+  answer. `--forward-shares` does not have this limit.
+
+**In: `--forward-shares`.** Each port this device shares
+(`6net share PORT --org ORG --kind KIND`, or an `api`, `ssh` or `desk`
+service its organisation approved) is carried from the device's 6net address
+to the same port on `127.0.0.1`, or on `::1` when nothing answers there.
+Without it a share on a userspace device reaches nothing, because no program
+on the machine can listen on the device's address.
+
+```sh
+6net serve --userspace --forward-shares
+6net share 8080 --org acme-k7q2x --kind api
+```
+
+The program on the port sees every such connection come from this machine,
+not from the peer. One that trusts a local connection more than a remote one
+should not be shared this way. The proxy's own port is never carried, and
+neither is a connection from this device to itself.
+
+- The share ending closes the port and its open connections. A peer's access
+  ending while the share stays does not: a connection that is already open
+  goes on until one side closes it, as on a device with an interface.
+- A side that has no more to send can say so and still be answered. The
+  program on this machine may take as long as it likes over its answer. The
+  peer has 30 seconds: once the program has finished sending, or has hung
+  up, the connection is closed 30 seconds later whatever the peer is doing.
+  An upload to a program that ends its own sending half first is cut off
+  there.
+- At most 1024 connections are carried at once, over every shared port
+  together, and at most 256 of them from one peer address. One more is
+  closed as it arrives. 6net's gateway is one peer, so an `api` share has at
+  most 256 connections through it at once. A quiet connection is never
+  closed for being quiet while the program on this machine keeps it open.
+- At most 256 ports are carried. A device that shares more has the first 256
+  carried, in address and port order, and the log says once how many are
+  not.
+
+What userspace mode is not:
+
+- **Not an exit.** Nothing here carries a program's traffic to the internet,
+  to this machine, or to another network, and a peer cannot route through
+  this device.
+- **Not a way round the rules.** A connection through the proxy is this
+  device's own: it reaches the ports that are shared with this device and no
+  others. A connection in through `--forward-shares` has passed the same
+  rules as on a device with an interface.
 
 ### One device, more than one organization
 
