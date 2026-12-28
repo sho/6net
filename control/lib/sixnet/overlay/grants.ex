@@ -69,6 +69,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Slug
   alias Sixnet.Ledger
   alias Sixnet.Overlay.Grants.Slot
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
@@ -373,13 +374,14 @@ defmodule Sixnet.Overlay.Grants do
     * this node → the organization's `gateway` listener, on the port that
       listener declares and no other;
     * the gateway → every **approved** service this node publishes in the org,
-      except the kinds `Sixnet.Overlay.OwnerReach.owner_only_kinds/0`
-      names (`ssh` and `desk`);
+      of a kind `Sixnet.Overlay.Kinds.for_gateway/0` names: every kind
+      of the nine but `ssh` and `desk`, and no kind this release has no row
+      for;
     * the gateway → this node's own `api` service, which is the second edge
       read for one particular kind.
 
-  Those kinds are the one exception to "the gateway reaches every approved
-  service". Such a service is a person's machine opened to that person's other
+  `ssh` and `desk` are the one exception among the nine to "the gateway
+  reaches every approved service". Such a service is a person's machine opened to that person's other
   machines alone (`same_owner`), and nothing inbound reaches a person's
   machine unless they turned it on for that reach (outpost design, decision
   2). They turned it on for their machines, not for the platform.
@@ -519,14 +521,16 @@ defmodule Sixnet.Overlay.Grants do
 
   # Every service this node has approved in this organization — which is the
   # second and third edges at once: a node's own `api` listener is one of them.
-  # The owner-only kinds are not the gateway's: see `derive_platform_defaults/3`.
+  # Only the kinds the gateway is given a path to (`Sixnet.Overlay.Kinds`),
+  # so the owner-only kinds are not here: see `derive_platform_defaults/3`.
+  # Named, and not every kind but those, so a kind with no row is left out too.
   defp published(%NodeGrant{node_id: node_id, organization_id: org_id}) do
     Repo.all(
       from(service in NodeService,
         where: service.node_id == ^node_id,
         where: service.organization_id == ^org_id,
         where: service.status == :approved,
-        where: service.kind not in ^OwnerReach.owner_only_kinds()
+        where: service.kind in ^Kinds.for_gateway()
       )
     )
   end

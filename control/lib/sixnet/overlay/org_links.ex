@@ -843,7 +843,8 @@ defmodule Sixnet.Overlay.OrgLinks do
 
         services =
           NodeService
-          |> where([s], s.organization_id == ^provider_org_id and s.status == :approved)
+          |> where([s], s.organization_id == ^provider_org_id)
+          |> where(^NodeService.read_by_policy())
           |> Repo.all()
 
         claims = Policies.claims_with_handles(provider_org_id)

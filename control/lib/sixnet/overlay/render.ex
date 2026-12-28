@@ -189,6 +189,7 @@ defmodule Sixnet.Overlay.Render do
   """
 
   alias Sixnet.Overlay.Egress.Allowlist
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
@@ -196,7 +197,6 @@ defmodule Sixnet.Overlay.Render do
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.ReachGrant
-  alias Sixnet.Overlay.ReachGrants
 
   @renderer_version 1
   @world_v2_version 2
@@ -873,9 +873,11 @@ defmodule Sixnet.Overlay.Render do
   # true, so every other node's document stays as it was and a connector reads
   # an absent key as false. Never on `leasable`, which is the gateway's
   # directory and not a node's own listeners.
-  defp own_service(%NodeService{kind: kind, status: :approved} = service, grants_by_place)
-       when kind in [:vmrunner, :site_runtime],
-       do: Map.put(service(service, grants_by_place), "forwardable", true)
+  # Which kinds those are is `Sixnet.Overlay.Kinds`'s `carry`.
+  defp own_service(%NodeService{status: :approved} = service, grants_by_place) do
+    entry = service(service, grants_by_place)
+    if Kinds.forwardable?(service), do: Map.put(entry, "forwardable", true), else: entry
+  end
 
   defp own_service(%NodeService{} = service, grants_by_place),
     do: service(service, grants_by_place)
@@ -906,10 +908,21 @@ defmodule Sixnet.Overlay.Render do
 
   # See the moduledoc, "A path to a Sites computer or a runner's door is its
   # own gateway's".
+  #
+  # A path to a service of a kind this release has no row for renders
+  # nowhere, whoever holds it (`Sixnet.Overlay.Kinds`).
   defp permitted_source?(%NodeService{} = service, reach, gateways) do
-    service.kind not in ReachGrants.gateway_only_kinds() or
-      (reach.basis == :platform_default and
-         Map.get(gateways, service.organization_id) == reach.grantee_node_id)
+    case Kinds.reach(service) do
+      :gateway ->
+        reach.basis == :platform_default and
+          Map.get(gateways, service.organization_id) == reach.grantee_node_id
+
+      :closed ->
+        false
+
+      _open_or_owner ->
+        true
+    end
   end
 
   # What makes a node the platform's door in an organization is that it hosts

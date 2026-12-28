@@ -14,15 +14,13 @@ defmodule Sixnet.Api.Policy do
   alias Sixnet.Api.Lookup
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Tenants.Tenant
 
   @type error :: {:error, atom() | {atom(), map()} | Ecto.Changeset.t()}
 
-  @kinds Map.new(NodeService.kinds(), &{to_string(&1), &1})
-  # The two kinds that forward to somewhere else on the node's own network.
-  @forwarding_kinds [:db, :preview]
   @allow_reaches %{"this_machine" => :this_machine, "all_my_machines" => :all_my_machines}
 
   ## Services
@@ -606,7 +604,9 @@ defmodule Sixnet.Api.Policy do
 
   defp reason(attrs, done), do: Params.reason(attrs, "#{done} through the control API")
 
-  defp kind(kind), do: fetch(@kinds, kind)
+  defp kind(kind) do
+    with :error <- Kinds.fetch(kind), do: {:error, :invalid}
+  end
 
   defp fetch(allowed, value) do
     with :error <- Map.fetch(allowed, value), do: {:error, :invalid}
@@ -621,10 +621,13 @@ defmodule Sixnet.Api.Policy do
 
   defp destination(_kind, nil), do: {:ok, nil}
 
+  # Only a kind that forwards to somewhere else on the node's own network
+  # names a destination (`Sixnet.Overlay.Kinds`, `forwards`).
   defp destination(kind, destination)
-       when kind in @forwarding_kinds and is_binary(destination) and
-              byte_size(destination) <= 255 do
-    if destination =~ ~r/\A[^\s\/@]+:\d{1,5}\z/, do: {:ok, destination}, else: {:error, :invalid}
+       when is_binary(destination) and byte_size(destination) <= 255 do
+    if Kinds.forwards?(kind) and destination =~ ~r/\A[^\s\/@]+:\d{1,5}\z/,
+      do: {:ok, destination},
+      else: {:error, :invalid}
   end
 
   defp destination(_kind, _destination), do: {:error, :invalid}

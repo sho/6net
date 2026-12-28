@@ -718,6 +718,31 @@ defmodule Sixnet.Import.GentilityTest do
       assert counts() == before
     end
 
+    # The words a service's kind may be are the nine there have always been,
+    # written out here so that what the import takes is not whatever the
+    # schema's field happens to load. The source holds some of them, and
+    # `brings every row` brings those; any other word stops the import.
+    test "a service of a kind that is not one of the nine", %{tenant: tenant} do
+      nine = ~w(db preview egress api gateway ssh desk vmrunner site_runtime)
+      assert Enum.find(Tables.all(), &(&1.name == "node_services")).enums["kind"] == nine
+
+      %{rows: held} = GentilitySource.query!("SELECT DISTINCT kind FROM node_services")
+      assert [first | _] = held = List.flatten(held)
+      assert held -- nine == []
+
+      before = counts()
+      GentilitySource.query!("UPDATE node_services SET kind = 'printer' WHERE kind = $1", [first])
+
+      for opts <- [[dry_run: true], []] do
+        assert {:error, problems} = Gentility.run(tenant.id, opts)
+
+        assert Enum.join(problems, "\n") =~
+                 ~s(node_services.kind has a value this service does not know: "printer")
+      end
+
+      assert counts() == before
+    end
+
     test "a source whose tables have moved on", %{tenant: tenant} do
       GentilitySource.query!("ALTER TABLE nodes ADD COLUMN colour text")
       assert {:error, [problem]} = Gentility.run(tenant.id)

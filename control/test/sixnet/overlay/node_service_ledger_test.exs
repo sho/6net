@@ -120,24 +120,31 @@ defmodule Sixnet.Overlay.NodeServiceLedgerTest do
     assert "has already been taken" in errors_on(changeset).node_id
   end
 
-  test "the kind vocabulary is closed", %{scope: scope} do
+  test "the kinds are the nine, and no writer takes another", %{scope: scope} do
     assert NodeService.kinds() ==
              [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner, :site_runtime]
 
     node = machine_node(scope)
 
-    # Probed at the schema, because the writer's owner rule below refuses an
-    # unknown kind before the column ever sees it — and the column is what a
-    # rebuild goes through.
-    changeset =
-      NodeService.changeset(%NodeService{}, %{
-        node_id: node.id,
-        organization_id: scope.network_id,
-        kind: "ftp",
-        port: 21,
-        status: "declared"
-      })
+    # The writer's owner rule refuses a kind that is not one of them.
+    assert {:error, :kind_not_allowed_for_owner} =
+             declare(scope, node, %{kind: "ftp", destination: nil})
 
+    assert {:error, :kind_not_allowed_for_owner} =
+             declare(scope, node, %{kind: :ftp, destination: nil})
+
+    # The column is what a rebuild goes through, and it keeps a word it has no
+    # row for as that word: a service a later release wrote is rebuilt here,
+    # not lost (`Sixnet.Overlay.Kinds`). An atom that is no kind is refused.
+    attrs = %{node_id: node.id, organization_id: scope.network_id, port: 21, status: "declared"}
+
+    assert %Ecto.Changeset{valid?: true, changes: %{kind: "ftp"}} =
+             NodeService.changeset(%NodeService{}, Map.put(attrs, :kind, "ftp"))
+
+    assert %Ecto.Changeset{valid?: true, changes: %{kind: :db}} =
+             NodeService.changeset(%NodeService{}, Map.put(attrs, :kind, "db"))
+
+    changeset = NodeService.changeset(%NodeService{}, Map.put(attrs, :kind, :ftp))
     assert "is invalid" in errors_on(changeset).kind
   end
 

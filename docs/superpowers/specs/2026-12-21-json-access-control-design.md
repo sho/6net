@@ -86,7 +86,8 @@ Why union with `reach_grants` instead of replacing it:
    `overlay_prefix`. Any IP literal or CIDR outside `overlay_prefix` is
    rejected at validation time and ignored by the compiler.
 2. **Gateway-only service protection.** `site_runtime` and `vmrunner` listeners
-   (from `ReachGrants.gateway_only_kinds/0`) must never become reachable by
+   (the kinds whose `reach` in `Sixnet.Overlay.Kinds` is `gateway`; this was
+   `ReachGrants.gateway_only_kinds/0` when this was written) must never become reachable by
    non-gateway nodes via a broad ACL rule such as `* → *:*`. For any node
    hosting an approved `site_runtime` or `vmrunner` service on port $P$, the
    compiler subtracts port $P$ from any ACL-derived edge targeting that node

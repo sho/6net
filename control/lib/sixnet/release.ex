@@ -291,6 +291,30 @@ defmodule Sixnet.Release do
   end
 
   @doc """
+  Queues a render of every active node. Run it after the service has been
+  rolled back to this release from a later one:
+
+      bin/sixnet eval 'Sixnet.Release.rerender()'
+
+  A node's World is rendered again when an event says something of its changed
+  (`Sixnet.Overlay.Renders.stale_node_ids/1`), and a change of release is no
+  event. So the Worlds a later release stored stay as it wrote them. A later
+  release may have written a service of a kind this one has no row for
+  (`Sixnet.Overlay.Kinds`), which this one lets nobody reach, and the stored
+  Worlds may still open its port. This renders every node by this release's
+  rules.
+
+  The running service does the renders. A node whose World would not change
+  gets no new revision. It is safe to run again. `ca_rerender/0` queues the
+  same renders, for another reason.
+  """
+  def rerender do
+    {:ok, %{queued: queued}} = with_services(fn -> CARotation.rerender() end)
+
+    IO.puts("queued a render of #{queued} active nodes")
+  end
+
+  @doc """
   Queues a render of every active node. Run it after the relay settings
   (`OVERLAY_DERP_*`) change and the service has restarted with them, so that
   every node's World takes the new map:
