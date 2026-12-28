@@ -940,16 +940,36 @@ defmodule Sixnet.Overlay.Render do
       org_services = Map.get(services_by_org, org_id, [])
       org_claims = Map.get(claims, org_id, %{})
 
-      Compiler.compile(parsed_policy, %{
-        grants: org_grants,
-        services: org_services,
-        claims: org_claims,
-        links_by_id: Map.get(links_by_org, org_id, %{}),
-        link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
-      })
+      Compiler.compile(
+        parsed_policy,
+        touching(own_cidrs, %{
+          grants: org_grants,
+          services: org_services,
+          claims: org_claims,
+          links_by_id: Map.get(links_by_org, org_id, %{}),
+          link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
+        })
+      )
     end)
     |> filter_for_node(own_cidrs)
   end
+
+  # A render keeps the edges with an end at one of the node's own addresses.
+  # `filter_for_node/2` below is that rule, and the only place it is written
+  # as one. `:touching` is the saving: the renderer tells the compiler which
+  # addresses it will keep, and the compiler builds no pair without one
+  # (`Sixnet.Overlay.Policy.Compiler.compile/2`).
+  #
+  # So the filter now finds nothing to drop, and it stays as the guard: if
+  # the compiler ever builds more than it was asked, a World still holds only
+  # its own node's rules. It is no guard the other way. A compiler that
+  # builds less is a World missing a rule, and only the comparison of the
+  # narrowed compile with the whole one says so (`render_touching_test.exs`),
+  # which also says that the filter has nothing left to drop.
+  #
+  # With no node there is no set, and every edge is compiled.
+  defp touching(nil, opts), do: opts
+  defp touching(own_cidrs, opts), do: Map.put(opts, :touching, own_cidrs)
 
   defp filter_for_node(edges, nil), do: edges
 
