@@ -532,9 +532,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # ── Selector resolution ───────────────────────────────────────────────────
 
   # What a rule's destination opens: every node the target names, except the
-  # gateway. `*` and the autogroups leave it out themselves; an address, a
-  # range, an alias, a label or a tag would name it, and is given the others
-  # it names and nothing at the gateway.
+  # gateway. `*` and `autogroup:member` leave it out themselves; an address,
+  # a range, an alias, a label, a handle or a tag would name it, and is given
+  # the others it names and nothing at the gateway. `autogroup:self` does not
+  # come this way: see `own_devices/1`.
   defp destinations(target, %{gateway_as_named?: true} = ctx),
     do: resolve_selector(target, ctx, :dst)
 

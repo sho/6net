@@ -2,11 +2,13 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
   @moduledoc """
   No policy opens anything at an organization's gateway, however it names it.
 
-  The gateway is the platform's machine. `*` and the autogroups have always
-  left it out. A rule that named it another way (its address, a range it is
-  in, a `hosts` alias, its label) opened the ports it asked for there, at both
-  ends. Now it opens what else it names and nothing at the gateway, from the
-  moment the gateway's listener is declared until it is removed.
+  The gateway is the platform's machine. `*` and `autogroup:member` have
+  always left it out. A rule that named it another way (its address, a range
+  it is in, a `hosts` alias, its label, a group or a tag, a handle or
+  `autogroup:self` of a person with a claim on its node) opened the ports it
+  asked for there, at both ends. Now it opens what else it names and nothing
+  at the gateway, from the moment the gateway's listener is declared until it
+  is removed.
 
   Each case is asked through the API (`GET …/check`) and read in the World
   rendered for each end, and the two must agree. The gateway's World is read
