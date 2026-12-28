@@ -793,6 +793,97 @@ func TestALeaseThatBeginsAfterTheStopIsNotCarried(t *testing.T) {
 	}
 }
 
+// A lease that was asked for, and that nobody has connected to yet, is given
+// up at a stop: its listener is closed, so a caller that comes later finds
+// nothing there, and its slot comes back without waiting out the lease's time.
+func TestAStopClosesTheListenerOfALeaseNobodyConnectedTo(t *testing.T) {
+	c := carries(t, approvedService())
+	answer := c.asked()
+	if held := len(c.lease.slots); held != 1 {
+		t.Fatalf("a lease that was asked for holds %d slot(s), want 1", held)
+	}
+
+	if open := c.lease.Stop(); open != 0 {
+		t.Errorf("the stop said %d lease(s) were open, and none had begun", open)
+	}
+
+	settled(t, "the slot of a lease nobody connected to is given back", func() bool { return len(c.lease.slots) == 0 })
+	late, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
+	if err == nil {
+		late.Close()
+		t.Fatal("the lease's listener still took a connection after the gateway stopped")
+	}
+	if said := c.log.String(); strings.Contains(said, "were open when this gateway began to stop") {
+		t.Errorf("the gateway said leases were open, and none had begun:\n%s", said)
+	}
+}
+
+// A lease that ends on its own, by both its ends hanging up, is out of the
+// gateway's hands from then on: nothing of it is kept, its listener is
+// forgotten, and a stop afterwards finds no lease open.
+func TestALeaseThatEndsOnItsOwnLeavesNothingBehind(t *testing.T) {
+	c := carries(t, approvedService())
+	caller, service := c.opened()
+
+	kept := func() (open, unused int) {
+		c.lease.mu.Lock()
+		defer c.lease.mu.Unlock()
+		return len(c.lease.open), len(c.lease.unused)
+	}
+	if open, _ := kept(); open != 1 {
+		t.Fatalf("the gateway holds %d lease(s) with one open, want 1", open)
+	}
+
+	// Both ends hang up: one end closing is a half-close the gateway carries,
+	// and the lease is over when neither has more to say.
+	caller.Close()
+	service.Close()
+	settled(t, "the lease that ended is out of the gateway's hands, and its listener forgotten", func() bool {
+		open, unused := kept()
+		return open == 0 && unused == 0 && len(c.lease.slots) == 0
+	})
+
+	if open := c.lease.Stop(); open != 0 {
+		t.Errorf("the stop said %d lease(s) were open, and the one there had been was over", open)
+	}
+	if said := c.log.String(); strings.Contains(said, "closed") {
+		t.Errorf("the gateway said it closed a lease, and it closed none:\n%s", said)
+	}
+}
+
+// A lease that is over is no longer the gateway's to close. A look at the
+// directory that had already picked it out, and a stop, find it gone: they
+// close nothing of it, end no dial of it, and say nothing about it.
+func TestALeaseThatIsOverIsNotClosedOrSaidAgain(t *testing.T) {
+	log := &leaseLog{}
+	lease := NewLease([][]byte{testSecret}, documented(t, approvedService()), func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("nothing to dial")
+	}, log.logf)
+
+	caller, client := pair(t)
+	ended := false
+	held, ok := lease.carry(leasedService, reachable().target, client, func() { ended = true })
+	if !ok {
+		t.Fatal("the lease was not carried")
+	}
+	lease.drop(held)
+
+	if lease.sever(held) {
+		t.Error("the gateway closed a lease that was already over")
+	}
+	if open := lease.Stop(); open != 0 {
+		t.Errorf("the stop said %d lease(s) were open, and the one there had been was over", open)
+	}
+	if ended {
+		t.Error("the dial of a lease that was over was ended")
+	}
+	// Its caller's connection is whoever's it now is, and is as it was.
+	flows(t, caller, client)
+	if said := log.String(); said != "" {
+		t.Errorf("the gateway said something of a lease that was over:\n%s", said)
+	}
+}
+
 // withdrawing is an onward connection the gateway's node closes for a
 // withdrawal: reading it then gives the node's error for that, and so does
 // writing to it.

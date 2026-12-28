@@ -242,10 +242,6 @@ func (l *Lease) Stop() int {
 	for listener := range l.unused {
 		unused = append(unused, listener)
 	}
-	if l.again != nil {
-		l.again.Stop()
-		l.again = nil
-	}
 	l.mu.Unlock()
 
 	for _, listener := range unused {

@@ -625,7 +625,6 @@ func (l *Lease) hold(ctx context.Context, listener net.Listener, requester netip
 		if refusedCount > 0 {
 			l.logf("gateway: a lease bound to %s refused %d connection(s) from other sources", requester, refusedCount)
 		}
-		l.awaited(listener)
 		l.forward(ctx, conn, nodeServiceID, target)
 
 		return
@@ -736,9 +735,6 @@ func pipe(a, b net.Conn) {
 			return
 		}
 		_ = dst.Close()
-		if withdrawn(err) {
-			_ = src.Close()
-		}
 	}
 
 	go copyOneWay(a, b)
