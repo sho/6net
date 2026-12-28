@@ -407,15 +407,22 @@ RELEASE_DISTRIBUTION=none
 RELEASE_TMP=$RUN/control-tmp
 EOF
   quietly migrate.log control_run bin/migrate
+  launch_control
+  wait_until 60 "the control plane" http_ok "$CONTROL/healthz"
+}
+
+# launch_control: starts the control plane's process on the settings written
+# for it. A scenario that restarts it calls this again: what it comes back
+# with is its database.
+launch_control() {
   (
     set -a
     # shellcheck disable=SC1091
     . "$RUN/secrets/control.env"
     exec "$CONTROL_REL/bin/server"
-  ) > "$RUN/log/control.log" 2>&1 &
+  ) >> "$RUN/log/control.log" 2>&1 &
   echo $! > "$RUN/pids/control"
   disown
-  wait_until 60 "the control plane" http_ok "$CONTROL/healthz"
 }
 
 control_run() { # a command of the release, with the service's settings
