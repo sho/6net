@@ -2373,8 +2373,32 @@ paused() {
   [ -z "$answered" ] || fail "the $1 process was stopped, and $2 still answered: nothing was learned"
 }
 
+# removed_unheard NETWORK SERVICE: the head is stopped where it stands, the
+# service is removed, and $BOUND seconds and one more later the head goes on.
+# While it is stopped no node is given other rules, the gateway's node among
+# them, so what closes meanwhile was closed without the head. $withdrawn is
+# when the service was removed. Nothing between the stop and the going on can
+# end the scenario, so the head is never left stopped; before it goes on it
+# is asked for its health, as `paused` asks.
+removed_unheard() {
+  local answered= status
+  kill -STOP "$(cat "$RUN/pids/head")"
+  withdrawn=$(clock)
+  api DELETE "/networks/$1/services/$2" > /dev/null
+  status=$(cat "$RUN/api.status")
+  sleep "$((BOUND + 1))"
+  curl -s -o /dev/null --max-time 2 "$HEAD/health" && answered=1
+  kill -CONT "$(cat "$RUN/pids/head")"
+  case $status in
+    2*) ;;
+    *) fail "DELETE /networks/$1/services/$2 answered $status with the head stopped" ;;
+  esac
+  [ -z "$answered" ] || fail "the head process was stopped, and $HEAD/health still answered: nothing was learned"
+}
+
 scenario_x() {
   local north south ada bob cy a_n a_s b_n b_s c_n d_n node revoked unheld at given running service withdrawn had
+  local south_service
   local all="one kept two lease-north lease-south left"
   north=$(net x-north)
   south=$(net x-south)
@@ -2417,8 +2441,8 @@ scenario_x() {
   stream two x1 "$a_s" "$b_s" 9201
   service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
   leased lease-north "$north" "$service"
-  leased lease-south "$south" \
-    "$(api_ok PUT "/networks/$south/nodes/$(node x2)/services/9203" '{"kind": "api", "approve": true}' | jq -er .id)"
+  south_service=$(api_ok PUT "/networks/$south/nodes/$(node x2)/services/9203" '{"kind": "api", "approve": true}' | jq -er .id)
+  leased lease-south "$south" "$south_service"
   flows "six streams are open: three between two devices, two in one organisation and one in another, one through a gateway lease into each, and one between two devices told to leave theirs open" $all
 
   # What must not close a connection comes first, so that it is tried on
@@ -2491,6 +2515,15 @@ scenario_x() {
   severed "after the service it was leased to was removed" lease-north
   lease_closed_why lease-north
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
+
+  # The gateway's directory is the control plane's word to the gateway, and
+  # not the head's. With the head stopped where it stands no node's rules
+  # change, and the service the other lease is open to is removed: the lease
+  # is closed all the same, and the stream between the two devices there,
+  # which nothing was taken from, goes on.
+  removed_unheard "$south" "$south_service"
+  severed "after the service it was leased to was removed while the head was stopped" lease-south
+  flows "the stream between the two devices in that organisation goes on" two
 }
 
 # Scenario v: what is left between devices when a place they shared ends, by

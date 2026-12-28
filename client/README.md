@@ -1865,6 +1865,25 @@ a device removed.
   while it cannot read the rules its engine has in force. After five
   readings that fail running it says so, and says when they can be read
   again.
+- **A gateway's leases.** A lease that is open is held to the gateway's own
+  directory as well: the list of services its config document says it may
+  lease to, which the control plane gives the gateway itself. When the
+  service a lease was made to has been out of that directory for three
+  seconds running, the gateway closes the lease at both ends, the service's
+  end first, and says one line. Out of the directory means removed, no
+  longer approved, on a path that has ended, or now at another address or
+  port. A service that is back inside three seconds keeps its leases, as it
+  keeps a device's connection. Each end sees its stream end (EOF, then an
+  error on its next write); a close of the gateway's does not say why. This
+  does not wait for the head: on the stack a lease was closed 3.1 seconds
+  after its service was removed with the head stopped, where the gateway's
+  node, which learns its rules from the head, closed it 33 seconds after,
+  the head having been away for 20. What cannot be read changes nothing: a
+  document that could not be fetched, a document with no directory in it,
+  and an entry whose address cannot be read all leave every lease open. A
+  lease the gateway's node closes by its own rules is closed towards its
+  caller at once too, and gives up its slot, whether or not the caller hangs
+  up.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.
@@ -2130,6 +2149,18 @@ gateway has gone and asks again, and does not wait for its own request to run
 out. The stop takes about a second while a device is connected and two at
 most, and a second signal changes nothing. A stop timeout of ten seconds,
 which is Docker's default, is enough.
+
+The leases that are open are closed first, as the stop begins, at both ends:
+the service at the far end is told its connection has ended, and so is the
+caller. Before, the caller's end closed when the process ended and the service
+was told nothing; on the stack it had heard nothing 55 seconds later. A lease
+asked for from then on is answered 503, and a lease whose caller has not
+connected yet has no listener any more. Where a lease was open the node stays
+up at least 300 milliseconds for those closes to leave, inside the time the
+stop already takes; on the stack the far end heard within 3 milliseconds of the
+caller, directly and through the relay. A stop with no lease open is as long
+as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
+stops takes its leases with it either way.
 
 ## Embed the client
 
