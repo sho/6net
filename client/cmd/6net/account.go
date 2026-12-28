@@ -1308,6 +1308,30 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 	}
 
+	// The directory's lock is taken before the account is asked, wherever
+	// this command is the one that takes it. The account's answer cannot be
+	// taken back, so a directory something else is running the device on is
+	// found busy now, with nothing removed anywhere, and not after the
+	// account has removed the device, which left a device gone from the
+	// account and its key kept. The lock is then held until the command ends.
+	//
+	// It is taken here only by a logout that goes on to delete the key
+	// (OnlyLogin): one that keeps the key deletes the login and nothing
+	// else, and does that beside a running daemon as it always has. And it
+	// is not taken here where the installed service runs this directory:
+	// the service's daemon is what holds it, and the service is stopped
+	// only once the account has answered, so the lock is taken after that.
+	locked := false
+	if hasLocalNode && !supervised && nodeStore.OnlyLogin(localNodeID) {
+		if err := nodeStore.Lock(); err != nil {
+			if creds.RemovedNodeID == localNodeID {
+				return fmt.Errorf("%w. Your account removed this device when logout was last run, and nothing was removed on this machine. Run `6net logout` again once nothing is running the device", err)
+			}
+			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
+		}
+		locked = true
+	}
+
 	// Confirm removal with the accounts service BEFORE uninstalling any system
 	// service or deleting local node keys.
 	var resp accountscli.RemoveDeviceResponse
@@ -1431,15 +1455,17 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		fmt.Fprintln(stderr, "The installed service runs on another state directory, and is left as it is.")
 	}
 
-	// The directory that was opened is locked, and emptied through what was
-	// opened. Its name is asked about first: a name that has come to lead to
+	// The directory that was opened is locked, where it was not before the
+	// account was asked, and emptied through what was opened. Its name is asked about first: a name that has come to lead to
 	// another directory, while the service was being stopped, is not followed
 	// there, and the directory that is held is not emptied under a name that
 	// no longer leads to it.
 	keptAfterAll := false
 	if err := func(store *state.Store) error {
-		if err := store.Lock(); err != nil {
-			return err
+		if !locked {
+			if err := store.Lock(); err != nil {
+				return err
+			}
 		}
 		if err := store.Held(); err != nil {
 			was := ""
