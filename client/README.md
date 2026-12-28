@@ -1573,7 +1573,7 @@ a device removed.
 
 - **How soon.** Within ten seconds of the control plane recording the
   withdrawal, at each end that runs this client. On the stack it took between
-  3.6 and 6 seconds. A claim's lapse is recorded at its time by a job of
+  3.6 and 6.1 seconds. A claim's lapse is recorded at its time by a job of
   the control plane, or within a minute if that job was lost, and on the
   stack its connections were closed between 5.1 and 6 seconds after the
   claim's time; a path's expiry is recorded by a job that runs every minute.
@@ -1603,13 +1603,14 @@ a device removed.
   not closed by the end that dialled them. One is dialled after the dialling
   node learned of a withdrawal and accepted by a far end that had not yet
   learned. The other is opened under a grant that was given and withdrawn
-  again before the dialling node's map carried it. The far end closes each
-  by its own rules when it learns, and an older client at the far end leaves
-  it open, as before. That holds for a gateway's onward connection and for
-  the SOCKS5 proxy, which dial for somebody else: what their node's rules
-  admitted and then stopped admitting is closed as everywhere. A node says
-  one line for a connection it dialled that its rules have not admitted
-  after ten seconds, and leaves it open.
+  again before the dialling node had read it; a node reads its rules within
+  about a second of a change. The far end closes each by its own rules when
+  it learns, and an older client at the far end leaves it open, as before.
+  That holds for a gateway's onward connection and for the SOCKS5 proxy,
+  which dial for somebody else: what their node's rules admitted and then
+  stopped admitting is closed as everywhere. A node says one line for a
+  connection it dialled that its rules have not admitted after ten seconds,
+  and leaves it open.
 - **A node's own addresses.** A connection from one of a node's own
   addresses to another, or to the same one, is left alone. No rule admits
   it, and none is asked for it: the node carries it itself.
