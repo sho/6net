@@ -1303,7 +1303,9 @@ What the lock does not see:
 A command that finds the directory held by a daemon leaves its enrollment
 for the daemon ([below](#one-device-more-than-one-organization)). The daemon
 says that it takes them with a second lock, on `.watch.lock` in the state
-directory, which it holds for as long as it holds the directory. Nothing
+directory, which it holds for as long as it holds the directory. The file
+is empty, and stays when the daemon is gone and after `leave`, as
+`.attach.lock` does. Nothing
 else that runs a node takes enrollments this way, and an embedded
 application adds an organization itself, with `(*embedded.Node).Attach`.
 
