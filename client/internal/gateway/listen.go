@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 )
 
@@ -43,6 +44,13 @@ type Binder interface {
 // A bind that fails is logged and left for the next turn. The gateway is then
 // serving a subset of its addresses, which is the truth, and a loop that
 // stopped on it would take down the organizations that were working.
+//
+// Listen returns only when every listener it served has let go of the
+// connections it accepted (Serve): InboundGrace after ctx is done, or sooner
+// when no request was in flight. The gateway closes its node after that and
+// not before. A connection whose node is closed under it is not closed: the
+// device at its other end hears nothing more, and finds out when its own
+// request runs out.
 func Listen(ctx context.Context, binder Binder, tlsConfig *tls.Config, handler http.Handler, logf func(string, ...any)) {
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -50,6 +58,9 @@ func Listen(ctx context.Context, binder Binder, tlsConfig *tls.Config, handler h
 
 	ticker := time.NewTicker(reconcileEvery)
 	defer ticker.Stop()
+
+	var serving sync.WaitGroup
+	defer serving.Wait()
 
 	for {
 		addresses, err := binder.Addresses(ctx)
@@ -64,8 +75,11 @@ func Listen(ctx context.Context, binder Binder, tlsConfig *tls.Config, handler h
 			for address, ln := range opened {
 				logf("gateway: serving [%s]:%d", address, Port)
 
+				serving.Add(1)
 				go func(address netip.Addr, ln net.Listener) {
-					if err := Serve(ctx, tls.NewListener(ln, tlsConfig), handler); err != nil {
+					defer serving.Done()
+
+					if err := Serve(ctx, tls.NewListener(ln, tlsConfig), handler, InboundGrace); err != nil {
 						logf("gateway: [%s]:%d stopped: %v", address, Port, err)
 					}
 				}(address, ln)
