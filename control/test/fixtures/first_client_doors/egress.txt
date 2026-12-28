@@ -1,0 +1,39 @@
+put_again | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil, "destination" => nil, "id" => "<id>", "kind" => "egress", "node_id" => "<id>", "node_name" => "node-<n>", "port" => 9100, "selected_for_egress" => false, "state" => "approved"}}
+naming_an_install | {422, %{"error" => "invalid"}}
+row_then | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+naming_what_is_no_install | {422, %{"error" => "invalid"}}
+naming_another_install | {422, %{"error" => "invalid"}}
+row_after_another_install | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+events_after_another_install | ["declared", "approved"]
+with_the_doors_word | {422, %{"error" => "invalid"}}
+with_the_doors_word_and_install | {422, %{"error" => "invalid"}}
+row_after_the_doors_word | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+approving_at_once | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil, "destination" => nil, "id" => "<id>", "kind" => "egress", "node_id" => "<id>", "node_name" => "node-<n>", "port" => 9100, "selected_for_egress" => false, "state" => "approved"}}
+approving_with_a_word_that_is_no_flag | {422, %{"error" => "invalid"}}
+over_it_as_an_api | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "egress"}}
+over_it_as_a_door | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "egress"}}
+over_it_as_a_runner | {422, %{"error" => "kind_not_allowed"}}
+over_it_as_a_runner_approving | {422, %{"error" => "kind_not_allowed"}}
+over_it_as_the_sites_service | {422, %{"error" => "kind_not_allowed"}}
+approved_by_a_call | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil, "destination" => nil, "id" => "<id>", "kind" => "egress", "node_id" => "<id>", "node_name" => "node-<n>", "port" => 9100, "selected_for_egress" => false, "state" => "approved"}}
+lease_request | 200
+heartbeat_claims_it | {204, nil, [egress: :approved]}
+heartbeat_claims_a_runner_beside_it | {204, nil, [vmrunner: :declared]}
+stale_off_another_port_while_it_stands | {:error, :not_stale}
+row_after_stale_while_it_stood | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+over_it_as_a_door_again | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "egress"}}
+row_once_put_back | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+withdrawn_as_a_door_by_another_install | {:error, {:kind_mismatch, %{kind: :egress}}}
+stale_off_another_port | {:error, :not_stale}
+row_after_stale | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+withdrawn_as_a_door | {:error, {:kind_mismatch, %{kind: :egress}}}
+row_after_the_door_closed | %{desk_machine_id: nil, destination: nil, kind: :egress, status: :approved}
+withdrawn_by_a_call | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil, "destination" => nil, "id" => "<id>", "kind" => "egress", "node_id" => "<id>", "node_name" => "node-<n>", "port" => 9100, "selected_for_egress" => false, "state" => "removed"}}
+approved_once_withdrawn | {409, %{"error" => "service_removed"}}
+as_an_api_once_withdrawn | {409, %{"error" => "port_taken", "kind" => "egress", "withdrawn" => true}}
+as_an_api_rekinding_once_withdrawn | {200, %{"approved_at" => "<time>", "desk_machine_id" => nil, "destination" => nil, "id" => "<id>", "kind" => "api", "node_id" => "<id>", "node_name" => "node-<n>", "port" => 9100, "selected_for_egress" => false, "state" => "declared"}}
+row_after_rekinding | %{desk_machine_id: nil, destination: nil, kind: :api, status: :declared}
+as_a_door_once_withdrawn | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "api"}}
+as_itself_once_withdrawn | {409, %{"destination" => nil, "error" => "port_taken", "kind" => "api"}}
+row_at_the_end | %{desk_machine_id: nil, destination: nil, kind: :api, status: :declared}
+events_at_the_end | ["declared", "approved", "removed", "declared"]

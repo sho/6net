@@ -272,6 +272,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Enrollments
+  alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.Health
@@ -748,10 +749,15 @@ defmodule Sixnet.Overlay do
     end
   end
 
-  defp declarable_by_client(:vmrunner, _opts), do: {:error, :server_only}
-  defp declarable_by_client(_kind, []), do: :ok
+  # A runner's door first, whatever the call says besides
+  # (`Sixnet.Overlay.FirstClient`).
+  defp declarable_by_client(kind, opts) do
+    with :ok <- FirstClient.put_by_a_client(kind), do: declarable_with(kind, opts)
+  end
 
-  defp declarable_by_client(kind, _opts),
+  defp declarable_with(_kind, []), do: :ok
+
+  defp declarable_with(kind, _opts),
     do: if(kind in Services.server_kinds(), do: {:error, :server_only}, else: :ok)
 
   defp approve_put(_actor, service, nil), do: {:ok, service}
@@ -1039,10 +1045,14 @@ defmodule Sixnet.Overlay do
   # an admin's word adds nothing. A desk declared any
   # other way names any port it likes, sshd's included, so it takes the
   # admin rule below.
-  defp approve_own(actor, %NodeService{kind: :desk} = service, :desk_door),
-    do: Services.approve(actor, service, "a desk door, approved for its owner")
+  defp approve_own(actor, %NodeService{} = service, approve) do
+    case FirstClient.approved_for_its_owner(service, approve) do
+      {:ok, reason} -> Services.approve(actor, service, reason)
+      :error -> approve_as_admin(actor, service)
+    end
+  end
 
-  defp approve_own(actor, %NodeService{} = service, _approve) do
+  defp approve_as_admin(actor, %NodeService{} = service) do
     case manages(actor, service) do
       :ok -> Services.approve(actor, service, "declared and approved by its owner, an admin")
       {:error, _not_an_admin} -> {:ok, service}
@@ -1268,8 +1278,10 @@ defmodule Sixnet.Overlay do
   # A withdrawn Desk door comes back when its Desk restarts and declares it,
   # never by an Allow, of its own kind or another (T-241).
   defp not_a_desk_door(destination, port, edge) do
-    if Refusals.desk_door?(Refusals.withdrawn_service(destination, port)),
-      do: on_machine({:error, {:port_taken, %{kind: :desk}}}, edge),
+    withdrawn = Refusals.withdrawn_service(destination, port)
+
+    if Refusals.desk_door?(withdrawn),
+      do: on_machine({:error, {:port_taken, %{kind: withdrawn.kind}}}, edge),
       else: :ok
   end
 
