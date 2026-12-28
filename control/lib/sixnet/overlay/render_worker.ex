@@ -26,22 +26,59 @@ defmodule Sixnet.Overlay.RenderWorker do
   `Sixnet.Overlay.ReconcileWorker` is the second net, for the render whose
   job was lost rather than merely delayed.
 
-  ## The unique key stops at `:executing`
+  ## A transaction's own job, and no other
 
-  The job is unique per node across `:available`, `:scheduled` and
-  `:retryable` — the incomplete states MINUS `:executing`. A fact that commits
-  while a render of that node is already running therefore queues a second job
-  rather than being coalesced into the one already in flight, which had loaded
-  its rows before that fact existed and would render a World that never carried
-  it.
+  A fact has to be rendered by a job that starts after the fact has
+  committed. A transaction can count on that only for a job it inserted
+  itself: until the transaction commits nothing else can see the row, so no
+  queue can start it.
 
-  The bound that buys is two jobs per node, not an unbounded pile: at most one
-  executing and at most one waiting, because every further append while those
-  two exist finds the waiting one and coalesces into it. And the waiting one
-  runs after the executing one — they serialise behind the `overlay:render`
-  lock — so it reads the fact and either writes a revision or reports
-  `:unchanged`. Including `:executing` in the key instead would make a
-  committed fact wait on the reconciler's next minute for no saving.
+  A job that is already waiting is different. The transaction that queued it
+  has committed, so a queue may start it at any moment. If it starts while
+  this transaction is still open it reads rows without this fact, and nothing
+  renders the node again until the reconciler's next minute. For a withdrawn
+  path that is a minute in which the path stays open at its host.
+
+  So `enqueue/1` called inside a transaction joins only a waiting job that the
+  same transaction queued, and otherwise inserts one. Each job carries the
+  database's id for the transaction that queued it, `queued_in` in its `meta`,
+  which is how a second call in one transaction finds the first's. Called
+  outside a transaction it has nothing uncommitted, so any waiting job will
+  start after everything it knows of, and it joins that one. A job that is
+  `:executing` is joined by nobody: it has loaded its rows.
+
+  The job is not unique in Oban's sense. Oban's unique insert answers with a
+  job it did not insert in two cases, a waiting job it found and an insert it
+  lost to another open transaction, and in both the job it answers with can
+  start before the caller commits.
+
+  One limit of the marker: transaction ids start again on a new database
+  cluster. A job restored into one, still waiting when a transaction there is
+  handed the id that job carries and queues the same node, would be joined by
+  it, and that one fact would wait for the reconciler.
+
+  ## What a render absorbs
+
+  One job per transaction is more jobs than there are renders to do. So a
+  render, once it holds the lock and before it reads a row, cancels every
+  other job that is waiting for its node. Each of those had committed before
+  the first row is read, so the rows carry its fact. A hundred facts queued
+  behind a busy queue cost one render.
+
+  The cancellation is part of the render's transaction. A render that fails
+  cancels nothing, and the jobs behind it run. A job that is `:executing` is
+  never cancelled, so the renders a queue has already started all run, each
+  after the other behind the `overlay:render` lock, and the ones with nothing
+  new to say report `:unchanged`. On each instance that is at most the
+  queue's limit less one.
+
+  The jobs are selected `FOR UPDATE SKIP LOCKED`, so a render never waits for
+  one. A job that a queue on this or another instance is fetching at that
+  moment is left alone, and renders.
+
+  A node whose render raises is the costly case: every transaction's job has
+  its own attempts, where one waiting job used to share them. The first
+  render that succeeds cancels the rest, the ones waiting to retry included.
 
   ## One global lock, taken before the first row is read
 
@@ -183,22 +220,8 @@ defmodule Sixnet.Overlay.RenderWorker do
   organization's addresses, names, DNS answers and filters.
   """
 
-  # The incomplete states a render may coalesce into, spelled out rather than
-  # taken from `Oban.Job.unique_states(:incomplete)` — which includes
-  # `:executing`, and a render already executing has loaded its rows. See the
-  # moduledoc: the omission is the point, and a state added by a later Oban
-  # release must be considered rather than inherited.
-  @unique_states [:available, :scheduled, :retryable]
-
-  use Oban.Worker,
-    queue: :overlay,
-    max_attempts: 5,
-    unique: [
-      period: :infinity,
-      fields: [:worker, :args],
-      keys: [:node_id],
-      states: @unique_states
-    ]
+  # No `unique:`. See "A transaction's own job, and no other".
+  use Oban.Worker, queue: :overlay, max_attempts: 5
 
   import Ecto.Query
 
@@ -227,6 +250,11 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   @telemetry [:sixnet, :overlay, :render]
 
+  # The node a job renders, as a query compares it.
+  defmacrop node_id(job) do
+    quote do: fragment("?->>'node_id'", unquote(job).args)
+  end
+
   @doc """
   Renders the node named in `args`, and reports what it wrote.
 
@@ -245,14 +273,14 @@ defmodule Sixnet.Overlay.RenderWorker do
   which is more than this event could say.
   """
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"node_id" => node_id}}) do
+  def perform(%Oban.Job{id: job_id, args: %{"node_id" => node_id}}) do
     started = System.monotonic_time(:millisecond)
 
     # `AfterCommit.transact/1` and not `Repo.transact/1`: `Store.put_world/4`
     # announces that the change stream moved, and this frame is the outermost
     # one — the hint has to be flushed after THIS commit, not left on the
     # queue for whatever calls `AfterCommit` next.
-    result = AfterCommit.transact(fn -> render(node_id) end)
+    result = AfterCommit.transact(fn -> render(node_id, job_id) end)
     {written, outcome} = report(result)
 
     :telemetry.execute(
@@ -283,30 +311,101 @@ defmodule Sixnet.Overlay.RenderWorker do
   grantee for every path pointing at it; an organization's egress reaches every
   node in it.
 
-  A duplicate is not an error and is not reported as one. Oban's unique key
-  hands back the job already queued, and that job renders whatever the newest
-  state is by the time it runs — which is exactly what was wanted.
+  ## Which job it answers with
 
-  ## One insert per node
+  One per node, in the order given. Inside a transaction that is a job this
+  transaction queued: the one an earlier call inserted, with `conflict?` set,
+  or a new one. A job some other transaction left waiting is not joined,
+  because a queue can start it before this transaction commits. Outside a
+  transaction any waiting job is joined, and a new one inserted for a node
+  that has none. The moduledoc says why each is safe.
 
-  This is a fold of `Oban.insert/2`, not one `Oban.insert_all/2`. Oban's
-  open-source engine enforces the unique key on a single insert only; a bulk
-  insert ignores it and would queue a duplicate per fact. Each insert returns
-  the job already queued with `conflict?: true` when there is one.
+  "Inside a transaction" is what the repository says of the connection the
+  insert will use, `in_transaction?/0` of the Oban instance's repo. A caller
+  that has only checked a connection out is outside one. Inside a savepoint
+  the marker is still the outermost transaction's id.
 
-  The cost is a round trip per node. A reconciler pass names at most
-  `reconcile_batch` nodes, so that is bounded.
+  ## The cost
+
+  Two statements whatever the number of nodes, and a third inside a
+  transaction: the transaction's id, the waiting jobs it may join, and one
+  `Oban.insert_all/2` for the rest.
   """
   @spec enqueue([Ecto.UUID.t()]) :: {:ok, [Oban.Job.t()]}
   @spec enqueue([Ecto.UUID.t()], Oban.name()) :: {:ok, [Oban.Job.t()]}
   def enqueue(node_ids, oban \\ Oban) when is_list(node_ids) do
-    jobs =
-      node_ids
-      |> Enum.uniq()
-      |> Enum.map(&new(%{node_id: &1}))
-      |> Enum.map(&Oban.insert!(oban, &1))
+    case Enum.uniq(node_ids) do
+      [] ->
+        {:ok, []}
 
-    {:ok, jobs}
+      node_ids ->
+        repo = Oban.config(oban).repo
+        queued_in = transaction_id(repo)
+        joined = joinable(repo, node_ids, queued_in)
+
+        inserted =
+          node_ids
+          |> Enum.reject(&is_map_key(joined, &1))
+          |> Enum.map(&new(%{node_id: &1}, meta: marker(queued_in)))
+          |> insert_all(oban)
+
+        {:ok, Enum.map(node_ids, &(joined[&1] || Map.fetch!(inserted, &1)))}
+    end
+  end
+
+  # The database's id for the transaction the insert will be part of, and
+  # `nil` outside one. The top-level transaction's, also inside a savepoint.
+  defp transaction_id(repo) do
+    if repo.in_transaction?() do
+      %Postgrex.Result{rows: [[id]]} = repo.query!("SELECT pg_current_xact_id()::text", [])
+      id
+    end
+  end
+
+  defp marker(nil), do: %{}
+  defp marker(queued_in), do: %{queued_in: queued_in}
+
+  # The waiting job each node may be joined to, by node id: one this
+  # transaction queued, or outside a transaction any. The oldest, which is
+  # the first a queue takes.
+  defp joinable(repo, node_ids, queued_in) do
+    waiting = waiting() |> where([job], node_id(job) in ^node_ids) |> order_by(desc: :id)
+
+    waiting =
+      if queued_in,
+        do: where(waiting, [job], fragment("?->>'queued_in'", job.meta) == ^queued_in),
+        else: waiting
+
+    for job <- repo.all(waiting), into: %{} do
+      {job.args["node_id"], %{job | conflict?: true}}
+    end
+  end
+
+  defp insert_all([], _oban), do: %{}
+
+  defp insert_all(changesets, oban) do
+    for job <- Oban.insert_all(oban, changesets), into: %{} do
+      {job.args["node_id"], job}
+    end
+  end
+
+  # Every render that is waiting to start. The states are spelled out rather
+  # than taken from `Oban.Job.unique_states(:incomplete)` — which includes
+  # `:executing`, and a render already executing has loaded its rows. The
+  # omission is the point, and a state added by a later Oban release must be
+  # considered rather than inherited.
+  #
+  # COUPLING: the worker and the states are literals here and not bound, and
+  # they are the predicate of `oban_jobs_overlay_render_waiting_index`
+  # (migration 20261229000100), a partial index on `args->>'node_id'`. A
+  # partial index is read only when the query provably implies its predicate,
+  # so a change to either side that the other does not follow turns every
+  # lookup below into a read of every waiting job in the installation.
+  defp waiting do
+    from(job in Oban.Job,
+      where: job.worker == "Sixnet.Overlay.RenderWorker",
+      where: job.state in ["available", "scheduled", "retryable"]
+    )
   end
 
   @doc """
@@ -363,20 +462,58 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
-  # The lock first, then the clock, then the first row. See the moduledoc for
-  # why the lock precedes the load; the clock is between the two because that
-  # is the only instant a watermark can honestly claim — everything that had
-  # committed by then is visible to every query below it, and nothing read
-  # below it can be older. `Store.clock/1` is the database's, and the same one
-  # the render's own liveness gate is judged against, so a path that expires
-  # mid-render expires by one clock rather than two.
-  defp render(node_id) do
+  # The lock first, then the jobs waiting behind this one, then the clock,
+  # then the first row. See the moduledoc for why the lock precedes the load;
+  # the clock is between the two because that is the only instant a watermark
+  # can honestly claim — everything that had committed by then is visible to
+  # every query below it, and nothing read below it can be older.
+  # `Store.clock/1` is the database's, and the same one the render's own
+  # liveness gate is judged against, so a path that expires mid-render expires
+  # by one clock rather than two.
+  defp render(node_id, job_id) do
     Store.lock!(Repo)
+    absorb(node_id, job_id)
     rendered_at = Store.clock(Repo)
 
     with {:ok, written} <- documents(Repo.get!(Node, node_id), rendered_at),
          {:ok, _mark} <- Store.mark_rendered(Repo, node_id, rendered_at, outcome(written)) do
       {:ok, written}
+    end
+  end
+
+  # Cancels every render of this node that is waiting, which this one is not:
+  # it is executing. Before the first row is read and never after: a job seen
+  # here was committed before this statement, so every read below it sees
+  # that job's fact, and a job that commits later is not seen and keeps its
+  # own render. See "What a render absorbs" in the moduledoc.
+  #
+  # `SKIP LOCKED`, so this waits for nobody: a job a queue is fetching, or the
+  # stager is moving, is left to run. Two statements and not one `UPDATE` over
+  # a subquery, because the rows locked by the first cannot change before the
+  # second, and an `UPDATE` that had to wait would recheck only its own row.
+  defp absorb(node_id, job_id) do
+    waiting =
+      waiting()
+      |> where([job], node_id(job) == ^node_id)
+      |> select([job], job.id)
+      |> lock("FOR UPDATE SKIP LOCKED")
+
+    case Repo.all(waiting) do
+      [] ->
+        :ok
+
+      ids ->
+        absorbed_by = %{"absorbed_by" => job_id}
+
+        Repo.update_all(
+          from(job in Oban.Job,
+            where: job.id in ^ids,
+            update: [set: [meta: fragment("? || ?", job.meta, ^absorbed_by)]]
+          ),
+          set: [state: "cancelled", cancelled_at: DateTime.utc_now()]
+        )
+
+        :ok
     end
   end
 

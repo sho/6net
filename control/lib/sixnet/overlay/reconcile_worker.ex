@@ -15,11 +15,11 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   Every minute because master §4 measures a revocation in seconds: a minute is
   the longest a lost render may leave a filter standing.
 
-  Enqueueing is free of duplicates — `RenderWorker`'s unique key coalesces a
-  node already queued — so a pass that finds the same node twice in a row
-  queues one job, and a node the outbox already queued costs this nothing. The
-  whole batch goes in one `Oban.insert_all/2`; see
-  `Sixnet.Overlay.RenderWorker.enqueue/1` for why that is safe here.
+  Enqueueing is free of duplicates — a pass runs outside any transaction, so
+  `Sixnet.Overlay.RenderWorker.enqueue/1` joins a render already waiting for
+  the node — so a pass that finds the same node twice in a row queues one job,
+  and a node the outbox already queued costs this nothing. The rest of the
+  batch goes in one `Oban.insert_all/2`.
 
   One question the ledgers cannot answer is asked beside it: whether a
   computer's own node still has the World its computer's state calls for

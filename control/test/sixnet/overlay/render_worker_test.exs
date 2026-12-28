@@ -516,63 +516,256 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
     end
   end
 
-  describe "the unique key" do
-    test "there is one queued render per node, whatever asks for it", ctx do
+  # `Sixnet.Overlay.RenderOutboxConcurrencyTest` proves the rule on real
+  # connections, where one transaction can be open across another's commit.
+  # What is here needs only one.
+  describe "the job enqueue/1 answers with" do
+    test "outside a transaction there is one waiting render per node, whatever asks", ctx do
       clear_renders()
 
-      assert {:ok, first} = Oban.insert(RenderWorker.new(%{node_id: ctx.laptop.id}))
-      assert {:ok, again} = Oban.insert(RenderWorker.new(%{node_id: ctx.laptop.id}))
-      assert {:ok, other} = Oban.insert(RenderWorker.new(%{node_id: ctx.server.id}))
+      assert {:ok, [first]} = RenderWorker.enqueue([ctx.laptop.id])
+      assert {:ok, [again, other]} = RenderWorker.enqueue([ctx.laptop.id, ctx.server.id])
 
-      # The second insert is the job already queued, not a new one — which is
-      # what makes it safe for every writer in the cascade to ask.
+      # The second call is given the job already waiting, not a new one — which
+      # is what makes it safe for the reconciler to ask every minute.
       assert again.id == first.id
       assert again.conflict?
+      refute other.conflict?
       refute other.id == first.id
 
       assert render_jobs() == 2
     end
 
-    test "a render already executing does not swallow the next one", ctx do
+    test "it answers one job per node, in the order asked", ctx do
       clear_renders()
 
-      assert {:ok, executing} = Oban.insert(RenderWorker.new(%{node_id: ctx.laptop.id}))
+      ids = [ctx.server.id, ctx.laptop.id, ctx.server.id, ctx.gateway.node.id]
+
+      assert {:ok, jobs} = RenderWorker.enqueue(ids)
+      assert Enum.map(jobs, & &1.args["node_id"]) == Enum.uniq(ids)
+      assert render_jobs() == 3
+
+      assert {:ok, []} = RenderWorker.enqueue([])
+    end
+
+    test "a render already executing is joined by nobody", ctx do
+      clear_renders()
+
+      assert {:ok, [executing]} = RenderWorker.enqueue([ctx.laptop.id])
 
       # No queue is running under `testing: :manual`, so the state a queue
       # would set is set here.
       {:ok, executing} =
         executing |> Ecto.Changeset.change(state: "executing") |> Repo.update()
 
-      assert {:ok, queued} = Oban.insert(RenderWorker.new(%{node_id: ctx.laptop.id}))
+      assert {:ok, [queued]} = RenderWorker.enqueue([ctx.laptop.id])
 
       # The executing job read its rows before this fact existed and can never
-      # render it. Coalescing into it would lose the fact until the reconciler's
-      # next minute; the bound this buys is two jobs per node, because every
-      # further append finds the waiting one.
+      # render it. Joining it would lose the fact until the reconciler's next
+      # minute.
       refute queued.conflict?
       refute queued.id == executing.id
       assert render_jobs() == 2
 
-      assert {:ok, third} = Oban.insert(RenderWorker.new(%{node_id: ctx.laptop.id}))
+      assert {:ok, [third]} = RenderWorker.enqueue([ctx.laptop.id])
       assert third.id == queued.id
       assert render_jobs() == 2
     end
 
-    test "the bulk insert honours it too", ctx do
-      clear_renders()
+    test "a job waiting to run later or to retry is joined from outside a transaction", ctx do
+      for state <- ~w(scheduled retryable) do
+        clear_renders()
 
-      # `enqueue/1` inserts one job at a time, because Oban's open-source
-      # engine ignores the unique key on a bulk insert. Without this, every
-      # funnel here would queue a duplicate per fact.
-      assert {:ok, [first]} = RenderWorker.enqueue([ctx.laptop.id])
-      assert {:ok, [again, other]} = RenderWorker.enqueue([ctx.laptop.id, ctx.server.id])
+        assert {:ok, [waiting]} = RenderWorker.enqueue([ctx.laptop.id])
+        {:ok, _waiting} = waiting |> Ecto.Changeset.change(state: state) |> Repo.update()
 
-      assert again.id == first.id
-      assert again.conflict?
-      refute other.conflict?
-      assert render_jobs() == 2
+        assert {:ok, [again]} = RenderWorker.enqueue([ctx.laptop.id])
+        assert again.id == waiting.id
+        assert render_jobs() == 1
+      end
     end
 
+    test "the job says which transaction queued it, and one queued outside says nothing", ctx do
+      clear_renders()
+
+      assert {:ok, [outside]} = RenderWorker.enqueue([ctx.laptop.id])
+      refute Map.has_key?(outside.meta, "queued_in")
+
+      {:ok, {inside, transaction}} =
+        Repo.transaction(fn ->
+          {:ok, [inside]} = RenderWorker.enqueue([ctx.server.id])
+          %{rows: [[transaction]]} = Repo.query!("SELECT pg_current_xact_id()::text")
+          {inside, transaction}
+        end)
+
+      assert Repo.get!(Oban.Job, inside.id).meta == %{"queued_in" => transaction}
+    end
+  end
+
+  describe "what a render absorbs" do
+    # A job as a queue hands it over: marked executing, and read back from
+    # the table.
+    defp started(job) do
+      {:ok, job} =
+        job
+        |> Ecto.Changeset.change(state: "executing", attempt: 1, attempted_at: DateTime.utc_now())
+        |> Repo.update()
+
+      Repo.get!(Oban.Job, job.id)
+    end
+
+    defp queued(node, state \\ "available") do
+      {:ok, job} = Oban.insert(RenderWorker.new(%{node_id: node.id}))
+      {:ok, job} = job |> Ecto.Changeset.change(state: state) |> Repo.update()
+      job
+    end
+
+    defp state(job), do: Repo.get!(Oban.Job, job.id).state
+
+    test "the first render that succeeds cancels every other waiting job for its node", ctx do
+      clear_renders()
+
+      running = started(queued(ctx.laptop))
+      available = queued(ctx.laptop)
+      scheduled = queued(ctx.laptop, "scheduled")
+      retryable = queued(ctx.laptop, "retryable")
+
+      assert :ok = RenderWorker.perform(running)
+
+      for absorbed <- [available, scheduled, retryable] do
+        assert %Oban.Job{state: "cancelled", cancelled_at: %DateTime{}, meta: meta} =
+                 Repo.get!(Oban.Job, absorbed.id)
+
+        assert meta["absorbed_by"] == running.id
+      end
+
+      # Nothing is left to render the node again, and the one render did it.
+      assert {:ok, [next]} = RenderWorker.enqueue([ctx.laptop.id])
+      refute next.conflict?
+      assert [%WorldRevision{revision: 1}] = worlds(ctx.laptop)
+    end
+
+    test "it leaves alone itself, a render already executing, and every other node's", ctx do
+      clear_renders()
+
+      running = started(queued(ctx.laptop))
+      beside = started(queued(ctx.laptop))
+      elsewhere = queued(ctx.server)
+
+      assert :ok = RenderWorker.perform(running)
+
+      # Still executing: Oban completes it when `perform/1` answers.
+      assert state(running) == "executing"
+      assert state(beside) == "executing"
+      assert state(elsewhere) == "available"
+    end
+
+    test "a render that fails cancels nothing", ctx do
+      clear_renders()
+
+      nobody = %{id: Ecto.UUID.generate()}
+      running = started(queued(nobody))
+      behind = queued(nobody)
+      beside = queued(ctx.laptop)
+
+      # There is no such node, so the load raises and the transaction with it.
+      assert_raise Ecto.NoResultsError, fn -> RenderWorker.perform(running) end
+
+      assert state(behind) == "available"
+      assert state(beside) == "available"
+    end
+
+    test "a render nothing queued, called by hand, absorbs what is waiting", ctx do
+      clear_renders()
+
+      waiting = queued(ctx.laptop)
+
+      assert :ok = RenderWorker.perform(%Oban.Job{args: %{"node_id" => ctx.laptop.id}})
+
+      assert %Oban.Job{state: "cancelled", meta: %{"absorbed_by" => nil}} =
+               Repo.get!(Oban.Job, waiting.id)
+    end
+  end
+
+  describe "the index on waiting renders" do
+    # Every `SELECT` the worker makes on `oban_jobs` while `fun` runs, with
+    # the values it was given.
+    defp lookups(fun) do
+      handler = {__MODULE__, make_ref()}
+      test = self()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:sixnet, :repo, :query],
+          fn _event, _measurements, %{query: query, params: params}, _config ->
+            if self() == test and query =~ ~r/^SELECT .* FROM "oban_jobs"/ do
+              send(test, {:lookup, query, params})
+            end
+          end,
+          nil
+        )
+
+      try do
+        fun.()
+      after
+        :telemetry.detach(handler)
+      end
+
+      Stream.repeatedly(fn ->
+        receive do
+          {:lookup, query, params} -> {query, params}
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(& &1)
+    end
+
+    test "is what each of the worker's three lookups reads", ctx do
+      clear_renders()
+
+      # A table with a history in it: an index over the few rows a test makes
+      # is one the planner has no reason to read.
+      Repo.query!("""
+      INSERT INTO oban_jobs (state, queue, worker, args, attempt, max_attempts)
+      SELECT (ARRAY['completed', 'cancelled', 'discarded', 'available', 'executing'])[1 + n % 5]::oban_job_state,
+             'overlay',
+             (ARRAY['Sixnet.Overlay.RenderWorker', 'Sixnet.Overlay.ReconcileWorker'])[1 + n % 2],
+             jsonb_build_object('node_id', gen_random_uuid()), 1, 5
+      FROM generate_series(1, 5000) AS n
+      """)
+
+      Repo.query!("ANALYZE oban_jobs")
+
+      running = started(queued(ctx.laptop))
+
+      statements =
+        lookups(fn ->
+          {:ok, [_joined]} = RenderWorker.enqueue([ctx.laptop.id])
+          {:ok, _queued} = Repo.transaction(fn -> RenderWorker.enqueue([ctx.laptop.id]) end)
+          :ok = RenderWorker.perform(running)
+        end)
+
+      # Outside a transaction, inside one, and the cancel as a render starts.
+      assert [{outside, _}, {inside, _}, {cancel, _}] = statements
+      refute outside =~ "queued_in"
+      assert inside =~ "queued_in"
+      assert cancel =~ "FOR UPDATE SKIP LOCKED"
+
+      # The index is partial: the planner reads it only for a query that says,
+      # in so many words, what its predicate says. A worker renamed, or a state
+      # added to one side and not the other, and none of these plans names it.
+      for {query, params} <- statements do
+        %{rows: plan} = Repo.query!("EXPLAIN " <> query, params)
+
+        assert Enum.join(plan, "\n") =~ "oban_jobs_overlay_render_waiting_index",
+               "this lookup does not read the index:\n#{query}\n#{Enum.join(plan, "\n")}"
+      end
+    end
+  end
+
+  describe "a render already executing" do
     test "a fact that commits mid-render reaches the World on the next one", ctx do
       relay = relay(ctx)
       clear_renders()
