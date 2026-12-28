@@ -11,6 +11,7 @@ defmodule SixnetAccounts.Release do
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Cli.DeviceExpiry
+  alias SixnetAccounts.Control.Events
   alias SixnetAccounts.Control.Handles
   alias SixnetAccounts.Control.HistoricalHolds
   alias SixnetAccounts.Control.Reconcile
@@ -57,6 +58,20 @@ defmodule SixnetAccounts.Release do
     report = with_repo(&HistoricalHolds.report/0)
     IO.puts(inspect(report, pretty: true, limit: :infinity))
     report
+  end
+
+  @doc """
+  Ends the CLI tokens left bound to devices that were another account's
+  already when this release was deployed, and returns how many it ended. Each
+  is ended only if the control API says, when asked now, that the device is
+  the account's that our row names; the rest are counted and left. Run it
+  once after deploying the release that ends such tokens as devices change
+  account. Safe to run while the service is up, and to run again.
+  """
+  def end_left_tokens do
+    {ended, left} = with_repo(&Events.end_left_before/0)
+    IO.puts("ended: #{ended} tokens; left as they are: #{left}")
+    ended
   end
 
   @doc """

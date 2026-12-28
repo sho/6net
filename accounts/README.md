@@ -209,6 +209,68 @@ control plane's route of the same name at `CONTROL_URL`.
 own: it takes the device out of the account with the CLI token
 (`DELETE /cli/v1/device`), and leaves it on 6net for anybody else who has it.
 
+## A device that another account comes to have
+
+A machine is one device whoever has it, and the CLI token a login gave it
+stays bound to that device. When another account comes to have the device,
+the token the last account left bound to it is ended:
+
+- when the events say the device is the other account's. The token is one
+  that was bound to it before the device was read again, and it is ended on
+  what that reading says;
+- when the other account's own token is bound to the device, or that
+  account signs in from the device. Either is done only on the control API's
+  answer, to that request, that the device is that account's. If it says the
+  device is nobody's or somebody else's, nothing is ended: a binding is
+  refused, and a login gives a token bound to no device and renews nothing.
+  `6net login` on a machine that is on 6net then asks whether to add the
+  machine to the account. Agreed to, it enrols the machine for the account
+  and binds the token, which ends the other one on the control API's word;
+  declined, it ends the new login.
+  If the control API cannot be asked, nothing is ended either: a binding is
+  answered `unknown`, and a login waits, its poll answered
+  `authorization_pending` until the login itself expires.
+
+Whose a device is, is asked in the account's personal network. A device the
+account has only in another of its organisations is answered as not its
+own: a login from it, where another account's token is bound to it, gives a
+token bound to no device, and a binding is answered `not_found`, until the
+personal network has the device. Nothing is ended by that, and nobody is
+kept out.
+
+Removing a device on the web ends the remover's own token on it and nobody
+else's. Nothing kept here is taken as proof that a device is not somebody
+else's by now, so one account cannot end another's token, or hold its
+enrolling, by what this service last wrote down.
+
+Nobody is sent a mail about the token. The account that has the device now
+is told it joined, as for any device. The account that had it no longer sees
+the sign-in on its account page, nor the device on its home page once the
+events have been read.
+If the token had asked for a key that could still be used, its own account's
+enrolling is held as for any token that ends
+([below](#how-long-a-device-that-joined-in-an-enrolment-hold-stays)): that
+hold is set against that account's devices, and never against the device's
+new owner's.
+
+A device that is only gone, as after `6net leave`, has no new owner, and its
+token is left: `6net logout` ends it, or a login from the device, or going
+unused for 90 days.
+
+A token can still be bound to a device that is another account's: one bound
+while the events that say so were being read, or one left from before this
+service ended such tokens. It shares no port of that device and stops no
+share on it (`not_joined`, as for a token bound to no device); `6net logout`
+with it ends the token and leaves the device and its shares to their owner.
+The tokens left from before are ended by running this once, after the
+release that ends them is deployed:
+
+    bin/sixnet_accounts eval 'SixnetAccounts.Release.end_left_tokens()'
+
+It ends each only if the control API says, asked then, that the device is
+the account's that this service has it as, and prints how many it ended and
+how many it left. It can be run while the service is up, and again.
+
 ## When a device's sign-in lapses
 
 A device a person joins stays signed in for `DEVICE_SIGN_IN_DAYS` from its

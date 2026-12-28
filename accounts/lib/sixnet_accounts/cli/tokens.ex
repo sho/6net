@@ -137,28 +137,37 @@ defmodule SixnetAccounts.Cli.Tokens do
   from a device that has joined before binds the token to it, ends any other
   token that device still had, and renews the device's sign-in
   (`SixnetAccounts.Cli.DeviceExpiry`).
+
+  The caller holds the account's row, and with it the rows of `others`: the
+  other accounts that had a token bound to the device when it looked
+  (`holders/1`, `lock_accounts/3`), whose tokens on it are to be ended. The
+  caller has made sure of that with the control API
+  (`SixnetAccounts.Cli.DeviceAuth`). `{:error, :taken}` when a token of an
+  account that is not among them is bound to the device by now: nothing was
+  written that the caller is to keep, and the login can be picked up again.
   """
-  @spec issue(Account.t(), DeviceAuthorization.t()) ::
-          {:ok, %{access_token: String.t(), token_type: String.t()}}
-  def issue(%Account{} = account, %DeviceAuthorization{} = authorization) do
+  @spec issue(Account.t(), DeviceAuthorization.t(), [Ecto.UUID.t()]) ::
+          {:ok, %{access_token: String.t(), token_type: String.t()}} | {:error, :taken}
+  def issue(%Account{} = account, %DeviceAuthorization{} = authorization, others) do
     true = Repo.in_transaction?()
     {text, hash} = SecretToken.new()
     now = DateTime.utc_now()
-    node_id = rebind(account, authorization.node_id, now)
 
-    Repo.insert!(%CliToken{
-      account_id: account.id,
-      token_hash: hash,
-      authorization_id: authorization.id,
-      device_label: authorization.device_label,
-      node_id: node_id,
-      inserted_at: now
-    })
+    with {:ok, node_id} <- rebind(account, authorization.node_id, others, now) do
+      Repo.insert!(%CliToken{
+        account_id: account.id,
+        token_hash: hash,
+        authorization_id: authorization.id,
+        device_label: authorization.device_label,
+        node_id: node_id,
+        inserted_at: now
+      })
 
-    {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+      {:ok, %{access_token: @prefix <> text, token_type: "Bearer"}}
+    end
   end
 
-  defp rebind(_account, nil, _now), do: nil
+  defp rebind(_account, nil, _others, _now), do: {:ok, nil}
 
   # The caller holds the account's row `FOR NO KEY UPDATE`, as ending a token
   # needs (`end_token/2`), so the hold it may set is no upgrade of a weaker
@@ -166,7 +175,7 @@ defmodule SixnetAccounts.Cli.Tokens do
   # they are ended, so two logins of one device at once, or a login and a
   # binding, take turns: the second ends the first's token rather than
   # inserting a second unrevoked one beside it.
-  defp rebind(account, node_id, now) do
+  defp rebind(account, node_id, others, now) do
     own =
       from(d in Device,
         where: d.node_id == ^node_id and d.account_id == ^account.id and is_nil(d.removed_at)
@@ -174,19 +183,18 @@ defmodule SixnetAccounts.Cli.Tokens do
 
     if Repo.exists?(own) do
       lock_binding(node_id)
+      :ok = end_bound(node_id, [account.id | others], now)
 
-      for token <-
-            Repo.all(
-              from(t in CliToken,
-                where: t.node_id == ^node_id and is_nil(t.revoked_at),
-                lock: "FOR UPDATE"
-              )
-            ) do
-        end_token(token, now)
+      # One bound since the caller looked, by an account whose row is not
+      # held here. Its row cannot be taken now, after others.
+      if Repo.exists?(from(t in CliToken, where: t.node_id == ^node_id and is_nil(t.revoked_at))) do
+        {:error, :taken}
+      else
+        :ok = DeviceExpiry.renew(node_id, now)
+        {:ok, node_id}
       end
-
-      :ok = DeviceExpiry.renew(node_id, now)
-      node_id
+    else
+      {:ok, nil}
     end
   end
 
@@ -345,6 +353,85 @@ defmodule SixnetAccounts.Cli.Tokens do
   def lock_account(account_id) do
     true = Repo.in_transaction?()
     Repo.one!(from(a in Account, where: a.id == ^account_id, lock: "FOR NO KEY UPDATE"))
+    :ok
+  end
+
+  @doc """
+  The accounts that have a token bound to the device that has not been
+  ended, read without a lock.
+
+  A device is one node whoever has it, so a token bound to it can be an
+  account's that had the node before. Whatever ends the tokens bound to a
+  device asks this before its transaction begins, and takes those accounts'
+  rows with its own (`lock_accounts/3`).
+  """
+  @spec holders(Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def holders(node_id) do
+    Repo.all(
+      from(t in CliToken,
+        where: t.node_id == ^node_id and is_nil(t.revoked_at),
+        distinct: true,
+        select: t.account_id
+      )
+    )
+  end
+
+  @doc """
+  Takes the caller's own account row and the rows of `others`, all of them
+  in the order of their ids, and before any token's row. Two transactions
+  that each end a token of the other's account then wait in turn, where
+  taking one's own row first and the other's after a token would have each
+  wait for the other.
+
+  The caller's own is taken by `lock`, whose answer is returned, and the
+  others as an ending takes them (`lock_account/1`). An account among
+  `others` that is not there any more has no token left to end.
+  """
+  @spec lock_accounts(Ecto.UUID.t(), [Ecto.UUID.t()], (Ecto.UUID.t() -> result)) :: result
+        when result: term()
+  def lock_accounts(own, others, lock) when is_function(lock, 1) do
+    true = Repo.in_transaction?()
+
+    {before, later} =
+      others |> Enum.uniq() |> List.delete(own) |> Enum.sort() |> Enum.split_with(&(&1 < own))
+
+    lock_each(before)
+    result = lock.(own)
+    lock_each(later)
+    result
+  end
+
+  @doc "Takes the rows of several accounts, in the order of their ids."
+  @spec lock_accounts([Ecto.UUID.t()]) :: :ok
+  def lock_accounts(ids) do
+    true = Repo.in_transaction?()
+    ids |> Enum.uniq() |> Enum.sort() |> lock_each()
+  end
+
+  defp lock_each(ids) do
+    for id <- ids,
+        do: Repo.one(from(a in Account, where: a.id == ^id, lock: "FOR NO KEY UPDATE"))
+
+    :ok
+  end
+
+  @doc """
+  Ends the tokens bound to the device that are the given accounts', each as
+  `end_token/2` does. The caller holds those accounts' rows
+  (`lock_accounts/3`). A token of any other account is left as it is.
+  """
+  @spec end_bound(Ecto.UUID.t(), [Ecto.UUID.t()], DateTime.t()) :: :ok
+  def end_bound(node_id, account_ids, now) do
+    true = Repo.in_transaction?()
+
+    bound =
+      from(t in CliToken,
+        where: t.node_id == ^node_id and t.account_id in ^account_ids and is_nil(t.revoked_at),
+        order_by: t.id,
+        lock: "FOR UPDATE"
+      )
+
+    for token <- Repo.all(bound), do: end_token(token, now)
     :ok
   end
 
