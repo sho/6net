@@ -55,56 +55,111 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
   # kind => owner => [the API alone, what `Sixnet.Overlay.put_service/5`
   # answered underneath it, the API approving in the same call, the API with a
-  # destination, a heartbeat].
+  # destination, a heartbeat, what `put_service/5` answered underneath the
+  # approving call].
   @door %{
     "api" => %{
-      machine: ["200 declared", :declared, "200 approved", "422 invalid", "204 api declared"],
-      runtime: ["200 declared", :declared, "200 approved", "422 invalid", "204 api declared"],
-      person: ["200 declared", :declared, "200 approved", "422 invalid", "204 api declared"]
+      machine: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "204 api declared",
+        :approved
+      ],
+      runtime: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "204 api declared",
+        :approved
+      ],
+      person: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "204 api declared",
+        :approved
+      ]
     },
     "db" => %{
-      machine: ["200 declared", :declared, "200 approved", "200 declared", "204 db declared"],
+      machine: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "200 declared",
+        "204 db declared",
+        :approved
+      ],
       runtime: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 kind_not_allowed",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ],
       person: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 kind_not_allowed",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ]
     },
     "desk" => %{
-      machine: ["200 declared", :declared, "200 approved", "422 invalid", "422 kind_refused"],
+      machine: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "422 kind_refused",
+        :approved
+      ],
       runtime: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ],
-      person: ["200 declared", :declared, "200 approved", "422 invalid", "422 kind_refused"]
+      person: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "422 kind_refused",
+        :approved
+      ]
     },
     "egress" => %{
-      machine: ["200 declared", :declared, "200 approved", "422 invalid", "204 egress declared"],
+      machine: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "204 egress declared",
+        :approved
+      ],
       runtime: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ],
       person: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ]
     },
     "gateway" => %{
@@ -113,21 +168,24 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         :gateway_not_platform_owned,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ],
       runtime: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ],
       person: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ]
     },
     "preview" => %{
@@ -136,15 +194,24 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 kind_not_allowed",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ],
-      runtime: ["200 declared", :declared, "200 approved", "200 declared", "204 preview declared"],
+      runtime: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "200 declared",
+        "204 preview declared",
+        :approved
+      ],
       person: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 kind_not_allowed",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ]
     },
     "site_runtime" => %{
@@ -153,33 +220,51 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ],
       runtime: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ],
       person: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ]
     },
     "ssh" => %{
-      machine: ["200 declared", :declared, "200 approved", "422 invalid", "422 kind_refused"],
+      machine: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "422 kind_refused",
+        :approved
+      ],
       runtime: [
         "422 kind_not_allowed",
         :kind_not_allowed_for_owner,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :kind_not_allowed_for_owner
       ],
-      person: ["200 declared", :declared, "200 approved", "422 invalid", "422 kind_refused"]
+      person: [
+        "200 declared",
+        :declared,
+        "200 approved",
+        "422 invalid",
+        "422 kind_refused",
+        :approved
+      ]
     },
     "vmrunner" => %{
       machine: [
@@ -187,21 +272,24 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         :server_only,
         "422 kind_not_allowed",
         "422 invalid",
-        "204 vmrunner declared"
+        "204 vmrunner declared",
+        :server_only
       ],
       runtime: [
         "422 kind_not_allowed",
         :server_only,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ],
       person: [
         "422 kind_not_allowed",
         :server_only,
         "422 kind_not_allowed",
         "422 invalid",
-        "422 kind_refused"
+        "422 kind_refused",
+        :server_only
       ]
     }
   }
@@ -389,10 +477,11 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
           {owner,
            [
              put(ctx, node_of(ctx, owner), 9001, %{kind: kind}),
-             within(ctx, node_of(ctx, owner), 9005, kind),
+             within(ctx, node_of(ctx, owner), 9005, kind, []),
              put(ctx, node_of(ctx, owner), 9002, %{kind: kind, approve: true}),
              put(ctx, node_of(ctx, owner), 9003, %{kind: kind, destination: "10.0.0.5:5432"}),
-             heartbeat(ctx, node_of(ctx, owner), kind, 9004)
+             heartbeat(ctx, node_of(ctx, owner), kind, 9004),
+             within(ctx, node_of(ctx, owner), 9006, kind, approve: "approved")
            ]}
         end)
 
@@ -813,12 +902,12 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
   # What the API's own answer was made from: the two say the same today for
   # every refusal, and the words underneath are kept apart.
-  defp within(ctx, node, port, kind) do
+  defp within(ctx, node, port, kind, opts) do
     actor = Actor.system(:test, network_id: ctx.network)
     network = Repo.get!(Network, ctx.network)
     attrs = %{kind: String.to_existing_atom(kind), port: port, destination: nil}
 
-    case Overlay.put_service(actor, network, Repo.get!(Node, node), attrs) do
+    case Overlay.put_service(actor, network, Repo.get!(Node, node), attrs, opts) do
       {:ok, %NodeService{status: status}} -> status
       {:error, reason} -> reason
     end
