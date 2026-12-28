@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/supervise"
@@ -45,6 +46,11 @@ type Service struct {
 	// the moment of asking.
 	held   os.FileInfo
 	absent bool
+	// free asks whether nothing holds the lock on the directory that is
+	// held (Of, Probing), and freeWait stands in for how long a daemon is
+	// given to take it (supervise.Options.FreeWait).
+	free     func() (bool, error)
+	freeWait time.Duration
 }
 
 // Of is the service asked about the state directory a departure holds, and
@@ -58,8 +64,15 @@ type Service struct {
 // one that is open, by device and inode. For a departure whose directory
 // was not there to open, the service is that directory's only when its unit
 // names it letter for letter.
+//
+// The lock on that directory is asked about as well (Probing): a service
+// that is running, whose daemon does not hold the directory the departure
+// holds, is not that directory's.
 func (s Service) Of(d *Departure) Service {
 	s.held, s.absent = d.info, d.absent
+	if d.held {
+		s.free = d.store.Free
+	}
 	return s
 }
 
@@ -69,6 +82,19 @@ func (s Service) Of(d *Departure) Service {
 // directory's, waits on the account, and only then removes it.
 func (s Service) On(held os.FileInfo) Service {
 	s.held, s.absent = held, false
+	return s
+}
+
+// Probing is the service asked, besides, whether its daemon holds the lock
+// on the directory that is held open: free answers whether nothing does
+// (state.Store.Free). A daemon holds its directory for as long as it runs.
+// A service that is running, by every name on the directory in hand, while
+// nothing holds that directory, has its daemon on another directory that
+// the name led to when it started, and Supervises and Uninstall refuse it
+// (supervise.ErrDaemonElsewhere). Linux asks; a service that is not
+// running is not asked.
+func (s Service) Probing(free func() (bool, error)) Service {
+	s.free = free
 	return s
 }
 
@@ -82,7 +108,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, FreeWait: s.freeWait}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.

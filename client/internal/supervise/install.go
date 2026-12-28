@@ -200,6 +200,16 @@ type Options struct {
 	// device and inode. Only a unit that names StateDir letter for letter is
 	// then its unit, whatever the name has come to lead to since.
 	Absent bool
+	// Free answers whether nothing holds the lock on the state directory in
+	// hand (state.Store.Free). A daemon holds its directory for as long as
+	// it runs, so a service that has a daemon while the directory in hand
+	// is free has its daemon on another directory, whatever the names say,
+	// and is not this directory's to stop (daemonHolds). A command that
+	// holds the directory open sets it, with Held. Nil asks nothing.
+	Free func() (bool, error)
+	// FreeWait is how long a daemon that has just been started is given to
+	// take its directory. Zero is DefaultFreeWait.
+	FreeWait time.Duration
 	// Found answers where the system finds a place: the path with its
 	// symbolic links followed. Empty means following them on this machine,
 	// which is the only thing a real install ever wants; naming it is how a
