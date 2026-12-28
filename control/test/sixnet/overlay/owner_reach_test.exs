@@ -19,6 +19,7 @@ defmodule Sixnet.Overlay.OwnerReachTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Inspection
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
@@ -206,7 +207,7 @@ defmodule Sixnet.Overlay.OwnerReachTest do
     test "owner reach is exactly api, ssh and desk; the gateway exclusion exactly ssh and desk",
          _ctx do
       assert OwnerReach.kinds() == [:api, :ssh, :desk]
-      assert OwnerReach.owner_only_kinds() == [:ssh, :desk]
+      assert OwnerReach.kinds() -- Kinds.for_gateway() == [:ssh, :desk]
     end
 
     test "another person's api or ssh is not reached from my machines", ctx do

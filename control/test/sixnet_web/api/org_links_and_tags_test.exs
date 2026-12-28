@@ -6,8 +6,11 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Repo
@@ -330,5 +333,116 @@ defmodule SixnetWeb.Api.OrgLinksAndTagsTest do
       )
 
     assert denied_after_revoke["allowed"] == false
+  end
+
+  # An export is the provider's ceiling, compiled from the provider's own
+  # services. A service of a kind this release has no row for is closed to
+  # everybody, and the organization across a link is somebody.
+  test "an export carries no port of a service whose kind this release has no row for",
+       ctx do
+    %{cred: cred, acme: acme, partner: partner, ada_laptop: ada_laptop, partner_db: db} = ctx
+
+    call!(cred, :put, "/networks/#{partner}/policy", 200, %{
+      policy: ~s({
+        "tagOwners": { "tag:shared-db": ["*"] },
+        "exports": [ { "to": "#{ctx.acme_slug}", "dst": ["tag:shared-db"], "ip": ["tcp:*"] } ]
+      })
+    })
+
+    tags = "/networks/#{partner}/nodes/#{db}/tags"
+    call!(cred, :put, tags, 200, %{tags: ["tag:shared-db"]}, acting(ctx.ops_id))
+
+    %{"token" => token} =
+      call!(cred, :post, "/networks/#{partner}/links", 201, %{consumer_slug: ctx.acme_slug})
+
+    call!(cred, :post, "/networks/#{acme}/links/accept", 200, %{token: token})
+
+    # The consumer's rule names its own gateway as a source too: a rule from
+    # the gateway is given every port it asks for inside its own network, and
+    # across a link it is under the provider's ceiling like any other source.
+    %NodeService{node_id: gateway} = Sixnet.Overlay.Grants.gateway_service(acme)
+
+    call!(cred, :put, "/networks/#{acme}/policy", 200, %{
+      policy: ~s({ "grants": [ {
+        "src": ["ada@acme.test", "#{address(gateway, acme)}"],
+        "dst": ["link:#{ctx.partner_slug}/*"],
+        "ip": ["tcp:9300", "tcp:9301"]
+      } ] })
+    })
+
+    asked_from = fn from, port ->
+      path = "/networks/#{acme}/check?from=#{from}&to=#{db}&port=#{port}&proto=tcp"
+      call!(cred, :get, path, 200)["allowed"]
+    end
+
+    asked = fn port ->
+      # The gateway is answered what the member's machine is, on every port
+      # and in every state below.
+      answer = asked_from.(ada_laptop, port)
+      assert asked_from.(gateway, port) == answer
+      answer
+    end
+
+    # What the provider's node is told to let in from the consumer's.
+    let_in = fn ->
+      assert :ok = perform_job(RenderWorker, %{node_id: db})
+      world = call!(cred, :get, "/networks/#{partner}/nodes/#{db}/world", 200)["world"]
+      [src, dst] = for node <- [ada_laptop, db], do: "#{address(node, acme)}/128"
+
+      for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <- world["rendered"]["filters"],
+          range <- ranges,
+          do: range
+    end
+
+    # Nothing is declared on either port yet, and the export carries both.
+    assert {asked.(9300), asked.(9301)} == {true, true}
+    assert let_in.() == [[9300, 9301]]
+
+    id = UUIDv7.generate()
+
+    write = fn events ->
+      {:ok, _appended, %NodeService{kind: "scanner", status: status}} =
+        Ledger.append_now_projected(
+          Repo,
+          NodeServiceEvent.ledger_spec(),
+          id,
+          Actor.system(:test, network_id: partner),
+          events,
+          organization_id: partner
+        )
+
+      status
+    end
+
+    declared = %{
+      "node_id" => db,
+      "organization_id" => partner,
+      "kind" => "scanner",
+      "port" => 9300,
+      "destination" => nil,
+      "desk_machine_id" => nil
+    }
+
+    # Declared by a later release and not approved, then approved: shut either
+    # way, and the port beside it as it was.
+    assert write.([%{kind: "declared", payload: declared}]) == :declared
+    assert {asked.(9300), asked.(9301)} == {false, true}
+    assert let_in.() == [[9301, 9301]]
+
+    assert write.([%{kind: "approved", payload: %{}}]) == :approved
+    assert {asked.(9300), asked.(9301)} == {false, true}
+    assert let_in.() == [[9301, 9301]]
+
+    # Removed, there is no service, and the port is exported as any other is.
+    assert write.([%{kind: "removed", payload: %{}}]) == :removed
+    assert {asked.(9300), asked.(9301)} == {true, true}
+    assert let_in.() == [[9300, 9301]]
+  end
+
+  defp address(node, network) do
+    NodeGrant
+    |> Repo.get_by!(node_id: node, organization_id: network)
+    |> Repo.preload(:organization)
+    |> Render.address()
   end
 end

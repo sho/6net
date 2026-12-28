@@ -57,6 +57,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
@@ -73,13 +74,16 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
 
+  # Who may declare which kind is `Sixnet.Overlay.Kinds`'s table, column
+  # `owners`; the three lists here are that column read by owner.
+  #
   # Service declarations are typed (design §10). A case node may declare
   # `preview` services only, to ports the node did not itself open; it must
   # never publish its own proxy, API or management ports, and `db` and `egress`
   # are server-node kinds. The node runs INSIDE the sandbox the agent
   # controls, so this refusal is on the mothership where the agent cannot
   # reach it — never in the node binary.
-  @case_runtime_kinds [:preview, :api]
+  @case_runtime_kinds Kinds.declared_by(:runtime)
 
   # A `db` target and an egress relay are things an operator runs on a server
   # the organization owns. A preview is a case runtime's, and belongs to one.
@@ -94,21 +98,14 @@ defmodule Sixnet.Overlay.Services do
   # `site_runtime` is in none of these lists on purpose, so nobody declares
   # one. Its only writer is `place_site_runtime/2`, which takes neither a node
   # nor a port.
-  @site_runtime_port 7471
-  @machine_kinds [:db, :egress, :api, :gateway, :ssh, :desk, :vmrunner]
+  @machine_kinds Kinds.declared_by(:machine)
+  @site_runtime_port Kinds.port(:site_runtime)
 
   # A laptop publishes its own listeners and nothing else: it is the thing
   # being reached, not a route to anything behind it. All three are reachable
   # from the same person's other machines (`Sixnet.Overlay.OwnerReach`);
   # `ssh` and `desk` from those alone, never the platform's gateway.
-  @user_kinds [:api, :ssh, :desk]
-
-  # What a laptop's HEARTBEAT may declare, which is narrower than what its
-  # person may. Opening ssh is the person's decision, made through the
-  # mothership with their own credential; a node claiming it from a beat is
-  # the node deciding on the person's behalf. So `declarable_kind/3` has no
-  # "ssh" clause and a beat naming it is `kind_refused`.
-  @user_self_declarable [:api]
+  @user_kinds Kinds.declared_by(:user)
 
   @doc """
   The kinds a person may declare on their own machine, through the
@@ -120,7 +117,7 @@ defmodule Sixnet.Overlay.Services do
 
   # The kinds no client declares: the platform's gateway, a computer runner's
   # door and a network's Sites computer.
-  @server_kinds [:gateway, :vmrunner, :site_runtime]
+  @server_kinds Kinds.server_placed()
 
   @doc """
   The kinds no client may declare. One is never re-kinded into anything else.
@@ -402,7 +399,8 @@ defmodule Sixnet.Overlay.Services do
       door, `Sixnet.Sessions.Door`). It re-enters the withdrawn row as its
       own kind, and the `declared` records `rekinded_from`, so the history
       says the row changed kind and why. A live row of another kind is never
-      re-kinded, nor is one of `server_kinds/0`, live or withdrawn. A row's kind is part of what it is:
+      re-kinded, nor is one of `server_kinds/0`, live or withdrawn, nor one
+      of a kind this release has no row for. A row's kind is part of what it is:
       a withdrawn listener's owner may come back to its port — a Desk core
       that stopped, its door withdrawn, starts again — and finds it as it
       left it, not re-entered as whatever somebody allowed meanwhile (T-241).
@@ -436,7 +434,7 @@ defmodule Sixnet.Overlay.Services do
             reenter(actor, node, service_id, attrs)
 
           %NodeService{status: :removed, kind: held, id: service_id} ->
-            if Keyword.get(opts, :rekind) == :listener and held not in @server_kinds,
+            if Keyword.get(opts, :rekind) == :listener and Kinds.rekindable?(held),
               do: reenter(actor, node, service_id, Map.put(attrs, :rekinded_from, held)),
               else: {:error, {:port_taken, %{kind: held, withdrawn: true}}}
 
@@ -832,38 +830,38 @@ defmodule Sixnet.Overlay.Services do
 
   defp configured_runner?(_places, _kind), do: false
 
-  # The advertised kind is a string off the wire; the vocabulary is closed and
-  # spelled out rather than reached through `String.to_atom/1` on node input.
-  # An unknown word is `:refused`, not a crash.
-  defp declarable_kind(%Node{} = node, _org_id, "db"), do: gate(node, :db)
-  defp declarable_kind(%Node{} = node, _org_id, "preview"), do: gate(node, :preview)
-  defp declarable_kind(%Node{} = node, _org_id, "egress"), do: gate(node, :egress)
-  defp declarable_kind(%Node{} = node, _org_id, "api"), do: gate(node, :api)
-  defp declarable_kind(%Node{} = node, _org_id, "gateway"), do: gate(node, :gateway)
-
+  # The advertised kind is a string off the wire, looked up in the table of
+  # kinds (`Sixnet.Overlay.Kinds.fetch/1`) and never turned into an atom from
+  # node input. An unknown word is `:refused`, not a crash. A runner's door is
+  # asked about first and separately: where the runner is registered decides
+  # it, not who owns the node.
   defp declarable_kind(%Node{} = node, org_id, "vmrunner"),
     do: if(tenant_runner?(node, org_id), do: {:ok, :vmrunner}, else: :refused)
 
-  defp declarable_kind(%Node{}, _org_id, _unknown), do: :refused
-
-  defp gate(%Node{} = node, kind) do
-    if kind in self_declarable(node), do: {:ok, kind}, else: :refused
+  defp declarable_kind(%Node{} = node, _org_id, word) do
+    with {:ok, kind} <- Kinds.fetch(word),
+         true <- kind in self_declarable(node) do
+      {:ok, kind}
+    else
+      _unknown_or_not_this_owners -> :refused
+    end
   end
 
-  defp self_declarable(%Node{case_runtime_id: id}) when not is_nil(id), do: @case_runtime_kinds
-
-  # Neither the gateway, `ssh`, `desk` nor `vmrunner`: opening a server's ssh
-  # to its operators is the binding's decision, its Desk door the host's own
+  # What a node's own heartbeat may claim, by its owner
+  # (`Sixnet.Overlay.Kinds`, `heartbeat`). On a server that is neither the
+  # gateway, `ssh`, `desk` nor `vmrunner`: opening a server's ssh to its
+  # operators is the binding's decision, its Desk door the host's own
   # declaration through the lobby (`Sixnet.Sessions.Door`), and a runner's
   # door the server's, from its configuration
   # (`Sixnet.Overlay.RunnerDoorWorker`), all made through the mothership,
-  # not the connector's heartbeat deciding on the organisation's behalf.
-  # `declarable_kind/3` asks its own question about a tenant's "vmrunner", and
-  # has no clause for "site_runtime", which no owner may declare at all.
-  defp self_declarable(%Node{machine_id: id}) when not is_nil(id),
-    do: @machine_kinds -- [:gateway, :ssh, :desk, :vmrunner]
+  # not the connector's heartbeat deciding on the organisation's behalf. On a
+  # laptop it is narrower than what its person may declare: opening ssh is the
+  # person's decision, made through the mothership with their own credential.
+  defp self_declarable(%Node{case_runtime_id: id}) when not is_nil(id),
+    do: Kinds.heartbeat(:runtime)
 
-  defp self_declarable(%Node{user_id: id}) when not is_nil(id), do: @user_self_declarable
+  defp self_declarable(%Node{machine_id: id}) when not is_nil(id), do: Kinds.heartbeat(:machine)
+  defp self_declarable(%Node{user_id: id}) when not is_nil(id), do: Kinds.heartbeat(:user)
   defp self_declarable(%Node{}), do: []
 
   # Each organization the node has a live grant in, with the node as it is there.

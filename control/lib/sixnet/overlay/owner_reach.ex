@@ -7,10 +7,12 @@ defmodule Sixnet.Overlay.OwnerReach do
   approved service of `kinds/0` on that person's other active nodes, each end
   holding an active grant there. Nothing else follows from owning two
   machines: not a teammate's machine, not a server, not the platform's
-  gateway into `owner_only_kinds/0`
-  (`Sixnet.Overlay.Grants.derive_platform_defaults/3` leaves those out,
-  though it reaches every node's own `api`), and not the other direction
-  unless the other machine serves too.
+  gateway into `ssh` or `desk`, whose `reach` in `Sixnet.Overlay.Kinds` is
+  the owner's alone (`Sixnet.Overlay.Grants.derive_platform_defaults/3`
+  gives the gateway a path to the kinds of `Kinds.for_gateway/0` only, though
+  it reaches every node's own `api`), and not the other direction unless the
+  other machine serves too. `desk` is the Desk core's door for the phone app,
+  and is as private as `ssh`.
 
   The rule is rows, with basis `same_owner`, rather than a rule inside the
   renderer, because the renderer draws no implicit edges
@@ -56,12 +58,6 @@ defmodule Sixnet.Overlay.OwnerReach do
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
 
-  # The kinds only a person's own machines reach: never the platform's
-  # gateway. `api` is not here, because the gateway reaches every node's own
-  # `api` (`Sixnet.Overlay.Grants.derive_platform_defaults/3`). `desk` is
-  # the Desk core's door for the phone app, and is as private as `ssh`.
-  @owner_only_kinds [:ssh, :desk]
-
   @doc """
   The kinds a person's other machines reach: every kind a person may declare
   on their own machine (`Sixnet.Overlay.Services.user_kinds/0`), so the
@@ -70,13 +66,6 @@ defmodule Sixnet.Overlay.OwnerReach do
   """
   @spec kinds() :: [atom()]
   def kinds, do: Services.user_kinds()
-
-  @doc """
-  The kinds the platform's gateway is kept out of. `Sixnet.Overlay.Grants`
-  reads this, and only this, when it derives the gateway's edges.
-  """
-  @spec owner_only_kinds() :: [atom()]
-  def owner_only_kinds, do: @owner_only_kinds
 
   @doc """
   An approved service on a person's machine: a path to it from every other

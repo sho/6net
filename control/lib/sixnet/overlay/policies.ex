@@ -356,7 +356,8 @@ defmodule Sixnet.Overlay.Policies do
 
     services =
       NodeService
-      |> where([s], s.organization_id == ^org_id and s.status == :approved)
+      |> where([s], s.organization_id == ^org_id)
+      |> where(^NodeService.read_by_policy())
       |> Repo.all()
 
     claims = claims_with_handles(org_id)

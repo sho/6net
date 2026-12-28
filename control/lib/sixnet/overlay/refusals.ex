@@ -33,6 +33,7 @@ defmodule Sixnet.Overlay.Refusals do
   alias Sixnet.Subjects.Subject
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Inspection
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
@@ -283,7 +284,7 @@ defmodule Sixnet.Overlay.Refusals do
   def edges(%{organization: %{id: org_id}} = viewer) do
     muted = muted_keys(viewer)
     open = open_paths(org_id)
-    doors = withdrawn_doors(org_id)
+    doors = never_allowed(org_id)
 
     org_id
     |> grouped(nil)
@@ -309,7 +310,8 @@ defmodule Sixnet.Overlay.Refusals do
   # What leaves this module: the owners stay inside; `can_allow` is added, and
   # the organization's slug, so a reader holding several organizations knows
   # whose allow page the edge is on. An edge into a withdrawn Desk door's port
-  # is allowed by nobody: the door returns when its Desk restarts (T-241).
+  # is allowed by nobody: the door returns when its Desk restarts (T-241). Nor
+  # is one into a port that holds a service of a kind with no row.
   defp view(edge, viewer, doors) do
     door? = MapSet.member?(doors, {edge.destination_node_id, edge.port})
 
@@ -319,11 +321,15 @@ defmodule Sixnet.Overlay.Refusals do
     |> Map.put(:organization_slug, viewer.organization.slug)
   end
 
-  # Every withdrawn Desk door in an organization, by node and port.
-  defp withdrawn_doors(org_id) do
+  # Every port in an organization that no Allow opens, by node and port: a
+  # withdrawn Desk door's, and one that holds a live service whose kind has no
+  # row (`Sixnet.Overlay.Kinds`), which nobody reaches.
+  defp never_allowed(org_id) do
     from(service in NodeService,
       where: service.organization_id == ^org_id,
-      where: service.kind == :desk and service.status == :removed,
+      where:
+        (service.kind == :desk and service.status == :removed) or
+          (service.status != :removed and service.kind not in ^Kinds.names()),
       select: {service.node_id, service.port}
     )
     |> Repo.all()
@@ -399,7 +405,9 @@ defmodule Sixnet.Overlay.Refusals do
   port (T-241), so it is the one kind offered. A withdrawn Desk door is
   offered nothing, and its edge's `can_allow` is false, here and in
   `edges/1`: it returns when its Desk restarts, and no Allow brings it back
-  sooner.
+  sooner. So is a port whose live service is of a kind this release has no row
+  for (`reached_by_nobody?/1`): nobody reaches it, so no Allow opens it, and a
+  path that stands to it is not `open`.
   Read through `visible_edge/2`, so a viewer who may not see the edge is
   `:not_found` whatever became of its machines.
   """
@@ -422,14 +430,15 @@ defmodule Sixnet.Overlay.Refusals do
     with {:ok, edge, %{refusal: refusal, source: source, destination: destination}} <-
            visible_edge(viewer, refusal_id) do
       withdrawn = withdrawn_service(destination, refusal.port)
-      kinds = kinds_for(destination, withdrawn)
+      service = live_service(destination, refusal.port)
+      kinds = if reached_by_nobody?(service), do: [], else: kinds_for(destination, withdrawn)
 
       {:ok,
        %{
          edge: edge,
          source: source,
          destination: destination,
-         service: live_service(destination, refusal.port),
+         service: service,
          withdrawn: withdrawn,
          kinds: kinds,
          proposed_kind: proposed(refusal.port, kinds),
@@ -462,6 +471,14 @@ defmodule Sixnet.Overlay.Refusals do
       )
     )
   end
+
+  @doc """
+  Whether a service is of a kind this release has no row for, which nobody
+  reaches and no Allow opens. A port that holds none is not.
+  """
+  @spec reached_by_nobody?(NodeService.t() | nil) :: boolean()
+  def reached_by_nobody?(nil), do: false
+  def reached_by_nobody?(%NodeService{} = service), do: Kinds.reach(service) == :closed
 
   @doc "Whether a withdrawn service is a Desk door, which no Allow brings back."
   @spec desk_door?(NodeService.t() | nil) :: boolean()
@@ -541,7 +558,7 @@ defmodule Sixnet.Overlay.Refusals do
          true <- visible?(owners(refusal), viewer),
          {:ok, ends} <- ends_of(refusal),
          [edge] <- grouped(viewer.organization.id, refusal) do
-      {:ok, view(edge, viewer, withdrawn_doors(viewer.organization.id)), ends}
+      {:ok, view(edge, viewer, never_allowed(viewer.organization.id)), ends}
     else
       {:error, reason} -> {:error, reason}
       _unseen -> {:error, :not_found}
@@ -653,6 +670,10 @@ defmodule Sixnet.Overlay.Refusals do
   # a path with no clock. Live as `ReachGrants.active_for_org/2` reads it, into
   # an approved service — so the edge an Allow opened leaves the list, and
   # comes back when its path is revoked or lapses.
+  #
+  # A path into a service whose kind has no row (`Sixnet.Overlay.Kinds`) opens
+  # nothing: it renders nowhere and `check` refuses it, so its edge stays
+  # listed and its page says it is shut.
   defp open_paths(org_id) do
     now = DateTime.utc_now()
 
@@ -662,10 +683,12 @@ defmodule Sixnet.Overlay.Refusals do
       where: reach.organization_id == ^org_id and reach.status == :active,
       where: is_nil(reach.expires_at) or reach.expires_at > ^now,
       where: service.status == :approved,
-      select: {{reach.grantee_node_id, service.node_id, service.port}, reach.expires_at}
+      select:
+        {{reach.grantee_node_id, service.node_id, service.port}, reach.expires_at, service.kind}
     )
     |> Repo.all()
-    |> Enum.reduce(%{}, fn {key, until}, open ->
+    |> Enum.reject(fn {_key, _until, kind} -> Kinds.reach(kind) == :closed end)
+    |> Enum.reduce(%{}, fn {key, until, _kind}, open ->
       Map.update(open, key, %{until: until}, &%{until: later(&1.until, until)})
     end)
   end

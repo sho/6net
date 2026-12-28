@@ -133,9 +133,20 @@ defmodule Sixnet.Overlay.NodeServiceReducerTest do
     assert state.destination == nil
   end
 
-  test "an unrecognised kind VALUE is a corrupt stream, and raises" do
-    assert_raise FunctionClauseError, fn ->
-      NodeServiceReducer.reduce([declared(%{"kind" => "telnet"})])
+  test "a kind with no row in the table folds as the word it is" do
+    # A later release's kind, not a corrupt stream (`Sixnet.Overlay.Kinds`).
+    state = NodeServiceReducer.reduce([declared(%{"kind" => "telnet"})])
+    assert state.kind == "telnet"
+    assert state.status == :declared
+
+    assert NodeServiceReducer.reduce([declared(%{"kind" => "db"})]).kind == :db
+  end
+
+  test "a kind that is no word at all is a corrupt stream, and raises" do
+    for not_a_word <- [nil, 7, %{"name" => "db"}] do
+      assert_raise FunctionClauseError, fn ->
+        NodeServiceReducer.reduce([declared(%{"kind" => not_a_word})])
+      end
     end
   end
 end
