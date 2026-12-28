@@ -1,0 +1,18 @@
+[Unit]
+Description=6net connector (io.6net.connector)
+After=network-online.target NetworkManager.service systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/6net serve --state-dir /var/lib/6net --interface
+ExecStopPost=/usr/local/bin/6net cleanup --interface
+Restart=on-failure
+RestartPreventExitStatus=2 3 4 5
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=true
+
+[Install]
+WantedBy=multi-user.target

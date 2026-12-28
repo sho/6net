@@ -220,7 +220,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		}
 		return svc.Cleanup()
 	case "install":
-		return svc.Install(ctx, place)
+		return installSays(installService(ctx, svc, place))
 	case "uninstall":
 		return svc.Uninstall(ctx)
 	case "leave":
@@ -291,7 +291,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if path == "" || origin == "" {
 			return errors.New("join requires --origin and a private file or - for stdin")
 		}
-		if !stage && svc.Installed() {
+		if !stage && deps.serviceInstalled(svc) {
 			return errors.New("6net already installed, use status or leave")
 		}
 		if path != "-" {

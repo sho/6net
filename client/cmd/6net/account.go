@@ -104,25 +104,43 @@ func (d accountDeps) consent(in io.Reader, prompt io.Writer, yes bool, question 
 	}
 }
 
+// thisMachine is the service installed on the machine a command runs on, as
+// a command asks about it when it was handed nothing else to ask.
+//
+// It is a variable so that this package's tests can put a machine with no
+// service in its place (TestMain). A test that hands a command no service
+// of its own would otherwise read the unit of whatever is installed where
+// the tests are run, and three of them failed on any machine with a 6net
+// service: a developer's, or a host that runs one.
+var thisMachine = struct {
+	installed  func(sixnet.Service) bool
+	supervises func(sixnet.Service) (bool, error)
+	uninstall  func(context.Context, sixnet.Service) error
+}{
+	installed:  sixnet.Service.Installed,
+	supervises: sixnet.Service.Supervises,
+	uninstall:  func(ctx context.Context, svc sixnet.Service) error { return svc.Uninstall(ctx) },
+}
+
 func (d accountDeps) serviceInstalled(svc sixnet.Service) bool {
 	if d.ServiceInstalled != nil {
 		return d.ServiceInstalled(svc)
 	}
-	return svc.Installed()
+	return thisMachine.installed(svc)
 }
 
 func (d accountDeps) uninstallService(ctx context.Context, svc sixnet.Service) error {
 	if d.UninstallService != nil {
 		return d.UninstallService(ctx, svc)
 	}
-	return svc.Uninstall(ctx)
+	return thisMachine.uninstall(ctx, svc)
 }
 
 func (d accountDeps) serviceSupervises(svc sixnet.Service) (bool, error) {
 	if d.ServiceSupervises != nil {
 		return d.ServiceSupervises(svc)
 	}
-	return svc.Supervises()
+	return thisMachine.supervises(svc)
 }
 
 func (d accountDeps) root() bool {

@@ -327,6 +327,96 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
+  @doc """
+  The port a service keeps a policy's rules off, and whose rules: `nil` where
+  it keeps none.
+
+  `{node_id, port, :others}` is a port taken out of every rule whose source is
+  not the gateway, and `{node_id, port, :everybody}` one taken out of the
+  gateway's rule too. It is what `compile/2` and `compile_exports/3` do with
+  the service, said of one service, for a writer that has to know whether an
+  event moved it: `Sixnet.Overlay.Services` renders the organization's other
+  nodes when this answer changes, since each of them holds its own copy of the
+  rule.
+  """
+  @spec shut_port(map() | nil) ::
+          nil | {Ecto.UUID.t(), non_neg_integer(), :others | :everybody}
+  def shut_port(nil), do: nil
+
+  def shut_port(%{node_id: node_id, port: port} = service) do
+    cond do
+      closed_to_the_gateway?(service) -> {node_id, port, :everybody}
+      closed_to_policy?(service) -> {node_id, port, :others}
+      true -> nil
+    end
+  end
+
+  @doc """
+  Whether the policy names the port: whether any `port_ranges` in the
+  document, wherever it is, has a range that holds it.
+
+  A port no rule names is in no edge `compile/2` gives and under no ceiling
+  `compile_exports/3` gives, whoever the rule's ends are. So a service that
+  shuts such a port moves no node's World, and nothing but its host is owed a
+  render for it. A port a rule does name may be in the World of any node the
+  rule joins, and which those are is what a compile answers. The parser
+  writes `port_ranges` in three places, a destination of an `acls` rule and
+  an `ip` entry of a `grants` or an `exports` rule, and those are the three
+  the compiler reads.
+
+  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, as a
+  path (`Sixnet.Overlay.Renders.port_path/0`), and the two are one question:
+  what queues a network's renders when a service is declared, and what the
+  reconciler says was owed, must name the same ports. So this answers what
+  the path answers of every document, one the parser would never write among
+  them, and a test asks both of documents made at random. What the path does,
+  said here:
+
+    * every value under a key `port_ranges` is read, at any depth, in a map
+      or in a list of maps;
+    * such a value that is a list is read one member at a time, and any
+      other value as it is;
+    * a member that is a list holds the port when its first is a number no
+      greater than the port and its second a number no less; a first or a
+      second that is itself a list stands for any of its own members;
+    * a member that is no list has a first, itself, and no second, so it
+      holds no port. Nor does a list of one.
+
+  It is asked inside the transaction that declares a service, so it is total:
+  it answers for any term at all and raises for none.
+  """
+  @spec names_port?(term(), term()) :: boolean()
+  def names_port?(policy, port) when is_integer(port),
+    do: policy |> port_ranges() |> Enum.any?(&holds?(&1, port))
+
+  def names_port?(_policy, _port), do: false
+
+  # Every value under a key `port_ranges`, at any depth.
+  defp port_ranges(map) when is_map(map) and not is_struct(map) do
+    Enum.flat_map(map, fn
+      {"port_ranges", value} -> [value | port_ranges(value)]
+      {_key, value} -> port_ranges(value)
+    end)
+  end
+
+  defp port_ranges(list) when is_list(list), do: Enum.flat_map(list, &port_ranges/1)
+  defp port_ranges(_scalar), do: []
+
+  # Whether one `port_ranges` holds the port.
+  defp holds?(ranges, port) when is_list(ranges), do: Enum.any?(ranges, &range_holds?(&1, port))
+  defp holds?(_no_list, _port), do: false
+
+  defp range_holds?([first, last | _rest], port),
+    do: any_of?(first, &(&1 <= port)) and any_of?(last, &(&1 >= port))
+
+  defp range_holds?(_no_second, _port), do: false
+
+  # A number, or any number among the members of a list.
+  defp any_of?(list, holds) when is_list(list),
+    do: Enum.any?(list, &(is_number(&1) and holds.(&1)))
+
+  defp any_of?(value, holds), do: is_number(value) and holds.(value)
+
   # Whether a rule is kept off this service's port.
   #
   # A service that is not for others: the gateway's own two kinds, `vmrunner`

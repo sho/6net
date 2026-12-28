@@ -1279,8 +1279,9 @@ up and keeps it until it returns: `6net serve` (`sixnet.Client.Run`),
 `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `6net-gateway`, and
 `embedded.Join` and `embedded.Rejoin`, which keep it until the application
 calls `Close` on the node. Each command that changes
-the identity takes it while it works: `join`, `leave`, `logout`, and `login`
-when it adds the device. Before, the daemon and the commands took it, and a
+the identity takes it while it works: `join`, `leave`, `logout`, `login`
+when it adds the device, and an install that puts an enrollment in the
+directory ([below](#an-install-that-stages-an-enrollment)). Before, the daemon and the commands took it, and a
 relay, a proxy, a gateway or an embedded node started on a directory in use
 brought a second node up on the same key.
 
@@ -1305,6 +1306,7 @@ everywhere: an error that is `state.ErrBusy`
 | `6net leave`, `6net logout`, `6net join --stage`, a first `6net join` | Exit 75. It was 1. |
 | `6net join` and `6net login` adding a device that is on 6net already | The enrollment is left for the daemon that holds the directory. When what holds it takes none, exit 75 after about five seconds ([below](#one-device-more-than-one-organization)). |
 | `6net-gateway` | Exit 75. |
+| `supervise.Install` with an enrollment to stage | `state.ErrBusy`, 75, with nothing in the directory changed and the service started again if the install had stopped it ([below](#an-install-that-stages-an-enrollment)). |
 | `Client.Run`, `Client.Stage`, `Client.Leave`, `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin` | An error for which `errors.Is(err, state.ErrBusy)` holds and `exitcodes.Of(err)` is 75. What to do with it is the caller's. |
 
 75 is none of the codes that mean do not start again (2, 3, 4 and 5), so a
@@ -1892,18 +1894,19 @@ a device removed.
   next write) while the two nodes are still peers, and closes its own end by
   the same rule within the same time. The node says one line for each
   connection it closes.
-- **Through a gateway lease.** Two nodes hold a lease's onward connection:
-  the gateway, which dialled it, and the device, which accepted it. Each
-  closes it by its own rules, and either can be first. The program that asked
-  for the lease is not told why: its connection is to the gateway, and it
-  reads the end of the stream (EOF). The program on the device is told, as
-  above, when its own node closes first. When the gateway does, that program
-  too may read a plain end of stream and nothing more, and the gateway's log
-  says why: `closed the connection from <the gateway's address> to <the
-  device's address> port <port>: access to it was withdrawn`. On the stack,
-  with neither held back, the two closed within the same instant, both said
-  their line, and the device's program read the gateway's close first in nine
-  runs of nine.
+- **Through a gateway lease.** Three things close a lease whose service is
+  withdrawn: the device's node and the gateway's node, each by its own rules,
+  and the gateway itself, by its directory ("A gateway's leases", below). Any
+  of them can be first. The program that asked for the lease is not told why:
+  its connection is to the gateway, and it reads the end of the stream (EOF).
+  The program on the device is told, as above, when its own node closes
+  first. When the gateway is first, that program too may read a plain end of
+  stream and nothing more, and the gateway's log says why, in one of two
+  lines: `gateway: closed the lease to [address]:port from address in org
+  (node service id): the service was withdrawn, and has been out of this
+  gateway's directory for 3s` when the directory closed it, or `closed the
+  connection from <the gateway's address> to <the device's address> port
+  <port>: access to it was withdrawn` when the gateway's node did.
 - **What is left alone.** A connection another rule still admits. Another
   organization's connections on the same device. A claim that is renewed
   before its time. And anything that is not a withdrawal: while the head or
@@ -1938,6 +1941,40 @@ a device removed.
   while it cannot read the rules its engine has in force. After five
   readings that fail running it says so, and says when they can be read
   again.
+- **A gateway's leases.** A lease that is open is held to the gateway's own
+  directory as well: the list of services its config document says it may
+  lease to, which the control plane gives the gateway itself. When the
+  service a lease was made to has been out of that directory for three
+  seconds running, the gateway closes the lease at both ends, the service's
+  end first. Out of the directory means removed, no longer approved, on a
+  path that has ended, now at another address or port, or in an organisation
+  the gateway holds no address in any more. A service that is
+  back inside three seconds keeps its leases, as it keeps a device's
+  connection. The three seconds are counted from when the service left, for
+  a lease whose caller has not connected yet as well: a caller that connects
+  inside them is carried, and closed three seconds after the service left
+  unless it is back; one that comes later finds nothing listening, nothing
+  is dialled for it, and the gateway's line says `closed a lease nobody had
+  connected to yet, to [address]:port` and the rest as below. Each end sees its stream end (EOF, then an error on its next
+  write) and is not told why: whoever consumes a lease cannot tell this
+  close from the service hanging up. The reason is in the gateway's log,
+  one line for each lease: `gateway: closed the lease to [address]:port
+  from address in org (node service id): the service was withdrawn, and has
+  been out of this gateway's directory for 3s`. This does not wait for the
+  head: on the stack a lease was closed 3.1 seconds
+  after its service was removed with the head stopped, where the gateway's
+  node, which learns its rules from the head, closed it 33 seconds after,
+  the head having been away for 20. What cannot be read changes nothing: a
+  document that could not be fetched, a document with no directory in it,
+  and an entry whose address cannot be read all leave every lease open. A
+  lease the gateway's node closes by its own rules is closed towards its
+  caller at once too, and gives up its slot, whether or not the caller hangs
+  up.
+- **A far end that is gone and not withdrawn.** None of this notices a host
+  that has gone away with its access intact. With a lease's far host killed
+  for good, neither the caller nor the gateway was told anything for the 900
+  seconds it was watched. Such a lease ends when its caller closes it, when
+  the service is withdrawn, or when the gateway stops.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.
@@ -2204,6 +2241,18 @@ out. The stop takes about a second while a device is connected and two at
 most, and a second signal changes nothing. A stop timeout of ten seconds,
 which is Docker's default, is enough.
 
+The leases that are open are closed first, as the stop begins, at both ends:
+the service at the far end is told its connection has ended, and so is the
+caller. Before, the caller's end closed when the process ended and the service
+was told nothing; on the stack it had heard nothing 55 seconds later. A lease
+asked for from then on is answered 503, and a lease whose caller has not
+connected yet has no listener any more. Where a lease was open the node stays
+up at least 300 milliseconds for those closes to leave, inside the time the
+stop already takes; on the stack the far end heard within 3 milliseconds of the
+caller, directly and through the relay. A stop with no lease open is as long
+as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
+stops takes its leases with it either way.
+
 ## Embed the client
 
 Import `github.com/sho/6net/client/sixnet`. Use the same restricted tags
@@ -2333,6 +2382,286 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 
 Platform gateways should run the standalone `6net-gateway` binary / image
 (`cmd/6net-gateway`) rather than embedding a gateway subcommand.
+
+### An install that stages an enrollment
+
+`6net install` puts nothing in the state directory: it starts the daemon on
+what `6net join --stage` left there. A program that calls
+`supervise.Install` itself can hand it an enrollment, as the `OVERLAY_*`
+variables (`Options.LookupEnv`) or in a person's state directory
+(`Options.SourceStateDir`), and can say that the identity the machine has is
+discarded for it (`Options.ReplaceIdentity`). That install changes the
+daemon's state directory, and it does so with the daemon stopped and the
+directory held:
+
+1. It refuses what it can refuse by reading or by asking: a second identity
+   without `ReplaceIdentity`, an enrollment that has run out or has less
+   than a minute left, a binary or a directory root would not run a daemon
+   from, a unit that is masked, a service that is installed to run the
+   daemon on another state directory, or whose unit does not say on which, a
+   daemon that was started on another directory than its unit names, a state
+   directory on a file system that takes no locks, and a state directory
+   that something other than the service's own process holds. Nothing is
+   written, and nothing is stopped.
+2. It places the binary, makes the directories and gives them to the account
+   the daemon runs as, writes the unit, and has systemd read it.
+3. It stops the service, when the service has a daemon or is between two
+   starts.
+4. It takes the state directory's lock. A stop that returned says less: the
+   lock is the proof that the daemon, and anything else that runs the
+   device, has let go.
+5. It looks at the enrollment again, for the time the stop took, and wants a
+   minute of life left.
+6. It discards the identity, when it was told to.
+7. It stages the enrollment, gives it to the account the daemon runs as, and
+   clears it from where it came.
+8. It lets the lock go and starts the service.
+
+Before, steps 6 and 7 were done under the daemon that was running, which was
+restarted after. That daemon went on as the node it had in memory over a
+directory that held another, and could write its key and its status back
+into it.
+
+The refusal of a second identity is a `*supervise.WouldReplaceError`
+(`errors.As`), which carries the state directory, the node the machine is,
+where the enrollment is and when it runs out. Its text says what the install
+was not told to do and names no command-line flag: a program that gives its
+user one for `ReplaceIdentity` says how to pass it, in its own words, from
+the error. The `6net` binary has no such flag, and nothing it prints names
+one. `6net install` meets this refusal only when the daemon's directory
+holds an identity and an enrollment that has not run out, whether or not a
+daemon has used it (one that joined and was killed before it cleared the
+enrollment leaves both), and it says what its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
+and install again, to become a new device; or install again once that
+enrollment has run out, to stay the device the machine is.
+
+An install of a masked unit is refused the same way, whether or not it has
+anything to stage, `6net install` included: `supervise.ErrUnitMasked`, "the
+unit is masked". Two things are read, and either is a refusal.
+
+The files are read first: every directory systemd reads units from, in its
+order, for the first file by the unit's name. That file is a mask when it is
+a link to `/dev/null` or an empty file. So a mask is refused wherever it is:
+in `/etc/systemd/system` (`systemctl mask`), in
+`/etc/systemd/system.control`, which systemd reads first, or in
+`/run/systemd/system` (`systemctl mask --runtime`, which masks a unit that
+has no file in `/etc`). It is refused whether or not systemd has been told
+to read it. A mask made by hand under a unit systemd has loaded is not in
+what systemd answers until a `daemon-reload`: an install that asked systemd
+alone went on, and its own reload applied the mask, after the daemon was
+stopped and the identity discarded. An empty unit file is a mask like any
+other, the unit's own file in `/etc/systemd/system` included: it is refused
+and left empty, and not written over.
+
+Then systemd is asked what it has loaded (`LoadState`). A mask it has that
+the files no longer show is a systemd that has not read its units since they
+changed, and the refusal says to run `systemctl daemon-reload` and install
+again. When systemd cannot be asked, the install is refused with nothing
+written. Under a root that is not the machine's own (`Options.Root`, an
+image being made) there is no systemd to ask about the units in it, and the
+files are the whole of it.
+
+The error names the file that masks the unit and what takes it away:
+`systemctl unmask` with the unit's name for the unit's own name in
+`/etc/systemd/system`; for one anywhere else, which `unmask` does not reach
+on every systemd, removing the file and `systemctl daemon-reload`. Before,
+the unit's text was written through the link and lost, and the install went
+on to fail at the start with systemd's own word; a mask anywhere but that
+one link was not seen, and an install with an identity to discard discarded
+it and then could not start the service.
+
+A link that leads nowhere, as the first file by the unit's name, is refused
+where the masks are, with `supervise.ErrUnitLeadsNowhere`: a link in
+`/etc/systemd/system.control` to a unit file that is gone, say. It is no
+mask, and no systemd enables a unit by that name while it is there. systemd
+252 and 257 have no unit by the name at all once they have read the link,
+whatever is in `/etc` (`Unit file 6net-connector.service does not exist`);
+239 passes over it when it loads the unit and then fails the lookup when it
+is asked to enable it (`Failed to lookup unit file state: Invalid
+argument`). Before, the link was passed over here as well, and an install
+with an identity to discard stopped the daemon, discarded the identity,
+staged the enrollment and failed at the start, with nothing running, as
+often as it was run. Now nothing is written and nothing is stopped, what
+comes after the link is not read, and the error names the link and says to
+remove it and run `systemctl daemon-reload`.
+
+An install that has an enrollment to stage is refused when the service that
+is installed runs the daemon on another state directory than the one the
+install was given (`supervise.ErrUnitElsewhere`). It would stop the daemon
+where the device is and start one on the directory it was given, and the
+device would be left with nothing running it.
+
+Which directory that is, is read from the unit. A unit that reads back as
+one this package wrote names it. A unit that does not read back is read for
+every `--state-dir` in its text, with one dash or two (Go's `flag` package
+takes `-state-dir` for the same flag, and the daemon runs on the last one
+given), and is:
+
+- gone on with, when it names exactly one and that is the directory the
+  install was given. A unit a release before this one wrote is at least
+  that (`v0.3.2` and `v0.3.3`: the tests read the units those releases
+  write);
+- refused with `ErrUnitElsewhere`, when it names exactly one and that is
+  another directory;
+- refused, when it names none, or several, or one that cannot be read for
+  certain (a systemd specifier, a variable), and the service is up: something
+  runs, and nothing says on what. With the service stopped there is nothing
+  an install would stop, and it goes on. Under a root that is not the
+  machine's own, where nobody can be asked whether the service is up, it is
+  refused.
+
+Nothing an install says after it went on over a unit that did not read back
+claims that the service is back on the identity it had.
+
+The unit file is half of it. On Linux, when the unit names the directory
+the install was given and the service has a process, the command line that
+process was started with is read, and it must name that directory too. A
+unit that was edited after its daemon was started, reloaded or not, or a
+drop-in that starts the daemon with another command, leaves the file naming
+one directory and a daemon running on another: every question put to the
+file passed, and the stop was of the daemon on the other directory. That is
+refused (`ErrUnitElsewhere` when the process names another directory), and
+the refusal says to restart the service or stop it. launchd cannot be asked
+what a job was started with, and on macOS the property list is all that is
+read.
+
+**Known limits.** Two things this does not see.
+
+A drop-in that sets `ExecStart`, under a service that is stopped. The unit
+file names the directory the install was given, there is no process whose
+command line could say otherwise, and an install does not read the drop-ins.
+A program that calls `supervise.Install` with an enrollment to stage and
+`ReplaceIdentity` gets no error: the identity in the directory it gave is
+discarded, the enrollment is staged there, the summary says the service is
+now supervised, and the daemon systemd starts is the drop-in's command, on
+whatever directory that names. `6net install` does not read the drop-ins
+either: what it asks first (`supervise.OwnsState`) is whether the unit file
+is one it wrote for the directory, a unit with an interface. But it has no
+way to be told to replace an identity, so it discards none.
+`supervise.RunsStateDir` is the question that reads the drop-ins, and
+refuses one that sets `ExecStart`; a program that calls the library with an
+identity to discard can ask it first.
+
+A link that was made to lead somewhere else after the daemon started. With
+`--state-dir /srv/link`, the unit and the daemon's command line both name
+the link, so they agree, and the install goes through on what the link
+leads to now. The daemon holds the directory the link led to when it
+started: it is stopped, and the identity there is left as it was, held by
+nothing and run by nothing, with nothing said of it.
+
+Every install that has an enrollment to stage goes this way, with or without
+an identity to discard, a first install included. An install with nothing to
+stage is as it was: it enables the service, and restarts it when the unit or
+the binary changed.
+
+Up to the discard a failure leaves the directory as it was, and the service
+is started again if this install stopped it. From the discard on the service
+is left stopped, since what the directory holds is no longer something a
+daemon can come up on, and the error says what is left and what to run.
+
+| Fails at | The state directory | The service | The error |
+| --- | --- | --- | --- |
+| 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
+| 1, the state directory is on a file system that takes no locks | As it was. Nothing was written anywhere. | As it was. | `state.ErrNoLocks`, 2. |
+| 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one | As it was. Nothing was written anywhere. | As it was. | `state.ErrBusy`, 75. |
+| 2, the binary, a directory, the unit, systemd reading it, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
+| 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
+| 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 4, the install is called off (its context ends) during the stop | As it was. | Started again, once the supervisor has let the service go. On macOS that is waited for on a context of the install's own, for up to 30 seconds, whatever became of the caller's. A label launchd still holds after that is the stop refused, the row for step 3. | Plain. |
+| 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
+| 6, before anything was removed | As it was. | Started again. | Plain. |
+| 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
+| 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
+| 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
+| 7, giving it to the daemon's account | The enrollment is staged, and is root's. | Left stopped. | Plain. Install again hands it over and starts the service. |
+| 7, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
+| 8, the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
+
+"As it was" is about what the directory holds. Step 2 makes the directory
+when it is not there, and gives it and the log directory to the account the
+daemon is to run as, root for a daemon with an interface, as an install
+always has. Where neither the account nor the mode changes, that changes
+nothing.
+
+Plain is an error with no exit code of its own, which a command ends on as 1.
+Only the held directory is 75, the code for trying again: it is free once
+whatever holds it has gone, and nothing was changed. The others have a cause
+that does not go away by itself, so running the install again unattended
+would do the same thing again.
+
+Before anything is written, a directory that is held counts as held by the
+service only while the service has a process, which is the one thing of the
+service's that can hold the lock. A service between two starts has none.
+With a daemon run by hand on its directory it stays between two starts for
+as long as that daemon runs, and an install that took it for running wrote
+the unit, and stopped and started the service, each time it was tried.
+
+An identity that has been discarded is not put back. After the discard has
+begun, the way on is the same command while the enrollment is alive. Once it
+has run out, the machine needs a new enrollment.
+
+The rows from the discard on are exit 1, and they are the ones with a time
+limit: the device has no identity until the same command is run again, and
+that works only while the enrollment is alive. A recipe that gives up on 1
+leaves such a device with no identity until a person acts within that time.
+
+One row is not mended by the same command. When the enrollment could not be
+cleared from where it came, the service has been started and the daemon
+joins on the staged copy, which spends it. The copy that is left looks like
+an enrollment nobody has used. An install that found it would stage it over
+the one the daemon is joining on, and one told to replace the identity would
+discard the identity the daemon has just earned, for material the head will
+not take twice. So that copy is deleted by hand, and the install is not run
+again to mend it. The error says both.
+
+Once the directory is being changed, from the discard on, the install no
+longer stops for its context: it finishes on one of its own, with two
+minutes to do it in. A context that ends before that, during the stop, ends
+the install with the directory as it was and the service started again, and
+that start does not use the ended context either. Nor does the wait before
+it: launchd's bootout returns while the label is still on its way out, and
+the install waits for the label to go on a context of its own. A question
+to launchd that was not answered, because its context had ended, is never
+read as "not loaded". Read so, it ended the wait at once, the install found
+the label still held and started nothing, and the label then went for good.
+A context that has ended before launchd is asked anything stops nothing.
+
+The person's state directory is opened once, when the enrollment is read
+from it, and the enrollment is cleared through that open directory. A name
+that has been made to lead somewhere else in the meantime is not followed.
+
+An install that is killed has nothing to say. What it leaves, by where it
+was killed:
+
+| Killed after | The state directory | The service | The daemon's next start | The next install |
+| --- | --- | --- | --- | --- |
+| The unit is written, before systemd reads it | The identity, whole. | Running as it was started. | Takes the new unit, once systemd has read it. | The same command goes through. A plain install finds the unit unchanged and does not restart the daemon. |
+| The stop, before or with the lock | The identity, whole. | Stopped. Only a reboot starts it. | Runs on the identity. | The same command, or a plain install, starts it. |
+| Part of the discard | `node.json` without the rest. | Stopped. | Refused by the head. | The same command with `ReplaceIdentity` discards the rest and goes on. Without it, the refusal names a node that is half gone. |
+| The discard, before staging | Neither an identity nor an enrollment. | Stopped. | Ends at once with 2, and is not started again. | The same command stages. A plain install refuses a machine that is not enrolled. |
+| Staging, before the enrollment is given to the daemon's account | The enrollment, root's. | Stopped. | A daemon that is not root cannot read it, and is restarted every two seconds. | Any install hands it over and starts the service. |
+| The hand-over, before the enrollment is cleared from where it came | The enrollment, and its copy where it came from. | Stopped. | Joins. | The same command stages the same one again, while no daemon has joined on it. After one has, the copy is spent: see above. |
+| The lock is let go, before the start | The enrollment. | Stopped. | Joins, if in time. | A plain install starts the service. |
+
+A kill after the stop always leaves the daemon down, and nothing on the
+machine says that an install did it: `6net status` reads the daemon's last
+report, which is called stale once it is 90 seconds old. The lock goes with
+the process, so nothing is left held.
+
+The unit is written and read by systemd at step 2, before the stop. When the
+install then fails at steps 3 to 5, a service it stopped is started again
+and runs as the new unit says. A daemon that was never stopped runs on as it
+was started, under a unit file that has changed, and takes the new unit up
+the next time it is started, by a restart, a crash or a reboot. That is left
+as it is. The unit is what the install was asked to write, and the same
+install run again writes the same one. The identity is not in it. And a unit
+put back as it was would be a second write that can fail, after which nothing
+says which of the two the machine has.
+
+On macOS the stop is `launchctl bootout` and the start `launchctl
+bootstrap`, with the same order. That path is tested with a stand-in for
+`launchctl` only. The Linux path is also run against systemd 239, 252 and
+257.
 
 ## Licence
 

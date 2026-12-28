@@ -5,7 +5,8 @@
 #
 # It also tries the one check of a scenario's that a run meets only by the
 # luck of a race: why a stream through a gateway lease ended (lease_closed_why),
-# on made-up ends and a made-up gateway log.
+# on made-up ends and a made-up gateway log. And the one that says a gateway
+# that stopped told the far end of a lease itself (told_at_the_stop).
 #
 # What it holds is in the names of the cases below. The one that matters most:
 # a scenario marked as expected to fail counts as expected only when it fails
@@ -191,7 +192,7 @@ lease() {
     > "$RUN/streams/lease.listen.json"
   printf '%s\n' "config rev 7 applied" "$@" > "$RUN/log/gateway.log"
 }
-scenario_x() { lease_closed_why lease; }
+scenario_x() { lease_closed_why lease service-1; }
 told="tsnode: the connection was closed: access to it was withdrawn"
 
 lease EOF "$told"
@@ -227,10 +228,101 @@ lease EOF EOF "closed the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15:
 try "the gateway spoke of this connection, and not of closing it because access was withdrawn: it fails" \
   1 "FAIL  x  a made-up scenario" -- x
 
+# The gateway's own line about a lease it closed because the service left its
+# directory: the address and port the lease was to, the address it was from,
+# the organisation, and the node service.
+closed_lease() { # TO FROM SERVICE
+  echo "gateway: closed the lease to $1 from $2 in org-1 (node service $3): the service was withdrawn, and has been out of this gateway's directory for 3s"
+}
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9103" fd06:6e7:0:1:15::1 service-1)"
+try "both ends read the end of the stream, and the gateway said it closed this lease because its service was withdrawn: it passes" \
+  0 "ok  neither end of the stream lease was told why it ended, and the gateway said which lease it closed and why" -- x
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9103" fd06:6e7:0:1:15::1 service-2)"
+try "the gateway's line is for another node service at the same address and port: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9102" fd06:6e7:0:1:15::1 service-1)"
+try "the gateway's line is for a lease to another port: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::4]:9103" fd06:6e7:0:1:15::1 service-1)"
+try "the gateway's line is for a lease to another device: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9103" fd06:6e7:0:1:16::1 service-1)"
+try "the gateway's line is for a lease from its address in another organisation: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "gateway: closed the lease to [fd06:6e7:0:1:15::3]:9103 from fd06:6e7:0:1:15::1 in org-1 (node service service-1): the gateway is stopping"
+try "the gateway said it closed this lease, and not that its service was withdrawn: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+# Where only the gateway's directory can have closed the lease, only the
+# gateway's line about the lease will do.
+scenario_x() { lease_closed_why lease service-1 directory; }
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9103" fd06:6e7:0:1:15::1 service-1)"
+try "where only the directory can have closed it, the gateway's line about the lease passes" \
+  0 "ok  neither end of the stream lease was told why it ended, and the gateway said which lease it closed and why" -- x
+
+lease EOF "$told"
+try "and an end told why does not: it fails" \
+  1 "NO  the gateway did not say that it closed the lease of the stream lease because its service was withdrawn" -- x
+
+lease EOF EOF "closed the connection from fd06:6e7:0:1:15::1 to fd06:6e7:0:1:15::3 port 9103: access to it was withdrawn"
+try "and the line of the gateway's node does not: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9103" fd06:6e7:0:1:15::1 service-2)"
+try "and a line about another node service does not: it fails" \
+  1 "FAIL  x  a made-up scenario" -- x
+
+scenario_x() { lease_closed_why lease service-1; }
 rm -f "$RUN/streams/lease.listen.json"
 try "the listening end has no record of the connection: it fails, and says so" \
   1 "NO  the listening end of the stream lease does not say which connection it was" -- x
 unset GATEWAY_LINE_WAIT
+
+say
+say "who told the far end of a lease that the gateway stopped"
+
+# The made-up lease again. The gateway was told to stop at 100 and was gone
+# at 101; the listening end's reading ended at 104 unless a case says when.
+withdrawn=100
+echo 101 > "$RUN/gateway.gone"
+scenario_x() { told_at_the_stop lease; }
+reset="read tcp [fd06:6e7:0:1:15::3]:9103: connection reset by peer"
+# ended_at SECONDS: the listening end's reading ended then.
+ended_at() {
+  jq --argjson at "$1" '.read_err_at = $at' "$RUN/streams/lease.listen.json" > "$RUN/streams/lease.listen.json.new"
+  mv "$RUN/streams/lease.listen.json.new" "$RUN/streams/lease.listen.json"
+}
+
+lease EOF EOF
+try "the listening end read the end of the stream: it passes, whenever that was read" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease EOF "$reset"
+ended_at 100.4
+try "the listening end read a reset before the gateway was gone: it passes" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease EOF "$reset"
+ended_at 107.1
+try "the listening end read a reset after the gateway was gone, from the one started next: it fails" \
+  1 "NO  the listening end of the stream lease was not told by the gateway that was stopped: its reading did not end with the end of the stream, nor before that gateway was gone, 1 s after the stop began" -- x
+
+lease EOF ""
+try "the listening end's reading has not ended: it fails" \
+  1 "NO  the listening end of the stream lease was not told by the gateway that was stopped" -- x
+
+lease EOF EOF
+rm -f "$RUN/gateway.gone"
+try "nothing says when the gateway was gone: it fails, and says so" \
+  1 "NO  nothing says when the gateway that was stopped was gone" -- x
+unset withdrawn
 
 say
 if [ "$failures" != 0 ]; then

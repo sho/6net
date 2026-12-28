@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/product"
 
@@ -139,10 +142,11 @@ type Options struct {
 	// with the process's.
 	LookupEnv func(string) (string, bool)
 	// ReplaceIdentity discards the identity this state directory already holds
-	// before staging the new material — `--replace`. Without it, an install
-	// offered a fresh enrollment for a machine that already has a node refuses,
-	// because choosing between two identities on an operator's behalf means
-	// ending one of them.
+	// before staging the new material. Without it, an install offered a fresh
+	// enrollment for a machine that already has a node refuses
+	// (WouldReplaceError), because choosing between two identities on an
+	// operator's behalf means ending one of them. A program that calls Install
+	// gives it whatever spelling it likes, or none: `6net install` has none.
 	ReplaceIdentity bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
@@ -591,10 +595,12 @@ type platform struct {
 	// A changed unit is the same problem one level up: `--interface` changes
 	// who the daemon runs as and what it may write, and a process started
 	// under the old unit keeps the old answers until it is started again. So
-	// an install runs this when it staged material or when the unit it wrote
-	// differs from the one already on disk. A reinstall whose unit is
-	// unchanged and whose material is unchanged drops nothing: it has no
-	// reason to cut the connections a healthy daemon is carrying.
+	// an install runs this when the unit it wrote differs from the one
+	// already on disk, or the binary it placed from the one that was there. A
+	// reinstall that changes neither drops nothing: it has no reason to cut
+	// the connections a healthy daemon is carrying. An install that stages
+	// material does not run it: it stops the daemon first and starts it
+	// after (installStaged).
 	restart [][]string
 	// unload is what a supervisor that caches a unit's definition needs before
 	// it will read a changed one. launchd keeps the plist it bootstrapped,
@@ -626,6 +632,26 @@ type platform struct {
 	// a file that is gone, and answers for the name from then on. launchd's
 	// bootout is the whole of it there, so macOS has none.
 	forget [][]string
+	// reload, stop, start and resume are what an install that puts an
+	// enrolment in the daemon's state directory runs in place of the
+	// activation above (installStaged). Such an install stops the daemon
+	// before it changes anything, and starts it after, so it runs the steps
+	// one at a time and says which of them failed.
+	//
+	// reload has the supervisor read a unit file just written, where it keeps
+	// one it has read: systemd. launchd reads the plist when the label is
+	// bootstrapped, and the stop here is a bootout, so macOS has none.
+	reload [][]string
+	// stop ends the daemon and waits for it: `systemctl stop` returns once
+	// the service's processes are gone, and launchd's bootout is waited for
+	// (awaitUnloaded).
+	stop [][]string
+	// start brings the service up as an install leaves it: enabled, on
+	// systemd.
+	start [][]string
+	// resume starts again a service this install stopped and then changed
+	// nothing for. It enables nothing, since nothing was installed.
+	resume [][]string
 	// needsServiceUser is Linux's: the systemd unit names User=6net, so
 	// the install owes that user's existence. launchd daemons run as root.
 	needsServiceUser bool
@@ -649,6 +675,9 @@ func platformFor(o Options) (platform, error) {
 			restart: [][]string{{"launchctl", "kickstart", "-k", "system/" + o.Label}},
 			unload:  [][]string{{"launchctl", "bootout", "system/" + o.Label}},
 			loaded:  []string{"launchctl", "print", "system/" + o.Label},
+			stop:    [][]string{{"launchctl", "bootout", "system/" + o.Label}},
+			start:   [][]string{{"launchctl", "bootstrap", "system", plist}},
+			resume:  [][]string{{"launchctl", "bootstrap", "system", plist}},
 		}, nil
 
 	case "linux":
@@ -662,6 +691,10 @@ func platformFor(o Options) (platform, error) {
 			deactivate:       [][]string{{"systemctl", "disable", "--now", name}},
 			restart:          [][]string{{"systemctl", "restart", name}},
 			forget:           [][]string{{"systemctl", "daemon-reload"}},
+			reload:           [][]string{{"systemctl", "daemon-reload"}},
+			stop:             [][]string{{"systemctl", "stop", name}},
+			start:            [][]string{{"systemctl", "enable", "--now", name}},
+			resume:           [][]string{{"systemctl", "start", name}},
 			needsServiceUser: true,
 		}, nil
 
@@ -716,6 +749,12 @@ func serviceName(label string) string {
 // The order is the order of what cannot be undone: everything that can refuse
 // refuses before anything is written, so a machine that is not enrolled or not
 // supported ends the command exactly as it began it.
+//
+// An install that has an enrolment to put in the daemon's state directory
+// (settleEnrollment) puts it there with the daemon stopped and the directory
+// held, and only after every step that can fail without it: installStaged.
+// One that has none writes the unit and has the supervisor take it up, and
+// touches nothing in the directory.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 	if opts.BinaryPath != "" && opts.PlaceBinary != "" {
@@ -737,6 +776,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("%w, so no service can be installed. Nothing was written. Run `%s serve --state-dir %s` under whatever starts programs on this machine, restarting it on any exit", ErrNotBooted, name, opts.StateDir)
 	}
 	if opts.GOOS == "linux" {
+		if err := opts.notMasked(p.unitPath); err != nil {
+			return err
+		}
+		if err := opts.notLoadedMasked(p.unitPath); err != nil {
+			return err
+		}
 		if err := opts.noDaemonWithoutUnit(p.unitPath); err != nil {
 			return err
 		}
@@ -776,11 +821,31 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("supervise: reading %s: %w", p.unitPath, err)
 	}
-	changed := err == nil && string(previous) != text
+	hadUnit := err == nil
+	changed := hadUnit && string(previous) != text
 
-	handoff, err := handoffEnrollment(opts)
+	// Read, and nothing written: which enrolment this install puts in the
+	// daemon's state directory, if any, and whether an identity goes first.
+	staged, err := settleEnrollment(opts)
 	if err != nil {
 		return err
+	}
+	// Whether the unit that is installed runs the daemon on this directory:
+	// true when it reads as a unit this program wrote for it (unitRunsOn).
+	sameDir := false
+	if staged != nil {
+		defer staged.offer.close()
+		if err := staged.inTime(opts); err != nil {
+			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
+		}
+		if hadUnit {
+			if sameDir, err = unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
+				return err
+			}
+		}
+		if err := opts.lockAnswers(ctx, runner, p, hadUnit); err != nil {
+			return err
+		}
 	}
 
 	var placed bool
@@ -794,6 +859,15 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// userspace install hands it to that user.
 	if err := os.MkdirAll(opts.LogDir, 0o755); err != nil {
 		return fmt.Errorf("supervise: creating %s: %w", opts.LogDir, err)
+	}
+	// The state directory is there before it is given to whoever the daemon
+	// runs as, a first install's included: the enrolment is staged in it
+	// later, with the daemon stopped. Staging sets the mode it is kept at
+	// (state.Store.SaveEnrollment).
+	if staged != nil {
+		if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
+			return fmt.Errorf("supervise: creating %s: %w", opts.StateDir, err)
+		}
 	}
 	// An interface unit runs as root and names no user, so it is owed none.
 	// It is owed root's directories instead: a machine switched from a
@@ -819,7 +893,38 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
 	}
 
-	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed, len(handoff) > 0 || placed, opts.Out)
+	if staged != nil {
+		done, err := installStaged(ctx, opts, runner, p, *staged, written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, sameDir: sameDir})
+		if done == nil {
+			return err
+		}
+		// The daemon is up on the enrolment. What was done is said, and then
+		// what was not (the person's copy that could not be cleared).
+		if placed {
+			fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
+		}
+		fmt.Fprintf(opts.Out, "wrote %s\n", p.unitPath)
+		for _, line := range done.lines {
+			fmt.Fprintln(opts.Out, line)
+		}
+		fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
+		if opts.GOOS == "linux" && unit.stateInTmp() {
+			fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
+		}
+		for _, note := range done.notes {
+			fmt.Fprintf(opts.Out, "note: %s\n", note)
+		}
+		for _, argv := range done.ran {
+			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+		}
+		if done.wasUp {
+			fmt.Fprintf(opts.Out, "stopped %s before anything in %s was changed and started it after, so it comes up on the enrollment just staged and nothing was changed under a daemon that was running\n", opts.Label, opts.StateDir)
+		}
+		fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
+		return err
+	}
+
+	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed, placed, opts.Out)
 	if err != nil {
 		return err
 	}
@@ -828,18 +933,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
 	}
 	fmt.Fprintf(opts.Out, "wrote %s\n", p.unitPath)
-	for _, line := range handoff {
-		fmt.Fprintln(opts.Out, line)
-	}
 	fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
 	if opts.GOOS == "linux" && unit.stateInTmp() {
 		fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
 	}
 	for _, argv := range activate {
 		fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
-	}
-	if len(handoff) > 0 {
-		fmt.Fprintf(opts.Out, "restarted %s, so it comes up on the enrollment just staged rather than on whatever it was already holding\n", opts.Label)
 	}
 	if placed {
 		fmt.Fprintf(opts.Out, "restarted %s, so it runs the binary just placed rather than the one it was started from\n", opts.Label)
@@ -893,6 +992,622 @@ func (o Options) noDaemonWithoutUnit(unitPath string) error {
 	return fmt.Errorf("systemd runs a service named %s already (it is %s), and there is no unit file for it at %s: the file was removed while the service ran. An install would write the unit and leave that daemon running as it was started, on a state directory nothing here can read. Nothing was written. Stop it with `systemctl stop %s`, as root, and run install again", unit, is, unitPath, unit)
 }
 
+// ErrUnitMasked is an install refused because the unit is masked: the file
+// systemd reads for it is a link to /dev/null, which is how systemd is told
+// never to start a service (`systemctl mask`), or an empty file, which it
+// takes the same way.
+var ErrUnitMasked = errors.New("the unit is masked")
+
+// ErrUnitLeadsNowhere is an install refused because the first file by the
+// unit's name, along systemd's load path, is a link that leads nowhere:
+// systemd enables no unit by that name while the link is there. It is
+// refused before anything is written or stopped (notMasked).
+var ErrUnitLeadsNowhere = errors.New("the unit's name is a link that leads nowhere")
+
+// notMasked refuses an install over a unit that is masked on disk, before
+// anything is written.
+//
+// A unit is written by its name, and the name of a masked one is a link to
+// /dev/null: the unit's text went through the link and was gone, the file
+// read back empty, and the install went on to place the binary, give the
+// directories away and stage an enrolment, to fail at the start with
+// systemd's own word for it. Somebody masked the service so that it would
+// not run, and an install is not what undoes that. It says what does.
+//
+// What is read is what systemd reads the next time it reads its units: every
+// directory of its load path, in its order, for the first file by the unit's
+// name (maskOnDisk). That file is a mask when it leads to /dev/null, by that
+// spelling or to the same device another way, and when it is empty, which
+// systemd takes for a mask as it takes the link. So an empty unit file is
+// refused and not written over, wherever it is, the unit's own name in
+// /etc/systemd/system included.
+//
+// It is read whether or not there is a systemd to ask, and on a machine
+// systemd runs, systemd is asked as well (notLoadedMasked). Either is a
+// refusal, and neither says what the other does. What systemd has loaded is
+// what it read last: a mask made by hand under a unit it has loaded, with no
+// reload, it still has as loaded, until an install's own daemon-reload has it
+// read the mask, after the daemon was stopped and the identity discarded.
+// And a mask systemd has loaded stays loaded when its file is gone.
+//
+// A link that leads nowhere, as the first file by the unit's name, is refused
+// as well (ErrUnitLeadsNowhere). It is no mask, and no systemd enables a unit
+// by that name while it is there: an install over it stopped the daemon,
+// discarded the identity and staged the enrollment, and failed at the start
+// with nothing running, and so did the next one.
+func (o Options) notMasked(unitPath string) error {
+	unit := filepath.Base(unitPath)
+	mask, link, nowhere := o.maskOnDisk(unit)
+	if nowhere != nil {
+		target, _ := os.Readlink(mask)
+		why := "nothing is there"
+		if !errors.Is(nowhere, fs.ErrNotExist) {
+			why = "it cannot be followed (" + errorOf(nowhere) + ")"
+		}
+		return fmt.Errorf("%w: %s is a link to %q, and %s. It is the first file by the name %s that systemd finds, and systemd enables no unit by that name while it is there: an install would stop what runs, and fail at the start. Nothing was written, and nothing was stopped. Remove %s and run `systemctl daemon-reload`, then run the install again",
+			ErrUnitLeadsNowhere, mask, target, why, unit, mask)
+	}
+	if mask == "" {
+		return nil
+	}
+	is := "an empty file"
+	if link {
+		is = "a link to " + os.DevNull
+	}
+	if mask == unitPath {
+		return fmt.Errorf("%w: %s is %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
+			ErrUnitMasked, mask, is, unit, unit)
+	}
+	return fmt.Errorf("%w: %s is %s, and it is the first file by that name systemd finds, which tells it never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` does not reach a mask there on every systemd: remove %s and run `systemctl daemon-reload`, then run the install again",
+		ErrUnitMasked, mask, is, unit, unit, mask)
+}
+
+// maskOnDisk is the file that masks a unit on disk, with the root it is
+// under, and whether it is a link; "" when the unit is not masked there.
+//
+// It looks where systemd looks, in its order, and stops at the first file by
+// the unit's name: a unit in a directory systemd reads earlier outranks a
+// mask in a later one, and the other way about.
+//
+// A link that leads nowhere ends the search too, and is neither: nowhere is
+// then why it could not be followed, and path is the link. What systemd makes
+// of one depends on the systemd. 239 passes over it when it loads the unit,
+// and takes what comes after; 252 and 257 stop at it and have no unit by that
+// name at all. Neither enables the unit (`Failed to lookup unit file state:
+// Invalid argument` from the one, `Unit file … does not exist` from the
+// others), so it is one answer for all of them, and what comes after the link
+// is not read.
+//
+// Under a root that is not this machine's, a link with an absolute target
+// that is not there is followed once more from that root, which is where a
+// systemd started in it would look.
+func (o Options) maskOnDisk(unit string) (path string, link bool, nowhere error) {
+	null, nullErr := os.Stat(os.DevNull)
+	for _, dir := range unitLoadPath {
+		path := filepath.Join(o.Root, dir, unit)
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+		link := info.Mode()&fs.ModeSymlink != 0
+		if link {
+			target, err := os.Readlink(path)
+			if err == nil && filepath.Clean(target) == os.DevNull {
+				return path, true, nil
+			}
+			if info, err = os.Stat(path); err != nil && o.Root != "" && filepath.IsAbs(target) {
+				info, err = os.Stat(filepath.Join(o.Root, target))
+			}
+			if err != nil {
+				return path, true, err
+			}
+		}
+		if nullErr == nil && os.SameFile(info, null) {
+			return path, link, nil
+		}
+		if info.Mode().IsRegular() && info.Size() == 0 {
+			return path, link, nil
+		}
+		return "", false, nil
+	}
+	return "", false, nil
+}
+
+// errorOf is an error from the file system without the call and the path it
+// was for: the path is said beside it.
+func errorOf(err error) string {
+	var perr *fs.PathError
+	if errors.As(err, &perr) {
+		return perr.Err.Error()
+	}
+	return err.Error()
+}
+
+// maskProperties is what systemd is asked about a unit before an install
+// writes it: whether it is masked, and from which file it has it.
+var maskProperties = []string{"LoadState", "FragmentPath"}
+
+// notLoadedMasked refuses an install of a unit systemd has as masked,
+// wherever the mask is, before anything is written or stopped.
+//
+// It is the second of two questions. The first is put to the files
+// (notMasked) and finds every mask that is on disk now. This one is put to
+// systemd and finds what it has loaded: LoadState is `masked` for a link to
+// /dev/null or an empty file in any directory of its load path that it read
+// the unit from, a mask made for this boot (`systemctl mask --runtime`, in
+// /run/systemd/system) among them. An install over a unit systemd has as
+// masked used to stop the daemon, discard the identity, stage the
+// enrollment, and fail at the start.
+//
+// systemd answers from what it loaded and does not look at the files again
+// to do so: a mask made by hand a moment ago, under a unit it has loaded, is
+// not in its answer until it is told to read its units. That is why the
+// files are read as well, and first.
+//
+// Under a root that is not this machine's own (an image being made, a test)
+// there is no systemd to ask about the units under it and nobody is asked
+// (onThisMachine): there the files are the whole of it. Not being able to
+// ask the systemd that runs this machine is a refusal.
+func (o Options) notLoadedMasked(unitPath string) error {
+	if o.Show == nil && o.onThisMachine() != nil {
+		return nil
+	}
+	unit := filepath.Base(unitPath)
+	var answer string
+	var err error
+	if o.Show != nil {
+		answer, err = o.Show(unit, maskProperties)
+	} else {
+		answer, err = systemctlShow(unit, maskProperties)
+	}
+	if err != nil {
+		return fmt.Errorf("systemd could not be asked whether %s is masked, which is asked before an install writes anything: %w. Nothing was written, and nothing was stopped", unit, err)
+	}
+	values := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(answer, "\n"), "\n") {
+		if name, value, ok := strings.Cut(line, "="); ok {
+			values[name] = value
+		}
+	}
+	if values["LoadState"] != "masked" {
+		return nil
+	}
+	// A mask that is on disk was refused before systemd was asked. One that
+	// gets here is in what systemd loaded and not in the files: the mask was
+	// removed, or a unit was put where systemd reads first, and systemd has
+	// not read its units since. The file it has the mask from is said when
+	// it names one (an older systemd follows the link and says /dev/null).
+	by := ""
+	if mask := values["FragmentPath"]; mask != "" && mask != os.DevNull {
+		by = ", by " + mask
+	}
+	return fmt.Errorf("%w: systemd has %s as masked%s, which is how it is told never to start the service, and the files do not say so now: systemd has not read its units since they changed. Nothing was written, and nothing was stopped. Run `systemctl daemon-reload`, and run the install again",
+		ErrUnitMasked, unit, by)
+}
+
+// ErrUnitElsewhere is an install refused because the service that is
+// installed runs the daemon on another state directory than the one the
+// install was given, and the install has an enrollment to put in the one it
+// was given.
+var ErrUnitElsewhere = errors.New("the installed service runs on another state directory")
+
+// unitRunsOn reads, from the unit that is installed, whether it runs the
+// daemon on the state directory this install was given, for an install that
+// has an enrollment to stage. A unit that runs it on another is a refusal
+// (ErrUnitElsewhere), made before anything is written.
+//
+// An install writes the unit for the directory it is given, and one that
+// stages stops the daemon and starts it again. With the daemon running on A,
+// where the device's identity is, and the install given B, that stops the
+// device and starts a daemon on B: on the enrollment, when all goes well, and
+// on an empty directory when a later step refuses, with the identity in A
+// run by nothing and nothing said of A at all. `6net install` asks more than
+// this of the installed service before it calls here; a program that calls
+// Install itself has nothing else that does.
+//
+// A unit that reads back as one the renderers wrote names its directory, and
+// the answer is that directory's: true when it is the one given, by this path
+// or by another that leads to it, and a refusal when it is another.
+//
+// A unit that does not read back is not taken for one that says nothing. A
+// wrong refusal costs a person a look at their unit; a wrong reading stops a
+// service that runs another device (systemdUnitStateDir). Its text is read
+// for every `--state-dir` it names (namedStateDirs), and it is:
+//
+//   - gone on with, when it names exactly one and that is the directory
+//     given. A unit a release before this one wrote is such a unit where it
+//     does not read back (a `$` it did not double, a property list this
+//     program now writes otherwise);
+//   - refused (ErrUnitElsewhere), when it names exactly one and that is
+//     another directory;
+//   - refused, when it names none, or several, or one that cannot be read for
+//     certain, and the service is up: something runs, and nothing says on
+//     what. When the service is not up there is nothing to stop, and the
+//     install goes on.
+//
+// Gone on with, the answer is false: nothing the install says afterwards
+// claims the service is back on what it had (written.sameDir).
+//
+// And the file is half of it, as it is for every other command that reads a
+// unit: what runs is what systemd started, which is the file's command only
+// if nothing was changed since. So whenever the file names the directory
+// given, a daemon the service has running must have been started on that
+// directory too (startedOn), or it is a refusal.
+func unitRunsOn(ctx context.Context, opts Options, runner Runner, p platform, text string) (bool, error) {
+	dir, reads := "", false
+	if opts.GOOS == "darwin" {
+		if named, err := launchdStateDir(text); err == nil {
+			dir, reads = named, true
+		}
+	} else if c, err := systemdCommand(strings.TrimPrefix(text, byteOrderMark)); err == nil {
+		dir, reads = c.dir, true
+	}
+	if !reads || !filepath.IsAbs(dir) {
+		reads = false
+		dirs, certain := namedStateDirs(opts.GOOS, text)
+		if !certain || len(dirs) != 1 {
+			return false, opts.unreadUnit(ctx, runner, p, dirs, certain)
+		}
+		dir = dirs[0]
+	}
+	same, err := sameDirectory(filepath.Clean(dir), opts.StateDir)
+	if err != nil {
+		return false, fmt.Errorf("supervise: %s runs the daemon on %s, and whether that is %s, where this install has an enrollment to put, cannot be told: %w. Nothing was written, and nothing was stopped",
+			p.unitPath, dir, opts.StateDir, err)
+	}
+	if !same {
+		return false, fmt.Errorf("supervise: %w: %s runs the daemon on %s, and this install was given %s, with an enrollment to put there. "+
+			"It would stop the daemon on %s and start one on %s, and whatever device is in %s would have nothing running it. "+
+			"Nothing was written, and nothing was stopped. Run the install with the state directory the service runs on, or uninstall the service first if this machine is to run on %s instead",
+			ErrUnitElsewhere, p.unitPath, dir, opts.StateDir, dir, opts.StateDir, dir, opts.StateDir)
+	}
+	if err := opts.startedOn(p, dir); err != nil {
+		return false, err
+	}
+	return reads, nil
+}
+
+// unreadUnit is what becomes of an install over a unit that does not read
+// back and names no one state directory: nil when its service is not up, so
+// that there is nothing an install would stop, and a refusal when it is, or
+// when that cannot be asked.
+func (o Options) unreadUnit(ctx context.Context, runner Runner, p platform, dirs []string, certain bool) error {
+	names := "names no --state-dir"
+	switch {
+	case !certain:
+		names = "names its --state-dir in a way that cannot be read for certain"
+	case len(dirs) > 1:
+		names = fmt.Sprintf("names --state-dir %d times (%s)", len(dirs), strings.Join(dirs, ", "))
+	}
+	what := fmt.Sprintf("supervise: %s is not a unit this program wrote, and %s, so the state directory its service runs on cannot be read from it", p.unitPath, names)
+	if o.GOOS == "linux" && o.Show == nil && o.onThisMachine() != nil {
+		return fmt.Errorf("%s; and under %s nobody can be asked whether that service is running. "+
+			"An install with an enrollment to put in %s would write the unit over for that directory. Nothing was written. Remove the unit, and run the install again",
+			what, o.Root, o.StateDir)
+	}
+	up, err := serviceUp(ctx, o, runner, p, true)
+	if err != nil {
+		return fmt.Errorf("%s; and %w. Nothing was written, and nothing was stopped", what, err)
+	}
+	if !up {
+		return nil
+	}
+	return fmt.Errorf("%s; and that service is running, or on its way to it. "+
+		"An install with an enrollment to put in %s would stop it, write the unit over for that directory, and start a daemon there: a device it runs on another directory would have nothing running it, and nothing would say so. "+
+		"Nothing was written, and nothing was stopped. Run the install with the service stopped (`%s`), which is to say that what it ran is not wanted, or uninstall it first",
+		what, o.StateDir, strings.Join(p.stop[0], " "))
+}
+
+// startedOn is nil unless the installed service has a daemon running that
+// was started on another directory than dir, the one its unit file names and
+// this install was given.
+//
+// The unit file says what the service is started with next. What is running
+// was started with what systemd had loaded then: a unit edited since, with
+// or without a reload, or a drop-in that sets ExecStart, leaves the file
+// naming one directory and a daemon running on another. The lock is asked of
+// the directory the install was given, and the stop is of whatever runs, so
+// an install that went by the file alone stopped a daemon on a directory it
+// never looked at. systemd is asked for the service's process, and the
+// command that process was started with is read: it names the directory
+// (startedStateDir), which must be the one in hand.
+//
+// It is asked on Linux, of the systemd that runs this machine. launchd
+// cannot be asked what a job was started with, and is not.
+func (o Options) startedOn(p platform, dir string) error {
+	if o.GOOS != "linux" || (o.Show == nil && o.onThisMachine() != nil) {
+		return nil
+	}
+	unit := filepath.Base(p.unitPath)
+	nothing := "Nothing was written, and nothing was stopped"
+	_, pid, err := o.running(unit)
+	if err != nil {
+		return fmt.Errorf("supervise: systemd could not be asked whether %s has a daemon running, which is held to its unit file before an install with an enrollment to stage stops it: %w. %s", unit, err, nothing)
+	}
+	if pid == 0 {
+		return nil
+	}
+	argv, err := o.process(pid)
+	if err != nil {
+		return fmt.Errorf("supervise: %s is running (process %d), and the command that process was started with cannot be read, so it cannot be held to %s: %w. %s", unit, pid, p.unitPath, err, nothing)
+	}
+	restart := fmt.Sprintf("Restart the service (`systemctl restart %s`), so that it runs what its unit says, or stop it, and run the install again", strings.TrimSuffix(unit, ".service"))
+	on, named := startedStateDir(argv)
+	if !named {
+		return fmt.Errorf("supervise: %s names the state directory %s, and the daemon that is running (process %d) was started with another command, which names no one directory (%s): the unit was changed after that daemon was started, or a drop-in starts something else. %s. %s",
+			p.unitPath, dir, pid, strings.Join(argv, " "), nothing, restart)
+	}
+	same, err := sameDirectory(filepath.Clean(on), filepath.Clean(dir))
+	if err != nil {
+		return fmt.Errorf("supervise: %s is running (process %d) on %s, and whether that is %s, which its unit names, cannot be told: %w. %s", unit, pid, on, dir, err, nothing)
+	}
+	if !same {
+		return fmt.Errorf("supervise: %w: %s names %s, and the daemon that is running (process %d) was started on %s: the unit was changed after that daemon was started, or a drop-in starts it on another directory. "+
+			"This install would stop that daemon and start one on %s, and whatever device is in %s would have nothing running it. %s. %s",
+			ErrUnitElsewhere, p.unitPath, dir, pid, on, o.StateDir, on, nothing, restart)
+	}
+	return nil
+}
+
+// stateDirFlag reads one word of a command for the flag that names the state
+// directory. Go's flag package takes one dash for two, so `-state-dir` is the
+// same flag as `--state-dir`, and the daemon runs on the last one given. flag
+// is true when the word is the flag; dir is the directory when the word
+// carries it after `=`, and inline says that it does.
+func stateDirFlag(word string) (dir string, inline, flag bool) {
+	word, dashed := strings.CutPrefix(word, "-")
+	if !dashed {
+		return "", false, false
+	}
+	word = strings.TrimPrefix(word, "-")
+	if word == "state-dir" {
+		return "", false, true
+	}
+	if dir, ok := strings.CutPrefix(word, "state-dir="); ok {
+		return dir, true, true
+	}
+	return "", false, false
+}
+
+// startedStateDir is the one directory a daemon's command line names after
+// `--state-dir`, in any spelling (stateDirFlag), when it names exactly one
+// and that is an absolute path.
+func startedStateDir(argv []string) (string, bool) {
+	var dirs []string
+	for i := 0; i < len(argv); i++ {
+		dir, inline, flag := stateDirFlag(argv[i])
+		if !flag {
+			continue
+		}
+		if !inline {
+			if i++; i >= len(argv) {
+				return "", false
+			}
+			dir = argv[i]
+		}
+		dirs = append(dirs, dir)
+	}
+	if len(dirs) != 1 || !filepath.IsAbs(dirs[0]) {
+		return "", false
+	}
+	return dirs[0], true
+}
+
+// namedStateDirs reads the text of a unit that does not read back as one
+// this program wrote, for every directory it names after `--state-dir`, in
+// any spelling: the flag and the directory as two words, or as one with `=`
+// between, and with one dash or two (stateDirFlag).
+//
+// certain is false when the text has a `-state-dir` that is not one of
+// those, or a directory after it that cannot be read for certain: one that is
+// not an absolute path, or has in it what the supervisor would put something
+// else for (a systemd specifier, a variable). Every `-state-dir` in the text
+// counts, wherever it stands, a comment included: a unit that says it twice
+// is one this does not claim to understand. The one place it may stand
+// besides is in the directory itself (`/srv/6net-state-dir`), where it is
+// counted with the flag that names it.
+func namedStateDirs(goos, text string) (dirs []string, certain bool) {
+	const flagName = "-state-dir"
+	var words [][]string
+	if goos == "darwin" {
+		strs, ok := plistStrings(text)
+		if !ok {
+			return nil, false
+		}
+		words = [][]string{strs}
+	} else {
+		// systemd joins a line that ends in a backslash to the next.
+		for _, line := range strings.Split(strings.ReplaceAll(text, "\\\n", " "), "\n") {
+			if !strings.Contains(line, flagName) {
+				continue
+			}
+			split, ok := systemdWords(line)
+			if !ok {
+				return nil, false
+			}
+			words = append(words, split)
+		}
+	}
+	found := 0
+	for _, line := range words {
+		for i := 0; i < len(line); i++ {
+			dir, inline, flag := stateDirFlag(line[i])
+			switch {
+			case flag && !inline:
+				if i+1 >= len(line) {
+					return nil, false
+				}
+				i++
+				dir = line[i]
+			case flag:
+			case strings.Contains(line[i], flagName):
+				return nil, false
+			default:
+				continue
+			}
+			found++
+			if goos != "darwin" {
+				var ok bool
+				if dir, ok = systemdPlain(dir); !ok {
+					return nil, false
+				}
+			}
+			if !filepath.IsAbs(dir) || strings.Contains(dir, "-"+flagName) {
+				return nil, false
+			}
+			found += strings.Count(dir, flagName)
+			dirs = append(dirs, dir)
+		}
+	}
+	// One that is in the text and in no word that was read: in a key, a
+	// comment of a property list, an attribute.
+	if found != strings.Count(text, flagName) {
+		return nil, false
+	}
+	return dirs, true
+}
+
+// systemdWords splits a line of a unit into words as systemd does, as far as
+// that can be done for certain: at white space, with a word or a part of one
+// in single or double quotes kept whole, and a backslash before a quote, a
+// space or another backslash taken for that character. Any other escape, and
+// a quote that does not end, is not read.
+func systemdWords(line string) ([]string, bool) {
+	var words []string
+	var word strings.Builder
+	in, quote := false, byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\':
+			if i++; i >= len(line) || !strings.ContainsRune(`\"' `, rune(line[i])) {
+				return nil, false
+			}
+			word.WriteByte(line[i])
+			in = true
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else {
+				word.WriteByte(c)
+			}
+		case c == '"' || c == '\'':
+			quote, in = c, true
+		case c == ' ' || c == '\t':
+			if in {
+				words = append(words, word.String())
+				word.Reset()
+				in = false
+			}
+		default:
+			word.WriteByte(c)
+			in = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if in {
+		words = append(words, word.String())
+	}
+	return words, true
+}
+
+// systemdPlain is a word of a command as systemd hands it to the program:
+// `%%` is a percent sign and `$$` a dollar sign. A `%` that is not doubled is
+// a specifier, and a `$` that starts the word, or stands before `{`, is a
+// variable: systemd puts something else there, and the word is not read. A
+// `$` anywhere else in a word is itself, which is how a release before this
+// one wrote it.
+func systemdPlain(word string) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		next := byte(0)
+		if i+1 < len(word) {
+			next = word[i+1]
+		}
+		switch {
+		case (c == '%' || c == '$') && next == c:
+			i++
+		case c == '%':
+			return "", false
+		case c == '$' && (i == 0 || next == '{'):
+			return "", false
+		}
+		out.WriteByte(c)
+	}
+	return out.String(), true
+}
+
+// plistStrings is the text of every <string> of a property list, in the
+// order they stand, or false for one that is not XML.
+func plistStrings(plist string) ([]string, bool) {
+	d := xml.NewDecoder(strings.NewReader(plist))
+	var strs []string
+	for {
+		token, err := d.Token()
+		if errors.Is(err, io.EOF) {
+			return strs, true
+		}
+		if err != nil {
+			return nil, false
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "string" {
+			continue
+		}
+		var text string
+		if err := d.DecodeElement(&text, &start); err != nil {
+			return nil, false
+		}
+		strs = append(strs, text)
+	}
+}
+
+// lockAnswers asks, before an install that stages an enrollment writes or
+// stops anything, what the state directory's lock would answer when it comes
+// to take it, without taking it (state.Unoccupied).
+//
+//   - A file system that takes no locks (state.ErrNoLocks, exit code Usage):
+//     refused here. Found only at the lock, it was found after the daemon had
+//     been stopped, and the daemon was started again for nothing.
+//   - A directory that is held, with the installed service having no process:
+//     something else runs the device, a daemon started by hand or a command.
+//     Refused here as busy (state.ErrBusy, exit code Temporary). A caller
+//     that tries again does so every few seconds for as long as that program
+//     runs, and each try used to write the unit again and give the directory
+//     and everything in it to the service's account, under a daemon whose
+//     files they were. A service between two starts has no process and
+//     holds nothing (serviceHasProcess): it is that program's refusal that
+//     put it there, every two seconds, and an install that took "on its way
+//     to a daemon" for "running" went on each time.
+//   - A directory that is held, with a service that cannot be asked about:
+//     refused as busy too. Held is known, and by whom is not.
+//   - A directory that is held, with the installed service running a
+//     process: its daemon holds it, which is as it should be. The install
+//     goes on, stops it, and takes the lock then.
+//   - A directory that is free, or not there: the install goes on.
+func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, hadUnit bool) error {
+	free, err := state.Unoccupied(o.StateDir)
+	if err != nil {
+		return fmt.Errorf("supervise: asking whether the state directory is free, before anything is written: %w. Nothing was written, and nothing was stopped", err)
+	}
+	if free {
+		return nil
+	}
+	has, err := serviceHasProcess(ctx, o, runner, p, hadUnit)
+	if err != nil {
+		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. Whether it is the installed service's daemon that holds it is not known: %v. Nothing was written, and nothing was stopped. Run install again once the directory is free, or the service can be asked about",
+			o.StateDir, state.ErrBusy, err))
+	}
+	if has {
+		return nil
+	}
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. Nothing was written, and nothing was stopped. Run install again once the directory is free",
+		o.StateDir, state.ErrBusy))
+}
+
 // loadedState is the supervisor's answer about a label: not held, held and
 // spawnable, or held but given up on.
 type loadedState int
@@ -901,16 +1616,29 @@ const (
 	notLoaded loadedState = iota
 	loadedLive
 	loadedWedged
+	// unasked is no answer at all: the context the question was put on had
+	// ended, so the command that asks was not started, or was ended before
+	// it answered. Nothing is known of the label, and least of all that the
+	// supervisor does not hold it.
+	unasked
 )
 
 // probe asks the supervisor about a label. A runner that can hand back what
 // the command printed is read for launchd's job state; any other is read for
 // its exit status alone, and the page launchctl print answers with — detail
 // the person running install did not ask for — is never shown to them.
+//
+// `launchctl print` fails for a label launchd does not hold, and that failure
+// is the answer "not loaded". A command fails on a context that has ended as
+// well, before it is started, and that is no answer (unasked): read as "not
+// loaded", it ended a wait for a label that launchd still held, and the
+// label then went with nothing to load it again.
 func probe(ctx context.Context, runner Runner, argv []string) loadedState {
 	if r, ok := runner.(outputRunner); ok {
 		out, err := r.Output(ctx, argv[0], argv[1:]...)
 		switch {
+		case err != nil && ctx.Err() != nil:
+			return unasked
 		case err != nil:
 			return notLoaded
 		case strings.Contains(out, "job state = spawn failed"):
@@ -920,6 +1648,9 @@ func probe(ctx context.Context, runner Runner, argv []string) loadedState {
 		}
 	}
 	if runner.Run(ctx, argv[0], argv[1:]...) != nil {
+		if ctx.Err() != nil {
+			return unasked
+		}
 		return notLoaded
 	}
 	return loadedLive
@@ -1133,7 +1864,11 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 // before an uninstall gets this far (NoUnitElsewhere).
 func unloadedByNobody(ctx context.Context, opts Options, p platform, runner Runner) error {
 	fmt.Fprintf(opts.Out, "no unit at %s\n", p.unitPath)
-	if probe(ctx, runner, p.loaded) != notLoaded {
+	held := probe(ctx, runner, p.loaded)
+	if held == unasked {
+		return fmt.Errorf("no plist was found at %s, and launchd could not be asked whether it has a job loaded by this label all the same (%s): %w. Nothing was stopped, and nothing was removed", p.unitPath, opts.Label, context.Cause(ctx))
+	}
+	if held != notLoaded {
 		stop := strings.Join(p.deactivate[0], " ")
 		return fmt.Errorf("no plist was found at %s, and launchd has a job loaded by this label all the same (%s). Nothing says which state directory that job runs, so it was not stopped, and nothing was removed. If it is this connector's, stop it with `sudo %s`", p.unitPath, opts.Label, stop)
 	}
@@ -1198,9 +1933,11 @@ func configDir(goos, home string) string {
 	return filepath.Join(home, ".config")
 }
 
-// handoffEnrollment settles which enrollment the daemon is going to join on,
-// puts it where the daemon will look for it, and returns the lines the summary
-// says about that.
+// settleEnrollment settles which enrollment the daemon is going to join on,
+// and whether this install has one to put where the daemon will look for it.
+// It reads, and writes nothing: what it answers is carried out later, with
+// the daemon stopped and the directory held (installStaged). Nil is an
+// install with nothing to stage, which leaves both directories as they are.
 //
 // There are three places material can come from, and they are tried in that
 // order: the OVERLAY_* environment, an enrollment already staged for the
@@ -1217,7 +1954,7 @@ func configDir(goos, home string) string {
 // install is the moment, and an install that skipped it would hand the
 // supervisor a service that comes up refusing to serve, forever, in a log
 // nobody is reading.
-func handoffEnrollment(opts Options) ([]string, error) {
+func settleEnrollment(opts Options) (*staging, error) {
 	daemon := &state.Store{Dir: opts.StateDir}
 
 	fromEnv, err := environmentOffer(opts)
@@ -1229,23 +1966,20 @@ func handoffEnrollment(opts Options) ([]string, error) {
 	// enrollment it was bought with was consumed and purged. The only question
 	// left is whether anybody is offering this machine a new one.
 	if node, err := daemon.LoadNode(); err == nil {
-		return replaceIdentity(opts, daemon, node, fromEnv)
+		return settleReplace(opts, node, fromEnv)
 	} else if !state.IsNotEnrolled(err) {
 		return nil, err
 	}
 
 	if fromEnv != nil {
-		if err := stage(opts, daemon, *fromEnv); err != nil {
-			return nil, err
-		}
-		return []string{fromEnv.staged(opts.StateDir)}, nil
+		return &staging{offer: *fromEnv, discard: opts.ReplaceIdentity}, nil
 	}
 
 	// Something is already staged where the daemon will look — including the
 	// case where the person's state directory is the daemon's. Whether that
 	// ends the handoff depends on whether the material is still alive.
 	if staged, err := daemon.LoadEnrollment(); err == nil {
-		return restage(opts, daemon, staged)
+		return settleRestage(opts, staged)
 	} else if !state.IsNoEnrollment(err) {
 		return nil, err
 	}
@@ -1255,7 +1989,7 @@ func handoffEnrollment(opts Options) ([]string, error) {
 		return nil, err
 	}
 
-	enrolling, err := loadSourceEnrollment(opts, source)
+	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	if err != nil {
 		if state.IsNoEnrollment(err) {
 			return nil, fmt.Errorf(
@@ -1269,15 +2003,20 @@ func handoffEnrollment(opts Options) ([]string, error) {
 	// supervisor will not restart into. The person's file is left where it is:
 	// it is their directory, and `net join` removes its own staging anyway.
 	if !unexpired(enrolling, opts.Now()) {
+		closeDir(dir)
 		return nil, fmt.Errorf("supervise: the enrollment in %s expired at %s — %s",
 			source, enrolling.ExpiresAt, joinAgain(opts.Product))
 	}
 
-	offered := offer{enrollment: enrolling, from: source, origin: source}
-	if err := stage(opts, daemon, offered); err != nil {
-		return nil, err
+	return &staging{offer: offer{enrollment: enrolling, from: source, origin: source, dir: dir}, discard: opts.ReplaceIdentity}, nil
+}
+
+// closeDir closes a directory loadSourceEnrollment answered, when the
+// material read from it is not going to be staged.
+func closeDir(d *os.File) {
+	if d != nil {
+		d.Close()
 	}
-	return []string{offered.staged(opts.StateDir)}, nil
 }
 
 // offer is fresh enrollment material and where an install got it.
@@ -1291,6 +2030,33 @@ type offer struct {
 	// origin is how the summary and the refusal name the source — a path, or
 	// the environment.
 	origin string
+	// dir is the directory from was when the material was read, kept open:
+	// the material is cleared through it, and not by from, which is a name
+	// the person can make lead somewhere else while the daemon is being
+	// stopped (clear). Nil when there is nothing to clear.
+	dir *os.File
+}
+
+// close lets go of the directory the offer was read from.
+func (o offer) close() {
+	if o.dir != nil {
+		o.dir.Close()
+	}
+}
+
+// clear removes the material from where it came, once it has been staged.
+//
+// It is removed from the directory that was opened when it was read. Between
+// that read and this, a daemon was stopped, which takes as long as the daemon
+// takes: time enough for the person whose directory it is to rename it away
+// and put a link in its place. Removed by name, root would then remove
+// enrollment.json from wherever the link led: another device's staged
+// enrollment, or the one this install has just staged.
+func (o offer) clear() error {
+	if o.dir == nil {
+		return (&state.Store{Dir: o.from}).ClearEnrollment()
+	}
+	return state.Opened(o.dir, o.from).ClearEnrollment()
 }
 
 // maxSourceEnrollment bounds what root reads out of the person's directory.
@@ -1310,66 +2076,110 @@ const maxSourceEnrollment = 64 << 10
 // have root hand over a file the person cannot read. The checks are made on the
 // opened descriptor too, so a file swapped between the look and the open is
 // refused rather than read.
-func loadSourceEnrollment(opts Options, source string) (state.Enrollment, error) {
+//
+// With the material it answers the directory it read it from, open, and the
+// caller's to close (closeDir, offer.close). The file was opened through that
+// directory, and is cleared through it once it has been staged (offer.clear):
+// so what is read and what is later removed are in one directory, the one
+// that was looked at here, whatever its name has come to lead to.
+func loadSourceEnrollment(opts Options, source string) (state.Enrollment, *os.File, error) {
 	if opts.Euid() != 0 {
-		return (&state.Store{Dir: source}).LoadEnrollment()
+		enrollment, err := (&state.Store{Dir: source}).LoadEnrollment()
+		if err != nil {
+			return state.Enrollment{}, nil, err
+		}
+		// Not root's read, so nothing here is anybody else's to protect. The
+		// directory is kept all the same, so that an unprivileged run clears
+		// what it read as root's does. One that cannot be opened is cleared
+		// by its name.
+		d, _ := os.OpenFile(source, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+		return enrollment, d, nil
 	}
+	none := state.Enrollment{}
 
 	dir, err := os.Lstat(source)
 	if errors.Is(err, fs.ErrNotExist) {
-		return state.Enrollment{}, state.ErrNoEnrollment
+		return none, nil, state.ErrNoEnrollment
 	}
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", source, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", source, err)
 	}
 	person, err := sourceOwner(source, dir)
 	if err != nil {
-		return state.Enrollment{}, err
+		return none, nil, err
+	}
+	d, err := os.OpenFile(source, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return none, nil, fmt.Errorf("supervise: opening %s: %w", source, err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			d.Close()
+		}
+	}()
+	if held, err := d.Stat(); err != nil {
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", source, err)
+	} else if !os.SameFile(dir, held) {
+		return none, nil, fmt.Errorf("supervise: refusing %s: it changed while it was being read", source)
 	}
 
 	path := filepath.Join(source, "enrollment.json")
 	seen, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return state.Enrollment{}, state.ErrNoEnrollment
+		return none, nil, state.ErrNoEnrollment
 	}
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", path, err)
 	}
 	if err := ownedBy(path, seen, person); err != nil {
-		return state.Enrollment{}, err
+		return none, nil, err
 	}
 
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	// Through the directory that was opened, and not by the path again.
+	fd, err := openAt(d, "enrollment.json", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK)
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: opening %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: opening %s: %w", path, err)
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", path, err)
 	}
 	if !os.SameFile(seen, opened) {
-		return state.Enrollment{}, fmt.Errorf("supervise: refusing %s: it changed while it was being read", path)
+		return none, nil, fmt.Errorf("supervise: refusing %s: it changed while it was being read", path)
 	}
 	if err := ownedBy(path, opened, person); err != nil {
-		return state.Enrollment{}, err
+		return none, nil, err
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxSourceEnrollment+1))
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", path, err)
 	}
 	if len(data) > maxSourceEnrollment {
-		return state.Enrollment{}, fmt.Errorf("supervise: refusing %s: it is larger than any enrollment", path)
+		return none, nil, fmt.Errorf("supervise: refusing %s: it is larger than any enrollment", path)
 	}
 	var enrollment state.Enrollment
 	if err := json.Unmarshal(data, &enrollment); err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: parsing %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: parsing %s: %w", path, err)
 	}
 	if enrollment.PreauthKey == "" {
-		return state.Enrollment{}, state.ErrNoEnrollment
+		return none, nil, state.ErrNoEnrollment
 	}
-	return enrollment, nil
+	keep = true
+	return enrollment, d, nil
+}
+
+// openAt opens name in the open directory d.
+func openAt(d *os.File, name string, flags int) (int, error) {
+	for {
+		fd, err := unix.Openat(int(d.Fd()), name, flags|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
 }
 
 // sourceOwner answers whose the person's state directory is, refusing one root
@@ -1540,7 +2350,41 @@ func expiresAt(opts Options) (string, error) {
 	return value, nil
 }
 
-// replaceIdentity is what an install means for a machine that has already
+// WouldReplaceError is an install refused because going on would replace the
+// identity this machine holds: its state directory has a node, a fresh
+// enrollment is on offer, and the install was not told to replace the one with
+// the other (Options.ReplaceIdentity). It is made by reading, before anything
+// is written or stopped.
+//
+// What it says names the option by what it does. How a person asks for it is
+// the calling program's to say, and a program that gives its user no way to
+// ask says what they can do instead: the error carries what either needs
+// (errors.As).
+type WouldReplaceError struct {
+	// StateDir is the daemon's state directory, which holds the identity.
+	StateDir string
+	// NodeID is the node this machine is.
+	NodeID string
+	// Offered is where the fresh enrollment is, as a sentence names it: a
+	// state directory, which is StateDir when it is staged beside the
+	// identity, or the environment.
+	Offered string
+	// ExpiresAt is when the enrollment on offer runs out, as it is written
+	// in it. After that it is no offer, and the same install is a reinstall
+	// that keeps the identity.
+	ExpiresAt string
+}
+
+func (e *WouldReplaceError) Error() string {
+	return fmt.Sprintf(
+		"supervise: %s already holds the identity of node %s, and %s offers a fresh enrollment — "+
+			"an install will not choose between two identities, and nothing was changed. It discards the node "+
+			"this machine is and joins the overlay as the one the new enrollment names only when it is told "+
+			"to replace the identity",
+		e.StateDir, e.NodeID, e.Offered)
+}
+
+// settleReplace is what an install means for a machine that has already
 // exchanged.
 //
 // Nothing on offer is a plain reinstall of the unit: the node keeps the
@@ -1548,35 +2392,34 @@ func expiresAt(opts Options) (string, error) {
 // `6net install` has always meant. Fresh material on offer is somebody
 // re-enrolling this machine, and that has a cost the install will not pay
 // quietly — the node the mothership knows stops existing, and every service
-// approved for it goes with it. So it is refused unless `--replace` says so out
-// loud, and the refusal names the node that is at stake.
-func replaceIdentity(opts Options, daemon *state.Store, node state.Node, fromEnv *offer) ([]string, error) {
+// approved for it goes with it. So it is refused unless Options.ReplaceIdentity
+// says so out loud, and the refusal names the node that is at stake
+// (WouldReplaceError).
+//
+// With it the answer is a staging that discards the node first. The
+// discard is not made here, nor anywhere the daemon still runs: see
+// installStaged.
+func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, error) {
 	offered, err := offeredEnrollment(opts, fromEnv)
 	if err != nil || offered == nil {
 		return nil, err
 	}
 
 	if !opts.ReplaceIdentity {
-		return nil, fmt.Errorf(
-			"supervise: %s already holds the identity of node %s, and %s offers a fresh enrollment — "+
-				"an install will not choose between two identities: pass --replace to discard the node "+
-				"this machine is and join the overlay as the one the new enrollment names",
-			opts.StateDir, node.NodeID, offered.origin)
+		return nil, &WouldReplaceError{
+			StateDir:  opts.StateDir,
+			NodeID:    node.NodeID,
+			Offered:   offered.origin,
+			ExpiresAt: offered.enrollment.ExpiresAt,
+		}
 	}
 
-	// The discard is stage's, immediately before it writes: see stage.
-	if err := stage(opts, daemon, *offered); err != nil {
-		return nil, err
-	}
-	return []string{
-		fmt.Sprintf("discarded node %s, its tsnet state and its status snapshot in %s", node.NodeID, opts.StateDir),
-		offered.staged(opts.StateDir),
-	}, nil
+	return &staging{offer: *offered, discard: true, node: &node}, nil
 }
 
 // offeredEnrollment is the fresh material an install would have to discard this
 // machine's identity to use, and nil when there is none. It is the one question
-// `--replace` exists to answer.
+// Options.ReplaceIdentity exists to answer.
 //
 // The environment first, then the person's directory — the same precedence the
 // rest of the handoff runs on. Expired material is not an offer: a trio whose
@@ -1596,27 +2439,30 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 		return nil, nil
 	}
 
-	enrolling, err := loadSourceEnrollment(opts, source)
+	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	switch {
 	case state.IsNoEnrollment(err):
 		return nil, nil
 	case err != nil:
 		return nil, err
 	case !unexpired(enrolling, opts.Now()):
+		closeDir(dir)
 		return nil, nil
 	}
 
-	offered := offer{enrollment: enrolling, from: source, origin: source}
+	offered := offer{enrollment: enrolling, from: source, origin: source, dir: dir}
 	if filepath.Clean(source) == filepath.Clean(opts.StateDir) {
 		// The person's directory is the daemon's: the material is already
 		// where the daemon will look and there is nothing to carry across.
 		offered.from = ""
+		offered.dir = nil
+		closeDir(dir)
 	}
 	return &offered, nil
 }
 
-// restage decides what to do about material already sitting in the daemon's
-// state directory, and is the whole of what a second install means.
+// settleRestage decides what to do about material already sitting in the
+// daemon's state directory, and is the whole of what a second install means.
 //
 // A preauth key lives ten minutes. Keeping a staged enrollment unexamined
 // makes the documented recovery — `serve` says the material expired, the
@@ -1625,7 +2471,7 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 // dead material stays in the daemon's, and the service never joins. So the
 // staged copy is only kept when it is still alive and nothing newer is
 // offered; anything else prefers the source's.
-func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]string, error) {
+func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 	alive := unexpired(staged, opts.Now())
 
 	source, err := sourceStateDir(opts)
@@ -1644,12 +2490,14 @@ func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]stri
 	// handoff here would clear the file it had just written.
 	var offered *offer
 	if filepath.Clean(source) != filepath.Clean(opts.StateDir) {
-		fresher, err := loadSourceEnrollment(opts, source)
+		fresher, dir, err := loadSourceEnrollment(opts, source)
 		if err != nil && !state.IsNoEnrollment(err) {
 			return nil, err
 		}
 		if err == nil && unexpired(fresher, opts.Now()) {
-			offered = &offer{enrollment: fresher, from: source, origin: source}
+			offered = &offer{enrollment: fresher, from: source, origin: source, dir: dir}
+		} else {
+			closeDir(dir)
 		}
 	}
 
@@ -1663,10 +2511,7 @@ func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]stri
 			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
 	}
 
-	if err := stage(opts, daemon, *offered); err != nil {
-		return nil, err
-	}
-	return []string{fmt.Sprintf("replaced the enrollment staged in %s with the one from %s", opts.StateDir, source)}, nil
+	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
 }
 
 // unexpired reports whether e still has time on it at now.
@@ -1679,37 +2524,6 @@ func restage(opts Options, daemon *state.Store, staged state.Enrollment) ([]stri
 func unexpired(e state.Enrollment, now time.Time) bool {
 	expires, err := time.Parse(time.RFC3339, e.ExpiresAt)
 	return err == nil && now.Before(expires)
-}
-
-// stage writes the enrollment where the daemon will look and clears it from
-// where it came, in that order: material lost between the two steps is a
-// re-login, material duplicated is a second copy of two secrets.
-//
-// An install told to --replace discards the identity first, and only here —
-// the one place fresh material is about to land. Both halves go, because the
-// node key tsnet persisted is the half that survives a missing node.json, and
-// a rejoin on a key the head has forgotten is exactly the refusal that sends
-// an operator here (tsnode.ErrRejoinRefused). Doing it in stage rather than
-// wherever --replace is read is what keeps an install that ends in a refusal
-// from having wiped an identity on its way to saying no.
-func stage(opts Options, daemon *state.Store, o offer) error {
-	if opts.ReplaceIdentity {
-		if err := daemon.ClearIdentity(); err != nil {
-			return fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
-		}
-	}
-	// SaveEnrollment creates the directory 0711 and the file 0600, which is
-	// the whole of what the material needs.
-	if err := daemon.SaveEnrollment(o.enrollment); err != nil {
-		return fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
-	}
-	if o.from == "" {
-		return nil
-	}
-	if err := (&state.Store{Dir: o.from}).ClearEnrollment(); err != nil {
-		return fmt.Errorf("supervise: clearing the enrollment from %s: %w", o.from, err)
-	}
-	return nil
 }
 
 // ownByRoot gives a Linux interface daemon's two directories back to root,
@@ -1736,9 +2550,16 @@ func ensureServiceUser(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// Recursive: the state directory already holds the enrollment the handoff
-	// just put there, and a daemon that cannot read its own material is a
-	// daemon that never joins.
+	return ownByServiceUser(ctx, opts, runner)
+}
+
+// ownByServiceUser gives the service user the daemon's two directories.
+//
+// Recursive: the state directory holds the identity, or the enrollment an
+// install has just staged there, and a daemon that cannot read its own
+// material is a daemon that never joins.
+func ownByServiceUser(ctx context.Context, opts Options, runner Runner) error {
+	serviceUser := opts.Product.Resolve().ServiceUser
 	owner := serviceUser + ":" + serviceUser
 	if err := runner.Run(ctx, "chown", "-R", owner, opts.StateDir, opts.LogDir); err != nil {
 		return fmt.Errorf("supervise: giving %s its directories: %w", serviceUser, err)
@@ -1747,8 +2568,9 @@ func ensureServiceUser(ctx context.Context, opts Options, runner Runner) error {
 }
 
 // unloadGrace bounds the wait for launchd to let go of a label it was told to
-// boot out. launchd gives a stopping job 20 seconds before it kills it.
-const unloadGrace = 30 * time.Second
+// boot out. launchd gives a stopping job 20 seconds before it kills it. A
+// test shortens it.
+var unloadGrace = 30 * time.Second
 
 // awaitUnloaded waits until the supervisor no longer holds the label, and says
 // whether it got there within unloadGrace. launchd's bootout returns while the
