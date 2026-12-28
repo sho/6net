@@ -45,7 +45,6 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # is still run. It then counts as expected while it fails, and as a failure of
 # the run when it passes, so the line is removed with the fix. README.md has
 # each one under "What it found".
-known_q="a device added while its daemon runs is given its new configuration only when its poll for it times out, 50 to 90 s later; reported on T-1059, 2026-12-28"
 known_u="when one tenant's claim on a device lapses or is renewed, the other tenant is shown a new revision of the device, and the later tenant a gateway that comes and goes; #103 is the fix, and this line goes when it is merged"
 
 # ---------------------------------------------------------------------------
@@ -1163,6 +1162,12 @@ scenario_q() {
   logs_in_again q1 q-quin --yes
   [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-q1.log" | cut -c1-260)"
   ok "a device an organisation enrolled is added to a person's account while its daemon runs"
+
+  # It was left for the daemon, which holds the state directory, and the
+  # daemon presented it: the command did not bring the node up a second time.
+  grep -q 'attach: enrolment .*: attached' "$RUN/log/dev-q1.log" ||
+    fail "the daemon's log does not say that it presented the enrolment: $(tail -n 3 "$RUN/log/dev-q1.log" | cut -c1-400)"
+  ok "the daemon presented the enrolment that 6net login left for it"
 
   # The control plane writes the device's new configuration as it is added,
   # and a device's poll for it is answered within a second of a change.
