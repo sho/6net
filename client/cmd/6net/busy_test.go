@@ -1,9 +1,15 @@
 package main
 
 import (
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -84,5 +90,45 @@ func TestStatusReadsAStateDirectoryThatIsHeld(t *testing.T) {
 	freeCode, freeOut, _ := run6net(t, m, "status", "--state-dir", free)
 	if heldCode != freeCode || heldOut != freeOut {
 		t.Errorf("status of a held directory is exit %d:\n%s\nand of the same device in a free one, exit %d:\n%s", heldCode, heldOut, freeCode, freeOut)
+	}
+}
+
+// An enrollment is not staged into a state directory another program
+// holds: `6net join --stage`, and a first `6net join`, exit 75 and stage
+// nothing.
+func TestStagingAnEnrollmentInAHeldStateDirectoryExitsTemporary(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	raw, err := json.Marshal(map[string]any{"enrollment": state.Enrollment{
+		EnrollmentID: "id", PreauthKey: "secret-key", Nonce: "secret-nonce", Origin: "https://ignored.example",
+		ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339), HeadURL: "https://head.example",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, GatewayCA: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})),
+	}, "replaced": []string{}})
+	mustDo(t, err)
+	path := filepath.Join(t.TempDir(), "enrollment")
+	mustDo(t, os.WriteFile(path, raw, 0o600))
+
+	for name, args := range map[string][]string{
+		"join --stage": {"join", "--origin", "https://control.example", "--stage", "--file", path},
+		"a first join": {"join", "--origin", "https://control.example", "--userspace", "--file", path},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			running, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+			mustDo(t, err)
+			defer running.Close()
+			mustDo(t, unix.Flock(int(running.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+
+			code, out, stderr := run6net(t, noService, append(args, "--state-dir", dir)...)
+			if code != 75 {
+				t.Errorf("exit %d, want 75: %s%s", code, out, stderr)
+			}
+			if !strings.Contains(stderr, state.ErrBusy.Error()) {
+				t.Errorf("the command did not say the directory is in use:\n%s", stderr)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("something was written in a directory that is held: %v, %v", entries, err)
+			}
+		})
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // realSystemd is the machine's own systemd, for a test that writes units
@@ -847,8 +849,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// daemonStandIn is the stand-in as a program: what the script does, and one
-// thing more. With a file named `fail` in its directory it ends with status
+// daemonStandIn is the stand-in as a program: what the script does, the
+// lock a daemon holds on its state directory, and one thing more. With a file named `fail` in its directory it ends with status
 // 3, as the daemon of a device that was refused or revoked does, which
 // systemd does not restart and leaves failed.
 func daemonStandIn(args []string) {
@@ -865,6 +867,16 @@ func daemonStandIn(args []string) {
 	}
 	os.Stdout.WriteString("saw=" + saw + "\nend\n")
 	if os.MkdirAll(dir, 0o755) == nil {
+		// As the daemon does before anything else: the lock on its state
+		// directory, kept until it ends. With a file named `late` there it
+		// takes the lock a second after it starts.
+		if _, err := os.Stat(filepath.Join(dir, "late")); err == nil {
+			time.Sleep(time.Second)
+		}
+		if held, err := os.Open(dir); err == nil {
+			_ = unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			defer held.Close()
+		}
 		os.WriteFile(filepath.Join(dir, "witness"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "fail")); err == nil {

@@ -98,6 +98,17 @@ func (s Service) Probing(free func() (bool, error)) Service {
 	return s
 }
 
+// Unheld asks what the service was given to ask of the directory that is
+// held open (Of, Probing): whether nothing holds its lock. probes is false
+// for a service that was given nothing to ask.
+func (s Service) Unheld() (free, probes bool, err error) {
+	if s.free == nil {
+		return false, false, nil
+	}
+	free, err = s.free()
+	return free, true, err
+}
+
 // Held is the open directory the service is asked about, when Of or On gave
 // it one.
 func (s Service) Held() os.FileInfo { return s.held }
