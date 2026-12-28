@@ -251,7 +251,7 @@ func (s *Store) MarkRevoked(now time.Time, connector string) error {
 // place in any organization at now, and that its daemon is waiting for one. It
 // keeps the revision, the name and the sign-ins that have lapsed, and drops
 // what the device does not have: its addresses, organizations, services and
-// peers. The daemon's next snapshot, once it has a place, replaces it.
+// peers. ClearNoPlace removes it once the device has a place.
 //
 // Without an identity it writes nothing, as MarkRevoked does not.
 func (s *Store) MarkNoPlace(now time.Time, connector string) error {
@@ -271,6 +271,20 @@ func (s *Store) MarkNoPlace(now time.Time, connector string) error {
 // node writes no snapshots.
 func (s *Store) ClearRevoked() error {
 	if last, err := s.LoadStatus(); err != nil || last.State != StateRevoked {
+		return nil
+	}
+	if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", statusFile, err)
+	}
+	return nil
+}
+
+// ClearNoPlace removes the mark of a device that has been given a place. The
+// daemon's next snapshot would replace it, but that is written once a config
+// has been applied, and an embedded node writes none: until then the mark would
+// say of a device that holds an address that it has none.
+func (s *Store) ClearNoPlace() error {
+	if last, err := s.LoadStatus(); err != nil || last.State != StateNoPlace {
 		return nil
 	}
 	if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {

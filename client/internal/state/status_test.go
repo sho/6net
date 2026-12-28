@@ -242,6 +242,49 @@ func TestMarkNoPlace(t *testing.T) {
 	}
 }
 
+func TestClearNoPlace(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	if err := store.SaveNode(Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Nothing written: nothing to take back.
+	if err := store.ClearNoPlace(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.MarkNoPlace(now, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearNoPlace(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadStatus(); !errors.Is(err, ErrNoStatus) {
+		t.Fatalf("LoadStatus after ClearNoPlace = %v, want no status", err)
+	}
+
+	// A live snapshot and a revocation are not the wait: both stay.
+	if err := store.SaveStatus(Status{Revision: 4, WrittenAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearNoPlace(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.LoadStatus(); err != nil || got.Revision != 4 {
+		t.Fatalf("ClearNoPlace removed a live snapshot: %+v, %v", got, err)
+	}
+	if err := store.MarkRevoked(now, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearNoPlace(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.LoadStatus(); err != nil || got.State != StateRevoked {
+		t.Fatalf("ClearNoPlace removed a revocation: %+v, %v", got, err)
+	}
+}
+
 func TestMarkRevokedAndClearRevoked(t *testing.T) {
 	store := &Store{Dir: t.TempDir()}
 	if err := store.SaveNode(Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {

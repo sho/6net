@@ -304,7 +304,10 @@ func TestRunWaitsForAPlaceWhenTheHeadGivesItNoAddress(t *testing.T) {
 			}
 
 			var said []string
+			var got state.Status
+			var read error
 			s := &spy{looks: 3}
+			s.waited = func() { got, read = store.LoadStatus() }
 			deps := s.deps()
 			deps.NoPlaceLook = time.Millisecond
 			deps.Log = func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
@@ -333,9 +336,13 @@ func TestRunWaitsForAPlaceWhenTheHeadGivesItNoAddress(t *testing.T) {
 				t.Fatalf("said %q, want it to say it has a place again", log)
 			}
 
-			got, err := store.LoadStatus()
-			if err != nil || got.State != state.StateNoPlace || time.Since(got.WrittenAt) > time.Minute {
-				t.Fatalf("status.json = %+v, %v; want the wait written down", got, err)
+			if read != nil || got.State != state.StateNoPlace || time.Since(got.WrittenAt) > time.Minute {
+				t.Fatalf("status.json while it waited = %+v, %v; want the wait written down", got, read)
+			}
+			// With a place again the mark is gone at once: the next snapshot
+			// waits for a config, and until then the mark would be wrong.
+			if after, err := store.LoadStatus(); !errors.Is(err, state.ErrNoStatus) {
+				t.Fatalf("status.json once it has a place = %+v, %v; want the mark taken back", after, err)
 			}
 			if len(got.Organizations) != 0 || len(got.Addresses) != 0 {
 				t.Fatalf("status.json = %+v, want no organization and no address", got)
@@ -625,6 +632,9 @@ type spy struct {
 	// fails with join where noAddress gives up.
 	looks int
 	asked int
+	// waited, where it is set, is called once the join has looked that many
+	// times, before the head gives the node an address.
+	waited func()
 }
 
 func (s *spy) deps() Deps {
@@ -636,6 +646,9 @@ func (s *spy) deps() Deps {
 				if !noAddress(ctx) {
 					return Session{}, s.join
 				}
+			}
+			if s.waited != nil {
+				s.waited()
 			}
 			return Session{}, s.join
 		},

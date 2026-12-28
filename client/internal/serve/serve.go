@@ -187,6 +187,11 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	}
 	defer session.close()
 	if waiting.said {
+		// The mark goes before anything else is done with the place: the next
+		// snapshot is not written until a config has been applied.
+		if err := store.ClearNoPlace(); err != nil {
+			logf("could not take back that this device has no place: %v", err)
+		}
 		logf("this device has a place again")
 	}
 	logf("joined as %s with %d address(es)", env.Hostname, len(session.Addresses))
