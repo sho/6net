@@ -454,7 +454,10 @@ defmodule Sixnet.Overlay.RenderWorker do
   render a fact owes the nodes it is about is 0. One that may wait asks for
   `behind/0`: the other ends of a port a service shuts
   (`Sixnet.Overlay.Services`), of which there is a whole network for each
-  event, so that a burst of them delays no other render.
+  event, so that a burst of them delays no other render; and the nodes the
+  reconciler's pass names only within its slack
+  (`Sixnet.Overlay.ReconcileWorker`), which after such an event are the same
+  whole network, once a minute for as long as the slack is.
 
   Inside a transaction a node joined to a waiting job is left with the
   smaller number of the two, the job's and the one asked for here: a render

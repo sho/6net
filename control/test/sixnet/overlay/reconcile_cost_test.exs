@@ -19,6 +19,15 @@ defmodule Sixnet.Overlay.ReconcileCostTest do
   the door's port. Every node has a mark later than every event, which is the
   expensive state: no arm of the comparison finds a signal, so every arm is
   read to its end for every node.
+
+  Then a size no installation has, for the one cost that is not a node's own:
+  two thousand organizations more, each with a runner's door its policy names
+  and each exporting to two hundred of the others over an active link, their
+  doors on the machines already there. That is four hundred thousand far
+  ends. The comparison reads them once for the statement, and the quiet call
+  takes about three quarters of a second. Read once for each node, as they
+  were when the per-node question was asked of the set itself, the same call
+  took twelve seconds, and the bound is five.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -37,6 +46,11 @@ defmodule Sixnet.Overlay.ReconcileCostTest do
   @doors 30
   @door 7470
 
+  # The organizations added for the last size, and how many of the others
+  # each exports to.
+  @many 2_000
+  @links 200
+
   # A pass is two statements, each given the connection's fifteen seconds. At
   # this size the two together take some tens of milliseconds on a quiet
   # machine, and took over twenty seconds asked of each node. The bound is far
@@ -46,11 +60,9 @@ defmodule Sixnet.Overlay.ReconcileCostTest do
   # Every table the comparison reads, by name, and no table else: a bare
   # `ANALYZE` inside a test's transaction holds a lock on the shared catalogs
   # until the test ends. Every one and not only those filled here by hand,
-  # because the build fills more (each machine's place makes paths), and a
-  # table the planner knows nothing of is one it may read whole for every
-  # node: without `reach_grants` and `reach_grant_events` in this list the
-  # call took four seconds in about half the runs, in an arm that was there
-  # before this test.
+  # because the build fills more (each machine's place makes paths), and the
+  # plan is then chosen from what the tables hold, as it is where autovacuum
+  # has analysed them.
   @read ~w(nodes overlay_render_marks node_events node_grants node_grant_events node_services
            node_service_events reach_grants reach_grant_events org_egress_events
            network_policies network_policy_events overlay_ca_keys networks org_links)
@@ -58,7 +70,8 @@ defmodule Sixnet.Overlay.ReconcileCostTest do
   @tag timeout: 300_000
   @tag ownership_timeout: 300_000
   test "a pass over two organizations with a few hundred services and sixty doors stays " <>
-         "far inside its timeout, quiet and with a door newly declared" do
+         "far inside its timeout, quiet and with a door newly declared, and so does one " <>
+         "over four hundred thousand far ends" do
     platform!()
     here = organization!()
     there = organization!()
@@ -86,6 +99,34 @@ defmodule Sixnet.Overlay.ReconcileCostTest do
 
     owed = within_bound(fn -> Renders.stale_node_ids(slack_seconds: 0, limit: 1_000) end)
     assert Enum.sort(owed) == Enum.sort([gateway | here.machines])
+
+    # The two thousand organizations, their doors on the machines of the two, one
+    # machine each in turn. Quiet again: both statements read every far end.
+    machines = here.machines ++ there.machines
+    many = many!(here.network, machines)
+
+    assert Repo.aggregate(where(NodeService, kind: :vmrunner, port: @door), :count) ==
+             2 * @doors + 1 + @many
+
+    marks!("(clock_timestamp() AT TIME ZONE 'UTC') + interval '1 hour'")
+    for table <- @read, do: Repo.query!("ANALYZE #{table}")
+
+    assert within_bound(fn -> Renders.stale_node_ids() end) == []
+
+    # The door of one of them is declared again, later than every mark: owed
+    # a render are the machine it is on and the machines the two hundred
+    # organizations it exports to have their doors on, and no other node.
+    marks!("clock_timestamp() AT TIME ZONE 'UTC'")
+    declared_again!(Enum.at(many, 500))
+
+    far =
+      for place <- 500..(500 + @links),
+          uniq: true,
+          do: Enum.at(machines, rem(place, 2 * @machines))
+
+    assert length(far) == @links + 1
+    owed = within_bound(fn -> Renders.stale_node_ids(slack_seconds: 0, limit: 1_000) end)
+    assert Enum.sort(owed) == Enum.sort(far)
   end
 
   defp within_bound(pass) do
@@ -159,6 +200,93 @@ defmodule Sixnet.Overlay.ReconcileCostTest do
       )
 
     :ok
+  end
+
+  # Two thousand organizations of the tenant `network` is of, made as their rows
+  # and not through the API, which would take minutes: each with the policy
+  # `network` has, one of `machines` placed in it, in turn, a runner's door on
+  # that machine with the event that declared it, and an active link to each
+  # of the next two hundred. Answers the organizations and their doors, in
+  # order.
+  defp many!(network, machines) do
+    organizations = for _organization <- 1..@many, do: UUIDv7.generate()
+    doors = for _organization <- 1..@many, do: UUIDv7.generate()
+    hosts = for place <- 0..(@many - 1), do: Enum.at(machines, rem(place, length(machines)))
+    ids = &Enum.map(&1, fn id -> Ecto.UUID.dump!(id) end)
+    rows = [ids.(organizations), ids.(doors), ids.(hosts), Ecto.UUID.dump!(network)]
+
+    many = """
+    many AS (
+      SELECT t.organization, t.door, t.host, t.place,
+             (clock_timestamp() AT TIME ZONE 'UTC') AS at
+        FROM unnest($1::uuid[], $2::uuid[], $3::uuid[])
+             WITH ORDINALITY AS t(organization, door, host, place)
+    )
+    """
+
+    for statement <- [
+          """
+          INSERT INTO networks (id, name, slug, tenant_id, inserted_at, updated_at)
+          SELECT m.organization, 'many ' || m.place, 'many-' || m.place, o.tenant_id, m.at, m.at
+            FROM many m, networks o
+           WHERE o.id = $4
+          """,
+          """
+          INSERT INTO network_policies
+                 (organization_id, raw_policy, parsed_policy, etag, revision, inserted_at, updated_at)
+          SELECT m.organization, p.raw_policy, p.parsed_policy, p.etag, 1, m.at, m.at
+            FROM many m, network_policies p
+           WHERE p.organization_id = $4
+          """,
+          """
+          INSERT INTO node_grants
+                 (node_id, organization_id, host_index, dns_label, status, inserted_at, updated_at)
+          SELECT m.host, m.organization, 2, 'runner', 'active', m.at, m.at
+            FROM many m
+           WHERE $4::uuid IS NOT NULL
+          """,
+          """
+          INSERT INTO node_services
+                 (id, node_id, organization_id, kind, port, status, inserted_at, updated_at)
+          SELECT m.door, m.host, m.organization, 'vmrunner', #{@door}, 'declared', m.at, m.at
+            FROM many m
+           WHERE $4::uuid IS NOT NULL
+          """,
+          """
+          INSERT INTO node_service_events
+                 (node_service_id, organization_id, seq, org_seq, kind, occurred_at, inserted_at)
+          SELECT m.door, m.organization, 1, 1, 'declared', m.at, m.at
+            FROM many m
+           WHERE $4::uuid IS NOT NULL
+          """,
+          """
+          INSERT INTO org_links
+                 (provider_org_id, consumer_org_id, status, accepted_at, inserted_at, updated_at)
+          SELECT m.organization, c.organization, 'active', m.at, m.at, m.at
+            FROM many m
+            JOIN many c ON c.place IN (
+                   SELECT 1 + (m.place - 1 + step) % #{@many} FROM generate_series(1, #{@links}) step
+                 )
+           WHERE $4::uuid IS NOT NULL
+          """
+        ] do
+      Repo.query!("WITH " <> many <> statement, rows, timeout: 120_000)
+    end
+
+    Enum.zip(organizations, doors)
+  end
+
+  # A second `declared` on a door made by `many!/2`, as its row.
+  defp declared_again!({organization, door}) do
+    Repo.query!(
+      """
+      INSERT INTO node_service_events
+             (node_service_id, organization_id, seq, org_seq, kind, occurred_at, inserted_at)
+      VALUES ($1, $2, 2, 2, 'declared',
+              clock_timestamp() AT TIME ZONE 'UTC', clock_timestamp() AT TIME ZONE 'UTC')
+      """,
+      [Ecto.UUID.dump!(door), Ecto.UUID.dump!(organization)]
+    )
   end
 
   # Gives every node a mark at `at`, an SQL expression, in place of rendering

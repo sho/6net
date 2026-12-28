@@ -311,56 +311,70 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   @doc """
-  Whether any rule of the policy names the port: an `acls` rule, a `grants`
-  rule or an `exports` rule one of whose port ranges holds it.
+  Whether the policy names the port: whether any `port_ranges` in the
+  document, wherever it is, has a range that holds it.
 
   A port no rule names is in no edge `compile/2` gives and under no ceiling
   `compile_exports/3` gives, whoever the rule's ends are. So a service that
   shuts such a port moves no node's World, and nothing but its host is owed a
   render for it. A port a rule does name may be in the World of any node the
-  rule joins, and which those are is what a compile answers.
+  rule joins, and which those are is what a compile answers. The parser
+  writes `port_ranges` in three places, a destination of an `acls` rule and
+  an `ip` entry of a `grants` or an `exports` rule, and those are the three
+  the compiler reads.
 
-  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, of every
-  `port_ranges` in it wherever it is; the three places here are where the
-  compiler reads one.
+  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, as a
+  path (`Sixnet.Overlay.Renders.port_path/0`), and the two are one question:
+  what queues a network's renders when a service is declared, and what the
+  reconciler says was owed, must name the same ports. So this answers what
+  the path answers of every document, one the parser would never write among
+  them, and a test asks both of documents made at random. What the path does,
+  said here:
 
-  It is asked inside the transaction that declares a service, so it answers
-  for any policy and raises for none. A range that is not two ports, or a
-  `port_ranges` that is no list, is nothing the parser writes; it is read as
-  naming every port, which costs renders that change nothing, where passing
-  it over could leave a World open.
+    * every value under a key `port_ranges` is read, at any depth, in a map
+      or in a list of maps;
+    * such a value that is a list is read one member at a time, and any
+      other value as it is;
+    * a member that is a list holds the port when its first is a number no
+      greater than the port and its second a number no less; a first or a
+      second that is itself a list stands for any of its own members;
+    * a member that is no list has a first, itself, and no second, so it
+      holds no port. Nor does a list of one.
+
+  It is asked inside the transaction that declares a service, so it is total:
+  it answers for any term at all and raises for none.
   """
-  @spec names_port?(map() | nil, non_neg_integer()) :: boolean()
-  def names_port?(nil, _port), do: false
+  @spec names_port?(term(), term()) :: boolean()
+  def names_port?(policy, port) when is_integer(port),
+    do: policy |> port_ranges() |> Enum.any?(&holds?(&1, port))
 
-  def names_port?(%{} = policy, port) do
-    acls = for %{"dst" => dsts} <- rules(policy, "acls"), %{"port_ranges" => r} <- dsts, do: r
+  def names_port?(_policy, _port), do: false
 
-    ips =
-      for key <- ["grants", "exports"],
-          %{"ip" => ips} <- rules(policy, key),
-          %{"port_ranges" => r} <- ips,
-          do: r
-
-    Enum.any?(acls ++ ips, &holds?(&1, port))
-  end
-
-  # Whether one `port_ranges` holds the port.
-  defp holds?(ranges, port) when is_list(ranges) do
-    Enum.any?(ranges, fn
-      [first, last] when is_integer(first) and is_integer(last) -> first <= port and port <= last
-      _not_a_range -> true
+  # Every value under a key `port_ranges`, at any depth.
+  defp port_ranges(map) when is_map(map) and not is_struct(map) do
+    Enum.flat_map(map, fn
+      {"port_ranges", value} -> [value | port_ranges(value)]
+      {_key, value} -> port_ranges(value)
     end)
   end
 
-  defp holds?(_not_a_list, _port), do: true
+  defp port_ranges(list) when is_list(list), do: Enum.flat_map(list, &port_ranges/1)
+  defp port_ranges(_scalar), do: []
 
-  defp rules(policy, key) do
-    case Map.get(policy, key) do
-      rules when is_list(rules) -> rules
-      _none -> []
-    end
-  end
+  # Whether one `port_ranges` holds the port.
+  defp holds?(ranges, port) when is_list(ranges), do: Enum.any?(ranges, &range_holds?(&1, port))
+  defp holds?(_no_list, _port), do: false
+
+  defp range_holds?([first, last | _rest], port),
+    do: any_of?(first, &(&1 <= port)) and any_of?(last, &(&1 >= port))
+
+  defp range_holds?(_no_second, _port), do: false
+
+  # A number, or any number among the members of a list.
+  defp any_of?(list, holds) when is_list(list),
+    do: Enum.any?(list, &(is_number(&1) and holds.(&1)))
+
+  defp any_of?(value, holds), do: is_number(value) and holds.(value)
 
   # Whether a rule is kept off this service's port.
   #

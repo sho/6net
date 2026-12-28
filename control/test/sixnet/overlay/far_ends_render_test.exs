@@ -512,13 +512,14 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     end
   end
 
-  describe "whether a rule names a port, of a policy the parser did not write" do
+  describe "whether a policy names a port, of a document the parser did not write" do
     @describetag linked: true
 
     # The question is asked inside the transaction that declares a service, so
-    # it has an answer for any document: a range it cannot read names every
-    # port, which queues renders that change nothing and fails no declaration.
-    test "a range that is not two ports, or ranges that are no list, name every port" do
+    # it has an answer for any term and raises for none; and the reconciler
+    # asks it of the stored document as a path, so the answer is the path's,
+    # whatever the document is.
+    test "each of these is answered as the reconciler's path answers it" do
       acls = fn ranges ->
         %{"acls" => [%{"dst" => [%{"target" => "*", "port_ranges" => ranges}]}]}
       end
@@ -528,53 +529,173 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       end
 
       for policy <- [acls, grants],
-          ranges <- [
-            [[22]],
-            [[22, 22, 22]],
-            [[]],
-            [22],
-            [["22", "22"]],
-            [[22, nil]],
-            [%{"first" => 22, "last" => 22}],
-            [nil],
-            "22",
-            22,
-            nil,
-            %{}
+          {ranges, named?} <- [
+            # No second port, or one that is no number: the range holds none.
+            {[[22]], false},
+            {[[7470]], false},
+            {[[]], false},
+            {[22], false},
+            {[0, 65_535], false},
+            {[["0", "65535"]], false},
+            {[[0, nil]], false},
+            {[[nil, 65_535]], false},
+            {[[true, 65_535]], false},
+            {[%{"first" => 0, "last" => 65_535}], false},
+            {[nil], false},
+            {"0-65535", false},
+            {7470, false},
+            {nil, false},
+            {%{}, false},
+            # A third member is not read, and a number need not be whole.
+            {[[0, 65_535, 22]], true},
+            {[[22, 22, 65_535]], false},
+            {[[7469.5, 7470.5]], true},
+            {[[7470.5, 7480]], false},
+            # A first or a second that is a list stands for any of its members.
+            {[[[9000, 22], [1, 9000]]], true},
+            {[[[9000, 9001], [1, 9000]]], false},
+            {[[[[0]], 65_535]], false},
+            # One that holds the port, beside one that cannot be read.
+            {[[22], [7470, 7470]], true},
+            {[[22, 22], [7470]], false},
+            # `port_ranges` inside `port_ranges` is read as any other.
+            {%{"port_ranges" => [[0, 65_535]]}, true},
+            {[%{"port_ranges" => [[0, 65_535]]}], true}
           ] do
-        assert Compiler.names_port?(policy.(ranges), 7470), inspect(ranges)
+        document = policy.(ranges)
+        assert Compiler.names_port?(document, 7470) == named?, inspect(ranges)
+        assert path_names_port?(document, 7470) == named?, inspect(ranges)
       end
-
-      # One that can be read is, beside one that cannot.
-      assert Compiler.names_port?(acls.([[22, 22], [7470]]), 7470)
-      refute Compiler.names_port?(acls.([[22, 22]]), 7470)
     end
 
-    test "a declaration under such a policy is made, and queues every node", ctx do
-      ctx = Map.merge(ctx, network!())
-      open_every_port(ctx)
-      run_queue()
+    test "a document of any shape is answered, wherever its `port_ranges` are" do
+      open = %{"port_ranges" => [[0, 65_535]]}
 
-      {1, _} =
-        Repo.update_all(
-          from(p in "network_policies",
-            where: p.organization_id == type(^ctx.network, Ecto.UUID)
-          ),
-          set: [
-            parsed_policy: %{
-              "acls" => [
-                %{
-                  "action" => "accept",
-                  "src" => ["*"],
-                  "dst" => [%{"target" => "*", "port_ranges" => [[22]]}]
-                }
-              ]
-            }
-          ]
-        )
+      for {document, named?} <- [
+            # Where the compiler would read no rule: a `dst` or an `ip` that is
+            # no list, sections that are no lists, a document that is no map.
+            {%{"acls" => [%{"dst" => "*:22"}]}, false},
+            {%{"acls" => [%{"dst" => open}]}, true},
+            {%{"grants" => [%{"ip" => "tcp:22"}]}, false},
+            {%{"grants" => [%{"ip" => open}]}, true},
+            {%{"exports" => %{"ip" => [open]}}, true},
+            {%{"acls" => "none", "grants" => 7, "exports" => nil}, false},
+            {%{"hosts" => %{"printer" => open}}, true},
+            {%{"tests" => [[[open]]]}, true},
+            {[open], true},
+            {[[%{"a" => [open]}]], true},
+            {open, true},
+            {[[0, 65_535]], false},
+            {"port_ranges", false},
+            {7470, false},
+            {7470.0, false},
+            {true, false},
+            {nil, false},
+            {[], false},
+            {%{}, false}
+          ] do
+        assert Compiler.names_port?(document, 7470) == named?, inspect(document)
+        assert path_names_port?(document, 7470) == named?, inspect(document)
+      end
 
-      assert declared_by_heartbeat(ctx) == :declared
-      assert queued() == network(ctx)
+      # What is no JSON at all, and a port that is no whole number: no.
+      for term <- [:atom, {0, 65_535}, self(), %{port_ranges: [[0, 65_535]]}, ~D[2026-01-01]],
+          do: refute(Compiler.names_port?(term, 7470), inspect(term))
+
+      for port <- [nil, "7470", 7470.0, :port, [7470]],
+          do: refute(Compiler.names_port?(open, port), inspect(port))
+    end
+
+    # Twenty thousand documents made from a fixed seed: maps, lists and
+    # scalars nested to five deep, `port_ranges` among the keys, and numbers
+    # either side of the port. The two answers are held together on every
+    # one, and the seed gives both answers often.
+    @tag timeout: 300_000
+    test "the compiler's answer and the reconciler's path are one, over documents made at random" do
+      :rand.seed(:exsss, {7470, 151, 20_261_229})
+
+      cases =
+        for _document <- 1..20_000 do
+          port = Enum.random([0, 22, 7469, 7470, 7471, 65_535])
+          {random_document(port, 5), port}
+        end
+
+      answers =
+        cases
+        |> Enum.chunk_every(1_000)
+        |> Enum.flat_map(fn chunk ->
+          {documents, ports} = Enum.unzip(chunk)
+
+          %Postgrex.Result{rows: rows} =
+            Repo.query!(
+              """
+              SELECT jsonb_path_exists(c.document, '#{Renders.port_path()}',
+                                       jsonb_build_object('port', c.port))
+                FROM (SELECT d::jsonb AS document, p AS port, place
+                        FROM unnest($1::text[], $2::int[]) WITH ORDINALITY AS u(d, p, place)) c
+               ORDER BY c.place
+              """,
+              [Enum.map(documents, &Jason.encode!/1), ports]
+            )
+
+          Enum.map(rows, fn [named?] -> named? end)
+        end)
+
+      differing =
+        for {{document, port}, by_path} <- Enum.zip(cases, answers),
+            by_path != Compiler.names_port?(document, port),
+            do: {document, port, by_path}
+
+      assert differing == []
+
+      # Both answers, often: 4,489 of these name their port.
+      named = Enum.count(answers, & &1)
+      assert named > 3_000, "only #{named} of 20,000 documents name their port"
+      assert named < 17_000, "#{named} of 20,000 documents name their port"
+    end
+
+    test "a declaration under such a policy is made, and queues the nodes the reconciler " <>
+           "then names" do
+      platform!()
+
+      for {document, every?} <- [
+            {%{"acls" => [%{"action" => "accept", "src" => ["*"], "dst" => "*:7470"}]}, false},
+            {%{"acls" => [%{"dst" => [%{"target" => "*", "port_ranges" => [[7470]]}]}]}, false},
+            {%{"acls" => "none", "grants" => [%{"ip" => %{"port_ranges" => [[0, 65_535]]}}]},
+             true},
+            {%{"hosts" => %{"port_ranges" => [[7470, 7470, 22]]}}, true}
+          ] do
+        ctx = placed!()
+        open_every_port(ctx)
+        run_queue()
+
+        {1, _} =
+          Repo.update_all(
+            from(p in "network_policies",
+              where: p.organization_id == type(^ctx.network, Ecto.UUID)
+            ),
+            set: [parsed_policy: document]
+          )
+
+        owed = if every?, do: network(ctx), else: [ctx.node]
+
+        assert declared_by_heartbeat(ctx) == :declared
+        assert queued() == owed, inspect(document)
+
+        Repo.delete_all(Oban.Job)
+        assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == owed, inspect(document)
+
+        # No World can be rendered under such a document, and the gateway's
+        # is rendered for every network it is in. So the policy is put back
+        # as the parser writes it, and each node given its mark by hand,
+        # before the next document is tried.
+        open_every_port(ctx)
+        Repo.delete_all(Oban.Job)
+
+        Repo.query!("""
+        UPDATE overlay_render_marks SET rendered_at = clock_timestamp() AT TIME ZONE 'UTC'
+        """)
+      end
     end
   end
 
@@ -693,6 +814,103 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert Map.take(priorities(), network(ctx)) == before
     end
 
+    # Once the burst has run, the door's event is still inside the slack, so
+    # each pass names the whole network again for five minutes. Those are
+    # second looks, and they wait behind every render a fact queues.
+    test "once a burst has run, a pass queues what only the slack names behind, and a node " <>
+           "that is owed a render where every render goes",
+         %{there: there} = ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      run_queue()
+      assert priorities() == %{}
+
+      # Nothing is owed on the raw comparison; the slack names every node.
+      everything = Enum.uniq(network(ctx) ++ network(there))
+      assert %{owed: [], suspected: suspected} = Renders.stale_nodes()
+      assert Enum.sort(suspected) == Enum.sort(everything)
+
+      assert :ok = perform_job(ReconcileWorker, %{})
+      assert priorities() == Map.new(everything, &{&1, 1})
+
+      # The queue takes another organization's render, queued after the pass,
+      # before any of them. It is a job of its own: a transaction joins no
+      # job another left waiting.
+      path = "#{there.base}/nodes/#{there.other}/services/9100"
+      call!(there.credential, :put, path, 200, %{kind: "api"})
+
+      waiting =
+        for job <- all_enqueued(worker: RenderWorker), do: {job.args["node_id"], job.priority}
+
+      assert Enum.sort(waiting) == Enum.sort([{there.other, 0} | Enum.map(everything, &{&1, 1})])
+      # Its render cancels the other job that waits for the same node.
+      assert hd(taken_in_order(1)) == there.other
+
+      # A node whose render was lost has no mark, and is owed one whatever
+      # the slack says: the next pass queues it first of all, and the rest
+      # behind as before.
+      Repo.delete_all(Oban.Job)
+
+      Repo.delete_all(
+        from(m in "overlay_render_marks", where: m.node_id == type(^ctx.other, Ecto.UUID))
+      )
+
+      assert %{owed: [lost], suspected: rest} = Renders.stale_nodes()
+      assert lost == ctx.other
+      assert Enum.sort(rest) == Enum.sort(everything -- [ctx.other])
+
+      assert :ok = perform_job(ReconcileWorker, %{})
+      assert priorities() == Map.put(Map.new(everything, &{&1, 1}), ctx.other, 0)
+    end
+
+    test "a pass queues behind what only the slack names, and a mismatched computer's " <>
+           "node never" do
+      assert ReconcileWorker.in_two(~w(a b c d e), ~w(b c e), ~w(c d)) == {~w(a c d), ~w(b e)}
+      assert ReconcileWorker.in_two(~w(e b), ~w(b c e), []) == {[], ~w(e b)}
+      assert ReconcileWorker.in_two(~w(a), [], ~w(a)) == {~w(a), []}
+      assert ReconcileWorker.in_two([], ~w(b), ~w(c)) == {[], []}
+    end
+
+    test "the two lists of a pass share no node, and together are what it names", ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      Repo.delete_all(Oban.Job)
+
+      # The door's event is later than every mark: its network is owed.
+      assert %{owed: owed, suspected: suspected} = Renders.stale_nodes()
+      assert Enum.sort(owed) == network(ctx)
+      assert owed -- suspected == owed
+      assert Renders.stale_node_ids() == owed ++ suspected
+
+      # With no slack there is nothing to suspect, and a batch the owed fill
+      # has no room for any. One with room for one more takes one.
+      assert %{owed: ^owed, suspected: []} = Renders.stale_nodes(slack_seconds: 0)
+      assert %{owed: [first], suspected: []} = Renders.stale_nodes(limit: 1)
+      assert first == hd(owed)
+
+      assert [_one | _more] = suspected
+      room = length(owed) + 1
+      assert %{owed: ^owed, suspected: [one]} = Renders.stale_nodes(limit: room)
+      assert one == hd(suspected)
+
+      # The room is what the owed leave of the batch, wherever in the order
+      # they stand. With every mark put after every event nothing is owed;
+      # the node enrolled last then loses its mark, and a batch of two holds
+      # it and the first of the others, not the first two.
+      Repo.query!("""
+      UPDATE overlay_render_marks SET rendered_at = clock_timestamp() AT TIME ZONE 'UTC'
+      """)
+
+      assert %{owed: [], suspected: [earliest, _second, _third | _rest] = named} =
+               Renders.stale_nodes()
+
+      last = List.last(named)
+
+      Repo.delete_all(
+        from(m in "overlay_render_marks", where: m.node_id == type(^last, Ecto.UUID))
+      )
+
+      assert %{owed: [^last], suspected: [^earliest]} = Renders.stale_nodes(limit: 2)
+    end
+
     test "inside a transaction a node joined to a waiting job is left with the smaller " <>
            "number of the two",
          ctx do
@@ -718,6 +936,36 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
         end)
 
       assert priorities() == %{ctx.other => 0, ctx.node => 0}
+    end
+
+    test "inside a transaction every job a call joins is brought forward, not only the first",
+         %{there: there} = ctx do
+      nodes = [ctx.other, ctx.node, there.other]
+
+      {:ok, :ok} =
+        Repo.transaction(fn ->
+          assert {:ok, [%Oban.Job{priority: 3}, %Oban.Job{priority: 3}, %Oban.Job{priority: 3}]} =
+                   RenderWorker.enqueue(nodes, Oban, priority: 3)
+
+          # One call joins all three, and each is read back from the queue.
+          assert {:ok, joined} = RenderWorker.enqueue(nodes, Oban, priority: 1)
+
+          assert for(job <- joined, do: {job.priority, job.conflict?}) ==
+                   List.duplicate({1, true}, 3)
+
+          assert priorities() == Map.new(nodes, &{&1, 1})
+
+          # Two of the three stand at a larger number than is asked for, and
+          # the third at a smaller, which it keeps.
+          assert {:ok, [%Oban.Job{priority: 0}]} = RenderWorker.enqueue([ctx.node])
+          assert {:ok, _joined} = RenderWorker.enqueue(Enum.reverse(nodes), Oban, priority: 2)
+          assert priorities() == %{ctx.other => 1, ctx.node => 0, there.other => 1}
+
+          assert {:ok, _joined} = RenderWorker.enqueue(nodes)
+          :ok
+        end)
+
+      assert priorities() == Map.new(nodes, &{&1, 0})
     end
 
     test "a node waiting for a render of its own is not put back by being a far end", ctx do
@@ -910,6 +1158,110 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     :ok
   end
 
+  # ── Documents ─────────────────────────────────────────────────────────────
+
+  # What the reconciler's path answers of a document, asked of the database.
+  defp path_names_port?(document, port) do
+    %Postgrex.Result{rows: [[named?]]} =
+      Repo.query!(
+        "SELECT jsonb_path_exists($1::text::jsonb, '#{Renders.port_path()}', " <>
+          "jsonb_build_object('port', $2::int))",
+        [Jason.encode!(document), port]
+      )
+
+    named?
+  end
+
+  # A document made at random, to `depth`: most often a map, and otherwise a
+  # list or a scalar. A map often has `port_ranges` among its keys, and what
+  # is under that key is most often what the parser writes there or one step
+  # from it, so that the port is named about as often as not.
+  defp random_document(port, depth) do
+    case :rand.uniform(if depth == 0, do: 2, else: 10) do
+      roll when roll <= 2 ->
+        random_scalar(port)
+
+      roll when roll <= 4 ->
+        for _member <- 1..(:rand.uniform(4) - 1)//1, do: random_document(port, depth - 1)
+
+      _map ->
+        Map.new(1..(:rand.uniform(4) - 1)//1, fn _key ->
+          case Enum.random(["port_ranges", "port_ranges", "acls", "dst", "ip", "grants", "a"]) do
+            "port_ranges" -> {"port_ranges", random_ranges(port, depth - 1)}
+            key -> {key, random_document(port, depth - 1)}
+          end
+        end)
+    end
+  end
+
+  defp random_ranges(port, depth) do
+    case :rand.uniform(10) do
+      roll when roll <= 7 ->
+        for _range <- 1..(:rand.uniform(4) - 1)//1, do: random_range(port, depth)
+
+      8 ->
+        random_range(port, depth)
+
+      _anything ->
+        random_document(port, depth)
+    end
+  end
+
+  defp random_range(port, depth) do
+    case :rand.uniform(20) do
+      roll when roll <= 11 -> [first_port(port), last_port(port)]
+      roll when roll <= 13 -> [first_port(port), last_port(port), random_scalar(port)]
+      roll when roll <= 15 -> [several(port, &first_port/1), several(port, &last_port/1)]
+      16 -> [first_port(port)]
+      17 -> []
+      18 -> random_scalar(port)
+      _anything -> random_document(port, depth)
+    end
+  end
+
+  # The first port of a range and the last: most often a number on the side
+  # of the port that holds it, and otherwise anything.
+  defp first_port(port) do
+    case :rand.uniform(10) do
+      roll when roll <= 6 -> Enum.random([0, port, port - 1, port - 0.5])
+      _anything -> random_scalar(port)
+    end
+  end
+
+  defp last_port(port) do
+    case :rand.uniform(10) do
+      roll when roll <= 6 -> Enum.random([65_535, port, port + 1, port + 0.5])
+      _anything -> random_scalar(port)
+    end
+  end
+
+  # One end, or a list where one end should be: of ends, or of anything.
+  defp several(port, an_end) do
+    case :rand.uniform(3) do
+      1 -> an_end.(port)
+      2 -> for _member <- 1..(:rand.uniform(3) - 1)//1, do: an_end.(port)
+      3 -> for _member <- 1..:rand.uniform(2), do: random_document(port, 1)
+    end
+  end
+
+  defp random_scalar(port) do
+    Enum.random([
+      port,
+      port,
+      port - 1,
+      port + 1,
+      0,
+      65_535,
+      port + 0.5,
+      port - 0.5,
+      Integer.to_string(port),
+      "*",
+      true,
+      false,
+      nil
+    ])
+  end
+
   # ── Asking ────────────────────────────────────────────────────────────────
 
   # The network's nodes: the two machines and its gateway.
@@ -971,10 +1323,12 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
   end
 
   # Has the queue take every job that waits, one at a time, and answers the
-  # nodes in the order their renders ran. One at a time because that is the
-  # order Oban fetches in: of the jobs it takes together, which a queue then
-  # runs side by side, it promises no order.
-  defp taken_in_order do
+  # nodes in the order their renders ran. `cancelled` is how many of the
+  # waiting jobs will not run, where a render cancels a second job waiting
+  # for its node. One at a time because that is the order Oban fetches in:
+  # of the jobs it takes together, which a queue then runs side by side, it
+  # promises no order.
+  defp taken_in_order(cancelled \\ 0) do
     test = self()
     handler = "taken-#{System.unique_integer([:positive])}"
 
@@ -985,7 +1339,7 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       nil
     )
 
-    waiting = length(all_enqueued(worker: RenderWorker))
+    waiting = length(all_enqueued(worker: RenderWorker)) - cancelled
     one_at_a_time = [queue: :overlay, with_limit: 1, with_recursion: true]
 
     assert %{success: ^waiting, failure: 0} =

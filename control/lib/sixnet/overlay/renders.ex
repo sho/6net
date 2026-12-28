@@ -45,8 +45,9 @@ defmodule Sixnet.Overlay.Renders do
       taken out of every rule whose source is not the gateway while the
       service stands (`Sixnet.Overlay.Policy.Compiler.shut_port/1`), so its
       arrival and its end move the rule in every node's copy. A port no rule
-      names is in nobody's copy (`names_port?/2` there; here a path over the
-      stored policy, true of a port any `port_ranges` in it holds). By the
+      names is in nobody's copy: `names_port?/2` there, and here the same
+      question as a path over the stored policy (`port_path/0`), true of a
+      port any `port_ranges` in it holds. By the
       service's kind and the policy as they are now. It reaches the nodes of
       every organization this one exports to over an active link as well,
       whose ceiling is compiled from the same ports.
@@ -114,7 +115,10 @@ defmodule Sixnet.Overlay.Renders do
   re-enqueued on every pass. A pass runs outside any transaction, so
   `Sixnet.Overlay.RenderWorker.enqueue/1` joins a render already waiting for
   the node, and the cost is bounded at one render per node per minute for five
-  minutes after its last event.
+  minutes after its last event. Those renders are queued behind every render
+  a fact queues (`stale_nodes/1`, `suspected`), so that a signal which moved a
+  whole network does not put that network in front of another's render once a
+  minute for five minutes after it.
 
   ## A render that is certainly owed comes before one the slack suspects
 
@@ -128,6 +132,8 @@ defmodule Sixnet.Overlay.Renders do
   comparison, with no slack: no mark, or a signal later than the mark. Those
   are owed whatever the skews are. Then, with whatever room the batch has
   left, for the nodes only the slack suspects. Each list is in `n.id` order.
+  `stale_nodes/1` answers the two apart, because the pass queues them apart:
+  the first where every render goes, the second behind.
 
   ## The shape, and the shape it would take next
 
@@ -164,7 +170,7 @@ defmodule Sixnet.Overlay.Renders do
   @kinds Enum.map_join(Kinds.names(), ", ", &"'#{&1}'")
   @for_others Enum.map_join(Kinds.for_others(), ", ", &"'#{&1}'")
 
-  # The three sets at the head are the last signal of a policy, worked out
+  # The four sets at the head are the last signal of a policy, worked out
   # once for the statement and not once for each node, which is what the
   # other arms do and what this one cannot afford: asked of each node it read
   # every service of the node's organizations and walked the policy for each,
@@ -183,14 +189,20 @@ defmodule Sixnet.Overlay.Renders do
   #     comparison against the mark is made per node below, as for every arm.
   #   * `shut`: of those, the ports a rule of the policy names, to one moment
   #     for each organization. The policy is walked once for each port, after
-  #     the kinds have left few. The path is true of a port that any
-  #     `port_ranges` anywhere in the stored document holds, whichever grant
-  #     it belongs to and whether or not `Compiler.names_port?/2` would read
-  #     that grant. That can only name a port the compiler would not, which
-  #     costs a render that changes nothing and loses none.
+  #     the kinds have left few. The path (`port_path/0`) is true of a port
+  #     that any `port_ranges` anywhere in the stored document holds, and
+  #     `Compiler.names_port?/2` answers the same of every document, one the
+  #     parser would not write among them: a test asks both of documents made
+  #     at random and holds them equal.
   #   * `far_ends`: the organization itself, and every organization it exports
   #     to over an active link. A link to a closed organization is not left
-  #     out, as it is where the event is queued: that too only names more.
+  #     out, as it is where the event is queued: that only names more.
+  #   * `per_node`: the latest of those moments for each node that has an
+  #     active place in one of those organizations. This is the set the
+  #     per-node question reads, joined to the node once. Asked of `far_ends`
+  #     for each node instead, the whole of `far_ends` was read for every
+  #     node, which a set that is only held in memory has no index against:
+  #     the nodes times the organizations with a shut port and their links.
   #
   # `MATERIALIZED`, so that the planner cannot fold a set back into the
   # per-node question.
@@ -214,6 +226,8 @@ defmodule Sixnet.Overlay.Renders do
   # the index: the LOWER bound is `expires_at > m.rendered_at - slack`, a value
   # fixed for each outer row, so `reach_grants_expires_at_index` is driven from
   # there and the volatile upper bound only rejects the tail.
+  @port_path "$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)"
+
   @stale_sql """
   WITH doors AS MATERIALIZED (
     SELECT s.organization_id, s.port, max(e.inserted_at) AS at
@@ -232,7 +246,7 @@ defmodule Sixnet.Overlay.Renders do
       JOIN network_policies np ON np.organization_id = d.organization_id
      WHERE jsonb_path_exists(
              np.parsed_policy,
-             '$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)',
+             '#{@port_path}',
              jsonb_build_object('port', d.port)
            )
      GROUP BY d.organization_id
@@ -245,10 +259,18 @@ defmodule Sixnet.Overlay.Renders do
       FROM shut sh
       JOIN org_links l ON l.provider_org_id = sh.organization_id
      WHERE l.status = 'active'
+  ),
+  per_node AS MATERIALIZED (
+    SELECT g.node_id, max(f.at) AS at
+      FROM far_ends f
+      JOIN node_grants g ON g.organization_id = f.organization_id
+     WHERE g.status = 'active'
+     GROUP BY g.node_id
   )
   SELECT n.id
   FROM nodes n
   LEFT JOIN overlay_render_marks m ON m.node_id = n.id
+  LEFT JOIN per_node pn ON pn.node_id = n.id
   WHERE n.status = 'active'
     AND (
       m.node_id IS NULL
@@ -298,10 +320,7 @@ defmodule Sixnet.Overlay.Renders do
              AND g.node_id = n.id
              AND g.status = 'active'
           UNION ALL
-          SELECT f.at
-            FROM far_ends f
-            JOIN node_grants g ON g.organization_id = f.organization_id
-           WHERE g.node_id = n.id AND g.status = 'active'
+          SELECT pn.at
           UNION ALL
           SELECT k.inserted_at
             FROM overlay_ca_keys k
@@ -357,19 +376,45 @@ defmodule Sixnet.Overlay.Renders do
   """
   @spec stale_node_ids(keyword()) :: [Ecto.UUID.t()]
   def stale_node_ids(opts \\ []) do
+    %{owed: owed, suspected: suspected} = stale_nodes(opts)
+    owed ++ suspected
+  end
+
+  @doc """
+  `stale_node_ids/1` with the two kept apart: `owed`, the nodes owed a render
+  with no slack at all, and `suspected`, the nodes in the room that leaves
+  that are owed one only within the slack. No node is in both.
+
+  The reconciler queues the second behind every render a fact queues
+  (`Sixnet.Overlay.RenderWorker.behind/0`). A node only the slack names has
+  been rendered since its last signal, as far as the two clocks say, and its
+  render is a second look that almost always changes nothing; a whole network
+  is named that way for five minutes after one event moved it.
+  """
+  @spec stale_nodes(keyword()) :: %{owed: [Ecto.UUID.t()], suspected: [Ecto.UUID.t()]}
+  def stale_nodes(opts \\ []) do
     slack = Keyword.get(opts, :slack_seconds, slack_seconds())
     limit = Keyword.get(opts, :limit, batch())
 
     owed = stale(0, limit)
 
     if slack == 0 or length(owed) >= limit do
-      owed
+      %{owed: owed, suspected: []}
     else
       # The suspected list holds the owed ones too, so asking it for `limit`
       # leaves enough to fill the room once they are taken out.
-      owed ++ Enum.take(stale(slack, limit) -- owed, limit - length(owed))
+      %{owed: owed, suspected: Enum.take(stale(slack, limit) -- owed, limit - length(owed))}
     end
   end
+
+  @doc """
+  The path the comparison asks of a stored policy, with the port as `$port`:
+  whether any `port_ranges` in the document, wherever it is, holds the port.
+  `Sixnet.Overlay.Policy.Compiler.names_port?/2` is the same question asked of
+  the document in memory, and a test holds the two to one answer.
+  """
+  @spec port_path() :: String.t()
+  def port_path, do: @port_path
 
   defp stale(slack, limit) do
     %Postgrex.Result{rows: rows} =
