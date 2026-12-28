@@ -194,6 +194,94 @@ A claim made before this release, or by an instance of the release before
 while one still runs, recorded no numbers and took no such lock. It is read
 by the time it was made.
 
+### No policy opens the gateway, at the deploy that first has that rule
+
+From this release no rule of a policy has the organization's gateway as a
+destination, however the rule names it (see [`docs/policy.md`](../docs/policy.md)).
+Releases before it let a rule that named the gateway by its tag, its address,
+a name for it, or a prefix it is inside open a port of the policy's choosing
+at the platform's machine. A stored policy may hold such a rule, and this
+release takes the path away. Three steps, in this order.
+
+**1. The policy gateway report, before this release takes writes.** With this
+release's image and the service's settings, while the release before still
+serves:
+
+    bin/sixnet eval 'Sixnet.Release.policy_gateway_report()'
+
+It reads the stored policies and writes nothing: no row, no job, no render,
+and it starts no listener, so it is safe beside the serving release and safe
+to run again. It compiles each open organization's stored policy twice, as the
+releases before did and as this one does, against the organization as it is
+rendered, and prints for each organization with anything to say:
+
+    network 0195…e1 (acme), tenant 0195…07, policy revision 4
+      loses at the gateway: 2 paths (port 443 there stays open: it is the gateway's own listener)
+        $.acls[0].dst[1] "fd06:6e7:0:2::1", which names nothing else
+          fd06:6e7:0:2::2/128 -> fd06:6e7:0:2::1/128 tcp 9999
+          fd06:6e7:0:2::3/128 -> fd06:6e7:0:2::1/128 tcp 9999
+      names the gateway as a source, which is unchanged: 1 entries
+        $.acls[1].src[0] "gateway"
+    12 policies read: 1 lose a path at the gateway (2 paths), 1 name the gateway as a source
+
+At most five entries and five paths are shown under each heading, with how
+many more there are. An entry is where in the policy the gateway is named,
+then what it names beside the gateway, then the paths it opened at the
+gateway. A path is printed as the policy wrote it: one that reads
+`any protocol 0-65535` is lost but for the listener's own port, which the
+heading names and no policy opens or closes.
+
+What to do with the answer:
+
+- **`0 lose a path at the gateway`**: nothing is taken from anybody. Go on.
+- **An organization loses paths**: its devices reach the platform's gateway
+  today on a port its policy chose, and will not from the first render under
+  this release. Decide with that tenant before the deploy. If something of
+  theirs depends on the port, it needs a listener the platform grants a path
+  to, not a policy rule; hold the deploy until that is settled. If nothing
+  does, go on: the entry stays in their policy, opens nothing, and their next
+  save answers the warning `gateway_destination` where the entry names the
+  gateway alone.
+- **`the gateway's listener here is declared and not approved`** under an
+  organization's heading: no node of that network is rendered until the
+  listener is approved, so its devices do not reach the gateway today by any
+  path, and the paths listed are what its first render would have opened
+  under the release before. Nobody loses them. Tell the tenant only if the
+  entry was meant to do something.
+- **`names the gateway as a source`** is listed for the record and changes
+  nothing: a rule from the gateway to a tenant's own device is the tenant's to
+  write, and is compiled as it was.
+- **A line beginning `UNREAD`**, and `UNREAD` in the last line, is a stored
+  policy this release's compiler could not take, with what it raised. The
+  report says nothing of that organization and everything of the others. Read
+  that organization's policy by hand for a destination that names its gateway
+  before the deploy, and report the line: a policy the compiler cannot take
+  will not render under this release either.
+- **A line beginning `FAULT`**, or `FAULTS` in the last line, is a path this
+  release would open that the one before did not. The rule only takes away, so
+  that is a defect: do not deploy, and report the line. So is a path printed
+  with `by no entry that names the gateway`: every path the rule takes is an
+  entry's.
+
+**2. Deploy.** There is no migration. From its first answer this release's
+`GET /check` and every render follow the rule. The release before runs beside
+it and renders by the old rule while it does.
+
+**3. Render every node, once only this release runs:**
+
+    bin/sixnet eval 'Sixnet.Release.rerender()'
+
+A change of release is no event, so a World the release before stored keeps
+the port at the gateway until its node is next rendered. This queues a render
+of every active node; one whose World would not change gets no new revision.
+Until a node's render is done `GET /check` answers by this release and the
+node's stored World is the earlier one's. Rolling back to the release before
+puts the paths back at each node's next render under it.
+
+The same release changes one answer of the API: `GET …/nodes/:node_id/world`
+is 404 for a node with no place in the network named, where the release
+before answered 200 (see `world` under [the control API](#the-control-api)).
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -1036,7 +1124,7 @@ How a network is doing, under the same path:
 |---|---|
 | `GET /map` | The nodes and the connections policy permits |
 | `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not. In a closed network nothing may: between two of its nodes it is `allowed: false` with `reason` `network_closed`, until the network is reopened |
-| `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes only: 404 once it has let the node go |
+| `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes, and only under a network the node has a place in now: 404 `not_found`, as `GET /nodes/:node_id` is, once the tenant has let the node go or the node's place in this network has ended |
 | `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
@@ -1049,6 +1137,16 @@ are separate counts, so a config's number, from `config.revision` or from
 reached: for a device two tenants have, one that the reader's own count of
 its World has not reached (see [one device, two
 tenants](#one-device-two-tenants)).
+
+`world` is read under a network the node has a place in now. A device whose
+person is in two networks and leaves one (`DELETE /members/:person_id`) stays
+the tenant's, active in the other, with no place in the one that was left.
+From then `world` under the network that was left is 404 `not_found`, with or
+without `?revision=`, as `GET /nodes/:node_id` under it is; under the other
+network it answers as before. The same holds for a node whose only place has
+ended and that is not removed: its stored config may still name the address
+it held, and no network shows it. Releases before this one answered 200 with
+the stored documents in both cases.
 
 ### Live traffic
 

@@ -79,10 +79,25 @@ defmodule Sixnet.Api.Lookup do
          do: {:ok, NodeClaims.seen_by(node, tenant_id)}
   end
 
-  @doc "A node the tenant has now that has, or had, an address in the network."
+  @doc """
+  A node the tenant has now that holds an address in the network now: one
+  `Sixnet.Api.Nodes.in_network/3` lists. A node that had a place there and has
+  none is not found, as it is not found among the network's nodes.
+  """
   @spec node(Tenant.t(), Network.t(), term()) :: {:ok, Node.t()} | missing()
-  def node(%Tenant{} = tenant, %Network{} = network, id),
-    do: with({:ok, node} <- node(tenant, id), do: placed(node, network))
+  def node(%Tenant{} = tenant, %Network{id: network_id}, id) do
+    with {:ok, %Node{id: node_id} = node} <- node(tenant, id) do
+      if Repo.exists?(
+           from(g in NodeGrant,
+             where:
+               g.node_id == ^node_id and g.organization_id == ^network_id and
+                 g.status == :active
+           )
+         ),
+         do: {:ok, node},
+         else: {:error, :not_found}
+    end
+  end
 
   @doc "`node/3`, and also a node the tenant has let go of, as `:revoked`."
   @spec past_node(Tenant.t(), Network.t(), term()) :: {:ok, Node.t()} | missing()

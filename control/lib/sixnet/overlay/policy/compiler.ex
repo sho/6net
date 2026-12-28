@@ -13,6 +13,12 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       ordinary `dns_label` selectors — they are matched ONLY by explicit
       `link:<provider-slug>/<label|*>` selectors, and every resulting edge is
       intersected with the provider organization's `exports` ceiling.
+    * No rule opens anything at the organization's gateway, however the rule
+      names it: by `*`, by its address or a range it is in, by a `hosts`
+      alias, by its label, a tag or a group. The gateway is the platform's
+      machine and what reaches it is the platform's to say, by a path it
+      grants. It is the node of the organization's gateway listener from the
+      moment the listener is declared until it is removed.
     * Gateway-only service ports (`site_runtime`, `vmrunner`) are subtracted
       from every non-gateway source edge, and so is the port of a service
       whose kind this release has no row for; each from the moment the
@@ -44,6 +50,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     * `:link_ceilings` — optional `%{{link_id, node_id} => [cap]}` from the provider's `exports`.
     * `:touching` — optional `MapSet` of CIDRs, each one address as an edge
       writes it. Given, only the edges with an end in the set are compiled.
+    * `:gateway_as_named` — true compiles as releases before this rule did: a
+      rule that names the gateway as its destination opens what it asks for
+      there, and a gateway whose listener is only declared is a node like any
+      other. For `Sixnet.Overlay.Policies.gateway_report/1` alone, which says
+      what the rule takes away; nothing that renders passes it.
 
   ## `:touching`
 
@@ -82,6 +93,115 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
       Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
   end
+
+  @typedoc """
+  A `src` or `dst` entry of `acls` or `grants` whose selector matches the
+  organization's gateway: where it is in the policy, the selector as the
+  parsed policy holds it (an address is held as a `/128`), which side of its
+  rule it is on, how many other nodes it names, and, for a destination, the
+  edges it would open at the gateway if it opened any.
+  """
+  @type naming :: %{
+          path: String.t(),
+          selector: String.t(),
+          side: :src | :dst,
+          others: non_neg_integer(),
+          at_gateway: [edge()]
+        }
+
+  @doc """
+  The entries of `parsed_policy` that name the organization's gateway, in the
+  order they are written. `opts` as for `compile/2`.
+
+  `*` and `autogroup:member` never name it. An address, a range it is in, a
+  `hosts` alias, its label, a tag it carries, or a group with any of those in
+  it does, and so does `autogroup:self` as a destination where a person has a
+  claim on the gateway's node: each device is paired with the others its
+  person has.
+  As a destination such an entry opens nothing at the gateway, and what it
+  names beside the gateway it opens as before: `at_gateway` is what it is not
+  given. As a source it is a rule from the gateway, which this leaves as it
+  was, and `at_gateway` is empty.
+  """
+  @spec naming_the_gateway(map() | nil, map()) :: [naming()]
+  def naming_the_gateway(nil, _opts), do: []
+
+  def naming_the_gateway(%{} = policy, opts) do
+    ctx = build_ctx(policy, opts)
+
+    for section <- ["acls", "grants"],
+        {rule, at} <- Enum.with_index(Map.get(policy, section, [])),
+        {side, key, mode} <- [{:src, "src", :local}, {:dst, "dst", :dst}],
+        {entry, nth} <- Enum.with_index(Map.get(rule, key, [])),
+        selector = written(entry),
+        named = named_by(selector, mode, rule, ctx),
+        gateways = Enum.filter(named, & &1.gateway?),
+        gateways != [] do
+      %{
+        path: "$.#{section}[#{at}].#{key}[#{nth}]",
+        selector: selector,
+        side: side,
+        others: length(named) - length(gateways),
+        at_gateway:
+          if(side == :dst, do: at_gateway(section, rule, entry, gateways, ctx), else: [])
+      }
+    end
+  end
+
+  # Every node an entry names, the gateway among them where it names it.
+  # `autogroup:self` as a destination names no node of its own: it is, for
+  # each source of its rule, the other devices of that source's person, so
+  # what it names is every device its rule would pair a source with.
+  defp named_by("autogroup:self", :dst, rule, ctx) do
+    rule
+    |> sources(ctx)
+    |> self_pairs(rule["src"], %{ctx | gateway_as_named?: true})
+    |> Enum.map(fn {_src, dst} -> dst end)
+    |> Enum.uniq_by(& &1.node_id)
+  end
+
+  defp named_by(selector, mode, _rule, ctx), do: resolve_selector(selector, ctx, mode)
+
+  defp sources(rule, ctx), do: resolve_selectors(Map.get(rule, "src", []), ctx, :local)
+
+  # An `acls` destination is a target with its ports; every other entry is the
+  # selector itself.
+  defp written(%{"target" => target}), do: target
+  defp written(selector) when is_binary(selector), do: selector
+
+  # The edges a destination entry would open at the gateway: its rule's
+  # sources and ports, as `compile_acl_rule/2` and `compile_grant_rule/2` pair
+  # them.
+  defp at_gateway(section, rule, entry, gateways, ctx) do
+    caps = caps(section, rule, entry)
+    sources = sources(rule, ctx)
+
+    cond do
+      caps == [] ->
+        []
+
+      written(entry) == "autogroup:self" ->
+        at = MapSet.new(gateways, & &1.cidr)
+
+        sources
+        |> compile_self_dst(rule["src"], caps, %{ctx | gateway_as_named?: true})
+        |> Enum.filter(fn {_src, dst, _proto, _range} -> MapSet.member?(at, dst) end)
+
+      true ->
+        emit_pairs(sources, gateways, caps, ctx)
+    end
+  end
+
+  defp caps("acls", %{"action" => "accept", "proto" => proto}, entry),
+    do: Enum.map(entry["port_ranges"], fn [a, b] -> {proto, {a, b}} end)
+
+  defp caps("grants", %{"ip" => ips}, _entry) do
+    Enum.flat_map(ips, fn %{"proto" => proto, "port_ranges" => raw_ranges} ->
+      Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
+    end)
+  end
+
+  defp caps(_section, _rule, _entry), do: []
 
   @doc """
   Compiles a provider organization's `exports` rules targeting `consumer_slug`.
@@ -246,10 +366,27 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     links_by_id = Map.get(opts, :links_by_id, %{})
     link_ceilings = Map.get(opts, :link_ceilings, %{})
 
+    as_named? = Map.get(opts, :gateway_as_named, false)
+
+    # The gateway a rule is given the gateway's ports as: its listener is
+    # approved.
     gateway_node_ids =
       services
       |> Enum.filter(&(&1.kind == :gateway and &1.status == :approved))
       |> MapSet.new(& &1.node_id)
+
+    # The gateway no rule opens anything at, and that `*` leaves out: from the
+    # moment its listener is declared. A listener that is declared and not
+    # approved is a placement that stopped half way, and the node it is on is
+    # the platform's machine all the same.
+    standing_gateway_node_ids =
+      if as_named? do
+        gateway_node_ids
+      else
+        services
+        |> Enum.filter(&(&1.kind == :gateway and &1.status != :removed))
+        |> MapSet.new(& &1.node_id)
+      end
 
     gateway_only_ports = ports_by_node(services, &closed_to_policy?/1)
     closed_ports = ports_by_node(services, &closed_to_the_gateway?/1)
@@ -284,7 +421,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
           link_id: grant.link_id,
           link_provider_slug: provider_slug,
           link_source_label: source_label,
-          gateway?: MapSet.member?(gateway_node_ids, grant.node_id)
+          gateway?: MapSet.member?(standing_gateway_node_ids, grant.node_id),
+          gateway_source?: MapSet.member?(gateway_node_ids, grant.node_id)
         }
       end)
 
@@ -294,7 +432,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       hosts: parse_hosts(Map.get(policy, "hosts", %{})),
       gateway_only_ports: gateway_only_ports,
       closed_ports: closed_ports,
-      link_ceilings: link_ceilings
+      link_ceilings: link_ceilings,
+      gateway_as_named?: as_named?
     }
   end
 
@@ -342,11 +481,21 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   defp compile_target(src_endpoints, _srcs, target, caps, ctx) do
-    dst_endpoints = resolve_selector(target, ctx, :dst)
-    emit_pairs(src_endpoints, dst_endpoints, caps, ctx)
+    emit_pairs(src_endpoints, destinations(target, ctx), caps, ctx)
   end
 
   defp compile_self_dst(src_endpoints, srcs, caps, ctx) do
+    for {src, dst} <- self_pairs(src_endpoints, srcs, ctx),
+        {proto, range} <- effective_caps(src, dst, caps, ctx) do
+      {src.cidr, dst.cidr, proto, range}
+    end
+  end
+
+  # Each source of a rule to `autogroup:self` with each other device of its
+  # person. With `:touching`, the pairs with an end in the set and no other:
+  # a source in it with each other device of its person, then every other
+  # source with its person's devices that are in it, so each is built once.
+  defp self_pairs(src_endpoints, srcs, ctx) do
     sources =
       if Enum.member?(srcs, "autogroup:self") do
         Enum.filter(
@@ -357,10 +506,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         Enum.filter(src_endpoints, &(is_nil(&1.link_id) and not is_nil(&1.user_id)))
       end
 
-    by_user =
-      ctx.endpoints
-      |> Enum.filter(&(is_nil(&1.link_id) and not is_nil(&1.user_id)))
-      |> Enum.group_by(& &1.user_id)
+    by_user = Enum.group_by(own_devices(ctx), & &1.user_id)
 
     case ctx do
       %{touching: %MapSet{} = touching} ->
@@ -371,21 +517,29 @@ defmodule Sixnet.Overlay.Policy.Compiler do
             {user_id, Enum.filter(endpoints, &MapSet.member?(touching, &1.cidr))}
           end)
 
-        emit_self_pairs(held, by_user, caps, ctx) ++
-          emit_self_pairs(others, held_by_user, caps, ctx)
+        own_pairs(held, by_user) ++ own_pairs(others, held_by_user)
 
       _every_edge ->
-        emit_self_pairs(sources, by_user, caps, ctx)
+        own_pairs(sources, by_user)
     end
   end
 
-  defp emit_self_pairs(sources, by_user, caps, ctx) do
+  defp own_pairs(sources, by_user) do
     for src <- sources,
         dst <- Map.get(by_user, src.user_id, []),
         src.node_id != dst.node_id,
-        {proto, range} <- effective_caps(src, dst, caps, ctx) do
-      {src.cidr, dst.cidr, proto, range}
-    end
+        do: {src, dst}
+  end
+
+  # The devices `autogroup:self` pairs a source with as its destination: every
+  # device a person has a claim on. The gateway is not one of them, whoever
+  # has a claim on its node: this target does not go through
+  # `destinations/2`, and is kept to the same rule here.
+  defp own_devices(%{gateway_as_named?: as_named?} = ctx) do
+    Enum.filter(
+      ctx.endpoints,
+      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and (as_named? or not &1.gateway?))
+    )
   end
 
   # The pairs with an end in the set, and no other: those from a source in it
@@ -419,7 +573,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     Enum.flat_map(caps, &intersect_cap(&1, ceiling))
   end
 
-  defp effective_caps(%{gateway?: true}, %{node_id: dst_node_id}, caps, ctx),
+  defp effective_caps(%{gateway_source?: true}, %{node_id: dst_node_id}, caps, ctx),
     do: without_ports(caps, Map.get(ctx.closed_ports, dst_node_id, MapSet.new()))
 
   defp effective_caps(_src, %{node_id: dst_node_id}, caps, ctx),
@@ -436,6 +590,17 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   # ── Selector resolution ───────────────────────────────────────────────────
+
+  # What a rule's destination opens: every node the target names, except the
+  # gateway. `*` and `autogroup:member` leave it out themselves; an address,
+  # a range, an alias, a label, a handle or a tag would name it, and is given
+  # the others it names and nothing at the gateway. `autogroup:self` does not
+  # come this way: see `own_devices/1`.
+  defp destinations(target, %{gateway_as_named?: true} = ctx),
+    do: resolve_selector(target, ctx, :dst)
+
+  defp destinations(target, ctx),
+    do: target |> resolve_selector(ctx, :dst) |> Enum.reject(& &1.gateway?)
 
   defp resolve_selectors(selectors, ctx, mode) do
     selectors

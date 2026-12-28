@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -123,6 +124,12 @@ func (s Service) unit(goos, root string) supervise.Options {
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.
+//
+// Its refusal carries the exit code Usage: the other product's service is
+// installed until somebody uninstalls it, so the same start meets the same
+// answer, and the unit `install` writes does not start a daemon again on
+// that code. It had none, and a daemon with an interface that met it ended
+// with 1 and was started again every two seconds.
 func (s Service) CheckOwner() error {
 	return s.checkOwner(runtime.GOOS, "/")
 }
@@ -130,7 +137,7 @@ func (s Service) CheckOwner() error {
 func (s Service) checkOwner(goos, root string) error {
 	for _, label := range []string{DefaultProduct().Label, "ai.gentility.connector"} {
 		if label != s.Product.Resolve().Label && supervise.UnitInstalled(goos, root, label) {
-			return errors.New("another connector owns this host, uninstall it before switching products")
+			return exitcodes.Wrap(exitcodes.Usage, errors.New("another connector owns this host, uninstall it before switching products"))
 		}
 	}
 	return nil

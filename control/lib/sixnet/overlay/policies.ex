@@ -73,6 +73,125 @@ defmodule Sixnet.Overlay.Policies do
     )
   end
 
+  @typedoc """
+  What a stored policy has to do with its organization's gateway: the entries
+  that name it as a destination and what each is no longer given there, the
+  entries that name it as a source, every edge the policy compiled to before
+  no rule opened anything at the gateway and does not compile to now, and
+  every edge it compiles to now and did not, of which there should be none.
+  `listener` is the port of the gateway's own listener, which no policy opens
+  or closes, and whether it is still to be approved.
+  """
+  @type gateway_report :: %{
+          network: Network.t(),
+          revision: non_neg_integer(),
+          listener: %{port: non_neg_integer(), declared?: boolean()} | nil,
+          destinations: [Compiler.naming()],
+          sources: [Compiler.naming()],
+          closed: [Compiler.edge()],
+          opened: [Compiler.edge()]
+        }
+
+  @typedoc "A stored policy this release's compiler could not take, and what it said."
+  @type unread :: %{network: Network.t(), revision: non_neg_integer(), error: String.t()}
+
+  @doc """
+  What leaving the gateway out of every destination takes from the policies
+  that are stored, one entry for each open organization whose policy names its
+  gateway or loses an edge, and how many policies were read. It writes
+  nothing.
+
+  `closed` is the difference of two compilations of the stored policy: as
+  releases before the rule compiled it (`:gateway_as_named`), and as this one
+  does. Both are against the organization as it is rendered, which is with its
+  gateway's listener approved: a network whose listener is declared and not
+  approved has no node rendered until it is, so the report says what its
+  first render gives and not what `*` would reach at a node no release ever
+  rendered it reaching. `opened` is the difference the other way: the rule
+  only takes away, so anything in it is a fault in the rule and a reason not
+  to deploy.
+
+  A stored policy the compiler raises on is not a reason to say nothing of the
+  others: it is in `unread`, with what was raised.
+  """
+  @spec gateway_report() :: %{
+          read: non_neg_integer(),
+          organizations: [gateway_report()],
+          unread: [unread()]
+        }
+  def gateway_report do
+    stored =
+      from(policy in NetworkPolicy,
+        join: network in Network,
+        on: network.id == policy.organization_id,
+        where: not is_nil(policy.parsed_policy) and is_nil(network.closed_at),
+        where: not is_nil(network.overlay_prefix),
+        order_by: [network.tenant_id, network.slug, network.id],
+        select: {network, policy}
+      )
+      |> Repo.all()
+
+    {unread, reports} =
+      stored
+      |> Enum.map(fn {network, policy} -> gateway_report(network, policy) end)
+      |> Enum.split_with(&Map.has_key?(&1, :error))
+
+    %{
+      read: length(stored),
+      unread: unread,
+      organizations:
+        Enum.reject(
+          reports,
+          &(&1.destinations == [] and &1.sources == [] and &1.closed == [] and &1.opened == [])
+        )
+    }
+  end
+
+  # The compiler is handed a policy as it is stored, which an earlier release
+  # or a hand may have stored in a shape it does not take. What is raised is
+  # that organization's answer and not the report's.
+  defp gateway_report(%Network{} = network, %NetworkPolicy{} = policy) do
+    loaded = load_eval_opts(network)
+    listener = Enum.find(loaded.services, &(&1.kind == :gateway and &1.status != :removed))
+    opts = %{loaded | services: Enum.map(loaded.services, &as_rendered/1)}
+
+    now = policy.parsed_policy |> Compiler.compile(opts) |> Enum.uniq()
+
+    before =
+      policy.parsed_policy
+      |> Compiler.compile(Map.put(opts, :gateway_as_named, true))
+      |> Enum.uniq()
+
+    named = Compiler.naming_the_gateway(policy.parsed_policy, opts)
+
+    Map.merge(gateway_difference(before, now), %{
+      network: network,
+      revision: policy.revision,
+      listener: listener && %{port: listener.port, declared?: listener.status == :declared},
+      destinations: Enum.filter(named, &(&1.side == :dst)),
+      sources: Enum.filter(named, &(&1.side == :src))
+    })
+  rescue
+    error ->
+      [said | _rest] = error |> Exception.message() |> String.split("\n")
+      %{network: network, revision: policy.revision, error: said}
+  end
+
+  # A gateway listener that is declared and not approved, as it is when the
+  # network is next rendered.
+  defp as_rendered(%NodeService{kind: :gateway, status: :declared} = listener),
+    do: %{listener | status: :approved}
+
+  defp as_rendered(service), do: service
+
+  @doc """
+  What the rule takes away and what it gives, of the edges a policy compiled
+  to `before` it and compiles to `now`.
+  """
+  @spec gateway_difference([Compiler.edge()], [Compiler.edge()]) ::
+          %{closed: [Compiler.edge()], opened: [Compiler.edge()]}
+  def gateway_difference(before, now), do: %{closed: before -- now, opened: now -- before}
+
   @doc """
   Validates a raw HuJSON policy string against the network's `/80` prefix and
   runs its inline `tests` without persisting anything.
