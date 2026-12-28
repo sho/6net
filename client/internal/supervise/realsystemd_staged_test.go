@@ -221,13 +221,18 @@ const (
 func TestRealSystemdInstallReplacesUnderAStoppedDaemon(t *testing.T) {
 	m := machine(t).served(t, false)
 	runner := &between{}
-	var heldAtHandOver bool
+	var heldAtHandOver, freeAtStart bool
 	chowns := 0
 	runner.before = func(line string) error {
-		if strings.HasPrefix(line, "chown ") {
+		switch {
+		case strings.HasPrefix(line, "chown "):
 			if chowns++; chowns == 2 {
 				heldAtHandOver = !free(t, m.dir)
 			}
+		case line == m.c.start:
+			// The daemon takes the directory a moment after systemd starts
+			// it, so whether it would have found it held is looked at here.
+			freeAtStart = free(t, m.dir)
 		}
 		return nil
 	}
@@ -249,6 +254,9 @@ func TestRealSystemdInstallReplacesUnderAStoppedDaemon(t *testing.T) {
 	}
 	if !heldAtHandOver {
 		t.Error("the directory was not held while it was changed")
+	}
+	if !freeAtStart {
+		t.Error("the directory was still held when the service was started: its daemon would have ended busy")
 	}
 	if _, err := (&state.Store{Dir: m.dir}).LoadNode(); !state.IsNotEnrolled(err) {
 		t.Errorf("the old identity: %v", err)
