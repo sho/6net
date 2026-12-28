@@ -2304,6 +2304,47 @@ told_why() {
     fail "neither end of the stream $1 was told that access to it was withdrawn: $(ends "$1")"
 }
 
+# lease_closed_why NAME: why a stream through a gateway lease ended is said
+# where somebody can read it. Two nodes hold a lease's connection across the
+# overlay, the gateway that dialled it and the device that accepted it, and
+# each closes it by its own rules, a grace after its own map lost the rule.
+# Which is first is not for a scenario to say. When the device is, its
+# program is told why, as told_why has it. When the gateway is, both ends
+# read the end of the stream and no more: the program that asked for the
+# lease has a plain connection to the gateway, which nothing is said over,
+# and the device's program reads the gateway's close before its own node
+# closes anything. Then the gateway's own log is where the reason is: it says
+# that it closed the connection, from its own address to the device's address
+# and port, because access to it was withdrawn. So either will do, and a
+# stream that ended with neither is a failure: an end told why, or that line
+# of the gateway's, for this connection and no other. The addresses and the
+# port are the ones the listening end has for the connection. Three seconds
+# are given for the gateway's line, which is written after the close
+# (GATEWAY_LINE_WAIT, for the harness's own test, which waits for nothing).
+lease_closed_why() {
+  local line deadline=$((SECONDS + ${GATEWAY_LINE_WAIT:-3}))
+  line=$(jq -er '
+    def parts: capture("^\\[(?<address>[0-9a-f:]+)\\]:(?<port>[0-9]+)$");
+    (.remote | parts) as $from | (.local | parts) as $to |
+    "closed the connection from \($from.address) to \($to.address) port \($to.port): access to it was withdrawn"' \
+    "$RUN/streams/$1.listen.json" 2> /dev/null) ||
+    fail "the listening end of the stream $1 does not say which connection it was: $(ends "$1")"
+  while :; do
+    if jq -es 'any(.[]; [(.read_err // ""), (.write_err // "")] | any(contains("access to it was withdrawn")))' \
+      "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1; then
+      ok "an end of the stream $1 was told that access to it was withdrawn"
+      return
+    fi
+    if grep -qF -- "$line" "$RUN/log/gateway.log" 2> /dev/null; then
+      ok "neither end of the stream $1 was told why it ended, and the gateway said why: $line"
+      return
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 0.5
+  done
+  fail "neither end of the stream $1 was told that access to it was withdrawn, and the gateway did not say that it closed it for that: $(ends "$1"); the line looked for in the gateway's log: $line"
+}
+
 # received NAME: how many lines the listening end of the stream has had.
 received() { jq -er .rx "$RUN/streams/$1.listen.json"; }
 
@@ -2442,11 +2483,13 @@ scenario_x() {
   kill -0 "$(cat "$RUN/pids/dev-x1")" 2> /dev/null || fail "the device's daemon stopped when its person left one of its two organisations"
 
   # A service a lease is open to is removed. The device that had it is still
-  # the gateway's peer, through its other services.
+  # the gateway's peer, through its other services. The gateway and the
+  # device each close the connection, and who is first changes what the two
+  # ends read: lease_closed_why has what is asked whichever it is.
   withdrawn=$(clock)
   api_ok DELETE "/networks/$north/services/$service" > /dev/null
   severed "after the service it was leased to was removed" lease-north
-  told_why lease-north
+  lease_closed_why lease-north
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
 }
 

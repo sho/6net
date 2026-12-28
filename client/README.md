@@ -1819,6 +1819,18 @@ a device removed.
   next write) while the two nodes are still peers, and closes its own end by
   the same rule within the same time. The node says one line for each
   connection it closes.
+- **Through a gateway lease.** Two nodes hold a lease's onward connection:
+  the gateway, which dialled it, and the device, which accepted it. Each
+  closes it by its own rules, and either can be first. The program that asked
+  for the lease is not told why: its connection is to the gateway, and it
+  reads the end of the stream (EOF). The program on the device is told, as
+  above, when its own node closes first. When the gateway does, that program
+  too may read a plain end of stream and nothing more, and the gateway's log
+  says why: `closed the connection from <the gateway's address> to <the
+  device's address> port <port>: access to it was withdrawn`. On the stack,
+  with neither held back, the two closed within the same instant, both said
+  their line, and the device's program read the gateway's close first in nine
+  runs of nine.
 - **What is left alone.** A connection another rule still admits. Another
   organization's connections on the same device. A claim that is renewed
   before its time. And anything that is not a withdrawal: while the head or
