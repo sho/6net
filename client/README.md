@@ -1354,10 +1354,28 @@ was started again every two seconds to find the same file system, and a
 gateway, a relay, a proxy or an embedded node took no lock and ran there.
 They do not start there now.
 
-One case ends otherwise. Where the system refuses `flock` for every file,
-as a sandbox may, a daemon with an interface fails at the lock it takes in
-`/var/run` before this one. It says that another connector owns the system
-interface and ends with 1, which is started again.
+A daemon with an interface takes a second lock before this one, on
+`/var/run/6net-interface.lock`: one for the whole machine and not one for
+each state directory, since the host's routes and its resolver have one
+owner. It answers by the same rule, that a refusal is not started again and
+busy is:
+
+| The interface's lock | The error | Exit | It was |
+| --- | --- | --- | --- |
+| held by another daemon that has the interface | `sixnet.ErrInterfaceBusy` | 75, `Temporary`: started again, and free once that daemon stops | untyped, 1 |
+| on a file system, or under a sandbox, that refuses `flock` | `state.ErrNoLocks` | 2, `Usage`: not started again by the unit | untyped, "another connector owns the system interface", 1 |
+| cannot be opened: a link at its name, `/var/run` not writable | says so | 2, `Usage` | the system's bare error, 1 |
+| anything else the system says | the system's error | 1 | untyped, "another connector owns the system interface", 1 |
+
+`ErrInterfaceBusy` still says "another connector owns the system interface",
+and goes on to name the file and what to do. So where the system refuses
+`flock` for every file, a daemon with an interface now ends with 2 at this
+lock, as it would have at the state directory's.
+
+Another product's service installed on the machine ("another connector owns
+this host, uninstall it before switching products") is exit 2 as well, from
+the daemon and from `6net install`, `6net join` and `cleanup --interface`.
+It was 1.
 
 A program that embeds the client gets the same error from `embedded.Join`,
 `embedded.Rejoin`, `join.Run`, `egress.RunRelay` and `egress.RunProxy`:

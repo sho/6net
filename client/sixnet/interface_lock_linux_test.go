@@ -1,0 +1,94 @@
+//go:build linux
+
+package sixnet
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/state"
+	"golang.org/x/sys/unix"
+)
+
+// The daemon itself, with an interface, on a machine: Run takes the lock in
+// /var/run before it takes the state directory, and what the lock answers is
+// what Run ends with. Held by something else it is ErrInterfaceBusy and 75.
+// Refused by the system it is state.ErrNoLocks and 2. Free, Run goes on to
+// the state directory, where a machine that is not enrolled is refused for
+// that and not for the interface.
+//
+// It is root's, and it makes and locks /var/run/6net-interface.lock, so it
+// runs only on a machine that is nobody's, with
+// SIXNET_TEST_REAL_SYSTEMD=throwaway, as the tests of real systemd do. It
+// brings no interface up: nothing here is enrolled.
+func TestRunWithAnInterfaceEndsOnWhatTheInterfaceLockAnswers(t *testing.T) {
+	if os.Getenv("SIXNET_TEST_REAL_SYSTEMD") != "throwaway" {
+		t.Skip("set SIXNET_TEST_REAL_SYSTEMD=throwaway, on a machine that is nobody's, to run this: it locks " + interfaceLockPath)
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("a daemon with an interface is root's")
+	}
+	if err := (Service{}).CheckOwner(); err != nil {
+		t.Skipf("this machine has another product's service: %v", err)
+	}
+	if _, err := os.Lstat(interfaceLockPath); errors.Is(err, os.ErrNotExist) {
+		t.Cleanup(func() { os.Remove(interfaceLockPath) })
+	}
+
+	p := DefaultProduct()
+	p.StateDir = t.TempDir()
+	daemon := Client{Product: p, Interface: true}
+	run := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		return daemon.Run(ctx)
+	}
+
+	// Another daemon has the interface.
+	other, err := holdInterface(interfaceLockPath)
+	if err != nil {
+		t.Fatalf("taking %s: %v", interfaceLockPath, err)
+	}
+	err = run()
+	if !errors.Is(err, ErrInterfaceBusy) {
+		t.Fatalf("Run beside a daemon that has the interface = %v, want ErrInterfaceBusy", err)
+	}
+	if code, ok := exitcodes.Of(err); !ok || code != exitcodes.Temporary {
+		t.Errorf("exit %d (%t), want %d", code, ok, exitcodes.Temporary)
+	}
+	if (&state.Store{Dir: p.StateDir}).HoldsMachine() {
+		t.Error("Run wrote in the state directory before it had the interface")
+	}
+	other()
+
+	// The system refuses the lock.
+	interfaceFlock = func(int, int) error { return unix.ENOSYS }
+	err = run()
+	interfaceFlock = unix.Flock
+	if !errors.Is(err, state.ErrNoLocks) || errors.Is(err, ErrInterfaceBusy) {
+		t.Fatalf("Run where flock is refused = %v, want state.ErrNoLocks", err)
+	}
+	if code, ok := exitcodes.Of(err); !ok || code != exitcodes.Usage {
+		t.Errorf("exit %d (%t), want %d", code, ok, exitcodes.Usage)
+	}
+
+	// Free: Run gets past the interface, and is refused for what the state
+	// directory holds, which is nothing.
+	err = run()
+	if err == nil || errors.Is(err, ErrInterfaceBusy) || errors.Is(err, state.ErrNoLocks) {
+		t.Fatalf("Run with the interface free = %v, want the refusal of a machine that is not enrolled", err)
+	}
+	if code, ok := exitcodes.Of(err); !ok || code != exitcodes.Usage {
+		t.Errorf("Run on a machine that is not enrolled: exit %d (%t), want %d: %v", code, ok, exitcodes.Usage, err)
+	}
+	// And it let the interface go when it ended.
+	again, err := holdInterface(interfaceLockPath)
+	if err != nil {
+		t.Fatalf("the interface after Run ended: %v", err)
+	}
+	again()
+}
