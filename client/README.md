@@ -938,10 +938,12 @@ units again since the file went: before, it answers for the unit as loaded
 from the file that is gone, and after, as a unit it cannot find
 (`LoadState=not-found`) with a daemon it still runs, and it is asked whether
 it runs one either way. `sudo 6net install` is refused there as well,
-before it writes anything, places a binary or makes a directory: a unit
-written over such a daemon would be loaded and enabled with the old daemon
-running on under its name, on whatever directory it was started with, and
-the install used to say the service was now supervised. It says that
+before it writes anything, places a binary or makes a directory. An
+install with no binary to place and nothing staged used to write the unit,
+enable it and say the service was now supervised, with the old daemon
+running on under its name, on whatever directory it was started with. (One
+that placed a binary restarted the service, and is refused now all the
+same.) It says that
 systemd runs a service of that name with no unit file, that nothing was
 written, and to stop it (`systemctl stop 6net-connector.service`, as root)
 and run install again. Nothing here stops that daemon for the person: no
