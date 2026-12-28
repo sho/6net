@@ -22,8 +22,12 @@ import (
 
 // tool is the absolute path of a supervisor's or a package manager's command:
 // the first of the system's own directories that holds it, and the first of
-// them when none does, so that what fails names a path.
+// them when none does, so that what fails names a path. A name that is a
+// path already is left as it is.
 func tool(name string) string {
+	if filepath.IsAbs(name) {
+		return name
+	}
 	dirs := []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
 	for _, dir := range dirs {
 		path := filepath.Join(dir, name)

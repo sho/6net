@@ -5,6 +5,7 @@ package supervise
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -606,6 +607,11 @@ func TestRealSystemdRefusesADirectoryTheDaemonHasAnotherOf(t *testing.T) {
 		made []string
 		// links are made after them: name to target.
 		links map[string]string
+		// moved are places of the machine's own that the row has as links
+		// to somewhere else: each is set aside, a link is put in its place
+		// to the directory named, which is made, and it is put back at the
+		// end. They are made before anything else.
+		moved map[string]string
 		// refusal is in the error. "" is a unit that reads back as dir.
 		refusal string
 		// hidden is a row whose daemon is started on another directory than
@@ -639,13 +645,23 @@ func TestRealSystemdRefusesADirectoryTheDaemonHasAnotherOf(t *testing.T) {
 		"a directory in /tmp as install writes the unit":    {dir: inTmp, rendered: true},
 		"a directory in /var/tmp as install writes it":      {dir: "/var/tmp/sixnet-test/6net", rendered: true},
 		"a directory linked into /tmp as install writes it": {dir: "/srv/sixnet-test/in-tmp/6net", made: []string{"/srv/sixnet-test", inTmp}, links: map[string]string{"/srv/sixnet-test/in-tmp": "/tmp/sixnet-test"}, rendered: true},
-		"ProtectHome=yes over a directory in /home":         {dir: inHome, service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
-		"ProtectHome=true over a directory in /root":        {dir: "/root/sixnet-test/6net", service: "ProtectHome=true\n", refusal: "ProtectHome=yes", hidden: true},
-		"ProtectHome=yes over a directory in /run/user":     {dir: "/run/user/sixnet-test/6net", service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
-		"ProtectHome=tmpfs over a directory in /home":       {dir: inHome, service: "ProtectHome=tmpfs\n", refusal: "ProtectHome=tmpfs", hidden: true},
-		"ProtectHome=read-only and a directory in /home":    {dir: inHome, service: "ProtectHome=read-only\n"},
-		"ProtectHome=yes and a directory elsewhere":         {dir: varLib, service: "ProtectHome=yes\n"},
-		"ProtectHome=yes and a directory in /homefoo":       {dir: "/homefoo/6net", service: "ProtectHome=yes\n"},
+		// A place that is itself a link: systemd mounts over where it leads,
+		// and the directory there is named by no path that starts with the
+		// place.
+		"ProtectHome=yes where /home is a link, as on ostree": {dir: "/var/sixnet-test-home/kay/6net", moved: map[string]string{"/home": "/var/sixnet-test-home"}, service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=tmpfs where /home is a link":             {dir: "/var/sixnet-test-home/kay/6net", moved: map[string]string{"/home": "/var/sixnet-test-home"}, service: "ProtectHome=tmpfs\n", refusal: "ProtectHome=tmpfs", hidden: true},
+		"ProtectHome=yes beside where /home leads":            {dir: "/var/sixnet-test-home.d/6net", moved: map[string]string{"/home": "/var/sixnet-test-home"}, service: "ProtectHome=yes\n"},
+		"PrivateTmp where /var/tmp is a link":                 {dir: "/srv/sixnet-test-realtmp/a/6net", moved: map[string]string{"/var/tmp": "/srv/sixnet-test-realtmp"}, refusal: "PrivateTmp=yes", hidden: true},
+		"where /var/tmp leads, as install writes the unit":    {dir: "/srv/sixnet-test-realtmp/a/6net", moved: map[string]string{"/var/tmp": "/srv/sixnet-test-realtmp"}, rendered: true},
+		"InaccessiblePaths that is a link to above it":        {dir: inSrv, links: map[string]string{"/srv/sixnet-test-link": "/srv/sixnet-test"}, service: "InaccessiblePaths=/srv/sixnet-test-link\n", refusal: "InaccessiblePaths", hidden: true},
+		"InaccessiblePaths that is a link to beside it":       {dir: inSrv, made: []string{inSrv, "/srv/sixnet-test/other"}, links: map[string]string{"/srv/sixnet-test-link": "/srv/sixnet-test/other"}, service: "InaccessiblePaths=/srv/sixnet-test-link\n"},
+		"ProtectHome=yes over a directory in /home":           {dir: inHome, service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=true over a directory in /root":          {dir: "/root/sixnet-test/6net", service: "ProtectHome=true\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=yes over a directory in /run/user":       {dir: "/run/user/sixnet-test/6net", service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=tmpfs over a directory in /home":         {dir: inHome, service: "ProtectHome=tmpfs\n", refusal: "ProtectHome=tmpfs", hidden: true},
+		"ProtectHome=read-only and a directory in /home":      {dir: inHome, service: "ProtectHome=read-only\n"},
+		"ProtectHome=yes and a directory elsewhere":           {dir: varLib, service: "ProtectHome=yes\n"},
+		"ProtectHome=yes and a directory in /homefoo":         {dir: "/homefoo/6net", service: "ProtectHome=yes\n"},
 		"DynamicUser":                                       {dir: varLib, service: "DynamicUser=yes\n", refusal: "DynamicUser=yes"},
 		"DynamicUser over a directory in /tmp":              {dir: inTmp, service: "DynamicUser=yes\n", refusal: "DynamicUser=yes", hidden: true, byVersion: true},
 		"InaccessiblePaths that is the directory":           {dir: inSrv, service: "InaccessiblePaths=" + inSrv + "\n", refusal: "InaccessiblePaths", hidden: true},
@@ -673,6 +689,47 @@ func TestRealSystemdRefusesADirectoryTheDaemonHasAnotherOf(t *testing.T) {
 					exec.Command("systemctl", "stop", unit).Run()
 				}
 			})
+			for place, leads := range r.moved {
+				aside := place + ".sixnet-test-aside"
+				for _, path := range []string{aside, leads} {
+					if _, err := os.Lstat(path); err == nil {
+						t.Fatalf("%s is there already: the test would write over it", path)
+					}
+				}
+				// Set aside by its name where that can be done. A directory
+				// of a container's image cannot be renamed (the rename is
+				// across the layers of its file system): one that is empty
+				// is removed, and made again as it was.
+				info, err := os.Lstat(place)
+				if err != nil || !info.IsDir() {
+					t.Fatalf("%s is no directory: %v", place, err)
+				}
+				putBack := func() error { return os.Rename(aside, place) }
+				if err := os.Rename(place, aside); err != nil {
+					if removeErr := os.Remove(place); removeErr != nil {
+						t.Skipf("%s can be neither set aside (%v) nor removed (%v) on this machine", place, err, removeErr)
+					}
+					putBack = func() error {
+						if err := os.Mkdir(place, info.Mode().Perm()); err != nil {
+							return err
+						}
+						return os.Chmod(place, info.Mode().Perm()|info.Mode()&(os.ModeSticky|os.ModeSetgid))
+					}
+				}
+				t.Cleanup(func() {
+					os.Remove(place)
+					if err := putBack(); err != nil {
+						t.Errorf("%s was not put back: %v", place, err)
+					}
+					os.RemoveAll(leads)
+				})
+				if err := os.Mkdir(leads, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(leads, place); err != nil {
+					t.Fatal(err)
+				}
+			}
 			made := r.made
 			if made == nil {
 				made = []string{r.dir}
@@ -684,6 +741,7 @@ func TestRealSystemdRefusesADirectoryTheDaemonHasAnotherOf(t *testing.T) {
 				if err := os.Symlink(target, link); err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { os.Remove(link) })
 			}
 			if info, err := os.Stat(r.dir); err != nil || !info.IsDir() {
 				t.Fatalf("the row made no %s: %v", r.dir, err)
@@ -754,5 +812,376 @@ func TestRealSystemdRefusesADirectoryTheDaemonHasAnotherOf(t *testing.T) {
 				t.Fatalf("RunsStateDir = %t, %v", runs, err)
 			}
 		})
+	}
+}
+
+// TestMain lets this test's own program stand in for the daemon. A unit's
+// daemon is held to the command line it was started with, and a shell script
+// is started as its interpreter: only a program is started as the unit
+// writes it. So the tests that need a daemon that is running put a copy of
+// this program where the unit says the daemon is, and systemd starts it as
+// `<path> serve --state-dir <dir>`.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "cleanup") {
+		daemonStandIn(os.Args[1:])
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// daemonStandIn is the stand-in as a program: what the script does, and one
+// thing more. With a file named `fail` in its directory it ends with status
+// 3, as the daemon of a device that was refused or revoked does, which
+// systemd does not restart and leaves failed.
+func daemonStandIn(args []string) {
+	if args[0] != "serve" || len(args) < 3 {
+		os.Exit(0)
+	}
+	dir := args[2]
+	saw := "none"
+	if mark, err := os.ReadFile(filepath.Join(dir, "mark")); err == nil {
+		saw = strings.TrimRight(string(mark), "\n")
+	}
+	for _, arg := range args {
+		os.Stdout.WriteString("arg=" + arg + "\n")
+	}
+	os.Stdout.WriteString("saw=" + saw + "\nend\n")
+	if os.MkdirAll(dir, 0o755) == nil {
+		os.WriteFile(filepath.Join(dir, "witness"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fail")); err == nil {
+		os.Exit(3)
+	}
+	time.Sleep(10 * time.Minute)
+}
+
+// putProgram puts this program where a unit says the daemon is.
+func putProgram(t *testing.T, path string) {
+	t.Helper()
+	if text, err := os.ReadFile(path); err == nil && !strings.Contains(string(text), standInMark) {
+		t.Fatalf("%s is there already, and is not this test's: this machine has a 6net", path)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(program), standInMark) {
+		t.Fatal("this program does not carry the stand-in's mark")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, program, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(path) })
+}
+
+// systemdSays is what systemd answers about the unit, for the log.
+func systemdSays(t *testing.T) string {
+	t.Helper()
+	out, _ := exec.Command("systemctl", "show", "-p", "LoadState,ActiveState,SubState,FragmentPath,MainPID", realUnit).CombinedOutput()
+	return strings.Join(strings.Fields(string(out)), " ")
+}
+
+// is waits for the service to be in one of the states, and says which it is
+// in at the end.
+func is(t *testing.T, states ...string) string {
+	t.Helper()
+	state := ""
+	for i := 0; i < 250; i++ {
+		out, _ := exec.Command("systemctl", "show", "-p", "ActiveState", realUnit).Output()
+		state = strings.TrimPrefix(strings.TrimSpace(string(out)), "ActiveState=")
+		if slices.Contains(states, state) {
+			return state
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return state
+}
+
+// rendered writes the unit `install` writes for dir, for a daemon at
+// /usr/local/bin/6net, and has systemd load it.
+func rendered(t *testing.T, unitPath, dir string) Options {
+	t.Helper()
+	o := Options{GOOS: "linux", StateDir: dir, Interface: true, BinaryPath: "/usr/local/bin/6net"}
+	unit, err := o.withDefaults().unit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := RenderSystemd(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, unitPath, text)
+	reload(t)
+	return o
+}
+
+// A unit written again for another directory and loaded, with the service
+// left running: systemd has the new unit, and the daemon is the old one's.
+// The directory is read from the unit only while the daemon that is running
+// is the one it starts.
+func TestRealSystemdHoldsARunningDaemonToItsUnit(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const first, second = "/srv/sixnet-test-first/6net", "/srv/sixnet-test-second/6net"
+	fresh(t, first)
+	fresh(t, second)
+	t.Cleanup(func() { stopped(t, first, second); os.Remove(unitPath); reload(t) })
+
+	o := rendered(t, unitPath, first)
+	if where, argv := started(t, first, second); where != first {
+		t.Fatalf("the daemon was started on %q with %q", where, argv)
+	}
+	t.Logf("running: %s", systemdSays(t))
+	if got, err := UnitStateDir(o); err != nil || got != first {
+		t.Fatalf("with its own daemon running, UnitStateDir = %q, %v", got, err)
+	}
+	if runs, err := RunsStateDir(o); err != nil || !runs {
+		t.Fatalf("with its own daemon running, RunsStateDir = %t, %v", runs, err)
+	}
+
+	// Written again for the second directory, and not yet loaded.
+	o2 := Options{GOOS: "linux", StateDir: second, Interface: true, BinaryPath: "/usr/local/bin/6net"}
+	unit, err := o2.withDefaults().unit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := RenderSystemd(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, unitPath, text)
+	if got, err := UnitStateDir(o2); err == nil {
+		t.Fatalf("changed on disk and not loaded: UnitStateDir = %q", got)
+	} else {
+		t.Logf("changed and not loaded: %v", err)
+	}
+
+	// Loaded, and the service not restarted.
+	reload(t)
+	t.Logf("loaded, not restarted: %s", systemdSays(t))
+	for name, asked := range map[string]Options{"the directory the unit names": o2, "the directory the daemon runs on": o} {
+		got, err := UnitStateDir(asked)
+		if err == nil {
+			t.Fatalf("%s: UnitStateDir = %q, with the daemon of %s still running", name, got, first)
+		}
+		for _, piece := range []string{unitPath, "names the state directory " + second, "was started on " + first, "was not restarted", "systemctl restart 6net-connector"} {
+			if !strings.Contains(err.Error(), piece) {
+				t.Errorf("%s: the refusal has no %q:\n%v", name, piece, err)
+			}
+		}
+		if runs, err := RunsStateDir(asked); runs || err == nil {
+			t.Fatalf("%s: RunsStateDir = %t, %v", name, runs, err)
+		}
+	}
+	t.Logf("refused: %v", func() error { _, err := UnitStateDir(o2); return err }())
+	// The daemon nobody was asked about is still there, on its directory.
+	if state := is(t, "active"); state != "active" {
+		t.Fatalf("the service is %s", state)
+	}
+
+	// Restarted, as the refusal says: the daemon is the unit's.
+	os.Remove(filepath.Join(second, "witness"))
+	if out, err := exec.Command("systemctl", "restart", realUnit).CombinedOutput(); err != nil {
+		t.Fatalf("systemctl restart: %v: %s", err, out)
+	}
+	for i := 0; i < 150; i++ {
+		if _, err := os.Stat(filepath.Join(second, "witness")); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, err := UnitStateDir(o2); err != nil || got != second {
+		t.Fatalf("after a restart, UnitStateDir = %q, %v (%s)", got, err, systemdSays(t))
+	}
+	if runs, err := RunsStateDir(o); err != nil || runs {
+		t.Fatalf("after a restart, asked about the first directory: RunsStateDir = %t, %v", runs, err)
+	}
+
+	// And stopped, with no daemon to hold to anything.
+	stopped(t, first, second)
+	if got, err := UnitStateDir(o2); err != nil || got != second {
+		t.Fatalf("stopped, UnitStateDir = %q, %v (%s)", got, err, systemdSays(t))
+	}
+}
+
+// The daemon of a device that was refused or revoked ends with status 3, and
+// systemd leaves the service failed. An uninstall of that service must leave
+// nothing behind that the next leave, logout or uninstall is refused for:
+// each asks NoUnitElsewhere, having found no unit installed.
+func TestRealSystemdForgetsAServiceThatHadFailed(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const dir = "/srv/sixnet-test-failed/6net"
+	fresh(t, dir)
+	t.Cleanup(func() {
+		stopped(t, dir)
+		os.Remove(unitPath)
+		reload(t)
+		exec.Command("systemctl", "reset-failed", realUnit).Run()
+	})
+	// failed installs the service and has its daemon end as a refused
+	// device's does.
+	failed := func(t *testing.T) Options {
+		t.Helper()
+		write(t, filepath.Join(dir, "fail"), "")
+		o := rendered(t, unitPath, dir)
+		exec.Command("systemctl", "reset-failed", realUnit).Run()
+		if out, err := exec.Command("systemctl", "enable", "--now", realUnit).CombinedOutput(); err != nil {
+			t.Fatalf("systemctl enable --now: %v: %s", err, out)
+		}
+		if state := is(t, "failed"); state != "failed" {
+			t.Fatalf("the service is %s, and its daemon ended with status 3: %s", state, systemdSays(t))
+		}
+		return o
+	}
+	uninstall := func(t *testing.T, o Options) error {
+		t.Helper()
+		var out strings.Builder
+		o.Out = &out
+		err := Uninstall(t.Context(), o, Exec{Stderr: &out})
+		t.Logf("uninstall:\n%s", out.String())
+		return err
+	}
+
+	t.Run("an uninstall has systemd forget it", func(t *testing.T) {
+		o := failed(t)
+		t.Logf("failed: %s", systemdSays(t))
+		if got, err := UnitStateDir(o); err != nil || got != dir {
+			t.Fatalf("failed, UnitStateDir = %q, %v", got, err)
+		}
+		if err := uninstall(t, o); err != nil {
+			t.Fatalf("Uninstall = %v", err)
+		}
+		says := systemdSays(t)
+		t.Logf("after the uninstall: %s", says)
+		if !strings.Contains(says, "LoadState=not-found") || strings.Contains(says, "FragmentPath=/") {
+			t.Fatalf("systemd still has the unit loaded: %s", says)
+		}
+		if err := NoUnitElsewhere(o); err != nil {
+			t.Fatalf("the next command is refused: %v", err)
+		}
+	})
+
+	t.Run("stopped after the unit was removed and before the reload", func(t *testing.T) {
+		// Which is also what a client from before the reload left behind.
+		o := failed(t)
+		if out, err := exec.Command("systemctl", "disable", "--now", realUnit).CombinedOutput(); err != nil {
+			t.Fatalf("systemctl disable --now: %v: %s", err, out)
+		}
+		if err := os.Remove(unitPath); err != nil {
+			t.Fatal(err)
+		}
+		says := systemdSays(t)
+		t.Logf("the unit removed and nothing reread: %s", says)
+		if !strings.Contains(says, "LoadState=loaded") || !strings.Contains(says, "FragmentPath="+unitPath) {
+			t.Logf("this systemd dropped the unit by itself")
+		}
+		if err := NoUnitElsewhere(o); err != nil {
+			t.Fatalf("the next command is refused for this program's own leftover: %v", err)
+		}
+		// And the next uninstall finishes it. systemd has nothing to
+		// disable by then, which is the note uninstall has always printed.
+		var stop *StopError
+		if err := uninstall(t, o); err != nil && !errors.As(err, &stop) {
+			t.Fatalf("Uninstall again = %v", err)
+		}
+		says = systemdSays(t)
+		t.Logf("after the second uninstall: %s", says)
+		if !strings.Contains(says, "LoadState=not-found") {
+			t.Fatalf("systemd still has the unit loaded: %s", says)
+		}
+		if err := NoUnitElsewhere(o); err != nil {
+			t.Fatalf("after the second uninstall: %v", err)
+		}
+	})
+
+	t.Run("stopped after the service was disabled and before the unit was removed", func(t *testing.T) {
+		o := failed(t)
+		if out, err := exec.Command("systemctl", "disable", "--now", realUnit).CombinedOutput(); err != nil {
+			t.Fatalf("systemctl disable --now: %v: %s", err, out)
+		}
+		t.Logf("disabled, the unit still there: %s", systemdSays(t))
+		if got, err := UnitStateDir(o); err != nil || got != dir {
+			t.Fatalf("UnitStateDir = %q, %v: the next run does not find its service", got, err)
+		}
+		if err := uninstall(t, o); err != nil {
+			t.Fatalf("Uninstall again = %v", err)
+		}
+		if err := NoUnitElsewhere(o); err != nil {
+			t.Fatalf("after it: %v", err)
+		}
+	})
+
+	t.Run("a unit removed from under a daemon that is running is not a leftover", func(t *testing.T) {
+		os.Remove(filepath.Join(dir, "fail"))
+		o := rendered(t, unitPath, dir)
+		exec.Command("systemctl", "reset-failed", realUnit).Run()
+		if where, argv := started(t, dir); where != dir {
+			t.Fatalf("the daemon was started on %q with %q", where, argv)
+		}
+		if err := os.Remove(unitPath); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("running, its unit removed: %s", systemdSays(t))
+		err := NoUnitElsewhere(o)
+		if err == nil {
+			t.Fatal("a service that is running was taken for a leftover")
+		}
+		for _, piece := range []string{"still runs the service", unitPath, "which has been removed", "systemctl stop " + realUnit} {
+			if !strings.Contains(err.Error(), piece) {
+				t.Errorf("the refusal has no %q:\n%v", piece, err)
+			}
+		}
+		t.Logf("refused: %v", err)
+		if state := is(t, "active"); state != "active" {
+			t.Fatalf("the service is %s", state)
+		}
+		// Stopped, as the refusal says, it is a leftover or nothing at all.
+		if out, err := exec.Command("systemctl", "stop", realUnit).CombinedOutput(); err != nil {
+			t.Fatalf("systemctl stop: %v: %s", err, out)
+		}
+		t.Logf("stopped: %s", systemdSays(t))
+		if err := NoUnitElsewhere(o); err != nil {
+			t.Fatalf("stopped, and still refused: %v", err)
+		}
+	})
+}
+
+// systemctl and busctl are run from the system's own directories. One of
+// the same name ahead of them in PATH is not run, whatever it would say.
+func TestRealSystemdIsAskedByTheSystemsOwnSystemctl(t *testing.T) {
+	unitPath := realSystemd(t)
+	const dir = "/var/lib/6net"
+	t.Cleanup(func() { os.Remove(unitPath); reload(t) })
+	o := rendered(t, unitPath, dir)
+
+	fake := t.TempDir()
+	mark := filepath.Join(fake, "ran")
+	for _, name := range []string{"systemctl", "busctl"} {
+		write(t, filepath.Join(fake, name), "#!/bin/sh\necho "+name+" >>'"+mark+"'\necho LoadState=not-found\necho FragmentPath=\n")
+		if err := os.Chmod(filepath.Join(fake, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", fake+":"+os.Getenv("PATH"))
+	if got, err := UnitStateDir(o); err != nil || got != dir {
+		t.Fatalf("UnitStateDir = %q, %v", got, err)
+	}
+	var out strings.Builder
+	if err := (Exec{Stderr: &out}).Run(t.Context(), "systemctl", "is-enabled", "multi-user.target"); err != nil {
+		t.Logf("systemctl is-enabled: %v", err)
+	}
+	if strings.Contains(out.String(), "not-found") {
+		t.Errorf("the runner ran the one in PATH: %s", out.String())
+	}
+	if ran, err := os.ReadFile(mark); err == nil {
+		t.Fatalf("found through PATH and run: %s", strings.Fields(string(ran)))
 	}
 }

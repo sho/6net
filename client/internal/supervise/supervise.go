@@ -23,6 +23,7 @@ package supervise
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/sho/6net/client/internal/product"
 )
@@ -41,6 +42,10 @@ type Unit struct {
 	// StateDir. Install fills it in. It is not written into a unit: it
 	// decides whether a systemd service can be given a /tmp of its own.
 	StateDirFound string
+	// TmpFound is where /tmp and /var/tmp lead, for each that is a symbolic
+	// link to somewhere else. Install fills it in, and it is not written
+	// into a unit either: a private /tmp is mounted where the link leads.
+	TmpFound []string
 	// Label names the service — the launchd Label, and the identifier the
 	// systemd description and the log file names carry.
 	Label string
@@ -56,12 +61,13 @@ type Unit struct {
 }
 
 // stateInTmp reports whether the state directory is in /tmp or /var/tmp, as
-// it is named or as it is found. systemd gives a service with PrivateTmp its
-// own of both, and a daemon whose state is kept there would then be started
-// on a directory with nothing in it.
+// it is named or as it is found, and as they are named or where they lead.
+// systemd gives a service with PrivateTmp its own of both, and a daemon
+// whose state is kept there would then be started on a directory with
+// nothing in it.
 func (u Unit) stateInTmp() bool {
 	for _, dir := range []string{u.StateDir, u.StateDirFound} {
-		for _, tmp := range privateTmp {
+		for _, tmp := range slices.Concat(privateTmp, u.TmpFound) {
 			if dir != "" && within(dir, tmp) {
 				return true
 			}

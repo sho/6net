@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -1398,12 +1400,134 @@ func TestUninstallOnLinuxDisablesTheService(t *testing.T) {
 	if err := Uninstall(context.Background(), opts, runner); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	runner.wants(t, "systemctl disable --now 6net-connector")
+	runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
 
 	unit := filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
 	if _, err := os.Stat(unit); !os.IsNotExist(err) {
 		t.Fatalf("the unit survived the uninstall: %v", err)
 	}
+}
+
+// watching is a runner that is told of each command as it is run.
+type watching struct {
+	fakeRunner
+	saw func(argv []string)
+}
+
+func (w *watching) Run(ctx context.Context, name string, args ...string) error {
+	w.saw(append([]string{name}, args...))
+	return w.fakeRunner.Run(ctx, name, args...)
+}
+
+// systemd keeps a unit it has loaded until it reads its units again, and one
+// that had failed for longer: with the file gone and nothing reread, the name
+// still answers as a loaded service. So an uninstall has systemd reread, and
+// does it after the file is gone, which is the only order that drops it.
+func TestUninstallOnLinuxHasSystemdForgetTheUnit(t *testing.T) {
+	install := func(t *testing.T) (Options, string) {
+		t.Helper()
+		opts := options(t, "linux")
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		return opts, filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
+	}
+
+	t.Run("after the unit's file is removed", func(t *testing.T) {
+		opts, unit := install(t)
+		there := map[string]bool{}
+		runner := &watching{saw: func(argv []string) {
+			_, err := os.Stat(unit)
+			there[strings.Join(argv, " ")] = err == nil
+		}}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall: %v", err)
+		}
+		if !there["systemctl disable --now 6net-connector"] {
+			t.Error("the unit was removed before the service was stopped")
+		}
+		if gone, ran := there["systemctl daemon-reload"]; !ran || gone {
+			t.Errorf("systemd was told to reread while the unit was still there (ran %t)", ran)
+		}
+	})
+
+	t.Run("when the file was gone already", func(t *testing.T) {
+		// A run that removed the file and stopped before the reload, or a
+		// client from before it made one.
+		opts, unit := install(t)
+		if err := os.Remove(unit); err != nil {
+			t.Fatal(err)
+		}
+		runner := &fakeRunner{}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall: %v", err)
+		}
+		runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
+	})
+
+	t.Run("when the stop was refused", func(t *testing.T) {
+		opts, _ := install(t)
+		var out strings.Builder
+		opts.Out = &out
+		runner := &fakeRunner{fail: map[string]error{"systemctl": errors.New("Failed to connect to bus")}}
+		err := Uninstall(context.Background(), opts, runner)
+		var stop *StopError
+		if !errors.As(err, &stop) || len(stop.Failures) != 1 {
+			// The reload that failed is no stop that was refused: what a
+			// caller reads in a StopError is that a daemon may still run.
+			t.Fatalf("Uninstall = %v, want a StopError for the one stop", err)
+		}
+		runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
+		if got := strings.Count(out.String(), "note: "); got != 2 {
+			t.Errorf("%d notes, want one for the stop and one for the reload:\n%s", got, out.String())
+		}
+	})
+
+	t.Run("and a reload that fails by itself is a note", func(t *testing.T) {
+		opts, unit := install(t)
+		var out strings.Builder
+		opts.Out = &out
+		runner := &only{fails: "daemon-reload"}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall = %v, want the reload's failure passed over", err)
+		}
+		if !strings.Contains(out.String(), "note: ") || !strings.Contains(out.String(), "daemon-reload") {
+			t.Errorf("the failed reload was not said:\n%s", out.String())
+		}
+		if _, err := os.Stat(unit); !os.IsNotExist(err) {
+			t.Errorf("the unit survived: %v", err)
+		}
+	})
+
+	t.Run("launchd has nothing to reread", func(t *testing.T) {
+		opts := options(t, "darwin")
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		runner := &fakeRunner{loaded: true}
+		if err := Uninstall(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Uninstall: %v", err)
+		}
+		runner.wants(t, "launchctl bootout system/io.6net.connector")
+	})
+}
+
+// only is a runner that fails the commands with one word among theirs.
+type only struct {
+	fakeRunner
+	fails string
+}
+
+func (o *only) Run(ctx context.Context, name string, args ...string) error {
+	if err := o.fakeRunner.Run(ctx, name, args...); err != nil {
+		return err
+	}
+	if slices.Contains(args, o.fails) {
+		return fmt.Errorf("%s %s: exit status 1", name, strings.Join(args, " "))
+	}
+	return nil
 }
 
 // The launchd label is reverse-DNS and the systemd unit name is not; the
@@ -2431,5 +2555,76 @@ func TestAUnitKnowsItsStateDirectoryThroughItsLinks(t *testing.T) {
 	opts.StateDir = filepath.Join(target, "real", "6net")
 	if u, err = opts.withDefaults().unit(); err != nil || u.StateDirFound != "" {
 		t.Fatalf("a directory with no link in its path is found at %q, %v", u.StateDirFound, err)
+	}
+}
+
+// And knowing where /tmp and /var/tmp lead, when either is itself a link: a
+// private /var/tmp is mounted where the link leads, so a state directory
+// there would be the daemon's own empty one. `install` writes that unit
+// without PrivateTmp, and says so, as it does for a directory named in /tmp,
+// and the unit it wrote reads back.
+func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
+	const says = "the service runs without a private /tmp"
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leads := filepath.Join(base, "realtmp")
+	for name, c := range map[string]struct {
+		dir     string
+		private bool
+	}{
+		"where /var/tmp leads":         {filepath.Join(leads, "6net"), false},
+		"the place it leads to itself": {leads, false},
+		"beside where it leads":        {filepath.Join(base, "realtmp.d", "6net"), true},
+		"above where it leads":         {base, true},
+		"somewhere else":               {filepath.Join(base, "lib", "6net"), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := options(t, "linux")
+			opts.Interface = true
+			opts.StateDir = c.dir
+			asked := map[string]bool{}
+			opts.Found = func(place string) string {
+				asked[place] = true
+				if place == "/var/tmp" {
+					return leads
+				}
+				return place
+			}
+			var out strings.Builder
+			opts.Out = &out
+			seedEnrollment(t, opts.SourceStateDir)
+			if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("Install = %v", err)
+			}
+			if !asked["/tmp"] || !asked["/var/tmp"] {
+				t.Fatalf("install asked where %v lead, and not about both /tmp and /var/tmp", asked)
+			}
+			p, err := platformFor(opts.withDefaults())
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit, err := os.ReadFile(p.unitPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(unit), "\nPrivateTmp=true\n"); got != c.private {
+				t.Fatalf("PrivateTmp written: %t, want %t\n%s", got, c.private, unit)
+			}
+			if got := strings.Contains(out.String(), says); got == c.private {
+				t.Fatalf("told that the service has no private /tmp: %t\n%s", got, out.String())
+			}
+			if got, err := UnitStateDir(asLoaded(opts)); err != nil || got != c.dir {
+				t.Fatalf("the unit reads back as %q, %v", got, err)
+			}
+		})
+	}
+
+	// On a machine where neither is a link the unit knows of none.
+	opts := options(t, "linux")
+	opts.Found = func(place string) string { return place }
+	if u, err := opts.withDefaults().unit(); err != nil || len(u.TmpFound) != 0 {
+		t.Fatalf("TmpFound = %v, %v", u.TmpFound, err)
 	}
 }

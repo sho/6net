@@ -424,3 +424,52 @@ func isDir(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
 }
+
+// A store knows the directory Exclusive locked for it, and says when its
+// path has come to name another.
+func TestAStoreSaysWhenItsDirectoryWasReplaced(t *testing.T) {
+	base := t.TempDir()
+	dir, aside := filepath.Join(base, "state"), filepath.Join(base, "aside")
+	if err := (&Store{Dir: dir}).Held(); err != nil {
+		t.Fatalf("a store nobody holds: %v", err)
+	}
+	err := Exclusive(dir, func(s *Store) error {
+		if err := s.Held(); err != nil {
+			t.Errorf("held, where it was locked: %v", err)
+		}
+		if err := os.Rename(dir, aside); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Held(); !errors.Is(err, ErrReplaced) || !strings.Contains(err.Error(), dir) {
+			t.Errorf("renamed away, with nothing in its place: %v", err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Held(); !errors.Is(err, ErrReplaced) {
+			t.Errorf("another directory in its place: %v", err)
+		}
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(aside, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Held(); !errors.Is(err, ErrReplaced) {
+			t.Errorf("a link to the held directory in its place: %v", err)
+		}
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(aside, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Held(); err != nil {
+			t.Errorf("put back: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -45,9 +45,16 @@ func UnitStateDir(opts Options) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", p.unitPath, err)
 		}
-		if dir, err = launchdStateDir(string(content)); err != nil {
+		u, err := launchdUnit(string(content))
+		if err != nil {
 			return "", notOurs(p.unitPath, err)
 		}
+		if u.Label != o.Label {
+			// launchd knows the job by the label inside, and it is stopped
+			// by the one the file is named for.
+			return "", notOurs(p.unitPath, fmt.Errorf("its Label is %q, and the file is named for %q", u.Label, o.Label))
+		}
+		dir = u.StateDir
 	} else if dir, err = systemdUnitStateDir(o, p.unitPath); err != nil {
 		return "", err
 	}
@@ -75,6 +82,15 @@ func notWhatRuns(unitPath string, why error) error {
 	return fmt.Errorf("the installed service's unit, %s, may not be what systemd runs, so the state directory the service runs on cannot be read from it: %w", unitPath, why)
 }
 
+// notBooted is the refusal of a unit on a machine systemd did not start: a
+// container whose first program is something else, a chroot, a rescue shell.
+// The unit is a file there and no service, and nobody can be asked what it
+// would run. systemctl's own words for it ("System has not been booted with
+// systemd as init system") say nothing of what to do.
+func notBooted(unitPath string) error {
+	return fmt.Errorf("systemd is not running here (there is no /run/systemd/system: a container with another first program, a chroot or a rescue shell), so it cannot be asked what the installed service's unit, %s, runs. Nothing was changed. Nothing starts or stops that service without systemd: if the unit is not wanted, remove that file by hand, as root, and run this again", unitPath)
+}
+
 // systemdUnitStateDir is UnitStateDir on Linux.
 //
 // The file is read first, strictly: it must be a regular file and no link
@@ -97,7 +113,13 @@ func notWhatRuns(unitPath string, why error) error {
 //     TemporaryFileSystem, ExtensionImages or ExtensionDirectories;
 //   - every drop-in systemd lists is one that was read here and found to
 //     leave ExecStart alone;
-//   - what systemd loaded is what is on disk now (NeedDaemonReload).
+//   - what systemd loaded is what is on disk now (NeedDaemonReload);
+//   - the daemon that is running, if one is, was started with that command
+//     (startedAsLoaded): a unit that was changed and loaded while the
+//     service ran on is loaded for one directory and running on another.
+//
+// A machine systemd did not start has nobody to ask, and that is said for
+// what it is (notBooted).
 //
 // When systemd cannot be asked, does not answer in time, or answers
 // something that does not parse, that is a refusal as well. A wrong refusal
@@ -132,12 +154,18 @@ func systemdUnitStateDir(o Options, unitPath string) (string, error) {
 	if err != nil {
 		return "", notWhatRuns(unitPath, err)
 	}
+	if !o.booted() {
+		return "", notBooted(unitPath)
+	}
 	shown, err := o.show(unit)
 	if err != nil {
 		return "", notWhatRuns(unitPath, fmt.Errorf("systemd could not be asked what it runs: %w", err))
 	}
 	typed := func(property string) (string, error) { return o.property(unit, property) }
-	if err := agrees(shown, loaded{unit: unit, fragment: unitPath, argv: command.argv(), dropIns: seen, dir: command.dir, found: asFound(command.dir)}, typed); err != nil {
+	if err := agrees(shown, loaded{unit: unit, fragment: unitPath, argv: command.argv(), dropIns: seen, dir: command.dir, found: asFound(command.dir), follow: o.found}, typed); err != nil {
+		return "", notWhatRuns(unitPath, err)
+	}
+	if err := o.startedAsLoaded(unit, command); err != nil {
 		return "", notWhatRuns(unitPath, err)
 	}
 	return command.dir, nil
@@ -281,19 +309,36 @@ func stateDirOf(words []string) (string, error) {
 	return words[found+1], nil
 }
 
-// launchdStateDir reads a plist RenderLaunchd wrote: the strings of the array
-// under ProgramArguments.
+// launchdStateDir reads a plist RenderLaunchd wrote: the directory after
+// `--state-dir` among the strings of ProgramArguments, of a plist that is
+// then, byte for byte, the one RenderLaunchd writes for what was read.
+//
+// launchd cannot be asked what it runs the way systemd can, and a plist has
+// keys that give the daemon another directory than its arguments name, or
+// another program than the first of them: RootDirectory, Program,
+// WorkingDirectory, EnvironmentVariables, and whatever a later macOS adds.
+// So nothing is looked for by name. The label, the command and the log
+// directory are read, the whole plist is rendered again from them, and a
+// file that differs from that in anything is not one this program wrote.
 func launchdStateDir(plist string) (string, error) {
+	u, err := launchdUnit(plist)
+	return u.StateDir, err
+}
+
+// launchdUnit is the unit a plist RenderLaunchd wrote was rendered from.
+func launchdUnit(plist string) (Unit, error) {
 	d := xml.NewDecoder(strings.NewReader(plist))
 	var words []string
 	seen := false
+	// The first string after each of the two keys the rest is rendered from.
+	read := map[string]string{}
 	for {
 		token, err := d.Token()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return "", errors.New("it is not a property list")
+			return Unit{}, errors.New("it is not a property list")
 		}
 		start, ok := token.(xml.StartElement)
 		if !ok || start.Name.Local != "key" {
@@ -301,13 +346,27 @@ func launchdStateDir(plist string) (string, error) {
 		}
 		var key string
 		if err := d.DecodeElement(&key, &start); err != nil {
-			return "", errors.New("it is not a property list")
+			return Unit{}, errors.New("it is not a property list")
+		}
+		if key == "Label" || key == "StandardOutPath" {
+			if _, again := read[key]; again {
+				return Unit{}, fmt.Errorf("it has %s more than once", key)
+			}
+			var value struct {
+				XMLName xml.Name
+				Text    string `xml:",chardata"`
+			}
+			if err := d.Decode(&value); err != nil || value.XMLName.Local != "string" {
+				return Unit{}, fmt.Errorf("its %s is not a string", key)
+			}
+			read[key] = value.Text
+			continue
 		}
 		if key != "ProgramArguments" {
 			continue
 		}
 		if seen {
-			return "", errors.New("it has ProgramArguments more than once")
+			return Unit{}, errors.New("it has ProgramArguments more than once")
 		}
 		seen = true
 		var array struct {
@@ -318,23 +377,34 @@ func launchdStateDir(plist string) (string, error) {
 			} `xml:",any"`
 		}
 		if err := d.Decode(&array); err != nil || array.XMLName.Local != "array" || len(array.Other) != 0 {
-			return "", errors.New("its ProgramArguments is not an array of strings")
+			return Unit{}, errors.New("its ProgramArguments is not an array of strings")
 		}
 		words = array.Strings
 	}
 	if !seen {
-		return "", errors.New("it has no ProgramArguments")
+		return Unit{}, errors.New("it has no ProgramArguments")
 	}
 	dir, err := stateDirOf(words)
 	if err != nil {
-		return "", err
+		return Unit{}, err
 	}
-	// What OwnsState looks for. A directory that would be written otherwise is
-	// not the one this plist was rendered from.
-	if !strings.Contains(plist, "<string>--state-dir</string>\n\t\t<string>"+escapeXML(dir)+"</string>") {
-		return "", errors.New("its --state-dir is not written as this program writes one")
+	u := Unit{Label: read["Label"], BinaryPath: words[0], StateDir: dir, Interface: len(words) == 5}
+	// The log files are <LogDir>/<Label>.out.log and .err.log.
+	logDir, named := strings.CutSuffix(read["StandardOutPath"], "/"+u.Label+".out.log")
+	if !named || u.Label == "" {
+		return Unit{}, errors.New("it does not name its label and its log files as this program writes them")
 	}
-	return dir, nil
+	u.LogDir = logDir
+	if !slices.Equal(words, u.args()) {
+		return Unit{}, errors.New("its ProgramArguments are not the command this program writes: the daemon's binary, then `serve --state-dir` and the directory, and `--interface` or nothing after")
+	}
+	// As it is written, with nothing refused for what it names: a directory
+	// that is not a plain path is one a client before this one wrote, and
+	// UnitStateDir says what to do about it.
+	if plist != renderLaunchd(u) {
+		return Unit{}, errors.New("it is not, in every byte, the property list this program writes for that command: it has a key added, changed or taken away, and what such a key does to the daemon cannot be asked of launchd")
+	}
+	return u, nil
 }
 
 // command is the one command a unit RenderSystemd wrote starts the daemon

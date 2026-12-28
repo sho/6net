@@ -3,6 +3,7 @@ package supervise
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -239,6 +240,37 @@ func TestToolIsAnAbsolutePathInASystemDirectory(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if got := tool("systemctl"); !strings.HasPrefix(got, "/usr/bin/") && !strings.HasPrefix(got, "/bin/") {
 		t.Errorf("tool followed PATH to %q", got)
+	}
+}
+
+// Root's PATH may be one somebody else arranged, with a systemctl of their
+// own ahead of the system's. Nothing this package runs is found through it:
+// not what the runner is handed by name, and not the two questions it asks
+// systemd itself.
+func TestNoCommandIsFoundThroughPATH(t *testing.T) {
+	dir := t.TempDir()
+	mark := filepath.Join(dir, "ran")
+	for _, name := range []string{"true", "systemctl", "busctl"} {
+		script := "#!/bin/sh\necho " + name + " >>'" + mark + "'\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx := context.Background()
+	if err := (Exec{Stderr: io.Discard}).Run(ctx, "true"); err != nil {
+		t.Errorf("the system's own true did not run: %v", err)
+	}
+	if _, err := (Exec{}).Output(ctx, "true"); err != nil {
+		t.Errorf("the system's own true did not run for its output: %v", err)
+	}
+	// Whatever each answers on this machine, which may have no systemd.
+	_, _ = systemctlShow("sixnet-no-such-unit.service", []string{"LoadState"})
+	_, _ = busctlProperty("sixnet-no-such-unit.service", "BindPaths")
+
+	if ran, err := os.ReadFile(mark); err == nil {
+		t.Errorf("found through PATH and run: %s", strings.Fields(string(ran)))
 	}
 }
 

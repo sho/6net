@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"os"
@@ -145,6 +146,9 @@ type Client struct {
 	// in userspace and advertises no egress relay.
 	Forward ForwardSpec
 	Log     func(string, ...any)
+	// taken is told when Leave holds the state directory and has not yet
+	// asked anything of it by name. Tests only.
+	taken func()
 }
 
 func (c Client) store() *state.Store {
@@ -311,10 +315,27 @@ func (c Client) Revoke(ctx context.Context) error {
 func (c Client) Leave(ctx context.Context) error {
 	return c.exclusive(func(store *state.Store) error {
 		staged := store.Unexchanged()
+		if c.taken != nil {
+			c.taken()
+		}
+		// The directory is locked, and the identity in it is read, withdrawn
+		// and deleted by the directory's name. A name that has come to lead
+		// to another directory is not followed there: it is asked before the
+		// device is withdrawn, and again before anything is deleted, since
+		// the control service may take a long time to answer.
 		if !staged {
+			if err := store.Held(); err != nil {
+				return fmt.Errorf("%w. Nothing was withdrawn, and nothing was removed", err)
+			}
 			if err := enroll.RevokeNode(ctx, store); err != nil {
 				return err
 			}
+		}
+		if err := store.Held(); err != nil {
+			if staged {
+				return fmt.Errorf("%w. Nothing was removed", err)
+			}
+			return fmt.Errorf("%w, as the control service was being asked. The device that was in it has been withdrawn from 6net, and nothing was removed on this machine. Run leave again on the directory that holds the device: that deletes its key", err)
 		}
 		// Keep the staged file if cleanup of the partial node key fails.
 		if err := store.ClearIdentity(); err != nil {

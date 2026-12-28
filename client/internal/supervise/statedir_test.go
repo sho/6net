@@ -22,6 +22,15 @@ func asLoaded(o Options) Options {
 	return o
 }
 
+// startedBySystemd marks root as a machine systemd started, which is where
+// it is asked about a unit at all.
+func startedBySystemd(t *testing.T, root string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, "run/systemd/system"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // installUnit writes the unit Install would write for o under o.Root, and
 // returns where.
 func installUnit(t *testing.T, o Options) string {

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,7 +39,9 @@ var mountProperties = []string{
 
 // ownPlaces are the settings that give the service places of its own at
 // paths systemd fixes, and leave every other path alone. Each is a refusal
-// when it is on and the state directory is at or under one of its places.
+// when it is on and the state directory is at or under one of its places:
+// the place as it is named, and the place it leads to when it is a symbolic
+// link, which is where systemd puts the mount (loaded.under).
 //
 //   - PrivateTmp: a /tmp and a /var/tmp that nobody else sees. `install`
 //     writes it for every directory but one that is in them.
@@ -198,10 +202,15 @@ func (o Options) show(unit string) (string, error) {
 // systemctlShow is what `systemctl show <unit> -p <properties>` prints. It
 // asks the system's manager over its bus, which any account may do. No
 // answer in showTimeout is an error, and so is anything but a clean exit.
+//
+// systemctl, and busctl below, are run from the system's own directories
+// (tool) and not found through PATH: what they answer decides whether a
+// service is stopped, and the account that asks may be root with a PATH it
+// did not choose.
 func systemctlShow(unit string, properties []string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "systemctl", "show", "--no-pager", "-p", strings.Join(properties, ","), "--", unit)
+	cmd := exec.CommandContext(ctx, tool("systemctl"), "show", "--no-pager", "-p", strings.Join(properties, ","), "--", unit)
 	// A systemctl that outlives its deadline is not waited on for its pipes.
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
@@ -233,7 +242,7 @@ func (o Options) property(unit, name string) (string, error) {
 func busctlProperty(unit, name string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "busctl", "--system", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Service", name)
+	cmd := exec.CommandContext(ctx, tool("busctl"), "--system", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Service", name)
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
@@ -285,6 +294,37 @@ type loaded struct {
 	// is the same as the system finds it (asFound). The two differ where the
 	// path goes through a symbolic link.
 	dir, found string
+	// follow is where the system finds a place a setting names, nil for
+	// asFound. systemd mounts over the place a path leads to: with /home a
+	// link to /var/home, as it is on an ostree system, ProtectHome hides
+	// /var/home, and a state directory there is named by no path that
+	// starts with /home.
+	follow func(place string) string
+}
+
+// under reports whether dir is at or under place, as the place is named or
+// as the system finds it, and says which of the two it was.
+func (l loaded) under(dir, place string) (at string, is bool) {
+	if within(dir, place) {
+		return place, true
+	}
+	follow := l.follow
+	if follow == nil {
+		follow = asFound
+	}
+	if found := follow(place); found != place && within(dir, found) {
+		return found, true
+	}
+	return "", false
+}
+
+// ledTo is how a place is written in a refusal: by its name, and where that
+// leads when it is a link to somewhere else.
+func ledTo(place, at string) string {
+	if at == place {
+		return place
+	}
+	return place + " (which leads to " + at + ")"
 }
 
 // dirs are the paths the state directory is at: as it is named, and as it is
@@ -426,8 +466,8 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 				continue
 			}
 			for _, changed := range place.at {
-				if within(dir, changed) {
-					return fmt.Errorf("the service is started with %s=%s, which gives it a %s of its own: %s, is another directory for the daemon than for anybody else%s", place.name, strings.Join(values, " "), changed, at, place.fix)
+				if found, is := want.under(dir, changed); is {
+					return fmt.Errorf("the service is started with %s=%s, which gives it a %s of its own: %s, is another directory for the daemon than for anybody else%s", place.name, strings.Join(values, " "), ledTo(changed, found), at, place.fix)
 				}
 			}
 		}
@@ -440,13 +480,13 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 				return fmt.Errorf("the service is started with InaccessiblePaths=%s, and what that hides cannot be told: %w", values[0], err)
 			}
 			for _, path := range hidden {
-				if within(dir, path) {
-					return fmt.Errorf("the service is started with InaccessiblePaths=%s, which hides %s from the daemon: %s, is not there for it", values[0], path, at)
+				if found, is := want.under(dir, path); is {
+					return fmt.Errorf("the service is started with InaccessiblePaths=%s, which hides %s from the daemon: %s, is not there for it", values[0], ledTo(path, found), at)
 				}
 			}
 		}
-		if within(dir, credentialsPlace) {
-			return fmt.Errorf("%s is where systemd mounts a unit's credentials (LoadCredential, SetCredential), and it does not say whether this unit has any: %s, may be another directory for the daemon", credentialsPlace, at)
+		if found, is := want.under(dir, credentialsPlace); is {
+			return fmt.Errorf("%s is where systemd mounts a unit's credentials (LoadCredential, SetCredential), and it does not say whether this unit has any: %s, may be another directory for the daemon", ledTo(credentialsPlace, found), at)
 		}
 	}
 
@@ -477,6 +517,16 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 // name, which covers a unit made at run time with no file anywhere. A
 // machine that was not started by systemd has nothing to ask: there the
 // files are the whole of it. macOS has one place, and nothing to add.
+//
+// One thing systemd may still know the name by is not a unit from somewhere
+// else: the unit `install` wrote, after its file was removed. systemd keeps
+// what it loaded until it is told to read its units again, and keeps a unit
+// that failed for longer than that, so a service whose daemon had stopped
+// with an error (a device that was refused or revoked does) is still there,
+// loaded from a file that is gone, when an uninstall that removed the file
+// did not get as far as the reload, or was a client from before it made one.
+// That is this program's own leftover, and no service: nil, as long as
+// nothing of it is running (leftover).
 func NoUnitElsewhere(opts Options) error {
 	o := opts.withDefaults()
 	p, err := platformFor(o)
@@ -496,8 +546,8 @@ func NoUnitElsewhere(opts Options) error {
 			return elsewhere(path)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(o.Root, "/run/systemd/system")); err != nil {
-		// Not started by systemd (sd_booted(3)), so nothing is loaded.
+	if !o.booted() {
+		// Not started by systemd, so nothing is loaded.
 		return nil
 	}
 	answer, err := o.show(unit)
@@ -518,5 +568,138 @@ func NoUnitElsewhere(opts Options) error {
 	if fragment[0] == "" {
 		return elsewhere("no file: systemd has it loaded (" + state[0] + ")")
 	}
+	if fragment[0] == p.unitPath {
+		return o.leftover(unit, p.unitPath)
+	}
 	return elsewhere(fragment[0])
+}
+
+// leftover is nil when what systemd still holds of a unit whose file,
+// unitPath, has been removed is only its memory of it: no process, and
+// nothing on its way to starting one. It is an error that says what to do
+// when the service is still running, or about to: the file that said which
+// directory it runs is gone, so nothing here can say whose daemon that is.
+func (o Options) leftover(unit, unitPath string) error {
+	if _, err := os.Lstat(unitPath); !errors.Is(err, fs.ErrNotExist) {
+		// It was not there a moment ago, and the question was asked because
+		// it was not.
+		return fmt.Errorf("the unit %s appeared while it was being asked about. Run this again", unitPath)
+	}
+	active, pid, err := o.running(unit)
+	if err != nil {
+		return fmt.Errorf("systemd still has the unit %s loaded from %s, which has been removed, and could not be asked whether it is running: %w", unit, unitPath, err)
+	}
+	if pid == 0 && (active == "inactive" || active == "failed") {
+		return nil
+	}
+	return fmt.Errorf("systemd still runs the service %s (it is %s) from a unit it loaded from %s, which has been removed, so the state directory that service runs on cannot be read. Stop it with `systemctl stop %s`, as root, and run this again", unit, active, unitPath, unit)
+}
+
+// booted reports whether systemd started this machine and can be asked
+// about its units, which is whether /run/systemd/system is there
+// (sd_booted(3)). It is not in a container that has another program as its
+// first, in a chroot, or in a rescue shell.
+func (o Options) booted() bool {
+	_, err := os.Stat(filepath.Join(o.Root, "/run/systemd/system"))
+	return err == nil
+}
+
+// runningProperties is the second thing systemd is asked about a unit: what
+// state the service is in, and which process is its daemon, 0 for none.
+var runningProperties = []string{"ActiveState", "MainPID"}
+
+// running asks systemd whether the service has a daemon now: its
+// ActiveState and its MainPID.
+func (o Options) running(unit string) (active string, pid int, err error) {
+	var answer string
+	if o.Show != nil {
+		answer, err = o.Show(unit, runningProperties)
+	} else {
+		answer, err = systemctlShow(unit, runningProperties)
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	values := map[string][]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(answer, "\n"), "\n") {
+		name, value, ok := strings.Cut(line, "=")
+		if !ok || !slices.Contains(runningProperties, name) {
+			return "", 0, fmt.Errorf("systemd's answer has a line that is no property that was asked for: %q", line)
+		}
+		values[name] = append(values[name], value)
+	}
+	for _, name := range runningProperties {
+		if len(values[name]) != 1 {
+			return "", 0, fmt.Errorf("systemd's answer has %s %d times, and it is asked for once", name, len(values[name]))
+		}
+	}
+	pid, err = strconv.Atoi(values["MainPID"][0])
+	if err != nil || pid < 0 {
+		return "", 0, fmt.Errorf("systemd's answer has a MainPID that is no process: %q", values["MainPID"][0])
+	}
+	return values["ActiveState"][0], pid, nil
+}
+
+// process is the command line a process was started with, as its words:
+// Options.Process, or /proc.
+func (o Options) process(pid int) ([]string, error) {
+	if o.Process != nil {
+		return o.Process(pid)
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, errors.New("it has no command line, as a process that has just ended has none")
+	}
+	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00"), nil
+}
+
+// startedAsLoaded is nil when the daemon that is running, if one is, was
+// started with the command systemd has loaded, which agrees has just held to
+// the unit's file.
+//
+// What systemd has loaded is what it starts the service with next time. A
+// unit that was written again and loaded, with the service never restarted,
+// is loaded for one directory while the daemon that is still running was
+// started on another: stopping "the service" then stops that daemon, whose
+// directory nothing here was asked about. So when the service has a main
+// process, its command line is read and must be the unit's, word for word. A
+// process that cannot be read is a refusal, and so is a service systemd
+// calls active and names no process for.
+//
+// It is a refusal for every directory, the one the daemon is running on
+// among them: which of the two the service "runs" has no answer that is safe
+// to act on, since stopping it stops the one and removing its unit removes
+// the other. Restarted or stopped, the service is what its unit says again.
+//
+// With no process there is nothing to compare: a service that is stopped or
+// has failed, one between two starts (Restart=on-failure waits two seconds
+// with none), or one running only its ExecStopPost.
+func (o Options) startedAsLoaded(unit string, want command) error {
+	active, pid, err := o.running(unit)
+	if err != nil {
+		return fmt.Errorf("systemd could not be asked whether the service is running: %w", err)
+	}
+	if pid == 0 {
+		switch active {
+		case "inactive", "failed", "activating", "deactivating":
+			return nil
+		}
+		return fmt.Errorf("systemd says the service is %s and names no process as its daemon, so what is running cannot be held to the unit", active)
+	}
+	argv, err := o.process(pid)
+	if err != nil {
+		return fmt.Errorf("the service is running (process %d), and the command it was started with cannot be read, so it cannot be held to the unit: %w", pid, err)
+	}
+	if slices.Equal(argv, want.argv()) {
+		return nil
+	}
+	name := strings.TrimSuffix(unit, ".service")
+	restart := fmt.Sprintf("Restart the service (`systemctl restart %s`, as root) so that it runs what its unit says, or stop it (`systemctl stop %s`), and run this again", name, name)
+	if dir, err := stateDirOf(argv); err == nil && dir != want.dir {
+		return fmt.Errorf("the unit names the state directory %s, and the daemon that is running (process %d) was started on %s: the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", want.dir, pid, dir, restart)
+	}
+	return fmt.Errorf("the unit starts the daemon on %s, and the daemon that is running (process %d) was started with another command (%s): the unit was changed and loaded after that daemon was started, and the service was not restarted. %s", want.dir, pid, strings.Join(argv, " "), restart)
 }

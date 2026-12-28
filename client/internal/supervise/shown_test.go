@@ -268,6 +268,42 @@ func TestAnAnswerThatDoesNotParseIsARefusal(t *testing.T) {
 	}
 }
 
+// Every setting that puts something else at a path, or changes the root all
+// paths start from, is a refusal when it is set to anything at all,
+// whichever of them it is. They are written out here and not read from
+// mountProperties: one that is asked for and then not looked at fails here.
+func TestEverySettingThatChangesWhatAPathLeadsToIsARefusal(t *testing.T) {
+	good := recorded(t, "systemd252", "as-written")
+	set := map[string]string{
+		"BindPaths":            "/b:/var/lib/6net",
+		"BindReadOnlyPaths":    "/b:/var/lib/6net",
+		"RootDirectory":        "/b",
+		"RootImage":            "/srv/root.raw",
+		"MountImages":          "/srv/b.raw:/var/lib/6net",
+		"TemporaryFileSystem":  "/var/lib/6net",
+		"ExtensionImages":      "/srv/extension.raw",
+		"ExtensionDirectories": "/srv/extension",
+	}
+	if len(mountProperties) != len(set) {
+		t.Fatalf("%d settings are held to be unset, and %d are tried here", len(mountProperties), len(set))
+	}
+	for property, value := range set {
+		unset := "\n" + property + "=\n"
+		if !strings.Contains("\n"+good, unset) {
+			t.Fatalf("the recording does not have %s unset", property)
+		}
+		answer := strings.Replace("\n"+good, unset, "\n"+property+"="+value+"\n", 1)[1:]
+		err := agrees(answer, asInstalled(), neverTyped(t))
+		if err == nil || !strings.Contains(err.Error(), property+"="+value) || !strings.Contains(err.Error(), "changes what a path leads to") {
+			t.Errorf("%s=%s: %v", property, value, err)
+		}
+		// Unset, and then set on a second line.
+		if err := agrees(good+property+"="+value+"\n", asInstalled(), neverTyped(t)); err == nil || !strings.Contains(err.Error(), property+"=") {
+			t.Errorf("%s on a second line: %v", property, err)
+		}
+	}
+}
+
 // systemd 239, which RHEL 8 has, prints `[unprintable]` for three of the
 // settings whether they are made or not. Each is then asked for as the bus
 // has it, and only an empty list there is taken for unset.
@@ -428,6 +464,7 @@ func TestUnitStateDirIsNotReadFromAUnitSystemdDoesNotAnswerFor(t *testing.T) {
 	} {
 		o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: "/var/lib/6net", Interface: true, BinaryPath: "/usr/local/bin/6net"}
 		unitPath := installUnit(t, o)
+		startedBySystemd(t, o.Root)
 		o.Show = c.show
 		for what, read := range map[string]func() (any, error){
 			"UnitStateDir": func() (any, error) { return UnitStateDir(o) },
@@ -440,22 +477,26 @@ func TestUnitStateDirIsNotReadFromAUnitSystemdDoesNotAnswerFor(t *testing.T) {
 		}
 	}
 
-	// systemd is asked for the unit by its name, and for the properties that
-	// are compared.
+	// systemd is asked for the unit by its name: first for the properties
+	// that are compared with the file, and then for whether it is running.
 	o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: "/var/lib/6net", Interface: true, BinaryPath: "/usr/local/bin/6net"}
 	installUnit(t, o)
-	var askedUnit string
-	var askedProperties []string
+	var askedUnits []string
+	var askedProperties [][]string
+	loaded := systemdtest.AsWritten(o.Root)
 	o.Show = func(unit string, properties []string) (string, error) {
-		askedUnit, askedProperties = unit, properties
-		return systemdtest.AsWritten(o.Root)(unit, properties)
+		askedUnits, askedProperties = append(askedUnits, unit), append(askedProperties, properties)
+		return loaded(unit, properties)
 	}
 	if got, err := UnitStateDir(o); err != nil || got != "/var/lib/6net" {
 		t.Fatalf("UnitStateDir = %q, %v", got, err)
 	}
-	want := []string{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories", "DynamicUser", "PAMName", "InaccessiblePaths", "PrivateTmp", "ProtectHome", "PrivateDevices", "ProtectKernelModules", "LogNamespace"}
-	if askedUnit != recordedUnit || !slices.Equal(askedProperties, want) {
-		t.Fatalf("asked about %s for %v, want %s for %v", askedUnit, askedProperties, recordedUnit, want)
+	want := [][]string{
+		{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories", "DynamicUser", "PAMName", "InaccessiblePaths", "PrivateTmp", "ProtectHome", "PrivateDevices", "ProtectKernelModules", "LogNamespace"},
+		{"ActiveState", "MainPID"},
+	}
+	if !slices.Equal(askedUnits, []string{recordedUnit, recordedUnit}) || !slices.EqualFunc(askedProperties, want, slices.Equal[[]string]) {
+		t.Fatalf("asked about %v for %v, want %s twice for %v", askedUnits, askedProperties, recordedUnit, want)
 	}
 
 	// launchd is asked nothing.
@@ -724,10 +765,56 @@ func TestADirectoryInAPlaceTheDaemonHasToItselfIsARefusal(t *testing.T) {
 		"InaccessiblePaths: twice":               {good + "InaccessiblePaths=\n", "/var/lib/6net", "", "InaccessiblePaths 2 times"},
 		"InaccessiblePaths: elsewhere, unquoted": {set("InaccessiblePaths", "/srv /opt/x"), "/var/lib/6net", "", ""},
 	}
+	// leads is where each place that is a symbolic link leads, on the
+	// machine of a row. systemd mounts over the place a path leads to, so a
+	// directory there is the daemon's own whatever its path starts with.
+	type linked struct {
+		row
+		leads map[string]string
+	}
+	ostree := map[string]string{"/home": "/var/home"}
+	links := map[string]linked{
+		"ProtectHome where /home is a link, as on an ostree system": {row{set("ProtectHome", "yes"), "/var/home/kay/6net", "", "gives it a /home (which leads to /var/home) of its own"}, ostree},
+		"ProtectHome=tmpfs where /home is a link":                   {row{set("ProtectHome", "tmpfs"), "/var/home/kay/6net", "", "ProtectHome=tmpfs"}, ostree},
+		"ProtectHome and the place /home leads to itself":           {row{set("ProtectHome", "yes"), "/var/home", "", "ProtectHome=yes"}, ostree},
+		"ProtectHome off where /home is a link":                     {row{good, "/var/home/kay/6net", "", ""}, ostree},
+		"ProtectHome read-only where /home is a link":               {row{set("ProtectHome", "read-only"), "/var/home/kay/6net", "", ""}, ostree},
+		"ProtectHome and a name that starts as the place does":      {row{set("ProtectHome", "yes"), "/var/homes/kay/6net", "", ""}, ostree},
+		"ProtectHome and what is above where /home leads":           {row{set("ProtectHome", "yes"), "/var/lib/6net", "", ""}, ostree},
+		"ProtectHome by the name still, where /home is a link":      {row{set("ProtectHome", "yes"), "/home/kay/6net", "", "gives it a /home of its own"}, ostree},
+		"ProtectHome where /root is the link":                       {row{set("ProtectHome", "yes"), "/var/roothome/6net", "", "/root (which leads to /var/roothome)"}, map[string]string{"/root": "/var/roothome"}},
+
+		"PrivateTmp where /var/tmp is a link":                    {row{good, "/srv/realtmp/6net", "", "gives it a /var/tmp (which leads to /srv/realtmp) of its own"}, map[string]string{"/var/tmp": "/srv/realtmp"}},
+		"PrivateTmp where /tmp is a link":                        {row{good, "/mnt/scratch/a/6net", "", "/tmp (which leads to /mnt/scratch)"}, map[string]string{"/tmp": "/mnt/scratch"}},
+		"PrivateTmp off where /var/tmp is a link":                {row{set("PrivateTmp", "no"), "/srv/realtmp/6net", "", ""}, map[string]string{"/var/tmp": "/srv/realtmp"}},
+		"PrivateTmp, the directory and the place both by a link": {row{good, "/data/6net", "/srv/realtmp/data/6net", "PrivateTmp=yes"}, map[string]string{"/var/tmp": "/srv/realtmp"}},
+		"PrivateTmp and beside where /var/tmp leads":             {row{good, "/srv/realtmp.d/6net", "", ""}, map[string]string{"/var/tmp": "/srv/realtmp"}},
+
+		"PrivateDevices where /dev is a link":                 {row{set("PrivateDevices", "yes"), "/srv/dev/6net", "", "/dev (which leads to /srv/dev)"}, map[string]string{"/dev": "/srv/dev"}},
+		"ProtectKernelModules where /lib/modules is a link":   {row{set("ProtectKernelModules", "yes"), "/opt/modules/6net", "", "/lib/modules (which leads to /opt/modules)"}, map[string]string{"/lib/modules": "/opt/modules"}},
+		"LogNamespace where the journal's place is a link":    {row{set("LogNamespace", "x"), "/srv/journal/6net", "", "/run/systemd/journal (which leads to /srv/journal)"}, map[string]string{"/run/systemd/journal": "/srv/journal"}},
+		"no LogNamespace where the journal's place is a link": {row{good, "/srv/journal/6net", "", ""}, map[string]string{"/run/systemd/journal": "/srv/journal"}},
+		"where credentials are mounted, through a link":       {row{good, "/srv/creds/unit/6net", "", "/run/credentials (which leads to /srv/creds) is where systemd mounts"}, map[string]string{"/run/credentials": "/srv/creds"}},
+
+		"InaccessiblePaths: a link to above the directory":    {row{set("InaccessiblePaths", "/srv/link"), "/var/lib/6net", "", "hides /srv/link (which leads to /var/lib) from"}, map[string]string{"/srv/link": "/var/lib"}},
+		"InaccessiblePaths: a link to the directory":          {row{set("InaccessiblePaths", "/opt/x /srv/link"), "/var/lib/6net", "", "hides /srv/link (which leads to /var/lib/6net) from"}, map[string]string{"/srv/link": "/var/lib/6net"}},
+		"InaccessiblePaths: a link to somewhere else":         {row{set("InaccessiblePaths", "/srv/link"), "/var/lib/6net", "", ""}, map[string]string{"/srv/link": "/var/cache"}},
+		"InaccessiblePaths: a link to below the directory":    {row{set("InaccessiblePaths", "/srv/link"), "/var/lib/6net", "", ""}, map[string]string{"/srv/link": "/var/lib/6net/tailscale"}},
+		"InaccessiblePaths: a link, and the directory by one": {row{set("InaccessiblePaths", "/srv/link"), "/data/6net", "/var/lib/6net", "hides /srv/link (which leads to /var/lib) from"}, map[string]string{"/srv/link": "/var/lib"}},
+	}
 	for name, r := range rows {
+		links[name] = linked{row: r}
+	}
+	for name, r := range links {
 		want := asInstalled()
 		on(r.dir)(&want)
 		want.found = r.found
+		want.follow = func(place string) string {
+			if to, is := r.leads[place]; is {
+				return to
+			}
+			return place
+		}
 		answer := strings.Replace(r.answer, "--state-dir /var/lib/6net ", "--state-dir "+r.dir+" ", 1)
 		err := agrees(answer, want, neverTyped(t))
 		switch {
@@ -738,6 +825,47 @@ func TestADirectoryInAPlaceTheDaemonHasToItselfIsARefusal(t *testing.T) {
 		case err != nil && strings.Contains(err.Error(), "the state directory, ") && !strings.Contains(err.Error(), "the state directory, "+r.dir):
 			t.Errorf("%s: the refusal names another directory than %s: %v", name, r.dir, err)
 		}
+	}
+}
+
+// A place is followed on the machine itself when nothing stands in for it,
+// and UnitStateDir hands the comparison the machine's own answer: with a
+// link standing where a hidden path is named, a unit on the directory the
+// link leads to is refused.
+func TestAPlaceIsFoundThroughItsLinks(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "real", "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(filepath.Join(base, "real"), link); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "real", "state")
+	if at, is := (loaded{}).under(dir, link); !is || at != filepath.Join(base, "real") {
+		t.Fatalf("under(%q, %q) = %q, %t", dir, link, at, is)
+	}
+	if at, is := (loaded{}).under(filepath.Join(base, "other"), link); is {
+		t.Fatalf("a directory beside the place is under it, at %q", at)
+	}
+
+	o := asLoaded(Options{GOOS: "linux", Root: t.TempDir(), StateDir: dir, Interface: true, BinaryPath: "/usr/local/bin/6net"})
+	installUnit(t, o)
+	show := o.Show
+	o.Show = func(unit string, properties []string) (string, error) {
+		answer, err := show(unit, properties)
+		return strings.Replace(answer, "InaccessiblePaths=\n", "InaccessiblePaths="+link+"\n", 1), err
+	}
+	if got, err := UnitStateDir(o); err == nil || !strings.Contains(err.Error(), "hides "+link+" (which leads to "+filepath.Join(base, "real")+")") {
+		t.Fatalf("UnitStateDir = %q, %v: want a refusal that says where the hidden path leads", got, err)
+	}
+	// And what stands in for the machine is asked in its place.
+	o.Found = func(place string) string { return place }
+	if got, err := UnitStateDir(o); err != nil || got != dir {
+		t.Fatalf("UnitStateDir = %q, %v, with the link left unfollowed", got, err)
 	}
 }
 

@@ -10,12 +10,14 @@
 package systemdtest
 
 import (
+	"cmp"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,8 +28,11 @@ import (
 // own `<unit>.d` there as its drop-ins, without applying them. A unit with
 // no file there is not found.
 //
-// The value is what supervise.Options.Show takes.
+// The value is what supervise.Options.Show takes. Making it marks root as a
+// machine systemd started, which is the directory /run/systemd/system: the
+// client asks nothing of a machine without it.
 func AsWritten(root string) func(unit string, properties []string) (string, error) {
+	_ = os.MkdirAll(filepath.Join(root, "run/systemd/system"), 0o755)
 	return func(unit string, properties []string) (string, error) {
 		fragment := filepath.Join(root, "etc/systemd/system", unit)
 		text, err := os.ReadFile(fragment)
@@ -118,6 +123,10 @@ type Answer struct {
 	DropInPaths []string
 	// PrivateTmp is whether the service is given a /tmp of its own.
 	PrivateTmp bool
+	// ActiveState is the state the service is in, "inactive" when empty, and
+	// MainPID its daemon's process, 0 for none.
+	ActiveState string
+	MainPID     int
 }
 
 // Show is what `systemctl show <unit> -p <properties>` prints of it on
@@ -129,6 +138,7 @@ func (a Answer) Show(properties []string) string {
 			b.WriteString(name + "=" + value + "\n")
 		}
 	}
+	put("MainPID", strconv.Itoa(a.MainPID))
 	for _, argv := range a.Commands {
 		put("ExecStart", "{ path="+argv[0]+" ; argv[]="+strings.Join(argv, " ")+" ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
 	}
@@ -147,6 +157,7 @@ func (a Answer) Show(properties []string) string {
 	}
 	put("Names", a.Unit)
 	put("LoadState", a.LoadState)
+	put("ActiveState", cmp.Or(a.ActiveState, "inactive"))
 	put("FragmentPath", a.FragmentPath)
 	put("DropInPaths", strings.Join(a.DropInPaths, " "))
 	put("NeedDaemonReload", "no")

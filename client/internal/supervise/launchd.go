@@ -43,7 +43,14 @@ func RenderLaunchd(u Unit) (string, error) {
 			return "", fmt.Errorf("supervise: %s, %q, %s, which a launchd property list cannot hold. Use one without", path.name, path.value, what)
 		}
 	}
+	return renderLaunchd(u), nil
+}
 
+// renderLaunchd is the plist for u as it is written, with nothing about u
+// checked. RenderLaunchd checks, and is the only one that writes a file; the
+// reader renders what it read again to see that the file is that and no
+// more (launchdStateDir).
+func renderLaunchd(u Unit) string {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
@@ -74,7 +81,7 @@ func RenderLaunchd(u Unit) (string, error) {
 	b.WriteString("\t<string>" + escapeXML(u.stderrPath()) + "</string>\n")
 	b.WriteString("</dict>\n")
 	b.WriteString("</plist>\n")
-	return b.String(), nil
+	return b.String()
 }
 
 // escapeXML makes a path safe to sit between plist tags. A path with an

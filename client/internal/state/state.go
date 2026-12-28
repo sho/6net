@@ -38,6 +38,8 @@ type Store struct {
 	writeJSONOverride func(string, any, os.FileMode) error
 	// onSync is told each time a durable write reaches the disk. Tests only.
 	onSync func(what string)
+	// held is the directory Exclusive locked, for a store it made: see Held.
+	held *os.File
 }
 
 func DefaultDir() string { return product.Default().UserDir() }

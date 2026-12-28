@@ -26,6 +26,9 @@ type Service struct {
 	// unit is a file under a directory of its own (supervise.Options.Show).
 	show     func(unit string, properties []string) (string, error)
 	property func(unit, property string) (string, error)
+	// process stands in for /proc: the command line of the service's daemon
+	// (supervise.Options.Process).
+	process func(pid int) ([]string, error)
 }
 
 func (s Service) Installed() bool {
@@ -34,7 +37,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.

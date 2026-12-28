@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -181,7 +182,8 @@ func SameDir(d *os.File, dir string) bool {
 // directory the system finds by that path. They are the same directory
 // because dir is plain, which is why one that is not is refused
 // (ErrUncleanDir) and not made plain here: the caller's other uses of the
-// path would still be of the one it gave.
+// path would still be of the one it gave. They stay the same directory for
+// as long as nobody renames it away, which the store can be asked (Held).
 //
 // Ownership covers staging, the whole of a session and leaving. The lock is on
 // the directory itself, so unlinking a file in it never lets a second writer
@@ -205,5 +207,25 @@ func Exclusive(dir string, fn func(*Store) error) error {
 	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return ErrBusy
 	}
-	return fn(&Store{Dir: dir})
+	return fn(&Store{Dir: dir, held: d})
+}
+
+// ErrReplaced is a state directory whose path has come to name another
+// directory than the one that is held.
+var ErrReplaced = errors.New("was replaced by another directory while it was held")
+
+// Held is nil while the store's path still names the directory Exclusive
+// locked for it, and ErrReplaced, with the path, once it names another.
+//
+// The lock is on the directory and the store's files are reached by its
+// path. A path that is renamed away, with another directory put in its
+// place, leaves the lock on the first and every read and write going to the
+// second. Whatever cannot be taken back (a device withdrawn, an identity
+// deleted) asks this first, and does nothing to a directory it does not
+// hold. A store that Exclusive did not make holds nothing, and is nil.
+func (s *Store) Held() error {
+	if s.held == nil || SameDir(s.held, s.Dir) {
+		return nil
+	}
+	return fmt.Errorf("the state directory, %s, %w", s.Dir, ErrReplaced)
 }
