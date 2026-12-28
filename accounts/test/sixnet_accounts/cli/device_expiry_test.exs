@@ -1104,6 +1104,39 @@ defmodule SixnetAccounts.Cli.DeviceExpiryTest do
       assert for({node, _call} <- expiry_calls(), do: node) == [busy, next]
     end
 
+    # The queue as a started service has it: a second Oban on the same
+    # table, with the queues the configuration gives, which the tests' own
+    # Oban does not start. The job is its own process on its own connection.
+    test "is told by the running queue once the login has committed, with nothing asked of it", %{
+      ada: ada
+    } do
+      node = device!(ada, sign_in_expires_at: in_days(-3)).node_id
+      Req.Test.set_req_test_to_shared()
+      on_exit(&Req.Test.set_req_test_to_private/0)
+      queues = Application.fetch_env!(:sixnet_accounts, Oban)[:queues]
+
+      start_supervised!(
+        {Oban,
+         name: __MODULE__.Running,
+         repo: Repo,
+         queues: [sign_ins: queues[:sign_ins]],
+         plugins: false,
+         peer: false,
+         stage_interval: 100}
+      )
+
+      assert {:ok, %{access_token: _text}} = poll(approved_login!(ada, %{"node_id" => node}))
+      assert_receive {:control, %{method: "PUT", path: "/nodes/" <> rest}}, 5_000
+      assert rest == node <> "/claim-expiry"
+
+      assert Enum.any?(1..200, fn _try ->
+               match?(%Device{sign_in_expiry_send: nil}, Repo.get!(Device, node)) or
+                 (Process.sleep(25) && false)
+             end)
+
+      assert queued() == []
+    end
+
     # Three logins on one device, each approved, picked up in the same moment
     # while the control API answers nothing.
     test "answers every poll of three logins on the device though the control API is silent, the newest token to its caller",
