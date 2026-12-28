@@ -12,9 +12,9 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
-about four for g to j (`--accounts`).
+and the relay and takes some minutes. Later runs take about fifteen minutes on
+a Mac: between six and seven for scenarios a to f and m (`--no-accounts`) and
+about eight for g to j and p to r (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -148,13 +148,13 @@ ten without.
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
   removing a device. Not GitHub or passkeys, invitations, shared
   organisations, `6net policy`, `tag` or `link`, or closing an account.
-- **No `6net leave` or `6net logout` command.** Both begin with the machine's
-  installed 6net service, and the machine a stack runs on may be a 6net
-  device. With a service installed they [refuse a device kept in another
-  directory](#what-it-found), as every device of a stack is. The probe calls
-  what `6net leave` calls after that step. `6net logout` is not run at all.
-- **No device in two tenants.** A device shared by two tenants
-  (`/overlay/enroll/attach`) is [planned](#planned).
+- **No `6net leave` or `6net logout` command that removes anything.** Both
+  begin with the machine's installed 6net service, and the machine a stack
+  runs on may be a 6net device. With a service installed they [refuse a device
+  kept in another directory](#what-it-found), as every device of a stack is.
+  The probe calls what `6net leave` calls after that step. The command itself
+  runs once, in CI, where it must refuse before that step (scenario p).
+  `6net logout` is not run at all.
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
 
 ## The probe
@@ -204,8 +204,8 @@ In CI, [`.github/workflows/stack.yml`](../.github/workflows/stack.yml) runs it
 on each pull request that touches `client/`, `control/`, `accounts/` or
 `stack/`, and by hand, where a head revision can be given. It runs as two jobs
 side by side, `--no-accounts` and `--accounts`, each with a PostgreSQL of its
-own. The first run of each took about eight minutes, and with its builds
-cached about six for `--no-accounts` and about four for `--accounts`.
+own. With its builds cached, `--no-accounts` takes about seven minutes and
+`--accounts` about ten.
 
 ## Bumping the lock
 
