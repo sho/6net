@@ -31,6 +31,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrants
+  alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.TenantView
@@ -1261,6 +1262,14 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert waits.() == :awaiting_gateway
       assert head_world(one.server) == held
 
+      # The changes the head is sent that name the peer, since here.
+      cursor = Store.tail()
+
+      told = fn ->
+        {:ok, changes} = Store.changes_since(cursor)
+        for %{node_id: node_id} = change <- changes, node_id == one.server, do: change
+      end
+
       lapse!(one, laptop)
 
       # The peer's World is the one it held, less every rule the device is
@@ -1268,15 +1277,23 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       world = head_world(one.server)
       assert waits.() == :awaiting_gateway
       assert world["revision"] > held["revision"]
+
+      # The head is told of it by a change that names the peer. One that
+      # named only the device would wake the device and not the peer, which
+      # would keep the device as a peer by the map it was last sent.
+      revision = world["revision"]
+      assert [%{kind: "world", world_revision: ^revision}] = told.()
       refute names?(world, theirs)
       assert world["filters"] == Enum.reject(held["filters"], &names?(&1, theirs))
       assert world["filters"] != []
       assert Map.drop(world, ~w(revision filters)) == Map.drop(held, ~w(revision filters))
 
-      # Rendered again, the same World is not written twice.
+      # Rendered again, the same World is not written twice, nor the head
+      # told twice.
       {:ok, _jobs} = RenderWorker.enqueue([one.server])
       run_jobs()
       assert head_world(one.server) == world
+      assert [_one_change] = told.()
 
       # The device has none of those addresses, and the tenant is told the
       # path is closed.
@@ -1302,12 +1319,15 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       held = head_world(two.server)
 
       gateway!(two, :declared)
+      cursor = Store.tail()
       lapse!(one, laptop)
       {:ok, _jobs} = RenderWorker.enqueue([two.server])
       run_jobs()
 
       assert Repo.get!(RenderMark, two.server).outcome == :awaiting_gateway
       assert head_world(two.server) == held
+      {:ok, changes} = Store.changes_since(cursor)
+      refute Enum.any?(changes, &(&1.node_id == two.server))
     end
 
     defp latest(schema, laptop) do

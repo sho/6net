@@ -127,6 +127,27 @@ defmodule Sixnet.Overlay.RenderWorker do
       waits would go on admitting whatever came from an address its tenant
       had been told was out.
 
+      Leaving the rule would be safe only if three things held of the head,
+      and the third does not. They are as its source reads
+      (`6net-dev/headscale`, branch `registry-v2`), not as anything here has
+      run it:
+
+        1. A node is told of a peer only while the peer's own World holds an
+           address that this node's rules name (`rewriteWorldPeers`). Holds.
+        2. A node may send only from the addresses of its own World, each as
+           a `/128` (`applyWorldAddresses`). Holds.
+        3. A node is told again when a peer's World changes. Does not hold. A
+           change names one node, and the head drops that node's cached World
+           and sends an update to that node alone. A peer whose own World did
+           not change is not woken by it.
+
+      So a lapse that rewrote only the device's World would leave a waiting
+      peer with the device as a peer, by the map it was last sent, until
+      something else moved the peer's own World. Writing the peer's World
+      without the rule is what tells it: `Store.put_world/4` appends a change
+      that names the peer, in the same transaction, and the head sends the
+      peer its update for that.
+
       What that costs is the way back. Nothing can be put into a World that
       cannot be rendered, so a peer that returns, by a renewed claim or a
       reopened organization, is not given its rule again in the World of a
