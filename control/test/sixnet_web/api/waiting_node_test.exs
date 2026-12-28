@@ -689,6 +689,37 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
       end
     end
 
+    # A tenant that takes a person out of every network does not leave the
+    # person's device like this. The device is removed.
+    test "is not what a device is left as when its person is taken out of every network",
+         %{one: one, laptop: laptop} do
+      [first, second] = one.networks
+      run_jobs()
+      head = Repo.get!(Node, laptop.id).head_node_id
+
+      call!(one.credential, :delete, members(first, one.person), 200)
+      run_jobs()
+      assert Repo.get!(Node, laptop.id).status == :active
+      assert [_one_address] = head_world(laptop)["addresses"]
+
+      call!(one.credential, :delete, members(second, one.person), 200)
+      run_jobs()
+      assert Repo.get!(Node, laptop.id).status == :revoked
+      {:ok, changes} = Store.changes_since(0, limit: 10_000)
+
+      assert %{kind: "removed"} =
+               changes |> Enum.filter(&(&1.node_id == laptop.id)) |> List.last()
+
+      secret = Application.get_env(:sixnet, Sixnet.Overlay)[:head_shared_secret]
+
+      conn =
+        build_conn()
+        |> put_req_header("authorization", "Bearer " <> secret)
+        |> get("/overlay/head/world/#{head}")
+
+      assert json_response(conn, 404) == %{"error" => "removed"}
+    end
+
     for {peer, title} <- [rendered: "is rendered whole", waiting: "waits for a gateway"] do
       test "has no address, name or rule in its World, and neither has a peer that #{title}",
            %{one: one, laptop: laptop} do
