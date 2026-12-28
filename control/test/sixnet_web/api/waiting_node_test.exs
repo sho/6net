@@ -656,6 +656,36 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
           do: port
     end
 
+    # A World as a release before no policy opened anything at the gateway
+    # left it: with the rule a policy of the time drew from the laptop to the
+    # gateway's address, for tcp on the port, beside the rule to the
+    # listener, and in the order a render writes its rules. Stored for each
+    # node as its newest.
+    defp drawn_by_an_earlier_release!(nodes, from, to, port) do
+      drawn = %{
+        "src" => from <> "/128",
+        "dst" => to <> "/128",
+        "protos" => [6],
+        "port_ranges" => [[port, port]]
+      }
+
+      for node <- nodes do
+        %{renderer_version: version, rendered: rendered} = Store.latest_world(id(node))
+        refute drawn in rendered["filters"]
+
+        filters =
+          Enum.sort_by(
+            [drawn | rendered["filters"]],
+            &{&1["src"], &1["dst"], &1["protos"] || [], &1["port_ranges"]}
+          )
+
+        {:ok, _stored} =
+          Store.put_world(Repo, id(node), version, %{rendered | "filters" => filters})
+      end
+
+      :ok
+    end
+
     test "while the gateway has its place in the network, and loses it when that place is ended",
          %{one: one, laptop: laptop} do
       [_first, second] = one.networks
@@ -692,10 +722,12 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
                })
     end
 
-    # The way to the gateway is its listener's port. Anything else that led
-    # to the gateway's address is a path like another, at both its ends: the
-    # gateway waits too, and the address is its own.
-    test "and loses a rule its network's policy drew to the gateway's address when the policy is edited",
+    # The way to the gateway is its listener's port. No policy opens anything
+    # else at the gateway's address, and one that asks is drawn at neither
+    # end. A World that an earlier release stored may hold what a policy of
+    # the time drew there: it is a path like another, and goes at both ends
+    # with the next render, though the node waits and the address is spared.
+    test "and loses a rule an earlier release's policy drew to the gateway's address",
          %{one: one, laptop: laptop} do
       [_first, second] = one.networks
       gateway = Grants.gateway_service(second)
@@ -710,16 +742,16 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
       admits? = fn node -> 9999 in ports_to(node, here, there) end
 
       doors!(one, ["box:9000", "door:9999"])
-      assert admits?.(laptop) and admits?.(gateway.node_id) and allowed?.()
+      refute admits?.(laptop) or admits?.(gateway.node_id) or allowed?.()
+      listener = ports_to(laptop, here, there)
+      assert gateway.port in listener
+
+      drawn_by_an_earlier_release!([laptop, gateway.node_id], here, there, 9999)
+      assert admits?.(laptop) and admits?.(gateway.node_id)
 
       gateway!([second], :declared)
       assert outcome(laptop) == :awaiting_gateway
       assert outcome(gateway.node_id) == :awaiting_gateway
-      assert admits?.(laptop) and admits?.(gateway.node_id)
-      listener = ports_to(laptop, here, there) -- [9999]
-      assert gateway.port in listener
-
-      doors!(one, ["box:9000"])
       refute allowed?.()
 
       refute admits?.(laptop), "the laptop's World still lets it reach the gateway on 9999"
@@ -741,7 +773,11 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
       here = address!(second, laptop.id)
       records = fn node -> Enum.filter(head_world(node)["dns"], &(&1["addr"] == there)) end
 
+      # The policy asks for a port at the gateway and is given none there. A
+      # World of an earlier release may hold it.
       doors!(one, ["door:9999"])
+      assert ports_to(laptop, here, there) == [old.port]
+      drawn_by_an_earlier_release!([laptop, old.node_id], here, there, 9999)
       held = head_world(laptop)
       assert Enum.sort(ports_to(laptop, here, there)) == Enum.sort([old.port, 9999])
       assert [%{"name" => "sixnet.internal"}] = records.(laptop)
