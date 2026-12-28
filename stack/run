@@ -449,6 +449,27 @@ start_relay() {
   wait_until 30 "the relay" http_ok "http://127.0.0.1:$RELAY_PORT/derp/probe"
 }
 
+# launch_gateway [FILE]: starts the gateway's process. FILE is the key it
+# joins with the first time. After that its state directory is its identity,
+# and it is started with none.
+launch_gateway() {
+  (
+    if [ -n "${1:-}" ]; then
+      while IFS= read -r line; do
+        case $line in OVERLAY_*=*) export "$line" ;; esac
+      done < "$1"
+    fi
+    set -a
+    OVERLAY_HEAD_URL=$HEAD OVERLAY_HOSTNAME=gateway OVERLAY_STATE_DIR=$RUN/gateway
+    OVERLAY_UPSTREAM=http://127.0.0.1:$NODE_PORT OVERLAY_LEASE_ADDR=127.0.0.1:$LEASE_PORT
+    OVERLAY_INGRESS_SECRET=$(cat "$RUN/secrets/ingress")
+    TS_DEBUG_USE_DERP_HTTP=1
+    exec "$RUN/bin/6net-gateway"
+  ) >> "$RUN/log/gateway.log" 2>&1 &
+  echo $! > "$RUN/pids/gateway"
+  disown
+}
+
 # The gateway, the way control/README.md's "The gateway" says: mint its key,
 # start it with that file as its environment, and run the command again once
 # it has joined.
@@ -457,19 +478,7 @@ start_gateway() {
   mkdir -m 700 "$RUN/gateway"
   control_eval "Sixnet.Release.bootstrap_gateway(\"$file\")" > "$RUN/log/bootstrap.log" 2>&1 ||
     die "the gateway's key was not minted: $(tail -n 3 "$RUN/log/bootstrap.log" | redact)"
-  (
-    while IFS= read -r line; do
-      case $line in OVERLAY_*=*) export "$line" ;; esac
-    done < "$file"
-    set -a
-    OVERLAY_HEAD_URL=$HEAD OVERLAY_HOSTNAME=gateway OVERLAY_STATE_DIR=$RUN/gateway
-    OVERLAY_UPSTREAM=http://127.0.0.1:$NODE_PORT OVERLAY_LEASE_ADDR=127.0.0.1:$LEASE_PORT
-    OVERLAY_INGRESS_SECRET=$(cat "$RUN/secrets/ingress")
-    TS_DEBUG_USE_DERP_HTTP=1
-    exec "$RUN/bin/6net-gateway"
-  ) > "$RUN/log/gateway.log" 2>&1 &
-  echo $! > "$RUN/pids/gateway"
-  disown
+  launch_gateway "$file"
 
   # The second run refuses until the gateway has joined the head.
   local deadline=$((SECONDS + 60))
