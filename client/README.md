@@ -2017,10 +2017,13 @@ discarded for it (`Options.ReplaceIdentity`). That install changes the
 daemon's state directory, and it does so with the daemon stopped and the
 directory held:
 
-1. It refuses what it can refuse by reading: a second identity without
-   `ReplaceIdentity`, an enrollment that has run out or has less than a
-   minute left, a binary or a directory root would not run a daemon from,
-   a unit that is masked. Nothing is written.
+1. It refuses what it can refuse by reading or by asking: a second identity
+   without `ReplaceIdentity`, an enrollment that has run out or has less
+   than a minute left, a binary or a directory root would not run a daemon
+   from, a unit systemd has as masked, a service that is installed to run
+   the daemon on another state directory, a state directory on a file system
+   that takes no locks, and a state directory that something other than the
+   service holds. Nothing is written, and nothing is stopped.
 2. It places the binary, makes the directories and gives them to the account
    the daemon runs as, writes the unit, and has systemd read it.
 3. It stops the service, when the service has a daemon or is between two
@@ -2052,12 +2055,34 @@ its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
 and install again, to become a new device; or install again once that
 enrollment has run out, to stay the device the machine is.
 
-An install over a masked unit (`systemctl mask`, which puts a link to
-`/dev/null` where the unit's file goes) is refused the same way, whether or
-not it has anything to stage, `6net install` included: `supervise.ErrUnitMasked`,
-"the unit is masked", and `systemctl unmask` with the unit's name, which is
-what undoes it. Before, the unit's text was written through the link and
-lost, and the install went on to fail at the start with systemd's own word.
+An install of a masked unit is refused the same way, whether or not it has
+anything to stage, `6net install` included: `supervise.ErrUnitMasked`, "the
+unit is masked". systemd is asked what it has (`LoadState`), so the mask is
+refused wherever it is: a link to `/dev/null` or an empty file in
+`/etc/systemd/system` (`systemctl mask`), in `/etc/systemd/system.control`,
+which systemd reads first, or in `/run/systemd/system` (`systemctl mask
+--runtime`, which masks a unit that has no file in `/etc`). The error names
+the file that masks it, when systemd says which or it is found where systemd
+looks, and what takes it away: `systemctl unmask` with the unit's name for a
+mask in `/etc/systemd/system`; for one anywhere else, which `unmask` does
+not reach on every systemd, removing the file and `systemctl daemon-reload`.
+When systemd cannot be asked, the install is refused with nothing written.
+Under a root that is not the machine's own (`Options.Root`, an image being
+made) there is no systemd to ask about the units in it, and only the link in
+`/etc/systemd/system` is read: an empty unit file there is written over, as
+any unit file is. Before, the unit's text was written through the link and
+lost, and the install went on to fail at the start with systemd's own word;
+a mask anywhere but that one link was not seen, and an install with an
+identity to discard discarded it and then could not start the service.
+
+An install that has an enrollment to stage is refused when the service that
+is installed runs the daemon on another state directory than the one the
+install was given (`supervise.ErrUnitElsewhere`). It would stop the daemon
+where the device is and start one on the directory it was given, and a
+refusal after that would leave the device with nothing running it. A unit
+that does not read back as one this package wrote is not refused, since
+which directory it runs on is not known; nothing such an install says
+afterwards claims that the service is back on the identity it had.
 
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to
@@ -2072,15 +2097,19 @@ daemon can come up on, and the error says what is left and what to run.
 | Fails at | The state directory | The service | The error |
 | --- | --- | --- | --- |
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
+| 1, the state directory is on a file system that takes no locks | As it was. Nothing was written anywhere. | As it was. | `state.ErrNoLocks`, 2. |
+| 1, the state directory is held and the service is not running | As it was. Nothing was written anywhere. | As it was. | `state.ErrBusy`, 75. |
 | 2, the binary, a directory, the unit, systemd reading it, or systemd not answering whether the service runs | As it was. | Never stopped. | Plain. |
-| 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. | Plain. |
-| 4, the directory is held by something that is not the service | As it was. | Started again if it was stopped. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
+| 4, the directory is still held after the stop | As it was. | Started again if it was stopped. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 4, the install is called off (its context ends) during the stop | As it was. | Started again. | Plain. |
 | 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
 | 6, before anything was removed | As it was. | Started again. | Plain. |
 | 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
-| 7, staging | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
+| 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
+| 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
 | 7, giving it to the daemon's account | The enrollment is staged, and is root's. | Left stopped. | Plain. Install again hands it over and starts the service. |
-| 7, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand. |
+| 7, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
 | 8, the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
 
 "As it was" is about what the directory holds. Step 2 makes the directory
@@ -2098,6 +2127,48 @@ would do the same thing again.
 An identity that has been discarded is not put back. After the discard has
 begun, the way on is the same command while the enrollment is alive. Once it
 has run out, the machine needs a new enrollment.
+
+The rows from the discard on are exit 1, and they are the ones with a time
+limit: the device has no identity until the same command is run again, and
+that works only while the enrollment is alive. A recipe that gives up on 1
+leaves such a device with no identity until a person acts within that time.
+
+One row is not mended by the same command. When the enrollment could not be
+cleared from where it came, the service has been started and the daemon
+joins on the staged copy, which spends it. The copy that is left looks like
+an enrollment nobody has used. An install that found it would stage it over
+the one the daemon is joining on, and one told to replace the identity would
+discard the identity the daemon has just earned, for material the head will
+not take twice. So that copy is deleted by hand, and the install is not run
+again to mend it. The error says both.
+
+Once the directory is being changed, from the discard on, the install no
+longer stops for its context: it finishes on one of its own, with two
+minutes to do it in. A context that ends before that, during the stop, ends
+the install with the directory as it was and the service started again, and
+that start does not use the ended context either.
+
+The person's state directory is opened once, when the enrollment is read
+from it, and the enrollment is cleared through that open directory. A name
+that has been made to lead somewhere else in the meantime is not followed.
+
+An install that is killed has nothing to say. What it leaves, by where it
+was killed:
+
+| Killed after | The state directory | The service | The daemon's next start | The next install |
+| --- | --- | --- | --- | --- |
+| The unit is written, before systemd reads it | The identity, whole. | Running as it was started. | Takes the new unit, once systemd has read it. | The same command goes through. A plain install finds the unit unchanged and does not restart the daemon. |
+| The stop, before or with the lock | The identity, whole. | Stopped. Only a reboot starts it. | Runs on the identity. | The same command, or a plain install, starts it. |
+| Part of the discard | `node.json` without the rest. | Stopped. | Refused by the head. | The same command with `ReplaceIdentity` discards the rest and goes on. Without it, the refusal names a node that is half gone. |
+| The discard, before staging | Neither an identity nor an enrollment. | Stopped. | Ends at once with 2, and is not started again. | The same command stages. A plain install refuses a machine that is not enrolled. |
+| Staging, before the enrollment is given to the daemon's account | The enrollment, root's. | Stopped. | A daemon that is not root cannot read it, and is restarted every two seconds. | Any install hands it over and starts the service. |
+| The hand-over, before the enrollment is cleared from where it came | The enrollment, and its copy where it came from. | Stopped. | Joins. | The same command stages the same one again, while no daemon has joined on it. After one has, the copy is spent: see above. |
+| The lock is let go, before the start | The enrollment. | Stopped. | Joins, if in time. | A plain install starts the service. |
+
+A kill after the stop always leaves the daemon down, and nothing on the
+machine says that an install did it: `6net status` reads the daemon's last
+report, which is called stale once it is 90 seconds old. The lock goes with
+the process, so nothing is left held.
 
 The unit is written and read by systemd at step 2, before the stop. When the
 install then fails at steps 3 to 5, a service it stopped is started again

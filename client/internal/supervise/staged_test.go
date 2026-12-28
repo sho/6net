@@ -24,9 +24,15 @@ type stepped struct {
 	// before is given each command as one line. An error it answers is the
 	// command's failure, and the command does nothing.
 	before func(line string) error
+	// given is told each command with the context it was given, for a test
+	// of which context that is.
+	given func(ctx context.Context, line string)
 }
 
 func (s *stepped) Run(ctx context.Context, name string, args ...string) error {
+	if s.given != nil {
+		s.given(ctx, strings.Join(append([]string{name}, args...), " "))
+	}
 	if s.before != nil {
 		if err := s.before(strings.Join(append([]string{name}, args...), " ")); err != nil {
 			s.calls = append(s.calls, append([]string{name}, args...))
@@ -140,6 +146,15 @@ func says(t *testing.T, err error, phrases ...string) {
 			t.Errorf("the error does not say %q:\n%v", phrase, err)
 		}
 	}
+}
+
+// grace is how long launchd is waited for to let go of a label, for the
+// length of a test.
+func grace(t *testing.T, d time.Duration) {
+	t.Helper()
+	was := unloadGrace
+	unloadGrace = d
+	t.Cleanup(func() { unloadGrace = was })
 }
 
 // ranLast is the last command the runner was given.
@@ -423,14 +438,25 @@ func TestAStopThatIsRefusedLeavesTheIdentityWhole(t *testing.T) {
 		opts, runner, node := replacing(t, "darwin")
 		c := commandsOf(t, opts)
 		before := everything(t, opts.StateDir)
+		// It is waited for all the same, since launchd can say a bootout
+		// failed and let the label go: here it never does.
+		grace(t, 300*time.Millisecond)
+		prints := 0
 		runner.before = func(line string) error {
-			if line == c.stop {
+			switch {
+			case line == c.stop:
 				return errors.New("Boot-out failed: 150: Operation not permitted while System Integrity Protection is engaged")
+			case strings.HasPrefix(line, "launchctl print "):
+				prints++
 			}
 			return nil
 		}
 		err := Install(context.Background(), opts, runner)
-		says(t, err, "stopping io.6net.connector", "Boot-out failed", "the identity of node node_01 is whole", "The supervisor still holds io.6net.connector")
+		says(t, err, "stopping io.6net.connector", "Boot-out failed", "the identity of node node_01 is whole", "The supervisor still holds io.6net.connector",
+			"If it lets go of it later, nothing loads it again: `"+c.resume+"` does")
+		if prints < 4 {
+			t.Errorf("launchd was asked about the label %d times: before the stop, at least twice while it was waited for, and by the refusal", prints)
+		}
 		if wasRun(runner, c.start) {
 			t.Errorf("a label launchd still holds was bootstrapped:\n%v", runner.argv())
 		}
@@ -484,20 +510,108 @@ func TestADirectoryStillHeldAfterTheStopIsBusyAndNothingIsDiscarded(t *testing.T
 }
 
 // The same, with no service running: the directory is held by something
-// that is not the service, and a first install changes nothing in it.
-func TestADirectoryHeldWithNoServiceRunningIsBusy(t *testing.T) {
+// that is not the service. It is found by asking, before anything is
+// written, so that a caller that tries again every few seconds does not
+// write the unit and give the directory away each time, under whatever
+// holds it.
+func TestADirectoryHeldWithNoServiceRunningIsBusyBeforeAnythingIsWritten(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			opts := options(t, goos)
+			asked := 0
+			opts.Show = saysRunning("inactive", "0", &asked)
+			seedEnrollment(t, opts.SourceStateDir)
+			release, err := state.Occupy(opts.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			runner := &stepped{fakeRunner: &fakeRunner{}}
+
+			err = Install(context.Background(), opts, runner)
+			if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
+				t.Fatalf("Install = %v (exit code %d), want busy and %d", err, code, exitcodes.Temporary)
+			}
+			says(t, err, "It is not the installed service, which is not running", "Nothing was written, and nothing was stopped",
+				"Run install again once the directory is free")
+			p, _ := platformFor(opts.withDefaults())
+			for _, path := range []string{p.unitPath, opts.LogDir} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s was written: %v", path, err)
+				}
+			}
+			for _, line := range runner.argv() {
+				// launchd is asked whether it holds the label, and nothing
+				// else is run: no account made, nothing given away.
+				if !strings.HasPrefix(line, "launchctl print ") {
+					t.Errorf("ran %q:\n%v", line, runner.argv())
+				}
+			}
+			if got := namesIn(t, opts.StateDir); len(got) != 0 {
+				t.Errorf("the state directory holds %v", got)
+			}
+			if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
+				t.Errorf("the person's enrollment was touched: %+v", got)
+			}
+		})
+	}
+}
+
+// A directory that is held with the installed service running is held by
+// its daemon, which is as it should be: the install goes on, stops it, and
+// takes the directory then.
+func TestADirectoryHeldByTheServicesOwnDaemonIsNoRefusal(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			opts, runner, _ := replacing(t, goos)
+			c := commandsOf(t, opts)
+			daemon, err := state.Occupy(opts.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer daemon()
+			runner.before = func(line string) error {
+				if line == c.stop {
+					daemon()
+				}
+				return nil
+			}
+			if err := Install(context.Background(), opts, runner); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
+				t.Errorf("staged %+v, want %+v", got, mintedEnrollment())
+			}
+			if ranLast(runner) != c.start {
+				t.Errorf("the last command was %q, want the start:\n%v", ranLast(runner), runner.argv())
+			}
+		})
+	}
+}
+
+// Something that takes the directory after it was asked about, with no
+// service running, is found at the lock: busy, with what was written by
+// then said.
+func TestADirectoryTakenWhileAFirstInstallWritesIsBusy(t *testing.T) {
 	opts := options(t, "linux")
 	asked := 0
 	opts.Show = saysRunning("inactive", "0", &asked)
 	seedEnrollment(t, opts.SourceStateDir)
-	release, err := state.Occupy(opts.StateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
 	runner := &stepped{fakeRunner: &fakeRunner{}}
+	taken := false
+	runner.before = func(line string) error {
+		if !taken {
+			taken = true
+			release, err := state.Occupy(opts.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(release)
+		}
+		return nil
+	}
 
-	err = Install(context.Background(), opts, runner)
+	err := Install(context.Background(), opts, runner)
 	if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
 		t.Fatalf("Install = %v (exit code %d), want busy and %d", err, code, exitcodes.Temporary)
 	}
@@ -544,14 +658,22 @@ func TestARestartThatFailsAfterARefusalIsReported(t *testing.T) {
 					return nil
 				}
 				if !held && goos == "darwin" {
-					// launchd let the label go and then said the bootout
-					// had failed.
-					runner.fakeRunner.fail = map[string]error{}
+					// launchd said the bootout had failed and held the label
+					// for as long as it was waited for, and had let it go
+					// by the time the install came to say so.
+					grace(t, -time.Second)
 					inner := runner.before
+					prints := 0
 					runner.before = func(line string) error {
-						if line == c.stop {
-							runner.loaded = false
+						switch {
+						case line == c.stop:
 							return errors.New("Boot-out failed: 5: Input/output error")
+						case strings.HasPrefix(line, "launchctl print "):
+							// Asked before the stop, once in the wait, and
+							// then by the refusal.
+							if prints++; prints == 3 {
+								runner.loaded = false
+							}
 						}
 						return inner(line)
 					}
@@ -581,15 +703,22 @@ func TestAnEnrollmentThatRunsOutDuringTheStopDiscardsNothing(t *testing.T) {
 	clock := now
 	opts.Now = func() time.Time { return clock }
 	before := everything(t, opts.StateDir)
+	freeAtResume := false
 	runner.before = func(line string) error {
-		if line == "systemctl stop 6net-connector" {
+		switch line {
+		case "systemctl stop 6net-connector":
 			clock = clock.Add(9*time.Minute + 30*time.Second)
+		case "systemctl start 6net-connector":
+			freeAtResume = free(t, opts.StateDir)
 		}
 		return nil
 	}
 	err := Install(context.Background(), opts, runner)
 	says(t, err, "runs out at 2026-09-06T11:10:00Z", "the identity of node node_01 is whole",
 		"was started again on the identity it had", "For a fresh enrollment")
+	if !freeAtResume {
+		t.Error("the directory was still held when the service was started again: its daemon would have ended busy")
+	}
 	if ranLast(runner) != "systemctl start 6net-connector" {
 		t.Errorf("the last command was %q:\n%v", ranLast(runner), runner.argv())
 	}
@@ -612,10 +741,20 @@ func TestADiscardRefusedAtItsFirstRemovalStartsTheServiceAgain(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(tsnet, 0o700) })
 	before := everything(t, opts.StateDir)
+	freeAtResume := false
+	runner.before = func(line string) error {
+		if line == "systemctl start 6net-connector" {
+			freeAtResume = free(t, opts.StateDir)
+		}
+		return nil
+	}
 
 	err := Install(context.Background(), opts, runner)
 	says(t, err, "discarding the identity in "+opts.StateDir, "the identity of node node_01 is whole",
 		"was started again on the identity it had")
+	if !freeAtResume {
+		t.Error("the directory was still held when the service was started again: its daemon would have ended busy")
+	}
 	if ranLast(runner) != "systemctl start 6net-connector" {
 		t.Errorf("the last command was %q:\n%v", ranLast(runner), runner.argv())
 	}
@@ -725,9 +864,22 @@ func TestStagingThatFailsWithNothingDiscardedStartsTheServiceAgain(t *testing.T)
 	// A directory there is no enrollment the daemon could have read, and no
 	// node: the install is offered one by the environment.
 	before := everything(t, opts.StateDir)
+	freeAtResume := false
+	runner.before = func(line string) error {
+		if line == "systemctl start 6net-connector" {
+			freeAtResume = free(t, opts.StateDir)
+		}
+		return nil
+	}
 
 	err := Install(context.Background(), opts, runner)
-	says(t, err, "staging the enrollment in "+opts.StateDir, "Nothing in "+opts.StateDir+" was changed.", "was started again on the identity it had")
+	says(t, err, "staging the enrollment in "+opts.StateDir, "Nothing in "+opts.StateDir+" was changed.", "was started again on what the directory held")
+	if strings.Contains(err.Error(), "identity") {
+		t.Errorf("the directory held no identity, and the refusal speaks of one:\n%v", err)
+	}
+	if !freeAtResume {
+		t.Error("the directory was still held when the service was started again: its daemon would have ended busy")
+	}
 	if ranLast(runner) != "systemctl start 6net-connector" {
 		t.Errorf("the last command was %q:\n%v", ranLast(runner), runner.argv())
 	}
@@ -866,7 +1018,9 @@ func TestACopyThatCannotBeClearedIsNamedAfterTheDaemonIsStarted(t *testing.T) {
 
 	err := Install(context.Background(), opts, runner)
 	copyLeft := filepath.Join(opts.SourceStateDir, "enrollment.json")
-	says(t, err, "clearing the enrollment from "+opts.SourceStateDir, "io.6net.connector was started on it", copyLeft+" is a second copy", "delete it")
+	says(t, err, "clearing the enrollment from "+opts.SourceStateDir, "io.6net.connector was started on it", copyLeft+" is a second copy", "delete it",
+		"Delete it before an install is run again, and do not run this one again to mend it",
+		"would take it for a fresh enrollment, and stage it over the one the daemon is joining on")
 	if ranLast(runner) != "systemctl enable --now 6net-connector" {
 		t.Errorf("the daemon was not started: the last command was %q", ranLast(runner))
 	}
@@ -910,7 +1064,13 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 
 	t.Run("systemd cannot be asked", func(t *testing.T) {
 		opts, runner, node := replacing(t, "linux")
-		opts.Show = func(string, []string) (string, error) { return "", errors.New("Failed to connect to bus") }
+		// It answered about the mask, which is asked first, and not after.
+		opts.Show = func(unit string, properties []string) (string, error) {
+			if strings.Join(properties, ",") == "LoadState,FragmentPath" {
+				return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
+			}
+			return "", errors.New("Failed to connect to bus")
+		}
 		before := everything(t, opts.StateDir)
 		err := Install(context.Background(), opts, runner)
 		says(t, err, "systemd could not be asked whether 6net-connector.service is running", "Failed to connect to bus",
@@ -929,24 +1089,35 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 }
 
 // What an install wrote of the service before it refused stays, and the
-// refusal says which of it, and what runs it.
+// refusal says which of it, and what the service makes of it: one started
+// after runs it, one never stopped runs what it was started from, and one
+// that is down runs nothing and is not said to be running.
 func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 	w := written{unit: "/etc/systemd/system/x.service", binary: "/usr/local/bin/x", hadUnit: true}
-	if got := w.stays(true); got != "" {
-		t.Errorf("nothing was written, and it says %q", got)
-	}
-	w.changed, w.placed = true, true
-	for up, want := range map[bool]string{
-		true:  "the unit at /etc/systemd/system/x.service and the binary at /usr/local/bin/x. The daemon was started after that, and runs as they say.",
-		false: "the unit at /etc/systemd/system/x.service and the binary at /usr/local/bin/x. A daemon that is still running was started from what was there before",
-	} {
-		if got := w.stays(up); !strings.Contains(got, want) {
-			t.Errorf("stays(%v) = %q, want it to say %q", up, got, want)
+	for _, now := range []service{untouched, startedAgain, down} {
+		if got := w.stays(now); got != "" {
+			t.Errorf("nothing was written, and it says %q", got)
 		}
 	}
+	w.changed, w.placed = true, true
+	what := "the unit at /etc/systemd/system/x.service and the binary at /usr/local/bin/x."
+	for now, want := range map[service]string{
+		startedAgain: what + " The daemon was started after that, and runs as they say.",
+		untouched:    what + " A daemon that is still running was started from what was there before",
+		down:         what + " The service takes them up when it is next started.",
+	} {
+		if got := w.stays(now); !strings.Contains(got, want) {
+			t.Errorf("stays(%v) = %q, want it to say %q", now, got, want)
+		}
+	}
+	if got := w.stays(down); strings.Contains(got, "still running") {
+		t.Errorf("a service that is down is said to have a daemon running: %q", got)
+	}
 	first := written{unit: "/etc/systemd/system/x.service"}
-	if got := first.stays(false); !strings.Contains(got, "the unit at /etc/systemd/system/x.service. Nothing has been enabled or started from them.") {
-		t.Errorf("a first install: %q", got)
+	for _, now := range []service{untouched, down} {
+		if got := first.stays(now); !strings.Contains(got, "the unit at /etc/systemd/system/x.service. Nothing has been enabled or started from them.") {
+			t.Errorf("a first install: %q", got)
+		}
 	}
 }
 

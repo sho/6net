@@ -13,6 +13,11 @@ import (
 // the given state and process, and counts how often it was asked.
 func saysRunning(active string, pid string, asked *int) func(string, []string) (string, error) {
 	return func(unit string, properties []string) (string, error) {
+		// What an install asks first, of a unit that is not masked. It is
+		// not counted: asked is how often the service's state was asked.
+		if strings.Join(properties, ",") == "LoadState,FragmentPath" {
+			return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
+		}
 		*asked++
 		if strings.Join(properties, ",") != "ActiveState,MainPID" {
 			return "", errors.New("the test's systemd was asked something else: " + strings.Join(properties, ","))

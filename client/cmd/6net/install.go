@@ -29,6 +29,11 @@ var installService = func(ctx context.Context, svc sixnet.Service, placeBinary s
 // machine is, and time: the enrollment that is in the way runs out, and the
 // same install is then a reinstall that keeps the device.
 //
+// The enrollment is said to be one that has not run out, which is what was
+// read of it. Whether it was used is not known here: a daemon that was
+// stopped between exchanging it and clearing it leaves it beside the
+// identity it bought.
+//
 // The refusal is made by reading, before anything is written or stopped, so
 // "nothing was changed" is true of the unit and the directory both. Every
 // other error is returned as it is.
@@ -42,7 +47,7 @@ func installSays(err error) error {
 		keep = fmt.Sprintf("To keep it as the device it is, run `sudo 6net install` again after %s, when that enrollment has run out.", terminal.Text(would.ExpiresAt))
 	}
 	return &installRefused{cause: err, said: fmt.Sprintf(
-		"%s holds the identity of this device, node %s, and an enrollment that has not been used as well. "+
+		"%s holds the identity of this device, node %s, and an enrollment that has not run out as well. "+
 			"`6net install` does not replace a device's identity, and nothing was changed.\n"+
 			"To make this machine a new device, run `sudo 6net leave` first (or `6net logout`, for a device `6net login` added), "+
 			"then enroll it again and run `sudo 6net install`.\n%s",

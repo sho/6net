@@ -50,6 +50,22 @@ func realSystemd(t *testing.T) (unitPath string) {
 
 const realUnit = "6net-connector.service"
 
+// controlDir is where `systemctl set-property` keeps what it is told, and
+// where systemd looks for a unit before it looks in /etc/systemd/system. A
+// machine that has never been told anything has no such directory.
+const controlDir = "/etc/systemd/system.control"
+
+// ifMadeHere answers what removes dir again, for a test that is about to
+// write a file under it: nothing when dir is there already, and its removal
+// when it is not. A test that put a unit in controlDir used to leave the
+// directory behind, empty, on a machine that had none.
+func ifMadeHere(dir string) func() {
+	if _, err := os.Lstat(dir); err == nil {
+		return func() {}
+	}
+	return func() { os.Remove(dir) }
+}
+
 func reload(t *testing.T) {
 	t.Helper()
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
@@ -355,11 +371,13 @@ func TestRealSystemdRefusesWhatTheUnitDoesNotSay(t *testing.T) {
 	for name, r := range rows {
 		t.Run(name, func(t *testing.T) {
 			var made []string
+			unmake := ifMadeHere(controlDir)
 			t.Cleanup(func() {
 				stopped(t, "/var/lib/6net", "/b")
 				for _, path := range made {
 					os.RemoveAll(path)
 				}
+				unmake()
 				reload(t)
 			})
 			for path, text := range r.files {
@@ -473,11 +491,13 @@ func TestRealSystemdDisagreesWithAFileItDoesNotRunAsWritten(t *testing.T) {
 		files := r.files
 		t.Run(name, func(t *testing.T) {
 			var made []string
+			unmake := ifMadeHere(controlDir)
 			t.Cleanup(func() {
 				stopped(t, "/var/lib/6net", "/b")
 				for _, path := range made {
 					os.RemoveAll(path)
 				}
+				unmake()
 				reload(t)
 			})
 			for path, text := range files {

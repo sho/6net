@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sho/6net/client/internal/product"
 
 	"github.com/sho/6net/client/internal/enroll"
@@ -776,6 +778,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		if err := notMasked(p.unitPath); err != nil {
 			return err
 		}
+		if err := opts.notLoadedMasked(p.unitPath); err != nil {
+			return err
+		}
 		if err := opts.noDaemonWithoutUnit(p.unitPath); err != nil {
 			return err
 		}
@@ -824,9 +829,21 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if err != nil {
 		return err
 	}
+	// Whether the unit that is installed runs the daemon on this directory,
+	// as far as its text says: true when it reads as a unit written for it.
+	sameDir := false
 	if staged != nil {
+		defer staged.offer.close()
 		if err := staged.inTime(opts); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
+		}
+		if hadUnit {
+			if sameDir, err = unitRunsOn(opts, p, string(previous)); err != nil {
+				return err
+			}
+		}
+		if err := opts.lockAnswers(ctx, runner, p, hadUnit); err != nil {
+			return err
 		}
 	}
 
@@ -876,7 +893,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	}
 
 	if staged != nil {
-		done, err := installStaged(ctx, opts, runner, p, *staged, written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath})
+		done, err := installStaged(ctx, opts, runner, p, *staged, written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, sameDir: sameDir})
 		if done == nil {
 			return err
 		}
@@ -892,6 +909,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
 		if opts.GOOS == "linux" && unit.stateInTmp() {
 			fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
+		}
+		for _, note := range done.notes {
+			fmt.Fprintf(opts.Out, "note: %s\n", note)
 		}
 		for _, argv := range done.ran {
 			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
@@ -987,8 +1007,11 @@ var ErrUnitMasked = errors.New("the unit is masked")
 // not run, and an install is not what undoes that. It says what does.
 //
 // What is asked is what systemd asks: whether the name is a link that leads
-// to /dev/null, by that spelling or to the same device another way. A file
-// that is merely empty is written over, as any other unit file is.
+// to /dev/null, by that spelling or to the same device another way. It is
+// the one name this reads, and it is read whether or not there is a systemd
+// to ask: on a machine systemd runs, systemd is asked as well, and says of
+// every other place a mask can be, and of a unit file that is empty
+// (notLoadedMasked).
 func notMasked(unitPath string) error {
 	info, err := os.Lstat(unitPath)
 	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
@@ -1010,6 +1033,189 @@ func notMasked(unitPath string) error {
 	unit := filepath.Base(unitPath)
 	return fmt.Errorf("%w: %s is a link to %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
 		ErrUnitMasked, unitPath, os.DevNull, unit, unit)
+}
+
+// maskProperties is what systemd is asked about a unit before an install
+// writes it: whether it is masked, and from which file it has it.
+var maskProperties = []string{"LoadState", "FragmentPath"}
+
+// notLoadedMasked refuses an install of a unit systemd has as masked,
+// wherever the mask is, before anything is written or stopped.
+//
+// notMasked reads one name, the one the unit is written by. systemd reads a
+// unit from every directory of its load path, the first that has it, and a
+// mask in a directory it reads before /etc/systemd/system
+// (/etc/systemd/system.control, where `systemctl set-property` writes) masks
+// a unit whose file in /etc is whole. An install over that used to stop the
+// daemon, discard the identity, stage the enrollment, and fail at the start.
+// A mask made for this boot (`systemctl mask --runtime`, in
+// /run/systemd/system) is one too, for a unit with no file in /etc, and so is
+// a unit file that is empty, which systemd takes for a mask as it takes a
+// link to /dev/null. So systemd is asked what it has: LoadState is `masked`
+// for every one of them. It looks at the files again to answer, so a link
+// made by hand a moment ago is seen without a reload.
+//
+// What notMasked is still for is a root that is not this machine's own (an
+// image being made, a test), where there is no systemd to ask about the units
+// under it and nobody is asked (onThisMachine). Not being able to ask the
+// systemd that runs this machine is a refusal.
+func (o Options) notLoadedMasked(unitPath string) error {
+	if o.Show == nil && o.onThisMachine() != nil {
+		return nil
+	}
+	unit := filepath.Base(unitPath)
+	var answer string
+	var err error
+	if o.Show != nil {
+		answer, err = o.Show(unit, maskProperties)
+	} else {
+		answer, err = systemctlShow(unit, maskProperties)
+	}
+	if err != nil {
+		return fmt.Errorf("systemd could not be asked whether %s is masked, which is asked before an install writes anything: %w. Nothing was written, and nothing was stopped", unit, err)
+	}
+	values := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(answer, "\n"), "\n") {
+		if name, value, ok := strings.Cut(line, "="); ok {
+			values[name] = value
+		}
+	}
+	if values["LoadState"] != "masked" {
+		return nil
+	}
+	mask := o.maskOf(unit, values["FragmentPath"])
+	switch {
+	case mask == "":
+		return fmt.Errorf("%w: systemd has %s as masked, which is how it is told never to start the service. Nothing was written, and nothing was stopped. `systemctl unmask %s` takes away a mask made with `systemctl mask`; run the install again after that",
+			ErrUnitMasked, unit, unit)
+	case filepath.Dir(mask) == "/etc/systemd/system":
+		return fmt.Errorf("%w: systemd has %s as masked, by %s (a link to %s, or an empty file), which is how it is told never to start the service. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
+			ErrUnitMasked, unit, mask, os.DevNull, unit)
+	default:
+		return fmt.Errorf("%w: systemd has %s as masked, by %s (a link to %s, or an empty file), which is how it is told never to start the service. Nothing was written, and nothing was stopped. `systemctl unmask %s` does not reach a mask there on every systemd: remove %s and run `systemctl daemon-reload`, then run the install again",
+			ErrUnitMasked, unit, mask, os.DevNull, unit, mask)
+	}
+}
+
+// maskOf is the file that masks a unit, or "" when it is not found. systemd
+// says which file it has a unit from (FragmentPath), and for a masked one
+// that is the mask, except that an older systemd follows the link and says
+// /dev/null. Then the mask is looked for where systemd looks, in its order:
+// the first file by the unit's name that is empty or leads to /dev/null.
+func (o Options) maskOf(unit, fragment string) string {
+	if fragment != "" && fragment != os.DevNull {
+		return fragment
+	}
+	null, err := os.Stat(os.DevNull)
+	if err != nil {
+		return ""
+	}
+	for _, dir := range unitLoadPath {
+		path := filepath.Join(o.Root, dir, unit)
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if os.SameFile(info, null) || (info.Mode().IsRegular() && info.Size() == 0) {
+			return filepath.Join(dir, unit)
+		}
+		return ""
+	}
+	return ""
+}
+
+// ErrUnitElsewhere is an install refused because the service that is
+// installed runs the daemon on another state directory than the one the
+// install was given, and the install has an enrollment to put in the one it
+// was given.
+var ErrUnitElsewhere = errors.New("the installed service runs on another state directory")
+
+// unitRunsOn reads, from the unit that is installed, whether it runs the
+// daemon on the state directory this install was given, for an install that
+// has an enrollment to stage. A unit that runs it on another is a refusal
+// (ErrUnitElsewhere), made before anything is written.
+//
+// An install writes the unit for the directory it is given, and one that
+// stages stops the daemon and starts it again. With the daemon running on A,
+// where the device's identity is, and the install given B, that stops the
+// device and starts a daemon on B: on the enrollment, when all goes well, and
+// on an empty directory when a later step refuses, with the identity in A
+// run by nothing and the refusal saying the service was started again.
+// `6net install` asks this of the installed service before it calls here; a
+// program that calls Install itself has nothing else that does.
+//
+// True is a unit that reads as one the renderers wrote, naming this directory
+// by this path or by another that leads to it. False with no error is a unit
+// that does not read that way: which directory its service runs on is not
+// known, the install goes on as it always has, and nothing it says afterwards
+// claims the service is back on what it had (written.sameDir).
+func unitRunsOn(opts Options, p platform, text string) (bool, error) {
+	var dir string
+	if opts.GOOS == "darwin" {
+		named, err := launchdStateDir(text)
+		if err != nil {
+			return false, nil
+		}
+		dir = named
+	} else {
+		c, err := systemdCommand(strings.TrimPrefix(text, byteOrderMark))
+		if err != nil {
+			return false, nil
+		}
+		dir = c.dir
+	}
+	if !filepath.IsAbs(dir) {
+		return false, nil
+	}
+	same, err := sameDirectory(filepath.Clean(dir), opts.StateDir)
+	if err != nil {
+		return false, fmt.Errorf("supervise: %s runs the daemon on %s, and whether that is %s, where this install has an enrollment to put, cannot be told: %w. Nothing was written, and nothing was stopped",
+			p.unitPath, dir, opts.StateDir, err)
+	}
+	if !same {
+		return false, fmt.Errorf("supervise: %w: %s runs the daemon on %s, and this install was given %s, with an enrollment to put there. "+
+			"It would stop the daemon on %s and start one on %s, and whatever device is in %s would have nothing running it. "+
+			"Nothing was written, and nothing was stopped. Run the install with the state directory the service runs on, or uninstall the service first if this machine is to run on %s instead",
+			ErrUnitElsewhere, p.unitPath, dir, opts.StateDir, dir, opts.StateDir, dir, opts.StateDir)
+	}
+	return true, nil
+}
+
+// lockAnswers asks, before an install that stages an enrollment writes or
+// stops anything, what the state directory's lock would answer when it comes
+// to take it, without taking it (state.Unoccupied).
+//
+//   - A file system that takes no locks (state.ErrNoLocks, exit code Usage):
+//     refused here. Found only at the lock, it was found after the daemon had
+//     been stopped, and the daemon was started again for nothing.
+//   - A directory that is held, with the installed service not running:
+//     something else runs the device, a daemon started by hand or a command.
+//     Refused here as busy (state.ErrBusy, exit code Temporary). A caller
+//     that tries again does so every few seconds for as long as that program
+//     runs, and each try used to write the unit again and give the directory
+//     and everything in it to the service's account, under a daemon whose
+//     files they were.
+//   - A directory that is held, with the installed service running: its
+//     daemon holds it, which is as it should be. The install goes on, stops
+//     it, and takes the lock then.
+//   - A directory that is free, or not there: the install goes on.
+func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, hadUnit bool) error {
+	free, err := state.Unoccupied(o.StateDir)
+	if err != nil {
+		return fmt.Errorf("supervise: asking whether the state directory is free, before anything is written: %w. Nothing was written, and nothing was stopped", err)
+	}
+	if free {
+		return nil
+	}
+	up, err := serviceUp(ctx, o, runner, p, hadUnit)
+	if err != nil {
+		return fmt.Errorf("supervise: %w. Nothing was written, and nothing was stopped", err)
+	}
+	if up {
+		return nil
+	}
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which is not running. Nothing was written, and nothing was stopped. Run install again once the directory is free",
+		o.StateDir, state.ErrBusy))
 }
 
 // loadedState is the supervisor's answer about a label: not held, held and
@@ -1373,7 +1579,7 @@ func settleEnrollment(opts Options) (*staging, error) {
 		return nil, err
 	}
 
-	enrolling, err := loadSourceEnrollment(opts, source)
+	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	if err != nil {
 		if state.IsNoEnrollment(err) {
 			return nil, fmt.Errorf(
@@ -1387,11 +1593,20 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// supervisor will not restart into. The person's file is left where it is:
 	// it is their directory, and `net join` removes its own staging anyway.
 	if !unexpired(enrolling, opts.Now()) {
+		closeDir(dir)
 		return nil, fmt.Errorf("supervise: the enrollment in %s expired at %s — %s",
 			source, enrolling.ExpiresAt, joinAgain(opts.Product))
 	}
 
-	return &staging{offer: offer{enrollment: enrolling, from: source, origin: source}, discard: opts.ReplaceIdentity}, nil
+	return &staging{offer: offer{enrollment: enrolling, from: source, origin: source, dir: dir}, discard: opts.ReplaceIdentity}, nil
+}
+
+// closeDir closes a directory loadSourceEnrollment answered, when the
+// material read from it is not going to be staged.
+func closeDir(d *os.File) {
+	if d != nil {
+		d.Close()
+	}
 }
 
 // offer is fresh enrollment material and where an install got it.
@@ -1405,6 +1620,33 @@ type offer struct {
 	// origin is how the summary and the refusal name the source — a path, or
 	// the environment.
 	origin string
+	// dir is the directory from was when the material was read, kept open:
+	// the material is cleared through it, and not by from, which is a name
+	// the person can make lead somewhere else while the daemon is being
+	// stopped (clear). Nil when there is nothing to clear.
+	dir *os.File
+}
+
+// close lets go of the directory the offer was read from.
+func (o offer) close() {
+	if o.dir != nil {
+		o.dir.Close()
+	}
+}
+
+// clear removes the material from where it came, once it has been staged.
+//
+// It is removed from the directory that was opened when it was read. Between
+// that read and this, a daemon was stopped, which takes as long as the daemon
+// takes: time enough for the person whose directory it is to rename it away
+// and put a link in its place. Removed by name, root would then remove
+// enrollment.json from wherever the link led: another device's staged
+// enrollment, or the one this install has just staged.
+func (o offer) clear() error {
+	if o.dir == nil {
+		return (&state.Store{Dir: o.from}).ClearEnrollment()
+	}
+	return state.Opened(o.dir, o.from).ClearEnrollment()
 }
 
 // maxSourceEnrollment bounds what root reads out of the person's directory.
@@ -1424,66 +1666,110 @@ const maxSourceEnrollment = 64 << 10
 // have root hand over a file the person cannot read. The checks are made on the
 // opened descriptor too, so a file swapped between the look and the open is
 // refused rather than read.
-func loadSourceEnrollment(opts Options, source string) (state.Enrollment, error) {
+//
+// With the material it answers the directory it read it from, open, and the
+// caller's to close (closeDir, offer.close). The file was opened through that
+// directory, and is cleared through it once it has been staged (offer.clear):
+// so what is read and what is later removed are in one directory, the one
+// that was looked at here, whatever its name has come to lead to.
+func loadSourceEnrollment(opts Options, source string) (state.Enrollment, *os.File, error) {
 	if opts.Euid() != 0 {
-		return (&state.Store{Dir: source}).LoadEnrollment()
+		enrollment, err := (&state.Store{Dir: source}).LoadEnrollment()
+		if err != nil {
+			return state.Enrollment{}, nil, err
+		}
+		// Not root's read, so nothing here is anybody else's to protect. The
+		// directory is kept all the same, so that an unprivileged run clears
+		// what it read as root's does. One that cannot be opened is cleared
+		// by its name.
+		d, _ := os.OpenFile(source, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+		return enrollment, d, nil
 	}
+	none := state.Enrollment{}
 
 	dir, err := os.Lstat(source)
 	if errors.Is(err, fs.ErrNotExist) {
-		return state.Enrollment{}, state.ErrNoEnrollment
+		return none, nil, state.ErrNoEnrollment
 	}
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", source, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", source, err)
 	}
 	person, err := sourceOwner(source, dir)
 	if err != nil {
-		return state.Enrollment{}, err
+		return none, nil, err
+	}
+	d, err := os.OpenFile(source, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return none, nil, fmt.Errorf("supervise: opening %s: %w", source, err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			d.Close()
+		}
+	}()
+	if held, err := d.Stat(); err != nil {
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", source, err)
+	} else if !os.SameFile(dir, held) {
+		return none, nil, fmt.Errorf("supervise: refusing %s: it changed while it was being read", source)
 	}
 
 	path := filepath.Join(source, "enrollment.json")
 	seen, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return state.Enrollment{}, state.ErrNoEnrollment
+		return none, nil, state.ErrNoEnrollment
 	}
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", path, err)
 	}
 	if err := ownedBy(path, seen, person); err != nil {
-		return state.Enrollment{}, err
+		return none, nil, err
 	}
 
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	// Through the directory that was opened, and not by the path again.
+	fd, err := openAt(d, "enrollment.json", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK)
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: opening %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: opening %s: %w", path, err)
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", path, err)
 	}
 	if !os.SameFile(seen, opened) {
-		return state.Enrollment{}, fmt.Errorf("supervise: refusing %s: it changed while it was being read", path)
+		return none, nil, fmt.Errorf("supervise: refusing %s: it changed while it was being read", path)
 	}
 	if err := ownedBy(path, opened, person); err != nil {
-		return state.Enrollment{}, err
+		return none, nil, err
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxSourceEnrollment+1))
 	if err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: reading %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: reading %s: %w", path, err)
 	}
 	if len(data) > maxSourceEnrollment {
-		return state.Enrollment{}, fmt.Errorf("supervise: refusing %s: it is larger than any enrollment", path)
+		return none, nil, fmt.Errorf("supervise: refusing %s: it is larger than any enrollment", path)
 	}
 	var enrollment state.Enrollment
 	if err := json.Unmarshal(data, &enrollment); err != nil {
-		return state.Enrollment{}, fmt.Errorf("supervise: parsing %s: %w", path, err)
+		return none, nil, fmt.Errorf("supervise: parsing %s: %w", path, err)
 	}
 	if enrollment.PreauthKey == "" {
-		return state.Enrollment{}, state.ErrNoEnrollment
+		return none, nil, state.ErrNoEnrollment
 	}
-	return enrollment, nil
+	keep = true
+	return enrollment, d, nil
+}
+
+// openAt opens name in the open directory d.
+func openAt(d *os.File, name string, flags int) (int, error) {
+	for {
+		fd, err := unix.Openat(int(d.Fd()), name, flags|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
 }
 
 // sourceOwner answers whose the person's state directory is, refusing one root
@@ -1743,21 +2029,24 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 		return nil, nil
 	}
 
-	enrolling, err := loadSourceEnrollment(opts, source)
+	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	switch {
 	case state.IsNoEnrollment(err):
 		return nil, nil
 	case err != nil:
 		return nil, err
 	case !unexpired(enrolling, opts.Now()):
+		closeDir(dir)
 		return nil, nil
 	}
 
-	offered := offer{enrollment: enrolling, from: source, origin: source}
+	offered := offer{enrollment: enrolling, from: source, origin: source, dir: dir}
 	if filepath.Clean(source) == filepath.Clean(opts.StateDir) {
 		// The person's directory is the daemon's: the material is already
 		// where the daemon will look and there is nothing to carry across.
 		offered.from = ""
+		offered.dir = nil
+		closeDir(dir)
 	}
 	return &offered, nil
 }
@@ -1791,12 +2080,14 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 	// handoff here would clear the file it had just written.
 	var offered *offer
 	if filepath.Clean(source) != filepath.Clean(opts.StateDir) {
-		fresher, err := loadSourceEnrollment(opts, source)
+		fresher, dir, err := loadSourceEnrollment(opts, source)
 		if err != nil && !state.IsNoEnrollment(err) {
 			return nil, err
 		}
 		if err == nil && unexpired(fresher, opts.Now()) {
-			offered = &offer{enrollment: fresher, from: source, origin: source}
+			offered = &offer{enrollment: fresher, from: source, origin: source, dir: dir}
+		} else {
+			closeDir(dir)
 		}
 	}
 
@@ -1867,8 +2158,9 @@ func ownByServiceUser(ctx context.Context, opts Options, runner Runner) error {
 }
 
 // unloadGrace bounds the wait for launchd to let go of a label it was told to
-// boot out. launchd gives a stopping job 20 seconds before it kills it.
-const unloadGrace = 30 * time.Second
+// boot out. launchd gives a stopping job 20 seconds before it kills it. A
+// test shortens it.
+var unloadGrace = 30 * time.Second
 
 // awaitUnloaded waits until the supervisor no longer holds the label, and says
 // whether it got there within unloadGrace. launchd's bootout returns while the

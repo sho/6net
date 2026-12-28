@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -586,9 +587,9 @@ func TestRealSystemdInstallIsFinishedByTheNextInstallWhenTheStartWasRefused(t *t
 }
 
 // A first install on a machine where a daemon is run by hand, with no
-// service: the directory is held, and the install ends busy with nothing in
-// it changed and nothing enabled or started. With the daemon gone, the same
-// command installs the service on the enrollment.
+// service: the directory is held, and the install ends busy before it writes
+// anything, so that trying again changes nothing under that daemon. With the
+// daemon gone, the same command installs the service on the enrollment.
 func TestRealSystemdInstallIsBusyOnADirectoryADaemonRunByHandHolds(t *testing.T) {
 	m := machine(t)
 	before := everything(t, m.dir)
@@ -606,14 +607,13 @@ func TestRealSystemdInstallIsBusyOnADirectoryADaemonRunByHandHolds(t *testing.T)
 	if code, _ := exitcodes.Of(err); code != exitcodes.Temporary {
 		t.Errorf("exit code %d, want %d", code, exitcodes.Temporary)
 	}
-	says(t, err, "It is not the installed service, which was not running",
-		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
-		"io.6net.connector was not running, and was not started",
-		"What this install wrote before that is left in place: the unit at "+m.unitPath+". Nothing has been enabled or started from them.")
-	for _, line := range runner.lines {
-		if line == m.c.stop || line == m.c.start || line == m.c.resume {
-			t.Errorf("the install ran %q", line)
-		}
+	says(t, err, "It is not the installed service, which is not running",
+		"Nothing was written, and nothing was stopped", "Run install again once the directory is free")
+	if len(runner.lines) != 0 {
+		t.Errorf("the install ran %q", runner.lines)
+	}
+	if _, err := os.Lstat(m.unitPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the unit was written: %v", err)
 	}
 	if everything(t, m.dir) != before {
 		t.Error("the state directory changed")
@@ -631,4 +631,316 @@ func TestRealSystemdInstallIsBusyOnADirectoryADaemonRunByHandHolds(t *testing.T)
 		t.Fatalf("the same command, with the directory free: %v", err)
 	}
 	m.recorded(t, "start [] enrollment.json")
+}
+
+// loadState is what systemd has the unit as.
+func loadState(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("systemctl", "show", "--no-pager", "-p", "LoadState", "--", realUnit).Output()
+	if err != nil {
+		t.Fatalf("systemctl show: %v", err)
+	}
+	return strings.TrimPrefix(strings.TrimSpace(string(out)), "LoadState=")
+}
+
+// A mask is wherever systemd finds one. With the unit's own file whole and
+// its daemon running, a mask in the directory systemd reads before
+// /etc/systemd/system used to go unseen: the daemon was stopped, the
+// identity discarded, the enrollment staged, and the start refused. systemd
+// is asked, and the install is refused before anything is written or
+// stopped. With the mask taken away as the refusal says, the same command
+// goes through.
+func TestRealSystemdInstallRefusesAMaskInSystemControlUnderARunningDaemon(t *testing.T) {
+	unmake := ifMadeHere(controlDir)
+	m := machine(t).served(t, false)
+	mask := filepath.Join(controlDir, realUnit)
+	t.Cleanup(func() { os.Remove(mask); unmake(); exec.Command("systemctl", "daemon-reload").Run() })
+	if err := os.MkdirAll(controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(os.DevNull, mask); err != nil {
+		t.Fatal(err)
+	}
+	reload(t)
+	if got := loadState(t); got != "masked" {
+		t.Fatalf("systemd has the unit as %q: the test set up no mask", got)
+	}
+	unit, err := os.ReadFile(m.unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := everything(t, m.dir)
+
+	runner := &between{}
+	err = m.install(t, runner)
+	plainFailure(t, err)
+	if !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("an install under a mask in %s = %v, want ErrUnitMasked", controlDir, err)
+	}
+	says(t, err, "systemd has "+realUnit+" as masked, by "+mask, "Nothing was written, and nothing was stopped",
+		"remove "+mask+" and run `systemctl daemon-reload`")
+	if len(runner.lines) != 0 {
+		t.Errorf("the refused install ran %q", runner.lines)
+	}
+	if got, err := os.ReadFile(m.unitPath); err != nil || string(got) != string(unit) {
+		t.Errorf("the unit after the refused install: %v", err)
+	}
+	if state := is(t, "active"); state != "active" {
+		t.Errorf("the service is %s, and its daemon was running: %s", state, systemdSays(t))
+	}
+	if everything(t, m.dir) != before {
+		t.Error("the state directory changed")
+	}
+	whole(t, m.dir, m.node)
+	m.recorded(t, "start [] "+identity)
+
+	// As the refusal says.
+	if err := os.Remove(mask); err != nil {
+		t.Fatal(err)
+	}
+	reload(t)
+	if err := m.install(t, &between{}); err != nil {
+		t.Fatalf("the same command with the mask taken away: %v", err)
+	}
+	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn, "start [] "+enrolmentAlone)
+}
+
+// A mask made for this boot (`systemctl mask --runtime`) is in /run, and a
+// first install has no file in /etc to read: the unit it wrote there would
+// outrank the mask, and the service somebody masked would run. systemd is
+// asked, and the install is refused with nothing written.
+func TestRealSystemdInstallRefusesAMaskMadeForThisBoot(t *testing.T) {
+	m := machine(t)
+	mask := "/run/systemd/system/" + realUnit
+	t.Cleanup(func() { os.Remove(mask); exec.Command("systemctl", "daemon-reload").Run() })
+	if out, err := exec.Command("systemctl", "mask", "--runtime", realUnit).CombinedOutput(); err != nil {
+		t.Fatalf("systemctl mask --runtime: %v: %s", err, out)
+	}
+	if got := loadState(t); got != "masked" {
+		t.Fatalf("systemd has the unit as %q: the test set up no mask", got)
+	}
+	before := everything(t, m.dir)
+
+	runner := &between{}
+	err := m.install(t, runner)
+	plainFailure(t, err)
+	if !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("an install under a mask in /run = %v, want ErrUnitMasked", err)
+	}
+	says(t, err, "systemd has "+realUnit+" as masked, by "+mask, "Nothing was written, and nothing was stopped",
+		"remove "+mask+" and run `systemctl daemon-reload`")
+	if len(runner.lines) != 0 {
+		t.Errorf("the refused install ran %q", runner.lines)
+	}
+	if _, err := os.Lstat(m.unitPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the unit was written: %v", err)
+	}
+	if everything(t, m.dir) != before {
+		t.Error("the state directory changed")
+	}
+	whole(t, m.dir, m.node)
+
+	if err := os.Remove(mask); err != nil {
+		t.Fatal(err)
+	}
+	reload(t)
+	if err := m.install(t, &between{}); err != nil {
+		t.Fatalf("the same command with the mask taken away: %v", err)
+	}
+	m.recorded(t, "start [] enrollment.json")
+}
+
+// A unit file that is empty is a mask to systemd, as a link to /dev/null
+// is. An install over one used to write the unit and start the service
+// somebody had masked. It is refused, the file is left empty, and
+// `systemctl unmask`, which the refusal names, takes it away.
+func TestRealSystemdInstallRefusesAnEmptyUnitFile(t *testing.T) {
+	m := machine(t)
+	write(t, m.unitPath, "")
+	reload(t)
+	if got := loadState(t); got != "masked" {
+		t.Fatalf("systemd has the unit as %q: the test set up no mask", got)
+	}
+	before := everything(t, m.dir)
+
+	runner := &between{}
+	err := m.install(t, runner)
+	plainFailure(t, err)
+	if !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("an install over an empty unit file = %v, want ErrUnitMasked", err)
+	}
+	says(t, err, "systemd has "+realUnit+" as masked, by "+m.unitPath, "Nothing was written, and nothing was stopped",
+		"`systemctl unmask "+realUnit+"` unmasks it")
+	if len(runner.lines) != 0 {
+		t.Errorf("the refused install ran %q", runner.lines)
+	}
+	if text, err := os.ReadFile(m.unitPath); err != nil || len(text) != 0 {
+		t.Errorf("the empty unit file after the refused install: %q, %v", text, err)
+	}
+	if everything(t, m.dir) != before {
+		t.Error("the state directory changed")
+	}
+	whole(t, m.dir, m.node)
+
+	if out, err := exec.Command("systemctl", "unmask", realUnit).CombinedOutput(); err != nil {
+		t.Fatalf("systemctl unmask: %v: %s", err, out)
+	}
+	if err := m.install(t, &between{}); err != nil {
+		t.Fatalf("the same command once unmasked: %v", err)
+	}
+	m.recorded(t, "start [] enrollment.json")
+}
+
+// The discard stops part of the way: tsnet's half is gone and node.json
+// cannot be removed. What is left is nothing a daemon can come up on, so
+// the service is left stopped, and the error says the same command finishes
+// it. With what was in the way gone, it does.
+func TestRealSystemdInstallIsFinishedByTheSameCommandWhenTheDiscardStoppedPartWay(t *testing.T) {
+	m := machine(t).served(t, false)
+	node := filepath.Join(m.dir, "node.json")
+	t.Cleanup(func() { exec.Command("umount", node).Run() })
+	runner := &between{after: func(line string) {
+		if line == m.c.stop {
+			// A file something is mounted on cannot be removed, by root
+			// either: the discard gets as far as it and no further.
+			if out, err := exec.Command("mount", "--bind", node, node).CombinedOutput(); err != nil {
+				t.Fatalf("mount --bind: %v: %s", err, out)
+			}
+		}
+	}}
+	err := m.install(t, runner)
+	plainFailure(t, err)
+	says(t, err, "discarding the identity in "+installDir, "Part of the identity of node node_01 is gone, so io.6net.connector is left stopped",
+		"Run the same command again while the enrollment from the OVERLAY_* environment is alive")
+	for _, line := range runner.lines {
+		if line == m.c.start || line == m.c.resume {
+			t.Errorf("the service was started on half an identity: %q", line)
+		}
+	}
+	if state := is(t, "inactive"); state != "inactive" {
+		t.Errorf("the service is %s: %s", state, systemdSays(t))
+	}
+	if _, err := os.Lstat(filepath.Join(m.dir, state.TSNetDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("tsnet's half after a discard that stopped part of the way: %v", err)
+	}
+	if _, err := os.Lstat(node); err != nil {
+		t.Errorf("node.json after a discard that stopped part of the way: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(m.dir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an enrollment was staged beside half an identity: %v", err)
+	}
+	if !free(t, m.dir) {
+		t.Error("the directory is still held after the install ended")
+	}
+	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn)
+
+	if out, err := exec.Command("umount", node).CombinedOutput(); err != nil {
+		t.Fatalf("umount: %v: %s", err, out)
+	}
+	if err := m.install(t, &between{}); err != nil {
+		t.Fatalf("the same command again: %v", err)
+	}
+	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn, "start [] "+enrolmentAlone)
+	if _, err := (&state.Store{Dir: m.dir}).LoadNode(); !state.IsNotEnrolled(err) {
+		t.Errorf("the identity after the same command again: %v", err)
+	}
+}
+
+// A daemon that does not run as root is handed what root staged for it. The
+// unit names the service's own account, the install stages the enrollment
+// as root with that daemon stopped, and gives the directory to the account
+// before it starts the daemon: which then comes up as that account, takes
+// the directory and writes in it, with the enrollment its own to read.
+func TestRealSystemdInstallHandsTheStagedEnrollmentToTheServicesAccount(t *testing.T) {
+	m := machine(t)
+	m.opts.Interface = false
+	const account = "6net"
+	if exec.Command("getent", "passwd", account).Run() != nil {
+		// The install makes the account. It is taken away with the test.
+		t.Cleanup(func() {
+			exec.Command("userdel", account).Run()
+			exec.Command("groupdel", account).Run()
+		})
+	}
+	uidOf := func(path string) int {
+		t.Helper()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		return int(info.Sys().(*syscall.Stat_t).Uid)
+	}
+	witness := filepath.Join(m.dir, "witness")
+	await := func(what string, done func() bool) {
+		t.Helper()
+		for i := 0; i < 600; i++ {
+			if done() {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("%s: %s", what, systemdSays(t))
+	}
+	written := func() bool { _, err := os.Lstat(witness); return err == nil }
+
+	// The service as it was: a daemon of that account, on the identity. The
+	// daemon's record is root's and outside what such a daemon may write, so
+	// what it wrote in its own directory is looked at.
+	plain := m.opts
+	plain.LookupEnv, plain.ReplaceIdentity = environment(nil), false
+	if err := Install(t.Context(), plain, Exec{Stderr: m.said}); err != nil {
+		t.Fatalf("the install that came first: %v\n%s", err, m.said)
+	}
+	await("the daemon that came first wrote nothing in its directory", written)
+	m.said.Reset()
+
+	var rootsAtHandOver bool
+	chowns := 0
+	runner := &between{before: func(line string) error {
+		if !strings.HasPrefix(line, "chown ") {
+			return nil
+		}
+		if chowns++; chowns == 2 {
+			// Staged by root, and not yet the daemon's. What the daemon
+			// that was stopped wrote is taken away, so that what is found
+			// later is the next one's.
+			rootsAtHandOver = uidOf(filepath.Join(m.dir, "enrollment.json")) == 0
+			if err := os.Remove(witness); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	}}
+	if err := m.install(t, runner); err != nil {
+		t.Fatalf("Install --replace for a daemon that is not root: %v", err)
+	}
+	if !rootsAtHandOver {
+		t.Error("the enrollment was not root's when it came to be handed over: the test looked at nothing")
+	}
+	await("the daemon started on the staged enrollment wrote nothing in its directory", written)
+
+	uid := uidOf(m.dir)
+	if uid == 0 {
+		t.Fatalf("%s is root's after the install, and the daemon is not root", m.dir)
+	}
+	staged := filepath.Join(m.dir, "enrollment.json")
+	if got := uidOf(staged); got != uid {
+		t.Errorf("the staged enrollment belongs to uid %d, and the daemon's directory to %d: the daemon could not read it", got, uid)
+	}
+	if info, err := os.Lstat(staged); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the staged enrollment: %v, %v", info, err)
+	}
+	if got := uidOf(witness); got != uid {
+		t.Errorf("what the daemon wrote belongs to uid %d, want the service's account, %d", got, uid)
+	}
+	out, err := exec.Command("systemctl", "show", "--no-pager", "-p", "User,MainPID", "--", realUnit).Output()
+	if err != nil || !strings.Contains(string(out), "User="+account+"\n") {
+		t.Errorf("systemd runs the service as: %q, %v", out, err)
+	}
+	if state := is(t, "active"); state != "active" {
+		t.Errorf("the service is %s: %s", state, systemdSays(t))
+	}
+	if _, err := (&state.Store{Dir: m.dir}).LoadNode(); !state.IsNotEnrolled(err) {
+		t.Errorf("the old identity: %v", err)
+	}
 }
