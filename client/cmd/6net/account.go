@@ -1297,7 +1297,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// case it is nothing to do with this logout and is left as it is. It is
 	// asked about the directory that is open, by device and inode
 	// (sixnet.Service.On), here and when it is removed.
-	svc := sixnet.Service{Product: p, Output: stderr}.On(opened)
+	svc := sixnet.Service{Product: p, Output: stderr}.On(opened).Probing(nodeStore.Free)
 	supervised := false
 	if hasLocalNode {
 		if supervised, err = deps.serviceSupervises(svc); err != nil {

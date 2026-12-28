@@ -200,6 +200,16 @@ type Options struct {
 	// device and inode. Only a unit that names StateDir letter for letter is
 	// then its unit, whatever the name has come to lead to since.
 	Absent bool
+	// Free answers whether nothing holds the lock on the state directory in
+	// hand (state.Store.Free). A daemon holds its directory for as long as
+	// it runs, so a service that has a daemon while the directory in hand
+	// is free has its daemon on another directory, whatever the names say,
+	// and is not this directory's to stop (daemonHolds). A command that
+	// holds the directory open sets it, with Held. Nil asks nothing.
+	Free func() (bool, error)
+	// FreeWait is how long a daemon that has just been started is given to
+	// take its directory. Zero is DefaultFreeWait.
+	FreeWait time.Duration
 	// Found answers where the system finds a place: the path with its
 	// symbolic links followed. Empty means following them on this machine,
 	// which is the only thing a real install ever wants; naming it is how a
@@ -458,10 +468,38 @@ func trustedForRoot(chain []dirOwner) error {
 		case d.uid != 0:
 			return fmt.Errorf("%s: it is owned by uid %d, not root, so that account could replace what the daemon runs", d.path, d.uid)
 		case d.mode.Perm()&0o022 != 0:
-			return fmt.Errorf("%s: it is %v, writable by accounts other than root, so they could replace what the daemon runs", d.path, d.mode.Perm())
+			return fmt.Errorf("%s: it is %s, writable by accounts other than root, so they could replace what the daemon runs", d.path, listed(d.mode))
 		}
 	}
 	return nil
+}
+
+// listed is a mode as `ls -l` writes it, which is where a person looks to
+// see what the refusal saw: the kind of file first, and the sticky, set-uid
+// and set-gid bits in the places of the execute bits they sit over. /tmp is
+// drwxrwxrwt, and written without its kind and its sticky bit it reads as a
+// file everybody may write.
+func listed(mode fs.FileMode) string {
+	text := []byte(mode.Perm().String())
+	switch {
+	case mode.IsDir():
+		text[0] = 'd'
+	case mode&fs.ModeSymlink != 0:
+		text[0] = 'l'
+	}
+	over := func(at int, set bool, with, without byte) {
+		switch {
+		case !set:
+		case text[at] == 'x':
+			text[at] = with
+		default:
+			text[at] = without
+		}
+	}
+	over(3, mode&fs.ModeSetuid != 0, 's', 'S')
+	over(6, mode&fs.ModeSetgid != 0, 's', 'S')
+	over(9, mode&fs.ModeSticky != 0, 't', 'T')
+	return string(text)
 }
 
 // CheckPlacement says whether root may place a binary at path: every directory
@@ -1342,7 +1380,7 @@ func sourceOwner(source string, info fs.FileInfo) (uint32, error) {
 		return 0, fmt.Errorf("supervise: refusing %s: it is not a directory (%v), and root reads only from the person's own", source, info.Mode().Type())
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return 0, fmt.Errorf("supervise: refusing %s: accounts other than its owner can write to it (%v)", source, info.Mode().Perm())
+		return 0, fmt.Errorf("supervise: refusing %s: accounts other than its owner can write to it (%s)", source, listed(info.Mode()))
 	}
 	return ownerOf(source, info)
 }

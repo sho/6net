@@ -10,6 +10,7 @@ defmodule SixnetWeb.Api.TimelineTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
@@ -67,6 +68,27 @@ defmodule SixnetWeb.Api.TimelineTest do
       %{"events" => of_node} = read(ctx, "limit=200&node_id=#{ctx.node}")
       assert length(of_node) < length(all)
       assert of_node -- all == []
+    end
+
+    # A node's first two events are written at one instant. Which of two
+    # such events comes first is not left to the database, or two reads of
+    # the same events could tell them in two orders.
+    test "tells the events of one instant in one order, the later written first", ctx do
+      for _more <- 1..8, do: machine_node!(ctx.credential, ctx.network)
+      %{"events" => all} = read(ctx, "limit=200")
+
+      together =
+        all
+        |> Enum.filter(&(&1["ledger"] == "node_events"))
+        |> Enum.chunk_by(&{&1["at"], &1["subject"]["id"]})
+        |> Enum.filter(&match?([_, _ | _], &1))
+
+      assert length(together) >= 9
+
+      for events <- together do
+        written = Enum.map(events, &Repo.get!(NodeEvent, &1["event_id"]).seq)
+        assert written == Enum.sort(written, :desc), inspect(Enum.map(events, & &1["type"]))
+      end
     end
 
     test "answers fifty when it is not told how many", ctx do

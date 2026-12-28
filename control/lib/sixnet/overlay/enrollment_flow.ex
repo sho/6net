@@ -1170,10 +1170,21 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     * `:already_claimed` — the device is this tenant's already, by another
       enrolment. Changing whose it is there starts with revoking it there.
     * `:organization_closed` — the enrolment's network is closed.
+
+  And one that is no refusal: `:render_busy`, where the claim waited five
+  seconds for the render lock and did not have it
+  (`Sixnet.Overlay.Nodes.claim/3`). Nothing is written and the enrolment is
+  not spent, so the same attach is good again.
   """
   @spec attach(Node.t(), exchange_request()) ::
           {:ok, %{node_id: Ecto.UUID.t(), network_id: Ecto.UUID.t()}}
-          | {:error, :refused | :compromised | :already_claimed | :organization_closed | term()}
+          | {:error,
+             :refused
+             | :compromised
+             | :already_claimed
+             | :organization_closed
+             | :render_busy
+             | term()}
   def attach(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
       when is_binary(nonce) do
     case Repo.get(Enrollment, enrollment_id) do

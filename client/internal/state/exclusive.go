@@ -5,13 +5,65 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/exitcodes"
 )
 
-// ErrBusy reports that another process holds the state directory: a running
-// daemon, or a command that is changing the identity.
-var ErrBusy = errors.New("device state busy, stop the running daemon first")
+// ErrBusy reports that something else holds the state directory: a program
+// that is running the device in it (the daemon, a gateway, a relay, an
+// application that embeds the client), or a command that is changing the
+// identity. One device runs once, and nothing changes an identity that is
+// running.
+//
+// Every lock here answers with it for a directory that is held, and what
+// they answer carries the exit code Temporary as well (exitcodes.Of): a
+// supervisor that starts the program again finds the directory free once
+// whatever held it is gone. It is the one answer on every path.
+var ErrBusy = errors.New("the state directory is in use by another 6net program: one that is running this device, or a command that is changing it. Stop that program, or wait for the command to end")
+
+// ErrNoLocks reports a state directory on a file system that does not take
+// the lock (flock): some network file systems, and a sandbox that refuses
+// the call. Whether another program is running the device cannot then be
+// told, and that is not the same thing as the directory being held, so it is
+// not ErrBusy and nothing waits for it.
+//
+// What a lock answers with it carries the exit code Usage (exitcodes.Of).
+// Where the state directory is kept is the operator's, and it is as wrong on
+// the next start as on this one: Usage is the code that says so, and one the
+// unit `install` writes does not start the daemon again on. Without a code a
+// daemon ended with 1 and a gateway with 75, and each was started again
+// every two seconds to find the same file system.
+var ErrNoLocks = errors.New("the state directory is on a file system that does not take locks (flock), so nothing can tell whether another program is running this device. Keep the state directory on a local file system")
+
+// lock takes the exclusive lock on an open state directory without waiting.
+// A directory that is held is ErrBusy, with the exit code Temporary. Anything
+// else the system answers is not busy and is not read as busy: a file system
+// with no locks is ErrNoLocks, with the exit code Usage, and the rest is the
+// system's own error, with none.
+func lock(d *os.File, how int) error {
+	for {
+		err := flock(int(d.Fd()), how|unix.LOCK_NB)
+		switch {
+		case err == nil:
+			return nil
+		case err == unix.EINTR:
+			continue
+		case err == unix.EWOULDBLOCK:
+			return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w", d.Name(), ErrBusy))
+		case err == unix.ENOLCK, err == unix.ENOTSUP, err == unix.EOPNOTSUPP, err == unix.ENOSYS:
+			return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("%s: %w (the system said: %v)", d.Name(), ErrNoLocks, err))
+		default:
+			return fmt.Errorf("locking the state directory %s: %w", d.Name(), err)
+		}
+	}
+}
+
+// flock is the system's. A test stands in a file system that answers
+// something else.
+var flock = unix.Flock
 
 // euid is the account this process acts as. A test stands in another.
 var euid = os.Geteuid
@@ -204,8 +256,8 @@ func Exclusive(dir string, fn func(*Store) error) error {
 		return err
 	}
 	defer d.Close()
-	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return ErrBusy
+	if err := lock(d, unix.LOCK_EX); err != nil {
+		return err
 	}
 	return fn(&Store{Dir: dir, held: d})
 }
@@ -229,3 +281,81 @@ func (s *Store) Held() error {
 	}
 	return fmt.Errorf("the state directory, %s, %w", s.Dir, ErrReplaced)
 }
+
+// Occupy takes the lock on a state directory for a program that runs the
+// device in it, and applies none of Exclusive's rules about the directory.
+// It is the lock alone.
+//
+// Exclusive is for the daemon and the commands, which keep a machine's
+// identity where only its owner may write: it refuses a path that is not
+// plain, a link, another account's directory and one others may write in.
+// A program that embeds the client keeps its state where it likes, by a
+// relative path, through a link, in a directory its group may write in, and
+// has always started there. It still starts there. What it must not do is
+// run the device a second time, or under a command that is changing it, and
+// what a command must not do is change an identity that such a program is
+// running: so it takes the same lock, on the same directory, whatever name
+// it reached it by. The lock is on the directory the system finds, links
+// followed, so a command that names the directory another way finds it held
+// (ErrBusy).
+//
+// A directory that is not there is made, as the node would make it when it
+// first wrote its key. The caller keeps the lock for as long as the node is
+// up, and calls release when it is down.
+//
+// A directory this same program holds through Occupy is busy like any other
+// (ErrBusy, Temporary), and the error says that it is this program: an
+// application that brings a node up again without having closed the one it
+// had would otherwise be told to stop a program, and it is that program.
+func Occupy(dir string) (release func(), err error) {
+	if dir == "" {
+		return nil, errors.New("no state directory was given")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
+		d.Close()
+		return nil, err
+	}
+	which := occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
+	if err := lock(d, unix.LOCK_EX); err != nil {
+		d.Close()
+		occupied.Lock()
+		ours := occupied.dirs[which]
+		occupied.Unlock()
+		if ours && errors.Is(err, ErrBusy) {
+			return nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed. Close that node before bringing one up again", err)
+		}
+		return nil, err
+	}
+	occupied.Lock()
+	occupied.dirs[which] = true
+	occupied.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Forgotten before the lock is let go, so that nothing is told
+			// this program holds a directory that something else has taken
+			// since.
+			occupied.Lock()
+			delete(occupied.dirs, which)
+			occupied.Unlock()
+			d.Close()
+		})
+	}, nil
+}
+
+// occupant is a directory as the system knows it.
+type occupant struct{ dev, ino uint64 }
+
+// occupied is the directories this program holds through Occupy.
+var occupied = struct {
+	sync.Mutex
+	dirs map[occupant]bool
+}{dirs: map[occupant]bool{}}

@@ -148,6 +148,47 @@ defmodule Sixnet.Overlay.OrgLinksCloseTest do
       assert other.host in queued
     end
 
+    # The reopen has as much to put back as the close took away, at both
+    # ends: were only the provider's own nodes rendered, its host would
+    # admit the member again while the member had no rule for the host.
+    test "every node with a place in the consumer is queued by the reopen too, once, and both ends have the path back" do
+      ctx = linked!()
+      [host] = ctx.hosts
+      [guest] = ctx.guests
+      address = guest_address(guest)
+      other = another_provider!(ctx)
+      settle()
+      whole = mentions(ctx.ada_laptop, address)
+      assert [{"filters", _rule}, {"dns", _name}] = whole
+      assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, address)
+
+      in_the_consumer =
+        Repo.all(
+          from(g in NodeGrant,
+            where: g.organization_id == ^ctx.acme and g.status == :active,
+            select: g.node_id
+          )
+        )
+
+      run(fn -> close!(ctx.partner) end)
+      assert mentions(ctx.ada_laptop, address) == []
+      assert admits(host, address) == []
+
+      before = emptied_queue()
+      reopen!(ctx.partner)
+      queued = for {_id, node} <- queued() -- before, do: node
+
+      assert queued == Enum.uniq(queued)
+      assert Enum.sort(in_the_consumer -- queued) == []
+      assert ctx.ada_laptop in queued
+      assert host in queued
+      assert other.host in queued
+
+      for node <- queued, do: render(node)
+      assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, address)
+      assert mentions(ctx.ada_laptop, address) == whole
+    end
+
     test "a node whose place in the consumer has ended is not queued" do
       ctx = linked!()
 
@@ -162,17 +203,24 @@ defmodule Sixnet.Overlay.OrgLinksCloseTest do
       refute ctx.ada_laptop in queued_since(before)
     end
 
-    test "the provider's own host keeps its guest address and the rule to it" do
+    test "the provider's own host keeps its guest address and loses the rule to it" do
       ctx = linked!()
       [host] = ctx.hosts
       [guest] = ctx.guests
       address = guest_address(guest)
+      assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, address)
 
-      run(fn -> close!(ctx.partner) end)
+      assert host in run(fn -> close!(ctx.partner) end)
 
-      # Not closed by this: a node whose only live place is a guest place is
-      # not rendered whole. When the render worker writes such a World cut
-      # down to what a whole render would write, this turns round.
+      # Its only live place is the guest place, so it is not rendered whole.
+      # The World it has is written again cut down to what a whole render
+      # would write, and a closed provider exports the host to nobody. The
+      # guest place is live, so the address stays.
+      assert admits(host, address) == []
+      assert address in Store.latest_world(host).rendered["addresses"]
+
+      # Open again, it is rendered whole and has the rule back.
+      assert host in run(fn -> reopen!(ctx.partner) end)
       assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, address)
     end
   end

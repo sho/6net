@@ -13,23 +13,6 @@ import (
 	"github.com/sho/6net/client/internal/state"
 )
 
-// resolveUnder is where name leads for a process whose root directory is
-// root, as a path written from that root with no link left in it
-// (followUnder, which says how it is walked and why).
-func resolveUnder(root, name string) (string, error) {
-	dir, err := os.Open(root)
-	if err != nil {
-		return "", err
-	}
-	defer dir.Close()
-	at, led, err := followUnder(dir, name)
-	if err != nil {
-		return "", err
-	}
-	led.Close()
-	return at, nil
-}
-
 // mountPoints is every place something is mounted, read from the text of a
 // /proc/<pid>/mountinfo: the fifth field of each line, which is the place as
 // that process names it from its own root, with the four characters the
@@ -155,9 +138,31 @@ func sameUnder(theirRoot *os.File, theirs, ours string) (bool, error) {
 	return theirErr == nil && ourErr == nil && os.SameFile(theirInfo, ourInfo), nil
 }
 
+// difference is a place inside the state directory where a process has
+// something else than is found here. The zero difference is none.
+type difference struct {
+	// place is where, written from the state directory.
+	place string
+	// link is the link in the state directory, or in its key directory,
+	// that leads there, written from the state directory. It is "" for a
+	// place something is mounted over in the directory itself.
+	link string
+}
+
+// linkError is a link in the state directory that could not be followed,
+// for the process or for this command, or under which a place could not be
+// looked at. The link is as this command names it.
+type linkError struct {
+	link string
+	err  error
+}
+
+func (e *linkError) Error() string { return "the link " + strconv.Quote(e.link) + ": " + e.err.Error() }
+func (e *linkError) Unwrap() error { return e.err }
+
 // linksApart is the first name in the state directory, or in its key
 // directory, that is a link which leads the process somewhere else than it
-// leads here, or "" when there is none.
+// leads here, or no difference when there is none.
 //
 // What apart compares is what is mounted inside the directory. A name in
 // the directory that is a link leads out of it, and what the daemon found
@@ -181,11 +186,11 @@ func sameUnder(theirRoot *os.File, theirs, ours string) (bool, error) {
 // The names are read here, by this command: the directory is one directory
 // for both, so what is in it is the same list for both, but for a name
 // something is mounted over, and those apart has compared already.
-func linksApart(theirRoot *os.File, theirDir string, theirMounts []string, ourDir string, ourMounts []string) (string, error) {
-	in := func(theirs, ours, shown string) (string, error) {
+func linksApart(theirRoot *os.File, theirDir string, theirMounts []string, ourDir string, ourMounts []string) (difference, error) {
+	in := func(theirs, ours, shown string) (difference, error) {
 		entries, err := os.ReadDir(ours)
 		if err != nil {
-			return "", err
+			return difference{}, err
 		}
 		for _, entry := range entries {
 			if entry.Type()&os.ModeSymlink == 0 {
@@ -205,31 +210,32 @@ func linksApart(theirRoot *os.File, theirDir string, theirMounts []string, ourDi
 			}
 			for _, err := range []error{theirErr, ourErr} {
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					return "", fmt.Errorf("the link %s: %w", filepath.Join(ours, name), err)
+					return difference{}, &linkError{filepath.Join(ours, name), err}
 				}
 			}
 			if theirErr != nil && ourErr != nil {
 				// A link that leads nowhere, for both.
 				continue
 			}
+			link := path.Join(shown, name)
 			if theirErr != nil || ourErr != nil || !os.SameFile(theirInfo, ourInfo) {
-				return path.Join(shown, name), nil
+				return difference{place: link, link: link}, nil
 			}
 			if !theirInfo.IsDir() {
 				continue
 			}
 			inside, err := apart(theirRoot, theirLed, theirMounts, ourLed, ourMounts)
 			if err != nil {
-				return "", err
+				return difference{}, &linkError{filepath.Join(ours, name), err}
 			}
 			if inside != "" {
-				return path.Join(shown, name, inside), nil
+				return difference{place: path.Join(link, inside), link: link}, nil
 			}
 		}
-		return "", nil
+		return difference{}, nil
 	}
-	if place, err := in(theirDir, ourDir, ""); err != nil || place != "" {
-		return place, err
+	if found, err := in(theirDir, ourDir, ""); err != nil || found != (difference{}) {
+		return found, err
 	}
 	// The key directory, wherever its name leads. It is one directory for
 	// both by now: its name is in the state directory, a mount over it was
@@ -240,34 +246,34 @@ func linksApart(theirRoot *os.File, theirDir string, theirMounts []string, ourDi
 		info, err := led.Stat()
 		led.Close()
 		if err != nil {
-			return "", err
+			return difference{}, err
 		}
 		isDir = info.IsDir()
 	}
 	ourKey, ourErr := filepath.EvalSymlinks(filepath.Join(ourDir, state.TSNetDir))
 	for _, err := range []error{theirErr, ourErr} {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return "", err
+			return difference{}, err
 		}
 	}
 	switch {
 	case theirErr != nil && ourErr != nil:
-		return "", nil
+		return difference{}, nil
 	case theirErr != nil || ourErr != nil:
-		return state.TSNetDir, nil
+		return difference{place: state.TSNetDir}, nil
 	case !isDir:
-		return "", nil
+		return difference{}, nil
 	}
 	return in(theirKey, ourKey, state.TSNetDir)
 }
 
 // apartFor is apartUnder for a process of this machine, read from /proc.
-func apartFor(pid int, dir string) (string, error) {
+func apartFor(pid int, dir string) (difference, error) {
 	var lists [2]string
 	for i, file := range []string{fmt.Sprintf("/proc/%d/mountinfo", pid), "/proc/self/mountinfo"} {
 		text, err := os.ReadFile(file)
 		if err != nil {
-			return "", err
+			return difference{}, err
 		}
 		lists[i] = string(text)
 	}
@@ -286,7 +292,7 @@ func apartFor(pid int, dir string) (string, error) {
 // and by the system for this command. A unit that names its directory
 // through a link would otherwise have no mount under the name it gives, on
 // either side, and whatever is mounted in the directory would not be seen.
-func apartUnder(theirRoot, dir, theirList, ourList string) (string, error) {
+func apartUnder(theirRoot, dir, theirList, ourList string) (difference, error) {
 	return apartAt(theirRoot, dir, dir, theirList, ourList)
 }
 
@@ -294,31 +300,31 @@ func apartUnder(theirRoot, dir, theirList, ourList string) (string, error) {
 // command names ours. On a machine they are one name. A test, which has no
 // second file system to be the process's, gives this command the name the
 // directory has from outside the root it made.
-func apartAt(theirRoot, theirs, ours, theirList, ourList string) (string, error) {
+func apartAt(theirRoot, theirs, ours, theirList, ourList string) (difference, error) {
 	root, err := os.Open(theirRoot)
 	if err != nil {
-		return "", err
+		return difference{}, err
 	}
 	defer root.Close()
 	theirDir, led, err := followUnder(root, theirs)
 	if err != nil {
-		return "", err
+		return difference{}, err
 	}
 	led.Close()
 	ourDir, err := filepath.EvalSymlinks(ours)
 	if err != nil {
-		return "", err
+		return difference{}, err
 	}
 	theirMounts, err := mountPoints(theirList)
 	if err != nil {
-		return "", fmt.Errorf("the mounts of the process: %w", err)
+		return difference{}, fmt.Errorf("the mounts of the process: %w", err)
 	}
 	ourMounts, err := mountPoints(ourList)
 	if err != nil {
-		return "", fmt.Errorf("the mounts of this command: %w", err)
+		return difference{}, fmt.Errorf("the mounts of this command: %w", err)
 	}
 	if place, err := apart(root, theirDir, theirMounts, ourDir, ourMounts); err != nil || place != "" {
-		return place, err
+		return difference{place: place}, err
 	}
 	return linksApart(root, theirDir, theirMounts, ourDir, ourMounts)
 }

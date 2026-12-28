@@ -261,6 +261,10 @@ defmodule Sixnet.Release do
   that one device. A device has thirty minutes. One that fails is rolled
   back and the rest are still filled.
 
+  A device being given to a second tenant waits for that lock too, five
+  seconds, and its attach is then answered 503 `retry` with nothing written.
+  So run this when no device is being attached.
+
   A device it has not reached is read from its stored revisions meanwhile,
   to the same answer, and the first render that writes for it fills both its
   documents then. That render reads the device's whole stored history under
