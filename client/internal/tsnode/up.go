@@ -75,6 +75,12 @@ type Options struct {
 	// a netstack, reachable only from inside this process. See upInterface.
 	Interface bool
 
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is, which is what every release before this one did.
+	// By default the node closes it (standing.go). It is the way back for
+	// whoever embeds the node and cannot replace the binary quickly.
+	LeaveWithdrawnOpen bool
+
 	// Logf is where tsnet's own chatter goes. Nil is silence, which is what a
 	// connector wants unless someone asked for the noise.
 	Logf func(format string, args ...any)
@@ -209,7 +215,12 @@ func forgetNetmap(dir string) error {
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
 	if opts.Interface {
-		return upInterface(ctx, opts)
+		node, err := upInterface(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		node.holdToRules(opts)
+		return node, nil
 	}
 	if err := checkJoin(opts); err != nil {
 		return nil, err
@@ -292,6 +303,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 	}
 	node.close = func() { srv.Close() }
 	node.revoked = revoked.ch
+	node.holdToRules(opts)
 
 	return node, nil
 }

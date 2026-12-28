@@ -35,6 +35,7 @@ func Default(log func(format string, args ...any)) Deps {
 			if err != nil {
 				return Session{}, err
 			}
+			node.SayClosed(logf)
 			return Session{Node: node, Addresses: addresses, Close: node.Close}, nil
 		},
 

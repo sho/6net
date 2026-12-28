@@ -1555,6 +1555,62 @@ a new enrollment, or with `6net login`. That is so however the device joined:
 a device that signed in and was removed from its account has no login left
 for `6net logout` to use, and `leave` needs none.
 
+### When access to an open connection is withdrawn
+
+Withdrawing access stops new connections. It also ends a connection that is
+open already, when the client holds it: one a port forward, a share, the
+SOCKS5 proxy, an egress relay or proxy, a gateway lease's onward connection
+or a program using the library opened or accepted over the overlay.
+
+Each end decides for itself, by the one question a new connection is asked:
+would the node's own rules, as the head last gave them, admit a connection
+from this source address to this destination address and port now? When no
+rule has admitted an open connection for three seconds running, the node
+closes it. Every way of withdrawing access comes to that: a path revoked or
+past its expiry, a share or a service removed, a policy rule taken away, a
+person leaving an organization, an organization closed, a claim that lapsed,
+a device removed.
+
+- **How soon.** Within ten seconds of the control plane recording the
+  withdrawal, at each end that runs this client. On the stack it took between
+  3.6 and 5.5 seconds. A claim's lapse is recorded at its time by a job of
+  the control plane, or within a minute if that job was lost; a path's expiry
+  is recorded by a job that runs every minute. A device that is removed stops
+  within fifteen seconds, and its own connections end with it.
+- **What a program sees.** At the end that closes, the read that was waiting
+  and every read and write after it fail with an error that says so:
+  `tsnode: the connection was closed: access to it was withdrawn (from A to B
+  port P)`, which is `sixnet.ErrWithdrawn` (`embedded.ErrWithdrawn`) to
+  `errors.Is`. The far end sees the connection end (EOF, then an error on its
+  next write) while the two nodes are still peers, and closes its own end by
+  the same rule within the same time. The node says one line for each
+  connection it closes.
+- **What is left alone.** A connection another rule still admits. Another
+  organization's connections on the same device. A claim that is renewed
+  before its time. And anything that is not a withdrawal: while the head or
+  the control plane cannot be reached, a node keeps the rules it was last
+  given and every connection they admit. A connection that goes quiet in such
+  an outage carries on when it is over, and delivers what was written to it
+  meanwhile. A rule that is taken away and put back inside three seconds
+  closes nothing.
+- **Closed is closed.** A connection closed for a withdrawal does not come
+  back when access does, and nothing written to it after it was closed is
+  delivered. A program opens a new one.
+- **An older client at the other end** closes nothing itself. It sees the
+  connection end if the two nodes are still peers, and otherwise hears
+  nothing more, as before.
+- **Interface mode.** A connection another program on the machine holds over
+  the overlay interface is that program's, and this does not close it.
+
+To go back to leaving such connections open, without another build: set
+`OVERLAY_LEAVE_WITHDRAWN_OPEN=1` for `6net-gateway` and for anything that
+reads the `OVERLAY_*` variables (`sixnet/join`, `sixnet/egress`), or set
+`LeaveWithdrawnOpen` on `sixnet.Client`, on `embedded.Options`, or on the
+`Env` given to `join.Run`, `egress.RunRelay` or `egress.RunProxy`. `6net
+serve` has no such flag. A node's own channel to its gateway, where it asks
+for its configuration and reports, is never closed by any of this, at the
+node or at the gateway.
+
 ### When a device's sign-in expires
 
 A device that joined with `6net login` stays signed in for a period the
@@ -1661,6 +1717,7 @@ else comes from the environment:
 | `OVERLAY_INGRESS_SECRET` | Shared with the control plane. Required. |
 | `OVERLAY_LEASE_ADDR` | Lease API bind, e.g. `0.0.0.0:8079`. Never an overlay address. Required. |
 | `OVERLAY_PREAUTH_KEY`, `OVERLAY_ENROLLMENT_ID`, `OVERLAY_NONCE` | First boot only. |
+| `OVERLAY_LEAVE_WITHDRAWN_OPEN` | `1` leaves a connection open when access to it is withdrawn, as gateways before this did. Unset or `0` closes it ([below](#when-access-to-an-open-connection-is-withdrawn)). Anything else is refused at boot. |
 
 The image runs as `nobody` (uid/gid 65534). Mount a **named** volume at
 `/var/lib/6net-gateway`, for example

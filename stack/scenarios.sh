@@ -63,8 +63,6 @@ WITH_ACCOUNTS="g h i j p q r s u"
 
 known_v_step="both ends wait for a gateway and the path between them is revoked: 30 s on"
 known_v="a device that waits for a gateway goes on being served a path that has ended: a path revoked while both its ends wait still carries traffic, while the control plane's check says it is not allowed. Behind that step, and wrong in the same way: a path to a waiting device from a peer that keeps another path to it still carries traffic, a waiting device still lists a peer whose one path to it was revoked, and a device whose last place ended and that was not removed still holds its address and lists its peers. Reported on T-1059, 2026-12-28. A fix is in hand (#133), and these lines go when it is merged"
-known_x_step="10 s after its path was revoked, the stream one is not closed at both ends"
-known_x="a connection that is open when access to it is withdrawn is not closed yet (README.md, \"What it found\")"
 
 # ---------------------------------------------------------------------------
 
@@ -2292,6 +2290,28 @@ severed() {
   ok "$1, the stream $2 is closed at both ends: $(ends "$2")"
 }
 
+# told_why NAME: an end of the stream was told why it ended, in the words a
+# program is given when access to its connection was withdrawn. The other end
+# may only have seen the connection end.
+told_why() {
+  jq -es 'any(.[]; [(.read_err // ""), (.write_err // "")] | any(contains("access to it was withdrawn")))' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1 ||
+    fail "neither end of the stream $1 was told that access to it was withdrawn: $(ends "$1")"
+}
+
+# received NAME: how many lines the listening end of the stream has had.
+received() { jq -er .rx "$RUN/streams/$1.listen.json"; }
+
+# left WHEN NAME: $BOUND seconds after $withdrawn, and a second more, no end
+# of the stream has been told anything: nothing closed it.
+left() {
+  sleep "$(jq -n --argjson w "$withdrawn" --argjson bound "$BOUND" '[$w + $bound + 1 - now, 0] | max | ceil')"
+  jq -es 'length == 2 and all(.[]; (.read_err // "") == "" and (.write_err // "") == "")' \
+    "$RUN/streams/$2.dial.json" "$RUN/streams/$2.listen.json" > /dev/null 2>&1 ||
+    fail "$1, the stream $2 was closed: $(ends "$2")"
+  ok "$((BOUND + 1)) s $1, the stream $2 is as it was left: $(ends "$2")"
+}
+
 # paused PART URL SECONDS: the process of that part of the stack (control,
 # head) is stopped where it stands for that long, and goes on. Before it goes
 # on it is asked for URL, which it answers when it runs: a part that answers
@@ -2308,24 +2328,33 @@ paused() {
 }
 
 scenario_x() {
-  local north south ada bob a_n a_s b_n b_s node revoked at given running service withdrawn all="one kept two lease-north lease-south"
+  local north south ada bob cy a_n a_s b_n b_s c_n d_n node revoked unheld at given running service withdrawn had
+  local all="one kept two lease-north lease-south left"
   north=$(net x-north)
   south=$(net x-south)
   ada=$(person x-ada "$north" "$south")
   bob=$(person x-bob "$north" "$south")
+  cy=$(person x-cy "$north")
   device x1 "$north" "$ada"
   device x2 "$north" "$bob"
+  # Two more, started as a node is that was told to leave such connections
+  # open: what every node did before, and the way back.
+  device x3 "$north" "$cy" STACK_LEAVE_WITHDRAWN_OPEN=1
+  device x4 "$north" "$bob" STACK_LEAVE_WITHDRAWN_OPEN=1
   a_n=$(address x1 "$north")
   a_s=$(address x1 "$south")
   b_n=$(address x2 "$north")
   b_s=$(address x2 "$south")
+  c_n=$(address x3 "$north")
+  d_n=$(address x4 "$north")
   node=$(node x1)
   mkdir -p "$RUN/streams"
 
   # Two devices that are each in two organisations. Between them: two streams
   # in the first organisation, each on a path of its own, and one in the
   # second. And into the second device from a program on this machine: a
-  # stream through a gateway lease in each organisation.
+  # stream through a gateway lease in each organisation. And one between the
+  # two devices that were told to leave their connections open.
   accepts x2 "$b_n" 9101
   accepts x2 "$b_n" 9102
   accepts x2 "$b_n" 9103
@@ -2334,6 +2363,9 @@ scenario_x() {
   revoked=$(share x2 "$north" 9101 x1)
   share x2 "$north" 9102 x1 > /dev/null
   share x2 "$south" 9201 x1 > /dev/null
+  accepts x4 "$d_n" 9104
+  unheld=$(share x4 "$north" 9104 x3)
+  stream left x3 "$c_n" "$d_n" 9104
   stream one x1 "$a_n" "$b_n" 9101
   stream kept x1 "$a_n" "$b_n" 9102
   stream two x1 "$a_s" "$b_s" 9201
@@ -2341,14 +2373,15 @@ scenario_x() {
   leased lease-north "$north" "$service"
   leased lease-south "$south" \
     "$(api_ok PUT "/networks/$south/nodes/$(node x2)/services/9203" '{"kind": "api", "approve": true}' | jq -er .id)"
-  flows "five streams are open: three between two devices, two in one organisation and one in another, and one through a gateway lease into each" $all
+  flows "six streams are open: three between two devices, two in one organisation and one in another, one through a gateway lease into each, and one between two devices told to leave theirs open" $all
 
   # What must not close a connection comes first, so that it is tried on
   # every run, whatever comes of the rest.
 
   # A claim that is renewed before its time was never withdrawn. Whether
-  # that held is asked below, once the control plane's job that finds a claim
-  # due, which runs every minute, has had the minute.
+  # that held is asked below, once the time it was given has passed, and the
+  # control plane's job that runs every minute and records a lapse the
+  # claim's own job missed has had the minute.
   at=$(jq -rn 'now + 20 | todate')
   given=$(clock)
   api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
@@ -2373,14 +2406,33 @@ scenario_x() {
   withdrawn=$(clock)
   api_ok DELETE "/networks/$north/reach/$revoked" > /dev/null
   severed "after its path was revoked" one
+  told_why one
   blocked "and no new connection is let in on that port" x1 "$a_n" "$b_n" 9101
-  flows "the stream on the path that was not revoked, the other organisation's, and both leases go on" kept two lease-north lease-south
+  flows "the stream on the path that was not revoked, the other organisation's, both leases and the one left open go on" kept two lease-north lease-south left
+
+  # The path is given back. A new connection opens on it; the one that was
+  # closed stays closed, and nothing written to it since arrives.
+  had=$(received one)
+  share x2 "$north" 9101 x1 > /dev/null
+  stream again x1 "$a_n" "$b_n" 9101
+  [ "$(received one)" = "$had" ] || fail "the closed stream one delivered $(($(received one) - had)) more line(s) once its path was given back"
+  jq -es 'all(.[]; (.read_err // "") != "" or (.write_err // "") != "")' \
+    "$RUN/streams/one.dial.json" "$RUN/streams/one.listen.json" > /dev/null || fail "the closed stream one came back: $(ends one)"
+  ok "the path is given back: a new connection opens on it, and the closed one stays closed and delivers nothing more"
+
+  # The same withdrawal between the two devices that were told to leave
+  # their connections open: new connections stop, and the open one is left.
+  withdrawn=$(clock)
+  api_ok DELETE "/networks/$north/reach/$unheld" > /dev/null
+  blocked "a path between the two devices told to leave theirs open is revoked: no new connection is let in" x3 "$c_n" "$d_n" 9104
+  left "after it" left
 
   # The dialling device's person leaves the first organisation. The device
   # stays up: it is still in the second.
   withdrawn=$(clock)
   api_ok DELETE "/networks/$north/members/$ada" > /dev/null
   severed "after the device's person left the organisation" kept
+  told_why kept
   flows "the same device's stream in its other organisation goes on, and both leases" two lease-north lease-south
   kill -0 "$(cat "$RUN/pids/dev-x1")" 2> /dev/null || fail "the device's daemon stopped when its person left one of its two organisations"
 
@@ -2389,6 +2441,7 @@ scenario_x() {
   withdrawn=$(clock)
   api_ok DELETE "/networks/$north/services/$service" > /dev/null
   severed "after the service it was leased to was removed" lease-north
+  told_why lease-north
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
 }
 

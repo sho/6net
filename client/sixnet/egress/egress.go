@@ -134,6 +134,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		}
 		return err
 	}
+	node.SayClosed(say)
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
@@ -310,6 +311,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		}
 		return err
 	}
+	node.SayClosed(say)
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 

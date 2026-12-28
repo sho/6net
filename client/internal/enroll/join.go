@@ -36,15 +36,7 @@ import (
 //
 // The returned Node owns its tsnet server; Close shuts the whole node down.
 func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
-	node, err := tsnode.Up(ctx, tsnode.Options{
-		Product: env.Product, ControlURL: env.HeadURL,
-		AuthKey:   env.PreauthKey,
-		Hostname:  env.Hostname,
-		Dir:       filepath.Join(env.StateDir, state.TSNetDir),
-		Ephemeral: env.Ephemeral,
-		Interface: env.Interface,
-		Logf:      logf,
-	})
+	node, err := tsnode.Up(ctx, options(env, logf))
 	if err != nil {
 		return nil, nil, upRefusal(err)
 	}
@@ -56,6 +48,22 @@ func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node
 	}
 
 	return node, addresses, nil
+}
+
+// options is what Join asks of tsnode.Up for env: everything about the node
+// that this start decides.
+func options(env Env, logf func(string, ...any)) tsnode.Options {
+	return tsnode.Options{
+		Product: env.Product, ControlURL: env.HeadURL,
+		AuthKey:   env.PreauthKey,
+		Hostname:  env.Hostname,
+		Dir:       filepath.Join(env.StateDir, state.TSNetDir),
+		Ephemeral: env.Ephemeral,
+		Interface: env.Interface,
+		Logf:      logf,
+
+		LeaveWithdrawnOpen: env.LeaveWithdrawnOpen,
+	}
 }
 
 // upRefusal names the exit code for the refusals Up can make that a
@@ -145,6 +153,12 @@ func Dialer(node *tsnode.Node) func(context.Context, string, string) (net.Conn, 
 			return nil, fmt.Errorf("enroll: %q is not an overlay address and port: %w", address, err)
 		}
 
-		return node.DialInOrg(ctx, dst)
+		// DialGateway and not DialInOrg: this is the node's own channel to
+		// its gateway, which is never closed for want of a rule. Nothing but
+		// a gateway is dialled here: this dialer is given only to the HTTP
+		// clients made for a gateway's address (Mothership's hop, and the
+		// daemon's client for the gateway its configuration names), and
+		// those follow no redirect.
+		return node.DialGateway(ctx, dst)
 	}
 }

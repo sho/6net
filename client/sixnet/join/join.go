@@ -42,6 +42,10 @@ const (
 	VarGatewayCA       = enroll.VarGatewayCA
 	VarExpiresAt       = enroll.VarExpiresAt
 	VarProxyPort       = enroll.VarProxyPort
+	// VarLeaveWithdrawnOpen, set to 1, leaves a connection that is open when
+	// access to it is withdrawn as it is. Every reader here reads it, and
+	// Env.LeaveWithdrawnOpen is the same thing for an Env made another way.
+	VarLeaveWithdrawnOpen = enroll.VarLeaveWithdrawnOpen
 )
 
 func Read() (Env, error)                                      { return enroll.Read() }
@@ -130,6 +134,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		return err
 	}
+	node.SayClosed(say)
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 

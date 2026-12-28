@@ -69,6 +69,10 @@ type Options struct {
 	// netstack inside this process, so the machine's own programs can reach
 	// it. It needs root, which is why only `install --interface` sets it.
 	Interface bool
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is (tsnode.Options). No flag of `6net serve` sets
+	// it; it is for a program that runs the daemon as a library.
+	LeaveWithdrawnOpen bool
 	// Forward is `--forward`: the one declared service this node carries to a
 	// local socket (internal/forward). The zero Spec forwards nothing. A node
 	// that forwards offers nothing on its heartbeat and runs no relay.
@@ -164,6 +168,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	}
 	env.Product = opts.Product
 	env.Interface = opts.Interface
+	env.LeaveWithdrawnOpen = opts.LeaveWithdrawnOpen
 
 	session, err := deps.Join(ctx, env)
 	if err != nil {

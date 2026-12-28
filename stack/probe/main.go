@@ -121,6 +121,10 @@ func run(ctx context.Context) int {
 	deps := serve.Default(logf)
 	join := deps.Join
 	deps.Join = func(ctx context.Context, env enroll.Env) (serve.Session, error) {
+		// And one thing the daemon has no flag for: a node told to leave a
+		// connection open when access to it is withdrawn, as a program that
+		// uses the library can tell it.
+		env.LeaveWithdrawnOpen = os.Getenv("STACK_LEAVE_WITHDRAWN_OPEN") == "1"
 		session, err := join(ctx, env)
 		if err == nil {
 			node.Store(session.Node)

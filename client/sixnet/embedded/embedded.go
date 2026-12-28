@@ -42,6 +42,10 @@ var (
 	ErrRejoinRefused = tsnode.ErrRejoinRefused
 	// ErrNodeRevoked is what a node ends with once it has been revoked.
 	ErrNodeRevoked = tsnode.ErrNodeRevoked
+	// ErrWithdrawn is what reading from or writing to a connection DialInOrg
+	// gave fails with once the node has closed it because access to it was
+	// withdrawn (Options.LeaveWithdrawnOpen). Open a new one.
+	ErrWithdrawn = tsnode.ErrWithdrawn
 )
 
 // HintDefaultRoute tells the underlying networking stack which interface carries
@@ -93,6 +97,12 @@ type Options struct {
 	ReadyTimeout time.Duration
 	// Log receives lifecycle and overlay log lines. Nil is silence.
 	Log func(format string, args ...any)
+	// LeaveWithdrawnOpen leaves a connection that is open when access to it
+	// is withdrawn as it is, which is what the library did before it closed
+	// them. False, the default, closes it within a few seconds of the node
+	// being told: reading from it or writing to it then fails with an error
+	// that says so.
+	LeaveWithdrawnOpen bool
 	// OnEnded is invoked at most once if the node ends unexpectedly after it is
 	// running: the config channel was refused, or the node was revoked
 	// (ErrNodeRevoked), which the head can say as well as the config channel. It
@@ -147,6 +157,7 @@ func Join(ctx context.Context, enrollment state.Enrollment, opts Options) (*Node
 		return nil, JoinMetrics{}, err
 	}
 	env.Product = opts.Product
+	env.LeaveWithdrawnOpen = opts.LeaveWithdrawnOpen
 	return bring(ctx, env, state.Node{}, false, opts)
 }
 
@@ -169,6 +180,7 @@ func Rejoin(ctx context.Context, opts Options) (*Node, JoinMetrics, error) {
 		return nil, JoinMetrics{}, err
 	}
 	env.Product = opts.Product
+	env.LeaveWithdrawnOpen = opts.LeaveWithdrawnOpen
 	return bring(ctx, env, stored, true, opts)
 }
 
