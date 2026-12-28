@@ -228,7 +228,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   # path it was given to a service, one it holds as the operator of a machine,
   # one to a service of its own, and one a network's policy draws.
   defp paths!(tenant, laptop) do
-    [first, second] = tenant.networks
+    [first, _second] = tenant.networks
     web = reach!(tenant, %{node_id: laptop.id, service_id: tenant.web, expires_at: in_an_hour()})
 
     operator =
