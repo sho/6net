@@ -641,12 +641,41 @@ carried() {
 # not, or cannot, connect. Only that counts: a proxy that is not there is not
 # a refusal.
 refused() {
+  refusal "$@"
+  ok "$1"
+}
+
+refusal() {
   local what=$1 name=$2 url=$3
   shift 3
   through "$name" "$url" "$@" > /dev/null
   [ "$(cat "$RUN/curl.status")" = 97 ] ||
     fail "$what: curl ended $(cat "$RUN/curl.status") and not 97, the proxy's refusal ($(head -c 200 "$RUN/curl.error"))"
-  ok "$what"
+}
+
+# declined WHAT DEVICE URL WHY [CURL-ARGUMENTS...]: refused, and by the proxy
+# itself, which dialled nothing. curl is told the same of a destination the
+# proxy would not dial and of one it dialled in vain, so `refused` cannot tell
+# them apart. The device's log can: it gives WHY only for the first. A device
+# writes only so many lines about its clients at a time, so a refusal whose
+# line was held back is asked for again.
+declined() {
+  local what=$1 name=$2 url=$3 why=$4 deadline=$((SECONDS + 60)) seen try
+  shift 4
+  while :; do
+    seen=$(wc -l < "$RUN/log/dev-$name.log")
+    refusal "$what" "$name" "$url" "$@"
+    for try in 1 2 3 4 5 6 7 8 9 10; do
+      if tail -n "+$((seen + 1))" "$RUN/log/dev-$name.log" | grep -F 'socks5:' | grep -qF -- "$why"; then
+        ok "$what"
+        return 0
+      fi
+      sleep 0.2
+    done
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$what: it was refused, but the device did not say that the proxy would not dial it ($why)"
+    sleep 3
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -1061,18 +1090,22 @@ scenario_k() {
     fail "it did not say who can use a proxy on a loopback port with no password"
   ok "it says that any user or process on the machine can use a loopback port with no password"
 
+  # What the proxy will not dial. The control plane answers on this machine,
+  # so only the proxy stands between a program and it.
+  curl -fsS --max-time 10 -o /dev/null "$CONTROL/healthz" || fail "the control plane does not answer directly"
+  declined "an address outside 6net's range is refused, with nothing dialled: this machine" \
+    k1 "$CONTROL/healthz" "refused 127.0.0.1:$CONTROL_PORT: outside"
+  declined "and so is a name, which the proxy does not look up" \
+    k1 "http://localhost:$CONTROL_PORT/healthz" "names are not looked up" --proxy "socks5h://127.0.0.1:$SOCKS_PORT"
+  declined "and an IPv4 address written as IPv6" \
+    k1 "http://[::ffff:127.0.0.1]:$CONTROL_PORT/healthz" ": outside"
+  declined "and the device's own address: the proxy reaches other devices, not this machine" \
+    k1 "http://[$a]:8080/" "refused [$a]:8080: it is this device's own address"
+
   refused "nothing is reachable through the proxy before anything is shared" k1 "http://[$b]:8080/"
   share k2 "$net" 8080 k1 > /dev/null
   carried "a program reaches the shared port through the proxy" k1 k2 "$b" 8080
   refused "a port that was not shared does not answer through it" k1 "http://[$b]:8081/"
-
-  # The control plane answers on this machine, so only the proxy stands
-  # between a program and it.
-  curl -fsS --max-time 10 -o /dev/null "$CONTROL/healthz" || fail "the control plane does not answer directly"
-  refused "an address outside 6net's range is refused: this machine" k1 "$CONTROL/healthz"
-  refused "and so is a name, which the proxy does not look up" k1 "http://localhost:$CONTROL_PORT/healthz" \
-    --proxy "socks5h://127.0.0.1:$SOCKS_PORT"
-  refused "and an IPv4 address written as IPv6" k1 "http://[::ffff:127.0.0.1]:$CONTROL_PORT/healthz"
   carried "the shared port still answers after the refusals" k1 k2 "$b" 8080
 
   # Again, on a unix socket and with a password.
@@ -1106,13 +1139,37 @@ scenario_l() {
   "$RUN/bin/stackprobe" --answer "127.0.0.1:$port" --say "l1:$port" >> "$RUN/log/dev-l1-program.log" 2>&1 &
   echo $! > "$RUN/pids/dev-l1-program"
 
-  client l1 "$net" "$ada" --forward-shares
+  # With the proxy as well, as a container that does both runs it.
+  client l1 "$net" "$ada" --forward-shares --socks5 "127.0.0.1:$SOCKS_PORT"
+  echo "socks5://127.0.0.1:$SOCKS_PORT" > "$RUN/dev/l1.proxy"
   a=$(address l1 "$net")
-  ok "6net serve --userspace --forward-shares joined as $a"
+  ok "6net serve --userspace --forward-shares --socks5 joined as $a"
 
   blocked "nothing is reachable before anything is shared" l2 "$b" "$a" "$port"
   share l1 "$net" "$port" l2 > /dev/null
   reaches "the shared port reaches the program on this machine's port $port" l2 "$b" l1 "$a" "$port"
+
+  # The device's own proxy is no way round. A program on this machine that
+  # asked it for the device's own address would arrive at the shared port as
+  # the device itself, past every rule about who may reach it.
+  declined "the device's own proxy does not reach the port it shares" \
+    l1 "http://[$a]:$port/" "refused [$a]:$port: it is this device's own address"
+
+  # The control plane listens on this machine too, and nobody shared it.
+  blocked "a port on this machine that was not shared stays closed" l2 "$b" "$a" "$CONTROL_PORT"
+
+  # The proxy's port is never carried, even shared: a peer that reached it
+  # would leave through this device as this device.
+  share l1 "$net" "$SOCKS_PORT" l2 > /dev/null
+  deadline=$((SECONDS + 30))
+  until grep -qF "share: [$a]:$SOCKS_PORT is not carried, it is this node's own SOCKS5 port" "$RUN/log/dev-l1.log"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the device did not say that it does not carry its proxy's port"
+    sleep 0.3
+  done
+  if grep -qF "share: carrying [$a]:$SOCKS_PORT " "$RUN/log/dev-l1.log"; then
+    fail "the device carries its own proxy's port to a peer"
+  fi
+  ok "the proxy's own port is not carried when it is shared, and the device says why"
 
   service=$(api_ok GET "/networks/$net/services" |
     jq -er --arg n "$(node l1)" --argjson p "$port" '.services[] | select(.node_id == $n and .port == $p) | .id')
