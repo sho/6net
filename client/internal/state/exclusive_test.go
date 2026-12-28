@@ -2,6 +2,9 @@ package state
 
 import (
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,4 +249,178 @@ func TestSameDirIsTheDirectoryThatWasOpened(t *testing.T) {
 	if SameDir(d, dir) {
 		t.Fatal("another directory in its place is taken for the directory")
 	}
+}
+
+// A state directory has one meaning: the path as it is written, with nothing
+// in it to work out. Every file in it is reached by joining a name to that
+// path, which strikes `x/..` from it as text, while the system reads `..` as
+// the directory above the one a link leads to. So a path with either in it,
+// or with a slash at its end, which makes the system follow a link in the
+// last place, would have its lock in one directory and its files in another.
+// It is refused, and nothing is made or locked.
+func TestAPathThatIsNotPlainIsNoStateDirectory(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	far := filepath.Join(base, "far")
+	if err := os.MkdirAll(filepath.Join(far, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// near/x leads to far/sub, so near/x/../state is far/state to the system
+	// and near/state as text.
+	near := filepath.Join(base, "near")
+	if err := os.Mkdir(near, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(far, "sub"), filepath.Join(near, "x")); err != nil {
+		t.Fatal(err)
+	}
+	// A link in the last place, which a slash after it has the system follow.
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(base, "plain")
+	if err := os.Mkdir(plain, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, dir := range map[string]string{
+		"`..` after a link":             near + "/x/../state",
+		"`..` after a directory":        plain + "/../plain",
+		"`.`":                           plain + "/.",
+		"a doubled slash":               base + "//plain",
+		"a slash at the end":            plain + "/",
+		"a link with a slash after it":  filepath.Join(base, "link") + "/",
+		"a link with `/.` after it":     filepath.Join(base, "link") + "/.",
+		"a directory yet to be made/..": filepath.Join(base, "new") + "/../new2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ran := false
+			if err := Exclusive(dir, func(*Store) error { ran = true; return nil }); !errors.Is(err, ErrUncleanDir) || ran {
+				t.Fatalf("exclusive on %s = %v, ran %t: want %v and nothing run", dir, err, ran, ErrUncleanDir)
+			}
+			if d, err := OpenFit(dir); !errors.Is(err, ErrUncleanDir) {
+				if d != nil {
+					d.Close()
+				}
+				t.Fatalf("open fit on %s = %v, want %v", dir, err, ErrUncleanDir)
+			}
+			if err := Fit(dir); !errors.Is(err, ErrUncleanDir) {
+				t.Fatalf("fit on %s = %v, want %v", dir, err, ErrUncleanDir)
+			}
+			if err := OwnedByAnother(dir); !errors.Is(err, ErrUncleanDir) {
+				t.Fatalf("owned by another on %s = %v, want %v", dir, err, ErrUncleanDir)
+			}
+		})
+	}
+
+	// Nothing was made by any of them, in either reading of the path.
+	for _, made := range []string{filepath.Join(far, "state"), filepath.Join(near, "state"), filepath.Join(base, "new"), filepath.Join(base, "new2")} {
+		if _, err := os.Lstat(made); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was made (%v)", made, err)
+		}
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("the directory behind the link holds %d file(s), %v", len(entries), err)
+	}
+
+	// The plain path is taken, and what is written goes where the lock is.
+	if err := Exclusive(plain, func(s *Store) error {
+		if s.Dir != plain {
+			t.Fatalf("the store is on %s, want %s", s.Dir, plain)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("exclusive on the plain path = %v", err)
+	}
+}
+
+// As stands another account in for the one a process runs as, which is for a
+// test and nothing else: a command that called it would pass every owner
+// check there is. No file of the client that is not a test names it, nor
+// does the stack harness's probe.
+func TestNothingButATestStandsInAnotherAccount(t *testing.T) {
+	const statePackage = "github.com/sho/6net/client/internal/state"
+	module, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{module}
+	if probe := filepath.Join(module, "..", "stack", "probe"); isDir(probe) {
+		roots = append(roots, probe)
+	}
+	parsed := 0
+	for _, root := range roots {
+		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				if name := entry.Name(); name == "testdata" || name == "vendor" || (strings.HasPrefix(name, ".") && path != root) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+			if err != nil {
+				return err
+			}
+			parsed++
+			// The name the state package goes by in this file.
+			local := ""
+			if file.Name.Name == "state" && filepath.Dir(path) == filepath.Join(module, "internal", "state") {
+				local = "."
+			}
+			for _, spec := range file.Imports {
+				if strings.Trim(spec.Path.Value, `"`) != statePackage {
+					continue
+				}
+				local = "state"
+				if spec.Name != nil {
+					local = spec.Name.Name
+				}
+			}
+			if local == "" {
+				return nil
+			}
+			ast.Inspect(file, func(node ast.Node) bool {
+				switch n := node.(type) {
+				case *ast.FuncDecl:
+					// Where it is declared.
+					if local == "." && n.Recv == nil && n.Name.Name == "As" {
+						return false
+					}
+				case *ast.SelectorExpr:
+					if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name == local && n.Sel.Name == "As" {
+						t.Errorf("%s names state.As, which is for a test", path)
+					}
+				case *ast.Ident:
+					if local == "." && n.Name == "As" {
+						t.Errorf("%s names As, which is for a test", path)
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if parsed < 50 {
+		t.Fatalf("only %d files were read: the client was not found from %s", parsed, module)
+	}
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }

@@ -2,11 +2,18 @@ package supervise
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 // OwnsState checks the exact argument emitted by our unit renderers. A
 // mismatched --state-dir must never remove a different device's supervisor.
+//
+// A unit that a client before this one wrote may name the directory by a
+// path that is not plain: with a slash at its end, say. The daemon keeps its
+// identity by the plain path whichever wrote the unit, so that unit is this
+// directory's too, and `install` may write it over, which is what a person
+// is told to do about one (UnitStateDir).
 func OwnsState(opts Options) (bool, error) {
 	o := opts.withDefaults()
 	p, err := platformFor(o)
@@ -23,5 +30,13 @@ func OwnsState(opts Options) (bool, error) {
 	} else {
 		needle = " --state-dir " + quoteArg(o.StateDir) + " --interface\n"
 	}
-	return strings.Contains(string(content), needle), nil
+	if strings.Contains(string(content), needle) {
+		return true, nil
+	}
+	if o.GOOS == "darwin" {
+		dir, err := launchdStateDir(string(content))
+		return err == nil && filepath.Clean(dir) == o.StateDir, nil
+	}
+	c, err := systemdCommand(string(content))
+	return err == nil && c.iface && filepath.Clean(c.dir) == o.StateDir, nil
 }

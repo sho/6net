@@ -174,6 +174,10 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	if !filepath.IsAbs(p.StateDir) || filepath.Clean(p.StateDir) == "/" {
 		return errors.New("use an absolute, dedicated state directory")
 	}
+	// Made plain here, once, and the same path from here on: the directory
+	// that is locked, the one the files are in and the one the service is
+	// asked about (state.ErrUncleanDir).
+	p.StateDir = filepath.Clean(p.StateDir)
 	svc := sixnet.Service{Product: p, Output: stderr}
 	c := sixnet.Client{Product: p, Interface: !userspace}
 	switch cmd {

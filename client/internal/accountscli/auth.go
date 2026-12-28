@@ -259,6 +259,31 @@ func (s *AuthStore) Clear() error {
 	return nil
 }
 
+// ClearIn is Clear in a state directory that is already open: stateDir, which
+// the caller opened as s.Dir and checked. Nothing is looked up by s.Dir's
+// name, so the login that is deleted is the one in the directory that was
+// opened, whatever that name has come to lead to since.
+func (s *AuthStore) ClearIn(stateDir *os.File) error {
+	fd, err := unix.Openat(int(stateDir.Fd()), accountsSubdir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return errors.New("CLI credentials directory must be a private directory, not a symlink")
+		}
+		return fmt.Errorf("inspecting %s: %w", accountsSubdir, err)
+	}
+	dir := os.NewFile(uintptr(fd), s.DirPath())
+	defer dir.Close()
+	if err := unix.Unlinkat(int(dir.Fd()), authFileName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("removing %s: %w", authFileName, err)
+	}
+	// Left in place when something else is in it.
+	_ = unix.Unlinkat(int(stateDir.Fd()), accountsSubdir, unix.AT_REMOVEDIR)
+	return nil
+}
+
 // ResolveOrigin selects and normalizes the accounts origin for login.
 func ResolveOrigin(flagVal, envVal, fallback string) (string, error) {
 	raw := strings.TrimSpace(flagVal)

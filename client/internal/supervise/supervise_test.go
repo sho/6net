@@ -381,12 +381,47 @@ func TestRenderSystemdRefusesABinaryPathSystemdWillNotStart(t *testing.T) {
 			}
 		}
 	}
-	for _, path := range []string{"/usr/local/bin/6net", "/opt/6net tools/6net", "/opt/100%/6net", "/opt/a&b/<c>/6net", "/opt/データ/café/6net", "/opt/not\xffutf8/6net"} {
+	for _, path := range []string{"/usr/local/bin/6net", "/opt/6net tools/6net", "/opt/100%/6net", "/opt/a&b/<c>/6net", "/opt/データ/café/6net"} {
 		u := installed()
 		u.BinaryPath = path
 		if _, err := RenderSystemd(u); err != nil {
 			t.Errorf("RenderSystemd refused the binary %q: %v", path, err)
 		}
+	}
+}
+
+// systemd 252 does not load a unit with a byte in it that is not UTF-8: its
+// LoadState is "error", and the service never starts. So no path is written
+// into one that is not UTF-8, the program's or a directory's, and nothing is
+// written at all.
+func TestRenderSystemdRefusesAPathThatIsNotUTF8(t *testing.T) {
+	fields := map[string]func(*Unit, string){
+		"the state directory": func(u *Unit, bad string) { u.StateDir = "/var/lib/" + bad + "/6net" },
+		"the binary's path":   func(u *Unit, bad string) { u.BinaryPath = "/opt/" + bad + "/6net" },
+		"the log directory":   func(u *Unit, bad string) { u.LogDir = "/var/log/" + bad },
+	}
+	for _, bad := range []string{"not\xffutf8", "half\xe3\x83", "\xc0\xaf", "surrogate\xed\xa0\x80"} {
+		for name, set := range fields {
+			for _, iface := range []bool{false, true} {
+				u := installed()
+				u.Interface = iface
+				set(&u, bad)
+				got, err := RenderSystemd(u)
+				if err == nil || got != "" {
+					t.Errorf("%s with %q, interface %t: RenderSystemd wrote a unit:\n%s", name, bad, iface, got)
+					continue
+				}
+				if !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "is not UTF-8") {
+					t.Errorf("%s with %q: the refusal does not say what is wrong: %v", name, bad, err)
+				}
+			}
+		}
+	}
+	// What is UTF-8 is written, whatever script it is in.
+	u := installed()
+	u.StateDir, u.LogDir, u.BinaryPath = "/srv/データ/café/6net", "/var/log/Ünïcödé", "/opt/データ/6net"
+	if _, err := RenderSystemd(u); err != nil {
+		t.Errorf("RenderSystemd refused paths that are UTF-8: %v", err)
 	}
 }
 
@@ -444,6 +479,22 @@ func TestRenderLaunchdRefusesWhatAPropertyListCannotHold(t *testing.T) {
 			}
 			if dir, err := launchdStateDir(got); err != nil || dir != u.StateDir {
 				t.Errorf("a property list rendered for %q reads back as %q, %v", u.StateDir, dir, err)
+			}
+		}
+	}
+}
+
+// A unit is written for a state directory's plain path and no other: the
+// daemon makes the path plain before it uses it, so a unit that named it
+// another way would name a directory by a path nothing else knows it by.
+func TestAUnitIsNotRenderedForAPathThatIsNotPlain(t *testing.T) {
+	for _, dir := range []string{"/var/lib/6net/", "/var/lib/x/../6net", "/var//lib/6net", "/var/lib/./6net", "/var/lib/6net/."} {
+		u := installed()
+		u.StateDir = dir
+		for name, render := range map[string]func(Unit) (string, error){"RenderSystemd": RenderSystemd, "RenderLaunchd": RenderLaunchd} {
+			got, err := render(u)
+			if err == nil || got != "" || !strings.Contains(err.Error(), "plain path") {
+				t.Errorf("%s for %q = %q, %v: want a refusal that says the path is not plain", name, dir, got, err)
 			}
 		}
 	}

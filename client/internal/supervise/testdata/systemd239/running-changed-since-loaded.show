@@ -1,0 +1,11 @@
+ExecStart={ path=/usr/local/bin/6net ; argv[]=/usr/local/bin/6net serve --state-dir /var/lib/6net --interface ; ignore_errors=no ; start_time=[Mon 2026-12-28 01:56:52 UTC] ; stop_time=[n/a] ; pid=851 ; code=(null) ; status=0/0 }
+RootDirectory=
+RootImage=
+BindPaths=[unprintable]
+BindReadOnlyPaths=[unprintable]
+TemporaryFileSystem=[unprintable]
+Names=6net-connector.service
+LoadState=loaded
+FragmentPath=/etc/systemd/system/6net-connector.service
+DropInPaths=
+NeedDaemonReload=yes

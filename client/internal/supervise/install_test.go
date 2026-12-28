@@ -2204,6 +2204,9 @@ func TestInstallRefusesAPathTheUnitCannotHold(t *testing.T) {
 		{"a dollar sign in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/$x/6net" }, []string{"the binary's path", "a dollar sign ($)"}},
 		{"a tab in the binary's path", "linux", func(o *Options) { o.BinaryPath = "/opt/tab\there/6net" }, []string{"the binary's path", `a control character ('\t')`}},
 		{"a quote in the path the binary is placed at", "linux", func(o *Options) { o.BinaryPath, o.PlaceBinary = "", "/opt/it's/6net" }, []string{"the binary's path", "a single quote (')"}},
+		{"a state directory that is not UTF-8", "linux", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "not\xffutf8") }, []string{"the state directory", "is not UTF-8"}},
+		{"a log directory that is not UTF-8", "linux", func(o *Options) { o.LogDir = filepath.Join(filepath.Dir(o.LogDir), "half\xe3\x83") }, []string{"the log directory", "is not UTF-8"}},
+		{"a binary's path that is not UTF-8", "linux", func(o *Options) { o.BinaryPath = "/opt/not\xffutf8/6net" }, []string{"the binary's path", "is not UTF-8"}},
 		{"a line break in the state directory", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "new\nline") }, []string{"the state directory", `a control character in it ('\n')`}},
 		{"a tab in the state directory", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "tab\there") }, []string{"the state directory", `a control character in it ('\t')`}},
 		{"a state directory that is not UTF-8", "darwin", func(o *Options) { o.StateDir = filepath.Join(filepath.Dir(o.StateDir), "not\xffutf8") }, []string{"the state directory", "is not UTF-8"}},
@@ -2234,5 +2237,44 @@ func TestInstallRefusesAPathTheUnitCannotHold(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Install writes the state directory into the unit by its plain path, however
+// it was handed one: that is the path the daemon keeps its identity by, and
+// the one a unit is read back as.
+func TestInstallWritesTheStateDirectoryByItsPlainPath(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			opts := options(t, goos)
+			plain := opts.StateDir
+			opts.StateDir = filepath.Dir(plain) + "/./x/../" + filepath.Base(plain) + "/"
+			opts.SourceStateDir = filepath.Dir(opts.SourceStateDir) + "//" + filepath.Base(opts.SourceStateDir) + "/."
+			seedEnrollment(t, filepath.Clean(opts.SourceStateDir))
+
+			if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("Install = %v", err)
+			}
+			got, err := UnitStateDir(asLoaded(opts))
+			if err != nil || got != plain {
+				t.Fatalf("the unit names %q, %v: want %q", got, err, plain)
+			}
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(plain), "x")); err == nil {
+				t.Fatal("install made the directory the path went through")
+			}
+			if _, err := os.Stat(filepath.Join(plain, "enrollment.json")); err != nil {
+				t.Fatalf("the enrollment was not handed to %s: %v", plain, err)
+			}
+		})
+	}
+}
+
+// The directory an install takes the enrollment out of is a state directory
+// too, and is a plain path as any other is.
+func TestSourceStateDirIsAPlainPath(t *testing.T) {
+	opts := Options{GOOS: "linux", StateDir: "/var/lib/6net", SourceStateDir: "/home/alice//.config/x/../6net/"}
+	got, err := sourceStateDir(opts.withDefaults())
+	if err != nil || got != "/home/alice/.config/6net" {
+		t.Fatalf("sourceStateDir = %q, %v, want /home/alice/.config/6net", got, err)
 	}
 }

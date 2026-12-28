@@ -222,6 +222,10 @@ func runAccountCommand(ctx context.Context, args []string, in io.Reader, out, st
 	if !filepath.IsAbs(p.StateDir) || filepath.Clean(p.StateDir) == "/" {
 		return errors.New("use an absolute, dedicated state directory")
 	}
+	// Made plain here, once, and the same path from here on: the directory
+	// that is locked, the one the files are in and the one the service is
+	// asked about (state.ErrUncleanDir).
+	p.StateDir = filepath.Clean(p.StateDir)
 
 	switch cmd {
 	case "login":
@@ -1222,6 +1226,25 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return err
 	}
 
+	// There is a login here, and from this point the command asks the
+	// account to end it and then deletes it. So the state directory is taken
+	// now, on every path through what follows, and held open until the
+	// command has finished with it: one that is a symbolic link, one that is
+	// another account's, root asking or not, and one that others may write
+	// in are each refused before the account has been asked anything. Found
+	// afterwards, any of those would leave a login ended, or a device removed
+	// from the account, with nothing here to show for it. A link earlier in
+	// the path is followed.
+	held, err := state.OpenFit(p.StateDir)
+	if err != nil {
+		return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
+	}
+	defer held.Close()
+	// The login is deleted from the directory that was checked, by way of it
+	// and not by its name: the account may be a long time answering, and the
+	// name may lead to somebody else's directory, and their login, by then.
+	clearLogin := func() error { return authStore.ClearIn(held) }
+
 	baseOrigin, err := accountscli.ResolveStoredOrigin(creds, accountsOriginFlag, os.Getenv(accountscli.EnvOrigin))
 	if err != nil {
 		return exitcodes.Wrap(exitcodes.Usage, err)
@@ -1245,7 +1268,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		if err := client.EndToken(ctx); err != nil {
 			return fmt.Errorf("could not confirm logout with accounts service; local credentials were kept: %w", err)
 		}
-		if err := authStore.Clear(); err != nil {
+		if err := clearLogin(); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "Logged out. Local CLI token was deleted.")
@@ -1260,20 +1283,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// case it is nothing to do with this logout and is left as it is.
 	svc := sixnet.Service{Product: p, Output: stderr}
 	supervised := false
-	// The state directory, open, from before the account is asked until this
-	// command has finished with it.
-	var held *os.File
 	if hasLocalNode {
-		// What logout does here is done by taking the state directory, which
-		// is refused for one that is a symbolic link, one that is another
-		// account's, root asking or not, and one that others may write in.
-		// Found after the account had answered, any of those would leave the
-		// device removed from the account and still here. A link earlier in
-		// the path is followed.
-		if held, err = state.OpenFit(p.StateDir); err != nil {
-			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
-		}
-		defer held.Close()
 		if supervised, err = deps.serviceSupervises(svc); err != nil {
 			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 		}
@@ -1305,7 +1315,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		switch {
 		case !hasLocalNode:
 			// No device here for the login to be about.
-			if err := authStore.Clear(); err != nil {
+			if err := clearLogin(); err != nil {
 				return err
 			}
 			fmt.Fprintln(out, "Logged out. The saved login had already ended, and was deleted.")
@@ -1332,8 +1342,8 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		// ended and nothing written down, which is handled above.
 		_ = authStore.SaveIn(held, creds)
 	}
-	// Everything from here on goes by the directory's name. A name that has
-	// come to lead to another directory is not followed there.
+	// What is done to the device from here on goes by the directory's name. A
+	// name that has come to lead to another directory is not followed there.
 	if hasLocalNode && !state.SameDir(held, p.StateDir) {
 		if resp.Removed != "" {
 			return fmt.Errorf("the state directory, %s, was replaced by another while your account was being asked. Your account removed device %s, and nothing was removed on this machine. Run `6net logout` again on the directory that holds the device", p.StateDir, terminal.Text(resp.Removed))
@@ -1344,7 +1354,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// Only uninstall the system service and clear local node state when the
 	// server explicitly confirms removal of THIS machine's local node ID.
 	if resp.Removed == "" || !hasLocalNode || resp.Removed != localNodeID {
-		if err := authStore.Clear(); err != nil {
+		if err := clearLogin(); err != nil {
 			return err
 		}
 		switch {
@@ -1373,7 +1383,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		"Its key was kept, because it may also belong to an organization that added it another way, and it stays on 6net for that one.\n" +
 		"`sudo 6net leave` removes this machine from 6net everywhere."
 	if !nodeStore.OnlyLogin(localNodeID) {
-		if err := authStore.Clear(); err != nil {
+		if err := clearLogin(); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, kept)
@@ -1393,14 +1403,14 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	keptAfterAll := false
 	if err := exclusiveStateDir(p.StateDir, func(store *state.Store) error {
 		if cur, loadErr := store.LoadNode(); loadErr == nil && cur.NodeID != resp.Removed {
-			return authStore.Clear()
+			return clearLogin()
 		}
 		// Asked again now that nothing else can be writing the record: a
 		// daemon may have been adding this machine to an organization while
 		// the question was first asked.
 		if !store.OnlyLogin(resp.Removed) {
 			keptAfterAll = true
-			return authStore.Clear()
+			return clearLogin()
 		}
 		if err := store.ClearIdentity(); err != nil {
 			return err
@@ -1408,7 +1418,7 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		if err := store.ClearEnrollment(); err != nil {
 			return err
 		}
-		return authStore.Clear()
+		return clearLogin()
 	}); err != nil {
 		return err
 	}

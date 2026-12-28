@@ -145,12 +145,17 @@ joined() { # DEVICE NETWORK
     [ "$(probe "$1" http://probe/addresses | jq length)" -ge 1 ]
 }
 
+# given NAME: the path the device's daemon is started with. It is the
+# device's directory, unless a scenario wrote another way of naming it in
+# dev/NAME.given.
+given() { cat "$RUN/dev/$1.given" 2> /dev/null || echo "$RUN/dev/$1"; }
+
 launch() { # NAME [VAR=VALUE...]: starts the device's daemon
   local name=$1
   shift
   (
     export TS_DEBUG_USE_DERP_HTTP=1 "$@"
-    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$name" --control "$RUN/dev/$name.sock" \
+    exec "$RUN/bin/stackprobe" --state-dir "$(given "$name")" --control "$RUN/dev/$name.sock" \
       --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name"
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
   echo $! > "$RUN/pids/dev-$name"
@@ -159,7 +164,7 @@ launch() { # NAME [VAR=VALUE...]: starts the device's daemon
 resume() { # NAME: starts the daemon of a device that has joined, on the identity it kept
   (
     export TS_DEBUG_USE_DERP_HTTP=1
-    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$1" --control "$RUN/dev/$1.sock"
+    exec "$RUN/bin/stackprobe" --state-dir "$(given "$1")" --control "$RUN/dev/$1.sock"
   ) >> "$RUN/log/dev-$1.log" 2>&1 &
   echo $! > "$RUN/pids/dev-$1"
 }
@@ -927,9 +932,7 @@ scenario_n() {
   net=$(net n-acme)
   kay=$(person n-kay "$net")
   device n1 "$net" "$kay"
-  device n2 "$net" "$kay"
   stops n1
-  stops n2
   root=$RUN/root-n
 
   # The service the machine has installed runs this device's own directory.
@@ -978,24 +981,44 @@ scenario_n() {
   rm "$RUN/dev/n1-link"
   ok "a state directory that is itself a symbolic link: refused before the service is touched, and nothing is withdrawn"
 
-  # A path that is the second device's own directory once `x/..` is struck
-  # from it, and that leads somewhere else, because x is a link: `..` after
-  # it is the directory above where the link leads. A service on that path
-  # does not run this device, and is not removed with it.
+  # A second device, whose daemon is started by a path that is its directory
+  # with `x/..` in it, where x is a link. To the system that path leads
+  # somewhere else: `..` after a link is the directory above where the link
+  # leads. A state directory is not read that way. The path is made plain
+  # where it is taken, so the daemon's identity is in the directory beside
+  # x, and that is the directory a service on that path runs. (The harness's
+  # daemon takes no lock on its directory, as `6net serve` does: that the
+  # lock is in the same directory is the client's own tests'.)
+  local roundabout=$RUN/dev/x/../n2
   mkdir -p "$RUN/far/sub"
   ln -s "$RUN/far/sub" "$RUN/dev/x"
-  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir "$RUN/dev/x/../n2" ||
+  echo "$roundabout" > "$RUN/dev/n2.given"
+  device n2 "$net" "$kay"
+  [ -e "$RUN/dev/n2/node.json" ] || fail "a daemon started on $roundabout does not keep its identity in $RUN/dev/n2"
+  [ ! -e "$RUN/far/n2" ] || fail "a daemon started on $roundabout made $RUN/far/n2, where the link and .. lead"
+  node_named "$net" n2 > /dev/null || fail "a daemon started on $roundabout did not join as n2"
+  stops n2
+  # The unit install writes for that path names the plain one.
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir "$roundabout" ||
     fail "the unit 6net install writes could not be written"
-  cp "$unit" "$RUN/root-n.before"
-  leaves_beside n2 "$root" || fail "the second device could not leave: $(tail -n 1 "$RUN/log/leave-n2.log" | cut -c1-260)"
-  grep -q 'another state directory' "$RUN/log/leave-n2.log" ||
-    fail "leave took a path with .. after a link for the device's own directory"
-  [ ! -e "$RUN/dev/n2/node.json" ] || fail "the second device left, and its identity is still there"
-  node_named "$net" n2 > /dev/null && fail "the second device left, and the control plane still lists it as active"
-  cmp -s "$unit" "$RUN/root-n.before" || fail "the installed service's unit was changed"
-  [ -e "$RUN/dev/n1/node.json" ] || fail "the second device left, and the first one's identity is gone"
+  grep -q -- "$RUN/dev/n2" "$unit" || fail "the unit written for $roundabout does not name $RUN/dev/n2"
+  grep -q -- "$RUN/dev/x" "$unit" && fail "the unit written for $roundabout names the path as it was given"
+  # And it is this device's service, by either way of writing the path.
+  if leaves_beside n2 "$root"; then
+    fail "the service runs the second device's directory, and leave did not go to uninstall it"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-n2.log" ||
+    fail "leave of the second device stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-n2.log" | cut -c1-260)"
+  if leaves_beside n2 "$root" "$roundabout" n2-roundabout; then
+    fail "the service runs the second device's directory, and leave by the path it was started with did not go to uninstall it"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-n2-roundabout.log" ||
+    fail "leave by the path the daemon was started with stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-n2-roundabout.log" | cut -c1-260)"
+  [ -e "$RUN/dev/n2/node.json" ] || fail "leave stopped at the uninstall, and the second device's identity is gone"
+  node_named "$net" n2 > /dev/null || fail "leave stopped at the uninstall, and the second device was revoked"
+  [ ! -e "$RUN/far/n2" ] || fail "leave made $RUN/far/n2, where the link and .. lead"
   rm "$RUN/dev/x"
-  ok "a service on a path with .. after a link, which leads elsewhere: it is not this device's, the device leaves, and the unit is as it was"
+  ok "a daemon started by a path with .. after a link: its identity is in the plain path's directory, and a service on that path is its own"
 
   # The machine's service runs another directory, as it does on a machine
   # that is a 6net device itself and also keeps this one.

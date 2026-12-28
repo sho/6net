@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/sho/6net/client/internal/attach"
@@ -151,7 +152,9 @@ func (c Client) store() *state.Store {
 	if dir == "" {
 		dir = c.Product.Resolve().StateDir
 	}
-	return &state.Store{Dir: dir}
+	// A plain path, as Resolve gives one: the lock and the files are then in
+	// one directory (state.ErrUncleanDir).
+	return &state.Store{Dir: filepath.Clean(dir)}
 }
 
 // Exclusive ownership covers staging, the entire session and leave

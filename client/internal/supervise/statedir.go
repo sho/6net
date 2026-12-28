@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -23,49 +24,161 @@ import (
 // `--state-dir` or more than one) is an error that names the unit file. The
 // caller must take that as not knowing which directory the service runs, and
 // never as "another directory".
+//
+// On Linux the file is half of it. What systemd runs is what it loaded, from
+// wherever it loaded it, with whatever it read on top, and this program is
+// not going to read a unit the way systemd does. So systemd is asked what it
+// runs, and anything it says that the file does not is a refusal
+// (systemdUnitStateDir).
+//
+// The directory is a plain path, as every state directory is
+// (state.ErrUncleanDir): a unit that names it any other way is refused too.
 func UnitStateDir(opts Options) (string, error) {
 	o := opts.withDefaults()
 	p, err := platformFor(o)
 	if err != nil {
 		return "", err
 	}
-	content, err := os.ReadFile(p.unitPath)
-	if err != nil {
-		return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", p.unitPath, err)
-	}
-	read := systemdStateDir
+	var dir string
 	if o.GOOS == "darwin" {
-		read = launchdStateDir
-	}
-	dir, err := read(string(content))
-	if err == nil && !filepath.IsAbs(dir) {
-		// Unit.validate lets the renderers write no other kind.
-		err = errors.New("its --state-dir is not an absolute path")
-	}
-	if err != nil {
-		return "", fmt.Errorf("the installed service's unit, %s, is not one this program wrote, so the state directory it runs on cannot be read from it: %w", p.unitPath, err)
-	}
-	if o.GOOS == "linux" {
-		// What systemd runs is the unit and every drop-in beside it.
-		if err := dropInsLeaveExecStart(o.Root, filepath.Base(p.unitPath)); err != nil {
-			return "", fmt.Errorf("the installed service's unit, %s, may not be what systemd runs, so the state directory the service runs on cannot be read from it: %w", p.unitPath, err)
+		content, err := os.ReadFile(p.unitPath)
+		if err != nil {
+			return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", p.unitPath, err)
 		}
+		if dir, err = launchdStateDir(string(content)); err != nil {
+			return "", notOurs(p.unitPath, err)
+		}
+	} else if dir, err = systemdUnitStateDir(o, p.unitPath); err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(dir) {
+		// Unit.validate lets the renderers write no other kind.
+		return "", notOurs(p.unitPath, errors.New("its --state-dir is not an absolute path"))
+	}
+	if plain := filepath.Clean(dir); plain != dir {
+		// A client before this one wrote the path as it was given. The
+		// daemon keeps its identity by the plain path whichever wrote it.
+		name := o.Product.Resolve().Name
+		return "", fmt.Errorf("the installed service's unit, %s, names its state directory as %q, which is not a plain path: it has `.` or `..` in it, a doubled slash, or a slash at its end. Run `%s install` again, as root, with `--state-dir %s`: that writes the unit with the path the daemon keeps its identity by", p.unitPath, dir, name, plain)
 	}
 	return dir, nil
 }
 
+// notOurs is the refusal of a unit that does not read back.
+func notOurs(unitPath string, why error) error {
+	return fmt.Errorf("the installed service's unit, %s, is not one this program wrote, so the state directory it runs on cannot be read from it: %w", unitPath, why)
+}
+
+// notWhatRuns is the refusal of a unit that reads back and may still not be
+// what systemd runs.
+func notWhatRuns(unitPath string, why error) error {
+	return fmt.Errorf("the installed service's unit, %s, may not be what systemd runs, so the state directory the service runs on cannot be read from it: %w", unitPath, why)
+}
+
+// systemdUnitStateDir is UnitStateDir on Linux.
+//
+// The file is read first, strictly: it must be a regular file and no link
+// (systemd knows a linked unit by the name of the file the link leads to as
+// well, and reads that name's drop-ins), with nothing in it that systemd
+// takes for a line end and this does not (a carriage return, a NUL, a
+// byte-order mark anywhere but the very start), and with the one command
+// RenderSystemd writes, in [Service]. Every drop-in found beside it is read
+// the same way and must set no ExecStart.
+//
+// Then systemd is asked (Options.Show, and Options.Property for what an old
+// systemctl cannot print), and every one of these must hold, or it is a
+// refusal that says which did not (agrees):
+//
+//   - the unit is loaded, from the file that was read, under that one name;
+//   - it has exactly one ExecStart command, whose program and words are the
+//     ones read from the file;
+//   - nothing changes what the daemon's paths lead to: no BindPaths,
+//     BindReadOnlyPaths, RootDirectory, RootImage, MountImages,
+//     TemporaryFileSystem, ExtensionImages or ExtensionDirectories;
+//   - every drop-in systemd lists is one that was read here and found to
+//     leave ExecStart alone;
+//   - what systemd loaded is what is on disk now (NeedDaemonReload).
+//
+// When systemd cannot be asked, does not answer in time, or answers
+// something that does not parse, that is a refusal as well. A wrong refusal
+// costs a person a look at their unit; a wrong reading stops a service that
+// runs another device, or withdraws a device and leaves its service running.
+func systemdUnitStateDir(o Options, unitPath string) (string, error) {
+	unit := filepath.Base(unitPath)
+	info, err := os.Lstat(unitPath)
+	if err != nil {
+		return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return "", notOurs(unitPath, errors.New("it is a symbolic link, and systemd then also knows the unit by the name of the file the link leads to"))
+	}
+	if !info.Mode().IsRegular() {
+		return "", notOurs(unitPath, errors.New("it is not a regular file"))
+	}
+	content, err := os.ReadFile(unitPath)
+	if err != nil {
+		return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
+	}
+	// systemd passes over a byte-order mark at the very start of a unit.
+	text := strings.TrimPrefix(string(content), byteOrderMark)
+	if err := oneReading(text); err != nil {
+		return "", notOurs(unitPath, err)
+	}
+	command, err := systemdCommand(text)
+	if err != nil {
+		return "", notOurs(unitPath, err)
+	}
+	seen, err := dropInsLeaveExecStart(o.Root, unit)
+	if err != nil {
+		return "", notWhatRuns(unitPath, err)
+	}
+	shown, err := o.show(unit)
+	if err != nil {
+		return "", notWhatRuns(unitPath, fmt.Errorf("systemd could not be asked what it runs: %w", err))
+	}
+	typed := func(property string) (string, error) { return o.property(unit, property) }
+	if err := agrees(shown, loaded{unit: unit, fragment: unitPath, argv: command.argv(), dropIns: seen}, typed); err != nil {
+		return "", notWhatRuns(unitPath, err)
+	}
+	return command.dir, nil
+}
+
+const byteOrderMark = "\ufeff"
+
+// oneReading is an error for a unit or a drop-in with a byte in it that makes
+// systemd read different lines than strings.Split(text, "\n") gives. systemd
+// ends a line at a carriage return and at a NUL as well as at a newline, and
+// passes over the first byte-order mark it finds at the start of any line.
+func oneReading(text string) error {
+	switch {
+	case strings.Contains(text, "\r"):
+		return errors.New("it has a carriage return in it, which systemd reads as the end of a line")
+	case strings.Contains(text, "\x00"):
+		return errors.New("it has a NUL byte in it, which systemd reads as the end of a line")
+	case strings.Contains(text, byteOrderMark):
+		return errors.New("it has a byte-order mark in it, which systemd passes over at the start of a line")
+	}
+	return nil
+}
+
 // unitLoadPath is where systemd looks for a system unit and for the drop-ins
-// that add to one or replace parts of it (systemd.unit(5)), less the
-// directories its generators write.
+// that add to one or replace parts of it (systemd.unit(5)), in the order it
+// looks: what an administrator or the system set at run time, what a portable
+// service attached, what generators wrote, and what is installed.
 var unitLoadPath = []string{
 	"/etc/systemd/system.control",
 	"/run/systemd/system.control",
 	"/run/systemd/transient",
+	"/run/systemd/generator.early",
 	"/etc/systemd/system",
+	"/etc/systemd/system.attached",
 	"/run/systemd/system",
+	"/run/systemd/system.attached",
+	"/run/systemd/generator",
 	"/usr/local/lib/systemd/system",
 	"/usr/lib/systemd/system",
 	"/lib/systemd/system",
+	"/run/systemd/generator.late",
 }
 
 // dropInDirs names the directories whose *.conf files systemd reads on top of
@@ -83,18 +196,25 @@ func dropInDirs(unit string) []string {
 	return append(dirs, kind+".d")
 }
 
-// dropInsLeaveExecStart is an error that names the first drop-in of the unit
-// that sets ExecStart, or that cannot be read to see whether it does.
+// dropInsLeaveExecStart reads every drop-in of the unit it can find and
+// returns the ones it read, each of which sets no ExecStart. It is an error
+// that names the first one that does, or that cannot be read to see whether
+// it does, or that systemd may read otherwise than this does (oneReading).
 //
 // A drop-in that sets ExecStart replaces the command in the unit, or adds one
 // to it, so the service runs something the unit does not say. One that sets
 // anything else is passed over: a limit or an environment variable does not
-// change the directory. An Environment= or EnvironmentFile= line, in the unit
-// or in a drop-in, would matter only if the command in the unit took its
-// directory from a variable, and it never does: the renderer writes every `$`
-// of an argument as `$$`, and a unit with one that is not is refused
+// change the directory, and one that changes what a path leads to is found
+// by asking systemd (agrees). An Environment= or EnvironmentFile= line, in
+// the unit or in a drop-in, would matter only if the command in the unit took
+// its directory from a variable, and it never does: the renderer writes every
+// `$` of an argument as `$$`, and a unit with one that is not is refused
 // (unquoteArgs).
-func dropInsLeaveExecStart(root, unit string) error {
+//
+// The drop-ins systemd reads are the ones it says it reads. These are the
+// ones this could find by the unit's own name, so that one systemd lists and
+// this did not find is known for what it is.
+func dropInsLeaveExecStart(root, unit string) (seen []string, err error) {
 	for _, base := range unitLoadPath {
 		for _, name := range dropInDirs(unit) {
 			dir := filepath.Join(root, base, name)
@@ -103,30 +223,32 @@ func dropInsLeaveExecStart(root, unit string) error {
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("its drop-ins in %s cannot be listed: %w", dir, err)
+				return nil, fmt.Errorf("its drop-ins in %s cannot be listed: %w", dir, err)
 			}
 			for _, entry := range entries {
 				if !strings.HasSuffix(entry.Name(), ".conf") {
 					continue
 				}
 				path := filepath.Join(dir, entry.Name())
+				// A link to nothing is one that cannot be read: systemd lists
+				// it among the unit's drop-ins all the same.
 				text, err := os.ReadFile(path)
-				if errors.Is(err, fs.ErrNotExist) {
-					// A link to nothing, which systemd passes over too.
-					continue
-				}
 				if err != nil {
-					return fmt.Errorf("its drop-in %s cannot be read: %w", path, err)
+					return nil, fmt.Errorf("its drop-in %s cannot be read: %w", path, err)
+				}
+				if err := oneReading(string(text)); err != nil {
+					return nil, fmt.Errorf("its drop-in %s cannot be read as systemd reads it: %w", path, err)
 				}
 				for _, line := range strings.Split(string(text), "\n") {
 					if setsExecStart(line) {
-						return fmt.Errorf("its drop-in %s sets ExecStart", path)
+						return nil, fmt.Errorf("its drop-in %s sets ExecStart", path)
 					}
 				}
+				seen = append(seen, path)
 			}
 		}
 	}
-	return nil
+	return seen, nil
 }
 
 // setsExecStart reports whether systemd would read a line of a unit as
@@ -215,41 +337,92 @@ func launchdStateDir(plist string) (string, error) {
 	return dir, nil
 }
 
-// systemdStateDir reads a unit RenderSystemd wrote: the words of ExecStart,
+// command is the one command a unit RenderSystemd wrote starts the daemon
+// with: `<binary> serve --state-dir <dir>`, and `--interface` after it for an
+// interface unit.
+type command struct {
+	binary, dir string
+	iface       bool
+}
+
+func (c command) argv() []string {
+	return Unit{BinaryPath: c.binary, StateDir: c.dir, Interface: c.iface}.args()
+}
+
+// systemdCommand reads a unit RenderSystemd wrote: the words of ExecStart,
 // each undone as quoteCommand did it.
 //
 // The unit must set ExecStart on one line and no more, by systemd's reading
 // of a line (setsExecStart) and not only by this program's writing of one: a
 // second that is indented, or has a space before its `=`, is one systemd
-// runs. That one line must then be written as RenderSystemd writes it. Nor
-// may any line end in a backslash, which joins the next line to it, so that
-// what this reads as a line is one to systemd as well.
-func systemdStateDir(unit string) (string, error) {
-	command, found := "", 0
-	for _, line := range strings.Split(unit, "\n") {
-		if strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`) {
-			return "", errors.New("it has a line that runs on to the next")
+// runs. That one line must be in [Service], where systemd reads it, and
+// written as RenderSystemd writes it. Nor may any line end in a backslash,
+// which joins the next line to it, so that what this reads as a line is one
+// to systemd as well.
+//
+// The words must then be the command the renderer writes and nothing else:
+// a program by its absolute path, with nothing before it that systemd reads
+// as an instruction (`-`, `@`, `+`, `!`, `:`), then `serve --state-dir <dir>`
+// and at most `--interface`. So a shell that is handed the daemon's command
+// as words, with a `--state-dir` after it for this to find, is not read as
+// the daemon.
+func systemdCommand(unit string) (command, error) {
+	line, found, section := "", 0, ""
+	for _, text := range strings.Split(unit, "\n") {
+		if strings.HasSuffix(strings.TrimRight(text, " \t"), `\`) {
+			return command{}, errors.New("it has a line that runs on to the next")
 		}
-		if setsExecStart(line) {
-			command = line
+		if trimmed := strings.Trim(text, " \t"); strings.HasPrefix(trimmed, "[") {
+			if !strings.HasSuffix(trimmed, "]") {
+				return command{}, errors.New("it has a section heading that does not end")
+			}
+			section = trimmed
+			continue
+		}
+		if setsExecStart(text) {
+			if section != "[Service]" {
+				return command{}, errors.New("it sets ExecStart outside [Service], where systemd does not read it")
+			}
+			line = text
 			found++
 		}
 	}
 	switch {
 	case found == 0:
-		return "", errors.New("it has no ExecStart")
+		return command{}, errors.New("it has no ExecStart")
 	case found > 1:
-		return "", errors.New("it has ExecStart more than once")
+		return command{}, errors.New("it has ExecStart more than once")
 	}
-	value, ok := strings.CutPrefix(command, "ExecStart=")
+	value, ok := strings.CutPrefix(line, "ExecStart=")
 	if !ok {
-		return "", errors.New("its ExecStart line is not written as this program writes one")
+		return command{}, errors.New("its ExecStart line is not written as this program writes one")
 	}
 	words, err := unquoteArgs(value)
 	if err != nil {
-		return "", err
+		return command{}, err
 	}
-	return stateDirOf(words)
+	dir, err := stateDirOf(words)
+	if err != nil {
+		return command{}, err
+	}
+	c := command{binary: words[0], dir: dir, iface: len(words) == 5}
+	if !filepath.IsAbs(c.binary) {
+		return command{}, errors.New("its ExecStart does not start with a program's absolute path")
+	}
+	if _, bad := unstartable(c.binary); bad {
+		return command{}, errors.New("its ExecStart starts a program from a path this program does not write")
+	}
+	if !slices.Equal(words, c.argv()) {
+		return command{}, errors.New("its ExecStart is not the command this program writes: the daemon's binary, then `serve --state-dir` and the directory, and `--interface` or nothing after")
+	}
+	return c, nil
+}
+
+// systemdStateDir is the state directory of the command a unit RenderSystemd
+// wrote starts.
+func systemdStateDir(unit string) (string, error) {
+	c, err := systemdCommand(unit)
+	return c.dir, err
 }
 
 // unquoteArgs is the inverse of quoteCommand over one directive's value: the
@@ -330,22 +503,21 @@ func undouble(s string, c byte) (string, bool) {
 }
 
 // RunsStateDir reports whether the unit that is installed starts the daemon
-// on opts.StateDir: the same directory, by whatever path either names it.
+// on opts.StateDir: the same directory, by whatever plain path either names
+// it.
 //
-// The unit's directory is read back from the unit (UnitStateDir). The two are
-// the same when they are named alike, give or take a slash at the end, and
-// otherwise when the system says they are one directory: both are looked up
-// as the daemon would look its own up, and are the same by device and inode.
-// That follows a symbolic link anywhere in either path, takes `..` for the
-// directory above the one a link leads to (and not for the one above the
-// link, as striking `x/..` from the name would), and knows a path that
-// differs only in case on a filesystem that ignores it. They differ when
-// they are named differently and at least one of them is not there: a
-// directory that does not exist is not the one in hand.
+// The unit's directory is read back from the unit (UnitStateDir), and both it
+// and opts.StateDir are plain paths: the directory a daemon locks by such a
+// path is the one it keeps its files in. The two are the same when they are
+// named alike, and otherwise when the system says they are one directory, by
+// device and inode. That follows a symbolic link anywhere in either path, and
+// knows a path that differs only in case on a filesystem that ignores it.
+// They differ when they are named differently and at least one of them is
+// not there: a directory that does not exist is not the one in hand.
 //
 // An error is not knowing: a unit that cannot be read or does not read back,
-// or a directory that is there and cannot be looked at. The caller must
-// remove nothing.
+// one systemd does not run as it is written, or a directory that is there
+// and cannot be looked at. The caller must remove nothing.
 func RunsStateDir(opts Options) (bool, error) {
 	o := opts.withDefaults()
 	unitDir, err := UnitStateDir(o)
@@ -360,15 +532,15 @@ func RunsStateDir(opts Options) (bool, error) {
 	return same, nil
 }
 
-// sameDirectory decides by name only what a name can decide. Nothing is
-// worked out from the text of a path beyond that: `/var/lib/x/../6net` is
-// `/var/lib/6net` only where `x` is no link.
+// sameDirectory decides by name only what a name can decide: two plain paths
+// that are written alike are one directory. Nothing more is worked out from
+// the text.
 //
 // The real paths (filepath.EvalSymlinks) are not compared as well. Two paths
 // with one real path are one directory by device and inode, so that
 // comparison could only ever agree with this one.
 func sameDirectory(a, b string) (bool, error) {
-	if withoutTrailingSlashes(a) == withoutTrailingSlashes(b) {
+	if a == b {
 		return true, nil
 	}
 	infoA, errA := os.Stat(a)
@@ -382,12 +554,4 @@ func sameDirectory(a, b string) (bool, error) {
 		return false, nil
 	}
 	return os.SameFile(infoA, infoB), nil
-}
-
-// withoutTrailingSlashes leaves the root as it is.
-func withoutTrailingSlashes(path string) string {
-	if trimmed := strings.TrimRight(path, "/"); trimmed != "" {
-		return trimmed
-	}
-	return path
 }

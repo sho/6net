@@ -145,6 +145,16 @@ type Options struct {
 	// is the only thing a real install ever wants; naming it is how a test
 	// asks what root's install would refuse without being root.
 	Euid func() int
+	// Show answers what systemd has loaded for a unit: what `systemctl show
+	// <unit> -p <properties>` prints. Empty means running systemctl, which is
+	// the only thing a real machine ever wants; naming it is how a test, or
+	// the stack harness, reads a unit under a Root that no systemd has
+	// loaded. Only Linux asks.
+	Show func(unit string, properties []string) (string, error)
+	// Property answers one property of a unit's service as systemd's bus has
+	// it: what `busctl get-property` prints. Empty means running busctl. It
+	// is asked only for a property a systemctl before 240 cannot print.
+	Property func(unit, property string) (string, error)
 }
 
 // ErrPlaceBinaryPath is a --place-binary that is not an absolute, clean path.
@@ -177,6 +187,13 @@ func (o Options) withDefaults() Options {
 	}
 	if o.StateDir == "" {
 		o.StateDir = o.Product.StateDir
+	}
+	// A plain path, which is what the unit is written with and what the
+	// daemon it starts takes its lock on and keeps its files in
+	// (state.ErrUncleanDir).
+	o.StateDir = filepath.Clean(o.StateDir)
+	if o.SourceStateDir != "" {
+		o.SourceStateDir = filepath.Clean(o.SourceStateDir)
 	}
 	if o.LogDir == "" {
 		o.LogDir = o.Product.LogDir

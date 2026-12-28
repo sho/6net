@@ -1,11 +1,26 @@
 package supervise
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sho/6net/client/internal/supervise/systemdtest"
 )
+
+// asLoaded is o on a machine whose systemd has loaded the units under o.Root
+// just as they are written, and says so when it is asked. A test of what the
+// file reader refuses runs against it: a unit it refuses is one a systemd
+// that agrees with the file would not have saved.
+func asLoaded(o Options) Options {
+	o.Show = systemdtest.AsWritten(o.Root)
+	o.Property = func(string, string) (string, error) {
+		return "", errors.New("the test's systemd prints every property, and was asked for one again")
+	}
+	return o
+}
 
 // installUnit writes the unit Install would write for o under o.Root, and
 // returns where.
@@ -43,7 +58,6 @@ func putUnit(t *testing.T, path, text string) {
 func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 	dirs := []string{
 		"/var/lib/6net",
-		"/var/lib/6net/",
 		"/var/lib/6net node",
 		"/var/lib/ two  spaces /6net ",
 		`/var/lib/"quoted"/6net`,
@@ -77,7 +91,7 @@ func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 	// What each supervisor's unit holds and the other's does not: a tab in a
 	// directory for systemd, and for launchd a `$` and the quotes in the
 	// program's path, which systemd does not start a program from.
-	only := map[string][]string{"linux": {"/var/lib/tab\there/6net", "/var/lib/bell\a/\x01/6net", "/var/lib/not\xffutf8/6net"}}
+	only := map[string][]string{"linux": {"/var/lib/tab\there/6net", "/var/lib/bell\a/\x01/6net"}}
 	binaries := map[string][]string{
 		"linux":  {"/usr/local/bin/6net", "/opt/6 net/100%/bin/6net"},
 		"darwin": {"/usr/local/bin/6net", "/opt/6 net/bin/6net", `/opt/a$b/${c}/$$/100%/"q"/it's/back\slash/6net`},
@@ -88,13 +102,13 @@ func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 				for _, dir := range append(dirs[:len(dirs):len(dirs)], only[goos]...) {
 					o := Options{GOOS: goos, Root: t.TempDir(), StateDir: dir, Interface: iface, BinaryPath: binary}
 					installUnit(t, o)
-					got, err := UnitStateDir(o)
+					got, err := UnitStateDir(asLoaded(o))
 					if err != nil || got != dir {
 						t.Errorf("%s, interface %t, binary %q: a unit rendered for %q read back as %q, %v", goos, iface, binary, dir, got, err)
 					}
 					// The directory asked about plays no part in what is read.
 					o.StateDir = "/somewhere/else"
-					if got, err := UnitStateDir(o); err != nil || got != dir {
+					if got, err := UnitStateDir(asLoaded(o)); err != nil || got != dir {
 						t.Errorf("%s: asked about another directory, %q read back as %q, %v", goos, dir, got, err)
 					}
 				}
@@ -148,6 +162,35 @@ func TestUnitStateDirRefusesAUnitItDidNotWrite(t *testing.T) {
 			"ours, in a section systemd ignores":   "[X-Notes]\nExecStart=/b serve --state-dir /a --interface\n[Service]\nExecStart = /b serve --state-dir /srv/A\n",
 			"ours, joined to the line before it":   "[Service]\nDescription=a \\\nExecStart=/b serve --state-dir /a --interface\n",
 			"a line that runs on, anywhere at all": "[Unit]\nDescription=a \\\n b\n[Service]\nExecStart=/b serve --state-dir /a --interface\n",
+			// What systemd takes for the end of a line, and a split on
+			// newlines does not: each of these starts the daemon on /srv/A.
+			"ours, and another after a carriage return": "[Service]\nExecStart=/b serve --state-dir /a --interface\nDescription=x\rExecStart=\rExecStart=/b serve --state-dir /srv/A --interface\n",
+			"ours, and another after a NUL":             "[Service]\nExecStart=/b serve --state-dir /a --interface\nDescription=x\x00ExecStart=\x00ExecStart=/b serve --state-dir /srv/A --interface\n",
+			"ours, and another after a byte-order mark": "[Service]\nType=oneshot\nExecStart=/b serve --state-dir /a --interface\n\ufeffExecStart=/b serve --state-dir /srv/A --interface\n",
+			"a byte-order mark after the first byte":    "\n\ufeff[Service]\nExecStart=/b serve --state-dir /a --interface\n",
+			"two byte-order marks at the start":         "\ufeff\ufeff[Service]\nExecStart=/b serve --state-dir /a --interface\n",
+			// Where systemd does not read ExecStart at all.
+			"ExecStart in [Unit] and nowhere else": "[Unit]\nExecStart=/b serve --state-dir /a --interface\n[Service]\nType=simple\n",
+			"ExecStart before any section":         "ExecStart=/b serve --state-dir /a --interface\n[Service]\nType=simple\n",
+			"ours, and one more in [Unit]":         "[Unit]\nExecStart=/b serve --state-dir /srv/A --interface\n[Service]\nExecStart=/b serve --state-dir /a --interface\n",
+			"a section heading that does not end":  "[Service\nExecStart=/b serve --state-dir /a --interface\n",
+			"[Service] by another spelling":        "[ Service ]\nExecStart=/b serve --state-dir /a --interface\n",
+			// A command that is not the daemon's, with the daemon's words in it.
+			"a shell handed the daemon's command":    "[Service]\nExecStart=/bin/sh -c \"exec /b serve --state-dir /srv/A\" --state-dir /a\n",
+			"a wrapper before the daemon":            "[Service]\nExecStart=/usr/bin/env /b serve --state-dir /a --interface\n",
+			"another subcommand":                     "[Service]\nExecStart=/b run --state-dir /a --interface\n",
+			"a word after --interface":               "[Service]\nExecStart=/b serve --state-dir /a --interface --state-dir-too\n",
+			"a word between serve and --state-dir":   "[Service]\nExecStart=/b serve --verbose --state-dir /a\n",
+			"--interface before --state-dir":         "[Service]\nExecStart=/b serve --interface --state-dir /a\n",
+			"another flag where --interface goes":    "[Service]\nExecStart=/b serve --state-dir /a --userspace\n",
+			"a second command after a semicolon":     "[Service]\nExecStart=/b serve --state-dir /a ; /b serve --state-dir /srv/A\n",
+			"a program that is not an absolute path": "[Service]\nExecStart=6net serve --state-dir /a --interface\n",
+			"a failure that is ignored (-)":          "[Service]\nExecStart=-/b serve --state-dir /a --interface\n",
+			"another argv[0] (@)":                    "[Service]\nExecStart=@/b serve --state-dir /a --interface\n",
+			"full privileges (+)":                    "[Service]\nExecStart=+/b serve --state-dir /a --interface\n",
+			"no variables (:)":                       "[Service]\nExecStart=:/b serve --state-dir /a --interface\n",
+			"a `$` in the program's path":            "[Service]\nExecStart=/opt/a$b/6net serve --state-dir /a --interface\n",
+			"a quote in the program's path":          "[Service]\nExecStart=\"/opt/it's/6net\" serve --state-dir /a --interface\n",
 		},
 		"darwin": {
 			"an empty file":                  "",
@@ -173,8 +216,8 @@ func TestUnitStateDirRefusesAUnitItDidNotWrite(t *testing.T) {
 			}
 			putUnit(t, p.unitPath, text)
 			for what, read := range map[string]func() (any, error){
-				"UnitStateDir": func() (any, error) { return UnitStateDir(o) },
-				"RunsStateDir": func() (any, error) { return RunsStateDir(o) },
+				"UnitStateDir": func() (any, error) { return UnitStateDir(asLoaded(o)) },
+				"RunsStateDir": func() (any, error) { return RunsStateDir(asLoaded(o)) },
 			} {
 				got, err := read()
 				if err == nil {
@@ -209,22 +252,22 @@ func TestUnitStateDirRefusesADollarAnOlderClientWrote(t *testing.T) {
 		"/b serve --state-dir $STATE_DIRECTORY --interface",
 	} {
 		o, path := unitWith(command)
-		got, err := UnitStateDir(o)
+		got, err := UnitStateDir(asLoaded(o))
 		if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "`$$`") {
 			t.Errorf("ExecStart=%s read back as %q, %v", command, got, err)
 		}
-		if got, err := RunsStateDir(o); got || err == nil {
+		if got, err := RunsStateDir(asLoaded(o)); got || err == nil {
 			t.Errorf("ExecStart=%s: asked whether it runs a directory, %t, %v", command, got, err)
 		}
 	}
-	// The program is not an argument: a `$` in it stands as it is, and two
-	// are two.
+	// The program is not an argument, and systemd takes a `$` in it as it
+	// stands. The renderer writes no program with one, so neither is read.
 	for _, command := range []string{
 		"/opt/a$b/6net serve --state-dir /var/lib/6net --interface",
 		"/opt/a$$b/${c}/6net serve --state-dir /var/lib/6net --interface",
 	} {
-		o, _ := unitWith(command)
-		if got, err := UnitStateDir(o); err != nil || got != "/var/lib/6net" {
+		o, path := unitWith(command)
+		if got, err := UnitStateDir(asLoaded(o)); err == nil || !strings.Contains(err.Error(), path) {
 			t.Errorf("ExecStart=%s read back as %q, %v", command, got, err)
 		}
 	}
@@ -234,13 +277,13 @@ func TestUnitStateDirSaysWhenThereIsNoUnitToRead(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		o := Options{GOOS: goos, Root: t.TempDir(), StateDir: "/a"}.withDefaults()
 		p, _ := platformFor(o)
-		if _, err := UnitStateDir(o); err == nil || !strings.Contains(err.Error(), p.unitPath) || !strings.Contains(err.Error(), "cannot be read") {
+		if _, err := UnitStateDir(asLoaded(o)); err == nil || !strings.Contains(err.Error(), p.unitPath) || !strings.Contains(err.Error(), "cannot be read") {
 			t.Errorf("%s, no unit: %v", goos, err)
 		}
 		if err := os.MkdirAll(p.unitPath, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := RunsStateDir(o); err == nil || !strings.Contains(err.Error(), p.unitPath) {
+		if _, err := RunsStateDir(asLoaded(o)); err == nil || !strings.Contains(err.Error(), p.unitPath) {
 			t.Errorf("%s, a directory where the unit is: %v", goos, err)
 		}
 	}
@@ -271,8 +314,10 @@ func TestRunsStateDirKnowsADirectoryByAnyPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A link from beside the state directory to a directory somewhere else.
-	// `..` after it is the directory above where it leads, and not the one
-	// the link is in: far/state and far/absent, and never real/state.
+	// To the system, `..` after it is the directory above where it leads:
+	// far/state. A state directory is not read that way. Its path is made
+	// plain where it is taken, as text, and that is the directory the daemon
+	// locks and keeps its identity in: real/state.
 	far := filepath.Join(base, "far")
 	farState := filepath.Join(far, "state")
 	for _, dir := range []string{filepath.Join(far, "sub"), farState} {
@@ -287,20 +332,22 @@ func TestRunsStateDirKnowsADirectoryByAnyPath(t *testing.T) {
 
 	type pair struct{ unit, asked string }
 	same := map[string]pair{
-		"the same path":                           {real, real},
-		"a trailing slash":                        {real, real + "/"},
-		"a way round through ..":                  {real, filepath.Join(base, "real") + "/other/../state"},
-		"a link to it, asked about":               {real, link},
-		"a link to it, in the unit":               {link, real},
-		"a link to its parent":                    {real, filepath.Join(parentLink, "state")},
-		"two links to it":                         {link, filepath.Join(parentLink, "state")},
-		"its real path, as macOS's /var resolves": {real, resolved},
-		"the same path to a directory not there":  {filepath.Join(base, "gone"), filepath.Join(base, "gone") + "/"},
-		"several slashes at the end":              {real + "//", real + "///"},
-		"a doubled slash and a dot on the way":    {real, filepath.Join(base, "real") + "//./state"},
-		".. after a link, asked about":            {farState, away + "/../state"},
-		".. after a link, in the unit":            {away + "/../state", farState},
-		".. after a link, in both":                {away + "/../state", away + "/../../far/state"},
+		"the same path":                                      {real, real},
+		"a trailing slash":                                   {real, real + "/"},
+		"a way round through ..":                             {real, filepath.Join(base, "real") + "/other/../state"},
+		"a link to it, asked about":                          {real, link},
+		"a link to it, in the unit":                          {link, real},
+		"a link to its parent":                               {real, filepath.Join(parentLink, "state")},
+		"two links to it":                                    {link, filepath.Join(parentLink, "state")},
+		"its real path, as macOS's /var resolves":            {real, resolved},
+		"the same path to a directory not there":             {filepath.Join(base, "gone"), filepath.Join(base, "gone") + "/"},
+		"several slashes at the end":                         {real + "//", real + "///"},
+		"a doubled slash and a dot on the way":               {real, filepath.Join(base, "real") + "//./state"},
+		".. after a link, asked about":                       {real, away + "/../state"},
+		".. after a link, installed with":                    {away + "/../state", real},
+		".. after a link, in both":                           {away + "/../state", away + "/../state"},
+		".. after a link, to a directory not there, in both": {away + "/../absent", filepath.Join(base, "real", "absent")},
+		"a directory not there, by a doubled slash":          {filepath.Join(base, "gone"), filepath.Join(base) + "//gone"},
 	}
 	different := map[string]pair{
 		"another directory":                    {real, other},
@@ -313,12 +360,10 @@ func TestRunsStateDirKnowsADirectoryByAnyPath(t *testing.T) {
 		"a link to nothing":                    {real, dangling},
 		"a name that only begins the same":     {real, real + "-2"},
 		"the default directory, on any system": {"/var/lib/6net", real},
-		// The unit's path with `x/..` struck from it is the path asked about,
-		// and the directory it leads to is another, or none.
-		".. after a link, in the unit, read as text":    {away + "/../state", real},
-		".. after a link, asked about, read as text":    {real, away + "/../state"},
-		".. after a link to where no such directory is": {away + "/../absent", filepath.Join(base, "real", "absent")},
-		"a directory not there, by a doubled slash":     {filepath.Join(base, "gone"), filepath.Join(base) + "//gone"},
+		// The directory the system would find by following the link and
+		// then `..` is another one, and no daemon given that path is on it.
+		".. after a link, asked about, as the system reads it":    {farState, away + "/../state"},
+		".. after a link, installed with, as the system reads it": {away + "/../state", farState},
 	}
 	// A path that differs only in case is the same directory where the
 	// filesystem ignores case, and another where it does not.
@@ -334,7 +379,7 @@ func TestRunsStateDirKnowsADirectoryByAnyPath(t *testing.T) {
 			for name, c := range cases {
 				root := t.TempDir()
 				installUnit(t, Options{GOOS: goos, Root: root, StateDir: c.unit, Interface: true, BinaryPath: "/usr/bin/6net"})
-				got, err := RunsStateDir(Options{GOOS: goos, Root: root, StateDir: c.asked})
+				got, err := RunsStateDir(asLoaded(Options{GOOS: goos, Root: root, StateDir: c.asked}))
 				if err != nil || got != want {
 					t.Errorf("%s, %s: a service on %q, asked about %q: %t, %v; want %t", goos, name, c.unit, c.asked, got, err, want)
 				}
@@ -365,7 +410,7 @@ func TestRunsStateDirDoesNotGuessAtADirectoryItCannotSee(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		root := t.TempDir()
 		path := installUnit(t, Options{GOOS: goos, Root: root, StateDir: hidden, Interface: true, BinaryPath: "/usr/bin/6net"})
-		got, err := RunsStateDir(Options{GOOS: goos, Root: root, StateDir: mine})
+		got, err := RunsStateDir(asLoaded(Options{GOOS: goos, Root: root, StateDir: mine}))
 		if got || err == nil {
 			t.Fatalf("%s: %t, %v", goos, got, err)
 		}
@@ -375,7 +420,7 @@ func TestRunsStateDirDoesNotGuessAtADirectoryItCannotSee(t *testing.T) {
 			}
 		}
 		// The same path needs no looking.
-		if got, err := RunsStateDir(Options{GOOS: goos, Root: root, StateDir: hidden}); !got || err != nil {
+		if got, err := RunsStateDir(asLoaded(Options{GOOS: goos, Root: root, StateDir: hidden})); !got || err != nil {
 			t.Errorf("%s, the same path: %t, %v", goos, got, err)
 		}
 	}
@@ -398,6 +443,16 @@ func TestUnitStateDirRefusesADropInThatSetsExecStart(t *testing.T) {
 		"a package's, where /lib is its own":  {"lib/systemd/system/" + unit + ".d/10-vendor.conf", reset},
 		"a local package's":                   {"usr/local/lib/systemd/system/" + unit + ".d/10-local.conf", reset},
 		"systemctl set-property":              {"etc/systemd/system.control/" + unit + ".d/50-ExecStart.conf", reset},
+		"systemctl set-property --runtime":    {"run/systemd/system.control/" + unit + ".d/50-ExecStart.conf", reset},
+		"a transient unit's":                  {"run/systemd/transient/" + unit + ".d/50-ExecStart.conf", reset},
+		"a portable service's":                {"etc/systemd/system.attached/" + unit + ".d/override.conf", reset},
+		"a portable service's, until reboot":  {"run/systemd/system.attached/" + unit + ".d/override.conf", reset},
+		"a generator's":                       {"run/systemd/generator/" + unit + ".d/override.conf", reset},
+		"an early generator's":                {"run/systemd/generator.early/" + unit + ".d/override.conf", reset},
+		"a late generator's":                  {"run/systemd/generator.late/" + unit + ".d/override.conf", reset},
+		"after a carriage return":             {"etc/systemd/system/" + unit + ".d/override.conf", "[Service]\nDescription=x\rExecStart=\rExecStart=/b serve --state-dir /srv/A\n"},
+		"after a NUL":                         {"etc/systemd/system/" + unit + ".d/override.conf", "[Service]\nDescription=x\x00ExecStart=\x00ExecStart=/b serve --state-dir /srv/A\n"},
+		"after a byte-order mark":             {"etc/systemd/system/" + unit + ".d/override.conf", "\ufeffExecStart=\n\ufeffExecStart=/b serve --state-dir /srv/A\n"},
 		"for every unit whose name begins so": {"etc/systemd/system/6net-.service.d/all.conf", reset},
 		"for every service":                   {"etc/systemd/system/service.d/all.conf", reset},
 		"indented":                            {"etc/systemd/system/" + unit + ".d/override.conf", "[Service]\n  ExecStart=\n\tExecStart=/b serve --state-dir /srv/A\n"},
@@ -411,15 +466,15 @@ func TestUnitStateDirRefusesADropInThatSetsExecStart(t *testing.T) {
 		putUnit(t, path, dropIn.text)
 		putUnit(t, filepath.Join(filepath.Dir(path), "10-a.conf"), "[Service]\nLimitNOFILE=65536\n")
 		for what, read := range map[string]func() (any, error){
-			"UnitStateDir": func() (any, error) { return UnitStateDir(o) },
-			"RunsStateDir": func() (any, error) { return RunsStateDir(o) },
+			"UnitStateDir": func() (any, error) { return UnitStateDir(asLoaded(o)) },
+			"RunsStateDir": func() (any, error) { return RunsStateDir(asLoaded(o)) },
 		} {
 			got, err := read()
 			if err == nil {
 				t.Errorf("%s: %s read %v from a unit with a drop-in that sets ExecStart", name, what, got)
 				continue
 			}
-			for _, want := range []string{unitPath, path, "ExecStart"} {
+			for _, want := range []string{unitPath, path} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("%s: %s does not name %s: %v", name, what, want, err)
 				}
@@ -428,7 +483,7 @@ func TestUnitStateDirRefusesADropInThatSetsExecStart(t *testing.T) {
 		// The directory the drop-in names is not known to be the service's
 		// either: nothing is read from a drop-in.
 		o.StateDir = "/srv/A"
-		if got, err := RunsStateDir(o); got || err == nil {
+		if got, err := RunsStateDir(asLoaded(o)); got || err == nil {
 			t.Errorf("%s: asked about the drop-in's directory: %t, %v", name, got, err)
 		}
 	}
@@ -437,7 +492,7 @@ func TestUnitStateDirRefusesADropInThatSetsExecStart(t *testing.T) {
 	// to it.
 	o, _ := installed(t, "darwin")
 	putUnit(t, filepath.Join(o.Root, "etc/systemd/system", unit+".d", "override.conf"), reset)
-	if got, err := UnitStateDir(o); err != nil || got != "/var/lib/6net" {
+	if got, err := UnitStateDir(asLoaded(o)); err != nil || got != "/var/lib/6net" {
 		t.Errorf("darwin: %q, %v", got, err)
 	}
 }
@@ -463,15 +518,22 @@ func TestUnitStateDirPassesOverADropInThatSetsNoExecStart(t *testing.T) {
 	} {
 		putUnit(t, filepath.Join(o.Root, path), text)
 	}
-	// A drop-in masked with a link to nothing is one systemd passes over.
-	if err := os.Symlink(filepath.Join(o.Root, "nowhere"), filepath.Join(o.Root, "etc/systemd/system", unit+".d", "masked.conf")); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := UnitStateDir(o); err != nil || got != "/var/lib/6net" {
+	if got, err := UnitStateDir(asLoaded(o)); err != nil || got != "/var/lib/6net" {
 		t.Fatalf("UnitStateDir = %q, %v", got, err)
 	}
-	if got, err := RunsStateDir(o); err != nil || !got {
+	if got, err := RunsStateDir(asLoaded(o)); err != nil || !got {
 		t.Fatalf("RunsStateDir = %t, %v", got, err)
+	}
+
+	// A drop-in that is a link to nothing sets nothing, and systemd 252 lists
+	// it among the unit's drop-ins and says the unit needs reloading for as
+	// long as it is there. It is not passed over.
+	dangling := filepath.Join(o.Root, "etc/systemd/system", unit+".d", "masked.conf")
+	if err := os.Symlink(filepath.Join(o.Root, "nowhere"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := RunsStateDir(asLoaded(o)); got || err == nil || !strings.Contains(err.Error(), dangling) {
+		t.Fatalf("with a drop-in that is a link to nothing: %t, %v", got, err)
 	}
 }
 
@@ -503,7 +565,7 @@ func TestUnitStateDirDoesNotGuessAtADropInItCannotRead(t *testing.T) {
 		o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: "/var/lib/6net", Interface: true, BinaryPath: "/usr/local/bin/6net"}
 		unitPath := installUnit(t, o)
 		path := shut(t, o.Root)
-		got, err := RunsStateDir(o)
+		got, err := RunsStateDir(asLoaded(o))
 		if got || err == nil || !strings.Contains(err.Error(), unitPath) || !strings.Contains(err.Error(), path) {
 			t.Errorf("%s that cannot be read: %t, %v", name, got, err)
 		}
@@ -519,5 +581,28 @@ func TestDropInDirsAreTheOnesSystemdReads(t *testing.T) {
 		if got := dropInDirs(unit); strings.Join(got, " ") != strings.Join(want, " ") {
 			t.Errorf("dropInDirs(%q) = %v, want %v", unit, got, want)
 		}
+	}
+}
+
+// The file is read as systemd reads it, before systemd is asked anything: an
+// ExecStart that is not in [Service] is not one systemd runs, and the reader
+// says so itself, whatever systemd would go on to answer.
+func TestTheFileReaderTakesExecStartFromServiceOnly(t *testing.T) {
+	const ours = "ExecStart=/b serve --state-dir /a --interface\n"
+	for name, unit := range map[string]string{
+		"in [Unit] and nowhere else":      "[Unit]\n" + ours + "[Service]\nType=simple\n",
+		"before any section":              ours + "[Service]\nType=simple\n",
+		"in [Install], after [Service]":   "[Service]\nType=simple\n[Install]\n" + ours,
+		"ours, and one more in [Unit]":    "[Unit]\nExecStart=/b serve --state-dir /srv/A --interface\n[Service]\n" + ours,
+		"ours, and one more in [Install]": "[Service]\n" + ours + "[Install]\nExecStart=/b serve --state-dir /srv/A --interface\n",
+		"in a section spelled otherwise":  "[service]\n" + ours,
+	} {
+		if got, err := systemdCommand(unit); err == nil || !strings.Contains(err.Error(), "outside [Service]") {
+			t.Errorf("%s: read as %+v, %v: want a refusal that says it is outside [Service]", name, got, err)
+		}
+	}
+	got, err := systemdCommand("[Unit]\nDescription=x\n\n[Service]\nType=simple\n" + ours + "\n[Install]\nWantedBy=multi-user.target\n")
+	if err != nil || got.dir != "/a" || got.binary != "/b" || !got.iface {
+		t.Fatalf("the unit as it is written: %+v, %v", got, err)
 	}
 }

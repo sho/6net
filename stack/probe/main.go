@@ -37,6 +37,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/serve"
+	"github.com/sho/6net/client/internal/supervise/systemdtest"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/sixnet"
 	"github.com/sho/6net/client/sixnet/supervise"
@@ -153,11 +154,19 @@ func (s pretended) Installed() bool {
 	return supervise.UnitInstalled(runtime.GOOS, s.root, s.product.Label)
 }
 
+// unit is the service's unit as the client reads it. On Linux the client
+// also asks systemd what it runs, and no systemd has loaded a unit that is a
+// file under a directory of the run's: what answers is a systemd that has
+// loaded that file just as it is written (systemdtest.AsWritten).
+func (s pretended) unit() supervise.Options {
+	return supervise.Options{Product: s.product, Root: s.root, Show: systemdtest.AsWritten(s.root)}
+}
+
 func (s pretended) Supervises() (bool, error) {
 	if !s.Installed() {
-		return false, nil
+		return false, supervise.NoUnitElsewhere(s.unit())
 	}
-	return supervise.RunsStateDir(supervise.Options{Product: s.product, Root: s.root})
+	return supervise.RunsStateDir(s.unit())
 }
 
 func (s pretended) Uninstall(context.Context) error {
@@ -169,7 +178,8 @@ func (s pretended) Uninstall(context.Context) error {
 // client, so it is the file the client will later be asked to read.
 func writeUnitUnder(root, dir string) error {
 	p := sixnet.DefaultProduct()
-	unit := supervise.Unit{Product: p, BinaryPath: "/usr/local/bin/6net", StateDir: dir, Label: p.Label, LogDir: p.LogDir, Interface: true}
+	// The path made plain, as install makes it before it writes a unit.
+	unit := supervise.Unit{Product: p, BinaryPath: "/usr/local/bin/6net", StateDir: filepath.Clean(dir), Label: p.Label, LogDir: p.LogDir, Interface: true}
 	var path, text string
 	var err error
 	switch runtime.GOOS {

@@ -1,0 +1,10 @@
+RootDirectory=
+RootImage=
+BindPaths=[unprintable]
+BindReadOnlyPaths=[unprintable]
+TemporaryFileSystem=[unprintable]
+Names=6net-connector.service
+LoadState=not-found
+FragmentPath=
+DropInPaths=
+NeedDaemonReload=no

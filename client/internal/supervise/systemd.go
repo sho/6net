@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 )
@@ -57,6 +58,13 @@ var refusals = []int{
 func RenderSystemd(u Unit) (string, error) {
 	if err := u.validate(); err != nil {
 		return "", err
+	}
+	// systemd does not load a unit that is not UTF-8: its LoadState is
+	// "error", and the service never starts.
+	for _, path := range []struct{ name, value string }{{"the state directory", u.StateDir}, {"the binary's path", u.BinaryPath}, {"the log directory", u.LogDir}} {
+		if !utf8.ValidString(path.value) {
+			return "", fmt.Errorf("supervise: %s, %q, is not UTF-8, and systemd does not load a unit that is not. Use one that is", path.name, path.value)
+		}
 	}
 	// systemd reads a unit a line at a time, quotes or no quotes, so a path
 	// with a line break in it makes a unit it will not load.

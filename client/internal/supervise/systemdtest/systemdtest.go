@@ -1,0 +1,130 @@
+// Package systemdtest stands in for a systemd that has loaded a unit, where
+// there is none that has: a test on a laptop, and the stack harness, whose
+// units are files under a directory of their own.
+//
+// It answers `systemctl show` the way systemd 252 does, in its order and its
+// spelling, which a test of this package holds to answers recorded from one
+// (../testdata/systemd252). It reads units with a reader of its own, written
+// from what systemd does and not from what the client writes, so that a
+// client reading its unit one way and this another is a failed test.
+package systemdtest
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// AsWritten answers for the unit files under root's /etc/systemd/system as a
+// systemd that has just loaded them and started nothing: each unit runs the
+// ExecStart commands of its [Service] section, and lists the *.conf files of
+// its own `<unit>.d` there as its drop-ins, without applying them. A unit
+// with no file there is not found.
+//
+// The value is what supervise.Options.Show takes.
+func AsWritten(root string) func(unit string, properties []string) (string, error) {
+	return func(unit string, properties []string) (string, error) {
+		fragment := filepath.Join(root, "etc/systemd/system", unit)
+		text, err := os.ReadFile(fragment)
+		if errors.Is(err, fs.ErrNotExist) {
+			return Answer{Unit: unit, LoadState: "not-found"}.Show(properties), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		answer := Answer{Unit: unit, LoadState: "loaded", FragmentPath: fragment}
+		section := ""
+		for _, line := range strings.Split(string(text), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				section = line
+				continue
+			}
+			if value, ok := strings.CutPrefix(line, "ExecStart="); ok && section == "[Service]" {
+				answer.Commands = append(answer.Commands, words(value))
+			}
+		}
+		if len(answer.Commands) != 1 {
+			// A service of Type=simple has one command.
+			answer.LoadState = "bad-setting"
+		}
+		dropIns, _ := filepath.Glob(filepath.Join(fragment+".d", "*.conf"))
+		sort.Strings(dropIns)
+		answer.DropInPaths = dropIns
+		return answer.Show(properties), nil
+	}
+}
+
+// words splits a command line as systemd does one that is written with its
+// double quotes and nothing more exotic: on spaces outside quotes, with `\\`
+// and `\"` inside them, and `%%` for a percent sign. A `$$` stays as it is,
+// which is how systemd keeps one until it starts the command.
+func words(line string) []string {
+	var out []string
+	var word strings.Builder
+	quoted, any := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quoted && c == '\\' && i+1 < len(line):
+			i++
+			word.WriteByte(line[i])
+		case c == '"':
+			quoted, any = !quoted, true
+		case !quoted && (c == ' ' || c == '\t'):
+			if any {
+				out = append(out, word.String())
+				word.Reset()
+				any = false
+			}
+		case c == '%' && i+1 < len(line) && line[i+1] == '%':
+			i++
+			word.WriteByte('%')
+			any = true
+		default:
+			word.WriteByte(c)
+			any = true
+		}
+	}
+	if any {
+		out = append(out, word.String())
+	}
+	return out
+}
+
+// Answer is what systemd knows of a unit, as far as `systemctl show` is
+// asked about it here.
+type Answer struct {
+	Unit, LoadState, FragmentPath string
+	// Commands are the ExecStart commands, each as its words, the program
+	// first.
+	Commands    [][]string
+	DropInPaths []string
+}
+
+// Show is what `systemctl show <unit> -p <properties>` prints of it on
+// systemd 252: the properties asked for and no others, in systemd's order.
+func (a Answer) Show(properties []string) string {
+	var b strings.Builder
+	put := func(name, value string) {
+		if slices.Contains(properties, name) {
+			b.WriteString(name + "=" + value + "\n")
+		}
+	}
+	for _, argv := range a.Commands {
+		put("ExecStart", "{ path="+argv[0]+" ; argv[]="+strings.Join(argv, " ")+" ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+	}
+	for _, name := range []string{"RootDirectory", "RootImage", "ExtensionDirectories", "ExtensionImages", "MountImages", "BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem"} {
+		put(name, "")
+	}
+	put("Names", a.Unit)
+	put("LoadState", a.LoadState)
+	put("FragmentPath", a.FragmentPath)
+	put("DropInPaths", strings.Join(a.DropInPaths, " "))
+	put("NeedDaemonReload", "no")
+	return b.String()
+}

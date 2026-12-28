@@ -43,11 +43,39 @@ func (e *OtherOwnerError) Error() string {
 // written through one.
 var ErrLinkedDir = errors.New("the state directory is a symbolic link; name the directory it leads to, as the account that owns it")
 
+// ErrUncleanDir reports a state directory named by a path that has something
+// in it to work out: `.` or `..`, a doubled slash, or a slash at its end.
+//
+// A state directory is one thing everywhere, the path as it is written. Every
+// file in it is reached by joining a name to that path (Store), which strikes
+// `x/..` from it as text, while the system reads `..` as the directory above
+// the one a link leads to, and follows a link in the last place when a slash
+// comes after it. A path with any of those could have its lock in one
+// directory and its files in another, so it is no state directory. A command
+// makes the path plain (filepath.Clean) where it takes it, once, and nothing
+// here does it again.
+var ErrUncleanDir = errors.New("the state directory must be named by a plain path: no `.` or `..` in it, no doubled slash and no slash at its end")
+
+// plain is the error for a path that cannot name a state directory at all.
+func plain(dir string) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
+		return errors.New("use an absolute, dedicated state directory")
+	}
+	if filepath.Clean(dir) != dir {
+		return ErrUncleanDir
+	}
+	return nil
+}
+
 // OwnedByAnother reports, with an OtherOwnerError, a state directory that
 // exists and is another account's, and with ErrLinkedDir one that is a
 // symbolic link. A directory that is not there is nil: whatever comes next
-// says what is wrong with it.
+// says what is wrong with it. A path that is not plain is ErrUncleanDir,
+// there or not.
 func OwnedByAnother(dir string) error {
+	if err := plain(dir); errors.Is(err, ErrUncleanDir) {
+		return err
+	}
 	d, err := openOwned(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -91,8 +119,10 @@ var ErrOpenDir = errors.New("state directory must be owned by the running accoun
 
 // OpenFit opens a state directory that Exclusive would take, and takes
 // nothing: no lock, and nothing made or written. It applies every check
-// Exclusive makes of a directory. The path is absolute and not the root; the
-// directory is not named by a symbolic link (ErrLinkedDir), is this account's
+// Exclusive makes of a directory. The path is absolute, not the root, and
+// plain (ErrUncleanDir), so that the directory opened is the one every file
+// of a Store on that path is in; the directory is not named by a symbolic
+// link (ErrLinkedDir), is this account's
 // (OtherOwnerError), and is writable by nobody else (ErrOpenDir). One that is
 // not there is os.ErrNotExist.
 //
@@ -100,8 +130,8 @@ var ErrOpenDir = errors.New("state directory must be owned by the running accoun
 // goes on to write, after anything that takes time, writes by way of it and
 // not by the name, which may lead somewhere else by then (SameDir).
 func OpenFit(dir string) (*os.File, error) {
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
-		return nil, errors.New("use an absolute, dedicated state directory")
+	if err := plain(dir); err != nil {
+		return nil, err
 	}
 	d, err := openOwned(dir)
 	if err != nil {
@@ -147,14 +177,22 @@ func SameDir(d *os.File, dir string) bool {
 // Exclusive runs fn holding the state directory, and refuses with ErrBusy when
 // something else holds it.
 //
+// The store fn is given is on dir as written, and the lock is on the
+// directory the system finds by that path. They are the same directory
+// because dir is plain, which is why one that is not is refused
+// (ErrUncleanDir) and not made plain here: the caller's other uses of the
+// path would still be of the one it gave.
+//
 // Ownership covers staging, the whole of a session and leaving. The lock is on
 // the directory itself, so unlinking a file in it never lets a second writer
 // slip in. The directory must be this account's and writable by nobody else,
 // which is also what makes a file found in it this account's word. What it
 // refuses a directory for, OpenFit refuses it for.
 func Exclusive(dir string, fn func(*Store) error) error {
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
-		return errors.New("use an absolute, dedicated state directory")
+	// Before anything is made: a path that is not plain may lead somewhere
+	// other than where the store's files would go.
+	if err := plain(dir); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return err

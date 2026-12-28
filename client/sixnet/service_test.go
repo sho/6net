@@ -10,7 +10,19 @@ import (
 
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
+	"github.com/sho/6net/client/internal/supervise/systemdtest"
 )
+
+// loaded is the service on a machine whose systemd has loaded the units
+// under root as they are written, which is what a unit a test wrote there
+// would be to a systemd that had it.
+func (s Service) loaded(root string) Service {
+	s.show = systemdtest.AsWritten(root)
+	s.property = func(string, string) (string, error) {
+		return "", errors.New("the test's systemd prints every property, and was asked for one again")
+	}
+	return s
+}
 
 // unitFor writes the unit an install makes for dir under root, as the
 // renderers write it, and returns its path.
@@ -54,7 +66,7 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 			root := t.TempDir()
 			const theirs = "/var/lib/6net & co"
 
-			if got, err := serviceOn(theirs).supervises(goos, root); got || err != nil {
+			if got, err := serviceOn(theirs).loaded(root).supervises(goos, root); got || err != nil {
 				t.Fatalf("with no unit installed: %t, %v", got, err)
 			}
 
@@ -62,8 +74,9 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 			for dir, want := range map[string]bool{
 				theirs:       true,
 				theirs + "/": true,
-				// `..` is the system's to read, and nothing is there to read.
-				"/var/lib/../lib/6net & co":      false,
+				// The path is made plain where it is taken, as text.
+				"/var/lib/../lib/6net & co":      true,
+				"/var/lib//6net & co/.":          true,
 				"/var/lib/6net":                  false,
 				"/var/lib/6net & co/second":      false,
 				"/tmp/6net-stack.abc/dev/j2":     false,
@@ -74,7 +87,7 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 				`/var/lib/"6net & co"`:           false,
 				"/var/lib/6net & co --interface": false,
 			} {
-				got, err := serviceOn(dir).supervises(goos, root)
+				got, err := serviceOn(dir).loaded(root).supervises(goos, root)
 				if err != nil || got != want {
 					t.Errorf("a service installed on %q, asked about %q: %t, %v; want %t", theirs, dir, got, err, want)
 				}
@@ -91,12 +104,17 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 			}
 			aliased := t.TempDir()
 			unitFor(t, goos, aliased, real)
-			for _, dir := range []string{real, link, link + "/", filepath.Dir(real) + "/state/../state", link + "/../state"} {
-				if got, err := serviceOn(dir).supervises(goos, aliased); !got || err != nil {
+			for _, dir := range []string{real, link, link + "/", filepath.Dir(real) + "/state/../state"} {
+				if got, err := serviceOn(dir).loaded(aliased).supervises(goos, aliased); !got || err != nil {
 					t.Errorf("a service installed on %q, asked about %q: %t, %v; want true", real, dir, got, err)
 				}
 			}
-			if got, err := serviceOn(t.TempDir()).supervises(goos, aliased); got || err != nil {
+			// `..` after the link is struck from the path with the link, as
+			// text: the directory beside the link, where there is none.
+			if got, err := serviceOn(link+"/../state").loaded(aliased).supervises(goos, aliased); got || err != nil {
+				t.Errorf("a service installed on %q, asked about %q: %t, %v; want false", real, link+"/../state", got, err)
+			}
+			if got, err := serviceOn(t.TempDir()).loaded(aliased).supervises(goos, aliased); got || err != nil {
 				t.Errorf("a service installed on %q, asked about another directory that is there: %t, %v", real, got, err)
 			}
 
@@ -107,7 +125,7 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 			if err := os.Mkdir(path, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := serviceOn(theirs).supervises(goos, root); got || err == nil {
+			if got, err := serviceOn(theirs).loaded(root).supervises(goos, root); got || err == nil {
 				t.Fatalf("with a unit that cannot be read: %t, %v", got, err)
 			} else if !strings.Contains(err.Error(), "cannot be read") || !strings.Contains(err.Error(), path) {
 				t.Fatalf("the error does not say why, or does not name the unit: %v", err)
@@ -120,7 +138,7 @@ func TestSupervisesOnlyTheDirectoryTheUnitNames(t *testing.T) {
 			if err := os.WriteFile(path, []byte("[Service]\nExecStart=/usr/bin/6net serve --state-dir '"+theirs+"'\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := serviceOn(theirs).supervises(goos, root); got || err == nil || !strings.Contains(err.Error(), path) {
+			if got, err := serviceOn(theirs).loaded(root).supervises(goos, root); got || err == nil || !strings.Contains(err.Error(), path) {
 				t.Fatalf("with a unit this program did not write: %t, %v", got, err)
 			}
 		})
@@ -231,13 +249,18 @@ func TestReleaseRefusesALinkedDirectoryBeforeTheServiceIsTouched(t *testing.T) {
 	}
 }
 
-// `..` after a symbolic link is the directory above the one the link leads
-// to. A unit on /var/lib/x/../6net, where x is a link to /data/sub, runs
-// /data/6net, and leaving /var/lib/6net is not leaving the service's
-// directory.
-func TestTheServiceOfADirectoryReachedThroughALinkIsNotTheOneBesideTheLink(t *testing.T) {
+// A state directory is its path made plain, as text, wherever the path is
+// taken. /var/lib/x/../6net is /var/lib/6net whatever x is, and that is the
+// directory the lock is taken on, the one the identity is kept in, and the
+// one the service is asked about. The directory the system would find by
+// following x, when x is a link, and going up from there is another, and
+// nothing of this device's is in it.
+func TestAStateDirectoryIsItsPathMadePlain(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
-		base := t.TempDir()
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
 		beside := filepath.Join(base, "var", "6net")
 		reached := filepath.Join(base, "data", "6net")
 		for _, dir := range []string{beside, reached, filepath.Join(base, "data", "sub")} {
@@ -249,26 +272,92 @@ func TestTheServiceOfADirectoryReachedThroughALinkIsNotTheOneBesideTheLink(t *te
 		if err := os.Symlink(filepath.Join(base, "data", "sub"), link); err != nil {
 			t.Fatal(err)
 		}
-		root := t.TempDir()
-		unitFor(t, goos, root, link+"/../6net")
+		given := link + "/../6net"
 
-		if got, err := serviceOn(beside).supervises(goos, root); got || err != nil {
-			t.Errorf("%s: the directory beside the link is taken for the service's: %t, %v", goos, got, err)
+		// The client: its store is on the plain path, and so is its lock.
+		p := DefaultProduct()
+		p.StateDir = given
+		for name, c := range map[string]Client{"by its product": {Product: p}, "by its own directory": {Dir: given}} {
+			if got := c.store().Dir; got != beside {
+				t.Fatalf("%s, %s: the client's store is on %s, want %s", goos, name, got, beside)
+			}
+			err := c.exclusive(func(store *state.Store) error {
+				if store.Dir != beside {
+					t.Errorf("%s, %s: held %s, want %s", goos, name, store.Dir, beside)
+				}
+				if err := state.Exclusive(beside, func(*state.Store) error { return nil }); !errors.Is(err, state.ErrBusy) {
+					t.Errorf("%s, %s: the plain path is not the directory that is held: %v", goos, name, err)
+				}
+				if err := state.Exclusive(reached, func(*state.Store) error { return nil }); err != nil {
+					t.Errorf("%s, %s: the directory the link leads above is held: %v", goos, name, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("%s, %s: %v", goos, name, err)
+			}
 		}
-		if got, err := serviceOn(reached).supervises(goos, root); !got || err != nil {
-			t.Errorf("%s: the directory the unit's path leads to is not taken for the service's: %t, %v", goos, got, err)
+
+		// The service: a unit for the plain path is this directory's, by
+		// either way of writing it, and not the other directory's.
+		root := t.TempDir()
+		unitFor(t, goos, root, beside)
+		for dir, want := range map[string]bool{given: true, beside: true, reached: false} {
+			if got, err := serviceOn(dir).loaded(root).supervises(goos, root); got != want || err != nil {
+				t.Errorf("%s: a service on %s, asked about %s: %t, %v; want %t", goos, beside, dir, got, err, want)
+			}
 		}
-		// Leaving the one beside the link leaves the service where it is.
+		// Leaving by the path as given is leaving the service's directory.
+		service := onDisk{Service: serviceOn(given).loaded(root), goos: goos, root: root}
+		if uninstalled, err := Release(t.Context(), given, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
+			t.Errorf("%s: Release by the path as given: %v, uninstalled %t (%d)", goos, err, uninstalled, service.uninstalled)
+		}
+		// Leaving the directory above where the link leads is not.
 		var out strings.Builder
-		service := onDisk{Service: serviceOn(beside), goos: goos, root: root}
-		uninstalled, err := Release(t.Context(), beside, &service, &out)
+		service = onDisk{Service: serviceOn(reached).loaded(root), goos: goos, root: root}
+		uninstalled, err := Release(t.Context(), reached, &service, &out)
 		if err != nil || uninstalled || service.uninstalled != 0 || !strings.Contains(out.String(), "another state directory") {
-			t.Errorf("%s: Release of the directory beside the link: %v, uninstalled %t (%d), said %q", goos, err, uninstalled, service.uninstalled, out.String())
+			t.Errorf("%s: Release of the directory the link leads above: %v, uninstalled %t (%d), said %q", goos, err, uninstalled, service.uninstalled, out.String())
 		}
-		service = onDisk{Service: serviceOn(reached), goos: goos, root: root}
-		if uninstalled, err := Release(t.Context(), reached, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
-			t.Errorf("%s: Release of the service's own directory: %v, uninstalled %t (%d)", goos, err, uninstalled, service.uninstalled)
+
+		// A unit cannot be written for a path that is not plain: install
+		// makes it plain first (supervise.Options).
+		unit := supervise.Unit{Product: p, BinaryPath: "/usr/local/bin/6net", StateDir: given, Label: p.Label, LogDir: "/var/log/6net", Interface: true}
+		for name, render := range map[string]func(supervise.Unit) (string, error){"systemd": supervise.RenderSystemd, "launchd": supervise.RenderLaunchd} {
+			if text, err := render(unit); err == nil || !strings.Contains(err.Error(), "plain path") {
+				t.Errorf("%s rendered a unit for %s: %v\n%s", name, given, err, text)
+			}
 		}
+	}
+}
+
+// A slash after a link has the system follow it, so a state directory named
+// that way would get past the refusal of a link. The path is made plain
+// first, and what is left is the link, which is refused.
+func TestALinkedDirectoryWithASlashAfterItIsStillRefused(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{link + "/", link + "//", link + "/."} {
+		service := fakeService{installed: true, supervises: true}
+		uninstalled, err := Release(t.Context(), dir, &service, nil)
+		if !errors.Is(err, state.ErrLinkedDir) || uninstalled || service.uninstalled != 0 {
+			t.Errorf("Release of %s: %v, uninstalled %t (%d)", dir, err, uninstalled, service.uninstalled)
+		}
+		p := DefaultProduct()
+		p.StateDir = dir
+		ran := false
+		if err := (Client{Product: p}).exclusive(func(*state.Store) error { ran = true; return nil }); !errors.Is(err, state.ErrLinkedDir) || ran {
+			t.Errorf("the client took %s: %v, ran %t", dir, err, ran)
+		}
+	}
+	if entries, err := os.ReadDir(real); err != nil || len(entries) != 0 {
+		t.Fatalf("the directory behind the link holds %d file(s), %v", len(entries), err)
 	}
 }
 
@@ -410,7 +499,7 @@ func TestUninstallRefusesAServiceThatRunsAnotherDirectory(t *testing.T) {
 		path := plain(t, goos, root, theirs)
 		before, _ := os.ReadFile(path)
 		runner := &ranCommands{}
-		err := serviceOn(mine).uninstall(t.Context(), goos, root, 0, runner)
+		err := serviceOn(mine).loaded(root).uninstall(t.Context(), goos, root, 0, runner)
 		if err == nil || !strings.Contains(err.Error(), "different state directory") {
 			t.Errorf("%s: uninstall for another directory than the service's = %v", goos, err)
 		}
@@ -418,26 +507,11 @@ func TestUninstallRefusesAServiceThatRunsAnotherDirectory(t *testing.T) {
 			t.Errorf("%s: refused, and the unit is %v or commands were run: %v", goos, readErr, runner.ran)
 		}
 
-		// A path that is the service's directory once `x/..` is struck from
-		// it, and leads somewhere else: x is a link.
-		elsewhere := filepath.Join(t.TempDir(), "sub")
-		if err := os.Mkdir(elsewhere, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		link := filepath.Join(filepath.Dir(theirs), "x")
-		if err := os.Symlink(elsewhere, link); err != nil {
-			t.Fatal(err)
-		}
-		err = serviceOn(link+"/../theirs").uninstall(t.Context(), goos, root, 0, runner)
-		if err == nil || !strings.Contains(err.Error(), "different state directory") || len(runner.ran) != 0 {
-			t.Errorf("%s: uninstall by a path with `..` after a link = %v, ran %v", goos, err, runner.ran)
-		}
-
 		// A unit that does not read back is not known to be this directory's.
 		if err := os.WriteFile(path, []byte("[Service]\nExecStart=/usr/bin/6net serve --state-dir '"+mine+"'\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		err = serviceOn(mine).uninstall(t.Context(), goos, root, 0, runner)
+		err = serviceOn(mine).loaded(root).uninstall(t.Context(), goos, root, 0, runner)
 		if err == nil || !strings.Contains(err.Error(), path) || len(runner.ran) != 0 {
 			t.Errorf("%s: uninstall with a unit this program did not write = %v, ran %v", goos, err, runner.ran)
 		}
@@ -446,7 +520,7 @@ func TestUninstallRefusesAServiceThatRunsAnotherDirectory(t *testing.T) {
 		}
 
 		// Not root: nothing is looked at.
-		if err := serviceOn(theirs).uninstall(t.Context(), goos, root, 501, runner); err == nil || !strings.Contains(err.Error(), "requires root") || len(runner.ran) != 0 {
+		if err := serviceOn(theirs).loaded(root).uninstall(t.Context(), goos, root, 501, runner); err == nil || !strings.Contains(err.Error(), "requires root") || len(runner.ran) != 0 {
 			t.Errorf("%s: uninstall without root = %v, ran %v", goos, err, runner.ran)
 		}
 
@@ -458,11 +532,252 @@ func TestUninstallRefusesAServiceThatRunsAnotherDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		runner = &ranCommands{}
-		if err := serviceOn(alias).uninstall(t.Context(), goos, root, 0, runner); err != nil {
+		if err := serviceOn(alias).loaded(root).uninstall(t.Context(), goos, root, 0, runner); err != nil {
 			t.Errorf("%s: uninstall of the service's own directory = %v", goos, err)
 		}
 		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) || len(runner.ran) == 0 {
 			t.Errorf("%s: uninstalled, and the unit is still there (%v) or nothing was run: %v", goos, statErr, runner.ran)
 		}
+	}
+}
+
+// The withdrawal refuses an identity it cannot send anywhere: a node.json
+// that is not one, or that names no control origin, or one that is no
+// address. Running leave again gets no further, so the service is not
+// removed for such a directory: each is found before the service is looked
+// at, and says that nothing was removed, which is then so.
+func TestReleaseRefusesAnIdentityTheWithdrawalCouldNotSend(t *testing.T) {
+	for name, node := range map[string]string{
+		"not JSON":                     "{ this is not json",
+		"an empty file":                "",
+		"no control origin":            `{"node_id":"n1","node_credential":"c"}`,
+		"no node":                      `{"origin":"https://control.example","node_credential":"c"}`,
+		"an origin that is no address": `{"node_id":"n1","node_credential":"c","origin":"not a url"}`,
+	} {
+		for _, service := range []fakeService{
+			{installed: true, supervises: true},
+			{installed: true},
+			{installed: true, unreadable: errors.New("permission denied")},
+			{},
+		} {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "node.json"), []byte(node), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out strings.Builder
+			uninstalled, err := Release(t.Context(), dir, &service, &out)
+			if err == nil || !strings.Contains(err.Error(), "Nothing was removed") {
+				t.Errorf("%s, with %+v: Release = %v", name, service, err)
+			}
+			if uninstalled || service.uninstalled != 0 || out.Len() != 0 {
+				t.Errorf("%s, with %+v: refused, and the service was touched: uninstalled %t (%d), said %q", name, service, uninstalled, service.uninstalled, out.String())
+			}
+			// It is what the withdrawal itself would have said.
+			p := DefaultProduct()
+			p.StateDir = dir
+			if revoke := (Client{Product: p}).Revoke(t.Context()); revoke == nil || revoke.Error() != err.Error() {
+				t.Errorf("%s: Release said %q, and the withdrawal says %q", name, err, revoke)
+			}
+		}
+	}
+
+	// An identity's other files with no node.json among them.
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, state.TSNetDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	service := fakeService{installed: true, supervises: true}
+	if uninstalled, err := Release(t.Context(), dir, &service, nil); err == nil || uninstalled || service.uninstalled != 0 {
+		t.Errorf("a directory with a key and no node: %v, uninstalled %t (%d)", err, uninstalled, service.uninstalled)
+	}
+
+	// What the withdrawal takes: a whole identity, a first join that was
+	// staged and never exchanged, and a directory with nothing in it.
+	whole := t.TempDir()
+	if err := (&state.Store{Dir: whole}).SaveNode(state.Node{NodeID: "n1", NodeCredential: "c", Origin: "https://control.example"}); err != nil {
+		t.Fatal(err)
+	}
+	staged := t.TempDir()
+	if err := (&state.Store{Dir: staged}).SaveEnrollment(state.Enrollment{Origin: "https://control.example", EnrollmentID: "e1", PreauthKey: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	// With the start of a key beside it, which is no identity to withdraw
+	// while the enrollment is still there to say so.
+	if err := os.Mkdir(filepath.Join(staged, state.TSNetDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !(&state.Store{Dir: staged}).Unexchanged() {
+		t.Fatal("the staged enrollment does not read as one")
+	}
+	for name, dir := range map[string]string{"a whole identity": whole, "a staged first join": staged, "an empty directory": t.TempDir()} {
+		service := fakeService{installed: true, supervises: true}
+		if uninstalled, err := Release(t.Context(), dir, &service, nil); err != nil || !uninstalled || service.uninstalled != 1 {
+			t.Errorf("%s: %v, uninstalled %t (%d)", name, err, uninstalled, service.uninstalled)
+		}
+	}
+}
+
+// halfDone is a service whose uninstall removes the unit and then fails.
+type halfDone struct {
+	installed bool
+	fails     error
+}
+
+func (h *halfDone) Installed() bool           { return h.installed }
+func (h *halfDone) Supervises() (bool, error) { return h.installed, nil }
+func (h *halfDone) Uninstall(context.Context) error {
+	h.installed = false
+	return h.fails
+}
+
+// An uninstall that removed the unit and then failed has removed the unit.
+// Release says so, and says what is left, whether what failed was the
+// supervisor refusing to stop the daemon or something after the unit.
+func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
+	refused := errors.New("systemctl disable --now 6net-connector: exit status 1")
+
+	service := halfDone{installed: true, fails: &supervise.StopError{Failures: []error{refused}}}
+	uninstalled, err := Release(t.Context(), t.TempDir(), &service, nil)
+	var stop *supervise.StopError
+	if !uninstalled || !errors.As(err, &stop) {
+		t.Fatalf("the supervisor refused to stop the daemon, after the unit was removed: uninstalled %t, %v", uninstalled, err)
+	}
+	for _, want := range []string{"unit was removed", refused.Error(), "may still be running", "identity was kept", "run leave again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("it does not say %q: %v", want, err)
+		}
+	}
+	for _, untrue := range []string{"Nothing was removed", "stopped and removed"} {
+		if strings.Contains(err.Error(), untrue) {
+			t.Errorf("it says %q: %v", untrue, err)
+		}
+	}
+
+	failed := errors.New("restoring the resolver: permission denied")
+	service = halfDone{installed: true, fails: failed}
+	uninstalled, err = Release(t.Context(), t.TempDir(), &service, nil)
+	if !uninstalled || !errors.Is(err, failed) {
+		t.Fatalf("something failed after the unit was removed: uninstalled %t, %v", uninstalled, err)
+	}
+	for _, want := range []string{failed.Error(), "service had been stopped and removed", "identity was kept", "Run leave again to finish"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("it does not say %q: %v", want, err)
+		}
+	}
+
+	// One that failed before it removed anything has removed nothing.
+	kept := fakeService{installed: true, supervises: true, uninstall: errors.New("uninstall requires root")}
+	if uninstalled, err := Release(t.Context(), t.TempDir(), &kept, nil); uninstalled || err == nil || err.Error() != "uninstall requires root" {
+		t.Fatalf("an uninstall that was refused: uninstalled %t, %v", uninstalled, err)
+	}
+}
+
+// The real uninstall, through to Release: the supervisor refuses to stop
+// the daemon, the unit is removed all the same, and that is what is said.
+func TestReleaseOfAServiceTheSupervisorWouldNotStop(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		dir := t.TempDir()
+		root := t.TempDir()
+		path := unitFor(t, goos, root, dir)
+		// Without an interface, so that nothing of the machine's is cleaned up.
+		text, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, arg := range []string{" --interface", "\t\t<string>--interface</string>\n"} {
+			text = []byte(strings.ReplaceAll(string(text), arg, ""))
+		}
+		if err := os.WriteFile(path, text, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		service := &refusesToStop{onDisk: onDisk{Service: serviceOn(dir).loaded(root), goos: goos, root: root}}
+		uninstalled, err := Release(t.Context(), dir, service, nil)
+		var stop *supervise.StopError
+		if !uninstalled || !errors.As(err, &stop) || !strings.Contains(err.Error(), "may still be running") {
+			t.Errorf("%s: uninstalled %t, %v", goos, uninstalled, err)
+		}
+		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("%s: the unit is still there: %v", goos, statErr)
+		}
+	}
+}
+
+// refusesToStop is a service on disk whose supervisor fails every command.
+type refusesToStop struct{ onDisk }
+
+func (s *refusesToStop) Uninstall(ctx context.Context) error {
+	var out strings.Builder
+	s.Output = &out
+	return s.uninstall(ctx, s.goos, s.root, 0, failingRunner{})
+}
+
+type failingRunner struct{}
+
+func (failingRunner) Run(_ context.Context, name string, args ...string) error {
+	return errors.New(name + " " + strings.Join(args, " ") + ": exit status 1")
+}
+
+// Uninstall stops a unit by its name, and systemd runs a unit by that name
+// from wherever it finds one. So with none where `install` puts it, one
+// anywhere else is a refusal, and nothing is run: it is not a unit this
+// program wrote, and the directory it runs cannot be tied to the one given.
+func TestUninstallStopsNoUnitItDidNotInstall(t *testing.T) {
+	const text = "[Service]\nExecStart=/usr/local/bin/6net serve --state-dir /b --interface\n"
+	put := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, where := range []string{"run/systemd/system", "usr/lib/systemd/system", "run/systemd/transient", "etc/systemd/system.control"} {
+		root := t.TempDir()
+		path := filepath.Join(root, where, "6net-connector.service")
+		put(t, path)
+		runner := &ranCommands{}
+		err := serviceOn("/b").loaded(root).uninstall(t.Context(), "linux", root, 0, runner)
+		if err == nil || !strings.Contains(err.Error(), path) || len(runner.ran) != 0 {
+			t.Errorf("a unit in /%s: uninstall = %v, ran %v", where, err, runner.ran)
+		}
+		if _, statErr := os.Stat(path); statErr != nil {
+			t.Errorf("a unit in /%s is gone: %v", where, statErr)
+		}
+		if got, err := serviceOn("/b").loaded(root).supervises("linux", root); got || err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("a unit in /%s: supervises = %t, %v", where, got, err)
+		}
+	}
+
+	// No file anywhere, on a machine systemd started: what it has loaded
+	// decides, as systemd 252 said it of a unit in /run.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "run/systemd/system"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := os.ReadFile("../internal/supervise/testdata/systemd252/unit-only-in-run.show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := serviceOn("/b")
+	service.show = func(string, []string) (string, error) { return string(recorded), nil }
+	runner := &ranCommands{}
+	if err := service.uninstall(t.Context(), "linux", root, 0, runner); err == nil || !strings.Contains(err.Error(), "/run/systemd/system/6net-connector.service") || len(runner.ran) != 0 {
+		t.Errorf("a unit systemd has loaded from /run: uninstall = %v, ran %v", err, runner.ran)
+	}
+	// And one that cannot be asked is not taken for one with nothing loaded.
+	service.show = func(string, []string) (string, error) { return "", errors.New("Failed to connect to bus") }
+	if err := service.uninstall(t.Context(), "linux", root, 0, runner); err == nil || len(runner.ran) != 0 {
+		t.Errorf("a systemd that cannot be asked: uninstall = %v, ran %v", err, runner.ran)
+	}
+
+	// Nothing installed and nothing loaded: uninstall goes on as it always
+	// has, and says there is no unit.
+	service = serviceOn("/b").loaded(root)
+	var out strings.Builder
+	service.Output = &out
+	runner = &ranCommands{}
+	if err := service.uninstall(t.Context(), "linux", root, 0, runner); err != nil || len(runner.ran) == 0 || !strings.Contains(out.String(), "no unit at") {
+		t.Errorf("nothing installed: uninstall = %v, ran %v, said %q", err, runner.ran, out.String())
 	}
 }

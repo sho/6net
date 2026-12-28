@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/sho/6net/client/internal/accountscli"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/sixnet"
 )
 
@@ -33,7 +35,10 @@ type machine struct {
 	unreadable            error
 	root                  bool
 	failing               error
-	events                *events
+	// removesUnit has a failing uninstall remove the unit before it fails,
+	// as one does whose supervisor will not stop the daemon.
+	removesUnit bool
+	events      *events
 }
 
 type events struct {
@@ -68,6 +73,9 @@ func (m *machine) deps() accountDeps {
 		},
 		UninstallService: func(context.Context, sixnet.Service) error {
 			m.events.add("uninstall")
+			if m.removesUnit {
+				m.installed, m.supervises = false, false
+			}
 			return m.failing
 		},
 	}
@@ -182,6 +190,11 @@ func (a *account) server(t *testing.T) *httptest.Server {
 		if a.status != 0 {
 			w.WriteHeader(a.status)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized"})
+			return
+		}
+		if r.URL.Path == "/cli/v1/token" {
+			// A login that is bound to no device is ended, and nothing more.
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"removed": a.removes, "in_force": true})
@@ -663,5 +676,263 @@ func TestLogoutWritesTheAccountsAnswerInTheDirectoryItChecked(t *testing.T) {
 	}
 	if (&state.Store{Dir: dir}).HoldsMachine() || loggedIn(&accountscli.AuthStore{Dir: dir}) {
 		t.Fatal("logout run again left the identity or the login")
+	}
+}
+
+// loginsWithNoDevice are the logins logout ends without touching a device:
+// each is a state directory with a login in it and no identity, what the
+// account is asked, and how it answers.
+var loginsWithNoDevice = map[string]struct {
+	bound  string
+	status int
+	asks   string
+}{
+	"a login bound to no device":                 {"", 0, "DELETE /cli/v1/token"},
+	"a login bound to a device that is not here": {joinedNode, 0, "DELETE /cli/v1/device"},
+	"a login that has already ended":             {joinedNode, http.StatusUnauthorized, "DELETE /cli/v1/device"},
+}
+
+// A login with no device beside it is ended at the account and then deleted
+// here, and the directory it is in is checked before either, as it is for a
+// login with a device: one that others may write in, or that is another
+// account's, is refused with the account not yet asked. Root on a person's
+// directory used to have the account end the login and then delete the file
+// by its name, wherever the name led.
+func TestLogoutWithNoDeviceRefusesADirectoryItCouldNotTake(t *testing.T) {
+	for kind, login := range loginsWithNoDevice {
+		for name, spoil := range unfit {
+			t.Run(kind+", "+name, func(t *testing.T) {
+				seen := &events{}
+				m := noService
+				m.events = seen
+				accounts := (&account{seen: seen, removes: login.bound, status: login.status}).server(t)
+				dir := t.TempDir()
+				auth := &accountscli.AuthStore{Dir: dir}
+				mustDo(t, auth.Save(accountscli.Credentials{Origin: accounts.URL, Token: "6nc_token", NodeID: login.bound}))
+				before, err := os.ReadFile(auth.Path())
+				mustDo(t, err)
+				spoil(t, dir)
+
+				code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+
+				if code == 0 || seen.all() != "" {
+					t.Fatalf("logout = %d, asked the account %q: %s%s", code, seen.all(), out, stderr)
+				}
+				if !strings.Contains(stderr, "owned by the running account and writable only by it") || !strings.Contains(stderr, "Nothing was removed, here or from your account") {
+					t.Fatalf("logout said %q", stderr)
+				}
+				if after, err := os.ReadFile(auth.Path()); err != nil || string(after) != string(before) {
+					t.Fatalf("logout was refused, and the login is gone or changed: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A link is no state directory, with a slash after it or without: the path
+// is made plain where it is taken, and the link is what is left.
+func TestLogoutWithNoDeviceRefusesALinkedDirectory(t *testing.T) {
+	for kind, login := range loginsWithNoDevice {
+		for _, after := range []string{"", "/", "/."} {
+			t.Run(kind+", link"+after, func(t *testing.T) {
+				seen := &events{}
+				m := noService
+				m.events = seen
+				accounts := (&account{seen: seen, removes: login.bound, status: login.status}).server(t)
+				real := t.TempDir()
+				auth := &accountscli.AuthStore{Dir: real}
+				mustDo(t, auth.Save(accountscli.Credentials{Origin: accounts.URL, Token: "6nc_token", NodeID: login.bound}))
+				link := filepath.Join(t.TempDir(), "link")
+				mustDo(t, os.Symlink(real, link))
+
+				code, out, stderr := run6net(t, m, "logout", "--state-dir", link+after)
+
+				if code == 0 || seen.all() != "" || !loggedIn(auth) {
+					t.Fatalf("logout = %d, asked the account %q, login there %t: %s%s", code, seen.all(), loggedIn(auth), out, stderr)
+				}
+				if !strings.Contains(stderr, "symbolic link") {
+					t.Fatalf("logout said %q", stderr)
+				}
+			})
+		}
+	}
+}
+
+// The account can be a long time answering, and the directory's name can
+// come to lead somewhere else meanwhile: to another account's directory,
+// with a login of its own. The login that is deleted is the one in the
+// directory that was checked, and the other is not touched.
+func TestLogoutWithNoDeviceDeletesTheLoginInTheDirectoryItChecked(t *testing.T) {
+	for kind, login := range loginsWithNoDevice {
+		t.Run(kind, func(t *testing.T) {
+			seen := &events{}
+			a := &account{seen: seen, removes: login.bound, status: login.status}
+			accounts := a.server(t)
+			dir := filepath.Join(t.TempDir(), "state")
+			mustDo(t, os.Mkdir(dir, 0o700))
+			mustDo(t, (&accountscli.AuthStore{Dir: dir}).Save(accountscli.Credentials{Origin: accounts.URL, Token: "6nc_token", NodeID: login.bound}))
+			moved := dir + ".moved"
+
+			other := t.TempDir()
+			otherAuth := &accountscli.AuthStore{Dir: other}
+			mustDo(t, otherAuth.Save(accountscli.Credentials{Origin: accounts.URL, Token: "6nc_other"}))
+			otherLogin, err := os.ReadFile(otherAuth.Path())
+			mustDo(t, err)
+
+			a.during = func() {
+				mustDo(t, os.Rename(dir, moved))
+				mustDo(t, os.Symlink(other, dir))
+			}
+			m := noService
+			m.events = seen
+			code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+
+			if seen.all() != login.asks {
+				t.Fatalf("logout = %d, asked the account %q, want %q: %s%s", code, seen.all(), login.asks, out, stderr)
+			}
+			if after, err := os.ReadFile(otherAuth.Path()); err != nil || string(after) != string(otherLogin) {
+				t.Fatalf("the login in the directory the name now leads to is gone or changed (%v): logout = %d, %s%s", err, code, out, stderr)
+			}
+			if loggedIn(&accountscli.AuthStore{Dir: moved}) {
+				t.Fatalf("the login in the directory that was checked is still there: logout = %d, %s%s", code, out, stderr)
+			}
+			if code != 0 {
+				t.Fatalf("logout = %d: %s%s", code, out, stderr)
+			}
+		})
+	}
+}
+
+// The state directory is its path made plain, where the flag or the
+// environment gives it. `x/..` is struck from it as text, so the device that
+// is withdrawn is the one in the directory beside x, which is where every
+// file of it is, and nothing is made or locked in the directory the system
+// would find by following x, a link, and going up from there.
+func TestTheStateDirectoryIsMadePlainWhereItIsTaken(t *testing.T) {
+	for name, give := range map[string]func(t *testing.T, dir string) []string{
+		"--state-dir":      func(t *testing.T, dir string) []string { return []string{"leave", "--state-dir", dir} },
+		"SIXNET_STATE_DIR": func(t *testing.T, dir string) []string { t.Setenv("SIXNET_STATE_DIR", dir); return []string{"leave"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := &events{}
+			m := noService
+			m.events = seen
+			origin := revokingOrigin(t, seen)
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			mustDo(t, err)
+			beside := filepath.Join(base, "near", "state")
+			mustDo(t, os.MkdirAll(beside, 0o700))
+			mustDo(t, os.MkdirAll(filepath.Join(base, "far", "sub"), 0o700))
+			mustDo(t, os.Symlink(filepath.Join(base, "far", "sub"), filepath.Join(base, "near", "x")))
+			store := &state.Store{Dir: beside}
+			mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+			mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
+
+			// What the command asks about the installed service is asked of
+			// the plain path too: nothing after the flag is handed another.
+			deps := m.deps()
+			var asked []string
+			deps.ServiceSupervises = func(svc sixnet.Service) (bool, error) {
+				asked = append(asked, svc.Product.StateDir)
+				return false, nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			var o, e bytes.Buffer
+			code := runWithDeps(ctx, give(t, filepath.Join(base, "near")+"/x/../state"), nil, &o, &e, sixnet.Service.CheckOwner, deps)
+			out, stderr := o.String(), e.String()
+
+			if code != 0 || seen.all() != "revoke /overlay/self/revoke" || store.HoldsMachine() {
+				t.Fatalf("leave = %d, did %q, identity there %t: %s%s", code, seen.all(), store.HoldsMachine(), out, stderr)
+			}
+			if len(asked) == 0 || slices.ContainsFunc(asked, func(dir string) bool { return dir != beside }) {
+				t.Fatalf("the service was asked about %q, want %q and nothing else", asked, beside)
+			}
+			if _, err := os.Lstat(filepath.Join(base, "far", "state")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a directory was made where the link and `..` lead: %v", err)
+			}
+		})
+	}
+
+	// A link with a slash after it is the link, and is refused as one.
+	seen := &events{}
+	m := thisDirectory
+	m.events = seen
+	origin := revokingOrigin(t, seen)
+	real := t.TempDir()
+	store := &state.Store{Dir: real}
+	mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+	link := filepath.Join(t.TempDir(), "link")
+	mustDo(t, os.Symlink(real, link))
+	for _, after := range []string{"/", "//", "/."} {
+		code, _, stderr := run6net(t, m, "leave", "--yes", "--state-dir", link+after)
+		if code == 0 || seen.all() != "" || !store.HoldsMachine() || !strings.Contains(stderr, "symbolic link") {
+			t.Fatalf("leave --state-dir link%s = %d, did %q, identity there %t: %s", after, code, seen.all(), store.HoldsMachine(), stderr)
+		}
+	}
+}
+
+// An identity the withdrawal could not send anywhere is found before the
+// service is removed for it. Found afterwards, leave run again would stop at
+// the same place, with the service gone.
+func TestLeaveRefusesAnIdentityItCouldNotWithdrawBeforeTheServiceIsTouched(t *testing.T) {
+	for name, node := range map[string]string{
+		"not JSON":                     "{ not json",
+		"no control origin":            `{"node_id":"` + joinedNode + `","node_credential":"cred"}`,
+		"an origin that is no address": `{"node_id":"` + joinedNode + `","node_credential":"cred","origin":"not a url"}`,
+	} {
+		for _, m := range []machine{thisDirectory, otherDirectory, noService} {
+			t.Run(name, func(t *testing.T) {
+				seen := &events{}
+				m.events = seen
+				dir := t.TempDir()
+				mustDo(t, os.WriteFile(filepath.Join(dir, "node.json"), []byte(node), 0o600))
+
+				code, _, stderr := run6net(t, m, "leave", "--yes", "--state-dir", dir)
+
+				if code == 0 || seen.all() != "" {
+					t.Fatalf("leave = %d, did %q: %s", code, seen.all(), stderr)
+				}
+				if !strings.Contains(stderr, "Nothing was removed") || strings.Contains(stderr, "stopped and removed") {
+					t.Fatalf("leave said %q", stderr)
+				}
+				if after, err := os.ReadFile(filepath.Join(dir, "node.json")); err != nil || string(after) != node {
+					t.Fatalf("the identity file is gone or changed: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A supervisor that will not stop the daemon leaves the unit removed and the
+// daemon perhaps running. Leave stops there, with the device not withdrawn,
+// and says what was done: not that nothing was, and not that the service was
+// stopped.
+func TestLeaveSaysWhatWasDoneWhenTheSupervisorWouldNotStopTheDaemon(t *testing.T) {
+	seen := &events{}
+	m := thisDirectory
+	m.events = seen
+	m.removesUnit = true
+	m.failing = &supervise.StopError{Failures: []error{errors.New("systemctl disable --now 6net-connector: exit status 1")}}
+	origin := revokingOrigin(t, seen)
+	dir := t.TempDir()
+	store := &state.Store{Dir: dir}
+	mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+	mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
+
+	code, _, stderr := run6net(t, m, "leave", "--state-dir", dir)
+
+	if code == 0 || seen.all() != "uninstall" || !store.HoldsMachine() {
+		t.Fatalf("leave = %d, did %q, identity there %t: %s", code, seen.all(), store.HoldsMachine(), stderr)
+	}
+	for _, want := range []string{"unit was removed", "exit status 1", "may still be running", "identity was kept", "run leave again"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("leave does not say %q: %s", want, stderr)
+		}
+	}
+	for _, untrue := range []string{"Nothing was removed", "stopped and removed"} {
+		if strings.Contains(stderr, untrue) {
+			t.Errorf("leave says %q: %s", untrue, stderr)
+		}
 	}
 }

@@ -98,7 +98,7 @@ to another, and on the control plane's own view only where that is the point.
 | i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live. The removed device then leaves, with no login left to it, and its identity is gone |
 | j | Two devices of one person join with `6net login`, and one leaves. The origin it holds is the accounts service, which passes its withdrawal on to the control plane. Its identity is gone, the home page and `6net devices` stop listing it without the accounts service having been told by anything but the control plane's events, and the person's other device is still listed, still live and still holds its address |
 | m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
-| n | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. With the unit on a path that would be a second device's own directory if `x/..` were struck from it, and is not because `x` is a link, that device leaves and the unit is as it was. With the unit on another directory the first device leaves, the control plane lists it no longer, and the unit is as it was |
+| n | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. A second device's daemon is started by a path with `x/..` in it, where `x` is a link: its identity is kept in the directory the path names once `x/..` is struck from it, and not where the link and `..` lead; the unit written for that path names the plain one, and `leave` by either way of writing the path goes to uninstall that service, with nothing withdrawn. With the unit on another directory the first device leaves, the control plane lists it no longer, and the unit is as it was |
 
 Scenario c ends with a device of the scripted tenant leaving, at the control
 plane itself.
@@ -142,8 +142,14 @@ ten without.
   Both commands begin with the machine's installed 6net service, and the
   machine a stack runs on may be a 6net device. The probe calls what
   `6net leave` calls, and looks for the service under a directory of the
-  run's in place of `/` (scenario n), where it uninstalls nothing. `6net
-  logout` is not run at all.
+  run's in place of `/` (scenario n), where it uninstalls nothing. No
+  systemd is asked what it runs there: the probe answers as a systemd that
+  has loaded the units under that directory as they are written
+  (`client/internal/supervise/systemdtest`). What a real systemd answers is
+  the client's own tests', against recorded answers and, in a container,
+  against systemd itself. The probe's daemon also takes no lock on its state
+  directory, as `6net serve` does, so no scenario shows `leave` refused
+  while a daemon runs. `6net logout` is not run at all.
 - **No device in two tenants.** A device shared by two tenants
   (`/overlay/enroll/attach`) is [planned](#planned).
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.

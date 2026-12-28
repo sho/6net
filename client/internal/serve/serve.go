@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -142,6 +143,10 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		logf = func(string, ...any) {}
 	}
 
+	if opts.StateDir != "" {
+		// One directory from here on, by its plain path (state.ErrUncleanDir).
+		opts.StateDir = filepath.Clean(opts.StateDir)
+	}
 	store := &state.Store{Dir: opts.StateDir}
 
 	env, identity, spend, err := door(store, opts)

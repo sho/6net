@@ -968,3 +968,23 @@ func TestRevokedIsWhicheverRefusalCameFirst(t *testing.T) {
 		})
 	}
 }
+
+// The state directory a node is told is taken by its plain path: the
+// directory that is locked is then the one the identity is kept in.
+func TestEnvStateDirIsAPlainPath(t *testing.T) {
+	for given, want := range map[string]string{
+		"/var/lib/x/../6net/": "/var/lib/6net",
+		"/var//lib/./6net":    "/var/lib/6net",
+		"/var/lib/6net":       "/var/lib/6net",
+	} {
+		vars := environment()
+		vars[VarStateDir] = given
+		env, err := ReadEnv(lookupIn(vars))
+		if err != nil {
+			t.Fatalf("ReadEnv: %v", err)
+		}
+		if env.StateDir != want {
+			t.Errorf("%s=%q read as %q, want %q", VarStateDir, given, env.StateDir, want)
+		}
+	}
+}

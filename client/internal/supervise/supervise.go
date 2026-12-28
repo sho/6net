@@ -71,6 +71,12 @@ func (u Unit) validate() error {
 			return fmt.Errorf("supervise: %s must be an absolute path, got %q", f.name, f.value)
 		}
 	}
+	// The daemon makes the path plain before it uses it, so a unit written
+	// with any other would name a directory by a path nothing else knows it
+	// by (state.ErrUncleanDir). Install makes it plain before it gets here.
+	if filepath.Clean(u.StateDir) != u.StateDir {
+		return fmt.Errorf("supervise: StateDir must be a plain path, with no `.` or `..`, no doubled slash and no slash at its end, got %q", u.StateDir)
+	}
 	return nil
 }
 

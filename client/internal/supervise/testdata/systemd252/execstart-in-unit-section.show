@@ -1,0 +1,13 @@
+RootDirectory=
+RootImage=
+ExtensionDirectories=
+ExtensionImages=
+MountImages=
+BindPaths=
+BindReadOnlyPaths=
+TemporaryFileSystem=
+Names=6net-connector.service
+LoadState=bad-setting
+FragmentPath=/etc/systemd/system/6net-connector.service
+DropInPaths=
+NeedDaemonReload=no
