@@ -393,18 +393,6 @@ run. Each was tried on a kept stack and fails as the first does: neither end
 of its stream is told within the ten seconds. The steps before, which are
 about what must not close a connection, run and pass on every run.
 
-**A device that waits for a gateway goes on being served a path that has
-ended (scenario v).** A path revoked while both its ends wait still carries
-traffic, and so does a path to a waiting device from a peer that keeps another
-path to it, while the control plane's `check` says neither is allowed. Where
-only one end waits and the pair has no other path, the path closes, because
-the end that does not wait is rendered without it; the end that waits goes on
-listing the other as a peer. A device whose last place ended and that was not
-removed is rendered nothing either: nothing passes to it or from it, and it
-goes on holding its address and listing its peers. The scenario is marked as
-expected to fail at the path between two waiting devices, and the rest is
-behind that step; a fix is in hand, and the mark goes with it.
-
 **A device that is refused while its sign-in has lapsed can be late with
 the configuration that follows (scenario s).** The control plane answers a
 poll within a second of a change, and a device whose poll is alive has its

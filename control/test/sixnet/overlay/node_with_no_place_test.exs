@@ -277,7 +277,7 @@ defmodule Sixnet.Overlay.NodeWithNoPlaceTest do
 
     call!(ctx.cred, :put, "/networks/#{ctx.partner}/closure", 200)
     assert_enqueued(worker: RenderWorker, args: %{node_id: ctx.partner_db})
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
     # Its own place is in a closed network and its guest place is not, so it
     # is not rendered whole, and it is cut to what a render of it would

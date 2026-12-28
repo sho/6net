@@ -137,7 +137,8 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
     run_jobs()
   end
 
-  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp run_jobs,
+    do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   # One call from the device at its address in this network, as the gateway
   # forwards it.
