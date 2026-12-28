@@ -291,6 +291,65 @@ defmodule Sixnet.Overlay.ReconcileWorkerTest do
     end
   end
 
+  describe "the index on render jobs by node" do
+    test "is what the discard lookup reads", ctx do
+      clear_renders()
+
+      # A table with a history in it: an index over the few rows a test makes
+      # is one the planner has no reason to read.
+      Repo.query!("""
+      INSERT INTO oban_jobs (state, queue, worker, args, attempt, max_attempts)
+      SELECT (ARRAY['completed', 'cancelled', 'discarded', 'available', 'executing'])[1 + n % 5]::oban_job_state,
+             'overlay',
+             (ARRAY['Sixnet.Overlay.RenderWorker', 'Sixnet.Overlay.ReconcileWorker'])[1 + n % 2],
+             jsonb_build_object('node_id', gen_random_uuid()), 1, 5
+      FROM generate_series(1, 5000) AS n
+      """)
+
+      Repo.query!("ANALYZE oban_jobs")
+
+      handler = {__MODULE__, make_ref()}
+      test = self()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:sixnet, :repo, :query],
+          fn _event, _measurements, %{query: query, params: params}, _config ->
+            if self() == test and query =~ ~r/^SELECT DISTINCT ON .* FROM "oban_jobs"/ do
+              send(test, {:lookup, query, params})
+            end
+          end,
+          nil
+        )
+
+      assert :ok = perform_job(ReconcileWorker, %{})
+      :telemetry.detach(handler)
+
+      # One statement, about the three nodes the pass found owed.
+      assert_received {:lookup, query, [node_ids]}
+      refute_received {:lookup, _query, _params}
+      assert Enum.sort(node_ids) == Enum.sort(Enum.map(nodes(ctx), & &1.id))
+
+      # The index is partial: the planner reads it only for a query that says,
+      # in so many words, what its predicate says. A worker renamed on one
+      # side and not the other, or bound and not written into the query, and
+      # this plan reads every job in the table instead.
+      #
+      # It is planned as a prepared statement is once its plan is cached,
+      # without the values.
+      Repo.query!("SET LOCAL plan_cache_mode = force_generic_plan")
+      Repo.query!("PREPARE discard_lookup AS " <> query)
+
+      ids = Enum.map_join(node_ids, ", ", &("'" <> Ecto.UUID.cast!(&1) <> "'"))
+      %{rows: plan} = Repo.query!("EXPLAIN EXECUTE discard_lookup(ARRAY[#{ids}]::text[])")
+      Repo.query!("DEALLOCATE discard_lookup")
+
+      assert Enum.join(plan, "\n") =~ "oban_jobs_overlay_node_id_idx",
+             "the discard lookup does not read the index:\n#{query}\n#{Enum.join(plan, "\n")}"
+    end
+  end
+
   describe "the crontab" do
     test "runs the reconciler every minute" do
       crontab =

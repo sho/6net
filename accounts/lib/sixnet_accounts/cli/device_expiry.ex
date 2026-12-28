@@ -21,18 +21,24 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
 
   Only a login that the device's person approved in a signed-in browser
   renews: `renew/2` is called as that login's token is issued
-  (`SixnetAccounts.Cli.Tokens.issue/2`), in its transaction. A saved token
+  (`SixnetAccounts.Cli.Tokens.issue/3`), in its transaction. A saved token
   renews nothing. The login needs no token of its own, so a lapsed device can
   always ask for one.
+
+  A renewal never moves the time earlier. Where the period has been made
+  shorter since the device last signed in, and the time it has is later than
+  a full period from now, the login leaves that time as it is: nobody is cut
+  off before a date they were shown. The shorter period is the device's from
+  the first login at which it gives the later time.
 
   ## Where the time is kept
 
   Here, in `devices.sign_in_expires_at`, which is what a token is checked
   against, and in the control API, which is what the network goes by. Every
   device has one: the column takes no null. A time decided here is written
-  with `sign_in_expiry_send` set, and `deliver/1` sends it: at once after a
-  login, and each minute for whatever is left
-  (`SixnetAccounts.Cli.DeviceExpiryWorker`).
+  with `sign_in_expiry_send` set, and `deliver/1` sends it: from a job the
+  login queues (`SixnetAccounts.Cli.DeviceExpiryDelivery`), and each minute
+  for whatever is left (`SixnetAccounts.Cli.DeviceExpiryWorker`).
 
   A new device is given its expiry by the control API as it joins: the
   enrolment asks for one (`claim_expires_in/0`), and the events reader keeps
@@ -51,16 +57,99 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
       still has none. So a first expiry that arrives late cannot replace a
       renewal made since.
     * `:extend` is a renewal, sent plainly: the control API only moves an
-      expiry later, so a late repeat of an old one changes nothing.
+      expiry later, so a repeat of one changes nothing. A late one changes
+      nothing either unless the time was cut in between: see "One delivery
+      of a device at a time".
 
   The time is sent until the control API answers that the claim holds **that
-  time, or a later one**. Nothing else clears `sign_in_expiry_send`: an answer
-  that the claim has no expiry is a failure, and the time is sent again as a
-  first expiry. The time kept here never changes because of an answer.
+  time**. Nothing else clears `sign_in_expiry_send`: an answer that the claim
+  has no expiry is a failure, and the time is sent again as a first expiry.
+  The time kept here never changes because of an answer.
 
-  One delivery makes two calls at most: the kind the row says, and the other
+  One delivery makes two calls at most: the kind the row says, and another
   kind once if the answer calls for it. What is not confirmed by then waits
   for the next pass.
+
+  ## A later time there than here
+
+  The time kept here is the one a sign-in goes by. A renewal never moves a
+  time earlier, so nothing this service has had confirmed leaves the control
+  API holding a later one. A later time there was put there by something
+  else, or by a call of ours that got no answer and arrived after a cut (see
+  "One delivery of a device at a time"). Whichever it was, the claim is
+  brought down to ours: the same call with `shorten`, which is the
+  control API's word for a time that is meant to be earlier. It is logged with
+  the device's node id.
+
+  If the control API then answers that it has not: it keeps the later time,
+  holds none, or refuses, the alarm `device_expiry_not_shortened` sounds with
+  the node id, once: the row is marked (`sign_in_shorten_refused_at`), and the
+  mark is cleared when the control API next confirms the device's expiry. The
+  call is made again each minute meanwhile, as for anything unconfirmed. A
+  call that got no answer sounds nothing of its own: it is counted with
+  whatever else was not delivered, and the next pass finds the later time
+  again and asks again.
+
+  ## One delivery of a device at a time
+
+  A call that shortens is not safe to arrive late. If a login renewed the
+  device while one was on its way, and that login's renewal reached the
+  control API first, the late call would bring the claim down to the time the
+  device had before, with nothing left here to send. So a delivery takes a
+  lock of its device's (`pg_try_advisory_xact_lock`), and reads the row under
+  it. One that finds the lock taken does not wait: it answers `:busy` and
+  sends nothing. A login's job comes back a few seconds later
+  (`SixnetAccounts.Cli.DeviceExpiryDelivery`), the worker's pass goes on to
+  the next device, and whichever runs next sends what the row then says. The
+  lock is held for the calls a delivery makes, two at most.
+
+  A login takes no part in this: it writes the row and queues its job. It
+  can wait for one thing. A delivery that was answered once and is making
+  its second call has written the row, and the login's renewal of the row
+  waits for that call, five seconds at the most.
+
+  The account's other logins wait with it. The login that waits holds a
+  connection and its account's row, and each other login of that account
+  picked up meanwhile waits for the row, holding a connection of its own. It
+  takes a delivery that makes a second call, which is one after a cut or of
+  a first expiry, and about nine polls of one account's logins in the same
+  five seconds: then every connection is held, and `/readyz` waits five
+  seconds too. The README has the measurement.
+
+  The lock covers the calls that were answered. A call that got no answer in
+  its five seconds may still reach the control API after the delivery has
+  ended and the lock is free. No kind of call is harmless then:
+
+    * **Earlier there than here.** After a cut, the worker's shorten gets no
+      answer, the person logs in and that renewal is confirmed, and the
+      shorten then arrives. The claim is at the cut time while the time here
+      is the login's, and nothing is left to send.
+    * **Later there than here**, which undoes a cut. A login's renewal gets
+      no answer, an operator cuts and the shorten is confirmed, and the
+      renewal then arrives: the control API takes it, since it is later. Or
+      a cut's shorten gets no answer, a harder cut's is confirmed, and the
+      first arrives: the control API moves a claim later for a call with
+      `shorten` too. The device is refused here and is in its networks
+      there, and nothing waits to be sent, so no pass finds it and no alarm
+      sounds until its next login, or a cut that reaches it.
+
+  Neither is prevented here. It needs every delivery to name the time it saw
+  the claim hold, a renewal as well as a shorten, and the control API to
+  apply it only if the claim still holds that time.
+
+  A delivery never raises. One that fails, or holds its connection for longer
+  than a transaction may, is logged and answers `:unknown`, and its device
+  goes to the back as one that got no answer does.
+
+  ## Cutting sign-ins down
+
+  A cut is the one thing that moves a time earlier, and an operator asks for
+  it: `cut/1` for every account's devices
+  (`SixnetAccounts.Release.cut_sign_ins/1`), `cut/2` for one account's
+  (`cut_account_sign_ins/2`). Every such device whose sign-in runs later
+  than the given number of days from now is given that time, to be sent. The
+  control API then holds the later one, and is asked to shorten as above. It
+  cuts people off before the date they were shown, on purpose.
 
   The control API answers an idempotency key it has seen from its record of
   that call, which is of the claim as it was then. So a call that got no
@@ -95,6 +184,9 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   @batch 200
   # A pass is a minute's job. What it does not reach is first in the next.
   @budget_ms 45_000
+  # How long a delivery may hold its connection, which is Ecto's own limit
+  # for a transaction. Its calls take ten seconds at the most.
+  @transaction_ms 15_000
 
   @doc "How long a sign-in lasts, in days."
   @spec days() :: pos_integer()
@@ -125,20 +217,25 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   def lapsed?(%DateTime{} = expires_at, now), do: DateTime.compare(expires_at, now) != :gt
 
   @doc """
-  Renews the device's sign-in from `now`, to be sent. Call it in the
+  Renews the device's sign-in from `now`, to be sent, unless it already runs
+  to a later time: then nothing is changed and nothing is sent. Call it in the
   transaction that issues the login's token, for a device of the account's.
   """
   @spec renew(Ecto.UUID.t(), DateTime.t()) :: :ok
   def renew(node_id, %DateTime{} = now) do
     true = Repo.in_transaction?()
 
-    # A first expiry not yet confirmed stays a first expiry: the claim may have none.
+    lapses_at = lapses_at(now)
+
+    # Only to a later time. A first expiry not yet confirmed stays a first
+    # expiry: the claim may have none.
     Repo.update_all(
       from(d in Device,
         where: d.node_id == ^node_id and is_nil(d.removed_at),
+        where: d.sign_in_expires_at < ^lapses_at,
         update: [
           set: [
-            sign_in_expires_at: ^lapses_at(now),
+            sign_in_expires_at: ^lapses_at,
             sign_in_expiry_send:
               fragment("CASE WHEN ? = 'set' THEN 'set' ELSE 'extend' END", d.sign_in_expiry_send),
             updated_at: ^now
@@ -157,14 +254,115 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
     * `:ok` - there was nothing to send, or the control API now holds it;
     * `:gone` - the control API has no device of ours by that id, or it is not
       a person's, and nothing more will be sent;
-    * `:unknown` - it was not confirmed, and it will be sent again.
+    * `:unknown` - it was not confirmed, and it will be sent again;
+    * `:busy` - another delivery of the device is on its way, and this one
+      sent nothing.
+
+  It does not raise: see "One delivery of a device at a time".
   """
-  @spec deliver(Ecto.UUID.t()) :: :ok | :gone | :unknown
+  @spec deliver(Ecto.UUID.t()) :: :ok | :gone | :unknown | :busy
   def deliver(node_id) do
-    case Repo.one(unsent() |> where([d], d.node_id == ^node_id)) do
-      nil -> :ok
-      %Device{} = device -> send_expiry(device)
+    {:ok, result} =
+      Repo.transact(
+        fn ->
+          if lock_delivery(node_id) do
+            # Read under the lock: what another delivery left to send, if
+            # anything.
+            case Repo.one(unsent() |> where([d], d.node_id == ^node_id)) do
+              nil -> {:ok, :ok}
+              %Device{} = device -> {:ok, send_expiry(device)}
+            end
+          else
+            {:ok, :busy}
+          end
+        end,
+        timeout: transaction_ms()
+      )
+
+    result
+  rescue
+    error -> failed(node_id, Exception.message(error))
+  catch
+    :exit, reason -> failed(node_id, inspect(reason))
+  end
+
+  defp transaction_ms,
+    do: Application.get_env(:sixnet_accounts, __MODULE__, [])[:transaction_ms] || @transaction_ms
+
+  # One delivery of a device at a time, until the transaction ends: whether
+  # this is the one.
+  defp lock_delivery(node_id) do
+    %{rows: [[free?]]} =
+      Repo.query!(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+        ["sign-in delivery:" <> node_id]
+      )
+
+    free?
+  end
+
+  # Its transaction is gone, and whatever it wrote with it. The device takes
+  # its turn again after the others, if that much can still be written.
+  defp failed(node_id, why) do
+    Logger.error("a device's sign-in expiry delivery failed: #{why}")
+
+    try do
+      Repo.update_all(from(d in Device, where: d.node_id == ^node_id),
+        set: [updated_at: DateTime.utc_now()]
+      )
+    rescue
+      _error -> :ok
+    catch
+      :exit, _reason -> :ok
     end
+
+    :unknown
+  end
+
+  @doc """
+  Brings every sign-in that runs later than `days` from now down to that, to
+  be sent, and answers how many: for an operator, after a compromise. It is
+  one statement.
+
+  This is the only thing that moves a sign-in earlier. A login after it
+  renews for the full period, as any login does.
+  """
+  @spec cut(non_neg_integer()) :: non_neg_integer()
+  def cut(days) when is_integer(days) and days >= 0, do: cut_among(Device, days)
+
+  @doc """
+  `cut/1` for one account's devices. The account is named: there is no way
+  to call this that means everyone.
+  """
+  @spec cut(non_neg_integer(), Ecto.UUID.t()) :: non_neg_integer()
+  def cut(days, account_id) when is_integer(days) and days >= 0 and is_binary(account_id),
+    do: cut_among(from(d in Device, where: d.account_id == ^account_id), days)
+
+  defp cut_among(devices, days) do
+    now = DateTime.utc_now()
+    at = DateTime.add(now, days, :day)
+    later = from(d in devices, where: is_nil(d.removed_at) and d.sign_in_expires_at > ^at)
+
+    # A first expiry not yet confirmed stays a first expiry, as in `renew/2`.
+    {count, _rows} =
+      Repo.update_all(
+        from(d in later,
+          update: [
+            set: [
+              sign_in_expires_at: ^at,
+              sign_in_expiry_send:
+                fragment(
+                  "CASE WHEN ? = 'set' THEN 'set' ELSE 'extend' END",
+                  d.sign_in_expiry_send
+                ),
+              updated_at: ^now
+            ]
+          ]
+        ),
+        []
+      )
+
+    count
   end
 
   @doc """
@@ -173,49 +371,82 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   to the back, and the next pass begins with whatever this one did not reach
   in `:budget_ms`. So no device waits behind another for ever.
 
-  Answers how many were confirmed, how many were tried and not, and what is
-  still waiting, and sounds the alarm if any was not confirmed or any that
-  waits has already lapsed here.
+  Answers how many were confirmed, how many were tried and not, how many
+  were passed over because another delivery of the device was on its way,
+  and what is still waiting. It sounds the alarm if any was not confirmed or
+  any that waits has already lapsed here. One passed over is the other
+  delivery's to confirm, and is in `waiting` until it does.
   """
   @spec deliver_waiting(keyword()) :: %{
           sent: non_neg_integer(),
           failed: non_neg_integer(),
+          busy: non_neg_integer(),
           waiting: non_neg_integer(),
           lapsed: non_neg_integer()
         }
   def deliver_waiting(opts \\ []) do
     until = System.monotonic_time(:millisecond) + Keyword.get(opts, :budget_ms, @budget_ms)
-    {sent, failed} = pass(DateTime.utc_now(), until, {0, 0})
+    counts = pass(DateTime.utc_now(), until, %{sent: 0, failed: 0, busy: 0}, nil)
     %{unsent: waiting, lapsed: lapsed} = waiting()
 
-    if failed > 0 or lapsed > 0,
-      do:
-        Alarm.sound(:device_expiry_undelivered, failed: failed, waiting: waiting, lapsed: lapsed)
+    if counts.failed > 0 or lapsed > 0 do
+      Alarm.sound(:device_expiry_undelivered,
+        failed: counts.failed,
+        waiting: waiting,
+        lapsed: lapsed
+      )
+    end
 
-    %{sent: sent, failed: failed, waiting: waiting, lapsed: lapsed}
+    Map.merge(counts, %{waiting: waiting, lapsed: lapsed})
   end
 
-  # Whatever a try does to a row takes it out of `before`: confirmed and
-  # refused rows are written, and so is one a login has renewed meanwhile.
-  defp pass(before, until, counts) do
+  # Each row once, in the order they have waited: a batch begins after the
+  # last row of the one before, so a row a try left as it was, because its
+  # delivery was busy, is not met again in this pass. Whatever a try writes
+  # takes its row out of `before` as well: confirmed and refused rows, one
+  # that got no answer, and one a login has renewed meanwhile.
+  defp pass(before, until, counts, last) do
     batch =
       unsent()
       |> where([d], d.updated_at < ^before)
+      |> after_row(last)
       |> order_by([d], asc: d.updated_at, asc: d.node_id)
       |> limit(@batch)
       |> Repo.all()
 
     {counts, in_time?} =
-      Enum.reduce_while(batch, {counts, true}, fn device, {{sent, failed}, true} ->
-        cond do
-          System.monotonic_time(:millisecond) >= until -> {:halt, {{sent, failed}, false}}
-          send_expiry(device) == :unknown -> {:cont, {{sent, failed + 1}, true}}
-          true -> {:cont, {{sent + 1, failed}, true}}
+      Enum.reduce_while(batch, {counts, true}, fn device, {counts, true} ->
+        if System.monotonic_time(:millisecond) >= until do
+          {:halt, {counts, false}}
+        else
+          {:cont, {Map.update!(counts, counted(deliver(device.node_id)), &(&1 + 1)), true}}
         end
       end)
 
-    if batch == [] or not in_time?, do: counts, else: pass(before, until, counts)
+    case List.last(batch) do
+      %Device{} = last when in_time? ->
+        pass(before, until, counts, {last.updated_at, last.node_id})
+
+      _none_or_out_of_time ->
+        counts
+    end
   end
+
+  defp after_row(query, nil), do: query
+
+  defp after_row(query, {updated_at, node_id}) do
+    where(
+      query,
+      [d],
+      fragment("(?, ?) > (?, ?)", d.updated_at, d.node_id, ^updated_at, type(^node_id, d.node_id))
+    )
+  end
+
+  # One that had nothing left to send, or that the control API does not
+  # have, is done with, and counts as sent.
+  defp counted(:unknown), do: :failed
+  defp counted(:busy), do: :busy
+  defp counted(_done), do: :sent
 
   @doc """
   How many devices' expiries the control API has not confirmed, and how many
@@ -243,14 +474,22 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   # says the claim is not as this kind of call supposes changes the kind, and
   # the other kind is tried once, here. If that is not confirmed either the
   # device is left as it then is for the next pass: a delivery never goes
-  # round, whatever it is answered, and a login that waits on one waits for
-  # two calls at most.
+  # round, whatever it is answered. The second call is made with the row
+  # written, so a login on the device meanwhile waits for it.
   defp send_expiry(%Device{} = device) do
-    Enum.reduce_while(1..@tries, device, fn try, device ->
-      case send_once(device) do
-        {:again, %Device{} = changed} when try < @tries -> {:cont, changed}
-        {:again, %Device{}} -> {:halt, not_taken(device, "the control API's answers disagree")}
-        result -> {:halt, result}
+    Enum.reduce_while(1..@tries, {device, device.sign_in_expiry_send}, fn try, {device, as} ->
+      case send_once(device, as) do
+        {:again, %Device{} = changed} when try < @tries ->
+          {:cont, {changed, changed.sign_in_expiry_send}}
+
+        {:shorten, %Device{} = counted} when try < @tries ->
+          {:cont, {counted, :shorten}}
+
+        {again, %Device{}} when again in [:again, :shorten] ->
+          {:halt, not_taken(device, "the control API's answers disagree")}
+
+        result ->
+          {:halt, result}
       end
     end)
   end
@@ -259,41 +498,61 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   # confirmed it. The control API answers a key it has seen from its record
   # of that call: under an old key, a call made after the claim changed would
   # be told of the claim as it was, for ever. A call that got no answer keeps
-  # its key, so the control API knows it for the same call. The call needs no
-  # key to be safe to repeat. A renewal only moves an expiry later, and a
-  # first expiry is taken only where there is none.
-  defp send_once(%Device{node_id: node_id, sign_in_expires_at: expires_at} = device) do
+  # its key, so the control API knows it for the same call. A renewal and a
+  # first expiry need no key to be safe to repeat: a renewal only moves an
+  # expiry later, and a first expiry is taken only where there is none. A
+  # first expiry is safe to arrive late too. A renewal is not, after a cut,
+  # and a call that shortens is neither: arriving after a renewal it would
+  # undo it, which is why one delivery of a device is made at a time
+  # (`lock_delivery/1`). That covers the calls that were answered, and the
+  # moduledoc says what it leaves.
+  #
+  # `as` is the kind of call: the row's own, or `:shorten` for a claim that
+  # was found to hold a later time than ours.
+  defp send_once(%Device{node_id: node_id, sign_in_expires_at: expires_at} = device, as) do
     at = DateTime.to_iso8601(expires_at)
-    first? = device.sign_in_expiry_send == :set
 
     call = %{
       method: :put,
       path: "/nodes/#{node_id}/claim-expiry",
-      body: if(first?, do: %{"expires_at" => at, "if_none" => true}, else: %{"expires_at" => at}),
-      key: "sign-in:#{node_id}:#{device.sign_in_expiry_send}:#{at}:#{device.sign_in_expiry_call}"
+      body: Map.merge(%{"expires_at" => at}, flag(as)),
+      key: "sign-in:#{node_id}:#{as}:#{at}:#{device.sign_in_expiry_call}"
     }
 
-    case Client.call(call, timeout_ms: @read_ms) do
-      {:ok, %Answer{status: 200, body: %{"claim_expires_at" => held}}} ->
+    case {Client.call(call, timeout_ms: @read_ms), as} do
+      {{:ok, %Answer{status: 200, body: %{"claim_expires_at" => held}}}, :shorten} ->
+        shortened(device, held(held))
+
+      {{:ok, %Answer{status: 200, body: %{"claim_expires_at" => held}}}, _kind} ->
         confirmed(device, held(held))
 
-      {:ok, %Answer{status: 404, error: "not_found"}} ->
+      {{:ok, %Answer{status: 404, error: "not_found"}}, _kind} ->
         clear(device)
         :gone
 
-      {:ok, %Answer{status: 409, error: "not_a_persons_device"}} ->
+      {{:ok, %Answer{status: 409, error: "not_a_persons_device"}}, _kind} ->
         clear(device)
         :gone
 
-      {:ok, %Answer{}} = answered ->
+      {{:ok, %Answer{}} = answered, :shorten} ->
+        not_shortened(device)
         not_confirmed(device, describe(answered))
 
-      no_answer ->
+      {{:ok, %Answer{}} = answered, _kind} ->
+        not_confirmed(device, describe(answered))
+
+      # No answer says nothing of the claim, to a call that shortens as to
+      # any other: the next pass asks again, and that answer decides.
+      {no_answer, _kind} ->
         not_taken(device, describe(no_answer))
     end
   end
 
-  # The control API holds this time or a later one: sent.
+  defp flag(:set), do: %{"if_none" => true}
+  defp flag(:extend), do: %{}
+  defp flag(:shorten), do: %{"shorten" => true}
+
+  # The control API holds this time: sent.
   defp confirmed(%Device{sign_in_expires_at: ours} = device, %DateTime{} = held) do
     case {DateTime.compare(held, ours), device.sign_in_expiry_send} do
       {:lt, :set} ->
@@ -303,12 +562,11 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
       {:lt, :extend} ->
         not_confirmed(device, "the control API kept an earlier expiry")
 
-      {later_or_same, _send} ->
-        if later_or_same == :gt,
-          do:
-            Logger.warning("the control API holds a later sign-in expiry for a device than here")
-
+      {:eq, _send} ->
         clear(device)
+
+      {:gt, _send} ->
+        later(device, held)
     end
   end
 
@@ -318,6 +576,61 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
 
   defp confirmed(%Device{} = device, _none_or_unreadable),
     do: not_confirmed(device, "the control API answered no expiry")
+
+  # It holds a later one, which is not ours: see "A later time there than
+  # here". The answer has shown the claim to be other than the call supposed,
+  # so it is counted, and the call that follows has a key of its own.
+  defp later(%Device{node_id: node_id, sign_in_expires_at: ours} = device, %DateTime{} = held) do
+    case Repo.update_all(same(device), inc: [sign_in_expiry_call: 1]) do
+      {1, _rows} ->
+        Logger.warning(
+          "the control API holds a later sign-in expiry for device #{node_id} than here " <>
+            "(#{DateTime.to_iso8601(held)} there, #{DateTime.to_iso8601(ours)} here): " <>
+            "asking it to shorten"
+        )
+
+        {:shorten, %{device | sign_in_expiry_call: device.sign_in_expiry_call + 1}}
+
+      # A login has given the device another time to send meanwhile.
+      {0, _rows} ->
+        :ok
+    end
+  end
+
+  # What the control API holds once asked to shorten.
+  defp shortened(%Device{node_id: node_id, sign_in_expires_at: ours} = device, held) do
+    case held do
+      %DateTime{} ->
+        case DateTime.compare(held, ours) do
+          :eq ->
+            Logger.warning("the control API shortened the sign-in expiry of device #{node_id}")
+            clear(device)
+
+          :gt ->
+            not_shortened(device)
+            not_confirmed(device, "the control API kept a later expiry")
+
+          :lt ->
+            not_confirmed(device, "the control API kept an earlier expiry")
+        end
+
+      _none_or_unreadable ->
+        not_shortened(device)
+        not_confirmed(device, "the control API answered no expiry")
+    end
+  end
+
+  # Tells an operator, the first time for this device since its expiry was
+  # last confirmed. Only if it is still the time that was sent: a refusal of
+  # one a login has since replaced is not a refusal of the device's.
+  defp not_shortened(%Device{node_id: node_id} = device) do
+    unmarked = from(d in same(device), where: is_nil(d.sign_in_shorten_refused_at))
+
+    case Repo.update_all(unmarked, set: [sign_in_shorten_refused_at: DateTime.utc_now()]) do
+      {1, _rows} -> Alarm.sound(:device_expiry_not_shortened, node_id: node_id)
+      {0, _rows} -> :ok
+    end
+  end
 
   defp held(text) when is_binary(text) do
     case DateTime.from_iso8601(text) do
@@ -339,7 +652,14 @@ defmodule SixnetAccounts.Cli.DeviceExpiry do
   end
 
   defp clear(%Device{} = device) do
-    Repo.update_all(same(device), set: [sign_in_expiry_send: nil, updated_at: DateTime.utc_now()])
+    Repo.update_all(same(device),
+      set: [
+        sign_in_expiry_send: nil,
+        sign_in_shorten_refused_at: nil,
+        updated_at: DateTime.utc_now()
+      ]
+    )
+
     :ok
   end
 

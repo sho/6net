@@ -91,9 +91,10 @@ defmodule Sixnet.Overlay.Renders do
   a node left holding a World that no longer describes the network.
 
   The visible consequence is that a node whose facts moved inside the slack is
-  re-enqueued on every pass. Oban's unique key coalesces those into one job, so
-  the cost is bounded at one render per node per minute for five minutes after
-  its last event.
+  re-enqueued on every pass. A pass runs outside any transaction, so
+  `Sixnet.Overlay.RenderWorker.enqueue/1` joins a render already waiting for
+  the node, and the cost is bounded at one render per node per minute for five
+  minutes after its last event.
 
   ## A render that is certainly owed comes before one the slack suspects
 

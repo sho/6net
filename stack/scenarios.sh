@@ -27,7 +27,7 @@ title_p="a device on 6net is added to a second tenant's organisation, in either 
 title_q="a device added to a second organisation while its daemon runs is told of it at once"
 title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
 title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
-title_t="the certificate authority's root is replaced under two running devices, one of them restarted part-way"
+title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
@@ -1578,6 +1578,26 @@ restart_gateway() {
   done
 }
 
+# restart_control: stops the control plane and starts it again, as a deploy of
+# it does. It comes back with its database and the settings it had.
+restart_control() {
+  local pid deadline=$((SECONDS + 30))
+  pid=$(cat "$RUN/pids/control")
+  kill -TERM "$pid"
+  while kill -0 "$pid" 2> /dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the control plane did not stop when told to"
+    sleep 0.2
+  done
+  launch_control
+  deadline=$((SECONDS + 60))
+  until http_ok "$CONTROL/healthz"; do
+    kill -0 "$(cat "$RUN/pids/control")" 2> /dev/null ||
+      fail "the control plane stopped as it started again: $(tail -n 1 "$RUN/log/control.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "the control plane did not answer again within a minute"
+    sleep 0.5
+  done
+}
+
 # both_share PORT-OF-T1 PORT-OF-T2 SECONDS: each of scenario t's two devices
 # shares a new port with the other, which changes its own configuration, and
 # both are given theirs within that long. $took is then how many seconds it
@@ -1645,6 +1665,20 @@ scenario_t() {
   reaches "one device is restarted: it comes back keeping both roots, and its path answers" t1 "$a" t2 "$b" 8080
   told "$both" staged t1 t2
   ok "and ${took}s later ca_status counts it as holding the staged root again"
+
+  # The control plane is restarted here too. A planned replacement takes days,
+  # and a deploy of the control plane falls inside them. All it has of the
+  # rotation afterwards is what it wrote down: the staged root, its key, and
+  # which devices said they hold it. Every certificate from here on is signed
+  # by a control plane that read that key back.
+  restart_control
+  [ "$(root issuing) $(root staged)" = "$both" ] || fail "restarted, the control plane's roots are: $(head -c 400 "$RUN/ca.out")"
+  [ -z "$(behind staged | grep -x -e "$(node t1)" -e "$(node t2)")" ] ||
+    fail "restarted, the control plane no longer counts a device as holding the staged root: $(head -c 400 "$RUN/ca.out")"
+  serves t1 "$old" || fail "the control plane's restart changed the certificate the gateway serves: $(head -c 200 "$RUN/verify.body")"
+  ok "the control plane is restarted: it has the same two roots, and still counts both devices as holding the staged one"
+  both_share 8086 8087 150
+  ok "and ${took}s later both devices have been given a configuration made after it"
 
   # 3. Activate. A planned replacement waits fifteen minutes from the stage,
   # for a device that is part-way through joining. No run can, so this one is

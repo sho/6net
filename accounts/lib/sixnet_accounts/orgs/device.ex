@@ -26,6 +26,9 @@ defmodule SixnetAccounts.Orgs.Device do
   `sign_in_expires_at` is when its sign-in lapses, `sign_in_expiry_send` that
   the control API has yet to be told, and `sign_in_expiry_call` how many of
   its answers have not confirmed it (`SixnetAccounts.Cli.DeviceExpiry`).
+  `sign_in_shorten_refused_at` is when the control API, holding a later
+  expiry than this, was asked to bring it down and did not. It is cleared when
+  the control API next confirms the expiry.
   """
 
   use SixnetAccounts.Schema
@@ -43,6 +46,7 @@ defmodule SixnetAccounts.Orgs.Device do
     field :sign_in_expires_at, :utc_datetime_usec
     field :sign_in_expiry_send, Ecto.Enum, values: [:set, :extend]
     field :sign_in_expiry_call, :integer, default: 0
+    field :sign_in_shorten_refused_at, :utc_datetime_usec
 
     timestamps()
   end
