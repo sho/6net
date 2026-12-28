@@ -164,7 +164,7 @@ defmodule Sixnet.Overlay.GrantWorkerTest do
         )
       )
 
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
     grant = Repo.get_by!(NodeGrant, node_id: node_id, organization_id: ctx.scope.network_id)
 
@@ -187,7 +187,7 @@ defmodule Sixnet.Overlay.GrantWorkerTest do
     # The grant, then the render it enqueues: the World lands regardless of the
     # earlier no-op pass.
     assert :ok = perform_job(GrantWorker, args(node, ctx))
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
     assert %WorldRevision{revision: 1} = Store.latest_world(node.id)
   end
@@ -212,7 +212,7 @@ defmodule Sixnet.Overlay.GrantWorkerTest do
     node = ungranted_node(ctx)
 
     assert :ok = perform_job(GrantWorker, args(node, ctx))
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
     # Granted, but the tenant has no gateway, so the render is `:awaiting_gateway`
     # and there is nothing honest to write.

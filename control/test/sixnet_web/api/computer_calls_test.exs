@@ -57,7 +57,7 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
     call!(ctx.credential, :post, enrollments(ctx), status, body, headers)
   end
 
-  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   # The computer does its half: registers with the head, is given an address
   # and trades its nonce.

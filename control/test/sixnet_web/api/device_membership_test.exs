@@ -44,7 +44,7 @@ defmodule SixnetWeb.Api.DeviceMembershipTest do
     register!(material)
   end
 
-  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   # Takes the laptop's queued grant for `network` off the queue, to run later.
   defp hold_grant_job!(laptop, network) do
