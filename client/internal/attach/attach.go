@@ -37,8 +37,9 @@ import (
 )
 
 // DefaultWait is how long a running daemon is given to take an enrolment and
-// say what happened. The daemon looks once a second and its one attempt is
-// bounded at thirty, so this covers an attempt that used all of its time.
+// say what happened. The daemon looks once a second, and its attach is inside
+// thirty however many times a busy control plane makes it ask
+// (enroll.AttachTime), so this covers an attach that used all of its time.
 const DefaultWait = 60 * time.Second
 
 // MaxWait is the longest a command waits for a daemon, whatever it was asked
@@ -164,6 +165,15 @@ var ErrNotTaken = errors.New("the running 6net daemon did not take the enrolment
 // ErrUnsettled reports that the enrolment went to the daemon and nothing came
 // back that says what happened to it.
 var ErrUnsettled = errors.New("the running 6net daemon took the enrolment and has not said what happened, so the enrolment may have been spent; check `6net status`, and run the same command again with the same enrolment to find out")
+
+// ErrNoPlace reports a device whose daemon is running and waiting for a place
+// in an organization: it has none in any, so it has no address on 6net to
+// present an enrolment from. Nothing was presented, and the enrolment is not
+// spent. Running the same command again answers the same until the device has
+// a place, which is why this is not one to try again on.
+var ErrNoPlace = errors.New("this machine has no place in any organization now, so it has no address on 6net to present the enrolment from, " +
+	"and it cannot be added to another organization or account until it has one. Nothing was added, and the enrolment was not used. " +
+	"`6net status` says what is known of why. Run this again once the machine has a place")
 
 var errNotOnNet = errors.New("this machine is not on 6net yet, so there is nothing to add an organisation to; join with the enrolment instead")
 
@@ -547,6 +557,11 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 			// As the path with no daemon answers it: not a refusal of the
 			// enrolment, which nothing looked at.
 			return Result{}, refused
+		case refused.Busy():
+			// Nothing is wrong with the command or the enrolment: 6net was
+			// busy every time the daemon asked, and the same command works
+			// when it is not.
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, refused)
 		case outcome.Status == 403:
 			return Result{}, exitcodes.Wrap(exitcodes.EnrollRefused, refused)
 		default:
@@ -569,6 +584,8 @@ func settled(outcome state.AttachOutcome) (Result, error) {
 			return Result{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the running 6net daemon came to the enrolment after this command had stopped waiting for it, and did not present it; it was not spent, try again"))
 		case reasonDaemonStarted:
 			return Result{}, exitcodes.Wrap(exitcodes.Temporary, errors.New("the 6net daemon was starting and did not take up the enrolment that was waiting for it; it was not spent, try again"))
+		case reasonNoPlace:
+			return Result{}, exitcodes.Wrap(exitcodes.Usage, ErrNoPlace)
 		default:
 			return Result{}, fmt.Errorf("the running 6net daemon would not present the enrolment (%s); it was not spent", known(outcome.Reason))
 		}
@@ -590,6 +607,7 @@ const (
 	reasonOtherCertificates = "other_certificates"
 	reasonLate              = "handoff_late"
 	reasonDaemonStarted     = "daemon_started"
+	reasonNoPlace           = "no_place"
 	reasonUnsupported       = "attach_unsupported"
 	reasonBadDescription    = "description_unreadable"
 	reasonOtherIdentity     = "identity_changed"
@@ -607,12 +625,12 @@ const (
 func known(reason string) string {
 	switch reason {
 	case reasonExpired, reasonOtherInstallation, reasonUnchecked, reasonOtherCertificates, reasonOtherIdentity, reasonNoDescription,
-		reasonLate, reasonDaemonStarted, reasonUnsupported, reasonBadDescription,
+		reasonLate, reasonDaemonStarted, reasonNoPlace, reasonUnsupported, reasonBadDescription,
 		reasonInvalid, reasonNoIdentity, reasonState,
 		reasonCapver, reasonUnreachable, reasonUnanswered,
 		"refused", "compromised", "already_claimed", "organization_closed",
 		"unknown_peer", "no_overlay_peer", "ambiguous_peer", "peer_unverified",
-		"no_credential", "bad_credential", "node_revoked":
+		"no_credential", "bad_credential", "node_revoked", "retry":
 		return reason
 	default:
 		return "no reason given"
