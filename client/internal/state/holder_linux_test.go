@@ -20,6 +20,9 @@ func TestTheHolderOfAHeldDirectoryIsNamedFromTheLockTable(t *testing.T) {
 	must(t, unix.Fstat(int(d.Fd()), &st))
 	at := fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), st.Ino)
 	elsewhere := fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), st.Ino+1)
+	// The same file number on two other devices.
+	otherMajor := fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev))+1, unix.Minor(uint64(st.Dev)), st.Ino)
+	otherMinor := fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev))+1, st.Ino)
 
 	proc := t.TempDir()
 	must(t, os.Mkdir(filepath.Join(proc, "4321"), 0o755))
@@ -44,6 +47,10 @@ func TestTheHolderOfAHeldDirectoryIsNamedFromTheLockTable(t *testing.T) {
 			table: []string{"1: FLOCK  ADVISORY  WRITE 4322 " + at + " 0 EOF"}},
 		{name: "a holder the table leaves out: another process namespace, another machine",
 			table: []string{"1: FLOCK  ADVISORY  WRITE 4321 " + elsewhere + " 0 EOF"}},
+		{name: "a file by the same number on another device",
+			table: []string{"1: FLOCK  ADVISORY  WRITE 4321 " + otherMajor + " 0 EOF", "2: FLOCK  ADVISORY  WRITE 4321 " + otherMinor + " 0 EOF"}},
+		{name: "lines with no process before the holder's", pid: 4321, command: "old6net", says: "names process 4321 (old6net)",
+			table: []string{"1: FLOCK  ADVISORY  WRITE 0 " + at + " 0 EOF", "2: FLOCK  ADVISORY  WRITE x " + at + " 0 EOF", "3: FLOCK  ADVISORY  WRITE 4321 " + at + " 0 EOF"}},
 		{name: "a lock of another kind on the directory", table: []string{"1: POSIX  ADVISORY  WRITE 4321 " + at + " 0 EOF"}},
 		{name: "a program that waits for the lock holds nothing", table: []string{"1: -> FLOCK  ADVISORY  WRITE 4321 " + at + " 0 EOF"}},
 		{name: "a line with no process", table: []string{"1: FLOCK  ADVISORY  WRITE 0 " + at + " 0 EOF", "2: FLOCK  ADVISORY  WRITE -1 " + at + " 0 EOF"}},
