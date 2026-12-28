@@ -239,17 +239,36 @@ defmodule Sixnet.Overlay.Refusals do
   # allow, and `edges/1` lists only edges between machines in the network, so
   # the edge is dropped as one to a machine with no grant is.
   defp reason(%NodeGrant{} = source, %NodeGrant{} = destination, port) do
-    case Inspection.check(source.organization, source.node_id, destination.node_id, port) do
-      {:allowed, _detail} ->
-        {:ok, :stale_filter}
+    source.organization
+    |> Inspection.check(source.node_id, destination.node_id, port)
+    |> explained()
+  end
 
-      {:denied, %{reason: reason}}
-      when reason in [:no_grant, :port_not_declared, :grant_expired] ->
-        {:ok, reason}
+  # What the check's answer makes of an edge: the reason it is recorded with,
+  # or why it is dropped. A reason this does not know is one somebody has
+  # added to the check since, and an edge with it is dropped too, so that the
+  # rest of the node's batch is recorded. That is logged as a warning and not
+  # at debug with the other drops: it says this list is out of date.
+  #
+  # Public for its test, which no input to `record/2` can reach it by.
+  @doc false
+  @spec explained({:allowed, map()} | {:denied, map()}) :: {:ok, atom()} | {:drop, String.t()}
+  def explained({:allowed, _detail}), do: {:ok, :stale_filter}
 
-      {:denied, %{reason: :claim_expired}} ->
-        {:drop, "an end's claim has lapsed, and it is out of the network"}
-    end
+  def explained({:denied, %{reason: reason}})
+      when reason in [:no_grant, :port_not_declared, :grant_expired],
+      do: {:ok, reason}
+
+  def explained({:denied, %{reason: :claim_expired}}),
+    do: {:drop, "an end's claim has lapsed, and it is out of the network"}
+
+  def explained({:denied, %{reason: reason}}) do
+    Logger.warning(
+      "refusals: the check refused an edge for #{inspect(reason)}, a reason this does not " <>
+        "know; the edge is dropped"
+    )
+
+    {:drop, "the check's reason #{inspect(reason)} is not one this knows"}
   end
 
   @doc """
