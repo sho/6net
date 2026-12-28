@@ -154,6 +154,18 @@ const (
 	VarLeaveWithdrawnOpen = "OVERLAY_LEAVE_WITHDRAWN_OPEN"
 )
 
+// WithdrawnLeftOpen is what a program says, once and before its node comes
+// up, when the node is to leave open the connections whose access is
+// withdrawn (Env.LeaveWithdrawnOpen): a node that was started that way by a
+// variable it inherited would otherwise leave no trace of it. What it names
+// is what set it, which for a program that read its environment is
+// VarLeaveWithdrawnOpen.
+const WithdrawnLeftOpen = "%s is set: a connection that is open when access to it is withdrawn is left open"
+
+// EnvLeaveWithdrawnOpen is what WithdrawnLeftOpen names in a program that
+// was handed its Env and did not read it.
+const EnvLeaveWithdrawnOpen = "Env.LeaveWithdrawnOpen"
+
 // Read reads the join environment from the process.
 func Read() (Env, error) { return ReadEnv(os.LookupEnv) }
 

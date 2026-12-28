@@ -319,7 +319,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	}
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
 	if c.LeaveWithdrawnOpen {
-		logger.Printf("%s is set: a connection that is open when access to it is withdrawn is left open", enroll.VarLeaveWithdrawnOpen)
+		logger.Printf(enroll.WithdrawnLeftOpen, enroll.VarLeaveWithdrawnOpen)
 	}
 	debug := os.Getenv(p.NetDebugEnv) == "1"
 	c.Log = func(format string, args ...any) {

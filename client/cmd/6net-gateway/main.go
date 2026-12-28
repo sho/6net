@@ -201,7 +201,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 	node.SayClosed(say)
 	say("%s joined as %s with %d address(es)", version.String(), cfg.Join.Hostname, len(addresses))
 	if cfg.Join.LeaveWithdrawnOpen {
-		say("%s is set: a connection that is open when access to it is withdrawn is left open", gateway.VarLeaveWithdrawnOpen)
+		say(enroll.WithdrawnLeftOpen, gateway.VarLeaveWithdrawnOpen)
 	}
 
 	// This gateway reaches the control plane without the overlay, so its config
