@@ -13,8 +13,8 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: about six for scenarios a to f and k (`--no-accounts`) and about four
-for g to j (`--accounts`).
+Mac: between six and seven for scenarios a to f, m and n (`--no-accounts`)
+and about four for g to j (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -42,7 +42,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, m and n drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -72,14 +72,13 @@ certificate as the only one this one process trusts. It is Erlang's own
 setting. No trust store of the machine is touched, and nothing in `accounts/`
 is changed or configured in a way a deployment could not be.
 
-Two things are not as a person would do them:
+The accounts service is told where it is with `BASE_URL`, so the link in a
+mail and the link `6net login` prints are opened as they were written, and it
+listens on this machine only (`BIND_IP`).
 
-- **The link in the mail is not opened as it stands.** The accounts service
-  writes every link as `https://PHX_HOST` on port 443, whatever port it
-  listens on. The harness takes the token from the link and sends it to
-  `/login/email`, the form the link's page sends it to.
-- **No page's JavaScript runs.** The link's page reads the token from the
-  link with a script, and the harness does that part itself.
+One thing is not as a person would do it: **no page's JavaScript runs.** The
+page a sign-in link opens reads the token from the link with a script and puts
+it in its form. The harness does that one step itself, and sends the form.
 
 ## What it proves
 
@@ -98,7 +97,8 @@ to another, and on the control plane's own view only where that is the point.
 | h | A device of each tenant. The scripted tenant's device reaches its own peer. The control plane tells each tenant that the other's device does not exist, and refuses the scripted tenant a path from it. Neither device reaches the other, on a port each has shared with its own |
 | i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live. The removed device then leaves, with no login left to it, and its identity is gone |
 | j | Two devices of one person join with `6net login`, and one leaves. The origin it holds is the accounts service, which passes its withdrawal on to the control plane. Its identity is gone, the home page and `6net devices` stop listing it without the accounts service having been told by anything but the control plane's events, and the person's other device is still listed, still live and still holds its address |
-| k | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. With the unit on another directory the device leaves, the control plane lists it no longer, and the unit is as it was |
+| m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
+| n | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. With the unit on another directory the device leaves, the control plane lists it no longer, and the unit is as it was |
 
 Scenario c ends with a device of the scripted tenant leaving, at the control
 plane itself.
@@ -112,8 +112,8 @@ need, and are here.
 | Scenario | Waits for |
 |---|---|
 | Attach in both orders: a device that joined through one tenant is added to an organisation of the other, first a scripted device to the accounts tenant and then the reverse. It holds an address in each and reaches a peer in each. Then each tenant removes it in turn, and the other's address and traffic stay | #82 (#75 has merged) |
-| A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it | #79, #81, #84 |
-| The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | #80 |
+| A claim lapses while a second organisation's traffic continues: a device in two tenants' organisations loses one when its claim there lapses and keeps the other, and `6net login` renews it. Scenario m is the lapse and the renewal by one tenant | #82, for a device in two tenants (#79, #81 and #84 have merged) |
+| The certificate authority's root is replaced with one client held throughout: a device whose daemon was started before the first step keeps its config channel and its traffic through stage, activate and retire, without a restart | Nothing: #80 has merged. Not built yet |
 
 Without the relay two devices on one machine still connect, directly: scenario
 a reports its path as `direct`. The relay is there because a relayed path is
@@ -142,7 +142,7 @@ ten without.
   Both commands begin with the machine's installed 6net service, and the
   machine a stack runs on may be a 6net device. The probe calls what
   `6net leave` calls, and looks for the service under a directory of the
-  run's in place of `/` (scenario k), where it uninstalls nothing. `6net
+  run's in place of `/` (scenario n), where it uninstalls nothing. `6net
   logout` is not run at all.
 - **No device in two tenants.** A device shared by two tenants
   (`/overlay/enroll/attach`) is [planned](#planned).
@@ -186,7 +186,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f: no accounts service is built or started
+    stack/run --no-accounts         # a to f, m and n: no accounts service is built or started
     stack/run --accounts            # g to j: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -231,13 +231,11 @@ named in `STACK_ACCOUNTS_DATABASE_URL`. Both databases must be empty at the
 start: the accounts service stops talking to a control plane that is not the
 one it began with.
 
-While it runs, the control plane's main listener, the accounts service and the
-relay accept connections on every interface, because that is how each release
-binds. The control plane and the relay are
-behind secrets made for the run. The accounts service is a sign-in page: it
-will mail a link to anyone who asks, and the mail goes nowhere but the run's
-directory. The mail server listens on this machine only. The ports are eleven
-in a row between 20000 and 29000, chosen where nothing is listening.
+While it runs, the control plane's main listener and the relay accept
+connections on every interface, because that is how each release binds. Both
+are behind secrets made for the run. The accounts service and the mail server
+listen on this machine only. The ports are eleven in a row between 20000 and
+29000, chosen where nothing is listening.
 
 ## What it found
 
