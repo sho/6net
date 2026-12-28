@@ -1,0 +1,326 @@
+package serve
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/state"
+)
+
+// A gateway the test can take away, with the connections made to it counted
+// and what the poll was told written down.
+type droppable struct {
+	g     *liveGateway
+	dials atomic.Int32
+	away  atomic.Bool
+
+	mu   sync.Mutex
+	told []time.Time
+}
+
+func (d *droppable) dropped() []time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]time.Time(nil), d.told...)
+}
+
+func gatewayTo(t *testing.T, h http.HandlerFunc) *droppable {
+	t.Helper()
+
+	target, server := testGateway(t, "fd06:6e7:0:1::1", 443, h)
+	d := &droppable{}
+	d.g = &liveGateway{
+		dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if d.away.Load() {
+				return nil, errors.New("connection refused")
+			}
+			d.dials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		},
+		dropped: func(before time.Time) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			d.told = append(d.told, before)
+		},
+	}
+
+	ep, err := d.g.prepare(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.g.publish(ep)
+	t.Cleanup(func() { d.g.current.Load().client.CloseIdleConnections() })
+	return d
+}
+
+// post is one request a reporter makes: a POST, which the transport will not
+// repeat by itself on a connection that turned out to be dead.
+func post(ctx context.Context, g *liveGateway, path string) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://ignored"+path, strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	response, err := g.Do(request)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	return response.Body.Close()
+}
+
+// cut ends a request the way a gateway that has restarted ends one on a
+// connection it has never heard of: the connection goes, with no answer.
+func cut(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	_ = conn.Close()
+}
+
+// hold keeps a request unanswered until whoever sent it goes away. The server
+// only notices that once the request's body has been read.
+func hold(r *http.Request) {
+	_, _ = io.Copy(io.Discard, r.Body)
+	<-r.Context().Done()
+}
+
+func TestAReportCutOnAKeptConnectionSaysTheGatewayDroppedItsConnections(t *testing.T) {
+	var cutting atomic.Bool
+	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
+		if cutting.Load() {
+			cut(t, w)
+		}
+	})
+
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("an answered report said the gateway dropped its connections: %v", told)
+	}
+
+	cutting.Store(true)
+	before := time.Now()
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err == nil {
+		t.Fatal("a report on a cut connection was answered")
+	}
+	after := time.Now()
+
+	told := d.dropped()
+	if len(told) != 1 || told[0].Before(before) || told[0].After(after) {
+		t.Fatalf("told %v, want once, with the moment the report failed (%s to %s)", told, before, after)
+	}
+	if got := d.dials.Load(); got != 1 {
+		t.Fatalf("%d connections made, want the one kept from the first report", got)
+	}
+}
+
+// A report that runs out of its own time on a kept connection may be a gateway
+// that is gone or a mothership that is slow, and ends no poll. It does close
+// the connections kept beside it.
+func TestAReportOutOfTimeEndsNoPollAndClosesTheKeptConnections(t *testing.T) {
+	var holding atomic.Bool
+	both := make(chan struct{})
+	var arrived atomic.Int32
+
+	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case holding.Load():
+			hold(r)
+		case arrived.Add(1) == 2:
+			close(both)
+		default:
+			// The first of two waits for the second, so the two are on two
+			// connections and both are kept afterwards.
+			<-both
+		}
+	})
+
+	var pair sync.WaitGroup
+	for range 2 {
+		pair.Go(func() {
+			if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	pair.Wait()
+	if got := d.dials.Load(); got != 2 {
+		t.Fatalf("%d connections made, want two kept", got)
+	}
+
+	holding.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := post(ctx, d.g, "/overlay/self/traffic"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("report = %v, want it out of time", err)
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("a report out of time said the gateway dropped its connections: %v", told)
+	}
+
+	// The other kept connection is not handed to the next request.
+	holding.Store(false)
+	arrived.Store(2)
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.dials.Load(); got != 3 {
+		t.Fatalf("%d connections made, want a third: the one kept beside the failure was to be closed", got)
+	}
+}
+
+func TestAGatewayThatWasAwayAndIsBackDroppedTheConnectionsFromBefore(t *testing.T) {
+	d := gatewayTo(t, func(http.ResponseWriter, *http.Request) {})
+
+	d.away.Store(true)
+	before := time.Now()
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err == nil {
+		t.Fatal("a report was answered by a gateway that is away")
+	}
+	after := time.Now()
+
+	// A second failure does not move the moment: the first is when the
+	// gateway was first seen to be away.
+	time.Sleep(5 * time.Millisecond)
+	if err := post(t.Context(), d.g, "/overlay/self/traffic"); err == nil {
+		t.Fatal("a report was answered by a gateway that is away")
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("a gateway that is away said it dropped its connections before it was back: %v", told)
+	}
+
+	d.away.Store(false)
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	told := d.dropped()
+	if len(told) != 1 || told[0].Before(before) || told[0].After(after) {
+		t.Fatalf("told %v, want once, with the moment the gateway was first away (%s to %s)", told, before, after)
+	}
+
+	// Said once: the next answer, on the connection kept since, says nothing.
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+	if told := d.dropped(); len(told) != 1 {
+		t.Fatalf("told %d times, want once", len(told))
+	}
+}
+
+func TestARequestItsCallerGaveUpSaysNothing(t *testing.T) {
+	arrived := make(chan struct{}, 1)
+	var holding atomic.Bool
+	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
+		if holding.Load() {
+			arrived <- struct{}{}
+			hold(r)
+		}
+	})
+
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+
+	holding.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		<-arrived
+		cancel()
+	}()
+	if err := post(ctx, d.g, "/overlay/self/presence"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("report = %v, want it cancelled", err)
+	}
+	if told := d.dropped(); len(told) != 0 {
+		t.Fatalf("a cancelled request said the gateway dropped its connections: %v", told)
+	}
+}
+
+// The whole of it, as the daemon wires it: a poll waiting on one connection, a
+// report cut on another, and the poll asked again on a third without waiting
+// and without a probe of any other gateway.
+func TestAPollWaitingOnADroppedGatewayIsAskedAgainWhenAReportIsCut(t *testing.T) {
+	polls := make(chan string, 4)
+	var cutting atomic.Bool
+	release := make(chan struct{})
+
+	d := gatewayTo(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == config.Path:
+			polls <- r.RemoteAddr
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		case cutting.Load():
+			cut(t, w)
+		}
+	})
+	t.Cleanup(func() { close(release) })
+
+	configs := config.New(d.g.current.Load().base.String(), state.Node{}, nil, d.g)
+	// Neither of the loop's own waits is short enough to pass for "at once".
+	configs.MinPoll = time.Hour
+	var probes atomic.Int32
+	configs.Failover = func(context.Context, error) (*config.Document, error) {
+		probes.Add(1)
+		return nil, errors.New("no other gateway")
+	}
+	d.g.dropped = configs.Abandon
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = configs.Run(ctx, func(*config.Document) error { return nil })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	wait := func(why string) string {
+		t.Helper()
+		select {
+		case from := <-polls:
+			return from
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no poll: %s", why)
+			return ""
+		}
+	}
+
+	first := wait("the loop's first poll")
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err != nil {
+		t.Fatal(err)
+	}
+
+	cutting.Store(true)
+	if err := post(t.Context(), d.g, "/overlay/self/presence"); err == nil {
+		t.Fatal("a report on a cut connection was answered")
+	}
+
+	second := wait("the poll is asked again when a report is cut")
+	if second == first {
+		t.Fatalf("the poll was asked again on the connection it was waiting on (%s)", first)
+	}
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("%d probes of another gateway, want none", got)
+	}
+	if got := d.dials.Load(); got != 3 {
+		t.Fatalf("%d connections made, want three: the poll's, the report's and the poll's new one", got)
+	}
+}

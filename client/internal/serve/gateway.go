@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
@@ -92,7 +95,26 @@ func (e *endpoint) Install(string, int64) error                { return nil }
 type liveGateway struct {
 	current atomic.Pointer[endpoint]
 	dial    dialFunc
+
+	// dropped is told that connections to the gateway made before a moment
+	// are gone: the config loop's Abandon, which ends a poll waiting on one
+	// of them. See learn. Nil is nobody to tell.
+	dropped func(before time.Time)
+
+	mu sync.Mutex
+	// unmade is when a request first failed without a connection kept from
+	// before, and no request has been answered since. Zero is no such
+	// failure outstanding.
+	unmade time.Time
 }
+
+// What a request went out on: nothing, a connection made for it, or one kept
+// from an earlier request.
+const (
+	noConn int32 = iota
+	newConn
+	keptConn
+)
 
 var (
 	_ overlayhttp.Hop = (*liveGateway)(nil)
@@ -132,11 +154,90 @@ func (g *liveGateway) publish(next *endpoint) {
 }
 
 // Rewrite before http.Client.Do so even its url.Error names the actual target.
+//
+// Every request to 6net goes through here, the poll and the reports alike, on
+// one pool of connections. So this is where one request's failure is what the
+// others learn from: see learn.
 func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 	ep := g.current.Load()
-	req := r.Clone(r.Context())
+
+	// The last connection the request was given. The transport tries a
+	// request it can safely repeat a second time itself when a kept
+	// connection turns out to be dead, and that second try is the one that
+	// counts.
+	var conn atomic.Int32
+	ctx := httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				conn.Store(keptConn)
+			} else {
+				conn.Store(newConn)
+			}
+		},
+	})
+
+	req := r.Clone(ctx)
 	req.URL.Scheme, req.URL.Host, req.Host = ep.base.Scheme, ep.base.Host, ep.base.Host
-	return ep.client.Do(req)
+	response, err := ep.client.Do(req)
+	g.learn(ep, conn.Load(), err, time.Now())
+	return response, err
+}
+
+// learn takes what one request's outcome says about the gateway's other
+// connections.
+//
+// A poll for the config document waits, already written, on a connection
+// through the overlay, and a gateway that restarts forgets that connection
+// without the node ever being told (config.pollWindow). The node's reports
+// are what find out, because they send. Two outcomes say the gateway dropped
+// what it held:
+//
+//   - A request failed on a connection kept from before, other than by
+//     running out of its own time. A reset is the usual one: the new gateway
+//     refusing a connection it has never heard of.
+//   - A request was answered on a new connection after one failed without a
+//     kept connection to blame, which is a gateway that was away and is back.
+//     The connections from before it went are gone; one made since is not.
+//
+// Either way the poll is told (dropped), with the moment the failure was
+// seen. A request that ran out of time on a kept connection says less: the
+// gateway may be gone, or the mothership behind it slow, and a slow
+// mothership is not helped by another poll. So it ends no poll.
+//
+// **Any failure closes the idle connections**, though, timeouts included. A
+// connection that sat beside one that failed is not one to hand the next
+// request: a poll that was refused, waited, and came back to such a
+// connection has waited out its whole bound on it. A new connection costs a
+// handshake with the gateway and nothing at the mothership.
+//
+// A request its caller cancelled says nothing, and neither does one made
+// through a gateway this node has since moved off.
+func (g *liveGateway) learn(ep *endpoint, conn int32, err error, now time.Time) {
+	if errors.Is(err, context.Canceled) || g.current.Load().client != ep.client {
+		return
+	}
+
+	var before time.Time
+
+	g.mu.Lock()
+	switch {
+	case err == nil && conn == newConn:
+		before, g.unmade = g.unmade, time.Time{}
+	case err == nil:
+		g.unmade = time.Time{}
+	case conn == keptConn && !errors.Is(err, context.DeadlineExceeded):
+		before = now
+	case conn != keptConn && g.unmade.IsZero():
+		g.unmade = now
+	}
+	g.mu.Unlock()
+
+	if err != nil {
+		ep.client.CloseIdleConnections()
+	}
+	if !before.IsZero() && g.dropped != nil {
+		g.dropped(before)
+	}
 }
 
 // Trust names the roots of the endpoint in use: what the next request is
