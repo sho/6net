@@ -338,3 +338,28 @@ func TestClientRunRefusesForwardSharesWithAForwardOrARelay(t *testing.T) {
 		}
 	}
 }
+
+// Client.LeaveWithdrawnOpen reaches the node, set and unset.
+func TestClientRunBringsTheNodeUpWithLeaveWithdrawnOpenAsItWasGiven(t *testing.T) {
+	stop := errors.New("far enough")
+	for _, leave := range []bool{false, true} {
+		dir := t.TempDir()
+		if err := (&state.Store{Dir: dir}).SaveEnrollment(fixture(t)); err != nil {
+			t.Fatal(err)
+		}
+		var got []bool
+		deps := serve.Deps{
+			Join: func(_ context.Context, env enroll.Env) (serve.Session, error) {
+				got = append(got, env.LeaveWithdrawnOpen)
+				return serve.Session{}, stop
+			},
+		}
+		err := (Client{Dir: dir, Hostname: "srv-1", LeaveWithdrawnOpen: leave}).run(t.Context(), deps)
+		if !errors.Is(err, stop) {
+			t.Fatalf("the run did not reach the join: %v", err)
+		}
+		if len(got) != 1 || got[0] != leave {
+			t.Errorf("with the option %t the node was brought up with %v", leave, got)
+		}
+	}
+}

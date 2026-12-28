@@ -1596,13 +1596,27 @@ a device removed.
   meanwhile. A rule that is taken away and put back inside three seconds
   closes nothing.
 - **What the dialling end does not close.** A connection a node dialled is
-  held to its rules from the first time they admit it: until then the far
-  end's rules let it in, and the node's own map with the rule may not have
-  come (a gateway is asked for a lease the moment a service is approved). So
-  a connection dialled after the dialling node learned of a withdrawal, and
-  accepted by a far end that had not yet learned, is not closed by the
-  dialling end; the far end closes it by its own rules when it learns, and an
-  older client at the far end leaves it open, as before.
+  held to its rules from the first time they admit it, asked as the dial
+  begins and as it returns: until then the far end's rules let it in, and
+  the node's own map with the rule may not have come (a gateway is asked for
+  a lease the moment a service is approved). Two connections are therefore
+  not closed by the end that dialled them. One is dialled after the dialling
+  node learned of a withdrawal and accepted by a far end that had not yet
+  learned. The other is opened under a grant that was given and withdrawn
+  again before the dialling node's map carried it. The far end closes each
+  by its own rules when it learns, and an older client at the far end leaves
+  it open, as before. That holds for a gateway's onward connection and for
+  the SOCKS5 proxy, which dial for somebody else: what their node's rules
+  admitted and then stopped admitting is closed as everywhere. A node says
+  one line for a connection it dialled that its rules have not admitted
+  after ten seconds, and leaves it open.
+- **A node's own addresses.** A connection from one of a node's own
+  addresses to another, or to the same one, is left alone. No rule admits
+  it, and none is asked for it: the node carries it itself.
+- **Rules that cannot be read.** A node counts nothing and closes nothing
+  while it cannot read the rules its engine has in force. After five
+  readings that fail running it says so, and says when they can be read
+  again.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.
@@ -1613,13 +1627,20 @@ a device removed.
   the overlay interface is that program's, and this does not close it.
 
 To go back to leaving such connections open, without another build: set
-`OVERLAY_LEAVE_WITHDRAWN_OPEN=1` for `6net-gateway` and for anything that
-reads the `OVERLAY_*` variables (`sixnet/join`, `sixnet/egress`), or set
+`OVERLAY_LEAVE_WITHDRAWN_OPEN=1` for `6net serve` (and `6net join`, which
+starts the same daemon), for `6net-gateway`, and for anything that reads the
+`OVERLAY_*` variables (`sixnet/join`, `sixnet/egress`), or set
 `LeaveWithdrawnOpen` on `sixnet.Client`, on `embedded.Options`, or on the
-`Env` given to `join.Run`, `egress.RunRelay` or `egress.RunProxy`. `6net
-serve` has no such flag. A node's own channel to its gateway, where it asks
-for its configuration and reports, is never closed by any of this, at the
-node or at the gateway.
+`Env` given to `join.Run`, `egress.RunRelay` or `egress.RunProxy`. Each says
+one line as it starts when the switch is set, and refuses to start on a
+value that is neither `1` nor `0`.
+
+A node's own channel to its gateway, where it asks for its configuration and
+reports, is never closed by any of this, at the node or at the gateway. That
+channel is the gateway's address and port and nothing else. The HTTP client
+a Lifecycle extension is handed (`Binding.HTTP`) is made for that gateway: a
+request made with it to any other overlay address goes by a connection that
+is held to the node's rules like any other, where before it was not.
 
 ### When a device's sign-in expires
 

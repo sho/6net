@@ -133,16 +133,22 @@ func MarkRevoked(store *state.Store, logf func(string, ...any)) {
 	}
 }
 
-// Dialer is the dial every call to 6net is made through: the destination
-// decides the organization, and the source is pinned to this node's own
-// address in it.
+// Dialer is the dial every call to 6net is made through, for a client made
+// for the gateway at that address: the destination decides the organization,
+// and the source is pinned to this node's own address in it.
 //
 // Primary-source dialling is what this prevents. A node holding grants in two
 // organizations has one primary address, and a connection to the second
 // organization's gateway leaving from the first organization's address is
 // dropped by that gateway's packet filter with no error and an eight-second
 // timeout.
-func Dialer(node *tsnode.Node) func(context.Context, string, string) (net.Conn, error) {
+//
+// The connection to gateway is the node's own channel to the platform, and is
+// not held to the node's rules (tsnode.Node.DialGateway). A connection to any
+// other address is: the client this dial is under is handed to embedding
+// programs (serve.Binding.HTTP), and a request one of them makes with it to a
+// peer is a connection like any other the node opens.
+func Dialer(node *tsnode.Node, gateway netip.AddrPort) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		if network != "tcp" && network != "tcp4" && network != "tcp6" {
 			return nil, fmt.Errorf("enroll: the overlay carries tcp, not %q", network)
@@ -153,12 +159,12 @@ func Dialer(node *tsnode.Node) func(context.Context, string, string) (net.Conn, 
 			return nil, fmt.Errorf("enroll: %q is not an overlay address and port: %w", address, err)
 		}
 
-		// DialGateway and not DialInOrg: this is the node's own channel to
-		// its gateway, which is never closed for want of a rule. Nothing but
-		// a gateway is dialled here: this dialer is given only to the HTTP
-		// clients made for a gateway's address (Mothership's hop, and the
-		// daemon's client for the gateway its configuration names), and
-		// those follow no redirect.
-		return node.DialGateway(ctx, dst)
+		// DialGateway and not DialInOrg for the gateway this dial was made
+		// for, and for nothing else: that one connection is never closed for
+		// want of a rule.
+		if dst == gateway {
+			return node.DialGateway(ctx, dst)
+		}
+		return node.DialInOrg(ctx, dst)
 	}
 }

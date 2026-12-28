@@ -87,7 +87,7 @@ func TestTheEnginesMatchingDecidesWhatIsAdmitted(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := admitter(rules(t, c.rules...))(c.flow); got != c.want {
+			if got := admitter(rules(t, c.rules...), nil)(c.flow); got != c.want {
 				t.Fatalf("%s under %+v: admitted %t, want %t", c.flow, c.rules, got, c.want)
 			}
 		})
@@ -112,7 +112,7 @@ func TestTheAdmitterAgreesWithTheEnginesInboundFilter(t *testing.T) {
 	for i, shape := range shapes {
 		parsed := rules(t, shape...)
 		engine := engineFilter(t, parsed, local)
-		ask := admitter(parsed)
+		ask := admitter(parsed, nil)
 		for _, src := range []string{device, deviceOther, "fd06:6e7:0:1:1::9"} {
 			for _, port := range []uint16{443, 9000, 9301, 9400, 9401} {
 				want := engine.CheckTCP(netip.MustParseAddr(src), local, port) == filter.Accept
@@ -176,6 +176,9 @@ func (c *clock) pass(d time.Duration) {
 	c.at = c.at.Add(d)
 	c.mu.Unlock()
 }
+
+// learn is a reading of the map with these rules and nothing else in it.
+func (s *standing) learn(rules []filter.Match) { s.take(reading{rules: rules}) }
 
 func record() (*standing, *clock) {
 	c := &clock{at: time.Unix(1_800_000_000, 0)}
@@ -298,8 +301,8 @@ func TestAMapWithTheSameRulesChangesNothing(t *testing.T) {
 // What tells two sets of rules apart is everything the question depends on.
 func TestRulesAreToldApartByEverythingTheQuestionDependsOn(t *testing.T) {
 	base := rule(peer+"/128", 9301, 9301, device+"/128")
-	same := told(rules(t, base))
-	if told(rules(t, base)) != same {
+	same := told(rules(t, base), nil)
+	if told(rules(t, base), nil) != same {
 		t.Fatal("one set of rules, parsed twice, is told apart from itself")
 	}
 	udp := base
@@ -317,9 +320,20 @@ func TestRulesAreToldApartByEverythingTheQuestionDependsOn(t *testing.T) {
 		"a second destination":          {{SrcIPs: base.SrcIPs, IPProto: base.IPProto, DstPorts: append(append([]tailcfg.NetPortRange{}, base.DstPorts...), tailcfg.NetPortRange{IP: peerOther + "/128", Ports: tailcfg.PortRange{First: 9301, Last: 9301}})}},
 		"a source that is a capability": {rule(peer+"/128", 9301, 9301, device+"/128", "cap:example.com/cap/x")},
 	} {
-		if told(rules(t, other...)) == same {
+		if told(rules(t, other...), nil) == same {
 			t.Errorf("%s: not told apart", name)
 		}
+	}
+	// And the node's own addresses, which the question depends on too.
+	own := told(rules(t, base), []netip.Addr{netip.MustParseAddr(device)})
+	if own == same {
+		t.Error("the same rules on a node with an address and on one with none: not told apart")
+	}
+	if told(rules(t, base), []netip.Addr{netip.MustParseAddr(deviceOther)}) == own {
+		t.Error("the same rules on a node with another address: not told apart")
+	}
+	if told(rules(t, base), []netip.Addr{netip.MustParseAddr(device), netip.MustParseAddr(deviceOther)}) == own {
+		t.Error("the same rules on a node with a second address: not told apart")
 	}
 }
 
@@ -448,17 +462,20 @@ func TestAHeadThatDoesNotKnowClosesNothing(t *testing.T) {
 
 			ctx, stop := context.WithCancel(context.Background())
 			defer stop()
-			given := make(chan struct{})
-			go s.follow(ctx, func(ctx context.Context, each func(*netmap.NetworkMap)) error {
-				for _, nm := range c.maps {
-					each(nm)
-					time.Sleep(20 * time.Millisecond) // each is learnt before the next, most times
-				}
-				close(given)
-				<-ctx.Done()
-				return ctx.Err()
-			})
-			<-given
+			var mu sync.Mutex
+			has := c.maps[0]
+			current := func(context.Context) (*netmap.NetworkMap, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return has, nil
+			}
+			go s.follow(ctx, polled(time.Millisecond, current, nil, nil))
+			for _, nm := range c.maps {
+				mu.Lock()
+				has = nm
+				mu.Unlock()
+				time.Sleep(20 * time.Millisecond) // each is read and taken before the next
+			}
 			// The last map is learnt a moment after it is given. Whenever
 			// that is, a grace later the connection is still open.
 			for range 40 {
@@ -721,7 +738,7 @@ func TestADialledConnectionItsNodesRulesNeverAdmittedIsClosedByNothing(t *testin
 				s.learn(rules(t, rule(peer+"/128", 443, 443, device+"/128")))
 			}
 			conn := &stub{}
-			s.holdDialled(conn, fl(device, peer, 9301))
+			s.holdDialled(conn, fl(device, peer, 9301), false)
 
 			// Ten maps, each with other rules than the last, none of them
 			// for this connection, and a second's sweep between them.
@@ -761,10 +778,10 @@ func TestADialledConnectionAdmittedLateIsThenHeldToTheRule(t *testing.T) {
 			conn := &stub{}
 			if late == 0 {
 				s.learn(with) // the rule is there as it is dialled
-				s.holdDialled(conn, fl(device, peer, 9301))
+				s.holdDialled(conn, fl(device, peer, 9301), false)
 			} else {
 				s.learn(without)
-				s.holdDialled(conn, fl(device, peer, 9301))
+				s.holdDialled(conn, fl(device, peer, 9301), false)
 				for range int(late / time.Second) {
 					clock.pass(time.Second)
 					s.sweep()
@@ -805,7 +822,7 @@ func TestTheListeningEndOfAConnectionClosesItByItsOwnRulesWhateverTheDiallingEnd
 	dialler.learn(rules(t)) // the dialling node has not been given the rule
 	listener.learn(with)
 	near, far := &stub{}, &stub{}
-	dialler.holdDialled(near, flow)
+	dialler.holdDialled(near, flow, false)
 	listener.hold(far, flow)
 
 	listener.learn(rules(t)) // access is withdrawn, and the far end learns
@@ -855,6 +872,455 @@ func TestAnAcceptedConnectionNoRuleAdmitsAsItIsAcceptedIsClosedAfterTheGrace(t *
 	s.sweep()
 	if _, err := conn.Write([]byte("x")); !errors.Is(err, ErrWithdrawn) {
 		t.Fatalf("an accepted connection no rule admitted was kept: %v", err)
+	}
+}
+
+// A dial takes time, and a map can come while it does. The rules are asked as
+// the dial begins and as it returns, and either answer is an admission: a
+// connection whose dial began under a rule and returned after the map that
+// took the rule away is counted from then and closed a grace later, like one
+// that was open all along.
+func TestADialThatBeganUnderARuleIsHeldToItThoughItReturnedAfterTheRuleWent(t *testing.T) {
+	s, clock := record()
+	with := rules(t, rule(peer+"/128", 9301, 9301, device+"/128"))
+	flow := fl(device, peer, 9301)
+
+	s.learn(with)
+	before := s.asks(flow) // the dial begins
+	if !before {
+		t.Fatal("asked under a rule that admits it, and told no")
+	}
+	s.learn(rules(t)) // the rule goes while the dial is on its way
+	conn := &stub{}
+	s.holdDialled(conn, flow, before) // and the dial returns
+	clock.pass(Grace - time.Millisecond)
+	s.sweep()
+	if conn.isClosed() {
+		t.Fatal("closed inside the grace")
+	}
+	clock.pass(time.Millisecond)
+	s.sweep()
+	if !conn.isClosed() {
+		t.Fatal("a connection whose dial began under a rule was left open after the rule went")
+	}
+
+	// Asked before any map: no rule has admitted anything.
+	fresh, _ := record()
+	if fresh.asks(flow) {
+		t.Fatal("a record that has no rules yet says they admit a connection")
+	}
+}
+
+// The same through a node: DialBound asks before it dials.
+func TestDialBoundAsksAsTheDialBeginsAndAsItReturns(t *testing.T) {
+	n, _ := heldNode(t, Options{})
+	clock := &clock{at: time.Unix(1_800_000_000, 0)}
+	n.standing.now = clock.now
+	n.standing.learn(rules(t, rule(peer+"/128", 9301, 9301, device+"/128")))
+
+	dial := n.dial
+	n.dial = func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error) {
+		n.standing.learn(rules(t)) // the map that takes the rule away comes while the dial is out
+		return dial(ctx, src, dst)
+	}
+	conn, err := n.DialBound(context.Background(), netip.MustParseAddr(device), netip.MustParseAddrPort("["+peer+"]:9301"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	clock.pass(Grace)
+	n.standing.sweep()
+	if _, err := conn.Write([]byte("x")); !errors.Is(err, ErrWithdrawn) {
+		t.Fatalf("a connection dialled under a rule that went while it was being dialled was left open: %v", err)
+	}
+}
+
+// A dialled connection that the node's rules have not admitted is not closed
+// for that, and it is not silent either: after Unadmitted it is said, once,
+// with the flow and how long it has been.
+func TestADialledConnectionNotAdmittedIsSaidOnceAfterAWhile(t *testing.T) {
+	s, clock := record()
+	var said []string
+	s.say = func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+	s.learn(rules(t, rule(peer+"/128", 443, 443, device+"/128")))
+
+	late, soon, taken, shut := &stub{}, &stub{}, &stub{}, &stub{}
+	s.holdDialled(late, fl(device, peer, 9301), false)
+	s.holdDialled(soon, fl(device, peer, 9302), false)
+	s.hold(taken, fl(device, peer, 443))
+	gone := s.holdDialled(shut, fl(device, peer, 9303), false)
+
+	clock.pass(Unadmitted - time.Second)
+	s.sweep()
+	if len(said) != 0 {
+		t.Fatalf("said before %s: %q", Unadmitted, said)
+	}
+	// One of them is admitted before the time, and one is closed by its holder.
+	s.learn(rules(t, rule(peer+"/128", 443, 443, device+"/128"), rule(peer+"/128", 9302, 9302, device+"/128")))
+	gone.Close()
+	clock.pass(time.Second)
+	s.sweep()
+	if len(said) != 1 || !contains(said[0], "port 9301") || !contains(said[0], "10s") || !contains(said[0], "not admitted") {
+		t.Fatalf("after %s, said %q; want one line, of the connection to port 9301 and how long", Unadmitted, said)
+	}
+	for range 5 {
+		clock.pass(time.Minute)
+		s.sweep()
+	}
+	if len(said) != 1 {
+		t.Fatalf("said again: %q", said)
+	}
+	if late.isClosed() || soon.isClosed() {
+		t.Fatal("a dialled connection was closed for want of an admission")
+	}
+}
+
+// A connection from one of the node's own addresses to another never leaves
+// the node, and the engine asks its rules nothing about it. No rule is written
+// for it, and it is admitted for as long as both addresses are the node's.
+func TestAConnectionBetweenTwoOfTheNodesOwnAddressesIsAdmittedWithNoRule(t *testing.T) {
+	own := []netip.Addr{netip.MustParseAddr(device), netip.MustParseAddr(deviceOther)}
+	none := rules(t, rule("fd06:6e7:0:1:1::1/128", 443, 443, device+"/128"))
+
+	s, clock := record()
+	s.take(reading{rules: none, own: own})
+	accepted, dialled, same, outside := &stub{}, &stub{}, &stub{}, &stub{}
+	s.hold(accepted, fl(deviceOther, device, 9301))
+	s.holdDialled(dialled, fl(deviceOther, device, 9301), s.asks(fl(deviceOther, device, 9301)))
+	s.hold(same, fl(device, device, 9301))
+	s.hold(outside, fl(peer, device, 9301)) // from somebody else, and no rule
+	clock.pass(time.Hour)
+	s.sweep()
+	for name, conn := range map[string]*stub{"accepted": accepted, "dialled": dialled, "from an address to itself": same} {
+		if conn.isClosed() {
+			t.Errorf("the connection between the node's own addresses (%s) was closed for want of a rule", name)
+		}
+	}
+	if !outside.isClosed() {
+		t.Fatal("a connection from another node's address, which no rule admits, was kept")
+	}
+
+	// One of the two addresses stops being the node's: the organisation it
+	// was in is left. What ran between them is closed, a grace later.
+	s.take(reading{rules: none, own: own[:1]})
+	clock.pass(Grace - time.Millisecond)
+	s.sweep()
+	if accepted.isClosed() {
+		t.Fatal("closed inside the grace")
+	}
+	clock.pass(time.Millisecond)
+	s.sweep()
+	if !accepted.isClosed() || !dialled.isClosed() {
+		t.Fatal("a connection from an address that is no longer the node's was kept")
+	}
+	if same.isClosed() {
+		t.Fatal("the connection on the address the node still has was closed")
+	}
+}
+
+// stamped is a record whose engine says which filter it has in place, as a
+// userspace node's does.
+func stamped() (*standing, *clock, *any) {
+	s, clock := record()
+	var mark any = 1
+	s.stamp = func() any { return mark }
+	return s, clock, &mark
+}
+
+// The engine has rules the record has not read: its own reading of the map
+// failed. The engine lets a connection in by the new rules, and the record,
+// which has the old ones, must neither count nor close: a map that cannot be
+// read changes nothing.
+func TestNothingIsCountedOrClosedWhileTheEnginesRulesAreNewerThanTheRecords(t *testing.T) {
+	old := rules(t, rule(peer+"/128", 9302, 9302, device+"/128"))
+	newer := rules(t, rule(peer+"/128", 9302, 9302, device+"/128"), rule(peer+"/128", 9301, 9301, device+"/128"))
+	flow := fl(device, peer, 9301)
+
+	for _, c := range []struct {
+		name   string
+		then   reading // what the record reads at last, under the engine's new filter
+		closed bool
+	}{
+		{"and the newer rules admit it", reading{rules: newer, under: 2}, false},
+		{"and the newer rules, read at last, do not admit it either", reading{rules: rules(t, rule(peer+"/128", 9302, 9302, device+"/128")), under: 2}, true},
+		{"and the map read at last is the one the record has, said to be the same", reading{rules: old, under: 2, same: true}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, clock, mark := stamped()
+			s.take(reading{rules: old, under: 1})
+			*mark = 2 // the engine puts a newer filter in place, and the record's read of it fails
+
+			conn := &stub{}
+			s.hold(conn, flow) // let in by the engine, by the newer rules
+			for range 20 {
+				clock.pass(Grace)
+				s.sweep()
+			}
+			if conn.isClosed() {
+				t.Fatal("closed by rules that are older than the engine's")
+			}
+
+			s.take(c.then) // the read succeeds
+			if conn.isClosed() {
+				t.Fatal("closed the moment the map was read: the time it could not be read was counted")
+			}
+			clock.pass(Grace - time.Millisecond)
+			s.sweep()
+			if conn.isClosed() {
+				t.Fatal("closed inside a grace of the map being read")
+			}
+			clock.pass(time.Millisecond)
+			s.sweep()
+			if conn.isClosed() != c.closed {
+				t.Fatalf("a grace after the map was read: closed %t, want %t", conn.isClosed(), c.closed)
+			}
+		})
+	}
+
+	// A connection that is being counted when the engine's rules move on is
+	// not closed until they are read: the newer ones may admit it again.
+	t.Run("a count that was running stops", func(t *testing.T) {
+		s, clock, mark := stamped()
+		s.take(reading{rules: newer, under: 1})
+		conn := &stub{}
+		s.hold(conn, flow)
+		s.take(reading{rules: old, under: 1}) // the rule goes: counted
+		*mark = 2                             // and comes back in a map the record cannot read
+		clock.pass(time.Hour)
+		s.sweep()
+		if conn.isClosed() {
+			t.Fatal("closed while the engine's rules were newer than the record's")
+		}
+		s.take(reading{rules: newer, under: 2})
+		clock.pass(time.Hour)
+		s.sweep()
+		if conn.isClosed() {
+			t.Fatal("closed though the rules that were read admit it")
+		}
+	})
+
+	// And with no stamp, which is a node whose engine does not say, nothing
+	// is ever behind: the record is as it was.
+	t.Run("an engine that does not say is never behind", func(t *testing.T) {
+		s, clock := record()
+		s.learn(old)
+		conn := &stub{}
+		s.hold(conn, flow)
+		clock.pass(Grace)
+		s.sweep()
+		if !conn.isClosed() {
+			t.Fatal("kept")
+		}
+	})
+}
+
+// A reading that was never taken may have had other rules than the one before
+// it. The one that takes its place is then not "the same as before" to the
+// record, whatever it is the same as.
+func TestAReadingThatReplacesOneNotTakenIsNotTheSameAsWhatTheRecordHas(t *testing.T) {
+	first := rules(t, rule(peer+"/128", 9301, 9301, device+"/128"))
+	for _, c := range []struct {
+		name     string
+		waiting  *reading
+		offered  reading
+		wantSame bool
+	}{
+		{"nothing waiting, the same", nil, reading{rules: first, same: true}, true},
+		{"nothing waiting, changed", nil, reading{rules: first}, false},
+		{"a changed one waiting, then the same", &reading{rules: first}, reading{rules: first, same: true}, false},
+		{"the same waiting, then the same", &reading{rules: first, same: true}, reading{rules: first, same: true}, true},
+		{"the same waiting, then changed", &reading{rules: first, same: true}, reading{rules: first}, false},
+	} {
+		latest := make(chan reading, 1)
+		if c.waiting != nil {
+			latest <- *c.waiting
+		}
+		offer(latest, c.offered)
+		if got := <-latest; got.same != c.wantSame {
+			t.Errorf("%s: same %t, want %t", c.name, got.same, c.wantSame)
+		}
+	}
+}
+
+// probe is a connection that says, as it is closed, what it is asked to.
+type probe struct {
+	stub
+	closing func()
+}
+
+func (c *probe) Close() error {
+	if c.closing != nil {
+		c.closing()
+	}
+	return c.stub.Close()
+}
+
+// Whoever a close wakes is told why: the reason is set before the connection
+// underneath is closed, not after.
+func TestTheReasonIsThereBeforeTheConnectionIsClosed(t *testing.T) {
+	s, clock := record()
+	under := &probe{}
+	conn := s.hold(under, fl(device, peer, 9301)).(*held)
+	var known bool
+	under.closing = func() { known = conn.withdrawn.Load() }
+	s.learn(rules(t))
+	clock.pass(Grace)
+	s.sweep()
+	if !under.isClosed() {
+		t.Fatal("not closed")
+	}
+	if !known {
+		t.Fatal("the connection was closed before the reason was set: a read it woke would have been told nothing")
+	}
+}
+
+// A connection its holder closes while a map is being taken has left the
+// record, and is not put back in it to be closed, and said, a second time.
+func TestAConnectionClosedWhileAMapIsTakenIsNotCountedAgain(t *testing.T) {
+	s, clock := record()
+	var said []string
+	s.say = func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+	under := &stub{}
+	conn := s.hold(under, fl(device, peer, 9301))
+	s.learn(rules(t, rule(peer+"/128", 9301, 9301, device+"/128")))
+
+	// The record reads the time once between asking and writing the answers
+	// down, with its lock let go: the holder closes there.
+	closed := false
+	s.now = func() time.Time {
+		if !closed {
+			closed = true
+			conn.Close()
+		}
+		return clock.now()
+	}
+	s.learn(rules(t)) // the rule goes
+	clock.pass(Grace)
+	s.sweep()
+	if len(said) != 0 {
+		t.Fatalf("a connection its holder had closed was closed again for a withdrawal: %q", said)
+	}
+	s.mu.Lock()
+	left := len(s.open) + len(s.waiting)
+	s.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("the record still has %d trace(s) of a connection its holder closed", left)
+	}
+}
+
+// What polled passes on with each map: what the stamp was, the node's own
+// addresses, and whether anything the question depends on is other than last
+// time.
+func TestEachReadingSaysWhatItWasReadUnderAndWhetherAnythingChanged(t *testing.T) {
+	type stamp struct{ n int }
+	a, b := &stamp{1}, &stamp{2}
+	addr := netip.MustParsePrefix(device + "/128")
+	other := netip.MustParsePrefix(deviceOther + "/128")
+	node := func(addrs ...netip.Prefix) tailcfg.NodeView { return (&tailcfg.Node{ID: 9, Addresses: addrs}).View() }
+	parsed := rules(t, rule(peer+"/128", 9301, 9301, device+"/128"))
+
+	o := &source{nm: &netmap.NetworkMap{PacketFilter: parsed, SelfNode: node(addr)}, mark: a}
+	o.run(t, true)
+	last := func() (reading, int) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if len(o.all) == 0 {
+			return reading{}, 0
+		}
+		return o.all[len(o.all)-1], len(o.all)
+	}
+	settle(t, "the first reading", func() bool { _, n := last(); return n == 1 })
+	if r, _ := last(); r.under != any(a) || r.same || len(r.own) != 1 || r.own[0] != addr.Addr() {
+		t.Fatalf("the first reading: %+v", r)
+	}
+
+	// The stamp moves and nothing else: passed on, as the same.
+	o.set(func(o *source) { o.mark = b })
+	settle(t, "the second reading", func() bool { _, n := last(); return n == 2 })
+	if r, _ := last(); r.under != any(b) || !r.same {
+		t.Fatalf("a reading under a new stamp with the rules and addresses it had: %+v", r)
+	}
+
+	// The node has another address and the same rules: not the same.
+	o.set(func(o *source) {
+		o.nm, o.mark = &netmap.NetworkMap{PacketFilter: parsed, SelfNode: node(addr, other)}, &stamp{3}
+	})
+	settle(t, "the third reading", func() bool { _, n := last(); return n == 3 })
+	if r, _ := last(); r.same || len(r.own) != 2 {
+		t.Fatalf("a reading with another address: %+v", r)
+	}
+}
+
+// Readings that fail are not silent for ever. After Unread of them running it
+// is said, with the error; and when one succeeds, that is said too.
+func TestReadingsThatFailAreSaidAfterSomeRunningAndWhenTheyStop(t *testing.T) {
+	type stamp struct{ n int }
+	o := &source{err: errors.New("the bus is shut"), mark: &stamp{1}}
+	o.run(t, true)
+	said := func() []string {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return append([]string(nil), o.said...)
+	}
+	settle(t, "it is said", func() bool { return len(said()) >= 1 })
+	if reads, _ := o.seen(); reads < Unread {
+		t.Fatalf("said after %d failed readings, and it is after %d", reads, Unread)
+	}
+	if first := said()[0]; !contains(first, fmt.Sprintf("%d times running", Unread)) || !contains(first, "the bus is shut") {
+		t.Fatalf("said %q", first)
+	}
+	settle(t, "many more fail", func() bool { reads, _ := o.seen(); return reads > Unread+UnreadAgain/2 })
+	if got := said(); len(got) != 1 {
+		t.Fatalf("said again before %d more had failed: %q", UnreadAgain, got)
+	}
+	settle(t, "it is said again", func() bool { return len(said()) >= 2 })
+	if reads, _ := o.seen(); reads < Unread+UnreadAgain {
+		t.Fatalf("said again after %d failed readings, and it is after %d", reads, Unread+UnreadAgain)
+	}
+
+	o.set(func(o *source) { o.err, o.nm = nil, &netmap.NetworkMap{} })
+	settle(t, "the map is read", func() bool { _, passed := o.seen(); return passed == 1 })
+	got := said()
+	if last := got[len(got)-1]; !contains(last, "read again") {
+		t.Fatalf("when the map could be read again, the last thing said was %q", last)
+	}
+
+	// Fewer than Unread running say nothing, and no map yet is no failure.
+	quiet := &source{mark: &stamp{1}}
+	quiet.run(t, true)
+	settle(t, "read many times with no map", func() bool { reads, _ := quiet.seen(); return reads > 3*Unread })
+	quiet.mu.Lock()
+	defer quiet.mu.Unlock()
+	if len(quiet.said) != 0 {
+		t.Fatalf("an engine with no map yet was said to be failing: %q", quiet.said)
+	}
+}
+
+// Up starts the record whichever way the node comes up, and does not with the
+// option that says not to.
+func TestUpStartsTheRecordInInterfaceModeToo(t *testing.T) {
+	real := interfaceUp
+	defer func() { interfaceUp = real }()
+	interfaceUp = func(context.Context, Options) (*Node, error) {
+		return &Node{listeners: map[netip.Addr]net.Listener{}}, nil
+	}
+	for _, leave := range []bool{false, true} {
+		n, err := Up(context.Background(), Options{Interface: true, LeaveWithdrawnOpen: leave})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held := n.standing != nil; held == leave {
+			t.Errorf("interface mode, leave open %t: the node holds its connections to its rules: %t", leave, held)
+		}
+		n.Close()
+	}
+}
+
+// A node the interface way up is given the map to read: without it the record
+// would be started and never learn a rule.
+func TestTheInterfaceNodeCanReadItsMap(t *testing.T) {
+	if n := interfaceNode(nil, "6net0", nil); n.peerMap == nil {
+		t.Fatal("the interface node has no way to read its map")
 	}
 }
 
@@ -1009,7 +1475,9 @@ type source struct {
 	err    error
 	mark   any
 	reads  int
-	passed []*netmap.NetworkMap
+	passed []reading
+	all    []reading
+	said   []string
 }
 
 func (o *source) set(change func(*source)) {
@@ -1043,10 +1511,20 @@ func (o *source) run(t *testing.T, stamped bool) {
 		o.reads++
 		return o.nm, o.err
 	}
-	go polled(time.Millisecond, current, stamp)(ctx, func(nm *netmap.NetworkMap) {
+	say := func(format string, args ...any) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		o.passed = append(o.passed, nm)
+		o.said = append(o.said, fmt.Sprintf(format, args...))
+	}
+	// passed is the readings with other rules or addresses than the one
+	// before, and all is every reading.
+	go polled(time.Millisecond, current, stamp, say)(ctx, func(r reading) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.all = append(o.all, r)
+		if !r.same {
+			o.passed = append(o.passed, r)
+		}
 	})
 }
 

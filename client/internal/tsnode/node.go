@@ -318,12 +318,22 @@ func (n *Node) heldListener(ln net.Listener) net.Listener {
 // makes netstack skip its local-address check and bind the wildcard, which is
 // primary-source dialling under another name; an address no grant gave this
 // node is a claim to speak into an org from outside it.
+//
+// The connection is held to the node's rules (standing.go), and they are
+// asked as the dial begins as well as when it returns: a dial that begins
+// under a rule and returns after the map that took the rule away was
+// admitted, and is closed like any other.
 func (n *Node) DialBound(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error) {
+	if n.standing == nil {
+		return n.dialBound(ctx, src, dst)
+	}
+	f := flow{src: src.Unmap().WithZone(""), dst: dst.Addr().Unmap().WithZone(""), port: dst.Port()}
+	before := n.standing.asks(f)
 	conn, err := n.dialBound(ctx, src, dst)
-	if err != nil || n.standing == nil {
+	if err != nil {
 		return conn, err
 	}
-	return n.standing.holdDialled(conn, flow{src: src.Unmap().WithZone(""), dst: dst.Addr().Unmap().WithZone(""), port: dst.Port()}), nil
+	return n.standing.holdDialled(conn, f, before), nil
 }
 
 // dialBound is DialBound, with the connection not held to the node's rules.

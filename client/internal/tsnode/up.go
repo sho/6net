@@ -214,13 +214,23 @@ func forgetNetmap(dir string) error {
 // for it too.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
+	node, err := up(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	// Either way up, and before anybody has the node.
+	node.holdToRules(opts)
+	return node, nil
+}
+
+// interfaceUp is upInterface, where a test can stand in for it: the real one
+// needs root and a TUN.
+var interfaceUp = upInterface
+
+// up is Up, with the node not yet holding its connections to its rules.
+func up(ctx context.Context, opts Options) (*Node, error) {
 	if opts.Interface {
-		node, err := upInterface(ctx, opts)
-		if err != nil {
-			return nil, err
-		}
-		node.holdToRules(opts)
-		return node, nil
+		return interfaceUp(ctx, opts)
 	}
 	if err := checkJoin(opts); err != nil {
 		return nil, err
@@ -303,7 +313,6 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 	}
 	node.close = func() { srv.Close() }
 	node.revoked = revoked.ch
-	node.holdToRules(opts)
 
 	return node, nil
 }

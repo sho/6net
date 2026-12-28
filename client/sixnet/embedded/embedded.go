@@ -184,6 +184,9 @@ func Rejoin(ctx context.Context, opts Options) (*Node, JoinMetrics, error) {
 	return bring(ctx, env, stored, true, opts)
 }
 
+// join is enroll.Join, where a test can see what a node is brought up with.
+var join = enroll.Join
+
 func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options) (*Node, JoinMetrics, error) {
 	logf := opts.Log
 	if logf == nil {
@@ -195,7 +198,7 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 	}
 
 	t0 := time.Now()
-	tsNode, addresses, err := enroll.Join(ctx, env, logf)
+	tsNode, addresses, err := join(ctx, env, logf)
 	store := &state.Store{Dir: env.StateDir}
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {

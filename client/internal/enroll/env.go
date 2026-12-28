@@ -309,19 +309,30 @@ func readNode(lookup func(string) (string, bool)) (Env, error) {
 	// ephemeral by default is a machine the head forgets.
 	env.Ephemeral = flag(lookup, VarEphemeral)
 
+	if env.LeaveWithdrawnOpen, err = LeaveWithdrawnOpen(lookup); err != nil {
+		return Env{}, err
+	}
+
+	return env, nil
+}
+
+// LeaveWithdrawnOpen reads VarLeaveWithdrawnOpen: 1 is to leave open
+// connections as they are when access is withdrawn, and 0 or nothing is to
+// close them. Anything else is refused: a switch that is mistyped is not one
+// to guess at.
+func LeaveWithdrawnOpen(lookup func(string) (string, bool)) (bool, error) {
 	switch raw, _ := lookup(VarLeaveWithdrawnOpen); raw {
 	case "", "0":
+		return false, nil
 	case "1":
-		env.LeaveWithdrawnOpen = true
+		return true, nil
 	default:
-		return Env{}, usage(fmt.Errorf(
+		return false, usage(fmt.Errorf(
 			"%s is %q, and it is 1 to leave open connections as they are when access is "+
 				"withdrawn, or 0 or unset to close them",
 			VarLeaveWithdrawnOpen, raw,
 		))
 	}
-
-	return env, nil
 }
 
 // readEnrollment reads the three variables a FIRST join is handed and nothing
