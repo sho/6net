@@ -2192,8 +2192,9 @@ was not told to do and names no command-line flag: a program that gives its
 user one for `ReplaceIdentity` says how to pass it, in its own words, from
 the error. The `6net` binary has no such flag, and nothing it prints names
 one. `6net install` meets this refusal only when the daemon's directory
-holds an identity and an enrollment that was never used, and it says what
-its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
+holds an identity and an enrollment that has not run out, whether or not a
+daemon has used it (one that joined and was killed before it cleared the
+enrollment leaves both), and it says what its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
 and install again, to become a new device; or install again once that
 enrollment has run out, to stay the device the machine is.
 
