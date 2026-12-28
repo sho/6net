@@ -13,7 +13,7 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about twenty-five minutes
-on a Mac: about twelve for scenarios a to f, k to m and t
+on a Mac: about twelve for scenarios a to f, k to n and t
 (`--no-accounts`), of which t is about four, and about twelve for g to j and
 p to s (`--accounts`).
 
@@ -48,7 +48,7 @@ told to.
 The control plane has two tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to m and t drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n and t drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -112,6 +112,7 @@ device: `curl`, or a listener.
 | k | A device with no interface, run as `6net serve --userspace --socks5` itself, and a program on its machine: `curl` through the proxy. It says at start that any user or process on the machine can use a loopback port with no password. An address on this machine, a name, and an IPv4 address written as IPv6 are each refused, though the control plane they name answers directly, and so is the device's own address; for each the device's log says that the proxy would not dial it, which is what tells a refusal from a connection that was tried and failed. Nothing answers through the proxy until a port is shared with the device; then that port answers and another does not. Started again on a unix socket with a password file, the socket has mode 0600, `curl` without the password is refused, and with it reaches the shared port |
 | l | A device with no interface, run as `6net serve --userspace --forward-shares --socks5` itself, and a listener on `127.0.0.1` that knows nothing of 6net. Nothing reaches it until the device's port is shared; then a peer's request to the device's address is answered by the listener. A program on the machine that asks the device's own proxy for that address and port is refused, with nothing dialled. Another port that listens on the machine and was not shared stays closed to the peer, and the proxy's own port is not carried even when it is shared, which the device says. Removing the service closes the port, and the device says that it stopped carrying it. Shared again, it answers again. The same device started without `--forward-shares` answers nothing, with the service and the path still there |
 | m | A tenant's claim on a person's device lapses and is renewed. Two devices each reach a port the other shares. The tenant gives its claim on one an expiry twenty seconds off and asks nothing more. Within a minute or so of that time the device reaches nothing and nothing reaches it. The control plane still lists it, with `claim_lapsed`, and says `claim_expired` when asked why. Its daemon keeps running, and `6net status` says its sign-in to the organisation has expired. The tenant renews the claim, and both ports answer again, with the address the device had and the daemon that never stopped |
+| n | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. A second device's daemon is started by a path with `x/..` in it, where `x` is a link: its identity is kept in the directory the path names once `x/..` is struck from it, and not where the link and `..` lead; the unit written for that path names the plain one, and `leave` by either way of writing the path goes to uninstall that service, with nothing withdrawn. With the unit on another directory the first device leaves, the control plane lists it no longer, and the unit is as it was |
 | p | One device, two tenants, in either order. A device an organisation enrolled is added to a person's account with `6net login`, and a device that logged in is added with an organisation's enrolment and `6net join`, each while its daemon runs. Without `--yes` and with nobody to ask, neither is added: the login just approved is ended, and the enrolment is left unused and is the one that then adds the device. Added, each is the same node and the same daemon, keeps its address and gains one, and reaches a peer in each organisation from its address there; two peers that share no organisation reach nothing. `6net leave` on such a device, with nobody to ask and no `--yes`, refuses, says what the device was added to and removes nothing (in CI only: see below). Then each tenant takes back what it gave: the organisation releases the first device and the person removes the second on their home page. Each stays in the other's organisation on the address it had, its daemon never stops, and `6net status` says `live` |
 | q | A device added to a second organisation while its daemon runs is given the configuration that names it within half a minute: `6net login` leaves the enrolment for the daemon, which presents it and says so in its log |
 | r | A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives, which is the control plane's and not the accounts service's that the device holds. It is not refused: the command says that the machine keeps the origin it has and that the one given is not used, and adds the device. It is the same node and the same daemon, holds the origin it held, keeps its address and gains one, and reaches a peer in the organisation from its address there |
@@ -167,13 +168,21 @@ ten without.
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
   removing a device. Not GitHub or passkeys, invitations, shared
   organisations, `6net policy`, `tag` or `link`, or closing an account.
-- **No `6net leave` or `6net logout` command that removes anything.** Both
-  begin with the machine's installed 6net service, and the machine a stack
-  runs on may be a 6net device. With a service installed they [refuse a device
-  kept in another directory](#what-it-found), as every device of a stack is.
-  The probe calls what `6net leave` calls after that step. The command itself
-  runs once, in CI, where it must refuse before that step (scenario p).
-  `6net logout` is not run at all.
+- **No `6net leave` or `6net logout` command that removes anything, and no
+  service installed.**
+  Both commands begin with the machine's installed 6net service, and the
+  machine a stack runs on may be a 6net device. The probe calls what
+  `6net leave` calls, and looks for the service under a directory of the
+  run's in place of `/` (scenario n), where it uninstalls nothing. No
+  systemd is asked what it runs there: the probe answers as a systemd that
+  has loaded the units under that directory as they are written
+  (`client/internal/supervise/systemdtest`). What a real systemd answers is
+  the client's own tests', against recorded answers and, in a container,
+  against systemd itself. The probe's daemon also takes no lock on its state
+  directory, as `6net serve` does, so no scenario shows `leave` refused
+  while a daemon runs. The command itself runs once, in CI, where it must
+  refuse before it comes to the service at all (scenario p). `6net logout`
+  is not run at all.
 - **Only one of the two ways a device is added to a second organisation.**
   `6net login` and `6net join` on a device that is on 6net hand the enrolment
   to the device's running daemon, or, with no daemon running, bring the node
@@ -239,7 +248,11 @@ listener of scenario l, a program on this machine that answers `TEXT`.
 
 With `--leave` the probe withdraws the device in a state directory and stops:
 `sixnet.Client.Leave`, which is `6net leave` without the step that looks for
-the machine's installed service.
+the machine's installed service. With `--service-root DIR` as well it takes
+that step first, as the command does (`sixnet.Release`), looking for the unit
+under DIR in place of `/`. It never uninstalls: where the command would, the
+probe says so and stops, with nothing withdrawn. `--write-unit` writes under
+DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
 
 ## Testing another revision
 
@@ -247,7 +260,7 @@ the machine's installed service.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f, k to m and t: no accounts service is built or started
+    stack/run --no-accounts         # a to f, k to n and t: no accounts service is built or started
     stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -302,20 +315,6 @@ listen on this machine only. The ports are thirteen in a row between 20000 and
 
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
-
-**`6net leave` and `6net logout` cannot withdraw a second identity on a
-machine that has the 6net service installed.** Both go to uninstall an
-installed service before anything else, and the uninstall refuses a state
-directory that is not the service's own (`client/sixnet/service.go`,
-`checkState`): "installed service uses a different state directory", or
-"uninstall requires root" for anybody but root. Nothing is uninstalled, and
-nothing is withdrawn either. `logout` does this after the accounts service
-has removed the device, so the command fails with the device already gone
-from the account and its key and login still on the machine. Run as `leave`
-in a container with a unit installed for another directory; `logout` is read
-in the code (`client/cmd/6net/account.go`). A second identity kept in another
-directory, as every device of a stack is, cannot be withdrawn with either
-command on such a machine.
 
 **A device's open poll for its configuration can carry nothing until the
 client's own limit of 90 seconds (scenarios t and s).** The control plane

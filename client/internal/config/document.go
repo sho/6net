@@ -4,10 +4,11 @@
 //
 // **A node serves nothing until it holds a config document**.
 // That is what Ready reports and it is the reason this package has a
-// loop rather than a single call: the mothership long-polls the request for up
-// to sixty seconds and answers 304 when there is nothing new, 409 when it has
-// not rendered for this node yet, and the document itself the moment there is
-// one. None of those three is a failure — all of them mean "come back".
+// loop rather than a single call: the mothership holds the request open for the
+// window the node names, thirty seconds, and answers 304 when there is nothing
+// new, 409 when it has not rendered for this node yet, and the document itself
+// the moment there is one. None of those three is a failure — all of them mean
+// "come back".
 //
 // The document is refused rather than half-read when its renderer_version is
 // one this binary does not know. A config document is small and arrives every

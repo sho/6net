@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
@@ -92,7 +95,36 @@ func (e *endpoint) Install(string, int64) error                { return nil }
 type liveGateway struct {
 	current atomic.Pointer[endpoint]
 	dial    dialFunc
+
+	// dropped is told that connections to the gateway made before a moment
+	// are gone: the config loop's Abandon, which ends a poll waiting on one
+	// of them. See learn. Nil is nobody to tell.
+	dropped func(before time.Time)
+
+	mu sync.Mutex
+	// away is when the gateway was first seen to be gone: a connection could
+	// not be made to it, or one kept to it was no longer there to use. It
+	// stands until a request is answered, and zero is nothing of the kind
+	// outstanding.
+	away time.Time
+	// kept is when each connection waiting for the next request was put
+	// back, oldest first. The next request is handed the newest.
+	kept []time.Time
 }
+
+// keptFor is how long a connection put back is counted on to be there. This
+// side closes one that has sat idle for ninety seconds, and that is not the
+// gateway's doing, so nothing is read into a connection older than this being
+// gone.
+const keptFor = 60 * time.Second
+
+// What a request went out on: nothing, a connection made for it, or one kept
+// from an earlier request.
+const (
+	noConn int32 = iota
+	newConn
+	keptConn
+)
 
 var (
 	_ overlayhttp.Hop = (*liveGateway)(nil)
@@ -128,15 +160,158 @@ func (g *liveGateway) prepare(target config.Gateway) (*endpoint, error) {
 func (g *liveGateway) publish(next *endpoint) {
 	if old := g.current.Swap(next); old != nil && old != next {
 		old.client.CloseIdleConnections()
+
+		// What was known was about the gateway this node has moved off.
+		g.mu.Lock()
+		g.away, g.kept = time.Time{}, nil
+		g.mu.Unlock()
 	}
 }
 
 // Rewrite before http.Client.Do so even its url.Error names the actual target.
+//
+// Every request to 6net goes through here, the poll and the reports alike, on
+// one pool of connections. So this is where one request's failure is what the
+// others learn from: see learn.
 func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 	ep := g.current.Load()
-	req := r.Clone(r.Context())
+	sent := time.Now()
+
+	// The last connection the request was given. The transport tries a
+	// request it can safely repeat a second time itself when a kept
+	// connection turns out to be dead, and that second try is the one that
+	// counts.
+	var conn atomic.Int32
+	ctx := httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			conn.Store(g.took(ep, info.Reused, time.Now()))
+		},
+		PutIdleConn: func(err error) {
+			if err == nil {
+				g.putBack(ep, time.Now())
+			}
+		},
+	})
+
+	req := r.Clone(ctx)
 	req.URL.Scheme, req.URL.Host, req.Host = ep.base.Scheme, ep.base.Host, ep.base.Host
-	return ep.client.Do(req)
+	response, err := ep.client.Do(req)
+
+	// The poll's own outcome ends no poll. There is one, and it has just been
+	// answered or has failed; what it learnt still stands for the next.
+	before := g.learn(ep, r.Context().Err(), conn.Load(), err, sent)
+	if !before.IsZero() && g.dropped != nil && r.URL.Path != config.Path {
+		g.dropped(before)
+	}
+	return response, err
+}
+
+// putBack is a connection kept for the next request.
+func (g *liveGateway) putBack(ep *endpoint, now time.Time) {
+	if g.current.Load().client != ep.client {
+		return
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.kept = append(g.kept, now)
+}
+
+// took is a request being given a connection, and answers which kind.
+//
+// A new one, made while one put back not long ago should still have been
+// there, is how a node sees a gateway that was stopped: such a gateway closes
+// the connections it has idle, the node drops them without a word, and no
+// request fails. The poll's own connection is not idle and is told nothing.
+func (g *liveGateway) took(ep *endpoint, reused bool, now time.Time) int32 {
+	if g.current.Load().client != ep.client {
+		return noConn
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if reused {
+		if len(g.kept) > 0 {
+			g.kept = g.kept[:len(g.kept)-1]
+		}
+		return keptConn
+	}
+
+	// The newest is the one this request would have been handed.
+	if n := len(g.kept); n > 0 && now.Sub(g.kept[n-1]) < keptFor && g.away.IsZero() {
+		g.away = now
+	}
+	g.kept = nil
+	return newConn
+}
+
+// learn takes what one request's outcome says about the gateway's other
+// connections.
+//
+// A poll for the config document waits, already written, on a connection
+// through the overlay, and a gateway that restarts forgets that connection
+// without the node ever being told (config.pollWindow). The node's reports
+// are what find out, because they send. Two things say the gateway dropped
+// what it held:
+//
+//   - A request was cut on a connection kept from before: it failed there
+//     with time still left to it. A reset is the usual one, the new gateway
+//     refusing a connection it has never heard of, and it says the gateway
+//     is there to ask.
+//   - A request was answered on a new connection after the gateway was seen
+//     to be away: a connection could not be made to it, or one kept to it
+//     was gone (took). The connections from before it went are gone; one
+//     made since is not.
+//
+// Either way learn answers a moment, for the poll to be told (dropped), and
+// otherwise the zero time. The moment is when the request that found out was
+// sent, and not when it failed: a poll sent before then may be waiting on a
+// connection the gateway forgot, and one sent since went out after the gateway
+// had gone, so it is refused in its turn or was made on a new connection. A
+// request that ran out of its own time says less: the gateway
+// may be gone, or the mothership behind it slow, and a slow mothership is not
+// helped by another poll. So it ends no poll, now or when it is next answered.
+//
+// **Any failure closes the idle connections**, though, timeouts included. A
+// connection that sat beside one that failed is not one to hand the next
+// request: a poll that was refused, waited, and came back to such a
+// connection has waited out its whole bound on it. A new connection costs a
+// handshake with the gateway and nothing at the mothership.
+//
+// A request its caller cancelled says nothing, and neither does one made
+// through a gateway this node has since moved off.
+func (g *liveGateway) learn(ep *endpoint, gave error, conn int32, err error, sent time.Time) time.Time {
+	if errors.Is(gave, context.Canceled) || g.current.Load().client != ep.client {
+		return time.Time{}
+	}
+
+	var before time.Time
+
+	g.mu.Lock()
+	switch {
+	case err == nil && conn == newConn:
+		before, g.away = g.away, time.Time{}
+	case err == nil:
+		// Answered on a connection from before: the gateway is the one it
+		// was.
+		g.away = time.Time{}
+	case conn == noConn:
+		if g.away.IsZero() {
+			g.away = sent
+		}
+	case conn == keptConn && gave == nil:
+		before = sent
+	}
+	if err != nil {
+		g.kept = nil
+	}
+	g.mu.Unlock()
+
+	if err != nil {
+		ep.client.CloseIdleConnections()
+	}
+	return before
 }
 
 // Trust names the roots of the endpoint in use: what the next request is

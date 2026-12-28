@@ -128,6 +128,9 @@ func (r AttachRequest) String() string {
 // that is another account's (OtherOwnerError), or that a link stands in for
 // (ErrLinkedDir), gets nothing.
 func (s *Store) LockAttach() (release func(), err error) {
+	if err := s.writes("locking the directory for an attach"); err != nil {
+		return nil, err
+	}
 	dir, err := openOwned(s.Dir)
 	if err != nil {
 		return nil, err
@@ -203,6 +206,9 @@ type AttachNetwork struct {
 // OfferAttach leaves an enrolment for the running daemon. It refuses when one
 // is waiting already, and never replaces it.
 func (s *Store) OfferAttach(request AttachRequest) error {
+	if err := s.writes("leaving an enrolment for the daemon"); err != nil {
+		return err
+	}
 	// The whole file under a name nothing reads, then a link to the name the
 	// daemon takes: a link fails where a rename would replace, so the file
 	// appears complete, with its mode, and only where there was none.
@@ -248,7 +254,7 @@ func (s *Store) OfferAttach(request AttachRequest) error {
 // nothing presented it; false means it was gone, which is the daemon having
 // taken it.
 func (s *Store) WithdrawAttach() (bool, error) {
-	err := os.Remove(filepath.Join(s.Dir, attachFile))
+	err := s.remove(attachFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -263,6 +269,9 @@ func (s *Store) WithdrawAttach() (bool, error) {
 //
 // One that is not a private regular file of this account's is deleted unread.
 func (s *Store) TakeAttach() (AttachRequest, bool, error) {
+	if err := s.writes("taking an enrolment left for the daemon"); err != nil {
+		return AttachRequest{}, false, err
+	}
 	taken := filepath.Join(s.Dir, attachTakenFile)
 	if err := os.Rename(filepath.Join(s.Dir, attachFile), taken); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -304,23 +313,32 @@ func (s *Store) DiscardStaleOffers() error {
 	return s.discardOffers(0)
 }
 
-// discardOffers deletes every offer older than age.
+// discardOffers deletes every offer older than age. The offers are found and
+// deleted in the store's directory itself: for a held store that is the one
+// that was opened, and not whatever its name leads to.
 func (s *Store) discardOffers(age time.Duration) error {
-	for _, pattern := range attachOfferLeftovers {
-		names, err := filepath.Glob(filepath.Join(s.Dir, pattern))
-		if err != nil {
-			return fmt.Errorf("looking for stale enrolment files: %w", err)
+	names, err := s.names()
+	if err != nil {
+		return fmt.Errorf("looking for stale enrolment files: %w", err)
+	}
+	for _, name := range names {
+		offer := false
+		for _, pattern := range attachOfferLeftovers {
+			if matched, _ := filepath.Match(pattern, name); matched {
+				offer = true
+			}
 		}
-		for _, name := range names {
-			if age > 0 {
-				info, err := os.Lstat(name)
-				if err != nil || time.Since(info.ModTime()) < age {
-					continue
-				}
+		if !offer {
+			continue
+		}
+		if age > 0 {
+			written, err := s.modTime(name)
+			if err != nil || time.Since(written) < age {
+				continue
 			}
-			if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("removing %s: %w", filepath.Base(name), err)
-			}
+		}
+		if err := s.remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing %s: %w", name, err)
 		}
 	}
 	return nil
@@ -340,7 +358,7 @@ func (s *Store) DiscardStaleAttach() error {
 }
 
 func (s *Store) discardTaken() error {
-	if err := os.Remove(filepath.Join(s.Dir, attachTakenFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(attachTakenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", attachTakenFile, err)
 	}
 	return nil
@@ -352,7 +370,7 @@ func (s *Store) discardTaken() error {
 // this directory holds.
 func (s *Store) PurgeAttach() error {
 	for _, name := range []string{attachFile, attachOutcomeFile} {
-		if err := os.Remove(filepath.Join(s.Dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing %s: %w", name, err)
 		}
 	}
@@ -379,7 +397,7 @@ func (s *Store) LoadAttachOutcome() (AttachOutcome, error) {
 
 // ClearAttachOutcome forgets the last outcome.
 func (s *Store) ClearAttachOutcome() error {
-	if err := os.Remove(filepath.Join(s.Dir, attachOutcomeFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.remove(attachOutcomeFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing %s: %w", attachOutcomeFile, err)
 	}
 	return nil
