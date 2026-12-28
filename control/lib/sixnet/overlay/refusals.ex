@@ -372,8 +372,15 @@ defmodule Sixnet.Overlay.Refusals do
   organization owns is never one — the platform's gateway holds a grant in
   every customer organization, and no tenant writes policy onto it — nor is a
   case runtime.
+
+  Nor is a device that is there by a link, whoever owns it. It is the
+  provider's, and what reaches it is the consumer's policy cut down to the
+  provider's export (docs/policy.md, "Links between organisations"): a service
+  put on it here, and the paths to that service, would go round the export.
   """
   @spec allowable?(NodeGrant.t()) :: boolean()
+  def allowable?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: false
+
   def allowable?(%NodeGrant{node: %Node{user_id: user_id}}) when not is_nil(user_id), do: true
 
   def allowable?(%NodeGrant{node: %Node{machine_id: machine_id}, organization_id: org_id})
@@ -686,16 +693,21 @@ defmodule Sixnet.Overlay.Refusals do
   # A path into a service nobody reaches (`Sixnet.Overlay.Kinds.reach/1`: of a
   # kind with no row, carrying no `reach` somebody is in) opens nothing: it
   # renders nowhere and `check` refuses it, so its edge stays listed and its
-  # page says it is shut.
+  # page says it is shut. So does a path into a service on a device that is
+  # there by a link (`Sixnet.Overlay.Render`, "A device that is there by a
+  # link takes no service").
   defp open_paths(org_id) do
     now = DateTime.utc_now()
 
     from(reach in ReachGrant,
       join: service in NodeService,
       on: service.id == reach.service_id,
+      join: host in NodeGrant,
+      on: host.node_id == service.node_id and host.organization_id == service.organization_id,
       where: reach.organization_id == ^org_id and reach.status == :active,
       where: is_nil(reach.expires_at) or reach.expires_at > ^now,
       where: service.status == :approved,
+      where: is_nil(host.link_id),
       select:
         {{reach.grantee_node_id, service.node_id, service.port}, reach.expires_at,
          %{kind: service.kind, reach: service.reach}}

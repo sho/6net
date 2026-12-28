@@ -7,6 +7,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
@@ -466,6 +467,112 @@ defmodule Sixnet.Release do
   defp protocol(17), do: "udp"
   defp protocol(58), do: "icmpv6"
   defp protocol(number), do: "protocol #{number}"
+
+  @doc """
+  Lists every service that stands on a device in a network the device is in by
+  a link, with the paths to it. A device that is there by a link takes no
+  service there (docs/policy.md, "Links between organisations"), and from this
+  release none of these is rendered. Run it with the release that carries the
+  rule, before that release serves:
+
+      bin/sixnet eval 'Sixnet.Release.link_guest_services_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. It prints, for each network with such a
+  service:
+
+      network <id> (<slug>), tenant <id>
+        <label> (node <id>), there by a link from <provider slug>, its place there active
+          api 8080, approved (service <id>): 2 paths, 1 open today
+            explicit from <label> (node <id>), until 2026-12-30T10:00:00Z, open today
+            platform_default from <label> (node <id>), no expiry
+
+  and one last line with the totals. At most five paths are shown under a
+  service, with how many more there are.
+
+  `open today` is a path the releases before this one draw an edge for: the
+  service approved, both places active and the path not lapsed. From the first
+  render under this release that edge is gone at both ends, the device is no
+  longer told of the service, the gateway does not list it to lease, and
+  `GET …/check` answers by the policy and the provider's export alone. What
+  the consumer's policy and the provider's export allow is untouched. Tell
+  the tenant before the deploy.
+
+  Nothing here is ended or deleted: the rows stay as they are and render
+  nothing, and the consumer's network can remove each service by its id. A
+  stored World changes when its node is next rendered, so follow the deploy
+  with `rerender/0`.
+  """
+  def link_guest_services_report do
+    services = with_services(fn -> OrgLinks.guest_services() end)
+    IO.puts(Enum.join(link_guest_services_lines(services), "\n"))
+  end
+
+  @doc false
+  # The report as lines, for `link_guest_services_report/0` and its test.
+  @spec link_guest_services_lines([OrgLinks.guest_service()]) :: [String.t()]
+  def link_guest_services_lines(services) do
+    paths = Enum.flat_map(services, & &1.paths)
+
+    totals =
+      "#{length(services)} services on devices that are there by a link " <>
+        "(#{Enum.count(services, &(&1.status == :approved))} approved), in " <>
+        "#{services |> Enum.uniq_by(& &1.network.id) |> length()} networks: " <>
+        "#{length(paths)} paths to them, #{Enum.count(paths, & &1.open?)} open today"
+
+    lines =
+      for {network, in_network} <- chunk_by(services, & &1.network),
+          line <-
+            ["network #{network.id} (#{network.slug}), tenant #{network.tenant_id}"] ++
+              for(
+                {device, on_device} <- chunk_by(in_network, &guest_device/1),
+                line <- [device | Enum.flat_map(on_device, &guest_service_lines/1)],
+                do: line
+              ),
+          do: line
+
+    lines ++ [totals]
+  end
+
+  # Runs of neighbours with one key, in the order given: the list is sorted.
+  defp chunk_by(items, key) do
+    items
+    |> Enum.chunk_by(key)
+    |> Enum.map(fn [first | _rest] = run -> {key.(first), run} end)
+  end
+
+  defp guest_device(service) do
+    "  #{service.label} (node #{service.node_id}), there by a link from " <>
+      "#{service.provider_slug || "a link that is gone"}, its place there " <>
+      if(service.place == :active, do: "active", else: "ended")
+  end
+
+  defp guest_service_lines(%{paths: paths} = service) do
+    open = Enum.count(paths, & &1.open?)
+
+    counted =
+      case paths do
+        [] -> "no paths"
+        [_one] -> "1 path, #{open} open today"
+        _several -> "#{length(paths)} paths, #{open} open today"
+      end
+
+    [
+      "    #{service.kind} #{service.port}, #{service.status} " <>
+        "(service #{service.service_id}): #{counted}"
+    ] ++ shown(paths, &[guest_path_line(&1)], "      ")
+  end
+
+  defp guest_path_line(path) do
+    until =
+      case path.expires_at do
+        nil -> "no expiry"
+        %DateTime{} = at -> "until #{DateTime.to_iso8601(at)}"
+      end
+
+    "      #{path.basis} from #{path.grantee_label} (node #{path.grantee_node_id}), #{until}" <>
+      if(path.open?, do: ", open today", else: "")
+  end
 
   @doc """
   Queues a render of every active node. Run it after the relay settings

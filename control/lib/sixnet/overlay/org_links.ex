@@ -81,6 +81,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Repo
@@ -828,6 +829,126 @@ defmodule Sixnet.Overlay.OrgLinks do
     |> Repo.all()
     |> MapSet.new()
   end
+
+  @typedoc """
+  A service that stands on a device in an organization the device is in by a
+  link, and the paths to it that have not ended.
+  """
+  @type guest_service :: %{
+          network: Network.t(),
+          provider_slug: String.t() | nil,
+          node_id: Ecto.UUID.t(),
+          label: String.t(),
+          place: :active | :inactive,
+          service_id: Ecto.UUID.t(),
+          kind: String.t(),
+          port: pos_integer(),
+          status: :declared | :approved,
+          paths: [guest_path()]
+        }
+
+  @typedoc "One path to such a service. `open?`: whether it drew an edge before the rule."
+  @type guest_path :: %{
+          basis: atom(),
+          grantee_node_id: Ecto.UUID.t(),
+          grantee_label: String.t(),
+          expires_at: DateTime.t() | nil,
+          open?: boolean()
+        }
+
+  @doc """
+  Every service that is not removed on a device in an organization where the
+  device's place is by a link, with the paths to it that are not ended. It
+  writes nothing.
+
+  A device that is there by a link takes no service there
+  (`Sixnet.Overlay.Render`, "A device that is there by a link takes no
+  service"), so none of these renders: this is what was written before the
+  doors refused it. For `Sixnet.Release.link_guest_services_report/0`.
+
+  A path is `open?` where releases before the rule drew an edge for it: the
+  service approved, the device's place and the grantee's active, and the path
+  not lapsed at `now`. Those are the edges the first render under the rule
+  takes away.
+
+  In the order of the organization's slug, then the device's label there, then
+  the port; a service's paths by basis, then the grantee's label.
+  """
+  @spec guest_services(DateTime.t()) :: [guest_service()]
+  def guest_services(now \\ DateTime.utc_now()) do
+    services =
+      from(service in NodeService,
+        join: place in NodeGrant,
+        on:
+          place.node_id == service.node_id and
+            place.organization_id == service.organization_id,
+        join: network in assoc(place, :organization),
+        left_join: link in OrgLink,
+        on: link.id == place.link_id,
+        left_join: provider in assoc(link, :provider_org),
+        where: not is_nil(place.link_id) and service.status != :removed,
+        select: %{
+          network: network,
+          provider_slug: provider.slug,
+          node_id: service.node_id,
+          label: place.dns_label,
+          place: place.status,
+          service_id: service.id,
+          kind: service.kind,
+          port: service.port,
+          status: service.status
+        }
+      )
+      |> Repo.all()
+      # Sorted here and not by the database, whose collation is not this order.
+      |> Enum.sort_by(&{&1.network.slug, &1.label, &1.port, &1.service_id})
+
+    paths =
+      from(reach in ReachGrant,
+        join: grantee in NodeGrant,
+        on:
+          grantee.node_id == reach.grantee_node_id and
+            grantee.organization_id == reach.organization_id,
+        where: reach.service_id in ^Enum.map(services, & &1.service_id),
+        where: reach.status == :active,
+        select:
+          {reach.service_id,
+           %{
+             id: reach.id,
+             basis: reach.basis,
+             grantee_node_id: reach.grantee_node_id,
+             grantee_label: grantee.dns_label,
+             expires_at: reach.expires_at,
+             grantee_place: grantee.status
+           }}
+      )
+      |> Repo.all()
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    for service <- services do
+      paths =
+        for path <-
+              paths
+              |> Map.get(service.service_id, [])
+              |> Enum.sort_by(&{to_string(&1.basis), &1.grantee_label, &1.id}) do
+          open? =
+            service.status == :approved and service.place == :active and
+              path.grantee_place == :active and not lapsed?(path, now)
+
+          path |> Map.drop([:grantee_place, :id]) |> Map.put(:open?, open?)
+        end
+
+      service |> Map.put(:kind, to_string(service.kind)) |> Map.put(:paths, paths)
+    end
+  end
+
+  # The renderer's own clock on a path: one with no expiry stands only on a
+  # basis that needs none.
+  defp lapsed?(%{expires_at: nil, basis: basis}, _now),
+    do: basis not in ReachGrant.unbounded_bases()
+
+  defp lapsed?(%{expires_at: %DateTime{} = expires_at}, now),
+    do: DateTime.compare(expires_at, now) != :gt
 
   defp compute_provider_exports(provider_org_id, consumer_slug) do
     case Repo.get_by(NetworkPolicy, organization_id: provider_org_id) do

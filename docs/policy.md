@@ -247,6 +247,11 @@ goes one way. The provider's devices are given nothing in the consumer, and
 no selector but `link:` matches a device that is there by a link, so `*` in
 the consumer's policy does not open it.
 
+A device that is there by a link takes no service in the consumer: none can
+be declared or approved on it there, and allowing a refused connection to it
+opens nothing. A service would be reached by paths of the consumer's own
+making, which the provider's export does not bound.
+
 Either organisation may revoke the link, with `6net link revoke`, and the
 provider may change or remove its export. Either ends the access. A device
 that came by a link cannot be exported onward to a third organisation.
