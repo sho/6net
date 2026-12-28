@@ -38,15 +38,19 @@ defmodule Sixnet.Overlay.ClaimExpiry do
   has lapsed, and neither can set, move or read the other's expiry: the writer
   finds a tenant's own live claim and nothing else.
 
-  ## The clock decides, and the sweep records
+  ## The clock decides, and a job records
 
   A claim is lapsed from the instant `expires_at` passes: every reader here
   takes a `now` and compares, as `Sixnet.Overlay.ReachGrants` does for a
-  path. `Sixnet.Overlay.ClaimExpirySweeper` records the lapse and has the
-  documents rendered again, which is when the head and the peers are told.
+  path. Recording the lapse is what has the documents rendered again, which
+  is when the head and the peers are told. A job for the claim's own
+  deadline records it (`Sixnet.Overlay.ClaimLapseWorker`), and
+  `Sixnet.Overlay.ClaimExpirySweeper`, each minute, gives the claims that
+  fall due soon their jobs and records whatever is due and unrecorded, a
+  lapse whose job was lost among them.
 
-  The sweep reads the database's clock (`clock/0`), as the renderer does, and
-  a recorded lapse is a lapse to every reader until a renewal clears it. So a
+  Both read the database's clock (`clock/0`), as the renderer does, and a
+  recorded lapse is a lapse to every reader until a renewal clears it. So a
   render that follows a recorded lapse always leaves the device out, however
   the clocks of the machines differ.
   """

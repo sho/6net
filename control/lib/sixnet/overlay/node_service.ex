@@ -72,21 +72,43 @@ defmodule Sixnet.Overlay.NodeService do
   use Sixnet.Schema
 
   import Ecto.Changeset
+  import Ecto.Query, only: [dynamic: 2]
 
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
 
-  @kinds [:db, :preview, :egress, :api, :gateway, :ssh, :desk, :vmrunner, :site_runtime]
   @statuses [:declared, :approved, :removed]
 
-  @doc "Every kind of service a node may declare — design §1, exact."
-  def kinds, do: @kinds
+  @doc "Every kind of service the control plane defines (`Sixnet.Overlay.Kinds`)."
+  def kinds, do: Kinds.names()
 
   @doc "Every status a service can hold — master plan §2.6, exact."
   def statuses, do: @statuses
 
+  @doc """
+  The services a policy has to be compiled against, as a condition on the
+  query's first binding.
+
+  Every approved one, as before. And a declared one whose kind this release has
+  no row for: `Sixnet.Overlay.Policy.Compiler` keeps every rule off its port,
+  a rule whose source is the gateway among them, which it can only do for a
+  row it was handed. A declared service of one of
+  the nine closes nothing, so it is left out as it always was.
+  """
+  @spec read_by_policy() :: Ecto.Query.dynamic_expr()
+  def read_by_policy do
+    dynamic(
+      [service],
+      service.status == :approved or
+        (service.status == :declared and service.kind not in ^Kinds.names())
+    )
+  end
+
   schema "node_services" do
-    field :kind, Ecto.Enum, values: @kinds
+    # One of `kinds/0` as an atom, or the word itself when a later release
+    # wrote a kind this one has no row for (`Sixnet.Overlay.Kinds`).
+    field :kind, Kinds.Type
     field :port, :integer
     field :destination, :string
     field :status, Ecto.Enum, values: @statuses, default: :declared

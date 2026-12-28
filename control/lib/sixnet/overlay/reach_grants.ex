@@ -48,6 +48,7 @@ defmodule Sixnet.Overlay.ReachGrants do
   alias Sixnet.Actor
   alias Sixnet.Ledger
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
@@ -58,15 +59,6 @@ defmodule Sixnet.Overlay.ReachGrants do
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
-
-  @gateway_only_kinds [:site_runtime, :vmrunner]
-
-  @doc """
-  The kinds only the gateway of their own organization reaches. The renderer
-  asks it again of every path (`Sixnet.Overlay.Render`).
-  """
-  @spec gateway_only_kinds() :: [atom()]
-  def gateway_only_kinds, do: @gateway_only_kinds
 
   @doc """
   Opens a path from a node to a declared service.
@@ -583,30 +575,39 @@ defmodule Sixnet.Overlay.ReachGrants do
     )
   end
 
-  defp permitted_source(
-         %NodeService{kind: kind, organization_id: org_id},
-         grantee_node_id,
-         %{"basis" => "platform_default"}
-       )
-       when kind in @gateway_only_kinds do
+  # Who may hold a path to this service is its kind's `reach`
+  # (`Sixnet.Overlay.Kinds`). `:closed` is a kind this release has no row
+  # for: nobody, and the refusal is the one a gateway's own service gives.
+  defp permitted_source(%NodeService{} = service, grantee_node_id, basis_fields) do
+    case Kinds.reach(service) do
+      :gateway -> its_own_gateway(service, grantee_node_id, basis_fields)
+      :closed -> {:error, :gateway_only}
+      _open_or_owner -> :ok
+    end
+  end
+
+  defp its_own_gateway(%NodeService{organization_id: org_id}, grantee_node_id, %{
+         "basis" => "platform_default"
+       }) do
     case Grants.gateway_service(org_id) do
       %NodeService{node_id: ^grantee_node_id} -> :ok
       _another_or_none -> {:error, :gateway_only}
     end
   end
 
-  defp permitted_source(%NodeService{kind: kind}, _grantee_node_id, _basis_fields)
-       when kind in @gateway_only_kinds,
-       do: {:error, :gateway_only}
-
-  defp permitted_source(%NodeService{}, _grantee_node_id, _basis_fields), do: :ok
+  defp its_own_gateway(%NodeService{}, _grantee_node_id, _basis_fields),
+    do: {:error, :gateway_only}
 
   defp fetch_service(service_id) do
     case Repo.get(NodeService, service_id) do
-      nil -> {:error, :unknown_service}
-      %NodeService{status: :removed} -> {:error, :service_removed}
-      %NodeService{kind: kind} when kind in @gateway_only_kinds -> {:error, :gateway_only}
-      %NodeService{} = service -> {:ok, service}
+      nil ->
+        {:error, :unknown_service}
+
+      %NodeService{status: :removed} ->
+        {:error, :service_removed}
+
+      %NodeService{} = service ->
+        if Kinds.for_others?(service), do: {:ok, service}, else: {:error, :gateway_only}
     end
   end
 

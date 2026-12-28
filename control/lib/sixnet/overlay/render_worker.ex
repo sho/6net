@@ -853,12 +853,20 @@ defmodule Sixnet.Overlay.RenderWorker do
         Enum.map(gateways, fn {_org_id, service} -> service.id end) ++
         List.wrap(org_egress.selected_service_id)
 
+    # What a policy is compiled against is the same at both ends of a rule, or
+    # one end is told of a port the other keeps shut.
+    for_a_policy =
+      dynamic(
+        [service],
+        service.organization_id in ^policy_org_ids and ^NodeService.read_by_policy()
+      )
+
     NodeService
     |> where(
       [service],
-      service.node_id == ^node_id or service.id in ^Enum.uniq(named) or
-        (service.organization_id in ^policy_org_ids and service.status == :approved)
+      service.node_id == ^node_id or service.id in ^Enum.uniq(named)
     )
+    |> or_where(^for_a_policy)
     |> join(:inner, [service], org in assoc(service, :organization), on: is_nil(org.closed_at))
     |> preload(:organization)
     |> Repo.all()

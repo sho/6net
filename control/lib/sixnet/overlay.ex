@@ -155,7 +155,7 @@ defmodule Sixnet.Overlay do
     * an unknown event **KIND** is ignored. A stream written by a newer deploy
       must not break an older reader mid-rollout, and the events an older
       reducer does understand still fold to a state it can act on.
-    * an unknown enum **VALUE** inside a known kind raises. `kind`, `basis` and
+    * an unknown enum **VALUE** inside a known kind raises. `basis` and
       `status` are `Ecto.Enum` columns whose vocabularies are closed and
       spelled out clause by clause; a payload naming something else is not a
       newer deploy's word, it is a corrupt stream, and a projection written
@@ -163,6 +163,11 @@ defmodule Sixnet.Overlay do
 
   So every reducer here ends its `apply_kind/3` with a total catch-all, and
   none of its value-mapping helpers has a last clause.
+
+  A service's own `kind` is the one exception, because it is not an enum: it
+  is a word, and a newer deploy may define one this deploy has no row for. It
+  folds and loads as the word it is, and such a service is reached by nobody
+  (`Sixnet.Overlay.Kinds`).
 
   ## Who may change an organization's overlay
 
@@ -271,6 +276,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.Health
   alias Sixnet.Overlay.Inspection
+  alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.NetworkPolicy
   alias Sixnet.Overlay.Node
@@ -838,8 +844,8 @@ defmodule Sixnet.Overlay do
   Only `Sixnet.Overlay.OwnerReach.kinds/0` come through this door — `api`,
   `ssh` and `desk`, the kinds a person opens to their own other machines — and
   anything else is `{:error, :kind_not_allowed}`. The platform's gateway
-  reaches the `api` as it reaches every node's own, and never the `ssh`
-  (`Sixnet.Overlay.OwnerReach.owner_only_kinds/0`).
+  reaches the `api` as it reaches every node's own, and never the `ssh` or
+  the `desk` (`Sixnet.Overlay.Kinds.for_gateway?/1`).
 
   `node_ref` is an overlay address, a node id or a DNS label, resolved in the
   scope's organization and nowhere else. The checks run in this order, and
@@ -1197,9 +1203,12 @@ defmodule Sixnet.Overlay do
        it is, whatever its kind; one still waiting that is of another kind is
        `{:error, :kind_mismatch}`, so an Allow never approves a listener
        nobody asked it for. When the source is the organization's gateway
-       and the service is of a kind `OwnerReach.owner_only_kinds/0` names
-       (`ssh`), it is `{:error, :not_for_gateway}` and nothing is kept: the
-       gateway reaches a person's `api`, never their `ssh`;
+       and the service is of a kind the gateway is given no path to
+       (`Sixnet.Overlay.Kinds.for_gateway?/1`: `ssh`, `desk`, and a kind this
+       release has no row for), it is `{:error, :not_for_gateway}` and nothing
+       is kept: the gateway reaches a person's `api`, never their `ssh`. From
+       any other source, a live service of a kind with no row is
+       `{:error, :not_allowable}`: nobody reaches it;
     2. approved, when the caller manages the organization — otherwise it
        waits for an admin, as every service a member declares does;
     3. the path: `:this_machine` is an `explicit` grant from the source
@@ -1243,6 +1252,7 @@ defmodule Sixnet.Overlay do
              :ok <- not_a_desk_door(destination, refusal.port, edge),
              {:ok, service} <- Services.declare_or_reenter(actor, destination.node, attrs),
              :ok <- not_for_gateway(source, service),
+             :ok <- reached_by_somebody(service),
              {:ok, service} <- approve_to_allow(viewer, actor, service, kind),
              {:ok, opened} <- open_allowed(actor, reach, choice, source.node, service) do
           {:ok, %{service: service, approved?: service.status == :approved, opened: opened}}
@@ -1309,17 +1319,25 @@ defmodule Sixnet.Overlay do
     if Refusals.allowable?(destination), do: :ok, else: {:error, :not_allowable}
   end
 
-  # The gateway reaches a person's `api`, never what is theirs alone
-  # (`OwnerReach.owner_only_kinds/0`). Asked of the service the Allow lands
+  # The gateway reaches a person's `api`, never what is theirs alone (`ssh`,
+  # `desk`), nor a kind this release has no row for
+  # (`Sixnet.Overlay.Kinds.for_gateway?/1`). Asked of the service the Allow lands
   # on, not of the kind picked: an approved `ssh` already on the port is used
   # as it is, whatever kind the person chose.
   defp not_for_gateway(%NodeGrant{node_id: source_id, organization_id: org_id}, service) do
-    with true <- service.kind in OwnerReach.owner_only_kinds(),
+    with false <- Kinds.for_gateway?(service),
          %NodeService{node_id: ^source_id} <- Grants.gateway_service(org_id) do
       {:error, :not_for_gateway}
     else
       _not_the_gateway -> :ok
     end
+  end
+
+  # A service of a kind this release has no row for is reached by nobody, so
+  # no Allow opens its port, from whatever machine and with whatever reach.
+  # The same refusal as a destination no Allow lands on, and nothing is kept.
+  defp reached_by_somebody(%NodeService{} = service) do
+    if Refusals.reached_by_nobody?(service), do: {:error, :not_allowable}, else: :ok
   end
 
   defp allowable_kind(%NodeGrant{} = destination, kind) do

@@ -378,6 +378,63 @@ defmodule SixnetWeb.Api.PolicyCallsTest do
       assert refusals(ctx, ctx.person) == []
     end
 
+    # A later release may turn a service into a kind of its own. The path an
+    # Allow opened stands as a row, and reaches nothing: nobody reaches a kind
+    # with no row. So the edge is listed again, its page says the port is
+    # shut and offers nothing, and an Allow is refused with a word the route
+    # already answers.
+    test "into a port that holds a kind this release has no row for: listed, shut, and no Allow",
+         ctx do
+      path = "#{ctx.base}/refusals/#{ctx.refusal}"
+      as_person = acting(ctx.person)
+      body = %{reach: "this_machine", kind: "api", expires_at: in_an_hour()}
+
+      assert %{"opened" => "now", "service" => %{"id" => service}} =
+               call!(ctx.credential, :post, "#{path}/allow", 200, body, as_person)
+
+      assert refusals(ctx, ctx.person) == []
+
+      assert %{"open" => %{"until" => _at}, "kinds" => ["api"]} =
+               call!(ctx.credential, :get, path, 200, %{}, as_person)
+
+      declared = %{
+        "node_id" => ctx.to,
+        "organization_id" => ctx.network,
+        "kind" => "printer",
+        "port" => 8080,
+        "destination" => nil,
+        "desk_machine_id" => nil
+      }
+
+      {:ok, _appended, %{kind: "printer", status: :approved}} =
+        Sixnet.Ledger.append_now_projected(
+          Repo,
+          NodeServiceEvent.ledger_spec(),
+          service,
+          Sixnet.Actor.system(:test, network_id: ctx.network),
+          [%{kind: "declared", payload: declared}, %{kind: "approved", payload: %{}}],
+          organization_id: ctx.network
+        )
+
+      refute allowed?(ctx)
+
+      id = ctx.refusal
+      assert [%{"id" => ^id, "can_allow" => false}] = refusals(ctx, ctx.person)
+
+      assert %{
+               "open" => nil,
+               "kinds" => [],
+               "proposed_kind" => nil,
+               "can_allow" => false,
+               "service" => %{"kind" => "printer", "state" => "approved"}
+             } = call!(ctx.credential, :get, path, 200, %{}, as_person)
+
+      assert %{"error" => "not_allowable"} =
+               call!(ctx.credential, :post, "#{path}/allow", 409, body, as_person)
+
+      refute allowed?(ctx)
+    end
+
     test "need a person of this tenant as the actor", ctx do
       elsewhere = credential!()
       stranger = member!(elsewhere, network!(elsewhere))

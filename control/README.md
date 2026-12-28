@@ -158,6 +158,26 @@ Rolling the release back needs nothing: the tables are left, and unread.
 Rolling the migration back drops them, and the numbers with them; they are
 filled again from the stored revisions the next time this release runs.
 
+### Rolling back to this release from a later one
+
+A service's kind is stored as a word. A later release may write a word this
+one has no answers for. This release reads such a service, lists it with its
+word, and lets nobody reach it: no path to it is given or rendered, and no
+policy opens its port, from the moment it is declared until it is removed.
+
+That is true of everything rendered from then on. It is not true of the Worlds
+the later release stored. A node's World is rendered again when an event says
+something of its changed, and a change of release is no event, so a World that
+opened such a service's port stays open until its node is next rendered. After
+the rollback, once the service is running this release, render every node:
+
+    bin/sixnet eval 'Sixnet.Release.rerender()'
+
+It queues a render of every active node and the running service does them. A
+node whose World would not change gets no new revision, so it is safe to run
+again. Until a node's render is done, `GET /check` already answers by this
+release's rules, and the node's stored World is the later release's.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
@@ -1270,11 +1290,17 @@ nothing has ended:
   path with the expiry of its own it had. It is still in `GET /nodes`, with
   `claim_lapsed` true.
 
-The lapse is taken from the device's World within a minute or so of the
-time: a job every minute records the claims that have come due, by the
-database's clock, and has the device and every node of those networks
-rendered again. A recorded lapse stays one until the claim is renewed,
-whatever a machine's clock says. It does not wait for anything in another
+The lapse is taken from the device's World at the time, as soon as the job
+queue gets to it: a job for the claim's own deadline records the lapse, by
+the database's clock, and has the device and every node of those networks
+rendered again. A job every minute gives each claim that falls due in the
+minute to come its job, and records any lapse that has come due and is not
+recorded, so a lapse whose own job was lost or late waits a minute or so, as
+every lapse once did. When more than a thousand claims fall due inside the
+minute or so that job looks ahead, the soonest thousand lapse at their
+deadline and the rest within the minute, as before. A recorded lapse stays
+one until the claim is renewed, whatever a machine's clock says. It does not
+wait for anything in another
 tenant's networks: a device that cannot be rendered whole, because another
 network it is in has no gateway for the moment, is still written without
 what it lost. That is so too for a closed network and a removed device.

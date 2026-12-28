@@ -30,9 +30,13 @@ and a test keeps the [worked example](#a-worked-example) and the
   way across is a [link](#links-between-organisations), which both
   organisations must agree to.
 - **A policy cannot reach what is the gateway's alone.** `*` does not include
-  the organisation's gateway. A port that only the gateway may reach (a
-  service of kind `site_runtime` or `vmrunner`) is taken out of every rule
-  whose source is not the gateway.
+  the organisation's gateway. A port that only the gateway may reach (an
+  approved service of kind `site_runtime` or `vmrunner`) is taken out of every
+  rule whose source is not the gateway.
+- **A policy cannot reach a service of a kind this release does not know.** A
+  later release may have written a service whose kind this one has no answers
+  for. Its port is taken out of every rule, whatever the rule's source, the
+  gateway included, from the moment it is declared until it is removed.
 
 ## The document
 
