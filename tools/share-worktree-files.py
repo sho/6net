@@ -38,6 +38,7 @@ import ctypes
 import fcntl
 import filecmp
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -133,14 +134,15 @@ def main(argv):
             path = os.path.join(worktree, rel)
             try:
                 before = os.lstat(path)
-                if before.st_nlink != 1 or before.st_size == 0:
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size == 0:
                     continue
                 offset = device_offset(path)
                 result = "differs"
                 for reference in references:
                     original = os.path.join(reference, rel)
                     try:
-                        if os.path.islink(original) or os.path.getsize(original) != before.st_size:
+                        there = os.lstat(original)
+                        if not stat.S_ISREG(there.st_mode) or there.st_size != before.st_size:
                             continue
                         if device_offset(original) == offset:
                             result = "already"
@@ -161,6 +163,8 @@ def main(argv):
                     own += 1
             except FileNotFoundError:
                 raced += 1  # deleted while this ran
+            except OSError:
+                own += 1  # a file this account may not read
         shared += count
         saved += size
         if count and len(worktrees) > 1:
