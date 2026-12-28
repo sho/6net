@@ -131,7 +131,12 @@ func run(ctx context.Context) int {
 	go control.Serve(listener)
 	defer control.Close()
 
-	return fail(state.Exclusive(dir, func(store *state.Store) error {
+	// Held as the daemon holds it, and by the same name: the path is made
+	// plain by the client's own code before the directory is taken, as
+	// `6net serve` has it made plain before anything else. A path given with
+	// `x/..` in it is then the directory beside x for the lock, the identity
+	// and the unit alike (scenario n starts a device by such a path).
+	return fail(state.Exclusive(p.Resolve().StateDir, func(store *state.Store) error {
 		return serve.Run(ctx, serve.Options{StateDir: store.Dir, Hostname: hostname, Product: p}, deps)
 	}))
 }

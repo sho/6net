@@ -1337,10 +1337,10 @@ scenario_n() {
   # where it is taken, so the daemon's identity is in the directory beside
   # x, and that is the directory a service on that path runs.
   #
-  # There is no step that shows `leave` refused as busy while that daemon
-  # runs, and none is meant: the harness's daemon takes no lock on its
-  # directory, as `6net serve` does, so there is nothing here to refuse.
-  # That the lock is in the same plain directory is the client's own tests'.
+  # The harness's daemon holds its directory as `6net serve` does, and takes
+  # it by the plain path: started on the path as given, it would be refused
+  # before it joined. There is no step here that shows `leave` refused as
+  # busy while that daemon runs; that is the client's own tests'.
   local roundabout=$RUN/dev/x/../n2
   mkdir -p "$RUN/far/sub"
   ln -s "$RUN/far/sub" "$RUN/dev/x"
