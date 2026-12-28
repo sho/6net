@@ -659,10 +659,11 @@ func TestSiteRuntimeCustomTrustedSocketBindsAndRejectsMismatchedSocket(t *testin
 	h.echo()
 	h.forwarder.Spec = spec
 	h.forwarder.SiteRuntimeSocket = gentilitySocket
-	var dialledSocket string
+	// Written by the forwarder's goroutine and read by this one.
+	var dialledSocket atomic.Value
 	h.forwarder.Dial = func(ctx context.Context, socket string) (net.Conn, error) {
 		h.dials.Add(1)
-		dialledSocket = socket
+		dialledSocket.Store(socket)
 		return dialUnix(ctx, h.socket)
 	}
 	h.apply(siteDocument())
@@ -673,8 +674,8 @@ func TestSiteRuntimeCustomTrustedSocketBindsAndRejectsMismatchedSocket(t *testin
 	if got, err := roundTrip(h.connect(), "gentility"); err != nil || got != "GENTILITY\n" {
 		t.Fatalf("roundTrip = (%q, %v)", got, err)
 	}
-	if dialledSocket != gentilitySocket {
-		t.Fatalf("dialled socket = %q, want %q", dialledSocket, gentilitySocket)
+	if dialled, _ := dialledSocket.Load().(string); dialled != gentilitySocket {
+		t.Fatalf("dialled socket = %q, want %q", dialled, gentilitySocket)
 	}
 
 	// A mismatched Spec.Socket must still be rejected even when SiteRuntimeSocket is set.

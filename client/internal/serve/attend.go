@@ -173,12 +173,19 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		defer forwarder.Stop()
 	}
 
+	local, err := serveMachine(opts, a.Session.Node, logf)
+	if err != nil {
+		return err
+	}
+	defer local.stop()
+
 	refreshHook := func(document *config.Document) {
 		if opts.Lifecycle != nil {
 			if err := g.update(ctx, opts.Lifecycle, a, document); err != nil {
 				logf("lifecycle update: %v", err)
 			}
 		}
+		local.apply(ctx, document)
 	}
 	var floor floorNotice
 	return follow(ctx, configs, forwarder, func(document *config.Document) error {

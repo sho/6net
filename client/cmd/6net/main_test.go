@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet"
@@ -114,6 +116,64 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 	}
 	if err := command(t.Context(), []string{"serve", "--userspace"}, nil, &out, &out, check, accountDeps{}); err == nil || !strings.Contains(err.Error(), "not enrolled") {
 		t.Fatalf("userspace did not reach state check: %v", err)
+	}
+}
+
+// --socks5 and --forward-shares are for a node in userspace, and the proxy
+// listens only on this machine. Each refusal is made before anything is
+// joined, and is a usage error: a supervisor does not start it again.
+func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
+	check := func(sixnet.Service) error { return nil }
+	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
+	password := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(password, []byte("open sesame, open sesame\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Short enough to be one a person chose, and so to be guessed: nothing
+	// counts the wrong ones.
+	chosen := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(chosen, []byte("open sesame\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"serve", "--userspace", "--socks5", "127.0.0.1:1080", "--socks5-password-file", chosen},
+		{"serve", "--userspace", "--socks5", "unix:/" + strings.Repeat("a-long-directory/", 8) + "socks"},
+		{"serve", "--socks5", "127.0.0.1:1080"},
+		{"serve", "--interface", "--socks5", "127.0.0.1:1080"},
+		{"serve", "--forward-shares"},
+		{"serve", "--userspace", "--socks5", "0.0.0.0:1080"},
+		{"serve", "--userspace", "--socks5", "[::]:1080"},
+		{"serve", "--userspace", "--socks5", "192.168.1.5:1080"},
+		{"serve", "--userspace", "--socks5", "localhost:1080"},
+		{"serve", "--userspace", "--socks5", "unix:relative/socket"},
+		{"serve", "--userspace", "--socks5-password-file", password},
+		{"serve", "--userspace", "--socks5", "127.0.0.1:1080", "--socks5-password-file", filepath.Join(t.TempDir(), "missing")},
+		{"join", "--userspace", "--socks5", "127.0.0.1:1080", "--origin", "https://control.example", "-"},
+	} {
+		var out bytes.Buffer
+		err := command(t.Context(), args, strings.NewReader(""), &out, &out, check, accountDeps{})
+		// Not being enrolled is a usage error too, and is not the one meant:
+		// these are refused before the state directory is looked at.
+		if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage || strings.Contains(err.Error(), "not enrolled") {
+			t.Errorf("%v: %v, want a usage error about the flags", args, err)
+		}
+		if strings.Contains(fmt.Sprint(err), "sesame") {
+			t.Errorf("%v: the refusal carries the password: %v", args, err)
+		}
+	}
+
+	// What it does take reaches the state check, which is the first thing
+	// that needs an enrolment.
+	for _, args := range [][]string{
+		{"serve", "--userspace", "--socks5", "127.0.0.1:0", "--forward-shares"},
+		{"serve", "--userspace", "--socks5", "[::1]:1080", "--socks5-password-file", password},
+		{"serve", "--userspace", "--socks5", "unix:/run/6net/socks"},
+		{"serve", "--userspace", "--forward-shares"},
+	} {
+		var out bytes.Buffer
+		if err := command(t.Context(), args, nil, &out, &out, check, accountDeps{}); err == nil || !strings.Contains(err.Error(), "not enrolled") {
+			t.Errorf("%v did not reach the state check: %v", args, err)
+		}
 	}
 }
 

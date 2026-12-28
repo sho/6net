@@ -3,14 +3,17 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f, m and t drive it as
+# The control plane has two tenants here. Scenarios a to f, k to m and t drive it as
 # the first, a script with a credential, over /api/v1. Scenarios g to j go through
 # the second, the accounts service: a person signs in there with the link in a
 # mail, and each of their devices joins with `6net login`. Scenarios p to s
 # are about one device that both tenants hold.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
-# that this file asks to listen and to fetch.
+# that this file asks to listen and to fetch. In scenarios k and l one device
+# is `6net serve --userspace` itself, and what is asked of it is asked by a
+# program on this machine: curl through its proxy, and a listener behind a
+# port it shares.
 
 title_a="two devices, one organisation: closed until shared, and only the shared port"
 title_b="one device in two organisations: an address and a peer in each, and no way across"
@@ -22,6 +25,8 @@ title_g="a person signs in, and their devices join with 6net login and reach eac
 title_h="a device of each tenant: neither reaches the other"
 title_i="a device removed on the accounts home page loses the network and stops"
 title_j="a device that joined with 6net login leaves, and its person's other device stays"
+title_k="a device with no interface: a program on its machine reaches 6net through its proxy, and nothing else"
+title_l="a device with no interface: a port it shares reaches the program behind it"
 title_m="a tenant's claim on a device lapses and is renewed: out of the organisation, and back as it was"
 title_p="a device on 6net is added to a second tenant's organisation, in either order, and each tenant takes it back alone"
 title_q="a device added to a second organisation while its daemon runs is told of it at once"
@@ -41,10 +46,17 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # account), and the control plane's own commands (control_eval in stack/run).
 
 # A scenario that fails because the product is wrong is named here with the
-# evidence, as `known_<letter>="what is wrong, and where it is reported"`. It
-# is still run. It then counts as expected while it fails, and as a failure of
-# the run when it passes, so the line is removed with the fix. README.md has
-# each one under "What it found".
+# evidence, in two lines:
+#
+#   known_<letter>_step="words of the step that fails"
+#   known_<letter>="what is wrong, and where it is reported"
+#
+# The first is a part of what that step says when it fails (the line that
+# begins NO), as it stands, with no pattern in it. The scenario is still run.
+# It counts as expected only while it fails at that step. It is a failure of
+# the run when it fails anywhere else, or stops without a step saying why,
+# because that is something else that is wrong; and when it passes, so the
+# lines are removed with the fix. README.md has each one under "What it found".
 
 # ---------------------------------------------------------------------------
 
@@ -59,7 +71,13 @@ seen() {
   printf '   !!  %s\n' "$*"
   printf '%s\n' "$*" >> "$RUN/seen"
 }
-fail() { printf '   NO  %s\n' "$*" >&2; exit 1; }
+# fail WHAT: the step that failed, said and kept, and the scenario ends.
+# run_scenarios reads what was kept to tell an expected failure from another.
+fail() {
+  printf '   NO  %s\n' "$*" >&2
+  printf '%s\n' "$*" > "$RUN/failed"
+  exit 1
+}
 uuid() { (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]'; }
 later() { jq -rn 'now + 3600 | todate'; }
 
@@ -106,7 +124,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme t-acme u-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme p-acme q-acme r-acme s-acme t-acme u-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -554,6 +572,125 @@ holds() {
 }
 
 # ---------------------------------------------------------------------------
+# A device with no interface, as a person runs one: `6net serve --userspace`
+# itself and not the probe, so that what carries a program's traffic is the
+# client and nothing of the harness's.
+
+# daemon NAME [ARGUMENTS...]: starts `6net serve --userspace` with them, on
+# the device's state directory.
+daemon() {
+  local name=$1
+  shift
+  grep -c 'config rev [0-9]* applied' "$RUN/log/dev-$name.log" > "$RUN/dev/$name.applied" 2>/dev/null || true
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1
+    exec "$RUN/bin/6net" serve --userspace --state-dir "$RUN/dev/$name" "$@"
+  ) >> "$RUN/log/dev-$name.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-$name"
+}
+
+# up NAME: waits for the daemon started last to have joined and to have
+# applied a config document, which is when it carries anything.
+up() {
+  local deadline=$((SECONDS + 150)) before
+  before=$(cat "$RUN/dev/$1.applied" 2>/dev/null || echo 0)
+  until [ "$(grep -c 'config rev [0-9]* applied' "$RUN/log/dev-$1.log")" -gt "$before" ] &&
+    "$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -er .node_id > "$RUN/dev/$1.node"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$1 did not join"
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+      fail "$1 stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    sleep 0.3
+  done
+}
+
+# client NAME NETWORK PERSON [ARGUMENTS...]: enrols a device of the person's,
+# stages the enrolment with `6net join --stage`, which touches the state
+# directory and nothing else, and serves it with the arguments.
+client() {
+  local name=$1 net=$2 who=$3
+  shift 3
+  mkdir -m 700 "$RUN/dev/$name"
+  api_ok POST "/networks/$net/members/$who/enrollments" "$(jq -n --arg l "$name" '{label: $l}')" \
+    > "$RUN/dev/$name.enrollment"
+  "$RUN/bin/6net" join --stage --userspace --origin "$CONTROL" --state-dir "$RUN/dev/$name" \
+    --file "$RUN/dev/$name.enrollment" > "$RUN/log/dev-$name.log" 2>&1 ||
+    fail "6net join --stage refused the enrolment: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+  daemon "$name" "$@"
+  up "$name"
+}
+
+# through DEVICE URL [CURL-ARGUMENTS...]: one request from a program on this
+# machine through the device's proxy. The body on stdout, and curl's exit
+# status in $RUN/curl.status: 0 when the far end answered, 97 when the proxy
+# would not or could not connect. $RUN/dev/DEVICE.proxy is the proxy's URL as
+# curl takes it, and $RUN/dev/DEVICE.curlrc what else curl is told, which is
+# where a password goes and a command line is not.
+through() {
+  local name=$1 url=$2 code=0
+  shift 2
+  : >> "$RUN/dev/$name.curlrc"
+  curl -sS --max-time 15 -K "$RUN/dev/$name.curlrc" --proxy "$(cat "$RUN/dev/$name.proxy")" \
+    -o "$RUN/curl.body" "$@" "$url" 2> "$RUN/curl.error" || code=$?
+  echo "$code" > "$RUN/curl.status"
+  [ "$code" != 0 ] || cat "$RUN/curl.body"
+}
+
+# carried WHAT DEVICE PEER PEER-ADDRESS PORT: the peer's port answers a
+# program through the device's proxy. Tried for half a minute, as reaches is.
+carried() {
+  local deadline=$((SECONDS + 30)) got
+  while :; do
+    got=$(through "$2" "http://[$4]:$5/")
+    [ "$got" = "$3:$5" ] && break
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$1: a program got no answer from $3 on $5 through $2's proxy ($(head -c 200 "$RUN/curl.error"))"
+    sleep 0.5
+  done
+  ok "$1"
+}
+
+# refused WHAT DEVICE URL [CURL-ARGUMENTS...]: the proxy answers that it will
+# not, or cannot, connect. Only that counts: a proxy that is not there is not
+# a refusal.
+refused() {
+  refusal "$@"
+  ok "$1"
+}
+
+refusal() {
+  local what=$1 name=$2 url=$3
+  shift 3
+  through "$name" "$url" "$@" > /dev/null
+  [ "$(cat "$RUN/curl.status")" = 97 ] ||
+    fail "$what: curl ended $(cat "$RUN/curl.status") and not 97, the proxy's refusal ($(head -c 200 "$RUN/curl.error"))"
+}
+
+# declined WHAT DEVICE URL WHY [CURL-ARGUMENTS...]: refused, and by the proxy
+# itself, which dialled nothing. curl is told the same of a destination the
+# proxy would not dial and of one it dialled in vain, so `refused` cannot tell
+# them apart. The device's log can: it gives WHY only for the first. A device
+# writes only so many lines about its clients at a time, so a refusal whose
+# line was held back is asked for again.
+declined() {
+  local what=$1 name=$2 url=$3 why=$4 deadline=$((SECONDS + 60)) seen try
+  shift 4
+  while :; do
+    seen=$(wc -l < "$RUN/log/dev-$name.log")
+    refusal "$what" "$name" "$url" "$@"
+    for try in 1 2 3 4 5 6 7 8 9 10; do
+      if tail -n "+$((seen + 1))" "$RUN/log/dev-$name.log" | grep -F 'socks5:' | grep -qF -- "$why"; then
+        ok "$what"
+        return 0
+      fi
+      sleep 0.2
+    done
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$what: it was refused, but the device did not say that the proxy would not dial it ($why)"
+    sleep 3
+  done
+}
+
+# ---------------------------------------------------------------------------
 
 scenario_a() {
   local net ada bob a b path
@@ -945,6 +1082,127 @@ scenario_j() {
   [ "$(client_state j1)" = live ] || fail "the device that did not leave is no longer live"
   [ "$(held j1)" = "$a" ] || fail "the device that did not leave no longer holds $a"
   ok "the person's other device is still listed, still live, and still holds $a"
+}
+
+scenario_k() {
+  local net ada bob a b socket mode
+  net=$(net k-acme)
+  ada=$(person k-ada "$net")
+  bob=$(person k-bob "$net")
+  device k2 "$net" "$bob"
+  client k1 "$net" "$ada" --socks5 "127.0.0.1:$SOCKS_PORT"
+  echo "socks5://127.0.0.1:$SOCKS_PORT" > "$RUN/dev/k1.proxy"
+  a=$(address k1 "$net")
+  b=$(address k2 "$net")
+  listen k2 "$b" 8080
+  listen k2 "$b" 8081
+  ok "6net serve --userspace --socks5 joined as $a"
+
+  grep -q 'with no password: any user or process on this machine can act as this device' "$RUN/log/dev-k1.log" ||
+    fail "it did not say who can use a proxy on a loopback port with no password"
+  ok "it says that any user or process on the machine can use a loopback port with no password"
+
+  # What the proxy will not dial. The control plane answers on this machine,
+  # so only the proxy stands between a program and it.
+  curl -fsS --max-time 10 -o /dev/null "$CONTROL/healthz" || fail "the control plane does not answer directly"
+  declined "an address outside 6net's range is refused, with nothing dialled: this machine" \
+    k1 "$CONTROL/healthz" "refused 127.0.0.1:$CONTROL_PORT: outside"
+  declined "and so is a name, which the proxy does not look up" \
+    k1 "http://localhost:$CONTROL_PORT/healthz" "names are not looked up" --proxy "socks5h://127.0.0.1:$SOCKS_PORT"
+  declined "and an IPv4 address written as IPv6" \
+    k1 "http://[::ffff:127.0.0.1]:$CONTROL_PORT/healthz" ": outside"
+  declined "and the device's own address: the proxy reaches other devices, not this machine" \
+    k1 "http://[$a]:8080/" "refused [$a]:8080: it is this device's own address"
+
+  refused "nothing is reachable through the proxy before anything is shared" k1 "http://[$b]:8080/"
+  share k2 "$net" 8080 k1 > /dev/null
+  carried "a program reaches the shared port through the proxy" k1 k2 "$b" 8080
+  refused "a port that was not shared does not answer through it" k1 "http://[$b]:8081/"
+  carried "the shared port still answers after the refusals" k1 k2 "$b" 8080
+
+  # Again, on a unix socket and with a password.
+  stops k1
+  socket=$RUN/dev/k1.socks
+  secret socks-k1 24
+  daemon k1 --socks5 "unix:$socket" --socks5-password-file "$RUN/secrets/socks-k1"
+  up k1
+  mode=$(stat -c %a "$socket" 2> /dev/null || stat -f %Lp "$socket")
+  [ -S "$socket" ] && [ "$mode" = 600 ] || fail "the proxy's socket has mode $mode, not 600"
+  ok "started again on a unix socket, which only its owner can open (mode $mode)"
+
+  echo "socks5://localhost$socket" > "$RUN/dev/k1.proxy"
+  refused "a program without the password is refused" k1 "http://[$b]:8080/"
+  printf 'proxy-user = "6net:%s"\n' "$(cat "$RUN/secrets/socks-k1")" > "$RUN/dev/k1.curlrc"
+  carried "a program with the password reaches the shared port" k1 k2 "$b" 8080
+  if grep -qF "$(cat "$RUN/secrets/socks-k1")" "$RUN/log/dev-k1.log"; then
+    fail "the password is in the device's log"
+  fi
+}
+
+scenario_l() {
+  local net ada bob a b port=$LOCAL_PORT service deadline
+  net=$(net l-acme)
+  ada=$(person l-ada "$net")
+  bob=$(person l-bob "$net")
+  device l2 "$net" "$bob"
+  b=$(address l2 "$net")
+
+  # A program on this machine that knows nothing of 6net.
+  "$RUN/bin/stackprobe" --answer "127.0.0.1:$port" --say "l1:$port" >> "$RUN/log/dev-l1-program.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-l1-program"
+
+  # With the proxy as well, as a container that does both runs it.
+  client l1 "$net" "$ada" --forward-shares --socks5 "127.0.0.1:$SOCKS_PORT"
+  echo "socks5://127.0.0.1:$SOCKS_PORT" > "$RUN/dev/l1.proxy"
+  a=$(address l1 "$net")
+  ok "6net serve --userspace --forward-shares --socks5 joined as $a"
+
+  blocked "nothing is reachable before anything is shared" l2 "$b" "$a" "$port"
+  share l1 "$net" "$port" l2 > /dev/null
+  reaches "the shared port reaches the program on this machine's port $port" l2 "$b" l1 "$a" "$port"
+
+  # The device's own proxy is no way round. A program on this machine that
+  # asked it for the device's own address would arrive at the shared port as
+  # the device itself, past every rule about who may reach it.
+  declined "the device's own proxy does not reach the port it shares" \
+    l1 "http://[$a]:$port/" "refused [$a]:$port: it is this device's own address"
+
+  # The control plane listens on this machine too, and nobody shared it.
+  blocked "a port on this machine that was not shared stays closed" l2 "$b" "$a" "$CONTROL_PORT"
+
+  # The proxy's port is never carried, even shared: a peer that reached it
+  # would leave through this device as this device.
+  share l1 "$net" "$SOCKS_PORT" l2 > /dev/null
+  deadline=$((SECONDS + 30))
+  until grep -qF "share: [$a]:$SOCKS_PORT is not carried, it is this node's own SOCKS5 port" "$RUN/log/dev-l1.log"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the device did not say that it does not carry its proxy's port"
+    sleep 0.3
+  done
+  if grep -qF "share: carrying [$a]:$SOCKS_PORT " "$RUN/log/dev-l1.log"; then
+    fail "the device carries its own proxy's port to a peer"
+  fi
+  ok "the proxy's own port is not carried when it is shared, and the device says why"
+
+  service=$(api_ok GET "/networks/$net/services" |
+    jq -er --arg n "$(node l1)" --argjson p "$port" '.services[] | select(.node_id == $n and .port == $p) | .id')
+  api_ok DELETE "/networks/$net/services/$service" > /dev/null
+  blocked "the port closes when the share is removed" l2 "$b" "$a" "$port"
+  deadline=$((SECONDS + 30))
+  until grep -qF "share: [$a]:$port is no longer shared, closed" "$RUN/log/dev-l1.log"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the device did not say that it stopped carrying the port"
+    sleep 0.3
+  done
+  ok "the device stopped carrying it, and says so"
+
+  share l1 "$net" "$port" l2 > /dev/null
+  reaches "shared again, it answers again" l2 "$b" l1 "$a" "$port"
+
+  # The same device without --forward-shares: the share and the path are
+  # still there, and nothing on the machine can hear them.
+  stops l1
+  daemon l1
+  up l1
+  blocked "without --forward-shares the same share reaches nothing" l2 "$b" "$a" "$port"
 }
 
 # claim NODE: the tenant's claim on the device as the control plane has it,
@@ -1781,18 +2039,23 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m g h i j p q r s u t"
+ORDER="f a b c d e k l m g h i j p q r s u t"
 
 run_scenarios() { # "a,c" or nothing for all
-  local wanted=${1:-} id title known code failed=0 lines= prepared=
+  local wanted=${1:-} id title known step said code failed=0 lines= prepared=
   for id in $ORDER; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
     if [ "$id" != f ] && [ -z "$prepared" ]; then
       (prepare_networks "$wanted") || die "the scenarios' organisations could not be made"
       prepared=1
     fi
-    eval "title=\$title_$id known=\${known_$id:-}"
+    eval "title=\$title_$id known=\${known_$id:-} step=\${known_${id}_step:-}"
+    [ -z "$known" ] || [ -n "$step" ] ||
+      die "known_$id has no known_${id}_step: a mark names the step that is expected to fail"
+    [ -z "$step" ] || [ -n "$known" ] ||
+      die "known_${id}_step has no known_$id: a mark says what is wrong, and where it is reported"
     say "$id. $title"
+    rm -f "$RUN/failed"
     # In the background and waited for, so that a signal to this script is
     # acted on at once and not when the scenario ends.
     (
@@ -1804,13 +2067,27 @@ run_scenarios() { # "a,c" or nothing for all
     wait $! || code=$?
     rm -f "$RUN/pids/scenario"
     stop_devices
+    said=
+    [ ! -s "$RUN/failed" ] || said=$(cat "$RUN/failed")
     case "$code:${known:+known}" in
       0:) lines="$lines"$'\n'"PASS  $id  $title" ;;
       0:known)
         failed=1
         lines="$lines"$'\n'"FAIL  $id  $title (it passes now: remove known_$id, which says: $known)"
         ;;
-      *:known) lines="$lines"$'\n'"XFAIL $id  $title (expected: $known)" ;;
+      *:known)
+        case $said in
+          *"$step"*) lines="$lines"$'\n'"XFAIL $id  $title (expected: $known)" ;;
+          '')
+            failed=1
+            lines="$lines"$'\n'"FAIL  $id  $title (it stopped with no step saying why, and known_$id expects: $step)"
+            ;;
+          *)
+            failed=1
+            lines="$lines"$'\n'"FAIL  $id  $title (not the failure known_$id expects, which is at: $step)"
+            ;;
+        esac
+        ;;
       *)
         failed=1
         lines="$lines"$'\n'"FAIL  $id  $title"
