@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -289,4 +290,180 @@ func TestListenSurvivesAnAddressReadThatFails(t *testing.T) {
 	}
 
 	t.Error("the loop never bound the address once the netmap could be read again")
+}
+
+// held is a connection a device holds to the gateway, read from the device's
+// end: closed says whether the gateway has closed it.
+type held struct {
+	conn net.Conn
+}
+
+// dial opens a connection to the listener for address as a device does, and
+// writes one request on it without waiting for the answer.
+func dial(t *testing.T, binder *binder, address netip.Addr, roots *x509.CertPool, path string) held {
+	t.Helper()
+
+	var served string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if bound, ok := binder.addr(address); ok {
+			served = bound
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if served == "" {
+		t.Fatalf("%s was never bound", address)
+	}
+
+	conn, err := tls.Dial("tcp", served, &tls.Config{
+		RootCAs:    roots,
+		ServerName: "gentility-overlay.internal",
+		MinVersion: tls.VersionTLS13,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatalf("dialling the listener for %s: %v", address, err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: gentility-overlay.internal\r\n\r\n", path); err != nil {
+		t.Fatalf("writing a request: %v", err)
+	}
+
+	return held{conn: conn}
+}
+
+// closed reads until the gateway closes the connection or within runs out,
+// and says which. Whatever the gateway wrote first is read past.
+func (h held) closed(within time.Duration) bool {
+	h.conn.SetReadDeadline(time.Now().Add(within))
+
+	buffer := make([]byte, 4096)
+	for {
+		if _, err := h.conn.Read(buffer); err != nil {
+			var timeout net.Error
+			return !(errors.As(err, &timeout) && timeout.Timeout())
+		}
+	}
+}
+
+// The gateway closes its node as soon as Listen has returned
+// (cmd/6net-gateway), and a connection the node is closed under is not
+// closed: its device hears nothing more on it, and finds out when its own
+// request runs out. So Listen returns only once every connection it accepted
+// has been closed by this end: the one with a request in flight, which had
+// the grace to finish in, and the one that was idle.
+func TestListenReturnsOnlyWhenEveryConnectionItAcceptedIsClosed(t *testing.T) {
+	polling := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/poll" {
+			fmt.Fprint(w, "answered")
+			return
+		}
+
+		// A config poll: it is answered when something changes, and here
+		// nothing does.
+		close(polling)
+		<-release
+	})
+
+	address := netip.MustParseAddr("fd06:6e7:0:1::1")
+	binder := newBinder(t, address)
+	tlsConfig, roots := serving(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		Listen(ctx, binder, tlsConfig, handler, nil)
+	}()
+
+	inFlight := dial(t, binder, address, roots, "/poll")
+	select {
+	case <-polling:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the poll never reached the handler")
+	}
+
+	// A connection kept after its request was answered, as a device keeps
+	// the one its report went on.
+	idle := dial(t, binder, address, roots, "/report")
+	answer := make([]byte, 4096)
+	if n, err := idle.conn.Read(answer); err != nil || !bytes.Contains(answer[:n], []byte("answered")) {
+		t.Fatalf("the first request on the kept connection: %q, %v", answer[:n], err)
+	}
+
+	stopped := time.Now()
+	cancel()
+
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Listen had not returned ten seconds after its context ended")
+	}
+	took := time.Since(stopped).Round(time.Millisecond)
+
+	// The poll was still in flight, so it had the whole grace, and no more.
+	if took < InboundGrace {
+		t.Errorf("Listen returned %s after its context ended, with a request in flight and a grace of %s", took, InboundGrace)
+	}
+	if took > InboundGrace+2*time.Second {
+		t.Errorf("Listen took %s to return, with a grace of %s", took, InboundGrace)
+	}
+
+	if !inFlight.closed(200 * time.Millisecond) {
+		t.Errorf("Listen returned %s after its context ended, and the connection with a request in flight was still open", took)
+	}
+	if !idle.closed(200 * time.Millisecond) {
+		t.Errorf("Listen returned %s after its context ended, and the idle connection was still open", took)
+	}
+}
+
+// With nothing in flight there is nothing to wait for: an idle connection is
+// closed at once, and the gateway's stop is not a second longer for it.
+func TestListenReturnsAtOnceWhenNothingIsInFlight(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "answered")
+	})
+
+	address := netip.MustParseAddr("fd06:6e7:0:1::1")
+	binder := newBinder(t, address)
+	tlsConfig, roots := serving(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		Listen(ctx, binder, tlsConfig, handler, nil)
+	}()
+
+	idle := dial(t, binder, address, roots, "/report")
+	answer := make([]byte, 4096)
+	if n, err := idle.conn.Read(answer); err != nil || !bytes.Contains(answer[:n], []byte("answered")) {
+		t.Fatalf("the first request on the kept connection: %q, %v", answer[:n], err)
+	}
+
+	stopped := time.Now()
+	cancel()
+
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Listen had not returned ten seconds after its context ended")
+	}
+
+	if took := time.Since(stopped); took >= InboundGrace/2 {
+		t.Errorf("Listen took %s to return with no request in flight", took.Round(time.Millisecond))
+	}
+	if !idle.closed(200 * time.Millisecond) {
+		t.Error("Listen returned and the idle connection was still open")
+	}
 }
