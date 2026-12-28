@@ -2565,10 +2565,10 @@ func TestAUnitKnowsItsStateDirectoryThroughItsLinks(t *testing.T) {
 // and the unit it wrote reads back.
 func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
 	const says = "the service runs without a private /tmp"
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	// By names that are in no /tmp on any machine: the suite's own temporary
+	// directories are in /tmp on Linux, where every one of them is a
+	// directory the unit is right to give no private /tmp.
+	const base = "/sixnet-test-nowhere"
 	leads := filepath.Join(base, "realtmp")
 	for name, c := range map[string]struct {
 		dir     string
@@ -2592,34 +2592,69 @@ func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
 				}
 				return place
 			}
-			var out strings.Builder
-			opts.Out = &out
-			seedEnrollment(t, opts.SourceStateDir)
-			if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
-				t.Fatalf("Install = %v", err)
+			u, err := opts.withDefaults().unit()
+			if err != nil {
+				t.Fatal(err)
 			}
 			if !asked["/tmp"] || !asked["/var/tmp"] {
-				t.Fatalf("install asked where %v lead, and not about both /tmp and /var/tmp", asked)
+				t.Fatalf("asked where %v lead, and not about both /tmp and /var/tmp", asked)
 			}
-			p, err := platformFor(opts.withDefaults())
+			unit, err := RenderSystemd(u)
 			if err != nil {
 				t.Fatal(err)
 			}
-			unit, err := os.ReadFile(p.unitPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := strings.Contains(string(unit), "\nPrivateTmp=true\n"); got != c.private {
+			if got := strings.Contains(unit, "\nPrivateTmp=true\n"); got != c.private {
 				t.Fatalf("PrivateTmp written: %t, want %t\n%s", got, c.private, unit)
-			}
-			if got := strings.Contains(out.String(), says); got == c.private {
-				t.Fatalf("told that the service has no private /tmp: %t\n%s", got, out.String())
-			}
-			if got, err := UnitStateDir(asLoaded(opts)); err != nil || got != c.dir {
-				t.Fatalf("the unit reads back as %q, %v", got, err)
 			}
 		})
 	}
+
+	// And `install` itself, on a directory that is there: it asks where
+	// both lead, writes the unit without the setting, says so, and the unit
+	// reads back.
+	t.Run("install says so", func(t *testing.T) {
+		real, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := options(t, "linux")
+		opts.Interface = true
+		opts.StateDir = filepath.Join(real, "realtmp", "6net")
+		asked := map[string]bool{}
+		opts.Found = func(place string) string {
+			asked[place] = true
+			if place == "/var/tmp" {
+				return filepath.Join(real, "realtmp")
+			}
+			return place
+		}
+		var out strings.Builder
+		opts.Out = &out
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("Install = %v", err)
+		}
+		if !asked["/tmp"] || !asked["/var/tmp"] {
+			t.Fatalf("install asked where %v lead, and not about both /tmp and /var/tmp", asked)
+		}
+		p, err := platformFor(opts.withDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		unit, err := os.ReadFile(p.unitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(unit), "PrivateTmp") {
+			t.Fatalf("PrivateTmp written for a directory where /var/tmp leads:\n%s", unit)
+		}
+		if !strings.Contains(out.String(), says) {
+			t.Fatalf("not told that the service has no private /tmp:\n%s", out.String())
+		}
+		if got, err := UnitStateDir(asLoaded(opts)); err != nil || got != opts.StateDir {
+			t.Fatalf("the unit reads back as %q, %v", got, err)
+		}
+	})
 
 	// On a machine where neither is a link the unit knows of none.
 	opts := options(t, "linux")
