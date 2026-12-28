@@ -379,6 +379,10 @@ func TestRunStoppedWhileItWaitsForAPlaceIsACleanStop(t *testing.T) {
 			if s.asked == 5 {
 				cancel()
 			}
+			if s.asked > 50 {
+				t.Error("the daemon went on looking for a place after it was stopped")
+				return false
+			}
 			return noAddress(ctx)
 		})
 	}
@@ -425,6 +429,10 @@ func TestRunRevokedAndStoppedWhileItWaitsForAPlaceIsRevoked(t *testing.T) {
 		return base(ctx, env, func(ctx context.Context) bool {
 			if s.asked == 5 {
 				cancel()
+			}
+			if s.asked > 50 {
+				t.Error("the daemon went on looking for a place after it was stopped")
+				return false
 			}
 			return noAddress(ctx)
 		})
