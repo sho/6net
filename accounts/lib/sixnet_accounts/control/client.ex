@@ -90,34 +90,53 @@ defmodule SixnetAccounts.Control.Client do
 
   @doc """
   Passes a node's own withdrawal on to the control plane, at the route a node
-  would call itself, and returns the status, the body and the content type it
-  answered with, as they came.
+  would call itself, and returns the status and the body it answered with, as
+  they came.
 
   This is not a call of ours. It is sent without this service's credential and
-  outside `/api/v1`, it is not held back while the service is paused, and
-  nothing here changes because of it: the node proves itself to the control
-  plane with its own credential, which this service has no way to check. The
-  credential is given to nothing but the request.
+  outside `/api/v1`, and nothing here changes because of it: the node proves
+  itself to the control plane with its own credential, which this service has
+  no way to check. The credential is given to nothing but the request.
 
-  `{:error, :no_answer}` is anything that is not an answer to the node: no
-  reply within four seconds, a failed connection, a redirect, which is not
-  followed, or a body longer than any answer is.
+  It is held back by a pause, whatever the pause is for, as every call of
+  this service's is (`{:error, :paused}`). A pause says that what answers at
+  the control API's address is not known to be the control API as we left it:
+  an answer was not recognised, our credential was refused, something we know
+  of was not found. A host that is not the control plane can answer in any of
+  those ways, and a node's credential is not sent to it. The device is told
+  to try again later, and leaves once the service has been resumed.
+
+  `{:error, :no_answer}` is anything else that is not an answer to the node:
+  no reply within four seconds, a failed connection, a redirect, which is not
+  followed, an answer that is not JSON or is compressed, or a body longer
+  than any answer is. No more of a body is read than that length, and
+  compression is not asked for, so an answer cannot be made to take more room
+  here than it has on the wire.
   """
   @spec withdraw_node(String.t(), String.t()) ::
-          {:ok, {status :: 200..599, body :: binary(), content_type :: String.t()}}
-          | {:error, :no_answer}
+          {:ok, {status :: 200..599, body :: binary()}} | {:error, :no_answer | :paused}
   def withdraw_node(node_id, credential) when is_binary(node_id) and is_binary(credential) do
+    if State.paused?(),
+      do: {:error, :paused},
+      else: send_withdrawal(node_id, credential)
+  end
+
+  defp send_withdrawal(node_id, credential) do
     config = config()
 
     options =
       [
         method: :post,
         url: String.trim_trailing(config[:base_url], "/") <> "/overlay/self/revoke",
-        headers: [{"accept", "application/json"}],
+        headers: [{"accept", "application/json"}, {"accept-encoding", "identity"}],
         json: %{node_id: node_id, credential: credential},
         retry: false,
         redirect: false,
+        compressed: false,
         decode_body: false,
+        # Read as it arrives, and no further than an answer goes. A body
+        # taken this way is not decompressed.
+        into: &withdrawal_answer/2,
         receive_timeout: @withdrawal_ms,
         connect_options: [timeout: @withdrawal_ms]
       ] ++ if(plug = config[:plug], do: [plug: plug], else: [])
@@ -140,8 +159,9 @@ defmodule SixnetAccounts.Control.Client do
       {:ok, {:ok, %Req.Response{status: status, body: body} = response}}
       when (status in 200..299 or status in 400..599) and is_binary(body) and
              byte_size(body) <= @withdrawal_answer_bytes ->
-        type = response |> Req.Response.get_header("content-type") |> List.first()
-        {:ok, {status, body, type || "application/json"}}
+        if json?(response) and not encoded?(response),
+          do: {:ok, {status, body}},
+          else: {:error, :no_answer}
 
       {:ok, {:raised, what}} ->
         Logger.warning("a node's withdrawal could not be passed on: #{inspect(what)}")
@@ -150,6 +170,35 @@ defmodule SixnetAccounts.Control.Client do
       _no_answer ->
         {:error, :no_answer}
     end
+  end
+
+  # One piece of the answer's body. The first that takes it past the length of
+  # an answer ends the reading, and leaves a body that is not one.
+  defp withdrawal_answer({:data, data}, {request, response}) do
+    so_far = if is_binary(response.body), do: response.body, else: ""
+
+    if byte_size(so_far) + byte_size(data) > @withdrawal_answer_bytes,
+      do: {:halt, {request, %{response | body: :too_long}}},
+      else: {:cont, {request, %{response | body: so_far <> data}}}
+  end
+
+  defp json?(response) do
+    case Req.Response.get_header(response, "content-type") do
+      [type] ->
+        [media | _parameters] = String.split(type, ";", parts: 2)
+        media |> String.trim() |> String.downcase() == "application/json"
+
+      _none_or_several ->
+        false
+    end
+  end
+
+  # Compression was not asked for. A body that came compressed all the same is
+  # not unpacked here, and is not an answer a node could read.
+  defp encoded?(response) do
+    response
+    |> Req.Response.get_header("content-encoding")
+    |> Enum.any?(&(String.downcase(String.trim(&1)) != "identity"))
   end
 
   # The limit is on the whole call, and the HTTP client's own limits are each
