@@ -927,7 +927,9 @@ scenario_n() {
   net=$(net n-acme)
   kay=$(person n-kay "$net")
   device n1 "$net" "$kay"
+  device n2 "$net" "$kay"
   stops n1
+  stops n2
   root=$RUN/root-n
 
   # The service the machine has installed runs this device's own directory.
@@ -975,6 +977,25 @@ scenario_n() {
   node_named "$net" n1 > /dev/null || fail "a linked directory was refused, and the device was revoked"
   rm "$RUN/dev/n1-link"
   ok "a state directory that is itself a symbolic link: refused before the service is touched, and nothing is withdrawn"
+
+  # A path that is the second device's own directory once `x/..` is struck
+  # from it, and that leads somewhere else, because x is a link: `..` after
+  # it is the directory above where the link leads. A service on that path
+  # does not run this device, and is not removed with it.
+  mkdir -p "$RUN/far/sub"
+  ln -s "$RUN/far/sub" "$RUN/dev/x"
+  "$RUN/bin/stackprobe" --write-unit --service-root "$root" --state-dir "$RUN/dev/x/../n2" ||
+    fail "the unit 6net install writes could not be written"
+  cp "$unit" "$RUN/root-n.before"
+  leaves_beside n2 "$root" || fail "the second device could not leave: $(tail -n 1 "$RUN/log/leave-n2.log" | cut -c1-260)"
+  grep -q 'another state directory' "$RUN/log/leave-n2.log" ||
+    fail "leave took a path with .. after a link for the device's own directory"
+  [ ! -e "$RUN/dev/n2/node.json" ] || fail "the second device left, and its identity is still there"
+  node_named "$net" n2 > /dev/null && fail "the second device left, and the control plane still lists it as active"
+  cmp -s "$unit" "$RUN/root-n.before" || fail "the installed service's unit was changed"
+  [ -e "$RUN/dev/n1/node.json" ] || fail "the second device left, and the first one's identity is gone"
+  rm "$RUN/dev/x"
+  ok "a service on a path with .. after a link, which leads elsewhere: it is not this device's, the device leaves, and the unit is as it was"
 
   # The machine's service runs another directory, as it does on a machine
   # that is a 6net device itself and also keeps this one.
