@@ -121,18 +121,32 @@ device from before them has stored revisions and no numbers. Fill those once:
     bin/sixnet eval 'Sixnet.Release.fill_tenant_revisions()'
 
 It prints how many devices more than one tenant has claimed, how many it
-filled and how many rows, and nothing of any device. It is safe to run
-again, and while the service runs.
+filled and how many rows, how many it could not fill, and nothing of any
+device but the id of one that failed. It is safe to run again, and while the
+service runs. Each device is filled in a transaction of its own, under the
+lock every render takes, with thirty minutes for each of its queries. A
+device that fails is rolled back and named, with the database's words or the
+error's name, and the rest are still filled.
 
 Run it **after the migration and before this release takes writes**, where
 that can be done. If it is not run first, nothing is wrong and nothing is
 shown that should not be: such a device is read from all its stored
 revisions, to the same answer, and the first World or config stored for it
-fills it then. But that first write pays for the fill inside the render
-transaction, under the lock every render waits on, once for each such
-device. Measured at 5,000 stored revisions of each document, with documents
-of 1.3 and 1.9 kB: 0.7 to 0.8 seconds for the command, and 0.8 to 1.3 seconds
-for a first write that fills, against 50 ms for one that does not.
+fills both its documents then, whichever of them the write stores. But that
+first write pays for the fill inside the render transaction, under the lock
+every render waits on, once for each such device. Measured at 5,000 stored
+revisions of each document, with documents of 1.3 and 1.9 kB: 0.7 to 0.8
+seconds for the command, and 0.8 to 1.3 seconds for a first write that
+fills, against 50 ms for one that does not.
+
+**A write does not fill a document with more than 5,000 stored revisions.**
+A query in a render has fifteen seconds, and the fill reads every stored
+revision of the document. Such a document is left as it is: it goes on being
+read from all its stored revisions, slowly and to the same answer, and each
+render that stores a config or a World for the device and finds it so logs
+one warning, `tenant revisions not filled in a render`, that names the node
+and this command. Only the command fills it. So after a deploy that did not
+run the command first, look for that warning.
 
 While an instance of the release before still writes, a revision it stores
 has no number. The device's numbers are then behind until this release next
@@ -1112,7 +1126,8 @@ included.
 
 For such a device `world` is each tenant's own reading of the stored documents,
 and nothing in it moves when another tenant's claim on the device lapses, is
-renewed, closes or is let go of:
+renewed, closes or is let go of, except the shape of its World's rules where
+the other tenant has a policy and this one has none (the third limit below):
 
 - `gateway` and `egress` in the config are the ones the tenant's own networks
   give the device now, in every revision, whichever tenant's gateway the device
@@ -1158,10 +1173,13 @@ What this reading does not do:
   list.
 - **It does not hide that another tenant has, or has had, the device.** What
   the other's claim is doing is not shown. That there is one can be worked
-  out: the numbers are not those of a device the tenant has alone, they start
-  again when a second tenant first attaches, `gateway` is null in every
-  revision while the tenant's own networks have no gateway, and the read is
-  slower. A tenant can also ask by letting its own claim lapse, or closing its
+  out: a change to the tenant's `gateway` or `egress` alone takes no number
+  there and takes one on a device it has alone, `gateway` is null in every
+  revision while the tenant's own networks have no gateway, the enrolling
+  tenant's grants carry `origin`, and the read is slower. The numbers do not
+  say it by where they start: the first tenant reads on from the numbers and
+  times it had when a second attaches, and the second counts from 1 as it
+  would for a new device. A tenant can also ask by letting its own claim lapse, or closing its
   own networks: it then reads `gateway: null` on a device another tenant has
   ever claimed, and the stored gateway on one it has alone. That says the
   device is or was shared, and not whether the other's claim is live. Hiding
@@ -1199,19 +1217,19 @@ What this reading does not do:
   At 5,000 stored revisions of each document that read took about half a
   second, and `health` as long, in 19 queries however many such devices
   there are. The next World or config stored for the
-  device numbers all of it, once, inside the render transaction and so under
-  the one lock every render waits on: about a second at that size, against
-  50 ms for a write that adds to the numbers.
-- **Pruning stored revisions is not safe yet, though the numbers would now
-  survive it.** A number and its time are in the tenant's row. The document
-  is not: it is cut from the stored revision the row names when it is read.
-  So a pruned revision that a row names reads as nothing under a number the
-  tenant was given, and the tenant's newest could be among them, since it is
-  not always the device's newest. A fill also reads every stored revision,
-  and would number a pruned history differently. Nothing prunes revisions
-  today (`Sixnet.Overlay.Render.Store.prune_revisions/2` has no caller).
-  Before anything does, it has to keep each stored revision a row names, or
-  the rows have to hold the documents.
+  device numbers both its documents, once, inside the render transaction and
+  so under the one lock every render waits on: about a second at that size,
+  against 50 ms for a write that adds to the numbers. A document with more
+  stored revisions than that is not numbered by a write at all, and is read
+  this way until the release command is run.
+- **The stored revisions of such a device are kept for good.**
+  `Sixnet.Overlay.Render.Store.prune_revisions/2` prunes nothing of a node
+  that more than one tenant has ever claimed, or that has a row here, and
+  says how many it passed over (`kept_whole`). A number and its time are in
+  the tenant's row, and the document is not: it is cut from the stored
+  revision the row names when it is read, the next append compares with it,
+  and a fill reads them all. Pruning that knows which stored revisions the
+  rows need is not built. Nothing calls `prune_revisions/2` today.
 
 A tenant that has let the device go is answered the same whether or not another
 still has it, and the same as for any node it revoked. What the node was can

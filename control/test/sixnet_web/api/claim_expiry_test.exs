@@ -15,6 +15,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
   import Ecto.Query
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Ledger
@@ -37,6 +38,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.TenantRevision
   alias Sixnet.Overlay.TenantRevisionMark
+  alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Overlay.TenantView
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Release
@@ -1633,6 +1635,39 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
 
           assert now.check == %{"allowed" => false, "reason" => reason}, "#{column}"
         end
+
+        # And back again, to the claim and the networks it had. A config was
+        # stored meanwhile without its places only where the other tenant's
+        # claim is live, and that must count for nothing: the config it reads
+        # is the one it read before it left, under the same number, in every
+        # column. Its World is whole again, as the next number.
+        case unquote(left) do
+          :lapse ->
+            for {column, laptop} <- columns do
+              renew!(reader, laptop, Keyword.fetch!(before, column).node["claim_expires_at"])
+            end
+
+          :close ->
+            for network <- reader.networks,
+                do: call!(reader.credential, :delete, "/networks/#{network}/closure", 200)
+
+            run_jobs()
+        end
+
+        for {column, laptop} <- columns do
+          was = Keyword.fetch!(before, column)
+          now = standing_of(reader, laptop)
+          number = was.world["revision"]
+
+          assert now.world["revision"] == number + 2, "#{column}"
+
+          assert now.world["rendered"] == %{was.world["rendered"] | "revision" => number + 2},
+                 "#{column}"
+
+          assert now.config == was.config, "#{column}"
+          assert now.node == was.node, "#{column}"
+          assert now.check == was.check, "#{column}"
+        end
       end
     end
 
@@ -2027,6 +2062,332 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       end
     end
 
+    # Nothing else shows that a read goes by the rows: counted again from the
+    # stored revisions it gives the same answers. So a kept time is changed
+    # by hand, and that is the time read.
+    test "is read by the numbers kept for it, and is behind by them: a kept time changed by hand is the one read",
+         ctx do
+      %{two: two, laptop: laptop} = ctx
+      history!(ctx)
+      unseen!(laptop)
+      restamp!(laptop)
+      assert complete?(laptop)
+      marked = %{world: ~U[2031-01-01 00:00:00.000000Z], config: ~U[2031-02-02 00:00:00.000000Z]}
+
+      mine = fn document ->
+        from(row in TenantRevision,
+          where: row.node_id == ^laptop.id and row.tenant_id == ^two.id,
+          where: row.document == ^document
+        )
+      end
+
+      for {document, at} <- marked do
+        newest = Repo.aggregate(mine.(document), :max, :number)
+
+        {1, _} =
+          Repo.update_all(where(mine.(document), [row], row.number == ^newest), set: [at: at])
+      end
+
+      assert {200, %{"world" => world, "config" => config}} = world(two, laptop)
+      assert world["at"] == DateTime.to_iso8601(marked.world)
+      assert config["at"] == DateTime.to_iso8601(marked.config)
+      assert {200, %{"world" => ^world}} = world(two, laptop, world["revision"])
+
+      assert [%{"node_id" => node_id, "latest" => latest, "rendered_at" => at}] = stale(two)
+      assert {node_id, latest, at} == {laptop.id, config["revision"], config["at"]}
+
+      # And a tenant with no config kept for it is behind on none, and reads
+      # none, where the rows are complete.
+      Repo.delete_all(mine.(:config))
+      assert complete?(laptop)
+      assert stale(two) == []
+      assert {200, %{"world" => ^world, "config" => nil}} = world(two, laptop)
+    end
+
+    # The mark exactly one stored revision behind, which is as near complete
+    # as rows that are not can be: one write of a release from before the
+    # numbers.
+    test "whose numbers stop one stored revision short is read from its stored revisions, and numbered again by the next write",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      history!(ctx)
+      read = fn -> for tenant <- [one, two], do: readable(tenant, laptop) end
+      marks = through(laptop)
+      before = numbers(laptop)
+
+      # One change of the second tenant's, which is one World and one config.
+      service!(two.credential, hd(two.networks), laptop.id, 9200)
+      run_jobs()
+      assert stored_through(laptop) == Map.new(marks, fn {document, at} -> {document, at + 1} end)
+      unbroken = numbers(laptop)
+      assert length(unbroken) == length(before) + 2
+      answers = read.()
+
+      old_release!(laptop, marks)
+      assert numbers(laptop) == before
+      assert read.() == answers
+
+      # A write of the first tenant's finds the mark two before its own
+      # revision. Adding to the rows would leave the second tenant's change
+      # without a number.
+      newest = stored_through(laptop)
+      service!(one.credential, hd(one.networks), laptop.id, 9300)
+      run_jobs()
+      assert complete?(laptop)
+
+      {old, _since} =
+        Enum.split_with(numbers(laptop), &(&1.stored_revision <= newest[&1.document]))
+
+      assert old == unbroken
+    end
+
+    test "is not found by a number the tenant has a config of and no World, as a device one tenant has is not",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      history!(ctx)
+
+      alone = join!(one, %{label: "third", claim_expires_in: 180 * @day})
+      devices = [{two, laptop}, {one, alone}]
+
+      # A service declared and not approved is in the device's config and
+      # opens nothing, so each is a config written and no World.
+      for port <- [9400, 9500, 9600], {tenant, device} <- devices do
+        path = "/networks/#{hd(tenant.networks)}/nodes/#{device.id}/services/#{port}"
+        call!(tenant.credential, :put, path, 200, %{kind: "api"})
+        run_jobs()
+      end
+
+      for {tenant, device} <- devices do
+        assert {200, %{"world" => %{"revision" => worlds}, "config" => %{"revision" => configs}}} =
+                 world(tenant, device)
+
+        assert configs > worlds, "more configs than Worlds, for the number to be asked"
+        assert {200, %{"world" => %{"revision" => ^worlds}}} = world(tenant, device, worlds)
+        assert {404, %{"error" => "not_found"}} = world(tenant, device, configs)
+      end
+    end
+
+    # A tenant that came to the device while it waited for another tenant's
+    # gateway has had no World of it, and no config.
+    test "reads no World and no config to a tenant that has had none of it yet, and none by number",
+         ctx do
+      %{one: one} = ctx
+      three = tenant!("https://three.example")
+      old = join!(one, %{label: "old", claim_expires_in: 180 * @day})
+      gateway!(one, :declared)
+      attach!(three, old, hd(one.networks))
+      assert outcome(old) == :awaiting_gateway
+
+      assert {200, %{"world" => nil, "config" => nil}} = world(three, old)
+      assert {404, %{"error" => "not_found"}} = world(three, old, 1)
+
+      gateway!(one, :approved)
+
+      assert {200, %{"world" => %{"revision" => 1}, "config" => %{"revision" => 1}}} =
+               world(three, old)
+    end
+
+    # A write of a World alone, to a device with nothing kept.
+    test "has both its documents numbered by the first write, whichever it writes", ctx do
+      %{one: one, laptop: laptop} = ctx
+      history!(ctx)
+      appended = numbers(laptop)
+      forget!(laptop)
+
+      newest = stored_through(laptop)
+      [worlds, configs] = written(laptop)
+      reach!(one, %{node_id: laptop.id, service_id: one.ssh, expires_at: in_an_hour()})
+      run_jobs()
+      assert written(laptop) == [worlds + 1, configs]
+
+      assert complete?(laptop)
+
+      {before, since} =
+        Enum.split_with(numbers(laptop), &(&1.stored_revision <= newest[&1.document]))
+
+      assert before == appended
+      assert [%{document: :world, tenant_id: tenant_id}] = since
+      assert tenant_id == one.id
+    end
+
+    # Stored revisions by SQL: `count` more configs, each the newest again.
+    defp configs!(laptop, count) do
+      Repo.query!(
+        """
+        INSERT INTO node_config_revisions (node_id, revision, renderer_version, rendered)
+        SELECT newest.node_id, newest.revision + n, newest.renderer_version,
+               jsonb_set(newest.rendered, '{revision}', to_jsonb(newest.revision + n))
+        FROM (SELECT * FROM node_config_revisions WHERE node_id = $1
+              ORDER BY revision DESC LIMIT 1) AS newest,
+             generate_series(1, $2::int) AS n
+        """,
+        [Ecto.UUID.dump!(laptop.id), count]
+      )
+    end
+
+    for {over, filled?} <- [{0, true}, {1, false}] do
+      test "with #{over} more stored configs than a write fills is #{if filled?, do: "numbered", else: "left to the release command"} by the first write, and reads the same",
+           ctx do
+        %{one: one, two: two, laptop: laptop} = ctx
+        history!(ctx)
+        limit = TenantRevisions.fill_limit()
+        [_worlds, configs] = written(laptop)
+        # As many as that before the write below, which stores one more.
+        configs!(laptop, limit + unquote(over) - configs)
+        forget!(laptop)
+
+        log =
+          capture_log(fn ->
+            service!(two.credential, hd(two.networks), laptop.id, 9200)
+            run_jobs()
+          end)
+
+        assert written(laptop) |> List.last() == limit + unquote(over) + 1
+        # The World is short, and is numbered either way.
+        assert through(laptop)[:world] == stored_through(laptop)[:world]
+        read = fn -> for tenant <- [one, two], do: {world(tenant, laptop), stale(tenant)} end
+        answers = read.()
+
+        if unquote(filled?) do
+          assert complete?(laptop)
+          refute log =~ "tenant revisions not filled"
+        else
+          refute Map.has_key?(through(laptop), :config)
+          assert kept(laptop) |> Enum.filter(&(&1.document == :config)) == []
+          assert log =~ "tenant revisions not filled in a render: the config of node #{laptop.id}"
+          assert log =~ "Sixnet.Release.fill_tenant_revisions/0"
+
+          # The release command fills it, to the answers it read meanwhile.
+          assert capture_io(fn -> Release.fill_tenant_revisions() end) =~
+                   ~r/filled 1 \(\d+ rows\), 0 were complete, 0 could not be filled/
+
+          assert complete?(laptop)
+          assert read.() == answers
+        end
+      end
+    end
+
+    test "is filled by the release command under the render lock, taken before it reads or writes",
+         ctx do
+      history!(ctx)
+      forget!(ctx.laptop)
+      test = self()
+      handler = {__MODULE__, :statements, System.unique_integer([:positive])}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if self() == test, do: send(test, {handler, query})
+        end,
+        nil
+      )
+
+      capture_io(fn -> Release.fill_tenant_revisions() end)
+      :telemetry.detach(handler)
+      statements = drained(handler, [])
+
+      lock = Enum.find_index(statements, &(&1 =~ "pg_advisory_xact_lock"))
+      touched = Enum.find_index(statements, &(&1 =~ ~r/overlay_tenant_revision|_revisions\b/))
+      assert is_integer(lock) and is_integer(touched)
+      assert lock < touched
+    end
+
+    test "reports a device the release command could not fill, and fills the rest", ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      history!(ctx)
+      other = shared!(one, two, "second")
+      for device <- [laptop, other], do: forget!(device)
+      # The first of them has a stored World that cannot be read.
+      [first, second] = Enum.sort([laptop.id, other.id])
+
+      Repo.query!(
+        "UPDATE world_revisions SET rendered = '\"spoiled\"'::jsonb " <>
+          "WHERE node_id = $1 AND revision = 1",
+        [Ecto.UUID.dump!(first)]
+      )
+
+      said = capture_io(fn -> Release.fill_tenant_revisions() end)
+      assert said =~ "2 devices are claimed by more than one tenant"
+      assert said =~ ", 0 were complete, 1 could not be filled"
+      assert said =~ "not filled: node #{first}: "
+      refute said =~ "spoiled"
+      refute said =~ second
+
+      assert Repo.aggregate(from(row in TenantRevision, where: row.node_id == ^first), :count) ==
+               0
+
+      assert Repo.aggregate(from(row in TenantRevision, where: row.node_id == ^second), :count) >
+               0
+    end
+
+    test "keeps every stored revision when revisions are pruned, and is rendered and read as before",
+         ctx do
+      %{one: one, two: two, laptop: laptop} = ctx
+      history!(ctx)
+      # One the first tenant has alone, with a World it has had since.
+      alone = join!(one, %{label: "third", claim_expires_in: 180 * @day})
+      reach!(one, %{node_id: alone.id, service_id: one.web, expires_at: in_an_hour()})
+      run_jobs()
+      assert [worlds, _configs] = written(alone)
+      assert worlds > 1
+
+      # One two tenants have that has no numbers yet, which a fill will count
+      # from every stored revision. And one with numbers that, by hand, is
+      # left with one tenant's claim: nothing does that, and the rows it has
+      # still name its stored revisions.
+      unfilled = shared!(one, two, "second")
+      lapse!(two, unfilled)
+      forget!(unfilled)
+      orphan = shared!(one, two, "fourth")
+      lapse!(two, orphan)
+
+      Repo.delete_all(
+        from(claim in NodeClaim,
+          where: claim.node_id == ^orphan.id and claim.tenant_id == ^two.id
+        )
+      )
+
+      whole = [laptop, unfilled, orphan]
+
+      read = fn ->
+        for tenant <- [one, two], device <- [laptop, unfilled], do: readable(tenant, device)
+      end
+
+      answers = read.()
+      stored = Enum.map(whole, &written/1)
+      rows = kept(orphan)
+      assert Enum.all?(stored, fn [worlds, _configs] -> worlds > 1 end)
+      for device <- [alone | whole], do: restamp!(device, false)
+
+      assert {:ok, %{world_revisions: pruned, kept_whole: 3}} =
+               Store.prune_revisions(Repo, DateTime.utc_now())
+
+      assert pruned >= worlds - 1
+      assert [1, _configs] = written(alone)
+      assert Enum.map(whole, &written/1) == stored
+      assert read.() == answers
+      assert kept(orphan) == rows
+
+      # The one with no numbers is given them from all it ever stored.
+      assert %{failed: []} = TenantRevisions.fill_all()
+      assert complete?(unfilled)
+      assert read.() == answers
+
+      # A change of each tenant's is rendered, numbered and read.
+      for {tenant, port} <- [{one, 9300}, {two, 9200}] do
+        service!(tenant.credential, hd(tenant.networks), laptop.id, port)
+        run_jobs()
+        assert outcome(laptop) == :rendered
+        assert complete?(laptop)
+
+        assert {200, %{"config" => %{"rendered" => %{"services" => services}}}} =
+                 world(tenant, laptop)
+
+        assert port in Enum.map(services, & &1["port"])
+      end
+    end
+
     test "reads on from the numbers and times its first tenant had: once a second claims it, before anything is written, and after the second lets it go",
          ctx do
       %{one: one} = ctx
@@ -2149,7 +2510,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
     # after a change to how a tenant's revisions are kept or read:
     #
     #     mix test --only long test/sixnet_web/api/claim_expiry_test.exs
-    for {reader, moves, past} <- [{:two, :one, 1_050}, {:one, :two, 220}] do
+    for {reader, moves, past} <- [{:two, :one, 1_050}, {:one, :two, 220}, {:two, :one, 220}] do
       if past > 500, do: @tag(:long)
       @tag timeout: 900_000, ownership_timeout: 900_000
       test "reads the same to #{reader}, is not behind to it and costs it the same, #{past} revisions of #{moves}'s lapses and renewals on",

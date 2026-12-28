@@ -109,8 +109,10 @@ defmodule Sixnet.Overlay.Render.Store do
 
   alias Sixnet.Overlay.Change
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.RenderMark
+  alias Sixnet.Overlay.TenantRevision
   alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Overlay.WorldRevision
   alias Sixnet.AfterCommit
@@ -545,30 +547,42 @@ defmodule Sixnet.Overlay.Render.Store do
   Never touches a node's latest revision, whatever its age — a node whose World
   has not moved in a year still has to have one to serve.
 
-  **Nothing calls this, and nothing may until one thing is done.** A tenant
-  reads a device another tenant has too by numbers of its own. The numbers
-  and their times are stored facts now (`Sixnet.Overlay.TenantRevisions`),
-  and deleting a stored revision moves none of them. But the documents are
-  not: each of a tenant's rows names the stored revision its document is cut
-  from when it is read. So this would have to keep every stored revision a
-  row names, which this does not do:
+  ## A device more than one tenant has is left whole
 
-    * A tenant's newest is not always the node's latest. Deleting it leaves
-      the tenant reading nothing where it had a document, and the next append
-      with nothing to compare a new revision with.
-    * A tenant's older numbers would read as not found, where a node one
-      tenant has loses its old revisions too. Which of a tenant's numbers
-      were gone would follow the other tenant's writes, though: a revision
-      is kept for being the latest, and the other tenant's change ends that.
+  Nothing is pruned for a node that more than one tenant has ever claimed, or
+  that has a row in `overlay_tenant_revisions`, whatever the age of its
+  revisions. `kept_whole` in the answer is how many such nodes there are.
+
+  A tenant reads such a device by numbers of its own
+  (`Sixnet.Overlay.TenantRevisions`). The numbers and their times are stored
+  facts, and deleting a stored revision moves none of them. But the documents
+  are not: each of a tenant's rows names the stored revision its document is
+  cut from when it is read. Pruned as any other node is, such a device broke
+  in three ways:
+
+    * A tenant's newest is not always the node's latest. With it deleted the
+      tenant read nothing where it had a document, and the next append had
+      nothing to compare the new revision with, so the render that made it
+      failed and the device was given no new document for anyone.
+    * A tenant's older numbers read as not found, and which of them were gone
+      followed the other tenant's writes: a revision is kept for being the
+      latest, and the other tenant's change ends that.
     * A fill (`Sixnet.Overlay.TenantRevisions.fill/4`) counts from every
       stored revision, and would number a pruned history from what is left.
-      So no device may be left to fill once revisions have been deleted.
+      That is why a device two tenants have claimed is passed over before it
+      has a row, too.
 
-  Before retention is switched on, either this keeps what the rows name and
-  nothing is left unfilled, or the rows hold the documents.
+  So the retention rule does not hold for these devices, and their revisions
+  are kept for good. Pruning that knows which stored revisions the rows need
+  is not built.
   """
   @spec prune_revisions(Ecto.Repo.t(), DateTime.t()) ::
-          {:ok, %{world_revisions: non_neg_integer(), node_config_revisions: non_neg_integer()}}
+          {:ok,
+           %{
+             world_revisions: non_neg_integer(),
+             node_config_revisions: non_neg_integer(),
+             kept_whole: non_neg_integer()
+           }}
           | {:error, term()}
   def prune_revisions(repo, %DateTime{} = before) do
     repo.transact(fn ->
@@ -577,9 +591,17 @@ defmodule Sixnet.Overlay.Render.Store do
       {:ok,
        %{
          world_revisions: prune(repo, WorldRevision, before),
-         node_config_revisions: prune(repo, NodeConfigRevision, before)
+         node_config_revisions: prune(repo, NodeConfigRevision, before),
+         kept_whole: repo.aggregate(subquery(kept_whole()), :count)
        }}
     end)
+  end
+
+  # The nodes whose revisions a tenant's rows name, or will once they are
+  # filled. One query of node ids.
+  defp kept_whole do
+    numbered = from(row in TenantRevision, distinct: true, select: row.node_id)
+    union(NodeClaims.shared_query(), ^numbered)
   end
 
   defp prune(repo, schema, before) do
@@ -594,6 +616,7 @@ defmodule Sixnet.Overlay.Render.Store do
         on: newest.node_id == row.node_id and row.revision < newest.revision
       )
       |> where([row], row.at < ^before)
+      |> where([row], row.node_id not in subquery(kept_whole()))
       |> repo.delete_all()
 
     deleted

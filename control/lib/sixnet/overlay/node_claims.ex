@@ -253,14 +253,15 @@ defmodule Sixnet.Overlay.NodeClaims do
 
   @doc "The nodes more than one has ever claimed, as `claimants/1` counts them."
   @spec shared() :: [Ecto.UUID.t()]
-  def shared do
-    Repo.all(
-      from(claim in NodeClaim,
-        group_by: claim.node_id,
-        having: fragment("count(DISTINCT coalesce(?::text, ''))", claim.tenant_id) > 1,
-        order_by: claim.node_id,
-        select: claim.node_id
-      )
+  def shared, do: Repo.all(from(claim in shared_query(), order_by: claim.node_id))
+
+  @doc "`shared/0` as a query of node ids, for another query to read inside itself."
+  @spec shared_query() :: Ecto.Query.t()
+  def shared_query do
+    from(claim in NodeClaim,
+      group_by: claim.node_id,
+      having: fragment("count(DISTINCT coalesce(?::text, ''))", claim.tenant_id) > 1,
+      select: claim.node_id
     )
   end
 
