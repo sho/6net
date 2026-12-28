@@ -117,7 +117,8 @@ config :sixnet, Sixnet.Overlay.ComputerRunners, runners: "", retired: ""
 # Refused control API calls, per address.
 config :sixnet, SixnetWeb.ApiRateLimiter, capacity: 30, refill_window_ms: 60_000
 
-# A node withdrawing itself, per address, before its credential is checked.
+# A node withdrawing itself with a credential that failed, per address. One
+# with its credential is not counted.
 config :sixnet, SixnetWeb.NodeRevokeRateLimiter, capacity: 30, refill_window_ms: 60_000
 
 # One head calls `/overlay/head/*`. Generous: this bounds an unauthenticated
