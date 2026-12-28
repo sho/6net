@@ -36,6 +36,7 @@ type Head struct {
 
 	control   *testcontrol.Server
 	noAddress atomic.Bool
+	asked     atomic.Int64
 
 	mu      sync.Mutex
 	answer  http.HandlerFunc
@@ -81,6 +82,7 @@ func NewHead(t *testing.T) *Head {
 	pass := passTo(t, control.HTTPTestServer.URL)
 
 	session := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.asked.Add(1)
 		if r.URL.Path != "/machine/map" {
 			pass.ServeHTTP(w, r)
 			return
@@ -169,6 +171,10 @@ func (h *Head) Answer(fn http.HandlerFunc) {
 	h.change()
 	h.changed, h.change = context.WithCancel(context.Background())
 }
+
+// Asked is how many requests the node has made of the head, of every kind:
+// registrations, map polls and what it sends beside them.
+func (h *Head) Asked() int64 { return h.asked.Load() }
 
 // NoAddress makes every netmap the head sends its node from now on give the
 // node no address, which is what the real head sends a node that is in no

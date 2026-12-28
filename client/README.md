@@ -1608,8 +1608,10 @@ organization: its sign-in has lapsed in every one it was in, or its last
 place was ended (a membership ended, access taken away) without the device
 being removed. Nothing on the device is removed, and it is not revoked.
 
-A daemon that is running when that happens keeps running. A daemon that is
-started then waits: it does not exit. It logs once what it knows,
+A daemon that is running when that happens keeps running, with no address,
+and `6net status` goes on showing the last snapshot it wrote, with its age: it
+has no address to ask the control plane from. A daemon that is started then
+waits: it does not exit. It logs once what it knows,
 
     this device has no place in any organization. Its sign-in to <organization>
     has expired: run `6net login` on it to sign in again. Nothing was removed
@@ -1621,7 +1623,9 @@ reason. `6net status` says `no place in any organization` and
 `status.json` and `6net status --json` have `"state":"no_place"`, with the
 lapsed sign-ins under `sign_in_expired` and no organization, address, service
 or peer. The daemon writes that again every 30 seconds, so a status older than
-90 seconds is marked stale as a live one is.
+90 seconds is marked stale as a live one is. It takes the word back the moment
+it has a place: `6net status` then says `joined`, and `live` once the first
+config document is in.
 
 While it waits the daemon keeps the engine up, and with it the one poll of the
 head that a running device holds. It looks every 5 seconds at what the engine
@@ -1634,8 +1638,10 @@ renew a sign-in. A device the head removes while it waits is revoked as
 anywhere else (exit 3). Stopping a waiting daemon is a clean stop (exit 0).
 
 A daemon from before this stopped at such a start with exit 1 and `the netmap
-gave this node no overlay address`, and under the systemd unit was started
-again every two seconds for as long as the device had no place.
+gave this node no overlay address`, some seconds in. Exit 1 is one the systemd
+unit starts again from, two seconds later, so the unit went round for as long
+as the device had no place, and where nothing supervised the daemon it stayed
+down until somebody started it.
 
 Only the daemon waits. A command that joins the overlay itself for a moment
 still stops with that error.

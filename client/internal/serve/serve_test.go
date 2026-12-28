@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -467,6 +468,14 @@ func TestRunWaitsOnARealJoinTheHeadGivesNoAddressUntilItGivesOne(t *testing.T) {
 		}
 	})
 	deps.NoPlaceLook = 50 * time.Millisecond
+	var looks atomic.Int64
+	join := deps.Join
+	deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
+		return join(ctx, env, func(ctx context.Context) bool {
+			looks.Add(1)
+			return noAddress(ctx)
+		})
+	}
 	var attended []netip.Addr
 	deps.Attend = func(_ context.Context, _ Options, a Attendance) error {
 		attended = a.Session.Addresses
@@ -493,6 +502,20 @@ func TestRunWaitsOnARealJoinTheHeadGivesNoAddressUntilItGivesOne(t *testing.T) {
 		len(got.SignInExpired) != 1 || got.SignInExpired[0].Org != "acme" {
 		t.Fatalf("status.json = %+v, %v; want the wait and the lapse written down", got, err)
 	}
+
+	// Looking costs the head nothing: it reads what the engine already holds.
+	// The engine may send the head a word of its own in that time, so what is
+	// refused is a request for each look.
+	looked, asked := looks.Load(), head.Asked()
+	time.Sleep(1500 * time.Millisecond)
+	looked, asked = looks.Load()-looked, head.Asked()-asked
+	if looked < 2 {
+		t.Fatalf("the daemon looked %d times in a second and a half", looked)
+	}
+	if asked >= looked {
+		t.Fatalf("the head was asked %d times while the daemon looked %d times: a look should ask it nothing", asked, looked)
+	}
+	t.Logf("%d looks, and the head was asked %d times in that time", looked, asked)
 
 	head.Address(t)
 
