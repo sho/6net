@@ -150,6 +150,12 @@ func TestServiceStopsOnContextCancel(t *testing.T) {
 
 	cancel()
 
+	select {
+	case <-fake.ln.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the listener was still open two seconds after ctx was cancelled")
+	}
+
 	done := make(chan struct{})
 	go func() {
 		for _, r := range relays {
@@ -186,6 +192,7 @@ func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T)
 		"an egress service that is only declared":        {"acme", 8443},
 		"an approved service of another kind":            {"acme", 443},
 		"another port than the approved service's":       {"beta", 8443},
+		"the port of another organization's service":     {"acme", 9443},
 		"an organization the document has no service in": {"delta", 9443},
 		"an organization this node has no address in":    {"gamma", 9443},
 	} {

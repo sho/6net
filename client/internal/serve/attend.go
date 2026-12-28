@@ -339,15 +339,13 @@ func act(
 	advertised *advertisement,
 	logf func(string, ...any),
 ) error {
-	if d.do != stopAdvertising {
-		// Whatever this node offers, it goes on offering: a floor that rose and
-		// fell again leaves a node that can advertise once more.
-		advertised.restore()
-	}
-
 	if d.do == stopAdvertising {
 		advertised.clear()
 		logf("this connector is below the mothership's capver floor: advertising nothing, serving on")
+	} else {
+		// Whatever this node offers, it goes on offering: a floor that rose and
+		// fell again leaves a node that can advertise once more.
+		advertised.restore()
 	}
 
 	// Closed before anything is bound: an address and port that one listener

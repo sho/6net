@@ -159,6 +159,43 @@ func TestAListenerThatCannotBeBoundLeavesTheOthersServing(t *testing.T) {
 	}
 }
 
+// Of two exits a document newly names, the one that cannot be bound does not
+// keep the other from being bound, whichever comes first.
+func TestAListenerThatCannotBeBoundDoesNotKeepAnotherFromBeingBound(t *testing.T) {
+	acme := service{kind: "egress", state: "approved", port: 8443}
+	beta := service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443}
+
+	for _, c := range []struct{ failing, working string }{{inAcme, inBeta}, {inBeta, inAcme}} {
+		rig := exits(t)
+		rig.unbindable(c.failing, 8443, true)
+
+		err := rig.tried(document(acme, beta))
+		if err == nil || !strings.Contains(err.Error(), c.failing) {
+			t.Fatalf("with [%s]:8443 unbindable the document was applied with: %v", c.failing, err)
+		}
+		rig.tunnel(c.working, 8443, "example.test:443").flows("through the exit that could be bound")
+		rig.refuses(c.failing, 8443, "the exit that could not be bound")
+	}
+}
+
+// A listener is closed before another is bound: the address and port one
+// gives up may be the very ones another takes, as when an organization is
+// given another name and keeps its address.
+func TestAnExitGivenUpIsClosedBeforeTheOneThatTakesItsAddressIsBound(t *testing.T) {
+	rig := exits(t)
+
+	rig.apply(document(service{kind: "egress", state: "approved", port: 8443}))
+	held := rig.tunnel(inAcme, 8443, "example.test:443")
+	held.flows("through the exit under the organization's first name")
+
+	rig.apply(document(service{kind: "egress", state: "approved", org: "acme-renamed", address: inAcme, port: 8443}))
+	held.ends("after its exit was given up for one under the organization's new name")
+	rig.tunnel(inAcme, 8443, "example.test:443").flows("through the exit under the organization's new name")
+	if binds := rig.binds(inAcme, 8443); binds != 2 {
+		t.Errorf("the address and port were bound %d times, want once under each name", binds)
+	}
+}
+
 // A node below the control plane's floor takes on nothing new and gives up
 // nothing it carries: no listener is bound and none is closed, whatever the
 // document says of them, and it stops offering. The literals follow the

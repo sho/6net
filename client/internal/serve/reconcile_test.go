@@ -144,6 +144,15 @@ func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
 			),
 			want: decision{do: rebind, start: []listener{acme}},
 		},
+		{
+			name: "the same service written twice with another between: one listener each, in order",
+			document: document(
+				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+				service{kind: "egress", state: "approved", port: 8443},
+				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+			),
+			want: decision{do: rebind, start: []listener{acme, beta}},
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := reconcile(c.document, c.now); !reflect.DeepEqual(got, c.want) {
