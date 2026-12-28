@@ -44,6 +44,10 @@ func TestRenderGoldens(t *testing.T) {
 		{"no_place", noPlace()},
 		{"no_place_sign_in_expired", noPlaceSignInExpired()},
 		{"no_place_stale", noPlaceStale()},
+		{"stopped_asked", stoppedAsked()},
+		{"stopped_failed", stoppedFailed()},
+		{"stopped_no_snapshot", stoppedNoSnapshot()},
+		{"stopped_partial", stoppedPartial()},
 	}
 
 	for _, c := range cases {

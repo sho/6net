@@ -72,6 +72,12 @@ const (
 	// Revoked: an identity that was withdrawn, as the daemon wrote down when it
 	// learned so and stopped. Age is how long ago that was.
 	Revoked State = "revoked"
+	// Stopped: the daemon ended and wrote down that it did, when and why
+	// (Snapshot.Stopped). Age is how long ago. It is never Stale: no daemon
+	// is meant to be refreshing it. A daemon that ended without a word (a
+	// crash, a kill, a power cut) leaves its last snapshot as it was, which
+	// reads as Live, or NoPlace, and Stale once it is StaleAfter old.
+	Stopped State = "stopped"
 	// Unreadable: an identity this process may not open and no snapshot it
 	// can read, which is a person without sudo reading a daemon that has
 	// written nothing they may see. Whether the node joined is the daemon's to
@@ -108,6 +114,13 @@ type Snapshot struct {
 	// marshals as nanoseconds, and MarshalJSON restates it as age_seconds.
 	Age   time.Duration `json:"-"`
 	Stale bool          `json:"stale,omitempty"`
+
+	// Stopped is the daemon's last word, and only the state Stopped has one:
+	// when it ended, why (state.StoppedAsked, state.StoppedFailed) and the
+	// code its process ended with. Age is then the time since it ended, and
+	// Name, Organizations and SignInExpired are what the daemon last wrote
+	// while it ran.
+	Stopped *state.Stopped `json:"stopped,omitempty"`
 
 	// Unheard is how long the mothership has taken no heartbeat from this
 	// node, and zero until that is StaleAfter: the daemon is running and
@@ -242,6 +255,20 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 		// Never Stale: no daemon is meant to be refreshing it.
 		snapshot.State = Revoked
 		snapshot.Name = last.Name
+		return snapshot, nil
+	}
+	if last.Stopped != nil {
+		// Never Stale either, and nothing of what a running daemon observes:
+		// its peers, its paths and its heartbeats ended with it. What the
+		// device is in did not.
+		word := *last.Stopped
+		snapshot.State = Stopped
+		snapshot.Stopped = &word
+		snapshot.Age = age(word.At, now)
+		snapshot.Name = last.Name
+		snapshot.Organizations = last.Organizations
+		snapshot.SignInExpired = last.ExpiredSignIns(now)
+		snapshot.Update = advert.Sound(last.Update)
 		return snapshot, nil
 	}
 	snapshot.Stale = snapshot.Age >= StaleAfter
@@ -442,6 +469,35 @@ with a new enrollment:
   sudo %s leave
 `, name)
 
+	case Stopped:
+		field(&b, "state", fmt.Sprintf("stopped %s ago, %s", snapshot.Age, stopped(snapshot)))
+		if snapshot.Name != "" {
+			field(&b, "name", snapshot.Name)
+		}
+		identity(&b, snapshot)
+		field(&b, "config", applied(snapshot))
+		if len(snapshot.Organizations) > 0 {
+			section(&b, "organizations", organizations(snapshot), "")
+		}
+		if len(snapshot.SignInExpired) > 0 {
+			section(&b, "sign-in expired", signIns(snapshot), "")
+		}
+		if failed, _ := stopReason(snapshot); failed {
+			fmt.Fprintf(&b, `
+the daemon is not running: it ended with an error, which its log gives.
+Nothing was removed from this device. On a server, start it:
+
+  %s serve
+`, name)
+		} else {
+			fmt.Fprintf(&b, `
+the daemon is not running: it was told to stop. Nothing was removed from this
+device. On a server, start it:
+
+  %s serve
+`, name)
+		}
+
 	case Unreadable:
 		field(&b, "note", "the daemon's status could not be read")
 		fmt.Fprintf(&b, `
@@ -476,6 +532,26 @@ func identity(b *strings.Builder, snapshot Snapshot) {
 // needsSudo stands where the lines from a file this process may not read
 // would be.
 func needsSudo(b *strings.Builder) { field(b, "note", "identity details need sudo") }
+
+// stopReason is whether the daemon's last word is of an error, and the code
+// it ended with. Only the word a daemon writes when it is told to stop is
+// read as that: one this connector does not know is one a later daemon
+// wrote, and it is read as an error's, which sends a person to the log.
+func stopReason(snapshot Snapshot) (failed bool, code int) {
+	if snapshot.Stopped == nil {
+		return true, 0
+	}
+	return snapshot.Stopped.Reason != state.StoppedAsked, snapshot.Stopped.ExitCode
+}
+
+// stopped is the daemon's last word as a person reads it.
+func stopped(snapshot Snapshot) string {
+	failed, code := stopReason(snapshot)
+	if !failed {
+		return "asked to stop"
+	}
+	return fmt.Sprintf("failed with exit code %d", code)
+}
 
 // applied is the config line of a node whose daemon is not running: what it
 // last got to, with no claim about now.

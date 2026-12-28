@@ -46,8 +46,11 @@ const DefaultSustain = 20 * time.Second
 // the other writes its status, and the same rule is put to those writes. It
 // runs want and goes on running it, the update did not take the device's
 // place away, and going back to the binary before would not give it one. A
-// status that says the device was revoked is never counted: the daemon that
-// wrote it has ended, and does not go on.
+// status that says the device was revoked is never counted, and neither is
+// one that carries a daemon's last word (state.Stopped): the daemon that
+// wrote either has ended, and does not go on. The word is added to the
+// daemon's last snapshot, which names want and is dated after since where
+// the daemon came up on the new binary, wrote, and ended.
 //
 // The time between the two is measured twice: by the times the daemon wrote
 // in its status, and by this process's own clock between seeing the first
@@ -72,9 +75,9 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 	)
 	for {
 		last, err := w.Store.LoadStatus()
-		// A waiting daemon's mark is a status like another here; only a
-		// revoked device's is left out.
-		if err == nil && last.Connector == want && last.WrittenAt.After(since) && last.State != state.StateRevoked {
+		// A waiting daemon's mark is a status like another here; a revoked
+		// device's is left out, and so is the last word of one that stopped.
+		if err == nil && last.Connector == want && last.WrittenAt.After(since) && last.State != state.StateRevoked && last.Stopped == nil {
 			seen = true
 			if first.IsZero() || !last.WrittenAt.Before(first.Add(sustain)) {
 				name, running := w.Instance(ctx)
@@ -98,6 +101,14 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 		select {
 		case <-ctx.Done():
 			switch {
+			case err == nil && last.Stopped != nil && last.State != state.StateRevoked && last.Stopped.At.After(since):
+				// The daemon's own account of how it ended, and the last
+				// thing it wrote: what it ended over is in its log, and the
+				// code says what to look for there.
+				if seen {
+					return fmt.Errorf("the daemon said it was running %s, and then that it stopped (exit code %d)", want, last.Stopped.ExitCode)
+				}
+				return fmt.Errorf("the daemon says it stopped (exit code %d)", last.Stopped.ExitCode)
 			case seen && restarts > 0:
 				return fmt.Errorf("the daemon said it was running %s and did not stay up: it was started again %d time(s) while it was watched", want, restarts)
 			case seen && down:

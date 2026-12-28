@@ -129,3 +129,48 @@ func TestNetCheckStaleWriterFailsEvenWithRecentProbe(t *testing.T) {
 		t.Fatalf("%d %s %s", code, &out, &stderr)
 	}
 }
+
+// A daemon that stopped observes nothing, however lately it last wrote:
+// `net check` says so and fails at once, as it does on a status nobody is
+// refreshing, and does not wait for the status to be 90 seconds old.
+func TestNetCheckOfAStoppedDaemonIsStale(t *testing.T) {
+	now := time.Now().UTC()
+	s := &state.Store{Dir: t.TempDir()}
+	if err := s.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveStatus(state.Status{WrittenAt: now.Add(-5 * time.Second), Revision: 1, PeerPaths: []state.PeerPath{},
+		UDPProbe: &state.UDPProbe{ObservedAt: now.Add(-10 * time.Second), UDP: true, IPv4: true}}); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	if code := netCheck([]string{"--state-dir", s.Dir}, &out, &stderr); code != 0 || strings.Contains(out.String(), "Check that the Connector daemon is running") {
+		t.Fatalf("while the daemon runs, net check = %d:\n%s%s", code, out.String(), stderr.String())
+	}
+	if err := s.MarkStopped("0.3.5", state.Stopped{At: now, Reason: state.StoppedAsked}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := netCheck([]string{"--state-dir", s.Dir}, &out, &stderr); code != 1 || !strings.Contains(out.String(), "Check that the Connector daemon is running") {
+		t.Fatalf("of a daemon that stopped, net check = %d:\n%s%s", code, out.String(), stderr.String())
+	}
+	out.Reset()
+	if code := netCheck([]string{"--state-dir", s.Dir, "--json"}, &out, &stderr); code != 1 || !strings.Contains(out.String(), `"stale":true`) {
+		t.Fatalf("of a daemon that stopped, net check --json = %d:\n%s%s", code, out.String(), stderr.String())
+	}
+
+	// The word alone, of a daemon that ended before it observed anything:
+	// no observation, and none invented from a file with no instant.
+	alone := &state.Store{Dir: t.TempDir()}
+	if err := alone.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := alone.MarkStopped("0.3.5", state.Stopped{At: now, Reason: state.StoppedFailed, ExitCode: 2}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := netCheck([]string{"--state-dir", alone.Dir}, &out, &stderr); code != 1 ||
+		!strings.Contains(out.String(), "Check that the Connector daemon is running") || !strings.Contains(out.String(), "UDP probe unavailable") {
+		t.Fatalf("of a daemon that ended before any status, net check = %d:\n%s%s", code, out.String(), stderr.String())
+	}
+}

@@ -72,7 +72,7 @@ func invalidCheckTime(observed, now time.Time) bool {
 
 func renderNetCheck(out io.Writer, check networkCheck) {
 	fmt.Fprintf(out, "Daemon observations written: %s\n", checkTime(check.WrittenAt, check.ReadAt))
-	if staleCheck(check.WrittenAt, check.ReadAt) {
+	if check.Stale || staleCheck(check.WrittenAt, check.ReadAt) {
 		fmt.Fprintln(out, "Daemon observations are stale or have an invalid timestamp. Check that the Connector daemon is running and the machine's clock is correct.")
 	}
 	if check.Probe == nil {

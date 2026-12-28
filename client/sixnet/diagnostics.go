@@ -34,7 +34,10 @@ func (c Client) Diagnostics(private bool) (Diagnostics, error) {
 	}
 	now := time.Now()
 	stale := func(at time.Time) bool { return at.IsZero() || at.After(now) || now.Sub(at) >= status.StaleAfter }
-	d := Diagnostics{WrittenAt: public.WrittenAt, Probe: public.UDPProbe, PeerPaths: public.PeerPaths, PathsIncomplete: public.PathsIncomplete, ReadAt: now, Stale: stale(public.WrittenAt)}
+	// A daemon that stopped observes nothing, however lately it wrote
+	// (state.Stopped).
+	d := Diagnostics{WrittenAt: public.WrittenAt, Probe: public.UDPProbe, PeerPaths: public.PeerPaths, PathsIncomplete: public.PathsIncomplete, ReadAt: now,
+		Stale: stale(public.WrittenAt) || public.Stopped != nil}
 	if private {
 		endpoints, err := store.LoadNetCheck()
 		if err != nil {

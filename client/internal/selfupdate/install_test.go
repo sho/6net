@@ -728,6 +728,74 @@ func TestAwaitHealthyWantsTheSameDaemonToStayUp(t *testing.T) {
 	if err := run(t, revoked); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Errorf("a device that was revoked: %v, want an error that says so", err)
 	}
+	// A daemon that came up on the new binary and ended says so as it ends,
+	// and that is not a daemon saying it runs: however many times it is
+	// written, by whatever the supervisor still calls one process, it never
+	// ends the wait, and the error gives the code to look for in the log.
+	word := func(d *daemon, code int) {
+		if err := d.store.SaveStatus(state.Status{WrittenAt: time.Now(), Revision: 1, Connector: "0.4.0", PeerPaths: []state.PeerPath{},
+			Stopped: &state.Stopped{At: time.Now(), Reason: state.StoppedFailed, ExitCode: code}}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := run(t, func(d *daemon, _ int) { word(d, 75) }); err == nil || !strings.Contains(err.Error(), "the daemon says it stopped (exit code 75)") {
+		t.Errorf("a daemon that only ever says it stopped: %v, want an error that says so", err)
+	}
+	// The word alone, with no status under it: a daemon that came up on the
+	// new binary and ended before it wrote one. The file names the version
+	// that is wanted and has no instant of a status, and is no status.
+	alone := func(d *daemon, _ int) {
+		if err := d.store.SaveStatus(state.Status{Revision: state.NoRevision, Connector: "0.4.0",
+			Stopped: &state.Stopped{At: time.Now(), Reason: state.StoppedFailed, ExitCode: 2}}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := run(t, alone); err == nil || !strings.Contains(err.Error(), "the daemon says it stopped (exit code 2)") {
+		t.Errorf("a daemon that ended before any status: %v, want an error that says so", err)
+	}
+	// One that said it was running and then ended is told apart from one
+	// that never said it ran, and its code is given too. The daemon here
+	// ends the moment the watch has seen its status.
+	{
+		store := &state.Store{Dir: t.TempDir()}
+		write(store, "0.4.0")
+		ended := false
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		err := AwaitHealthy(ctx, Watch{Store: store, Sustain: sustain, Instance: func(context.Context) (string, bool) {
+			if !ended {
+				ended = true
+				word(&daemon{store: store}, 5)
+			}
+			return "100", true
+		}}, "0.4.0", time.Now().Add(-time.Second))
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "said it was running 0.4.0, and then that it stopped (exit code 5)") {
+			t.Errorf("a status and then a last word: %v, want an error that says both", err)
+		}
+	}
+	// A word from before the restart is the daemon before's, and says
+	// nothing of this one.
+	if err := run(t, func(d *daemon, beat int) {
+		if beat == 0 {
+			if err := d.store.SaveStatus(state.Status{WrittenAt: time.Now().Add(-time.Minute), Revision: 1, Connector: "0.4.0",
+				Stopped: &state.Stopped{At: time.Now().Add(-time.Minute), Reason: state.StoppedAsked}}); err != nil {
+				t.Error(err)
+			}
+		}
+	}); err == nil || !strings.Contains(err.Error(), "has written no status since it was restarted") {
+		t.Errorf("the word of the daemon before, and nothing since: %v", err)
+	}
+	// The word of the daemon before, where the release being installed is
+	// the one that was running, does not spoil a daemon that then stays up.
+	if err := run(t, func(d *daemon, beat int) {
+		if beat == 0 {
+			word(d, 0)
+			return
+		}
+		write(d.store, "0.4.0")
+	}); err != nil {
+		t.Errorf("a last word and then a daemon that stays up: %v", err)
+	}
 	for name, tc := range map[string]struct {
 		each func(d *daemon, beat int)
 		want string

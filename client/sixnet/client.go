@@ -23,6 +23,7 @@ import (
 	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
+	"github.com/sho/6net/client/internal/version"
 )
 
 type ProductConfig = product.ProductConfig
@@ -58,6 +59,11 @@ const (
 	// StateRevoked is the state of a device whose daemon learned that it was
 	// revoked and stopped. Its state directory is left as it was.
 	StateRevoked StatusState = status.Revoked
+
+	// StateStopped is the state of a device whose daemon ended and wrote down
+	// that it did: Status.Stopped is why, and the exit code. A daemon that
+	// ended without a word leaves StateLive or StateNoPlace, which goes stale.
+	StateStopped StatusState = status.Stopped
 
 	// StatusRevoked is StateRevoked.
 	StatusRevoked = StateRevoked
@@ -271,7 +277,69 @@ func (c Client) Run(ctx context.Context) error {
 	return c.run(ctx, serve.Default(c.Log))
 }
 
+// run is the daemon, and the last thing it does is say that it stopped
+// (state.Stopped), which is what `status` then reads in place of a snapshot
+// that only goes stale.
+//
+// The word is written by whoever holds the state directory, and by nobody
+// else. A daemon that ran writes it before it lets the directory go. One
+// that ended before it had the directory (its flags do not go together, the
+// interface is another daemon's) is the last start all the same: it takes
+// the directory to say so, and says nothing where it cannot. A daemon that
+// was refused the directory because another program holds it never says
+// anything, then or after: the file is that program's.
+//
+// A daemon that is killed, or that crashes, writes nothing. Its last
+// snapshot stays as it was and is stale once it is StaleAfter old.
 func (c Client) run(ctx context.Context, deps serve.Deps) error {
+	said := false
+	err := c.daemon(ctx, deps, &said)
+	if err != nil && !said {
+		c.failedStart(err)
+	}
+	return err
+}
+
+// lastWord writes down that the daemon stopped, and why: asked to, where it
+// ended without an error, and otherwise the code its error calls for, which
+// is the one `6net serve` ends with. store holds the directory.
+func (c Client) lastWord(store *state.Store, ended error) {
+	// To the second and in UTC, as it is read, and so never ahead of the
+	// write that carries it.
+	word := state.Stopped{At: time.Now().UTC().Truncate(time.Second), Reason: state.StoppedAsked}
+	if ended != nil {
+		word.Reason, word.ExitCode = state.StoppedFailed, exitcodes.Failure
+		if code, fatal := exitcodes.Of(ended); fatal {
+			word.ExitCode = code
+		}
+	}
+	if err := store.MarkStopped(version.Connector, word); err != nil && c.Log != nil {
+		c.Log("could not write down that the daemon stopped, so its status will say it runs until that is %s old: %v", status.StaleAfter, err)
+	}
+}
+
+// failedStart is the last word of a start that ended before it held the
+// state directory. It is written only where a device is: taking the
+// directory makes one that is not there, and a start that failed is no
+// reason to make it.
+func (c Client) failedStart(ended error) {
+	if errors.Is(ended, state.ErrBusy) {
+		return
+	}
+	if _, err := c.store().LoadNode(); err != nil {
+		return
+	}
+	// Not being able to take it is the answer: nothing is written.
+	_ = c.exclusive(func(store *state.Store) error {
+		c.lastWord(store, ended)
+		return nil
+	})
+}
+
+// daemon is run without the last word of a start that never held the
+// directory. said reports that the word was this call's to write, and that
+// it wrote it or said why not.
+func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 	if err := forward.CheckAllowed(c.Forward); err != nil {
 		return err
 	}
@@ -305,44 +373,60 @@ func (c Client) run(ctx context.Context, deps serve.Deps) error {
 		defer release()
 	}
 	return c.exclusive(func(store *state.Store) error {
-		// This is the program that takes an enrolment a command leaves in
-		// the directory (attach.Watcher, once the node is up), and it says
-		// so for as long as it holds the directory: a command leaves one
-		// only for a program that does (state.Store.LockWatch). Not being
-		// able to say it stops nothing here. A command then leaves nothing
-		// and says why.
-		if release, err := store.LockWatch(); err == nil {
-			defer release()
-		} else if c.Log != nil {
-			c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
+		// The daemon before this one may have left its last word. It goes
+		// first, before anything that can fail: from here a daemon runs.
+		if err := store.ClearStopped(); err != nil && c.Log != nil {
+			c.Log("could not take back that the daemon stopped, so its status will say so until its first write: %v", err)
 		}
-		if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
-			if e, err := store.LoadEnrollment(); err == nil {
-				// Unattended supervise.Install stages OVERLAY_* enrollments with an
-				// empty Origin (which is filled from the first config document).
-				// When Origin is present, still enforce strict canonicalization.
-				if err := validateEnrollment(e, false); err != nil {
-					if _, fatal := exitcodes.Of(err); !fatal {
-						return exitcodes.Wrap(exitcodes.Usage, err)
-					}
-					return err
+		err := c.held(ctx, store, proxy, deps)
+		// No defer: a daemon that panics has not stopped by its own account,
+		// and writes nothing.
+		c.lastWord(store, err)
+		*said = true
+		return err
+	})
+}
+
+// held is the daemon from the moment it holds the state directory to the
+// moment it ends.
+func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, deps serve.Deps) error {
+	// This is the program that takes an enrolment a command leaves in
+	// the directory (attach.Watcher, once the node is up), and it says
+	// so for as long as it holds the directory: a command leaves one
+	// only for a program that does (state.Store.LockWatch). Not being
+	// able to say it stops nothing here. A command then leaves nothing
+	// and says why.
+	if release, err := store.LockWatch(); err == nil {
+		defer release()
+	} else if c.Log != nil {
+		c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
+	}
+	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
+		if e, err := store.LoadEnrollment(); err == nil {
+			// Unattended supervise.Install stages OVERLAY_* enrollments with an
+			// empty Origin (which is filled from the first config document).
+			// When Origin is present, still enforce strict canonicalization.
+			if err := validateEnrollment(e, false); err != nil {
+				if _, fatal := exitcodes.Of(err); !fatal {
+					return exitcodes.Wrap(exitcodes.Usage, err)
 				}
+				return err
 			}
 		}
-		opts := serve.Options{
-			StateDir:      store.Dir,
-			Hostname:      c.Hostname,
-			Interface:     c.Interface,
-			Product:       c.Product,
-			Lifecycle:     c.Lifecycle,
-			EgressPort:    c.EgressPort,
-			Forward:       c.Forward,
-			Socks5:        proxy,
-			ForwardShares: c.ForwardShares,
-		}
-		opts.LeaveWithdrawnOpen = c.LeaveWithdrawnOpen
-		return serve.Run(ctx, opts, deps)
-	})
+	}
+	opts := serve.Options{
+		StateDir:      store.Dir,
+		Hostname:      c.Hostname,
+		Interface:     c.Interface,
+		Product:       c.Product,
+		Lifecycle:     c.Lifecycle,
+		EgressPort:    c.EgressPort,
+		Forward:       c.Forward,
+		Socks5:        proxy,
+		ForwardShares: c.ForwardShares,
+	}
+	opts.LeaveWithdrawnOpen = c.LeaveWithdrawnOpen
+	return serve.Run(ctx, opts, deps)
 }
 
 func (c Client) Status() (Status, error) { return status.Load(c.store(), time.Now()) }
