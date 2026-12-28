@@ -50,7 +50,7 @@ defmodule SixnetWeb.Api.EndToEndTest do
     key
   end
 
-  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   # The ports `to` is open on for `from`, in the document the head enforces,
   # which must be the one the tenant is shown.

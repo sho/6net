@@ -79,7 +79,7 @@ defmodule SixnetWeb.GatewayBootstrapTest do
 
   defp mode(path), do: File.lstat!(path).mode &&& 0o777
 
-  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true)
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
   defp machines do
     Repo.all(

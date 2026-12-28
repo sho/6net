@@ -29,7 +29,10 @@ defmodule Sixnet.Overlay.HeadRemovalWorkerTest do
     assert Repo.reload!(removal) == removal
 
     Req.Test.stub(Client, fn conn -> Plug.Conn.send_resp(conn, 404, "{}") end)
-    assert %{failure: 0} = Oban.drain_queue(queue: :overlay, with_scheduled: true)
+
+    assert %{failure: 0} =
+             Oban.drain_queue(queue: :overlay, with_scheduled: true, with_safety: false)
+
     assert Repo.get!(Oban.Job, job.id).state == "completed"
   end
 
