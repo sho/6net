@@ -36,6 +36,7 @@ type Head struct {
 
 	control   *testcontrol.Server
 	noAddress atomic.Bool
+	asked     atomic.Int64
 
 	mu      sync.Mutex
 	answer  http.HandlerFunc
@@ -81,6 +82,7 @@ func NewHead(t *testing.T) *Head {
 	pass := passTo(t, control.HTTPTestServer.URL)
 
 	session := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.asked.Add(1)
 		if r.URL.Path != "/machine/map" {
 			pass.ServeHTTP(w, r)
 			return
@@ -170,10 +172,43 @@ func (h *Head) Answer(fn http.HandlerFunc) {
 	h.changed, h.change = context.WithCancel(context.Background())
 }
 
+// Asked is how many requests the node has made of the head, of every kind:
+// registrations, map polls and what it sends beside them.
+func (h *Head) Asked() int64 { return h.asked.Load() }
+
 // NoAddress makes every netmap the head sends its node from now on give the
 // node no address, which is what the real head sends a node that is in no
 // organization. The node is still the head's, and its poll is answered.
 func (h *Head) NoAddress() { h.noAddress.Store(true) }
+
+// Address undoes NoAddress: the head sends its node a netmap with its address
+// on the poll the node is holding, as the real head does when a node is given
+// a place. It fails the test where the node holds no poll to be answered on.
+func (h *Head) Address(t *testing.T) {
+	t.Helper()
+	h.noAddress.Store(false)
+	for _, node := range h.control.AllNodes() {
+		netmap, err := h.control.MapResponse(&tailcfg.MapRequest{NodeKey: node.Key})
+		if err != nil || netmap == nil {
+			t.Fatalf("the head has no netmap for its node: %v", err)
+		}
+		if !h.control.AddRawMapResponse(node.Key, netmap) {
+			t.Fatal("the node holds no poll for the head to answer")
+		}
+	}
+}
+
+// TakeAddress is NoAddress for a node that is up already: the head sends it,
+// on the poll it is holding, a netmap with no address, as the real head does
+// when a node loses its last place.
+func (h *Head) TakeAddress(t *testing.T) {
+	t.Helper()
+	h.noAddress.Store(true)
+	if len(h.control.AllNodes()) == 0 {
+		t.Fatal("the head has no node to take an address from")
+	}
+	h.queueNoAddress()
+}
 
 // queueNoAddress has testcontrol make the netmap it would send and sends it
 // without the addresses. Once it has been given a netmap to send, testcontrol

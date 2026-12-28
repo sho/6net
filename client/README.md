@@ -1354,10 +1354,28 @@ was started again every two seconds to find the same file system, and a
 gateway, a relay, a proxy or an embedded node took no lock and ran there.
 They do not start there now.
 
-One case ends otherwise. Where the system refuses `flock` for every file,
-as a sandbox may, a daemon with an interface fails at the lock it takes in
-`/var/run` before this one. It says that another connector owns the system
-interface and ends with 1, which is started again.
+A daemon with an interface takes a second lock before this one, on
+`/var/run/6net-interface.lock`: one for the whole machine and not one for
+each state directory, since the host's routes and its resolver have one
+owner. It answers by the same rule, that a refusal is not started again and
+busy is:
+
+| The interface's lock | The error | Exit | It was |
+| --- | --- | --- | --- |
+| held by another daemon that has the interface | `sixnet.ErrInterfaceBusy` | 75, `Temporary`: started again, and free once that daemon stops | untyped, 1 |
+| on a file system, or under a sandbox, that refuses `flock` | `state.ErrNoLocks` | 2, `Usage`: not started again by the unit | untyped, "another connector owns the system interface", 1 |
+| cannot be opened: a link at its name, `/var/run` not writable | says so | 2, `Usage` | the system's bare error, 1 |
+| anything else the system says | the system's error | 1 | untyped, "another connector owns the system interface", 1 |
+
+`ErrInterfaceBusy` still says "another connector owns the system interface",
+and goes on to name the file and what to do. So where the system refuses
+`flock` for every file, a daemon with an interface now ends with 2 at this
+lock, as it would have at the state directory's.
+
+Another product's service installed on the machine ("another connector owns
+this host, uninstall it before switching products") is exit 2 as well, from
+the daemon and from `6net install`, `6net join` and `cleanup --interface`.
+It was 1.
 
 A program that embeds the client gets the same error from `embedded.Join`,
 `embedded.Rejoin`, `join.Run`, `egress.RunRelay` and `egress.RunProxy`:
@@ -1600,6 +1618,28 @@ The one given (https://control.example) is not used.`
   comes from in front of the attach: a credential 6net does not accept (401)
   or a client too old for it (426). Nothing was presented, the command says
   the enrollment was not used, and no claim is left.
+- **A 6net that is busy is asked again.** The control plane answers the
+  attach `503 retry`, with `Retry-After`, when it could not do it in its time
+  (five seconds). It has written nothing then, and the enrollment is unspent.
+  The attach is sent again after the seconds `Retry-After` names (one where
+  it names none, five at most), four times at most, and all of it, every ask
+  and every wait between them, inside 30 seconds: the time a single ask
+  always had. Another ask is sent only while at least ten of those seconds
+  would be left for it, so with answers that take five seconds and ask for
+  five more it is three asks in 25 seconds. If every one is answered `503
+  retry` the command stops and says that 6net was busy each time this machine
+  asked, that nothing was added and the enrollment was not used, and to run
+  the same command again. It exits 75 (try again), and no claim is left on
+  record. Where the daemon presents the enrollment, those 30 seconds and the
+  second it takes to find the file are inside the minute the command waits
+  for it, so a control plane that was busy every time is reported as that,
+  and never as an enrollment that may have been spent. Only that status with
+  that word is asked again: any other answer is the attach's, from the ask it
+  came to. An ask the 30 seconds run out on was sent and not answered, and is
+  reported as any unanswered attach is. A client from before
+  this took the answer as a failure that may have spent the enrollment, did
+  not ask again, and said to run the command again; that worked, the
+  enrollment being unspent.
 - **With the daemon running** the command leaves the enrollment for the daemon
   in a private file in the state directory (`attach.json`, mode `0600`), and
   waits up to a minute for its answer. The file holds the enrollment's id,
@@ -1608,7 +1648,13 @@ The one given (https://control.example) is not used.`
   once and deletes it before using it, and does nothing with one it reads
   after that time, or with one that claims a longer wait than any command has
   (five minutes). A daemon that starts and finds one waiting discards it
-  unused, and a command still waiting is told to try again. If the wait runs
+  unused, and a command still waiting is told to try again. A daemon that is
+  [waiting for a place](#when-a-device-has-no-place-in-any-organization)
+  discards each one as it finds it, within a second: the device has no
+  address on 6net to present an enrollment from. The command says that the
+  machine has no place in any organization, that nothing was added and the
+  enrollment was not used, and exits 2, not 75: the same command answers the
+  same until the device has a place. If the wait runs
   out the command says which of
   two things happened: nothing took the enrollment, so it is unspent, or the
   daemon took it and has not answered, so it may be spent. One command at a
@@ -1755,10 +1801,9 @@ addresses. `6net login` on the device brings it back as it was.
 - The config channel answers `401 claim_expired` from that organization. The
   daemon waits it out, and asks another organization's gateway if the device
   is in one.
-- A daemon started again while the device is in no organization stops with
-  ``this device's sign-in to <organization> has expired … Run `6net login` on
-  it to sign in again``. It exits as for any failure a restart may cure, so
-  a supervisor brings it back once somebody has signed in.
+- A daemon started again while the device is in no organization does not
+  stop. It waits, and says so with the organizations its sign-in has lapsed
+  in (see "When a device has no place in any organization" below).
 - `6net status` lists each organization by name under `sign-in expired`, and
   before that shows `signed in until …` beside each. A service or relay of an
   organization in that list reads `sign-in expired` in place of the state the
@@ -1771,6 +1816,97 @@ addresses. `6net login` on the device brings it back as it was.
 
 A device joined with `6net join`, a server's or a gateway's, has no sign-in
 and none of this applies to it.
+
+### When a device has no place in any organization
+
+A device is given no overlay address while it has no place in any
+organization: its sign-in has lapsed in every one it was in, or its last
+place was ended (a membership ended, access taken away) without the device
+being removed. Nothing on the device is removed, and it is not revoked.
+
+A daemon that is running when that happens keeps running, with no address,
+and `6net status` goes on showing the last snapshot it wrote, with its age: it
+has no address to ask the control plane from. A daemon that is started then
+waits: it does not exit. It logs once what it knows,
+
+    this device has no place in any organization. Its sign-in to <organization>
+    has expired: run `6net login` on it to sign in again. Nothing was removed
+    from it. It is waiting, and connects by itself once it has a place
+
+with the middle sentence only where its last status has a sign-in that has
+lapsed, which is all it can know of why: the head gives it no address and no
+reason. `6net status` says `no place in any organization` and
+`status.json` and `6net status --json` have `"state":"no_place"`, with the
+lapsed sign-ins under `sign_in_expired` and no organization, address, service
+or peer. The daemon writes that again every 30 seconds, so a status older than
+90 seconds is marked stale as a live one is. It takes the word back the moment
+it has a place: `6net status` then says `joined`, and `live` once the first
+config document is in.
+
+`status.json` also keeps, under `had_organizations`, each organization the
+device was in when it last had a place, with the time its sign-in there
+lapses (`sign_in_expires_at`) and no address. The device is still theirs:
+losing a place removes nothing. Two things read it:
+
+- The lapsed sign-ins are worked out again from it each time the daemon
+  writes, every 30 seconds. A sign-in whose time passes while the daemon
+  waits (the device's clock was behind, or the place went for another reason
+  first) is under `sign_in_expired` from the next write, `6net status` then
+  says to run `6net login`, and the daemon logs once
+  ``this device's sign-in to <organization> has expired: run `6net login` on
+  it to sign in again``.
+- `6net leave` counts them. A device that more than one organization holds
+  is removed everywhere only on a person's say-so or with `--yes`, and an
+  organization holds it while its sign-in there has lapsed and while the
+  device has no place. `leave` counts the organizations the device is in,
+  the ones under `sign_in_expired` and the ones under `had_organizations`,
+  each once, and where the device is out of some it says so: `This machine
+  belongs to 2 organizations, and is out of 2 of them for now`. Before this a
+  running daemon's `sign_in_expired` was not counted either.
+
+A client older than this one (`v0.3.3` and before) knows neither the state
+nor the list: its `6net status` shows a waiting daemon's file as `live`, with
+`organizations: none granted`.
+
+While it waits the daemon keeps the engine up, and with it the one poll of the
+head that a running device holds. It looks every 5 seconds at what the engine
+already holds, which sends nothing to the head or the control plane, so a
+waiting device costs them no more than a running one that lost its place. Once
+the device is given a place the head's next answer on that poll carries the
+address, and the daemon goes on from there by itself, within those 5 seconds:
+no restart, and no `6net` command on the device unless it is `6net login` to
+renew a sign-in. A device the head removes while it waits is revoked as
+anywhere else (exit 3). Stopping a waiting daemon is a clean stop (exit 0).
+
+A daemon from before this stopped at such a start with exit 1 and `the netmap
+gave this node no overlay address`, some seconds in. Exit 1 is one the systemd
+unit starts again from, two seconds later, so the unit went round for as long
+as the device had no place, and where nothing supervised the daemon it stayed
+down until somebody started it.
+
+Only a daemon that has its identity waits. Three things do not:
+
+- **A first start.** A device that has an enrollment to spend and no identity
+  yet, under the service or as `6net join` or `6net serve` in the foreground,
+  stops as before when the head gives it no address: exit 1, which the unit
+  starts again from, and exit 4 (`this enrollment expired`) once the
+  enrollment's ten minutes are over, which it does not. Nothing is written to
+  `status.json`. A wait there would let the enrollment run out under a daemon
+  with nothing to show for it.
+- **A command that joins the overlay itself for a moment** still stops with
+  that error.
+- **`6net update`.** A daemon that waits is one that came up and stayed up:
+  it writes its status as often as one with a place does, so an update that
+  restarts it into a wait is kept, and not rolled back because the device has
+  no place.
+
+A waiting daemon holds the state directory as a running one does
+([above](#one-program-on-a-state-directory)): a second daemon or a command
+that needs the directory is answered `state.ErrBusy`, exit 75, and
+`.watch.lock` is held, so a command that would add the device to an
+organization leaves its enrollment for the daemon and is answered within a
+second that the device has no place (exit 2, nothing spent). The command
+holds `.attach.lock` until it has that answer and no longer.
 
 ### When 6net replaces its gateway's root
 
@@ -1920,6 +2056,12 @@ holds that node. An embedded node does the same with
 nothing about the enrollment first, so the caller must know what it is: one
 that is a person's puts the node in every organization that person belongs
 to, and in any they join later.
+
+While a device that has its identity has no place in any organization Run
+does not return: it waits for one, and the status is `sixnet.StateNoPlace`
+("When a device has no place in any organization"). A first Run, which has an
+enrollment staged and no identity yet, does not wait: given no address it
+returns the error it always did, and the status stays `enrolled`.
 
 Run returns `sixnet.ErrNodeRevoked` once the device has been revoked, and the
 status is then `sixnet.StateRevoked`. The state directory is kept:
