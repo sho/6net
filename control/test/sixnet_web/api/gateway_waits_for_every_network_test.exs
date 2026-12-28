@@ -14,9 +14,15 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
   cannot end it, and what does and does not. And what a move of the gateway to
   another node goes through, step by step.
 
+  What ends it here is a placement asked for by an enrolment or a membership.
+  `Sixnet.Overlay.GatewayPlacementWorker` asks for the same placement each
+  minute, and its own tests (`SixnetWeb.Api.GatewayPlacementTest`) hold what a
+  pass finishes and what it leaves. No test here runs a pass, so each shows
+  the state as it stands until the next one.
+
   These are the facts as they stand, not a ruling that they should stay: a
-  change that renders the gateway network by network, or that finishes a
-  placement by a job, changes the tests of the second and third.
+  change that renders the gateway network by network changes the tests of the
+  second and third.
   """
 
   # Not async, for the reason `Sixnet.Overlay.NodeLedgerTest` is not.
@@ -229,7 +235,8 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
 
     # Another tenant's new device is told of the gateway and is not in the
     # gateway's World.
-    test "makes the gateway wait for every network, until the next enrolment minted there",
+    test "makes the gateway wait for every network, until it is placed there again: here " <>
+           "by the next enrolment minted there",
          %{one: one, two: two, gateway: gateway} do
       before = join!(two)
       assert names?(head_world(gateway), before.address)
@@ -271,10 +278,10 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
       assert rendered?(gateway)
     end
 
-    # A removal is not a declaration that failed. Placing the same node again
-    # declares a second listener on its port, which the index refuses, so the
-    # network's enrolments are refused and the gateway goes on waiting.
-    # Ending the node's place there is what stops the wait.
+    # A removal is not a declaration that failed: it is somebody's act, and a
+    # placement of the same node does not undo it. It is refused by name with
+    # nothing written, so the network's enrolments are refused and the gateway
+    # goes on waiting. Ending the node's place there is what stops the wait.
     test "and was removed from the node that is still the gateway: placement does not put " <>
            "it back",
          %{one: one, two: two, gateway: gateway} do
@@ -291,7 +298,7 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
         end)
 
       assert log =~ "could not place the platform gateway #{gateway.id}"
-      assert log =~ "node_services_node_id_organization_id_port_index"
+      assert log =~ ":gateway_removed"
       assert state(gateway) == {:awaiting_gateway, 1}
 
       # The gateway has no place in the network it left, so it waits for none.
@@ -377,8 +384,9 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
   # A policy leaves the gateway out of `*` by its listener: the node of the
   # network's gateway listener is the gateway to a policy, and a machine of
   # the platform's with a place in the network and no such listener is a node
-  # like any other. Two ways there are held here, each under a policy that
-  # opens everything to everything.
+  # like any other. The way there that a move leaves is held here, under a
+  # policy that opens everything to everything, and that a refused placement
+  # is not another.
   describe "a machine of the platform's with a place in a network and no gateway listener there" do
     setup :two_tenants
 
@@ -467,9 +475,9 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
     end
 
     # A placement is three writes, and the address is the first. Asked for a
-    # network whose gateway is another node, it is refused after the address
-    # is given.
-    test "is open the same way when a placement was refused after its address was given",
+    # network whose gateway is another node, it is refused before the address
+    # is given, so the node asked for has no place there for a policy to open.
+    test "is not what a refused placement leaves: the node asked for is given no address",
          %{one: one, gateway: old, mine: mine} do
       {platform, new} = second_gateway!()
 
@@ -478,14 +486,13 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
 
       run_jobs()
 
-      assert Repo.get_by!(NodeGrant, node_id: new.id, organization_id: one.network).status ==
-               :active
-
+      refute Repo.get_by(NodeGrant, node_id: new.id, organization_id: one.network)
       assert Grants.gateway_service(one.network).node_id == old.id
 
-      assert asked(one, mine, new) == "allowed, acl_policy"
-      assert open(one, mine, mine, new) == [[0, 65_535]]
-      assert open(one, new, mine, new) == [[0, 65_535]]
+      {:ok, _jobs} = RenderWorker.enqueue([mine.id])
+      run_jobs()
+      refute Jason.encode!(Store.latest_world(mine.id).rendered) =~ new.id
+      assert open(one, mine, mine, old) == [[443, 443]]
     end
   end
 
@@ -509,7 +516,8 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
     end
 
     # It is for an installation's first gateway. With the first node still
-    # joined it mints no key for a second: it tries to place the first again.
+    # joined it mints no key for a second: it tries to place the first again,
+    # which is refused where that node's listener was removed.
     test "mints no key for another node once the first has lost its listener", %{path: path} do
       assert bootstrap(path) =~ "wrote #{path}"
       gateway = register!(%{"preauth_key" => key(path)})
@@ -522,7 +530,7 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
 
       error = assert_raise RuntimeError, fn -> bootstrap(path) end
       assert error.message =~ "The gateway was not bootstrapped"
-      assert error.message =~ "node_services_node_id_organization_id_port_index"
+      assert error.message =~ ":gateway_removed"
       refute File.exists?(path)
       assert is_nil(Platform.gateway_node())
     end

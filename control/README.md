@@ -497,8 +497,59 @@ The command does whichever step is due, so it is safe to run again:
   again.
 - Once the gateway is in place it says so and changes nothing.
 
-There is no more to do for other networks: each is given the gateway with its
-first enrolment.
+There is no more to do for other networks. Each is given the gateway with its
+first enrolment, and a job each minute gives it to every open network in which
+a node holds a place and there is no gateway: one a placement left half done,
+and, when the gateway is moved to another node, each network whose old
+listener has been removed. A pass with nothing to do reads and writes nothing
+more than three questions, whatever the number of networks. A pass with a
+network to place asks about 120 questions for each and queues five renders,
+so a move of the gateway across many networks is a pass of some length: one
+pass runs at a time, and the next minute's is not started beside it.
+
+The job leaves three things as they are. A listener that was removed on the
+node that still holds its place in the network: a removal is somebody's act,
+and nothing here undoes it. A network whose gateway listener is another
+node's: replacing it is a swap an operator makes. And an installation with no
+gateway, which is also the state part way through a move, until the
+platform's own network names the new node. The first two are logged at error
+when first found, and `health` says which a network is in. Networks whose
+listener was removed cost a pass one question between them, and one error
+line each the first time: 1,500 of them are 1,500 lines from one pass.
+
+A placement that is refused is refused before it writes anything, so a node
+is not left with an address in a network it is not the gateway of. That holds
+for every refusal there is: a node that is not the platform's machine, which
+is what an operator's wrong node id is; a revoked node; another node's
+listener standing in the network; this node's listener removed there; this
+node's place there ended; and the lock not had in time. What can still leave
+an address and no listener is a failure between two writes, which the job
+finishes at its next pass.
+
+Placements in one network are taken one at a time, under a lock held for the
+whole of one. A placement that cannot have it within five seconds gives up
+with nothing written: an enrolment then answers 409 `no_gateway`, and the job
+asks again a minute later.
+
+That lock belongs to a database session, so the service must reach Postgres by
+connections that are each one session from first to last. A proxy that pools
+transactions in front of Postgres breaks it in two ways. The lock is taken on
+one session and given back on another, so the log says `The placement lock of
+network … was not given back`, and the session then ended is not the one that
+holds it: placements in that network are refused until the holding session
+goes. And a placement whose statements land on the holding session finds the
+lock free, and runs beside another with nothing between them.
+
+A holder whose machine freezes, or is cut off without the connection being
+reset, keeps the lock until Postgres notices that it has gone, which on
+Linux's defaults is about two hours. Set `tcp_keepalives_idle` (with
+`tcp_keepalives_interval` and `tcp_keepalives_count`) or
+`idle_session_timeout` on the database so that it is minutes. To find who
+holds one:
+
+    SELECT l.pid, a.client_addr, a.state, a.state_change
+    FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+    WHERE l.locktype = 'advisory' AND l.classid = 6443;
 
 While a network has no gateway, a node in it is given no new documents, since
 both name the gateway. That holds for every network the node is in: a device
@@ -1125,7 +1176,7 @@ How a network is doing, under the same path:
 | `GET /map` | The nodes and the connections policy permits |
 | `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not. In a closed network nothing may: between two of its nodes it is `allowed: false` with `reason` `network_closed`, until the network is reopened |
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes, and only under a network the node has a place in now: 404 `not_found`, as `GET /nodes/:node_id` is, once the tenant has let the node go or the node's place in this network has ended |
-| `GET /health` | Whether the head answers and is keeping up, and which nodes need attention |
+| `GET /health` | Whether the head answers and is keeping up, which nodes need attention, and whether the network has its gateway |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
 | `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it |
@@ -1137,6 +1188,20 @@ are separate counts, so a config's number, from `config.revision` or from
 reached: for a device two tenants have, one that the reader's own count of
 its World has not reached (see [one device, two
 tenants](#one-device-two-tenants)).
+
+`health` answers `gateway`, an object with one key, `status`, which is one of
+four words:
+
+| `gateway.status` | The network |
+|---|---|
+| `approved` | has its gateway. Nodes in it are rendered |
+| `declared` | has a gateway listener that is not approved. Where it is the installation's gateway's, the job approves it within a minute; another node's is left for an operator |
+| `removed` | has no gateway listener, and a node that still holds a place in it had one that was removed. It stays so until the platform puts the listener back, and enrolments in it are 409 `no_gateway` meanwhile |
+| `none` | has no gateway listener and none was removed: there is no device in it yet, or the installation has no gateway, or the job has not reached it, which takes a minute at most |
+
+`approved` is the same question a render asks, so a network whose nodes wait
+for a gateway never says it. The list may grow: read a word that is not here
+as "not `approved`". Nothing in `gateway` names a node.
 
 `world` is read under a network the node has a place in now. A device whose
 person is in two networks and leaves one (`DELETE /members/:person_id`) stays
@@ -1432,15 +1497,17 @@ What this reading does not do:
 - **It reads more.** `world` for a device one tenant has is 11 queries. For
   one that two have it is 26, and 29 with a relay selected, whatever the
   number of stored revisions: at 5,000 of each document it answered in 4 to
-  9 ms. `health` is 11 queries with no device behind, 14 with one of the
-  tenant's own behind, and 15 with any number of such devices behind.
+  9 ms. `health` is 12 queries with no device behind, 15 with one of the
+  tenant's own behind, and 16 with any number of such devices behind. One of
+  them is `gateway`'s, and it is two where the network has no approved
+  gateway.
 - **A device whose numbers are not kept up to its newest stored revision is
   counted from all its stored revisions,** to the same answer. That is a
   device a second tenant has just claimed and nothing has been stored for
   since, or one from before the numbers were kept until it is filled (see
   [the deploy note](#the-tenant-revision-tables-at-the-deploy-that-first-has-them)).
   At 5,000 stored revisions of each document that read took about half a
-  second, and `health` as long, in 19 queries however many such devices
+  second, and `health` as long, in 20 queries however many such devices
   there are. The next World or config stored for the
   device numbers both its documents, once, inside the render transaction and
   so under the one lock every render waits on: about a second at that size,
