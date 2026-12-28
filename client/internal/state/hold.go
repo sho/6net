@@ -37,6 +37,18 @@ func Hold(dir string) (*Store, error) {
 	return &Store{Dir: dir, held: d, through: true}, nil
 }
 
+// Opened is a store on a directory the caller has open already, which reads
+// and deletes through it as Hold's does, and applies none of Hold's rules:
+// whose the directory is and who may write in it are the caller's to have
+// asked. It is for an install, which as root reads an enrollment out of a
+// person's directory and clears it from there a good while later, after a
+// daemon has been stopped: cleared by the directory's name, it would be
+// cleared from wherever that name led by then. The store writes nothing
+// (ErrHeldWrites), and closing it closes the directory.
+func Opened(d *os.File, dir string) *Store {
+	return &Store{Dir: dir, held: d, through: true}
+}
+
 // ErrHeldWrites is a write asked of a store that Hold made. Such a store is
 // for reading an identity and deleting it, through the directory that was
 // opened. A write goes by the directory's name, which may lead to another
