@@ -55,11 +55,11 @@ The control plane has two tenants, each made with
   with `6net login`. Scenario s uses it once, [to move a sign-in's
   time](#a-sign-in-that-runs-out).
 
-Scenarios p to s are about a device that both tenants hold: one that joined
+Scenarios p to s and u are about a device that both tenants hold: one that joined
 through either and was then added by the other.
 
 The accounts service and the mail server are built and started only when a
-scenario that signs a person in is to run: g to j and p to s.
+scenario that signs a person in is to run: g to j, p to s and u.
 
 ## Signing in
 
@@ -108,6 +108,7 @@ to another, and on the control plane's own view only where that is the point.
 | r | **Expected to fail.** A device that logged in takes an organisation's enrolment with `6net join --origin` naming the origin the organisation gives. See "What it found" |
 | s | A sign-in lapses and `6net login` renews it, through the accounts service. The device is a person's, and an organisation of the scripted tenant's has it too. As it joins, the control plane holds 180 days for the accounts service's claim. The time is then [moved to 70 seconds off](#a-sign-in-that-runs-out), and the accounts service tells the control plane within a minute. At that time `6net orgs` on the device is refused and says to sign in again. Within a minute or so the device reaches nothing in its person's organisation and nothing there reaches it. In its other organisation it reaches its peer and is reached, throughout. Its daemon keeps running, and `6net status`, `6net devices` on the person's other device and the person's home page each say the sign-in has expired. `6net login` on the device, approved in the browser, renews it: the control plane holds 180 days again, and the device is back on the address it had, with the same paths and the same daemon |
 | t | The certificate authority's root is replaced, by [the procedure](../control/README.md#replacing-the-certificate-authoritys-root) an operator follows, under two running devices. Each keeps the one root, and the certificate the gateway serves verifies under it. A second root is staged: within seconds each device keeps both, and `ca_status` counts each as holding it. One device is restarted. It comes back keeping both and is counted again. `ca_activate` is refused inside the fifteen minutes a planned replacement waits; with `force: true` it moves issuance and names neither device as left behind. The old root cannot be retired while the gateway serves its certificate. The gateway is restarted, and from each device the certificate it serves verifies under the new root alone. A port each device then shares is in the configuration it is given through that certificate. The old root is retired: each device keeps the new one alone, and `ca_status` has each as having dropped the old. The first device's daemon ran throughout. The other is restarted again and comes back on the new root alone, and a device enrolled after the retirement joins and reaches its peer. This scenario runs last |
+| u | **Expected to fail until [#103](https://github.com/sho/6net/pull/103) is merged.** One device, two tenants, and each tenant's claim on it lapses and is renewed in turn. A device the scripted tenant enrolled is added to a person's account, so the scripted tenant's claim is the older and the device's gateway is its. That claim lapses: the device is out of the scripted tenant's organisation, and its traffic in the person's goes on. The accounts tenant is asked what it is shown of the device (`GET /networks/N/nodes/ID/world`: its configuration and rules, with their revisions and times) before the lapse, during it and after the renewal, and the three answers must be the same to the byte. Then the other way round: the accounts tenant's claim lapses and is renewed, the device's traffic in the scripted tenant's organisation goes on, and the scripted tenant's three readings must be the same. The device's daemon runs throughout and ends holding both addresses. On `main` the first comparison fails |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -211,7 +212,7 @@ the machine's installed service.
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
     stack/run --no-accounts         # a to f, m and t: no accounts service is built or started
-    stack/run --accounts            # g to j and p to s: the scenarios that sign a person in
+    stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
 `--client-ref` is for a change to the client or its engine: a branch that
@@ -303,6 +304,21 @@ after the gateway is back. And when a sign-in lapses in the organisation
 whose gateway carries a device's poll, the poll is left on an address the
 device no longer holds: scenario s prints how long the device then waited for
 its configuration, and that has been 29 to 101 seconds.
+
+**A tenant is shown another tenant's lapse on a device they share (scenario
+u).** A device two tenants have has one configuration, and its gateway is
+that of the tenant whose claim is older. When either tenant's claim lapses or
+is renewed, what the other is shown of the device by
+`GET /networks/N/nodes/ID/world` changes, though nothing of its own did. By
+hand on a kept stack: when the older claim lapsed, the later tenant's reading
+went from no gateway, revision 3 of the configuration and 3 of the rules, to
+its own gateway and revisions 5 and 4, and at the renewal to no gateway and
+revisions 6 and 5. The other way round the older tenant kept its gateway and
+rules, and its configuration went from revision 6 to 7 and then 8. So one
+tenant can tell when the other's claim on a device lapses and when it is
+renewed. [#103](https://github.com/sho/6net/pull/103) is the fix. With it
+merged into this checkout the scenario passes, every step of it; `known_u`
+goes with that merge.
 
 **`6net join` refuses an organisation's enrolment on a device that logged in,
 when given the organisation's origin (scenario r).** A device that joined

@@ -28,10 +28,11 @@ title_q="a device added to a second organisation while its daemon runs is told o
 title_r="a device that logged in takes an organisation's enrolment with the origin the organisation gives"
 title_s="a sign-in lapses and 6net login renews it: out of the person's organisation and back, and in its other one throughout"
 title_t="the certificate authority's root is replaced under two running devices, one of them restarted part-way"
+title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j p q r s"
+WITH_ACCOUNTS="g h i j p q r s u"
 
 # A scenario is added by writing its scenario_<letter> and title_<letter> here
 # and putting the letter in ORDER. What one can use is here already: two
@@ -46,6 +47,7 @@ WITH_ACCOUNTS="g h i j p q r s"
 # each one under "What it found".
 known_q="a device added while its daemon runs is given its new configuration only when its poll for it times out, 50 to 90 s later; reported on T-1059, 2026-12-28"
 known_r="6net join takes an enrolment whose origin is not the one the device holds for another 6net installation, and refuses it; reported on T-1059, 2026-12-28"
+known_u="when one tenant's claim on a device lapses or is renewed, the other tenant is shown a new revision of the device, and the later tenant a gateway that comes and goes; #103 is the fix, and this line goes when it is merged"
 
 # ---------------------------------------------------------------------------
 
@@ -107,7 +109,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme t-acme"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme m-acme p-acme q-acme r-acme s-acme t-acme u-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -1351,6 +1353,129 @@ scenario_s() {
   ok "with the addresses it had and the daemon that never stopped; 6net orgs answers, and nothing says expired"
 }
 
+# shown NETWORK NODE: what the tenant that asks is shown of the device in its
+# organisation, `GET /networks/N/nodes/ID/world`: the device's configuration
+# and its rules, each with its revision and the time it was made. Waited for
+# until two readings three seconds apart are the same, so that one taken just
+# after a change is not a reading of the change half made.
+shown() {
+  local last='' now deadline=$((SECONDS + 60))
+  until
+    now=$(api_ok GET "/networks/$1/nodes/$2/world" | jq -S .)
+    [ "$now" = "$last" ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "what a tenant is shown of the device did not stay the same for three seconds in a minute"
+    last=$now
+    sleep 3
+  done
+  printf '%s\n' "$now"
+}
+
+# lapses NODE TIME: waits, two minutes at most, for the control plane to say
+# that the asking tenant's claim on the device, given that time, has lapsed.
+# Its job for that runs every minute. $took is then how many seconds it was.
+lapses() {
+  local began=$SECONDS deadline=$((SECONDS + 120))
+  until [ "$(claim "$1")" = "$2 true" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "120 s on, the control plane has the claim that lapses at $2 as $(claim "$1")"
+    sleep 1
+  done
+  took=$((SECONDS - began))
+}
+
+# unchanged WHAT BEFORE NOW: the two readings are the same, to the byte.
+unchanged() {
+  cmp -s "$2" "$3" || fail "$1: $(jq -rn --slurpfile was "$2" --slurpfile is "$3" '
+    def brief: "gateway \(.config.rendered.gateway.address // "none"), revision \(.config.revision) of its configuration and \(.world.revision) of its rules";
+    "it was shown \($was[0] | brief), and is now shown \($is[0] | brief)"')"
+}
+
+scenario_u() {
+  local net anet ada bob a b c a2 slug node pid at late
+  net=$(net u-acme)
+  ada=$(person u-ada "$net")
+  bob=$(person u-bob "$net")
+  device u1 "$net" "$ada"
+  device u2 "$net" "$bob"
+  a=$(address u1 "$net")
+  b=$(address u2 "$net")
+  node=$(node u1)
+  pid=$(cat "$RUN/pids/dev-u1")
+  listen u2 "$b" 8080
+  share u2 "$net" 8080 u1 > /dev/null
+  reaches "before: a device of the scripted tenant reaches its peer" u1 "$a" u2 "$b" 8080
+  signs_in u-pat
+  logs_in u3 u-pat
+  c=$(held u3)
+  slug=$(personal u3)
+  listen u3 "$c" 8080
+  account u3 share 8080 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  logs_in_again u1 u-pat --yes
+  [ "$code" = 0 ] || fail "6net login --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-u1.log" | cut -c1-260)"
+  a2=$(account u1 devices --json | jq -er --arg n "$node" '.devices[] | select(.node_id == $n and .this_device) | .addresses[0].address') ||
+    fail "6net devices does not list the machine as this device of the account"
+  holds u1 "$a" "$a2"
+  knows u1 2
+  reaches "added to a person's account, it reaches the person's other device too" u1 "$a2" u3 "$c" 8080
+  anet=$(TENANT=accounts api_ok GET "/nodes/$node" | jq -er '.network_ids[0]')
+
+  # The tenant that enrolled the device lets its claim lapse. Its claim is the
+  # older one, so the device's gateway is its: this is the lapse that moves
+  # the most. The accounts tenant is asked what it is shown before and after.
+  reaches "and still reaches its peer in the organisation that enrolled it" u1 "$a" u2 "$b" 8080
+  TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.before"
+  at=$(jq -rn 'now + 20 | todate')
+  api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
+  lapses "$node" "$at"
+  late=$((took > 20 ? took - 20 : 0))
+  closes "the scripted tenant's claim lapsed" u1 "$a" "$b" 8080
+  ok "the scripted tenant's claim lapses: the control plane says so ${late}s after the time it was given, and ${took}s on the device is out of its organisation"
+  reaches "in the person's organisation its traffic goes on" u1 "$a2" u3 "$c" 8080
+  TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.lapsed"
+  unchanged "the scripted tenant's claim lapsed, and what the accounts tenant is shown of the device changed" \
+    "$RUN/u-accounts.before" "$RUN/u-accounts.lapsed"
+  ok "and the accounts tenant is shown what it was shown before: the same gateway, revisions and times"
+
+  # The device is told of each change before the next is made: a renewal made
+  # while it has yet to hear of the lapse would be a different scenario.
+  knows u1 1
+  api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
+  knows u1 2
+  reaches "the scripted tenant renews: the device is back in its organisation" u1 "$a" u2 "$b" 8080
+  reaches "its traffic in the person's organisation goes on" u1 "$a2" u3 "$c" 8080
+  TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.renewed"
+  unchanged "the scripted tenant's claim was renewed, and what the accounts tenant is shown of the device changed" \
+    "$RUN/u-accounts.before" "$RUN/u-accounts.renewed"
+  ok "and the accounts tenant is still shown what it was shown before"
+
+  # The other way round: the accounts tenant's claim, the later one, lapses.
+  # The harness says so with that tenant's credential, as the accounts service
+  # does when a sign-in runs out (scenario s has the service do it).
+  shown "$net" "$node" > "$RUN/u-scripted.before"
+  at=$(jq -rn 'now + 20 | todate')
+  TENANT=accounts api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
+  TENANT=accounts lapses "$node" "$at"
+  late=$((took > 20 ? took - 20 : 0))
+  closes "the accounts tenant's claim lapsed" u1 "$a2" "$c" 8080
+  ok "the accounts tenant's claim lapses: the control plane says so ${late}s after the time it was given, and ${took}s on the device is out of the person's organisation"
+  reaches "in the scripted tenant's organisation its traffic goes on" u1 "$a" u2 "$b" 8080
+  shown "$net" "$node" > "$RUN/u-scripted.lapsed"
+  unchanged "the accounts tenant's claim lapsed, and what the scripted tenant is shown of the device changed" \
+    "$RUN/u-scripted.before" "$RUN/u-scripted.lapsed"
+  ok "and the scripted tenant is shown what it was shown before"
+
+  knows u1 1
+  TENANT=accounts api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
+  knows u1 2
+  reaches "the accounts tenant renews: the device is back in the person's organisation" u1 "$a2" u3 "$c" 8080
+  shown "$net" "$node" > "$RUN/u-scripted.renewed"
+  unchanged "the accounts tenant's claim was renewed, and what the scripted tenant is shown of the device changed" \
+    "$RUN/u-scripted.before" "$RUN/u-scripted.renewed"
+  holds u1 "$a" "$a2"
+  kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
+  ok "and the scripted tenant is still shown what it was shown before; the device holds both addresses, on the daemon that never stopped"
+}
+
 # ---------------------------------------------------------------------------
 # The certificate authority's root. What an operator runs is a command of the
 # control plane's release (control/README.md, "Replacing the certificate
@@ -1597,7 +1722,7 @@ stop_devices() {
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-ORDER="f a b c d e m g h i j p q r s t"
+ORDER="f a b c d e m g h i j p q r s u t"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known code failed=0 lines= prepared=
