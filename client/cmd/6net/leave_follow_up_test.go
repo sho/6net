@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
 )
 
@@ -44,4 +48,113 @@ func TestLeaveOfAStateDirectoryThatIsNotThereMakesNoneAndIsNoFailure(t *testing.
 			t.Errorf("installed=%v: a service that is not this directory's was uninstalled", installed)
 		}
 	}
+}
+
+// An uninstall that stopped and removed the service, and then could not put
+// the system's resolver back, has left nothing of itself undone. A leave
+// goes on to withdraw the device and a logout to delete the key and the
+// login, and each then ends with that, and not with exit 0.
+func TestLeaveAndLogoutFinishWhenOnlyTheResolverWasNotRestored(t *testing.T) {
+	resolver := &sixnet.ResolverError{Product: "6net", Err: errors.New("`6net cleanup --interface`: exit status 3")}
+	said := []string{"the installed service was stopped and removed", "resolver configuration was not restored", "exit status 3", "`sudo 6net cleanup --interface`"}
+
+	t.Run("leave", func(t *testing.T) {
+		seen := &events{}
+		m := thisDirectory
+		m.events, m.failing, m.removesUnit = seen, resolver, true
+		origin := revokingOrigin(t, seen)
+		dir := t.TempDir()
+		store := &state.Store{Dir: dir}
+		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+
+		code, out, stderr := run6net(t, m, "leave", "--state-dir", dir)
+
+		if code != 1 {
+			t.Errorf("leave = %d, want 1:\n%s%s", code, out, stderr)
+		}
+		if got := seen.all(); got != "uninstall, revoke /overlay/self/revoke" {
+			t.Errorf("what happened, in order: %q", got)
+		}
+		if store.HoldsMachine() {
+			t.Error("the device's key is still there: the leave stopped at the resolver")
+		}
+		for _, piece := range said {
+			if !strings.Contains(stderr, piece) {
+				t.Errorf("leave does not say %q:\n%s", piece, stderr)
+			}
+		}
+		if strings.Contains(stderr, "still on 6net") {
+			t.Errorf("leave says the device is still on 6net, and it was withdrawn:\n%s", stderr)
+		}
+	})
+
+	// With the withdrawal failing as well, both are said.
+	t.Run("leave, and the control service refuses", func(t *testing.T) {
+		seen := &events{}
+		m := thisDirectory
+		m.events, m.failing, m.removesUnit = seen, resolver, true
+		refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen.add("revoke")
+			http.Error(w, "no", http.StatusInternalServerError)
+		}))
+		t.Cleanup(refusing.Close)
+		dir := t.TempDir()
+		store := &state.Store{Dir: dir}
+		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: refusing.URL}))
+
+		code, out, stderr := run6net(t, m, "leave", "--state-dir", dir)
+
+		if code == 0 || !store.HoldsMachine() {
+			t.Errorf("leave = %d, identity there %t:\n%s%s", code, store.HoldsMachine(), out, stderr)
+		}
+		for _, piece := range append(said, "still on 6net", "Run leave again to finish") {
+			if !strings.Contains(stderr, piece) {
+				t.Errorf("leave does not say %q:\n%s", piece, stderr)
+			}
+		}
+	})
+
+	t.Run("logout", func(t *testing.T) {
+		seen := &events{}
+		m := thisDirectory
+		m.events, m.failing, m.removesUnit = seen, resolver, true
+		accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+		dir, node, auth := signedIn(t, accounts.URL)
+
+		code, out, stderr := run6net(t, m, "logout", "--state-dir", dir)
+
+		if code != 1 {
+			t.Errorf("logout = %d, want 1:\n%s%s", code, out, stderr)
+		}
+		if got := seen.all(); got != "DELETE /cli/v1/device, uninstall" {
+			t.Errorf("what happened, in order: %q", got)
+		}
+		if node.HoldsMachine() || loggedIn(auth) {
+			t.Errorf("the logout stopped at the resolver: identity there %t, login there %t", node.HoldsMachine(), loggedIn(auth))
+		}
+		if !strings.Contains(out, "Logged out. This device has been removed from all organizations") {
+			t.Errorf("logout does not say what it did:\n%s", out)
+		}
+		for _, piece := range said {
+			if !strings.Contains(stderr, piece) {
+				t.Errorf("logout does not say %q:\n%s", piece, stderr)
+			}
+		}
+		if strings.Contains(stderr, "uninstalling the system service failed") {
+			t.Errorf("logout says the uninstall failed, and the service was removed:\n%s", stderr)
+		}
+	})
+
+	// Any other failure of the uninstall still stops a logout where it was.
+	t.Run("logout, and the uninstall fails otherwise", func(t *testing.T) {
+		seen := &events{}
+		m := thisDirectory
+		m.events, m.failing = seen, errors.New("the supervisor would not stop it")
+		accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+		dir, node, _ := signedIn(t, accounts.URL)
+		code, _, stderr := run6net(t, m, "logout", "--state-dir", dir)
+		if code == 0 || !node.HoldsMachine() || !strings.Contains(stderr, "uninstalling the system service failed") {
+			t.Errorf("logout = %d, identity there %t:\n%s", code, node.HoldsMachine(), stderr)
+		}
+	})
 }

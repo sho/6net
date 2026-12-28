@@ -1,7 +1,10 @@
 package sixnet
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,7 +100,8 @@ func TestUninstallRunsTheResolverCleanupApartWithItsOwnEnvironment(t *testing.T)
 		t.Fatal(err)
 	}
 	err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{})
-	if err == nil || !strings.Contains(err.Error(), "sudo 6net cleanup --interface") || !strings.Contains(err.Error(), "the service was removed") {
+	var resolver *ResolverError
+	if !errors.As(err, &resolver) || !strings.Contains(err.Error(), "`sudo 6net cleanup --interface`") || !strings.Contains(err.Error(), "was stopped and removed") || !strings.Contains(err.Error(), "exit status 3") {
 		t.Errorf("uninstall with a cleanup that fails = %v", err)
 	}
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
@@ -106,9 +110,54 @@ func TestUninstallRunsTheResolverCleanupApartWithItsOwnEnvironment(t *testing.T)
 	// And a program that cannot find itself.
 	unitFor(t, "linux", root, dir)
 	service.self = func() (string, error) { return "", os.ErrNotExist }
-	if err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{}); err == nil || !strings.Contains(err.Error(), "sudo 6net cleanup --interface") {
+	if err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{}); !errors.As(err, &resolver) || !strings.Contains(err.Error(), "could not find itself") {
 		t.Errorf("uninstall by a program that cannot find itself = %v", err)
 	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Errorf("the unit is still there: %v", statErr)
+	}
+	// And one whose file is gone by then.
+	unitFor(t, "linux", root, dir)
+	service.self = func() (string, error) { return filepath.Join(t.TempDir(), "removed"), nil }
+	if err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{}); !errors.As(err, &resolver) || !strings.Contains(err.Error(), "`sudo 6net cleanup --interface`") {
+		t.Errorf("uninstall by a program whose file is gone = %v", err)
+	}
+}
+
+// A leave is told when the service went and only the resolver was not put
+// back: with the unit gone, and with the error that says which.
+func TestReleaseSaysWhenOnlyTheResolverWasNotRestored(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := Client{Dir: dir}.Depart()
+	defer d.Close()
+	resolver := &ResolverError{Product: "6net", Err: errors.New("exit status 3")}
+	service := &supervisor{installed: true, supervises: true, fails: resolver, removes: true}
+	uninstalled, err := Release(t.Context(), d, service, io.Discard)
+	var got *ResolverError
+	if !uninstalled || !errors.As(err, &got) || got != resolver {
+		t.Fatalf("Release = %t, %v", uninstalled, err)
+	}
+	if strings.Contains(err.Error(), "still on 6net") {
+		t.Errorf("the error says what a leave that stopped says, and the leave is to go on:\n%v", err)
+	}
+}
+
+// supervisor is a machine's service that fails its uninstall as told.
+type supervisor struct {
+	installed, supervises, removes bool
+	fails                          error
+}
+
+func (s *supervisor) Installed() bool           { return s.installed }
+func (s *supervisor) Supervises() (bool, error) { return s.supervises, nil }
+func (s *supervisor) Uninstall(context.Context) error {
+	if s.removes {
+		s.installed = false
+	}
+	return s.fails
 }
 
 // A leave of a state directory that is not there has no device to withdraw.

@@ -172,9 +172,13 @@ type Supervisor interface {
 //
 // uninstalled says whether the service's unit was removed, and that is so
 // whenever it was, error or no error. An uninstall that removed the unit and
-// then failed, because the supervisor would not stop the daemon or because
-// something after the unit could not be cleaned up, is an error that says
-// what was done and what was not, with uninstalled true.
+// then failed, because the supervisor would not stop the daemon, is an
+// error that says what was done and what was not, with uninstalled true.
+//
+// One error is not a reason to stop: a ResolverError, which is the service
+// stopped and removed and the system's resolver configuration not restored
+// after it. The device is then still to be withdrawn, and a caller goes on
+// to withdraw it and returns the ResolverError when it has.
 func Release(ctx context.Context, d *Departure, service Supervisor, out io.Writer) (uninstalled bool, err error) {
 	switch {
 	case d.held:
@@ -204,6 +208,13 @@ func Release(ctx context.Context, d *Departure, service Supervisor, out io.Write
 				return false, err
 			}
 			// The unit is gone, whatever else is not.
+			var resolver *ResolverError
+			if errors.As(err, &resolver) {
+				// The service is stopped and removed, and only the
+				// resolver is not put back: the device is still the
+				// caller's to withdraw, and this is what it ends with.
+				return true, resolver
+			}
 			var unstopped *supervise.StopError
 			if errors.As(err, &unstopped) {
 				return true, fmt.Errorf("The installed service's unit was removed, and %w.\n"+
@@ -337,6 +348,27 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 	return nil
 }
 
+// ResolverError is an uninstall that stopped and removed the service and
+// then did not restore the system's resolver configuration, which an
+// interface daemon that did not close may have left pointing at itself.
+//
+// It is the one error of an uninstall that leaves nothing of the uninstall
+// itself undone: the service is gone. A command that had more to do after
+// the uninstall, a leave with a device to withdraw or a logout with a key to
+// delete, goes on and does it, and ends with this error, so that what it
+// says is the last thing said and the command does not exit 0 on a machine
+// whose resolver may still be the daemon's.
+type ResolverError struct {
+	// Product is the program's name, for the command that restores it.
+	Product string
+	Err     error
+}
+
+func (e *ResolverError) Error() string {
+	return fmt.Sprintf("the installed service was stopped and removed, and the system's resolver configuration was not restored: %v. Run `sudo %s cleanup --interface` to restore it", e.Err, e.Product)
+}
+func (e *ResolverError) Unwrap() error { return e.Err }
+
 // cleanUpApart restores the resolver after an uninstall by running this
 // program's own `cleanup --interface`, as a process of its own.
 //
@@ -353,25 +385,41 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 //
 // The command is the one the unit's ExecStopPost names, which every program
 // that installs an interface service therefore has, and it is this program
-// that is run: the one whose service was just removed.
+// that is run: the one whose service was just removed (running).
+//
+// One that cannot be started, or that fails, is a ResolverError.
 func (s Service) cleanUpApart(ctx context.Context) error {
 	self := s.self
 	if self == nil {
-		self = os.Executable
+		self = running
 	}
 	name := s.Product.Resolve().Name
-	again := fmt.Sprintf("Run `sudo %s cleanup --interface` to restore it", name)
 	program, err := self()
 	if err != nil {
-		return fmt.Errorf("the service was removed, and the system's resolver configuration was not restored: this program could not find itself to run its cleanup (%w). %s", err, again)
+		return &ResolverError{Product: name, Err: fmt.Errorf("this program could not find itself to run its cleanup: %w", err)}
 	}
 	cmd := exec.CommandContext(ctx, program, "cleanup", "--interface")
 	cmd.Env = sysenv.Env()
 	cmd.Stdout, cmd.Stderr = s.Output, s.Output
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("the service was removed, and restoring the system's resolver configuration failed (`%s cleanup --interface`: %w). %s", program, err, again)
+		return &ResolverError{Product: name, Err: fmt.Errorf("`%s cleanup --interface`: %w", name, err)}
 	}
 	return nil
+}
+
+// running is the program this process is running, as something that can be
+// started again.
+//
+// On Linux it is /proc/self/exe, which is the program itself and not a path
+// to it: it starts what this process is running whatever has become of the
+// file since, replaced by an update or removed. Elsewhere it is the path the
+// program was started from (os.Executable), which starts whatever is at
+// that path now, and nothing when nothing is.
+func running() (string, error) {
+	if runtime.GOOS == "linux" {
+		return "/proc/self/exe", nil
+	}
+	return os.Executable()
 }
 
 // Cleanup restores resolver state after an unclean interface shutdown. It is

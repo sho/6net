@@ -1395,8 +1395,21 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	}
 
 	stopped := false
+	// resolver is the service removed and the system's resolver not put
+	// back after it. The logout goes on to delete the key and the login,
+	// and ends with it (finish).
+	var resolver *sixnet.ResolverError
+	finish := func(err error) error {
+		switch {
+		case resolver == nil:
+			return err
+		case err == nil:
+			return resolver
+		}
+		return fmt.Errorf("%w\nAnd %w", err, resolver)
+	}
 	if supervised {
-		if err := deps.uninstallService(ctx, svc); err != nil {
+		if err := deps.uninstallService(ctx, svc); err != nil && !errors.As(err, &resolver) {
 			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w. Run `6net logout` again to finish", terminal.Text(resp.Removed), err)
 		}
 		stopped = true
@@ -1424,21 +1437,21 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		return clearLogin()
 	}); err != nil {
-		return err
+		return finish(err)
 	}
 	if keptAfterAll {
 		fmt.Fprintln(out, kept)
 		if stopped {
 			fmt.Fprintln(out, "The system service was removed before that was known. Run `sudo 6net install` to start it again.")
 		}
-		return nil
+		return finish(nil)
 	}
 
 	fmt.Fprintln(out, "Logged out. This device has been removed from all organizations and local credentials were deleted.")
 	if !resp.InForce {
 		fmt.Fprintln(out, "Removal is taking effect.")
 	}
-	return nil
+	return finish(nil)
 }
 
 // revoked reports whether this machine's own daemon wrote down that the device
