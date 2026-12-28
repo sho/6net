@@ -165,6 +165,10 @@ func serve(spec Spec, dial Dial, logf func(format string, args ...any), limit in
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	kept, err := tsnode.ReservedSubnets()
+	if err != nil {
+		return nil, fmt.Errorf("socks5: %w", err)
+	}
 	ln, err := listen(spec)
 	if err != nil {
 		return nil, fmt.Errorf("socks5: %w", err)
@@ -193,7 +197,7 @@ func serve(spec Spec, dial Dial, logf func(format string, args ...any), limit in
 	}, 10*time.Second, 5, 10)
 
 	server := tsnode.Socks5{
-		Dial:     only(dial),
+		Dial:     only(dial, kept),
 		Password: spec.Password,
 		Logf:     limited,
 	}
@@ -242,10 +246,15 @@ func (p *Proxy) Close() {
 }
 
 // only is the whole of what the proxy will dial: TCP, to an address written
-// as an address, inside 6net's range, on a port. Everything else is refused
-// here, before the node is asked for anything. The node then refuses its own
-// addresses (Dial).
-func only(dial Dial) func(ctx context.Context, network, addr string) (net.Conn, error) {
+// as an address, inside 6net's range and outside the parts of it the engine
+// keeps for itself, on a port. Everything else is refused here, before the
+// node is asked for anything. The node then refuses its own addresses (Dial).
+//
+// kept is tsnode.ReservedSubnets: the engine's own service address and the
+// ranges it maps other networks into. No organization is given an address
+// there, so no device is, and what answers there is the engine: its resolver,
+// or whatever on another network a mapped address stands for.
+func only(dial Dial, kept []tsnode.ReservedSubnet) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network != "tcp" {
 			return nil, fmt.Errorf("refused %s to %q: only TCP is carried", network, addr)
@@ -256,6 +265,11 @@ func only(dial Dial) func(ctx context.Context, network, addr string) (net.Conn, 
 		}
 		if _, err := tsnode.OrgPrefix(dst.Addr()); err != nil {
 			return nil, fmt.Errorf("refused %s: outside %s", dst, tsnode.OverlayRange())
+		}
+		for _, subnet := range kept {
+			if subnet.Prefix.Contains(dst.Addr()) {
+				return nil, fmt.Errorf("refused %s: %s is the engine's own, and no device has an address in it", dst, subnet.Prefix)
+			}
 		}
 		if dst.Port() == 0 {
 			return nil, fmt.Errorf("refused %s: port 0 is no port", dst)

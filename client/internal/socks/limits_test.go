@@ -198,6 +198,94 @@ func TestAClientThatDoesNotAskIsClosed(t *testing.T) {
 	}
 }
 
+// The time a client has ends when the last byte of its request has passed,
+// and not one byte before: a request that stops one byte short is still a
+// client that has not asked.
+func TestARequestOneByteShortIsClosedWhenItsTimeIsUp(t *testing.T) {
+	const secret = "a password of more than sixteen bytes"
+	for name, c := range map[string]struct{ target, password string }{
+		"an IPv4 address":                 {"192.0.2.7:443", ""},
+		"an IPv6 address":                 {peer, ""},
+		"a name":                          {"example.com:443", ""},
+		"the longest name":                {strings.Repeat("n", 255) + ":443", ""},
+		"an IPv6 address after a sign-in": {peer, secret},
+		"a name after a sign-in":          {"example.com:443", secret},
+	} {
+		node, log := &overlay{}, &lines{}
+		proxy, err := serve(Spec{Network: "tcp", Address: "127.0.0.1:0", Password: c.password}, node.dial, log.logf, 8, 300*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(proxy.Close)
+
+		conn := silent(t, fmt.Sprintf("127.0.0.1:%d", proxy.Port()))
+		if err := greet(conn, c.password); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		whole, err := asking(c.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(whole[:len(whole)-1]); err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		if !closedWithin(conn, 5*time.Second) {
+			t.Errorf("a request for %s that stopped one byte short was kept past the time it had to ask", name)
+		}
+		if took := time.Since(began); took < 200*time.Millisecond {
+			t.Errorf("a request for %s one byte short was closed after %s, before its time was up", name, took)
+		}
+		if got := node.dials(); len(got) != 0 {
+			t.Errorf("%s: the node was asked for %v", name, got)
+		}
+	}
+}
+
+// The engine keeps parts of 6net's range for itself: its own service address,
+// and the ranges it maps other networks into. Nothing there is a device.
+func TestTheEnginesOwnRangesAreRefusedBeforeTheNodeIsAsked(t *testing.T) {
+	kept, err := tsnode.ReservedSubnets()
+	if err != nil || len(kept) == 0 {
+		t.Fatalf("the engine's own ranges: %v, %v", kept, err)
+	}
+	node := &overlay{}
+	dial := only(node.dial, kept)
+	for _, subnet := range kept {
+		last := subnet.Prefix.Addr().As16()
+		for i := 8; i < 16; i++ {
+			last[i] = 0xff
+		}
+		for _, at := range []netip.Addr{subnet.Prefix.Addr(), subnet.Prefix.Addr().Next(), netip.AddrFrom16(last)} {
+			target := netip.AddrPortFrom(at, 53).String()
+			want := "refused " + target + ": " + subnet.Prefix.String() + " is the engine's own"
+			if _, err := dial(t.Context(), "tcp", target); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("a connection to %s (%s): %v, want %q", target, subnet.Source, err, want)
+			}
+		}
+	}
+	if got := node.dials(); len(got) != 0 {
+		t.Fatalf("the node was asked for %v", got)
+	}
+	// The /64 after the first of them is an organization's, and is dialled.
+	if _, err := dial(t.Context(), "tcp", "[fd06:6e7:0:1::53]:53"); err != nil {
+		t.Fatalf("an address beside the engine's own: %v", err)
+	}
+
+	// And a started proxy has them: the engine's service address is the one
+	// its resolver answers on.
+	address, started, log := loopback(t, "")
+	for _, target := range []string{"[fd06:6e7::53]:53", "[fd06:6e7:0:b1a::7f00:1]:22"} {
+		if _, err := through(t, "tcp", address, "", target); !errors.Is(err, errRefused) {
+			t.Fatalf("a connection to %s through the proxy: %v, want a refusal", target, err)
+		}
+	}
+	if got := started.dials(); len(got) != 0 {
+		t.Fatalf("the node was asked for %v", got)
+	}
+	says(t, log, "refused [fd06:6e7::53]:53: fd06:6e7::/64 is the engine's own, and no device has an address in it")
+}
+
 // What a client sent, or what the node said of it, is one line in the log.
 func TestALineInTheLogIsOneLine(t *testing.T) {
 	log := &lines{}

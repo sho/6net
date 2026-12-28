@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +38,14 @@ type shared struct {
 	// program, when set, is what answers on this machine in place of the
 	// one that says lines back.
 	program func(port uint16) (net.Conn, error)
+	// from is the peer a connection is said to come from, by the port it
+	// left: otherAddress, for one that is not here.
+	from map[uint16]string
+	// own is the addresses Self says are this node's, unsure what it fails
+	// with, and selves what it was asked about.
+	own    []string
+	unsure error
+	selves []netip.Addr
 }
 
 type attributed struct {
@@ -51,6 +60,8 @@ type attributed struct {
 type overlaid struct {
 	net.Listener
 	at netip.AddrPort
+	// peer is the address a connection from that port is said to come from.
+	peer func(port uint16) string
 }
 
 func (l overlaid) Accept() (net.Conn, error) {
@@ -62,7 +73,7 @@ func (l overlaid) Accept() (net.Conn, error) {
 	return fromPeer{
 		Conn:   conn,
 		local:  net.TCPAddrFromAddrPort(l.at),
-		remote: net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(otherAddress), from.Port())),
+		remote: net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(l.peer(from.Port())), from.Port())),
 	}, nil
 }
 
@@ -79,14 +90,14 @@ func (c fromPeer) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite()
 
 func newShared(t *testing.T) *shared {
 	t.Helper()
-	h := &shared{t: t, bound: map[netip.AddrPort]net.Listener{}}
+	h := &shared{t: t, bound: map[netip.AddrPort]net.Listener{}, from: map[uint16]string{}}
 	h.shares = &Shares{
 		Listen: func(addr netip.Addr, port uint16) (net.Listener, error) {
 			loopback, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				return nil, err
 			}
-			ln := overlaid{Listener: loopback, at: netip.AddrPortFrom(addr, port)}
+			ln := overlaid{Listener: loopback, at: netip.AddrPortFrom(addr, port), peer: h.peerAt}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.asked = append(h.asked, netip.AddrPortFrom(addr, port))
@@ -98,6 +109,12 @@ func newShared(t *testing.T) *shared {
 			defer h.mu.Unlock()
 			h.whose = append(h.whose, attributed{peer, listener})
 			return peer.Addr(), h.refuse
+		},
+		Self: func(_ context.Context, addr netip.Addr) (bool, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.selves = append(h.selves, addr)
+			return slices.Contains(h.own, addr.String()), h.unsure
 		},
 		Dial: func(_ context.Context, port uint16) (net.Conn, error) {
 			h.mu.Lock()
@@ -155,12 +172,21 @@ func (h *shared) dials() []uint16 {
 	return append([]uint16(nil), h.dialed...)
 }
 
-// connect reaches the listener bound for that overlay address and port.
+// connect reaches the listener bound for that overlay address and port, as
+// the peer at otherAddress.
 func (h *shared) connect(address string, port uint16) net.Conn {
 	h.t.Helper()
+	return h.connectFrom(otherAddress, address, port)
+}
+
+// connectFrom is connect as the peer at that address.
+func (h *shared) connectFrom(peer, address string, port uint16) net.Conn {
+	h.t.Helper()
+	// Held across the dial, so that the listener, which asks whose the
+	// connection is under the same lock, asks after it has been written down.
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	ln := h.bound[netip.AddrPortFrom(netip.MustParseAddr(address), port)]
-	h.mu.Unlock()
 	if ln == nil {
 		h.t.Fatalf("nothing is bound for [%s]:%d", address, port)
 	}
@@ -168,8 +194,18 @@ func (h *shared) connect(address string, port uint16) net.Conn {
 	if err != nil {
 		h.t.Fatal(err)
 	}
+	h.from[netip.MustParseAddrPort(conn.LocalAddr().String()).Port()] = peer
 	h.t.Cleanup(func() { conn.Close() })
 	return conn
+}
+
+func (h *shared) peerAt(port uint16) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if peer, ok := h.from[port]; ok {
+		return peer
+	}
+	return otherAddress
 }
 
 func share(kind string, port int, state string) config.Service {
@@ -526,6 +562,10 @@ func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	}
 	defer ln.Close()
 	dialling, finish := make(chan struct{}), make(chan struct{})
+	// Let go when the test ends, however it ends: the harness stops the shares
+	// after this, and that waits for the dial.
+	release := sync.OnceFunc(func() { close(finish) })
+	t.Cleanup(release)
 	h.program = func(uint16) (net.Conn, error) {
 		close(dialling)
 		<-finish
@@ -541,7 +581,7 @@ func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	if !closed(peer) {
 		t.Fatal("the peer's connection was left open after the share ended")
 	}
-	close(finish)
+	release()
 
 	program, err := ln.Accept()
 	if err != nil {

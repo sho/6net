@@ -223,15 +223,16 @@ func greet(conn net.Conn, password string) error {
 	return nil
 }
 
-// connect asks for target, which is an address and port or a name and port.
-func connect(conn net.Conn, target string) error {
+// asking is the request for target, which is an address and port or a name
+// and port.
+func asking(target string) ([]byte, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var number uint16
 	if _, err := fmt.Sscanf(port, "%d", &number); err != nil {
-		return err
+		return nil, err
 	}
 	request := []byte{5, 1, 0}
 	if ip, err := netip.ParseAddr(host); err != nil {
@@ -241,7 +242,15 @@ func connect(conn net.Conn, target string) error {
 	} else {
 		request = append(append(request, 4), ip.AsSlice()...)
 	}
-	request = binary.BigEndian.AppendUint16(request, number)
+	return binary.BigEndian.AppendUint16(request, number), nil
+}
+
+// connect asks for target.
+func connect(conn net.Conn, target string) error {
+	request, err := asking(target)
+	if err != nil {
+		return err
+	}
 	if _, err := conn.Write(request); err != nil {
 		return err
 	}
@@ -267,12 +276,24 @@ func through(t *testing.T, network, address, password, target string) (net.Conn,
 	if err := greet(conn, password); err != nil {
 		return nil, err
 	}
-	return conn, connect(conn, target)
+	if err := connect(conn, target); err != nil {
+		return conn, err
+	}
+	// The time greet gave was for asking. What is carried has none of the
+	// test's, unless the test sets one.
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
 }
 
 func shout(t *testing.T, conn net.Conn) {
 	t.Helper()
-	fmt.Fprintln(conn, "hello")
+	// Its own time, so that a connection that carries nothing fails the test
+	// and does not hold it.
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer conn.SetDeadline(time.Time{})
+	if _, err := fmt.Fprintln(conn, "hello"); err != nil {
+		t.Fatalf("to the proxy: %v", err)
+	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil || line != "HELLO\n" {
 		t.Fatalf("through the proxy: %q, %v", line, err)
@@ -342,7 +363,7 @@ func TestARefusalSaysWhy(t *testing.T) {
 		"example.com:443":   `refused "example.com:443": not an address and port, and names are not looked up`,
 		"exa\nmple.com:443": `refused "exa\nmple.com:443"`,
 	} {
-		if _, err := only(node.dial)(t.Context(), "tcp", target); err == nil || !strings.Contains(err.Error(), says) {
+		if _, err := only(node.dial, nil)(t.Context(), "tcp", target); err == nil || !strings.Contains(err.Error(), says) {
 			t.Errorf("a connection to %q: %v, want %q", target, err, says)
 		}
 	}
@@ -353,7 +374,7 @@ func TestARefusalSaysWhy(t *testing.T) {
 
 func TestOnlyTCPIsCarried(t *testing.T) {
 	node := &overlay{}
-	if _, err := only(node.dial)(t.Context(), "udp", peer); err == nil || !strings.Contains(err.Error(), "only TCP") {
+	if _, err := only(node.dial, nil)(t.Context(), "udp", peer); err == nil || !strings.Contains(err.Error(), "only TCP") {
 		t.Fatalf("a datagram to an overlay address: %v, want a refusal", err)
 	}
 	if got := node.dials(); len(got) != 0 {

@@ -625,8 +625,10 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
   an address, and a port. Everything else is refused: the proxy does not
   reach the internet or this machine, looks up no names (so not `socks5h://`
   with a name), and carries TCP only. This device's own addresses are refused
-  too, so the proxy is no way in to what this machine shares. `UDP ASSOCIATE`
-  is answered "command not supported", and no UDP port is opened.
+  too, so the proxy is no way in to what this machine shares, and so are the
+  parts of the range the engine keeps for itself, where no device has an
+  address. `UDP ASSOCIATE` is answered "command not supported", and no UDP
+  port is opened.
 - Whoever can connect to the proxy is this device, to every peer it may
   reach. On a loopback port that is every user and process on the machine,
   and `serve` says so when it starts. A unix socket narrows it to the user
@@ -641,7 +643,21 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
 - The proxy has at most 256 clients at once, and closes one more as it
   connects. A client has 10 seconds from connecting to say where it wants to
   go. A connection that is carrying something is never closed for being
-  quiet.
+  quiet. So whoever can connect can keep others out: a program that connects
+  again every 10 seconds and asks for nothing holds a place each time,
+  password or not, and one that has signed in and opened a connection holds
+  its place for as long as it likes. On a loopback port that is any program
+  on the machine. A unix socket is the answer to that too: only the user the
+  client runs as can connect at all.
+- Access that ends does not end a connection that is already open, here or
+  on a device with an interface. A connection ends when either side closes
+  it, or when the device stops.
+- Each refusal is one line in the log, and a client decides how many there
+  are. So after five lines of a kind the log says `[RATELIMIT]` and writes no
+  more of that kind for twenty seconds. The next one after that is written,
+  below a line that says how many were not (`(35 dropped)`). Every refusal
+  the proxy itself makes is of one kind, so a client that is refused often
+  hides which of its refusals were which: they are counted, and not recorded.
 
 Two limits come from the engine's SOCKS5 server, and stay until the engine is
 updated:
@@ -654,24 +670,40 @@ updated:
   waits for the answer (`nc -N`, or `ssh host command < file`) can lose the
   answer. `--forward-shares` does not have this limit.
 
-**In: `--forward-shares`.** Each port this device shares (`6net share PORT`,
-or an `api`, `ssh` or `desk` service its organisation approved) is carried
-from the device's 6net address to the same port on `127.0.0.1`, or on `::1`
-when nothing answers there. Without it a share on a userspace device reaches
-nothing, because no program on the machine can listen on the device's
-address. The share ending closes the port and its open connections. A side
-that has no more to send can say so and still be answered. At most 1024
-connections are carried at once, over every shared port together, and one
-more is closed as it arrives; a quiet one is never closed for being quiet.
+**In: `--forward-shares`.** Each port this device shares
+(`6net share PORT --org ORG --kind KIND`, or an `api`, `ssh` or `desk`
+service its organisation approved) is carried from the device's 6net address
+to the same port on `127.0.0.1`, or on `::1` when nothing answers there.
+Without it a share on a userspace device reaches nothing, because no program
+on the machine can listen on the device's address.
 
 ```sh
 6net serve --userspace --forward-shares
-6net share 8080
+6net share 8080 --org acme-k7q2x --kind api
 ```
 
 The program on the port sees every such connection come from this machine,
 not from the peer. One that trusts a local connection more than a remote one
-should not be shared this way. The proxy's own port is never carried.
+should not be shared this way. The proxy's own port is never carried, and
+neither is a connection from this device to itself.
+
+- The share ending closes the port and its open connections. A peer's access
+  ending while the share stays does not: a connection that is already open
+  goes on until one side closes it, as on a device with an interface.
+- A side that has no more to send can say so and still be answered. The
+  program on this machine may take as long as it likes over its answer. The
+  peer has 30 seconds: once the program has finished sending, or has hung
+  up, the connection is closed 30 seconds later whatever the peer is doing.
+  An upload to a program that ends its own sending half first is cut off
+  there.
+- At most 1024 connections are carried at once, over every shared port
+  together, and at most 256 of them from one peer address. One more is
+  closed as it arrives. 6net's gateway is one peer, so an `api` share has at
+  most 256 connections through it at once. A quiet connection is never
+  closed for being quiet while the program on this machine keeps it open.
+- At most 256 ports are carried. A device that shares more has the first 256
+  carried, in address and port order, and the log says once how many are
+  not.
 
 What userspace mode is not:
 

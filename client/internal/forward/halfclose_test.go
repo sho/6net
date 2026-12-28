@@ -92,7 +92,7 @@ func TestASideThatHasFinishedSendingStillGetsTheReply(t *testing.T) {
 			peer, peerHere := pair(t)
 			program, localHere := pair(t)
 			done := make(chan struct{})
-			go func() { both(localHere, peerHere); close(done) }()
+			go func() { both(localHere, peerHere, time.Minute); close(done) }()
 
 			if peerFirst {
 				asksThenListens(t, peer, program)
@@ -127,9 +127,9 @@ func TestADirectionThatFailsEndsBoth(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				if peerFails {
-					both(here, failing)
+					both(here, failing, time.Minute)
 				} else {
-					both(failing, here)
+					both(failing, here, time.Minute)
 				}
 				close(done)
 			}()
@@ -153,7 +153,7 @@ func TestAConnectionThatCannotEndOneDirectionEndsBoth(t *testing.T) {
 	program, localHere := net.Pipe()
 	defer program.Close()
 	done := make(chan struct{})
-	go func() { both(localHere, peerHere); close(done) }()
+	go func() { both(localHere, peerHere, time.Minute); close(done) }()
 
 	if err := peer.CloseWrite(); err != nil {
 		t.Fatal(err)

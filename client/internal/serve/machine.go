@@ -20,6 +20,9 @@ type carrier interface {
 	DialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 	Listen(addr netip.Addr, port uint16) (net.Listener, error)
 	WhoIs(ctx context.Context, remote netip.AddrPort, local netip.Addr) (tsnode.Peer, error)
+	// Holds is whether an address is this node's own. A share is not carried
+	// for the node itself (forward.Shares.Self).
+	Holds(ctx context.Context, addr netip.Addr) (bool, error)
 }
 
 // machine is what a node in userspace does for the machine it runs on: the
@@ -47,6 +50,7 @@ func serveMachine(opts Options, node carrier, logf func(format string, args ...a
 		m.shares = &forward.Shares{
 			Listen:    node.Listen,
 			Attribute: gateway.Attributor(node.WhoIs),
+			Self:      node.Holds,
 			Log:       logf,
 			Except:    port,
 			Why:       "it is this node's own SOCKS5 port",

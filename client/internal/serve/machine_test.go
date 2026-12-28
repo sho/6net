@@ -32,6 +32,17 @@ type carrying struct {
 	dialled  []netip.AddrPort
 	listened map[netip.AddrPort]net.Listener
 	asked    int
+	// own is whether every address is said to be this node's own, and held
+	// what Holds was asked about.
+	own  bool
+	held []netip.Addr
+}
+
+func (n *carrying) Holds(_ context.Context, addr netip.Addr) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.held = append(n.held, addr)
+	return n.own, nil
 }
 
 func (n *carrying) DialPeer(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
@@ -230,9 +241,32 @@ func TestSharedPortsAreCarriedOnlyWithForwardShares(t *testing.T) {
 	if said, err := bufio.NewReader(conn).ReadString('\n'); err != nil || !strings.HasPrefix(said, "the program on this machine") {
 		t.Fatalf("through the share: %q, %v", said, err)
 	}
-	// The head was asked who the peer is before it was let in.
+	// The head was asked who the peer is before it was let in, and the node
+	// whether the peer is itself.
 	if asked := node.whoWasAsked(); asked != 1 {
 		t.Fatalf("the node was asked who the peer is %d times, want once", asked)
+	}
+	from := netip.MustParseAddrPort(conn.LocalAddr().String()).Addr()
+	node.mu.Lock()
+	held := slices.Clone(node.held)
+	node.own = true
+	node.mu.Unlock()
+	if !slices.Equal(held, []netip.Addr{from}) {
+		t.Fatalf("the node was asked whether it holds %v, want the peer's address %s", held, from)
+	}
+
+	// A connection the node says is from itself is not carried.
+	itself, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer itself.Close()
+	_ = itself.SetDeadline(time.Now().Add(5 * time.Second))
+	if said, err := io.ReadAll(itself); err != nil || len(said) != 0 {
+		t.Fatalf("a connection from the node's own address was answered %q, %v", said, err)
+	}
+	if asked := node.whoWasAsked(); asked != 1 {
+		t.Fatalf("the head was asked about the node itself")
 	}
 
 	with.stop()
