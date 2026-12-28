@@ -131,8 +131,23 @@ func joined(t *testing.T) *state.Store {
 	return store
 }
 
-// hold takes the state directory the way a running daemon does.
+// hold takes the state directory the way a running daemon does: the
+// directory's lock, and the lock that says it takes handoffs.
 func hold(t *testing.T, dir string) {
+	t.Helper()
+	occupy(t, dir)
+	release, err := (&state.Store{Dir: dir}).LockWatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+}
+
+// occupy takes the state directory the way a program does that runs the
+// device and takes no handoffs: an application that embeds the client, a
+// relay, a daemon from before there was a lock to say so. What it returns
+// lets the directory go.
+func occupy(t *testing.T, dir string) (release func()) {
 	t.Helper()
 	d, err := os.Open(dir)
 	if err != nil {
@@ -142,6 +157,7 @@ func hold(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
+	return func() { d.Close() }
 }
 
 func sessionAt(c *control, opened *atomic.Int32) func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {

@@ -21,6 +21,11 @@ import (
 // every identifier it copies is a UUID that is no part of the nonce, and the
 // two pieces of text a description carries are cleaned of anything the nonce
 // also holds (enroll.Plain, enroll.Label).
+//
+// A command leaves a handoff only in a directory whose holder says it runs
+// one of these (state.Store.LockWatch), which is for whatever takes the
+// directory to say and not for the watcher: the daemon says it from the
+// moment it has the directory, before its node is up and this is started.
 type Watcher struct {
 	Store *state.Store
 	// HTTP and BaseURL are the node's own hop to the gateway.
