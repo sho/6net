@@ -97,7 +97,7 @@ defmodule Sixnet.Overlay.PendingRevocationTest do
       nil
     )
 
-    Oban.drain_queue(queue: :overlay, with_recursion: true)
+    Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
     :telemetry.detach("grant-outcome-#{inspect(ref)}")
 
     receive do

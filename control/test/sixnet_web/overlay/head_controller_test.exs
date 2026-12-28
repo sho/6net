@@ -475,7 +475,7 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
 
       # The grant is deferred to the `:overlay` queue and the render follows it —
       # one recursive drain runs both.
-      Oban.drain_queue(queue: :overlay, with_recursion: true)
+      Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
       again = ctx.conn |> authed() |> post(~p"/overlay/head/register", body) |> json_response(200)
 
@@ -545,7 +545,7 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
       # OVL-HARDEN-01 slice 3: revoking a node before its grant lands is slice
       # 3's pending-revoke door. Drain the `:overlay` queue so the node is
       # granted and the existing `granted_in/2`-gated revoke applies.
-      Oban.drain_queue(queue: :overlay, with_recursion: true)
+      Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
       {:ok, _node} = Overlay.revoke_node(ctx.scope, node, network_of(ctx.scope), "seized")
 
       assert %{"error" => "refused"} =
