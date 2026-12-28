@@ -22,6 +22,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.ClaimExpirySweeper
+  alias Sixnet.Overlay.ClaimLapseWorker
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
@@ -657,6 +658,344 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep(later)
       assert {said(renewed, "claim_lapsed"), said(ended, "claim_lapsed")} == {0, 0}
       assert said(lapsed, "claim_lapsed") == 1
+    end
+  end
+
+  describe "a lapse at its deadline" do
+    # The jobs waiting to record a lapse, as `{claim, deadline}`.
+    defp lapse_jobs do
+      for %Oban.Job{args: args, scheduled_at: at} <- all_enqueued(worker: ClaimLapseWorker) do
+        {:ok, deadline, 0} = DateTime.from_iso8601(args["expires_at"])
+        assert DateTime.compare(at, deadline) == :eq
+        {args["claim_id"], deadline}
+      end
+      |> Enum.sort()
+    end
+
+    # The job for the claim as it stands, as the queue would run it.
+    defp lapse_job(tenant, laptop) do
+      %{id: id, expires_at: at} = claim(tenant, laptop)
+      %{claim_id: id, expires_at: DateTime.to_iso8601(at)}
+    end
+
+    defp in_seconds(seconds),
+      do: DateTime.utc_now() |> DateTime.add(seconds, :second) |> DateTime.to_iso8601()
+
+    # Every statement `fun` sends to the database, in order.
+    defp sent(fun) do
+      test = self()
+      handler = {__MODULE__, :sent, System.unique_integer([:positive])}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if self() == test, do: send(test, {handler, query})
+        end,
+        nil
+      )
+
+      result = fun.()
+      :telemetry.detach(handler)
+      {result, drained(handler, [])}
+    end
+
+    test "is given a job when a claim is made or attached with one that near, and none further off",
+         %{one: one} do
+      far = join!(one, %{label: "far", claim_expires_in: 180 * @day})
+      assert lapse_jobs() == []
+
+      near = join!(one, %{label: "near", claim_expires_in: 30})
+      %{id: id, expires_at: at} = claim(one, near)
+      assert lapse_jobs() == [{id, at}]
+
+      two = tenant!("https://two.example")
+      attach!(two, far, hd(one.networks), %{label: "work", claim_expires_in: 40})
+      %{id: attached, expires_at: then} = claim(two, far)
+      assert lapse_jobs() == Enum.sort([{id, at}, {attached, then}])
+      assert is_nil(claim(one, far).lapsed_at)
+    end
+
+    test "is given a job when a claim is moved to one that near or already past, once", %{
+      one: one
+    } do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      id = claim(one, laptop).id
+
+      # Further off than the sweep looks ahead: none.
+      set(one, laptop, %{expires_at: in_seconds(ClaimLapseWorker.ahead() + 60), shorten: true})
+      assert lapse_jobs() == []
+
+      set(one, laptop, %{expires_at: in_seconds(50), shorten: true})
+      near = claim(one, laptop).expires_at
+      assert lapse_jobs() == [{id, near}]
+
+      # Set to the same again, and found by a pass, and by another: still one.
+      set(one, laptop, %{expires_at: DateTime.to_iso8601(near), shorten: true})
+      assert {:ok, %{scheduled: 0}} = ClaimLapseWorker.look_ahead()
+      assert {:ok, %{scheduled: 0}} = ClaimLapseWorker.look_ahead()
+      assert lapse_jobs() == [{id, near}]
+
+      # Moved, it has a job for each deadline. The first will find it moved.
+      set(one, laptop, %{expires_at: @past, shorten: true})
+      past = claim(one, laptop).expires_at
+      assert lapse_jobs() == Enum.sort([{id, near}, {id, past}])
+    end
+
+    test "is given a job by the pass before it, and by no pass earlier", %{one: one} do
+      laptops = for n <- 1..3, do: join!(one, %{label: "laptop #{n}", claim_expires_in: @day})
+      # Two of them fall due at the same instant.
+      [_first, %{id: second, expires_at: shared}, %{id: third}] =
+        for l <- laptops, do: claim(one, l)
+
+      Repo.update_all(from(c in NodeClaim, where: c.id == ^third), set: [expires_at: shared])
+      claims = for laptop <- laptops, do: claim(one, laptop)
+
+      assert [_one, %{id: ^second, expires_at: ^shared}, %{id: ^third, expires_at: ^shared}] =
+               claims
+
+      assert lapse_jobs() == []
+      first = claims |> Enum.map(& &1.expires_at) |> Enum.min(DateTime)
+      last = claims |> Enum.map(& &1.expires_at) |> Enum.max(DateTime)
+
+      # A pass a second too early for the first of them sees none.
+      early = DateTime.add(first, -ClaimLapseWorker.ahead() - 1, :second)
+      assert {:ok, %{scheduled: 0}} = ClaimLapseWorker.look_ahead(early)
+
+      # The pass in the minute before the last sees all three, one at a time
+      # here, and each has its job for its own deadline. A second pass adds
+      # none.
+      before = DateTime.add(last, -ClaimLapseWorker.ahead(), :second)
+      assert DateTime.diff(first, before, :second) > 1
+      assert {:ok, %{scheduled: 3}} = ClaimLapseWorker.look_ahead(before, 1)
+      assert lapse_jobs() == Enum.sort(for claim <- claims, do: {claim.id, claim.expires_at})
+
+      # A second pass adds none, and costs what it reads: the claims, one at
+      # a time and once more to find no fourth, and the job each has.
+      {again, statements} = sent(fn -> ClaimLapseWorker.look_ahead(before, 1) end)
+      assert {:ok, %{scheduled: 0}} = again
+      assert Enum.count(statements, &(&1 =~ ~s(FROM "node_claims"))) == 4
+      assert Enum.count(statements, &(&1 =~ ~s(FROM "oban_jobs"))) == 3
+      assert length(statements) == 7
+
+      # One of the three jobs is lost. The pass reads the same and gives the
+      # one claim its job again.
+      [lost | _] = all_enqueued(worker: ClaimLapseWorker)
+      Repo.delete!(lost)
+      assert {:ok, %{scheduled: 1}} = ClaimLapseWorker.look_ahead(before, 1)
+      assert lapse_jobs() == Enum.sort(for claim <- claims, do: {claim.id, claim.expires_at})
+
+      # A job that is done does not stand for one: the claim is given another.
+      [done | _] = all_enqueued(worker: ClaimLapseWorker)
+      Repo.update_all(from(j in Oban.Job, where: j.id == ^done.id), set: [state: "completed"])
+      assert {:ok, %{scheduled: 1}} = ClaimLapseWorker.look_ahead(before, 1)
+      assert lapse_jobs() == Enum.sort(for claim <- claims, do: {claim.id, claim.expires_at})
+
+      # Nor is a job for a deadline the claim has moved from the claim's job.
+      # Moved in the row, as by a writer that scheduled nothing.
+      [%{id: moved} | _] = claims
+      sooner = DateTime.add(first, -1, :second)
+      Repo.update_all(from(c in NodeClaim, where: c.id == ^moved), set: [expires_at: sooner])
+      assert {:ok, %{scheduled: 1}} = ClaimLapseWorker.look_ahead(before, 1)
+      assert {moved, sooner} in lapse_jobs() and {moved, first} in lapse_jobs()
+      assert length(lapse_jobs()) == 4
+
+      # A pass after a deadline leaves that claim to the sweep.
+      assert {:ok, %{scheduled: 0}} = ClaimLapseWorker.look_ahead(DateTime.add(last, 1, :second))
+      for laptop <- laptops, do: assert(said(laptop, "claim_lapsed") == 0)
+    end
+
+    test "is given no job by a pass that finds a thousand due sooner, and is recorded by the sweep",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: @day})
+      Repo.delete_all(Oban.Job)
+      assert ClaimLapseWorker.most() == 1_000
+
+      # The pass is one of half a minute ago, so that what it looked ahead to
+      # is due by now. This claim fell due five seconds ago.
+      now = DateTime.utc_now()
+      pass = DateTime.add(now, -30, :second)
+      last = DateTime.add(now, -5, :second)
+      %{id: id} = mine = claim(one, laptop)
+      Repo.update_all(from(c in NodeClaim, where: c.id == ^id), set: [expires_at: last])
+
+      # A thousand more fall due before it, as rows: the device as a thousand
+      # other tenants would each have claimed it. The last of them is due at
+      # the same instant as this one and comes before it by its id.
+      stamp = %{inserted_at: now, updated_at: now}
+
+      tenants =
+        for n <- 1..1_000 do
+          Map.merge(stamp, %{
+            id: Ecto.UUID.generate(),
+            name: "tenant #{n} of #{id}",
+            secret_hash: <<0>>
+          })
+        end
+
+      assert {1_000, nil} = Repo.insert_all(Sixnet.Tenants.Tenant, tenants)
+
+      sooner =
+        for {tenant, n} <- Enum.with_index(tenants, 1) do
+          Map.merge(stamp, %{
+            id:
+              if(n == 1_000,
+                do: "00000000-0000-0000-0000-000000000000",
+                else: Ecto.UUID.generate()
+              ),
+            node_id: mine.node_id,
+            tenant_id: tenant.id,
+            user_id: mine.user_id,
+            name: "laptop",
+            claimed_at: mine.claimed_at,
+            expires_at: if(n == 1_000, do: last, else: DateTime.add(last, -n, :millisecond))
+          })
+        end
+
+      assert {1_000, nil} = Repo.insert_all(NodeClaim, sooner)
+
+      assert {:ok, %{scheduled: 1_000}} = ClaimLapseWorker.look_ahead(pass)
+      scheduled = for {claim, _deadline} <- lapse_jobs(), do: claim
+      assert length(scheduled) == 1_000
+      assert Enum.sort(scheduled) == Enum.sort(for c <- sooner, do: c.id)
+      refute id in scheduled
+
+      # A pass again gives it none either: the thousand before it are the
+      # thousand the pass reads, their jobs waiting or not, and however many
+      # at a time.
+      assert {:ok, %{scheduled: 0}} = ClaimLapseWorker.look_ahead(pass, 300)
+      refute id in for({claim, _deadline} <- lapse_jobs(), do: claim)
+
+      # The rows go the way they came, and the sweep finds the one claim due.
+      Repo.delete_all(from(c in NodeClaim, where: c.id in ^for(c <- sooner, do: c.id)))
+      assert said(laptop, "claim_lapsed") == 0
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+      assert %{lapsed_at: %DateTime{}} = claim(one, laptop)
+      assert said(laptop, "claim_lapsed") == 1
+    end
+
+    test "is looked ahead for by the sweeper's job", %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      Repo.delete_all(Oban.Job)
+
+      # Set in the row, as a deadline the last pass did not see would be.
+      at = DateTime.add(DateTime.utc_now(), 50, :second)
+      id = claim(one, laptop).id
+      Repo.update_all(from(c in NodeClaim, where: c.id == ^id), set: [expires_at: at])
+
+      assert :ok = perform_job(ClaimExpirySweeper, %{})
+      assert [{^id, deadline}] = lapse_jobs()
+      assert DateTime.compare(deadline, at) == :eq
+    end
+
+    test "is looked ahead for before the pass records what is due", %{one: one} do
+      [due, coming] =
+        for n <- 1..2, do: join!(one, %{label: "laptop #{n}", claim_expires_in: @day})
+
+      Repo.delete_all(Oban.Job)
+
+      for {laptop, seconds} <- [{due, -5}, {coming, 50}] do
+        at = DateTime.add(DateTime.utc_now(), seconds, :second)
+        id = claim(one, laptop).id
+        Repo.update_all(from(c in NodeClaim, where: c.id == ^id), set: [expires_at: at])
+      end
+
+      {:ok, statements} = sent(fn -> perform_job(ClaimExpirySweeper, %{}) end)
+      assert %{lapsed_at: %DateTime{}} = claim(one, due)
+      assert %{lapsed_at: nil, id: id} = claim(one, coming)
+      assert [{^id, _deadline}] = lapse_jobs()
+
+      scheduled = Enum.find_index(statements, &(&1 =~ ~s(INSERT INTO "public"."oban_jobs")))
+      recorded = Enum.find_index(statements, &(&1 =~ ~s(INSERT INTO "node_events")))
+      assert is_integer(scheduled) and is_integer(recorded)
+      assert scheduled < recorded
+    end
+
+    test "is recorded by its job once the deadline has passed, and only once", ctx do
+      %{one: one} = ctx
+      laptop = soon_due!(one)
+      mine = addresses(one, laptop)
+      job = lapse_job(one, laptop)
+      assert lapse_jobs() == [{job.claim_id, claim(one, laptop).expires_at}]
+
+      Process.sleep(1_100)
+      assert :ok = perform_job(ClaimLapseWorker, job)
+      assert %{lapsed_at: %DateTime{}, ended_at: nil} = claim(one, laptop)
+      assert said(laptop, "claim_lapsed") == 1
+
+      # The job is what has the documents rendered again.
+      run_jobs()
+      assert head_world(laptop)["addresses"] == []
+      refute names?(head_world(one.server), mine)
+
+      # Run again, and found by the sweep: nothing more is said.
+      assert :ok = perform_job(ClaimLapseWorker, job)
+      assert {:ok, %{lapsed: 0}} = ClaimExpirySweeper.sweep()
+      assert said(laptop, "claim_lapsed") == 1
+    end
+
+    test "waits when its job is released before the database's clock is there, and is left to the sweep the fifth time",
+         %{one: one} do
+      laptop = join!(one, %{label: "laptop", claim_expires_in: 180 * @day})
+      set(one, laptop, %{expires_at: in_seconds(40), shorten: true})
+      job = lapse_job(one, laptop)
+      assert ClaimLapseWorker.tries() == 5
+
+      for attempt <- 1..4 do
+        log =
+          capture_log(fn ->
+            # For what is left of the forty seconds, by the database's clock.
+            assert {:snooze, seconds} = perform_job(ClaimLapseWorker, job, attempt: attempt)
+            assert seconds in 20..40
+          end)
+
+        refute log =~ "left to the sweep"
+      end
+
+      log = capture_log(fn -> assert :ok = perform_job(ClaimLapseWorker, job, attempt: 5) end)
+      assert log =~ "left to the sweep"
+      assert log =~ job.claim_id
+
+      # Nothing was written, and the sweep finds it when it is due.
+      assert said(laptop, "claim_lapsed") == 0
+      assert is_nil(claim(one, laptop).lapsed_at)
+      due = DateTime.add(claim(one, laptop).expires_at, 1, :second)
+      assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep(due)
+    end
+
+    test "writes nothing by a job for a deadline that was renewed, moved or ended", %{one: one} do
+      renewed = join!(one, %{label: "renewed", claim_expires_in: 180 * @day})
+      moved = join!(one, %{label: "moved", claim_expires_in: 180 * @day})
+      ended = join!(one, %{label: "ended", claim_expires_in: 180 * @day})
+      laptops = [renewed, moved, ended]
+      for laptop <- laptops, do: set(one, laptop, %{expires_at: in_seconds(1), shorten: true})
+      jobs = for laptop <- laptops, do: lapse_job(one, laptop)
+      ended_claim = claim(one, ended).id
+
+      renew!(one, renewed, in_days(400))
+      set(one, moved, %{expires_at: in_seconds(60)})
+      call!(one.credential, :delete, "/nodes/#{ended.id}", 200, %{reason: "sold"})
+      run_jobs()
+      Process.sleep(1_100)
+
+      events = fn -> for laptop <- laptops, do: kinds(laptop) end
+      before = events.()
+
+      log =
+        capture_log(fn ->
+          for job <- jobs, do: assert(:ok = perform_job(ClaimLapseWorker, job))
+        end)
+
+      refute log =~ "claim lapse"
+      assert events.() == before
+      for laptop <- laptops, do: assert(said(laptop, "claim_lapsed") == 0)
+      assert is_nil(claim(one, renewed).lapsed_at)
+      assert is_nil(claim(one, moved).lapsed_at)
+      assert %{id: ^ended_claim, ended_at: %DateTime{}, lapsed_at: nil} = claim(one, ended)
+
+      # A job for a claim there is none of writes nothing either.
+      gone = %{claim_id: UUIDv7.generate(), expires_at: in_seconds(-1)}
+      assert :ok = perform_job(ClaimLapseWorker, gone)
     end
   end
 
@@ -1339,6 +1678,38 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
         from(row in TenantRevision, where: row.node_id == ^laptop.id and row.document == :config),
         set: [at: at]
       )
+    end
+
+    # A lapse is recorded by a job at the claim's deadline, and by the sweep
+    # where the job did not. To the other tenant they are one write: its
+    # numbers and its times are what they were, whichever recorded it.
+    for {recorder, by} <- [{"its job at the deadline", :job}, {"the sweep", :sweep}] do
+      test "reads the same to the other tenant, numbers and all, when a lapse is recorded by #{recorder}",
+           %{one: one, two: two, laptop: laptop} do
+        before = readable(two, laptop)
+        soon = DateTime.utc_now() |> DateTime.add(1, :second) |> DateTime.to_iso8601()
+        assert %{"claim_lapsed" => false} = set(one, laptop, %{expires_at: soon, shorten: true})
+        run_jobs()
+        assert readable(two, laptop) == before
+        [worlds, configs] = written(laptop)
+        Process.sleep(1_100)
+
+        case unquote(by) do
+          :job -> assert :ok = perform_job(ClaimLapseWorker, lapse_job(one, laptop))
+          :sweep -> assert {:ok, %{lapsed: 1}} = ClaimExpirySweeper.sweep()
+        end
+
+        run_jobs()
+        assert said(laptop, "claim_lapsed") == 1
+
+        # The device was given new documents, without the lapsed tenant's
+        # places.
+        assert [world, config] = written(laptop)
+        assert world > worlds and config > configs
+        assert Enum.sort(head_world(laptop)["addresses"]) == Enum.sort(addresses(two, laptop))
+
+        assert readable(two, laptop) == before
+      end
     end
 
     for {moves, other} <- [{:one, :two}, {:two, :one}] do
