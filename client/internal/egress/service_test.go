@@ -187,6 +187,9 @@ func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T)
 			{Kind: "egress", Org: "beta", Port: -57093, State: "approved"},
 			{Kind: "egress", Org: "beta", Port: 0, State: "approved"},
 			{Kind: "egress", Org: "beta", Port: 65536, State: "approved"},
+			// The first port and the last one.
+			{Kind: "egress", Org: "beta", Port: 1, State: "approved"},
+			{Kind: "egress", Org: "beta", Port: 65535, State: "approved"},
 		},
 		Addresses: map[string]string{"acme": "fd06:6e7:0:1::a", "beta": "fd06:6e7:0:2::a"},
 		Peers: func(local netip.Addr) PeerResolver {
@@ -227,6 +230,19 @@ func TestStartServiceBindsOnlyAnApprovedEgressServiceOfTheDocument(t *testing.T)
 	defer serving.Stop()
 	if fake.listened != "[fd06:6e7:0:2::a]:9443" {
 		t.Errorf("the approved service was bound on %q, want this node's address in its organization and its port", fake.listened)
+	}
+
+	for _, port := range []int{1, 65535} {
+		fake := &fakeListenerFactory{}
+		serving, err := StartService(cfg, fake, "beta", port)
+		if err != nil {
+			t.Errorf("an approved service on port %d was not served: %v", port, err)
+			continue
+		}
+		serving.Stop()
+		if want := netip.AddrPortFrom(netip.MustParseAddr("fd06:6e7:0:2::a"), uint16(port)).String(); fake.listened != want {
+			t.Errorf("an approved service on port %d was bound on %q, want %q", port, fake.listened, want)
+		}
 	}
 
 	// Who a peer is is asked for the address the listener is on: that is

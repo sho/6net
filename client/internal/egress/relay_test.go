@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -203,10 +204,17 @@ func TestTheLiteralListIsReadAndReplacedUnderOneLock(t *testing.T) {
 	relay, _, ln := newTestRelay(t, `{"decision":"refuse","reason":"asked"}`)
 	go relay.Serve(ln)
 
-	done := make(chan struct{})
+	// The list is replaced for as long as requests are being answered, so a
+	// read and a replacement are under way together.
+	answered, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := range 200 {
+		for i := 0; ; i++ {
+			select {
+			case <-answered:
+				return
+			default:
+			}
 			relay.SetLiteralAllow([]string{"93.184.216.34", "93.184.216.35"}[:1+i%2])
 		}
 	}()
@@ -214,9 +222,12 @@ func TestTheLiteralListIsReadAndReplacedUnderOneLock(t *testing.T) {
 		_, conn, status := connect(t, ln, "93.184.216.34:443")
 		conn.Close()
 		if !strings.Contains(status, "403") {
+			close(answered)
+			<-done
 			t.Fatalf("a literal on the list was answered %q, want the 403 of having been asked about", status)
 		}
 	}
+	close(answered)
 	<-done
 }
 
@@ -268,9 +279,23 @@ func TestARelayThatIsShutGivesUpWhatARequestWasWaitingFor(t *testing.T) {
 		"the lookup": func(_ *testing.T, relay *Relay, h *held) {
 			relay.Lookup = func(ctx context.Context, _ string) ([]netip.Addr, error) { return nil, h.wait(ctx) }
 		},
-		"the dial": func(_ *testing.T, relay *Relay, h *held) {
+		"the dial": func(t *testing.T, relay *Relay, h *held) {
+			// Two addresses, and the relay is shut during the dial of the
+			// first: the second is not dialled.
+			var dials atomic.Int32
 			relay.DialTimeout = time.Minute
-			relay.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) { return nil, h.wait(ctx) }
+			relay.Lookup = func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("2606:4700::1111"), netip.MustParseAddr("2606:4700::2222")}, nil
+			}
+			relay.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				dials.Add(1)
+				return nil, h.wait(ctx)
+			}
+			t.Cleanup(func() {
+				if n := dials.Load(); n != 1 {
+					t.Errorf("a relay shut during its first dial made %d dials, want 1: no address is dialled once the relay is shut", n)
+				}
+			})
 		},
 	} {
 		t.Run(step, func(t *testing.T) {
@@ -326,8 +351,6 @@ func TestADialThatGetsNoAnswerIsGivenUpAndTheNextAddressTried(t *testing.T) {
 	const limit = 200 * time.Millisecond
 	silent, answering := netip.MustParseAddr("2606:4700::1111"), netip.MustParseAddr("2606:4700::2222")
 
-	var mu sync.Mutex
-	waited := map[string]time.Duration{}
 	serve := func(resolved ...netip.Addr) net.Listener {
 		relay, _, ln := newTestRelay(t, `{"decision":"admit","fact_id":"f-1"}`)
 		relay.Hygiene = func([]netip.Addr) error { return nil }
@@ -337,13 +360,13 @@ func TestADialThatGetsNoAnswerIsGivenUpAndTheNextAddressTried(t *testing.T) {
 			if netip.MustParseAddrPort(addr).Addr() == answering {
 				return (&net.Dialer{}).DialContext(ctx, "tcp", upstream.Addr().String())
 			}
-			// Says nothing, for as long as it is let.
-			began := time.Now()
-			<-ctx.Done()
-			mu.Lock()
-			waited[addr] += time.Since(began)
-			mu.Unlock()
-			return nil, ctx.Err()
+			// Says nothing, for as long as it is let, and no longer than
+			// this test would wait to say the dial had no limit.
+			select {
+			case <-ctx.Done():
+			case <-time.After(25 * limit):
+			}
+			return nil, context.DeadlineExceeded
 		}
 		go relay.Serve(ln)
 		return ln
