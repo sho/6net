@@ -48,22 +48,63 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       `Sixnet.Overlay.NodeService.read_by_policy/0` names.
     * `:links_by_id` — optional `%{link_id => %{provider_slug: String.t()}}` for guest grants.
     * `:link_ceilings` — optional `%{{link_id, node_id} => [cap]}` from the provider's `exports`.
+    * `:touching` — optional `MapSet` of CIDRs, each one address as an edge
+      writes it. Given, only the edges with an end in the set are compiled.
     * `:gateway_as_named` — true compiles as releases before this rule did: a
       rule that names the gateway as its destination opens what it asks for
       there, and a gateway whose listener is only declared is a node like any
       other. For `Sixnet.Overlay.Policies.gateway_report/1` alone, which says
       what the rule takes away; nothing that renders passes it.
+
+  ## `:touching`
+
+  A render keeps, of an organization's edges, the ones with an end at the
+  node's own address (`Sixnet.Overlay.Render`). Under a rule from everybody to
+  everybody that is two edges in every thousand at a thousand devices, and
+  building the rest to drop them is what a render then spends its time on. So
+  a render says which addresses it will keep, and no other pair is built.
+
+  The set is asked of an edge's two ends, never of a selector. A selector is
+  resolved first, to the devices it names: a prefix, a host, `*`, a tag, a
+  person, a link. An edge is then written from one device's address to
+  another's, and those two strings are what the set is asked. That is the same
+  question, of the same strings, that the renderer's own filter asks of an
+  edge once it is built, so what is given with `:touching` is what filtering
+  the whole compile gives: the same edges, as many times each. Their order
+  differs. Nothing is promised of the order of the edges either way.
+
+  Without `:touching` every edge is compiled, as before.
   """
   @spec compile(map() | nil, map()) :: [edge()]
   def compile(nil, _opts), do: []
 
   def compile(%{} = policy, opts) do
-    ctx = build_ctx(policy, opts)
+    # A caller that names no addresses is given a context without the key,
+    # which is every edge.
+    ctx =
+      case opts do
+        %{touching: %MapSet{} = touching} -> narrowed(build_ctx(policy, opts), touching)
+        _every_edge -> build_ctx(policy, opts)
+      end
+
     acls = Map.get(policy, "acls", [])
     grants = Map.get(policy, "grants", [])
 
     Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
       Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
+  end
+
+  # The context of a narrowed compile: the set, and the devices in it that
+  # `autogroup:self` pairs a source with, by person. They are the same for
+  # every rule, so they are found once.
+  defp narrowed(ctx, touching) do
+    held_by_user =
+      ctx
+      |> own_devices()
+      |> Enum.filter(&MapSet.member?(touching, &1.cidr))
+      |> Enum.group_by(& &1.user_id)
+
+    ctx |> Map.put(:touching, touching) |> Map.put(:held_by_user, held_by_user)
   end
 
   @typedoc """
@@ -464,7 +505,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   # Each source of a rule to `autogroup:self` with each other device of its
-  # person.
+  # person. With `:touching`, the pairs with an end in the set and no other:
+  # a source in it with each other device of its person, then every other
+  # source with its person's devices that are in it, so each is built once.
   defp self_pairs(src_endpoints, srcs, ctx) do
     sources =
       if Enum.member?(srcs, "autogroup:self") do
@@ -478,6 +521,17 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     by_user = Enum.group_by(own_devices(ctx), & &1.user_id)
 
+    case ctx do
+      %{touching: %MapSet{} = touching, held_by_user: held_by_user} ->
+        {held, others} = Enum.split_with(sources, &MapSet.member?(touching, &1.cidr))
+        own_pairs(held, by_user) ++ own_pairs(others, held_by_user)
+
+      _every_edge ->
+        own_pairs(sources, by_user)
+    end
+  end
+
+  defp own_pairs(sources, by_user) do
     for src <- sources,
         dst <- Map.get(by_user, src.user_id, []),
         src.node_id != dst.node_id,
@@ -493,6 +547,23 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       ctx.endpoints,
       &(is_nil(&1.link_id) and not is_nil(&1.user_id) and (as_named? or not &1.gateway?))
     )
+  end
+
+  # Nothing at one end is no pair, narrowed or not.
+  defp emit_pairs([], _dst_endpoints, _caps, _ctx), do: []
+  defp emit_pairs(_src_endpoints, [], _caps, _ctx), do: []
+
+  # The pairs with an end in the set, and no other: those from a source in it
+  # to every destination, then those from every other source to a destination
+  # in it. A pair with both ends in the set is of the first kind only, so each
+  # is built once.
+  defp emit_pairs(src_endpoints, dst_endpoints, caps, %{touching: %MapSet{} = touching} = ctx) do
+    {held, others} = Enum.split_with(src_endpoints, &MapSet.member?(touching, &1.cidr))
+    held_dsts = Enum.filter(dst_endpoints, &MapSet.member?(touching, &1.cidr))
+    every_edge = Map.delete(ctx, :touching)
+
+    emit_pairs(held, dst_endpoints, caps, every_edge) ++
+      emit_pairs(others, held_dsts, caps, every_edge)
   end
 
   defp emit_pairs(src_endpoints, dst_endpoints, caps, ctx) do
