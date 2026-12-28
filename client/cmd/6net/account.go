@@ -1261,6 +1261,12 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	svc := sixnet.Service{Product: p, Output: stderr}
 	supervised := false
 	if hasLocalNode {
+		// Nothing is written through a state directory that is a symbolic
+		// link, so what logout does here would be refused part of the way
+		// through. A link earlier in the path is followed.
+		if err := state.OwnedByAnother(p.StateDir); errors.Is(err, state.ErrLinkedDir) {
+			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
+		}
 		if supervised, err = deps.serviceSupervises(svc); err != nil {
 			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 		}

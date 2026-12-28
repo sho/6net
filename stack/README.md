@@ -13,8 +13,8 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about nine minutes on a
-Mac: about six for scenarios a to f (`--no-accounts`) and about four for g to
-j (`--accounts`).
+Mac: about six for scenarios a to f and k (`--no-accounts`) and about four
+for g to j (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
@@ -98,6 +98,7 @@ to another, and on the control plane's own view only where that is the point.
 | h | A device of each tenant. The scripted tenant's device reaches its own peer. The control plane tells each tenant that the other's device does not exist, and refuses the scripted tenant a path from it. Neither device reaches the other, on a port each has shared with its own |
 | i | A person removes a device with the button on their home page. Its daemon stops by itself with exit code 3, `6net status` says `revoked`, the person's other device gets no answer from it, and started again it is refused and stops again. The home page and `6net devices` no longer list it, and the other device stays live. The removed device then leaves, with no login left to it, and its identity is gone |
 | j | Two devices of one person join with `6net login`, and one leaves. The origin it holds is the accounts service, which passes its withdrawal on to the control plane. Its identity is gone, the home page and `6net devices` stop listing it without the accounts service having been told by anything but the control plane's events, and the person's other device is still listed, still live and still holds its address |
+| k | A device kept in a state directory of its own, on a machine that has the 6net service installed. The unit `6net install` writes is put under a directory that stands for `/`, and nothing is installed or uninstalled. With the unit on the device's own directory, `leave` goes to uninstall the service and withdraws nothing until it has; the same by a path with a symbolic link in it. A state directory that is itself a symbolic link is refused before the service is looked at. With the unit on another directory the device leaves, the control plane lists it no longer, and the unit is as it was |
 
 Scenario c ends with a device of the scripted tenant leaving, at the control
 plane itself.
@@ -137,11 +138,12 @@ ten without.
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
   removing a device. Not GitHub or passkeys, invitations, shared
   organisations, `6net policy`, `tag` or `link`, or closing an account.
-- **No `6net leave` or `6net logout` command.** Both begin with the machine's
-  installed 6net service, and the machine a stack runs on may be a 6net
-  device. With a service installed they [refuse a device kept in another
-  directory](#what-it-found), as every device of a stack is. The probe calls
-  what `6net leave` calls after that step. `6net logout` is not run at all.
+- **No `6net leave` or `6net logout` command, and no service installed.**
+  Both commands begin with the machine's installed 6net service, and the
+  machine a stack runs on may be a 6net device. The probe calls what
+  `6net leave` calls, and looks for the service under a directory of the
+  run's in place of `/` (scenario k), where it uninstalls nothing. `6net
+  logout` is not run at all.
 - **No device in two tenants.** A device shared by two tenants
   (`/overlay/enroll/attach`) is [planned](#planned).
 - **Linux and macOS, as built here.** Nothing is cross-compiled or packaged.
@@ -172,7 +174,11 @@ started on that directory, as `6net serve` would be.
 
 With `--leave` the probe withdraws the device in a state directory and stops:
 `sixnet.Client.Leave`, which is `6net leave` without the step that looks for
-the machine's installed service.
+the machine's installed service. With `--service-root DIR` as well it takes
+that step first, as the command does (`sixnet.Release`), looking for the unit
+under DIR in place of `/`. It never uninstalls: where the command would, the
+probe says so and stops, with nothing withdrawn. `--write-unit` writes under
+DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
 
 ## Testing another revision
 
@@ -238,16 +244,4 @@ in a row between 20000 and 29000, chosen where nothing is listening.
 What the stack met that is wrong in the product, not in the harness, and is
 still so.
 
-**`6net leave` and `6net logout` cannot withdraw a second identity on a
-machine that has the 6net service installed.** Both go to uninstall an
-installed service before anything else, and the uninstall refuses a state
-directory that is not the service's own (`client/sixnet/service.go`,
-`checkState`): "installed service uses a different state directory", or
-"uninstall requires root" for anybody but root. Nothing is uninstalled, and
-nothing is withdrawn either. `logout` does this after the accounts service
-has removed the device, so the command fails with the device already gone
-from the account and its key and login still on the machine. Run as `leave`
-in a container with a unit installed for another directory; `logout` is read
-in the code (`client/cmd/6net/account.go`). A second identity kept in another
-directory, as every device of a stack is, cannot be withdrawn with either
-command on such a machine.
+Nothing now.

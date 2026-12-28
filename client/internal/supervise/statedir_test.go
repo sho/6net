@@ -56,7 +56,6 @@ func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 		"/srv/café/Ünïcödé/6net",
 		"/var/lib/a&b/<c>/6net",
 		"/var/lib/tab\there/6net",
-		"/var/lib/new\nline/6net",
 		"/var/lib/ExecStart=/6net",
 		"/var/lib/x --state-dir /y --interface",
 		"/--state-dir",
@@ -77,11 +76,14 @@ func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 		`/var/lib/"$x"\$y/6net`,
 	)
 	// The program is a word of its own kind: systemd reads no variable in it.
+	// A property list holds a line break in a string. A systemd unit holds
+	// none, and is not rendered for one (RenderSystemd).
+	lineBreaks := map[string][]string{"darwin": {"/var/lib/new\nline/6net", "/var/lib/cr\rhere/6net"}}
 	binaries := []string{"/opt/6 net/bin/6net", "/opt/a$b/${c}/$$/100%/6net"}
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, iface := range []bool{true, false} {
 			for _, binary := range binaries {
-				for _, dir := range dirs {
+				for _, dir := range append(dirs[:len(dirs):len(dirs)], lineBreaks[goos]...) {
 					o := Options{GOOS: goos, Root: t.TempDir(), StateDir: dir, Interface: iface, BinaryPath: binary}
 					installUnit(t, o)
 					got, err := UnitStateDir(o)

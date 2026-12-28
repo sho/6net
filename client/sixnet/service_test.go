@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 )
 
@@ -159,7 +160,7 @@ func TestReleaseUninstallsOnlyTheServiceOfTheDirectoryInHand(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var out strings.Builder
 			service := tc.service
-			err := Release(t.Context(), &service, &out)
+			err := Release(t.Context(), t.TempDir(), &service, &out)
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("Release = %v, want %v", err, tc.err)
 			}
@@ -173,5 +174,54 @@ func TestReleaseUninstallsOnlyTheServiceOfTheDirectoryInHand(t *testing.T) {
 				t.Fatalf("the refusal does not say that nothing was removed: %v", err)
 			}
 		})
+	}
+}
+
+// The device is withdrawn by writing in its state directory, and nothing is
+// written through one that is a symbolic link. So a service is not removed
+// for such a directory either: the machine would be left with a device and no
+// service to run it. A link earlier in the path is another matter, and the
+// service's directory is still known by it.
+func TestReleaseRefusesALinkedDirectoryBeforeTheServiceIsTouched(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, service := range []fakeService{
+		{installed: true, supervises: true},
+		{installed: true},
+		{installed: true, unreadable: errors.New("permission denied")},
+		{},
+	} {
+		var out strings.Builder
+		err := Release(t.Context(), link, &service, &out)
+		if !errors.Is(err, state.ErrLinkedDir) || !strings.Contains(err.Error(), "Nothing was removed") {
+			t.Fatalf("Release of a linked directory, with %+v: %v", service, err)
+		}
+		if service.uninstalled != 0 || out.Len() != 0 {
+			t.Fatalf("a linked directory was refused, and the service was touched: uninstalled %d, said %q", service.uninstalled, out.String())
+		}
+	}
+
+	// A link on the way to the directory, and the directory itself none.
+	parent := filepath.Join(t.TempDir(), "parent")
+	if err := os.Symlink(filepath.Dir(real), parent); err != nil {
+		t.Fatal(err)
+	}
+	service := fakeService{installed: true, supervises: true}
+	if err := Release(t.Context(), filepath.Join(parent, "state"), &service, nil); err != nil || service.uninstalled != 1 {
+		t.Fatalf("Release by a path with a link earlier in it: %v, uninstalled %d", err, service.uninstalled)
+	}
+
+	// A directory that is not there is not a link, and is the withdrawal's to
+	// speak of.
+	service = fakeService{}
+	if err := Release(t.Context(), filepath.Join(t.TempDir(), "absent"), &service, nil); err != nil {
+		t.Fatalf("Release of a directory that is not there: %v", err)
 	}
 }

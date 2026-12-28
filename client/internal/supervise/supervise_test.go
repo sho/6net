@@ -310,3 +310,42 @@ func TestRenderRefusesAnEmptyField(t *testing.T) {
 		})
 	}
 }
+
+// systemd reads a unit a line at a time, whatever the quotes, and will not
+// load one with a line break inside a word. Install renders before it writes
+// anything, so this is where such a path is refused. launchd's property list
+// holds one in a string, and is rendered.
+func TestRenderSystemdRefusesALineBreakInAPath(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		unit  func(Unit) Unit
+		wants string
+	}{
+		{"a newline in the state directory", func(u Unit) Unit { u.StateDir = "/var/lib/new\nline/6net"; return u }, "the state directory"},
+		{"a carriage return in the state directory", func(u Unit) Unit { u.StateDir = "/var/lib/cr\rhere/6net"; return u }, "the state directory"},
+		{"a newline in the binary's path", func(u Unit) Unit { u.BinaryPath = "/opt/new\nline/6net"; return u }, "the binary's path"},
+		{"a newline in the log directory", func(u Unit) Unit { u.LogDir = "/var/log/new\nline"; return u }, "the log directory"},
+	} {
+		for _, iface := range []bool{false, true} {
+			u := tc.unit(installed())
+			u.Interface = iface
+			got, err := RenderSystemd(u)
+			if err == nil || got != "" {
+				t.Errorf("%s, interface %t: RenderSystemd wrote a unit:\n%s", tc.name, iface, got)
+				continue
+			}
+			if !strings.Contains(err.Error(), tc.wants) || !strings.Contains(err.Error(), "line break") {
+				t.Errorf("%s: the refusal does not say what is wrong: %v", tc.name, err)
+			}
+			if _, err := RenderLaunchd(u); err != nil {
+				t.Errorf("%s: RenderLaunchd refused what a property list holds: %v", tc.name, err)
+			}
+		}
+	}
+	// A tab is not a line break, and systemd reads one inside quotes.
+	u := installed()
+	u.StateDir = "/var/lib/tab\there/6net"
+	if _, err := RenderSystemd(u); err != nil {
+		t.Errorf("RenderSystemd refused a tab: %v", err)
+	}
+}

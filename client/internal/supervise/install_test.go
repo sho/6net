@@ -2186,3 +2186,25 @@ func TestCheckPlacementRefusesADirectoryAnotherAccountOwns(t *testing.T) {
 		t.Fatalf("CheckPlacement under the test's directory = %v, want a refusal", err)
 	}
 }
+
+// A state directory systemd could not be told of is refused before anything
+// is written or run: no unit, no service user, no directory.
+func TestInstallOnLinuxRefusesAStateDirectoryWithALineBreak(t *testing.T) {
+	opts := options(t, "linux")
+	opts.StateDir = filepath.Join(filepath.Dir(opts.StateDir), "new\nline")
+	seedEnrollment(t, opts.SourceStateDir)
+	runner := &fakeRunner{}
+
+	err := Install(context.Background(), opts, runner)
+	if err == nil || !strings.Contains(err.Error(), "line break") || !strings.Contains(err.Error(), "the state directory") {
+		t.Fatalf("Install = %v, want a refusal that names the line break in the state directory", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("Install refused, and ran %v", runner.calls)
+	}
+	for _, path := range []string{opts.Root, opts.StateDir, opts.LogDir} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Install refused, and %q is there: %v", path, err)
+		}
+	}
+}

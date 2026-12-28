@@ -816,14 +816,16 @@ scenario_j() {
   ok "the person's other device is still listed, still live, and still holds $a"
 }
 
-# leaves_beside DEVICE ROOT: what `6net leave` does on a machine whose
-# installed 6net service is the unit under ROOT, a directory of the run's that
-# stands for /. The client reads the unit and decides what to do about the
-# service, and then withdraws the device. The probe uninstalls nothing: where
-# the client decides to, the probe refuses, and nothing is withdrawn.
+# leaves_beside DEVICE ROOT [DIR LOG]: what `6net leave` does on a machine
+# whose installed 6net service is the unit under ROOT, a directory of the
+# run's that stands for /. The client reads the unit and decides what to do
+# about the service, and then withdraws the device. The probe uninstalls
+# nothing: where the client decides to, the probe refuses, and nothing is
+# withdrawn. DIR is the device's state directory by another path, and LOG the
+# name of that run's log.
 leaves_beside() {
-  "$RUN/bin/stackprobe" --leave --state-dir "$RUN/dev/$1" --service-root "$2" \
-    > "$RUN/log/leave-$1.log" 2>&1
+  "$RUN/bin/stackprobe" --leave --state-dir "${3:-$RUN/dev/$1}" --service-root "$2" \
+    > "$RUN/log/leave-${4:-$1}.log" 2>&1
 }
 
 scenario_k() {
@@ -850,18 +852,35 @@ scenario_k() {
   node_named "$net" k1 > /dev/null || fail "the uninstall did not happen, and the device was revoked"
   ok "a service installed on the device's own directory: leave goes to uninstall it, and withdraws nothing until it has"
 
-  # The same directory by another path. Read as another directory, the device
-  # would be withdrawn and the service left behind, running nothing.
+  # The same directory by another path, with a link on the way to it. Read as
+  # another directory, the device would be withdrawn and the service left
+  # behind, running nothing.
+  ln -s dev "$RUN/by-link"
+  if leaves_beside k1 "$root" "$RUN/by-link/k1" k1-by-link; then
+    fail "the device's directory was given by a path with a link in it, and leave took it for another"
+  fi
+  grep -q 'would be uninstalled' "$RUN/log/leave-k1-by-link.log" ||
+    fail "leave by a path with a link in it stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-k1-by-link.log" | cut -c1-260)"
+  [ -e "$RUN/dev/k1/node.json" ] || fail "leave stopped at the uninstall, and the identity is gone"
+  node_named "$net" k1 > /dev/null || fail "leave stopped at the uninstall, and the device was revoked"
+  rm "$RUN/by-link"
+  ok "the same directory by a path with a symbolic link in it: it is still the service's, and nothing is withdrawn"
+
+  # A directory that is itself a link is one nothing is written through, so
+  # the device could not be withdrawn from it. That is said before the
+  # service is looked at, and not after it has been removed.
   ln -s k1 "$RUN/dev/k1-link"
   if leaves_beside k1-link "$root"; then
-    fail "the device's directory was given through a link, and leave took it for another"
+    fail "the state directory was a symbolic link, and the device left through it"
   fi
-  grep -q 'would be uninstalled' "$RUN/log/leave-k1-link.log" ||
-    fail "leave through a link stopped, and not at the uninstall: $(tail -n 1 "$RUN/log/leave-k1-link.log" | cut -c1-260)"
-  [ -e "$RUN/dev/k1/node.json" ] || fail "leave through a link stopped at the uninstall, and the identity is gone"
-  node_named "$net" k1 > /dev/null || fail "leave through a link stopped at the uninstall, and the device was revoked"
+  grep -q 'symbolic link' "$RUN/log/leave-k1-link.log" ||
+    fail "leave of a linked directory stopped, and not because it is one: $(tail -n 1 "$RUN/log/leave-k1-link.log" | cut -c1-260)"
+  grep -q 'would be uninstalled' "$RUN/log/leave-k1-link.log" &&
+    fail "leave of a linked directory went to uninstall the service before it refused"
+  [ -e "$RUN/dev/k1/node.json" ] || fail "a linked directory was refused, and the identity is gone"
+  node_named "$net" k1 > /dev/null || fail "a linked directory was refused, and the device was revoked"
   rm "$RUN/dev/k1-link"
-  ok "the same directory through a symbolic link: it is still the service's, and nothing is withdrawn"
+  ok "a state directory that is itself a symbolic link: refused before the service is touched, and nothing is withdrawn"
 
   # The machine's service runs another directory, as it does on a machine
   # that is a 6net device itself and also keeps this one.

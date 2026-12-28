@@ -133,7 +133,7 @@ func withdraw(ctx context.Context, dir, root string) int {
 	p := sixnet.DefaultProduct()
 	p.StateDir = dir
 	if root != "" {
-		if err := sixnet.Release(ctx, pretended{root: root, product: p}, os.Stdout); err != nil {
+		if err := sixnet.Release(ctx, dir, pretended{root: root, product: p}, os.Stdout); err != nil {
 			return fail(err)
 		}
 	}

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -398,4 +400,50 @@ func TestLogoutWithALoginThatHasEnded(t *testing.T) {
 			t.Fatalf("logout = %d, %q: %s", code, seen.all(), stderr)
 		}
 	})
+}
+
+// Nothing is written through a state directory that is a symbolic link, by
+// leave or by logout. Found out after the service was removed or the account
+// had taken the device, that would leave the machine half withdrawn, so it is
+// found out first: the service is not touched and nobody is asked. The
+// directory the link leads to, named as itself, leaves as it always did.
+func TestLeaveAndLogoutRefuseALinkedDirectoryBeforeAnythingIsDone(t *testing.T) {
+	for _, m := range []machine{thisDirectory, otherDirectory, noService} {
+		seen := &events{}
+		m.events = seen
+		origin := revokingOrigin(t, seen)
+		dir := t.TempDir()
+		store := &state.Store{Dir: dir}
+		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+		mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
+		link := filepath.Join(t.TempDir(), "link")
+		mustDo(t, os.Symlink(dir, link))
+
+		code, _, stderr := run6net(t, m, "leave", "--state-dir", link)
+
+		if code == 0 || seen.all() != "" || !store.HoldsMachine() {
+			t.Fatalf("leave by a link = %d, did %q, identity there %t: %s", code, seen.all(), store.HoldsMachine(), stderr)
+		}
+		if !strings.Contains(stderr, "symbolic link") || !strings.Contains(stderr, "Nothing was removed") {
+			t.Fatalf("leave by a link said %q", stderr)
+		}
+	}
+
+	for _, m := range []machine{thisDirectory, otherDirectory, noService} {
+		seen := &events{}
+		m.events = seen
+		accounts := (&account{seen: seen, removes: joinedNode}).server(t)
+		dir, node, auth := signedIn(t, accounts.URL)
+		link := filepath.Join(t.TempDir(), "link")
+		mustDo(t, os.Symlink(dir, link))
+
+		code, _, stderr := run6net(t, m, "logout", "--state-dir", link)
+
+		if code == 0 || seen.all() != "" || !node.HoldsMachine() || !loggedIn(auth) {
+			t.Fatalf("logout by a link = %d, did %q, identity there %t, login there %t: %s", code, seen.all(), node.HoldsMachine(), loggedIn(auth), stderr)
+		}
+		if !strings.Contains(stderr, "symbolic link") || !strings.Contains(stderr, "Nothing was removed") {
+			t.Fatalf("logout by a link said %q", stderr)
+		}
+	}
 }

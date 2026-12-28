@@ -626,17 +626,28 @@ disable --now 6net-connector`, then delete the file) and run `6net install`
 again.
 
 The two directories are then compared as places, not as spellings. A path
-that reaches the service's directory through a symbolic link, a `..`, or a
-doubled or trailing slash is the service's directory, and the service is
-removed with the device: both paths are resolved, and where one cannot be
-resolved the two are compared by device and inode. A directory that is not
-there is known by its name alone. One that is there and cannot be looked
-at, as under a directory the caller may not search, is a refusal with nothing
-removed, since it might be the service's.
+that reaches the service's directory through a symbolic link earlier in it, a
+`..`, or a doubled or trailing slash is the service's directory, and the
+service is removed with the device: both paths are resolved, and where one
+cannot be resolved the two are compared by device and inode. A directory that
+is not there is known by its name alone. One that is there and cannot be
+looked at, as under a directory the caller may not search, is a refusal with
+nothing removed, since it might be the service's.
+
+A state directory that is itself a symbolic link is refused, by `leave` and
+by `logout` as by everything else that writes in one: whose the link is says
+nothing about whose the directory is. It is refused first, before the service
+is looked at and before the account is asked, with nothing removed. Name the
+directory the link leads to.
 
 `6net logout` decides all of this before it asks the account to remove the
-device. A unit that cannot be read, or a service on this directory with the
-command not run as root, ends it there with nothing removed anywhere.
+device. A unit that cannot be read, a state directory that is a symbolic
+link, or a service on this directory with the command not run as root, ends
+it there with nothing removed anywhere.
+
+`6net install` refuses, on Linux, a state directory or a binary path with a
+line break in it (a newline or a carriage return): systemd reads a unit a
+line at a time and would not load one. Nothing is written.
 
 The account removes the device and ends the login in one answer, so a logout
 that is stopped after that answer cannot ask again. It writes down that the

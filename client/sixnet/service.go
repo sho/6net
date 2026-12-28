@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -85,8 +86,16 @@ type Supervisor interface {
 // to stop the machine's service, so a service that runs another directory is
 // left as it is, which out is told. That needs no privilege. When the unit
 // cannot be read nothing is done, and the error says so: the caller withdraws
-// nothing.
-func Release(ctx context.Context, service Supervisor, out io.Writer) error {
+// nothing. Nor is anything done for a dir that is itself a symbolic link, which
+// the withdrawal would refuse: it is refused here, before the service is
+// touched. A link earlier in the path is not that, and is followed.
+func Release(ctx context.Context, dir string, service Supervisor, out io.Writer) error {
+	// The device is withdrawn by writing in dir, and nothing is written
+	// through a directory that is a symbolic link (state.ErrLinkedDir). Found
+	// after the service was gone, that would leave the machine with neither.
+	if err := state.OwnedByAnother(dir); errors.Is(err, state.ErrLinkedDir) {
+		return fmt.Errorf("%w. Nothing was removed", err)
+	}
 	supervises, err := service.Supervises()
 	if err != nil {
 		return fmt.Errorf("%w. Nothing was removed", err)

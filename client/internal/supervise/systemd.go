@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -55,6 +56,13 @@ var refusals = []int{
 func RenderSystemd(u Unit) (string, error) {
 	if err := u.validate(); err != nil {
 		return "", err
+	}
+	// systemd reads a unit a line at a time, quotes or no quotes, so a path
+	// with a line break in it makes a unit it will not load.
+	for _, path := range []struct{ name, value string }{{"the state directory", u.StateDir}, {"the binary's path", u.BinaryPath}, {"the log directory", u.LogDir}} {
+		if strings.ContainsAny(path.value, "\n\r") {
+			return "", fmt.Errorf("supervise: %s, %q, has a line break in it, which a systemd unit cannot hold. Use one without", path.name, path.value)
+		}
 	}
 
 	var b strings.Builder
