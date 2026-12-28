@@ -1692,3 +1692,187 @@ func TestRealSystemdReadsMountsWithOtherSpacesInTheirNames(t *testing.T) {
 		})
 	}
 }
+
+// A name in the state directory that is a link leads out of it, to a place
+// where systemd may have mounted something for the daemon alone. With such
+// a setting taken out of the unit and loaded, and the service left running,
+// nothing is mounted in the directory and the directory is one for both,
+// and the daemon is on another device's identity or key all the same. Each
+// link in the directory and in its key directory is followed as the daemon
+// follows it.
+func TestRealSystemdFollowsTheDirectorysLinksAsTheDaemonDoes(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const (
+		a     = "/srv/sixnet-test-links/6net"
+		ids   = "/srv/sixnet-test-ids"
+		idsB  = "/srv/sixnet-test-idsb"
+		keys  = "/srv/sixnet-test-keys"
+		keysB = "/srv/sixnet-test-keysb"
+	)
+	dropIn := unitPath + ".d/sixnet-test.conf"
+	for name, c := range map[string]struct {
+		// links are made in the state directory: name -> target.
+		links   map[string]string
+		setting string
+		refusal []string
+	}{
+		"node.json a link, and BindPaths over the directory it leads into": {
+			map[string]string{"node.json": ids + "/node.json"},
+			"BindPaths=" + idsB + ":" + ids,
+			[]string{"has something else at " + a + "/node.json in it"}},
+		"the key directory a link, and BindPaths over where it leads": {
+			map[string]string{"tailscale": keys},
+			"BindPaths=" + keysB + ":" + keys,
+			[]string{"has something else at " + a + "/tailscale in it"}},
+		"the key directory a link, and BindPaths over the key inside where it leads": {
+			map[string]string{"tailscale": keys},
+			"BindPaths=" + keysB + "/key:" + keys + "/key",
+			[]string{"has something else at " + a + "/tailscale/key in it"}},
+		"a link in the key directory, and BindPaths over where it leads": {
+			map[string]string{"tailscale/tailscaled.state": keys + "/key"},
+			"BindPaths=" + keysB + ":" + keys,
+			[]string{"has something else at " + a + "/tailscale/tailscaled.state in it"}},
+		"links with nothing of the daemon's own where they lead": {
+			map[string]string{"node.json": ids + "/node.json", "tailscale": keys, "nowhere": "/srv/sixnet-test-nowhere/x"},
+			"BindPaths=" + ids + ":" + ids + " " + keys + ":" + keys,
+			nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fresh(t, a)
+			for dir, id := range map[string]string{ids: "a", idsB: "b", keys: "a", keysB: "b"} {
+				fresh(t, dir)
+				write(t, filepath.Join(dir, "node.json"), id+"\n")
+				write(t, filepath.Join(dir, "key"), id+"\n")
+			}
+			if _, linked := c.links["tailscale"]; !linked {
+				if err := os.Mkdir(filepath.Join(a, "tailscale"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for link, target := range c.links {
+				if err := os.Symlink(target, filepath.Join(a, link)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() {
+				stopped(t, a)
+				os.RemoveAll(filepath.Dir(dropIn))
+				os.Remove(unitPath)
+				reload(t)
+			})
+			o := rendered(t, unitPath, a)
+			write(t, dropIn, "[Service]\n"+c.setting+"\n")
+			reload(t)
+			if where, argv := started(t, a); where != a {
+				t.Fatalf("the daemon was started on %q with %q (%s)", where, argv, systemdSays(t))
+			}
+			if state := is(t, "active"); state != "active" {
+				t.Fatalf("the service is %s: %s", state, systemdSays(t))
+			}
+
+			// Taken out again and loaded, the service left running.
+			if err := os.RemoveAll(filepath.Dir(dropIn)); err != nil {
+				t.Fatal(err)
+			}
+			reload(t)
+			got, err := UnitStateDir(o)
+			if c.refusal == nil {
+				if err != nil || got != a {
+					t.Fatalf("UnitStateDir = %q, %v, and every link leads the daemon where it leads everybody", got, err)
+				}
+				if runs, err := RunsStateDir(o); err != nil || !runs {
+					t.Fatalf("RunsStateDir = %t, %v", runs, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("UnitStateDir = %q, with the daemon led to another device's files by a link", got)
+			}
+			t.Logf("refused: %v", err)
+			for _, piece := range append(c.refusal, unitPath, "names the state directory "+a, "where it is a link, over what it leads to", "was not restarted", "systemctl restart 6net-connector") {
+				if !strings.Contains(err.Error(), piece) {
+					t.Errorf("the refusal has no %q:\n%v", piece, err)
+				}
+			}
+			if runs, err := RunsStateDir(o); runs || err == nil {
+				t.Fatalf("RunsStateDir = %t, %v", runs, err)
+			}
+			if state := is(t, "active"); state != "active" {
+				t.Fatalf("the service is %s", state)
+			}
+
+			// Restarted, as the refusal says: every link leads the daemon
+			// where it leads this command.
+			os.Remove(filepath.Join(a, "witness"))
+			if out, err := exec.Command("systemctl", "restart", realUnit).CombinedOutput(); err != nil {
+				t.Fatalf("systemctl restart: %v: %s", err, out)
+			}
+			for i := 0; i < 150; i++ {
+				if _, err := os.Stat(filepath.Join(a, "witness")); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got, err := UnitStateDir(o); err != nil || got != a {
+				t.Fatalf("after a restart, UnitStateDir = %q, %v (%s)", got, err, systemdSays(t))
+			}
+		})
+	}
+}
+
+// A unit whose file is removed while its service runs, with systemd told to
+// read its units again, is a service systemd still runs and has no unit
+// for. An install is told so before it writes anything, on every systemd.
+func TestRealSystemdStillRunsAServiceWhoseUnitFileIsGone(t *testing.T) {
+	unitPath := realSystemd(t)
+	putProgram(t, "/usr/local/bin/6net")
+	const dir = "/srv/sixnet-test-orphan/6net"
+	fresh(t, dir)
+	t.Cleanup(func() {
+		stopped(t, dir)
+		os.Remove(unitPath)
+		reload(t)
+	})
+	asked := Options{GOOS: "linux", StateDir: dir, Interface: true, BinaryPath: "/usr/local/bin/6net"}.withDefaults()
+
+	// A machine that has never had the service.
+	if err := asked.noDaemonWithoutUnit(unitPath); err != nil {
+		t.Fatalf("with no unit and no service: %v (%s)", err, systemdSays(t))
+	}
+
+	rendered(t, unitPath, dir)
+	if where, argv := started(t, dir); where != dir {
+		t.Fatalf("the daemon was started on %q with %q (%s)", where, argv, systemdSays(t))
+	}
+	// With its unit, the question is not this one's.
+	if err := asked.noDaemonWithoutUnit(unitPath); err != nil {
+		t.Fatalf("with the unit there: %v", err)
+	}
+	if err := os.Remove(unitPath); err != nil {
+		t.Fatal(err)
+	}
+	reload(t)
+	t.Logf("the unit removed and the units read again, the daemon running: %s", systemdSays(t))
+	err := asked.noDaemonWithoutUnit(unitPath)
+	if err == nil {
+		t.Fatalf("an install would go on over a service that runs with no unit file (%s)", systemdSays(t))
+	}
+	t.Logf("refused: %v", err)
+	for _, piece := range []string{realUnit, "it is active, process ", unitPath, "Nothing was written", "`systemctl stop " + realUnit + "`"} {
+		if !strings.Contains(err.Error(), piece) {
+			t.Errorf("the refusal has no %q:\n%v", piece, err)
+		}
+	}
+	if state := is(t, "active"); state != "active" {
+		t.Fatalf("the service is %s after being asked about", state)
+	}
+
+	// Stopped, as the refusal says.
+	if out, err := exec.Command("systemctl", "stop", realUnit).CombinedOutput(); err != nil {
+		t.Fatalf("systemctl stop: %v: %s", err, out)
+	}
+	if err := asked.noDaemonWithoutUnit(unitPath); err != nil {
+		t.Fatalf("after the stop: %v (%s)", err, systemdSays(t))
+	}
+}
