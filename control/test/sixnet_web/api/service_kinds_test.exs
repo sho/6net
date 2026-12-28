@@ -7,7 +7,9 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
   What a service of such a kind then answers, beside its twin among the nine,
   is `Sixnet.Overlay.KindsBehaviourTest`'s. What another tenant reads is
   `SixnetWeb.Api.SharedDeviceTest`'s. What the setting off answers is
-  `SixnetWeb.Api.ServiceKindsOffTest`'s.
+  `SixnetWeb.Api.ServiceKindsOffTest`'s. That two definitions at once wait
+  for one another is `Sixnet.Overlay.ServiceKindsConcurrencyTest`'s, which
+  needs connections of its own.
   """
 
   use SixnetWeb.ConnCase, async: true
@@ -207,46 +209,6 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
         assert call!(ctx.credential, :put, "/service-kinds/printer", 409, body) ==
                  %{"error" => "kind_retired"}
       end
-    end
-
-    test "a definition waits for the tenant's lock, so two at once cannot both be the last" do
-      # The count and the insert are one decision. Each definition takes the
-      # tenant's lock for it, so here one that finds the lock held waits, and
-      # another tenant's does not.
-      [tenant, other] = for _ <- 1..2, do: %Sixnet.Tenants.Tenant{id: Ecto.UUID.generate()}
-      test = self()
-
-      holder =
-        spawn_link(fn ->
-          :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
-
-          Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [
-            "service_kinds:" <> tenant.id
-          ])
-
-          send(test, :held)
-
-          receive do
-            :let_go -> Ecto.Adapters.SQL.Sandbox.checkin(Repo)
-          end
-        end)
-
-      assert_receive :held, 15_000
-
-      define = fn tenant ->
-        Task.async(fn ->
-          :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
-          ServiceKinds.define(tenant, "printer", %{"reach" => "open"})
-        end)
-      end
-
-      assert {:ok, %ServiceKind{name: "printer"}} = Task.await(define.(other), 15_000)
-
-      waiting = define.(tenant)
-      refute Task.yield(waiting, 500)
-
-      send(holder, :let_go)
-      assert {:ok, %ServiceKind{name: "printer"}} = Task.await(waiting, 15_000)
     end
 
     test "a tenant holds #{ServiceKinds.limit()}, retired ones counted, and the next is 409 kind_limit",
