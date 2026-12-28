@@ -756,12 +756,34 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       # The index is partial: the planner reads it only for a query that says,
       # in so many words, what its predicate says. A worker renamed, or a state
       # added to one side and not the other, and none of these plans names it.
-      for {query, params} <- statements do
-        %{rows: plan} = Repo.query!("EXPLAIN " <> query, params)
+      #
+      # Each is planned as a prepared statement is once its plan is cached,
+      # without the values. A worker or a state that was bound and not written
+      # into the query would be unknown then, and the index unusable.
+      Repo.query!("SET LOCAL plan_cache_mode = force_generic_plan")
+
+      for {{query, params}, n} <- Enum.with_index(statements) do
+        Repo.query!("PREPARE render_lookup_#{n} AS " <> query)
+
+        %{rows: plan} =
+          Repo.query!(
+            "EXPLAIN EXECUTE render_lookup_#{n}(#{Enum.map_join(params, ", ", &literal/1)})"
+          )
+
+        Repo.query!("DEALLOCATE render_lookup_#{n}")
 
         assert Enum.join(plan, "\n") =~ "oban_jobs_overlay_render_waiting_index",
                "this lookup does not read the index:\n#{query}\n#{Enum.join(plan, "\n")}"
       end
+    end
+
+    # A value as SQL text. Only node ids and transaction ids pass through here.
+    defp literal(values) when is_list(values),
+      do: "ARRAY[#{Enum.map_join(values, ", ", &literal/1)}]::text[]"
+
+    defp literal(value) when is_binary(value) do
+      true = value =~ ~r/^[0-9a-f-]+$/
+      "'#{value}'"
     end
   end
 
