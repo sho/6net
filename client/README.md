@@ -665,8 +665,10 @@ The file:
 Then systemd, with `systemctl show 6net-connector.service` for `LoadState`,
 `FragmentPath`, `Names`, `DropInPaths`, `NeedDaemonReload`, `ExecStart`,
 `BindPaths`, `BindReadOnlyPaths`, `RootDirectory`, `RootImage`,
-`MountImages`, `TemporaryFileSystem`, `ExtensionImages` and
-`ExtensionDirectories`. Any account may ask. The command goes on only when:
+`MountImages`, `TemporaryFileSystem`, `ExtensionImages`,
+`ExtensionDirectories`, `DynamicUser`, `PAMName`, `InaccessiblePaths`,
+`PrivateTmp`, `ProtectHome`, `PrivateDevices`, `ProtectKernelModules` and
+`LogNamespace`. Any account may ask. The command goes on only when:
 
 - the unit is loaded, from the file that was read, under that one name and
   no alias;
@@ -675,16 +677,58 @@ Then systemd, with `systemctl show 6net-connector.service` for `LoadState`,
   set, in the unit or in a drop-in (`BindPaths=/elsewhere:/var/lib/6net`
   would have the daemon keep its identity somewhere else under the same
   name);
+- none of the settings that give the service a place of its own covers the
+  state directory (the table below);
 - every drop-in systemd lists is one that was read above;
 - nothing has changed on disk since systemd loaded it. Where it has, the
   refusal says to run `systemctl daemon-reload` and try again.
+
+A service can be given places of its own, which the daemon then sees and
+nobody else does. A state directory in one is two directories under one
+name: the daemon's, and the one `leave` would look in. Each is a refusal
+that names the setting:
+
+| Setting | A refusal when |
+|---|---|
+| `PrivateTmp` on | the directory is `/tmp`, `/var/tmp` or under either |
+| `ProtectHome` `yes` or `tmpfs` | the directory is `/home`, `/root`, `/run/user` or under one of them. `read-only` is the same directory, which the daemon cannot write in, and is not a refusal |
+| `PrivateDevices` on | the directory is under `/dev` |
+| `ProtectKernelModules` on | the directory is under `/usr/lib/modules` or `/lib/modules` |
+| `LogNamespace` set | the directory is under `/run/systemd/journal` |
+| `InaccessiblePaths` | one of its paths is the directory or a directory above it. A list that cannot be read for certain (systemd 239 prints `[unprintable]` for a path with a space in it) is a refusal too |
+| `DynamicUser` on | always: `6net install` never writes it, and it brings the others with it |
+| `PAMName` set | always: what a PAM session's modules mount cannot be asked |
+| (none to ask) | the directory is under `/run/credentials`, where systemd mounts a unit's credentials |
+
+A directory is under another by the names in its path, so `/tmpfoo/6net` is
+not under `/tmp`. It is looked at twice, as the unit names it and with its
+symbolic links followed: `/srv/6net` that is a link into `/tmp` is in
+`/tmp`. Settings that change how a directory may be used and not which
+directory it is (`ProtectSystem`, `ReadOnlyPaths`, `ReadWritePaths`) and
+those that make a directory at a fixed path (`StateDirectory`) are not
+asked about; the whole list, with the reason for each, is beside the code in
+`internal/supervise/shown.go`.
+
+`6net install` gives the service a private `/tmp` (`PrivateTmp=true`),
+except for a state directory that is in `/tmp` or `/var/tmp`, by its name or
+through a link. For that one it leaves the setting out and says so:
+
+    the service runs without a private /tmp, because its state is kept there (/tmp/6net)
+
+A unit a client before this one wrote for such a directory has the setting,
+and its daemon is started on a directory of that name in a `/tmp` nobody
+else sees, not on the one its identity was put in.
+`leave`, `logout` and `uninstall` refuse it and give the way out: run
+`sudo 6net install` again with the same `--state-dir`, which writes the
+unit without `PrivateTmp` and restarts the service on the directory itself.
 
 A systemd that cannot be asked, does not answer within five seconds, or
 answers something that does not parse, is a refusal. systemd 239 (RHEL 8)
 prints `[unprintable]` for the three bind and temporary-file-system
 settings, set or not; there the command asks for each over the bus
 (`busctl get-property`), and only an empty list counts as unset. A systemd
-from before a setting existed does not list it, and is taken not to have it.
+from before a setting existed does not list it, and is taken not to have it:
+239 has no `LogNamespace`.
 
 A unit of the service's name anywhere but `/etc/systemd/system`, in `/run`
 or `/usr/lib` or written by a generator, is not one `6net install` wrote. It

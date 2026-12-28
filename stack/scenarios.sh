@@ -986,9 +986,12 @@ scenario_n() {
   # somewhere else: `..` after a link is the directory above where the link
   # leads. A state directory is not read that way. The path is made plain
   # where it is taken, so the daemon's identity is in the directory beside
-  # x, and that is the directory a service on that path runs. (The harness's
-  # daemon takes no lock on its directory, as `6net serve` does: that the
-  # lock is in the same directory is the client's own tests'.)
+  # x, and that is the directory a service on that path runs.
+  #
+  # There is no step that shows `leave` refused as busy while that daemon
+  # runs, and none is meant: the harness's daemon takes no lock on its
+  # directory, as `6net serve` does, so there is nothing here to refuse.
+  # That the lock is in the same plain directory is the client's own tests'.
   local roundabout=$RUN/dev/x/../n2
   mkdir -p "$RUN/far/sub"
   ln -s "$RUN/far/sub" "$RUN/dev/x"

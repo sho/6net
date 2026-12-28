@@ -6,7 +6,7 @@
 set -u
 U=6net-connector.service
 E=/etc/systemd/system
-P=LoadState,FragmentPath,Names,DropInPaths,NeedDaemonReload,ExecStart,BindPaths,BindReadOnlyPaths,RootDirectory,RootImage,MountImages,TemporaryFileSystem,ExtensionImages,ExtensionDirectories
+P=LoadState,FragmentPath,Names,DropInPaths,NeedDaemonReload,ExecStart,BindPaths,BindReadOnlyPaths,RootDirectory,RootImage,MountImages,TemporaryFileSystem,ExtensionImages,ExtensionDirectories,DynamicUser,PAMName,InaccessiblePaths,PrivateTmp,ProtectHome,PrivateDevices,ProtectKernelModules,LogNamespace
 OUT=${1:-/root/recorded}
 mkdir -p "$OUT" /usr/local/bin /var/lib/6net /b
 [ -x /usr/local/bin/6net ] || { printf '#!/bin/sh\nexec sleep 1000\n' > /usr/local/bin/6net; chmod 755 /usr/local/bin/6net; }
@@ -59,6 +59,23 @@ clean; unit "ExecStart=$A\nBindPaths=/b:/var/lib/6net\n" > $E/$U; show bind-path
 clean; unit "ExecStart=$A\nBindReadOnlyPaths=/b:/var/lib/6net\n" > $E/$U; show bind-read-only-paths
 clean; unit "ExecStart=$A\nRootDirectory=/b\n" > $E/$U; show root-directory
 clean; unit "ExecStart=$A\nTemporaryFileSystem=/var/lib/6net\n" > $E/$U; show temporary-file-system
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /tmp/6net --interface\n" > $E/$U; show state-in-tmp
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /tmp/6net --interface\n" | grep -v '^PrivateTmp' > $E/$U; show state-in-tmp-no-private-tmp
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /tmpfoo/6net --interface\n" > $E/$U; show state-in-tmpfoo
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /home/kay/6net --interface\n" > $E/$U; show state-in-home
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /home/kay/6net --interface\nProtectHome=yes\n" > $E/$U; show protect-home-yes
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /home/kay/6net --interface\nProtectHome=tmpfs\n" > $E/$U; show protect-home-tmpfs
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /home/kay/6net --interface\nProtectHome=read-only\n" > $E/$U; show protect-home-read-only
+clean; unit "ExecStart=$A\nProtectHome=yes\n" > $E/$U; show protect-home-yes-state-elsewhere
+clean; unit "ExecStart=$A\nDynamicUser=yes\n" > $E/$U; show dynamic-user
+clean; unit "ExecStart=$A\nInaccessiblePaths=/var/lib/6net\n" > $E/$U; show inaccessible-directory
+clean; unit "ExecStart=$A\nInaccessiblePaths=/srv -/var/lib\n" > $E/$U; show inaccessible-parent
+clean; unit "ExecStart=$A\nInaccessiblePaths=/var/lib/6network /srv\n" > $E/$U; show inaccessible-elsewhere
+clean; unit "ExecStart=$A\nInaccessiblePaths=\"/srv/q d\"\n" > $E/$U; show inaccessible-with-a-space
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /dev/shm/6net --interface\nPrivateDevices=yes\n" > $E/$U; show private-devices
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /usr/lib/modules/6net --interface\nProtectKernelModules=yes\n" > $E/$U; show protect-kernel-modules
+clean; unit "ExecStart=$A\nPAMName=login\n" > $E/$U; show pam-name
+clean; unit "ExecStart=/usr/local/bin/6net serve --state-dir /run/systemd/journal/6net --interface\nLogNamespace=sixnet\n" > $E/$U; show log-namespace
 clean; unit "" | sed "s|^Wants=.*|&\nExecStart=$A|" > $E/$U; show execstart-in-unit-section
 clean; unit "ExecStart=$A\n" | sed "s|^Wants=.*|&\nExecStart=$B|" > $E/$U; show execstart-also-in-unit-section
 clean; unit "ExecStart=$B\n" > /run/systemd/system/$U; show unit-only-in-run

@@ -21,9 +21,10 @@ import (
 
 // AsWritten answers for the unit files under root's /etc/systemd/system as a
 // systemd that has just loaded them and started nothing: each unit runs the
-// ExecStart commands of its [Service] section, and lists the *.conf files of
-// its own `<unit>.d` there as its drop-ins, without applying them. A unit
-// with no file there is not found.
+// ExecStart commands of its [Service] section, has a /tmp of its own when
+// that section's last PrivateTmp says so, and lists the *.conf files of its
+// own `<unit>.d` there as its drop-ins, without applying them. A unit with
+// no file there is not found.
 //
 // The value is what supervise.Options.Show takes.
 func AsWritten(root string) func(unit string, properties []string) (string, error) {
@@ -44,8 +45,19 @@ func AsWritten(root string) func(unit string, properties []string) (string, erro
 				section = line
 				continue
 			}
-			if value, ok := strings.CutPrefix(line, "ExecStart="); ok && section == "[Service]" {
+			if section != "[Service]" {
+				continue
+			}
+			if value, ok := strings.CutPrefix(line, "ExecStart="); ok {
 				answer.Commands = append(answer.Commands, words(value))
+			}
+			if value, ok := strings.CutPrefix(line, "PrivateTmp="); ok {
+				switch strings.ToLower(value) {
+				case "1", "yes", "y", "true", "t", "on":
+					answer.PrivateTmp = true
+				case "0", "no", "n", "false", "f", "off":
+					answer.PrivateTmp = false
+				}
 			}
 		}
 		if len(answer.Commands) != 1 {
@@ -104,6 +116,8 @@ type Answer struct {
 	// first.
 	Commands    [][]string
 	DropInPaths []string
+	// PrivateTmp is whether the service is given a /tmp of its own.
+	PrivateTmp bool
 }
 
 // Show is what `systemctl show <unit> -p <properties>` prints of it on
@@ -118,7 +132,17 @@ func (a Answer) Show(properties []string) string {
 	for _, argv := range a.Commands {
 		put("ExecStart", "{ path="+argv[0]+" ; argv[]="+strings.Join(argv, " ")+" ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
 	}
-	for _, name := range []string{"RootDirectory", "RootImage", "ExtensionDirectories", "ExtensionImages", "MountImages", "BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem"} {
+	for _, name := range []string{"RootDirectory", "RootImage", "ExtensionDirectories", "ExtensionImages", "MountImages", "LogNamespace"} {
+		put(name, "")
+	}
+	put("DynamicUser", "no")
+	put("PAMName", "")
+	put("InaccessiblePaths", "")
+	put("PrivateTmp", map[bool]string{true: "yes", false: "no"}[a.PrivateTmp])
+	put("PrivateDevices", "no")
+	put("ProtectKernelModules", "no")
+	put("ProtectHome", "no")
+	for _, name := range []string{"BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem"} {
 		put(name, "")
 	}
 	put("Names", a.Unit)

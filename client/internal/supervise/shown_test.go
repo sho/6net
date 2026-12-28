@@ -31,7 +31,13 @@ func asInstalled() loaded {
 		unit:     recordedUnit,
 		fragment: "/etc/systemd/system/" + recordedUnit,
 		argv:     []string{"/usr/local/bin/6net", "serve", "--state-dir", "/var/lib/6net", "--interface"},
+		dir:      "/var/lib/6net",
 	}
+}
+
+// on is the unit read as one for another state directory.
+func on(dir string) func(*loaded) {
+	return func(l *loaded) { l.argv[3], l.dir = dir, dir }
 }
 
 func neverTyped(t *testing.T) func(string) (string, error) {
@@ -60,8 +66,8 @@ func TestWhatSystemd252AnswersIsHeldToTheFile(t *testing.T) {
 		"as-written-userspace": {with: func(l *loaded) {
 			l.argv = []string{"/usr/local/bin/6net", "serve", "--state-dir", "/var/lib/6net"}
 		}},
-		"space-in-directory": {with: func(l *loaded) { l.argv[3] = "/var/lib/6 net" }},
-		"dollar-and-percent": {with: func(l *loaded) { l.argv[3] = "/var/lib/$HOME/%h" }},
+		"space-in-directory": {with: on("/var/lib/6 net")},
+		"dollar-and-percent": {with: on("/var/lib/$HOME/%h")},
 		"dropin-harmless": {with: func(l *loaded) {
 			l.dropIns = []string{"/etc/systemd/system/" + recordedUnit + ".d/limits.conf"}
 		}},
@@ -101,6 +107,26 @@ func TestWhatSystemd252AnswersIsHeldToTheFile(t *testing.T) {
 		"bind-read-only-paths":  {refusal: "BindReadOnlyPaths=/b:/var/lib/6net:rbind"},
 		"root-directory":        {refusal: "RootDirectory=/b"},
 		"temporary-file-system": {refusal: "TemporaryFileSystem=/var/lib/6net"},
+
+		// The daemon is given places of its own, and the directory is in one.
+		"state-in-tmp":           {refusal: "PrivateTmp=yes", with: on("/tmp/6net")},
+		"protect-home-yes":       {refusal: "ProtectHome=yes", with: on("/home/kay/6net")},
+		"protect-home-tmpfs":     {refusal: "ProtectHome=tmpfs", with: on("/home/kay/6net")},
+		"private-devices":        {refusal: "PrivateDevices=yes", with: on("/dev/shm/6net")},
+		"protect-kernel-modules": {refusal: "ProtectKernelModules=yes", with: on("/usr/lib/modules/6net")},
+		"log-namespace":          {refusal: "LogNamespace=sixnet", with: on("/run/systemd/journal/6net")},
+		"inaccessible-directory": {refusal: "InaccessiblePaths=/var/lib/6net, which hides /var/lib/6net"},
+		"inaccessible-parent":    {refusal: "which hides /var/lib from"},
+		"dynamic-user":           {refusal: "DynamicUser=yes"},
+		"pam-name":               {refusal: "PAMName=login"},
+		// And the same settings where the directory is in none of them.
+		"state-in-tmp-no-private-tmp":      {with: on("/tmp/6net")},
+		"state-in-tmpfoo":                  {with: on("/tmpfoo/6net")},
+		"state-in-home":                    {with: on("/home/kay/6net")},
+		"protect-home-read-only":           {with: on("/home/kay/6net")},
+		"protect-home-yes-state-elsewhere": {},
+		"inaccessible-elsewhere":           {},
+		"inaccessible-with-a-space":        {},
 
 		// What is loaded is not what is on disk.
 		"running-changed-since-loaded": {refusal: "systemctl daemon-reload"},
@@ -235,7 +261,7 @@ func TestAnAnswerThatDoesNotParseIsARefusal(t *testing.T) {
 	}
 	// A systemd from before a property leaves it out, and has no such
 	// setting to make: that much less of an answer is still one.
-	for _, property := range []string{"NeedDaemonReload", "MountImages", "ExtensionImages", "ExtensionDirectories"} {
+	for _, property := range []string{"NeedDaemonReload", "MountImages", "ExtensionImages", "ExtensionDirectories", "LogNamespace", "DynamicUser", "PAMName", "InaccessiblePaths", "PrivateDevices", "ProtectKernelModules"} {
 		if err := agrees(drop(property), asInstalled(), neverTyped(t)); err != nil {
 			t.Errorf("an answer without %s: %v", property, err)
 		}
@@ -301,8 +327,51 @@ func TestWhatSystemd239CannotPrintIsAskedForAgain(t *testing.T) {
 		}
 	}
 
-	// The rest is held to the file as on any systemd.
+	// The settings that give the daemon places of its own, as 239 has and
+	// prints them. It has no LogNamespace, and a unit that sets one is a unit
+	// with a line it does not know; and it does not print a path with a
+	// space in it, so what such a list hides cannot be told.
 	typed, _ = bus(nil)
+	for recording, row := range map[string]struct {
+		refusal string
+		with    func(*loaded)
+	}{
+		"state-in-tmp":                     {"PrivateTmp=yes", on("/tmp/6net")},
+		"protect-home-yes":                 {"ProtectHome=yes", on("/home/kay/6net")},
+		"protect-home-tmpfs":               {"ProtectHome=tmpfs", on("/home/kay/6net")},
+		"private-devices":                  {"PrivateDevices=yes", on("/dev/shm/6net")},
+		"protect-kernel-modules":           {"ProtectKernelModules=yes", on("/usr/lib/modules/6net")},
+		"inaccessible-directory":           {"which hides /var/lib/6net", nil},
+		"inaccessible-parent":              {"which hides /var/lib from", nil},
+		"inaccessible-with-a-space":        {"what that hides cannot be told", nil},
+		"dynamic-user":                     {"DynamicUser=yes", nil},
+		"pam-name":                         {"PAMName=login", nil},
+		"log-namespace":                    {"", on("/run/systemd/journal/6net")},
+		"state-in-tmp-no-private-tmp":      {"", on("/tmp/6net")},
+		"state-in-tmpfoo":                  {"", on("/tmpfoo/6net")},
+		"state-in-home":                    {"", on("/home/kay/6net")},
+		"protect-home-read-only":           {"", on("/home/kay/6net")},
+		"protect-home-yes-state-elsewhere": {"", nil},
+		"inaccessible-elsewhere":           {"", nil},
+	} {
+		want := asInstalled()
+		if row.with != nil {
+			row.with(&want)
+		}
+		err := agrees(recorded(t, "systemd239", recording), want, typed)
+		switch {
+		case row.refusal == "" && err != nil:
+			t.Errorf("%s: refused: %v", recording, err)
+		case row.refusal != "" && (err == nil || !strings.Contains(err.Error(), row.refusal)):
+			t.Errorf("%s: want a refusal with %q in it, got %v", recording, row.refusal, err)
+		}
+	}
+	// Every recording from 239 is held to something in this test.
+	if files, _ := filepath.Glob("testdata/systemd239/*.show"); len(files) != 27 {
+		t.Errorf("%d recordings from systemd 239, and this test knows 27", len(files))
+	}
+
+	// The rest is held to the file as on any systemd.
 	for recording, refusal := range map[string]string{
 		"not-installed":                `LoadState is "not-found"`,
 		"unit-only-in-run":             "runs the unit from /run/systemd/system/" + recordedUnit,
@@ -314,7 +383,7 @@ func TestWhatSystemd239CannotPrintIsAskedForAgain(t *testing.T) {
 	}
 	for recording, with := range map[string]func(*loaded){
 		"running":            func(*loaded) {},
-		"dollar-and-percent": func(l *loaded) { l.argv[3] = "/var/lib/$HOME/%h" },
+		"dollar-and-percent": on("/var/lib/$HOME/%h"),
 		"dropin-harmless": func(l *loaded) {
 			l.dropIns = []string{"/etc/systemd/system/" + recordedUnit + ".d/limits.conf"}
 		},
@@ -384,7 +453,7 @@ func TestUnitStateDirIsNotReadFromAUnitSystemdDoesNotAnswerFor(t *testing.T) {
 	if got, err := UnitStateDir(o); err != nil || got != "/var/lib/6net" {
 		t.Fatalf("UnitStateDir = %q, %v", got, err)
 	}
-	want := []string{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories"}
+	want := []string{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories", "DynamicUser", "PAMName", "InaccessiblePaths", "PrivateTmp", "ProtectHome", "PrivateDevices", "ProtectKernelModules", "LogNamespace"}
 	if askedUnit != recordedUnit || !slices.Equal(askedProperties, want) {
 		t.Fatalf("asked about %s for %v, want %s for %v", askedUnit, askedProperties, recordedUnit, want)
 	}
@@ -576,5 +645,141 @@ func TestAUnitWhereInstallDoesNotPutOneIsNotNoUnit(t *testing.T) {
 	putUnit(t, filepath.Join(d.Root, "run/systemd/system", recordedUnit), text)
 	if err := NoUnitElsewhere(d); err != nil {
 		t.Fatalf("darwin: %v", err)
+	}
+}
+
+// The settings that give the daemon a place of its own are held to where the
+// state directory is: a place is the directory named or one above it, by the
+// names in the path and not by its letters, and the directory is where it is
+// named and where its symbolic links lead.
+func TestADirectoryInAPlaceTheDaemonHasToItselfIsARefusal(t *testing.T) {
+	good := recorded(t, "systemd252", "as-written")
+	set := func(property, value string) string {
+		lines := strings.Split(good, "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(line, property+"=") {
+				lines[i] = property + "=" + value
+				return strings.Join(lines, "\n")
+			}
+		}
+		t.Fatalf("the recording has no %s", property)
+		return ""
+	}
+	type row struct {
+		answer  string
+		dir     string
+		found   string
+		refusal string
+	}
+	rows := map[string]row{
+		// PrivateTmp is on in the recording, as `install` writes it.
+		"/tmp itself":                         {good, "/tmp", "", "PrivateTmp=yes"},
+		"under /tmp":                          {good, "/tmp/a/b/6net", "", "PrivateTmp=yes"},
+		"under /var/tmp":                      {good, "/var/tmp/6net", "", "PrivateTmp=yes"},
+		"a name that starts as /tmp does":     {good, "/tmpfoo", "", ""},
+		"a name that starts as /var/tmp does": {good, "/var/tmp.d/6net", "", ""},
+		"tmp further down":                    {good, "/srv/tmp/6net", "", ""},
+		"through a link into /tmp":            {good, "/data/6net", "/tmp/data/6net", "PrivateTmp=yes"},
+		"through a link out of /tmp":          {good, "/tmp/link/6net", "/srv/6net", "PrivateTmp=yes"},
+		"found where it is named":             {good, "/var/lib/6net", "/var/lib/6net", ""},
+		"PrivateTmp off":                      {set("PrivateTmp", "no"), "/tmp/6net", "", ""},
+		"PrivateTmp by a value not known":     {set("PrivateTmp", "disconnected"), "/tmp/6net", "", "PrivateTmp=disconnected"},
+		"PrivateTmp twice":                    {good + "PrivateTmp=no\n", "/tmp/6net", "", "PrivateTmp=yes no"},
+
+		"ProtectHome and /home":             {set("ProtectHome", "yes"), "/home", "", "ProtectHome=yes"},
+		"ProtectHome and /root":             {set("ProtectHome", "yes"), "/root/.config/6net", "", "ProtectHome=yes"},
+		"ProtectHome and /run/user":         {set("ProtectHome", "tmpfs"), "/run/user/1000/6net", "", "ProtectHome=tmpfs"},
+		"ProtectHome and /run":              {set("ProtectHome", "yes"), "/run/6net", "", ""},
+		"ProtectHome and /homes":            {set("ProtectHome", "yes"), "/homes/kay/6net", "", ""},
+		"ProtectHome read-only":             {set("ProtectHome", "read-only"), "/home/kay/6net", "", ""},
+		"ProtectHome by a value not known":  {set("ProtectHome", "strict"), "/home/kay/6net", "", "ProtectHome=strict"},
+		"ProtectHome through a link":        {set("ProtectHome", "yes"), "/var/lib/6net", "/home/kay/6net", "ProtectHome=yes"},
+		"PrivateDevices and /dev":           {set("PrivateDevices", "yes"), "/dev/shm/6net", "", "PrivateDevices=yes"},
+		"PrivateDevices and /devices":       {set("PrivateDevices", "yes"), "/devices/6net", "", ""},
+		"ProtectKernelModules and /lib":     {set("ProtectKernelModules", "yes"), "/lib/modules/6net", "", "ProtectKernelModules=yes"},
+		"ProtectKernelModules and /usr/lib": {set("ProtectKernelModules", "yes"), "/usr/lib/6net", "", ""},
+		"LogNamespace and the journal":      {set("LogNamespace", "x"), "/run/systemd/journal/6net", "", "LogNamespace=x"},
+		"LogNamespace and /run/systemd":     {set("LogNamespace", "x"), "/run/systemd/6net", "", ""},
+		"no LogNamespace":                   {good, "/run/systemd/journal/6net", "", ""},
+		"DynamicUser":                       {set("DynamicUser", "yes"), "/var/lib/6net", "", "DynamicUser=yes"},
+		"DynamicUser twice":                 {good + "DynamicUser=no\n", "/var/lib/6net", "", "DynamicUser=no no"},
+		"PAMName":                           {set("PAMName", "sshd"), "/var/lib/6net", "", "PAMName=sshd"},
+		"where credentials are mounted":     {good, "/run/credentials/6net-connector.service/6net", "", "LoadCredential"},
+		"beside where credentials are":      {good, "/run/credentials.d/6net", "", ""},
+
+		"InaccessiblePaths: the directory":       {set("InaccessiblePaths", "/var/lib/6net"), "/var/lib/6net", "", "hides /var/lib/6net"},
+		"InaccessiblePaths: one above":           {set("InaccessiblePaths", "/srv /var"), "/var/lib/6net", "", "hides /var from"},
+		"InaccessiblePaths: the root":            {set("InaccessiblePaths", "/"), "/var/lib/6net", "", "hides / from"},
+		"InaccessiblePaths: one below":           {set("InaccessiblePaths", "/var/lib/6net/tailscale"), "/var/lib/6net", "", ""},
+		"InaccessiblePaths: a longer name":       {set("InaccessiblePaths", "/var/lib/6network /var/li"), "/var/lib/6net", "", ""},
+		"InaccessiblePaths: after - and +":       {set("InaccessiblePaths", "/srv -+/var/lib/6net"), "/var/lib/6net", "", "hides /var/lib/6net"},
+		"InaccessiblePaths: not plain":           {set("InaccessiblePaths", "/var/lib/x/../6net/"), "/var/lib/6net", "", "hides /var/lib/6net"},
+		"InaccessiblePaths: quoted":              {set("InaccessiblePaths", `"/var/lib" /srv`), "/var/lib/6net", "", "hides /var/lib from"},
+		"InaccessiblePaths: quoted, with space":  {set("InaccessiblePaths", `/srv "/var/lib/6 net"`), "/var/lib/6 net", "", "hides /var/lib/6 net"},
+		"InaccessiblePaths: through a link":      {set("InaccessiblePaths", "/data"), "/var/lib/6net", "/data/6net", "hides /data from"},
+		"InaccessiblePaths: unprintable":         {set("InaccessiblePaths", "/srv [unprintable]"), "/var/lib/6net", "", "cannot be told"},
+		"InaccessiblePaths: an escape":           {set("InaccessiblePaths", `/srv/a\x20b`), "/var/lib/6net", "", "cannot be told"},
+		"InaccessiblePaths: a quote left open":   {set("InaccessiblePaths", `"/srv/a b`), "/var/lib/6net", "", "cannot be told"},
+		"InaccessiblePaths: a quote in a word":   {set("InaccessiblePaths", `"/srv/a"b`), "/var/lib/6net", "", "cannot be told"},
+		"InaccessiblePaths: twice":               {good + "InaccessiblePaths=\n", "/var/lib/6net", "", "InaccessiblePaths 2 times"},
+		"InaccessiblePaths: elsewhere, unquoted": {set("InaccessiblePaths", "/srv /opt/x"), "/var/lib/6net", "", ""},
+	}
+	for name, r := range rows {
+		want := asInstalled()
+		on(r.dir)(&want)
+		want.found = r.found
+		answer := strings.Replace(r.answer, "--state-dir /var/lib/6net ", "--state-dir "+r.dir+" ", 1)
+		err := agrees(answer, want, neverTyped(t))
+		switch {
+		case r.refusal == "" && err != nil:
+			t.Errorf("%s: refused: %v", name, err)
+		case r.refusal != "" && (err == nil || !strings.Contains(err.Error(), r.refusal)):
+			t.Errorf("%s: want a refusal with %q in it, got %v", name, r.refusal, err)
+		case err != nil && strings.Contains(err.Error(), "the state directory, ") && !strings.Contains(err.Error(), "the state directory, "+r.dir):
+			t.Errorf("%s: the refusal names another directory than %s: %v", name, r.dir, err)
+		}
+	}
+}
+
+// A state directory is found through the links in its path, as far as the
+// path is there.
+func TestAStateDirectoryIsFoundThroughItsLinks(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "real", "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for given, want := range map[string]string{
+		filepath.Join(base, "real", "state"):               filepath.Join(base, "real", "state"),
+		filepath.Join(base, "link", "state"):               filepath.Join(base, "real", "state"),
+		filepath.Join(base, "link", "not", "there", "yet"): filepath.Join(base, "real", "not", "there", "yet"),
+		filepath.Join(base, "nothing", "here"):             filepath.Join(base, "nothing", "here"),
+		"/":                                                "/",
+	} {
+		if got := asFound(given); got != want {
+			t.Errorf("asFound(%q) = %q, want %q", given, got, want)
+		}
+	}
+
+	// And UnitStateDir hands the comparison both: a unit whose directory is
+	// reached through a link into a place the daemon has to itself is
+	// refused, where the same unit on the directory itself is read.
+	o := asLoaded(Options{GOOS: "linux", Root: t.TempDir(), StateDir: filepath.Join(base, "link", "state"), Interface: true, BinaryPath: "/usr/local/bin/6net"})
+	installUnit(t, o)
+	if got, err := UnitStateDir(o); err != nil || got != filepath.Join(base, "link", "state") {
+		t.Fatalf("UnitStateDir = %q, %v", got, err)
+	}
+	show := o.Show
+	o.Show = func(unit string, properties []string) (string, error) {
+		answer, err := show(unit, properties)
+		return strings.Replace(answer, "InaccessiblePaths=\n", "InaccessiblePaths="+filepath.Join(base, "real")+"\n", 1), err
+	}
+	if got, err := UnitStateDir(o); err == nil || !strings.Contains(err.Error(), "once its symbolic links are followed") {
+		t.Fatalf("UnitStateDir = %q, %v: want a refusal that says where the links lead", got, err)
 	}
 }

@@ -17,16 +17,165 @@ import (
 // `systemctl show` knows them by. Every one of them is a property of systemd
 // 252, which RHEL 9 and Debian 12 have. An older systemd leaves out the ones
 // it does not have, which are settings a unit under it cannot make.
-var shownProperties = append([]string{
+var shownProperties = slices.Concat([]string{
 	"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart",
-}, mountProperties...)
+}, mountProperties, []string{"DynamicUser", "PAMName", "InaccessiblePaths"}, ownPlaces.names())
 
-// mountProperties are the settings that change what a path leads to for the
-// daemon: the directory it is started on is then not the directory by that
-// path for anybody else.
+// What follows is every setting of systemd 239 and 252 that gives the daemon
+// another directory than the one its path names for everybody else, or none
+// at all. The directory read from the unit is the daemon's only when none of
+// them applies to it. They are in three kinds.
+//
+// mountProperties put something else at a path the unit chooses, or change
+// the root every path starts from. Which paths is theirs to say, in a syntax
+// of sources, destinations and options, so they are not read: any of them set
+// at all is a refusal.
 var mountProperties = []string{
 	"BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages",
 	"TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories",
+}
+
+// ownPlaces are the settings that give the service places of its own at
+// paths systemd fixes, and leave every other path alone. Each is a refusal
+// when it is on and the state directory is at or under one of its places.
+//
+//   - PrivateTmp: a /tmp and a /var/tmp that nobody else sees. `install`
+//     writes it for every directory but one that is in them.
+//   - ProtectHome: `yes` leaves /home, /root and /run/user empty and
+//     unreachable, and `tmpfs` puts an empty file system over each.
+//     `read-only` is the same directories, which the daemon then cannot
+//     write in: that is a service that does not work, not one that keeps its
+//     identity somewhere else, so it is not a disagreement.
+//   - PrivateDevices: a /dev with only the pseudo-devices in it.
+//   - ProtectKernelModules: /usr/lib/modules, and /lib/modules which leads
+//     to it, unreachable.
+//   - LogNamespace (systemd 245 and later): another journal's sockets over
+//     /run/systemd/journal.
+//
+// A value that is not known to be off is taken as on.
+var ownPlaces = places{
+	{name: "PrivateTmp", off: []string{"no"}, at: privateTmp, fix: ". `install` run again, as root, with this state directory writes the unit without PrivateTmp"},
+	{name: "ProtectHome", off: []string{"no", "read-only"}, at: []string{"/home", "/root", "/run/user"}},
+	{name: "PrivateDevices", off: []string{"no"}, at: []string{"/dev"}},
+	{name: "ProtectKernelModules", off: []string{"no"}, at: []string{"/usr/lib/modules", "/lib/modules"}},
+	{name: "LogNamespace", off: []string{""}, at: []string{"/run/systemd/journal"}},
+}
+
+// The third kind is read one by one in agrees: DynamicUser, which implies
+// PrivateTmp and more and moves the service's own directories under
+// /var/lib/private, and which `install` never writes, so it is a refusal
+// whenever it is on; PAMName, which opens a PAM session whose modules may
+// give the service directories of its own (pam_namespace does, for /tmp and
+// for home directories), a refusal whenever it is set; and InaccessiblePaths,
+// which is a list of paths and a refusal when one of them is the state
+// directory or above it.
+//
+// credentialsPlace is one more, which systemd cannot be asked about: the
+// directory of a unit's credentials (LoadCredential, SetCredential and their
+// encrypted forms, systemd 247 and later) is mounted there for a unit that
+// has any, and `systemctl show` prints `[unprintable]` for all four, set or
+// not. Nothing keeps a state directory there, so one that is there is
+// refused without asking.
+//
+// And what is left out, with why, so that it is argued once:
+//
+//   - ProtectSystem, ReadOnlyPaths, ReadWritePaths, ProtectKernelTunables,
+//     ProtectControlGroups, NoExecPaths, ExecPaths and RestrictFileSystems
+//     change how a directory may be used and not which directory it is.
+//   - StateDirectory, CacheDirectory, LogsDirectory, ConfigurationDirectory
+//     and RuntimeDirectory make and own a directory at a fixed path, and
+//     without DynamicUser it is that directory. (RuntimeDirectory is removed
+//     when the service stops. A state directory under /run does not outlive
+//     a restart of the machine either.)
+//   - PrivateMounts and MountFlags decide whether the service's mounts are
+//     seen outside it, and make none. JoinsNamespaceOf shares another unit's
+//     private /tmp, which is PrivateTmp being on.
+//   - PrivateUsers, PrivateNetwork, PrivateIPC, ProtectHostname, ProtectClock
+//     and ProtectKernelLogs change accounts, the network, queues, names and
+//     device nodes: no directory a state directory can be.
+//   - ProtectProc, ProcSubset and MountAPIVFS are about /proc, /sys and /dev
+//     under another root, where no state directory can be made.
+//   - An ExecStartPre that mounts something does it for itself: each command
+//     of a unit is given its own view, and ExecStart does not see it.
+const credentialsPlace = "/run/credentials"
+
+// privateTmp is what PrivateTmp gives a service its own of.
+var privateTmp = []string{"/tmp", "/var/tmp"}
+
+// place is one setting of ownPlaces: its name, the values it is off at, the
+// paths it changes when it is on, and what to do about it where there is
+// something to do.
+type place struct {
+	name string
+	off  []string
+	at   []string
+	fix  string
+}
+
+type places []place
+
+func (p places) names() []string {
+	names := make([]string, len(p))
+	for i, place := range p {
+		names[i] = place.name
+	}
+	return names
+}
+
+// within reports whether path is dir or under it, by the names in each and
+// not by their letters: /tmpfoo is not within /tmp. Both are plain paths.
+func within(path, dir string) bool {
+	return dir == "/" || path == dir || strings.HasPrefix(path, dir+"/")
+}
+
+// shownPaths are the paths `systemctl show` printed for a setting that is a
+// list of them: words with a space between, one that has a space in it in
+// double quotes, and each perhaps after the `-` and `+` a unit may write
+// before a path. A list that cannot be read for certain, as one with an
+// escape in it or with the `[unprintable]` systemd 239 prints for a path with
+// a space, is an error.
+func shownPaths(value string) ([]string, error) {
+	var paths []string
+	for rest := strings.TrimLeft(value, " "); rest != ""; rest = strings.TrimLeft(rest, " ") {
+		var word string
+		if quoted, ok := strings.CutPrefix(rest, `"`); ok {
+			end := strings.IndexByte(quoted, '"')
+			if end < 0 {
+				return nil, errors.New("a quote that does not close")
+			}
+			word, rest = quoted[:end], quoted[end+1:]
+			if rest != "" && rest[0] != ' ' {
+				return nil, errors.New("a quote that ends inside a word")
+			}
+		} else if end := strings.IndexByte(rest, ' '); end >= 0 {
+			word, rest = rest[:end], rest[end:]
+		} else {
+			word, rest = rest, ""
+		}
+		word = strings.TrimLeft(word, "-+")
+		if strings.ContainsAny(word, "\\\"") || !filepath.IsAbs(word) {
+			return nil, fmt.Errorf("%q is not a path that can be read for certain", word)
+		}
+		paths = append(paths, filepath.Clean(word))
+	}
+	return paths, nil
+}
+
+// asFound is dir as the system finds it: with every symbolic link in it
+// followed, as far as the path exists, and what is not there yet left as it
+// is written. A state directory that is reached through a link is in the
+// place the link leads to.
+func asFound(dir string) string {
+	rest := ""
+	for path := dir; ; path = filepath.Dir(path) {
+		if found, err := filepath.EvalSymlinks(path); err == nil {
+			return filepath.Join(found, rest)
+		}
+		if path == filepath.Dir(path) {
+			return dir
+		}
+		rest = filepath.Join(filepath.Base(path), rest)
+	}
 }
 
 // showTimeout is how long systemd is given to answer a question.
@@ -132,6 +281,19 @@ type loaded struct {
 	argv []string
 	// dropIns are the drop-ins that were read and found to set no ExecStart.
 	dropIns []string
+	// dir is the state directory the command names, a plain path, and found
+	// is the same as the system finds it (asFound). The two differ where the
+	// path goes through a symbolic link.
+	dir, found string
+}
+
+// dirs are the paths the state directory is at: as it is named, and as it is
+// found where that is somewhere else.
+func (l loaded) dirs() []string {
+	if l.found == "" || l.found == l.dir {
+		return []string{l.dir}
+	}
+	return []string{l.dir, l.found}
 }
 
 // parseShown reads what `systemctl show -p` prints: a line for each
@@ -242,6 +404,49 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 		}
 		if len(values) != 1 || values[0] != "" {
 			return fmt.Errorf("the service is started with %s=%s, which changes what a path leads to for the daemon", name, strings.Join(values, " "))
+		}
+	}
+
+	// The settings that leave most paths alone. One that is not in the
+	// answer is one this systemd does not have.
+	if values, asked := shown["DynamicUser"]; asked && (len(values) != 1 || values[0] != "no") {
+		return fmt.Errorf("the service is started with DynamicUser=%s, which gives it a user and directories of its own", strings.Join(values, " "))
+	}
+	if values, asked := shown["PAMName"]; asked && (len(values) != 1 || values[0] != "") {
+		return fmt.Errorf("the service is started with PAMName=%s, and what a PAM session's modules do with the service's directories cannot be told from here", strings.Join(values, " "))
+	}
+	for _, dir := range want.dirs() {
+		at := "the state directory, " + want.dir
+		if dir != want.dir {
+			at += ", which is " + dir + " once its symbolic links are followed"
+		}
+		for _, place := range ownPlaces {
+			values, asked := shown[place.name]
+			if !asked || (len(values) == 1 && slices.Contains(place.off, values[0])) {
+				continue
+			}
+			for _, changed := range place.at {
+				if within(dir, changed) {
+					return fmt.Errorf("the service is started with %s=%s, which gives it a %s of its own: %s, is another directory for the daemon than for anybody else%s", place.name, strings.Join(values, " "), changed, at, place.fix)
+				}
+			}
+		}
+		if values, asked := shown["InaccessiblePaths"]; asked {
+			if len(values) != 1 {
+				return fmt.Errorf("systemd's answer has InaccessiblePaths %d times, and it is asked for once", len(values))
+			}
+			hidden, err := shownPaths(values[0])
+			if err != nil {
+				return fmt.Errorf("the service is started with InaccessiblePaths=%s, and what that hides cannot be told: %w", values[0], err)
+			}
+			for _, path := range hidden {
+				if within(dir, path) {
+					return fmt.Errorf("the service is started with InaccessiblePaths=%s, which hides %s from the daemon: %s, is not there for it", values[0], path, at)
+				}
+			}
+		}
+		if within(dir, credentialsPlace) {
+			return fmt.Errorf("%s is where systemd mounts a unit's credentials (LoadCredential, SetCredential), and it does not say whether this unit has any: %s, may be another directory for the daemon", credentialsPlace, at)
 		}
 	}
 

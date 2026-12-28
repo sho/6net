@@ -251,7 +251,11 @@ func (o Options) unit() (Unit, error) {
 		}
 	}
 
-	return Unit{Product: o.Product, BinaryPath: binary, StateDir: o.StateDir, Label: o.Label, LogDir: o.LogDir, Interface: o.Interface}, nil
+	u := Unit{Product: o.Product, BinaryPath: binary, StateDir: o.StateDir, Label: o.Label, LogDir: o.LogDir, Interface: o.Interface}
+	if found := asFound(o.StateDir); found != o.StateDir {
+		u.StateDirFound = found
+	}
+	return u, nil
 }
 
 // self is this binary, with its symlinks resolved.
@@ -708,6 +712,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintln(opts.Out, line)
 	}
 	fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
+	if opts.GOOS == "linux" && unit.stateInTmp() {
+		fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
+	}
 	for _, argv := range activate {
 		fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
 	}

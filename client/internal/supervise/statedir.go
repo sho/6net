@@ -137,7 +137,7 @@ func systemdUnitStateDir(o Options, unitPath string) (string, error) {
 		return "", notWhatRuns(unitPath, fmt.Errorf("systemd could not be asked what it runs: %w", err))
 	}
 	typed := func(property string) (string, error) { return o.property(unit, property) }
-	if err := agrees(shown, loaded{unit: unit, fragment: unitPath, argv: command.argv(), dropIns: seen}, typed); err != nil {
+	if err := agrees(shown, loaded{unit: unit, fragment: unitPath, argv: command.argv(), dropIns: seen, dir: command.dir, found: asFound(command.dir)}, typed); err != nil {
 		return "", notWhatRuns(unitPath, err)
 	}
 	return command.dir, nil

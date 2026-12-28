@@ -104,7 +104,12 @@ func RenderSystemd(u Unit) (string, error) {
 		b.WriteString("User=" + u.Product.Resolve().ServiceUser + "\n")
 	}
 	b.WriteString("NoNewPrivileges=true\n")
-	b.WriteString("PrivateTmp=true\n")
+	// A /tmp of its own, unless that is where its state is kept: the daemon
+	// would then be started on an empty directory, and the one that holds
+	// its identity would be a directory only everybody else sees.
+	if !u.stateInTmp() {
+		b.WriteString("PrivateTmp=true\n")
+	}
 	if u.Interface {
 		b.WriteString("ProtectSystem=true\n")
 	} else {

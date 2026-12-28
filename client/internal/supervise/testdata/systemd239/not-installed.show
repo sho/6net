@@ -1,5 +1,12 @@
 RootDirectory=
 RootImage=
+DynamicUser=no
+PAMName=
+InaccessiblePaths=
+PrivateTmp=no
+PrivateDevices=no
+ProtectKernelModules=no
+ProtectHome=no
 BindPaths=[unprintable]
 BindReadOnlyPaths=[unprintable]
 TemporaryFileSystem=[unprintable]

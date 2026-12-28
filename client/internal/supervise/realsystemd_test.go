@@ -3,6 +3,8 @@
 package supervise
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,13 +65,17 @@ func write(t *testing.T, path, text string) {
 }
 
 // standIn is put where a unit says the daemon is. Started as the daemon, it
-// writes the arguments it was started with into the directory after
-// `--state-dir`, as the service sees that directory, and stays. It is how a
-// test knows what a unit runs, and where, without asking systemd: by having
-// systemd run it.
+// says on its standard output what it was started with and what it finds in
+// the directory after `--state-dir`: the token in that directory's `mark`, or
+// "none". It then writes its arguments into that directory, as the service
+// sees that directory, and stays. It is how a test knows what a unit runs,
+// and where, without asking systemd: by having systemd run it.
 const (
 	standInMark = "# sixnet-test stand-in"
-	standIn     = "#!/bin/sh\n" + standInMark + "\n[ \"$1\" = serve ] || exit 0\nmkdir -p -- \"$3\" && printf '%s\\0' \"$@\" > \"$3/witness\"\nexec sleep 600\n"
+	standIn     = "#!/bin/sh\n" + standInMark + "\n[ \"$1\" = serve ] || exit 0\n" +
+		"saw=none\n[ -r \"$3/mark\" ] && saw=$(cat -- \"$3/mark\")\n" +
+		"printf 'arg=%s\\n' \"$@\"\nprintf 'saw=%s\\nend\\n' \"$saw\"\n" +
+		"{ mkdir -p -- \"$3\" && printf '%s\\0' \"$@\" > \"$3/witness\"; } 2>/dev/null\nexec sleep 600\n"
 )
 
 func putStandIn(t *testing.T, path string) {
@@ -163,6 +169,17 @@ func TestRealSystemdRunsWhatIsReadBack(t *testing.T) {
 		"/var/lib/bell\a/\x01/6net",
 		"/var/lib/a ; b/6net",
 		"/var/lib/a ; ignore_errors=no ; start_time=[n/a] }/6net",
+		// Where a private /tmp would give the daemon another directory: the
+		// renderer leaves PrivateTmp out, and the daemon says it is there.
+		"/tmp/sixnet-test-round/6net",
+		"/var/tmp/sixnet-test-round/6net",
+		"/tmpfoo-sixnet-test/6net",
+	}
+	for _, made := range []string{"/tmp/sixnet-test-round", "/var/tmp/sixnet-test-round", "/tmpfoo-sixnet-test"} {
+		if _, err := os.Lstat(made); err == nil {
+			t.Fatalf("%s is there already: the test would write into it", made)
+		}
+		t.Cleanup(func() { os.RemoveAll(made) })
 	}
 	for _, binary := range []string{"/usr/local/bin/6net", "/opt/6 net/100%/bin/6net"} {
 		putStandIn(t, binary)
@@ -483,5 +500,259 @@ func TestRealSystemdDisagreesWithAFileItDoesNotRunAsWritten(t *testing.T) {
 	}
 	if where, argv := started(t, "/var/lib/6net", "/b"); where != "/var/lib/6net" || !slices.Equal(argv, want.argv[1:]) {
 		t.Fatalf("the unit as it is written: the daemon ran on %q with %q", where, argv)
+	}
+}
+
+// said is where a unit of the test below sends its daemon's standard output:
+// a file systemd opens before it gives the service its own view of the
+// machine, in a directory no row hides. A daemon that cannot write into its
+// state directory, or that sees another one, still says so here.
+const said = "/run/sixnet-test/said"
+
+// ran starts the service and reads what its daemon said: its arguments, and
+// the token it found in the directory it was started on, "none" if it found
+// none. ok is false for a service that did not start.
+func ran(t *testing.T) (argv []string, saw string, ok bool) {
+	t.Helper()
+	os.Remove(said)
+	exec.Command("systemctl", "reset-failed", realUnit).Run()
+	// A unit that does not start ran nowhere: that is an answer, not an error.
+	exec.Command("systemctl", "start", realUnit).Run()
+	defer func() {
+		exec.Command("systemctl", "stop", realUnit).Run()
+		exec.Command("systemctl", "reset-failed", realUnit).Run()
+		os.Remove(said)
+	}()
+	look := func() bool {
+		text, err := os.ReadFile(said)
+		whole, _, ended := strings.Cut(string(text), "\nend\n")
+		if err != nil || !ended {
+			return false
+		}
+		argv, saw = nil, ""
+		for _, line := range strings.Split(whole, "\n") {
+			if arg, is := strings.CutPrefix(line, "arg="); is {
+				argv = append(argv, arg)
+			}
+			if token, is := strings.CutPrefix(line, "saw="); is {
+				saw = token
+			}
+		}
+		return true
+	}
+	for i := 0; i < 150; i++ {
+		if look() {
+			return argv, saw, true
+		}
+		if i%10 == 9 {
+			state, _ := exec.Command("systemctl", "is-active", realUnit).Output()
+			if s := strings.TrimSpace(string(state)); s == "failed" || s == "inactive" {
+				return argv, saw, look()
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil, "", false
+}
+
+// fresh makes a directory that is not on the machine, and takes away at the
+// end the topmost one it had to make for it.
+func fresh(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := os.Lstat(dir); err == nil {
+		t.Fatalf("%s is there already: the test would write into it", dir)
+	}
+	top := dir
+	for {
+		parent := filepath.Dir(top)
+		if _, err := os.Lstat(parent); err == nil || parent == top {
+			break
+		}
+		top = parent
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(top) })
+}
+
+// A setting that gives the service a place of its own gives the daemon
+// another directory than the one the unit names, when the state directory is
+// in that place. Each row puts a token in the directory everybody sees, has
+// systemd start the daemon, and has the daemon say what it found: a directory
+// is read from a unit only when the daemon found that token.
+func TestRealSystemdRefusesADirectoryTheDaemonHasAnotherOf(t *testing.T) {
+	unitPath := realSystemd(t)
+	putStandIn(t, "/usr/local/bin/6net")
+	fresh(t, filepath.Dir(said))
+	// The unit as `install` wrote it before it left PrivateTmp out for a
+	// state directory in /tmp, with what the row adds.
+	unit := func(dir, service string) string {
+		return "[Unit]\nDescription=6net connector (io.6net.connector)\nAfter=network-online.target\nWants=network-online.target\n\n" +
+			"[Service]\nType=simple\nStandardOutput=file:" + said + "\nExecStart=/usr/local/bin/6net serve --state-dir " + dir + " --interface\n" +
+			"ExecStopPost=/usr/local/bin/6net cleanup --interface\nRestart=on-failure\nRestartPreventExitStatus=2 3 4 5\nRestartSec=2\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=true\n" +
+			service + "\n[Install]\nWantedBy=multi-user.target\n"
+	}
+	type row struct {
+		// dir is the state directory the unit names.
+		dir string
+		// service is added to [Service].
+		service string
+		// rendered is a unit the renderer writes for dir, and not the one
+		// above.
+		rendered bool
+		// made are the directories the row needs, in order: dir alone when
+		// there are none.
+		made []string
+		// links are made after them: name to target.
+		links map[string]string
+		// refusal is in the error. "" is a unit that reads back as dir.
+		refusal string
+		// hidden is a row whose daemon is started on another directory than
+		// everybody's: one that found the token is a row that set up nothing.
+		hidden bool
+		// byVersion is a row not every systemd acts on, or not on every
+		// machine: 239 has no LogNamespace and no credentials, and in a
+		// container that may not make device nodes, or remount what
+		// DynamicUser has it remount, it starts the service without the
+		// places it was told to give it. A daemon that then has
+		// the directory itself is one whose directory may be read, or
+		// refused: the daemon is asked, and only a read is held to it.
+		byVersion bool
+		// after are other units the row's service starts, stopped at the end.
+		after []string
+	}
+	const (
+		inTmp   = "/tmp/sixnet-test/6net"
+		inSrv   = "/srv/sixnet-test/6net"
+		inHome  = "/home/sixnet-test/6net"
+		varLib  = "/var/lib/6net"
+		journal = "systemd-journald@sixnettest.service"
+	)
+	rows := map[string]row{
+		"PrivateTmp over a directory in /tmp":               {dir: inTmp, refusal: "PrivateTmp=yes", hidden: true},
+		"PrivateTmp over a directory in /var/tmp":           {dir: "/var/tmp/sixnet-test/6net", refusal: "PrivateTmp=yes", hidden: true},
+		"PrivateTmp over a directory reached by a link":     {dir: "/srv/sixnet-test/in-tmp/6net", made: []string{"/srv/sixnet-test", inTmp}, links: map[string]string{"/srv/sixnet-test/in-tmp": "/tmp/sixnet-test"}, refusal: "PrivateTmp=yes", hidden: true},
+		"PrivateTmp and a directory in /tmpfoo":             {dir: "/tmpfoo/6net"},
+		"PrivateTmp and a directory in /var/tmp.d":          {dir: "/var/tmp.d/6net"},
+		"PrivateTmp and a directory elsewhere":              {dir: varLib},
+		"a directory in /tmp as install writes the unit":    {dir: inTmp, rendered: true},
+		"a directory in /var/tmp as install writes it":      {dir: "/var/tmp/sixnet-test/6net", rendered: true},
+		"a directory linked into /tmp as install writes it": {dir: "/srv/sixnet-test/in-tmp/6net", made: []string{"/srv/sixnet-test", inTmp}, links: map[string]string{"/srv/sixnet-test/in-tmp": "/tmp/sixnet-test"}, rendered: true},
+		"ProtectHome=yes over a directory in /home":         {dir: inHome, service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=true over a directory in /root":        {dir: "/root/sixnet-test/6net", service: "ProtectHome=true\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=yes over a directory in /run/user":     {dir: "/run/user/sixnet-test/6net", service: "ProtectHome=yes\n", refusal: "ProtectHome=yes", hidden: true},
+		"ProtectHome=tmpfs over a directory in /home":       {dir: inHome, service: "ProtectHome=tmpfs\n", refusal: "ProtectHome=tmpfs", hidden: true},
+		"ProtectHome=read-only and a directory in /home":    {dir: inHome, service: "ProtectHome=read-only\n"},
+		"ProtectHome=yes and a directory elsewhere":         {dir: varLib, service: "ProtectHome=yes\n"},
+		"ProtectHome=yes and a directory in /homefoo":       {dir: "/homefoo/6net", service: "ProtectHome=yes\n"},
+		"DynamicUser":                                       {dir: varLib, service: "DynamicUser=yes\n", refusal: "DynamicUser=yes"},
+		"DynamicUser over a directory in /tmp":              {dir: inTmp, service: "DynamicUser=yes\n", refusal: "DynamicUser=yes", hidden: true, byVersion: true},
+		"InaccessiblePaths that is the directory":           {dir: inSrv, service: "InaccessiblePaths=" + inSrv + "\n", refusal: "InaccessiblePaths", hidden: true},
+		"InaccessiblePaths that is a parent of it":          {dir: inSrv, service: "InaccessiblePaths=/srv/sixnet-test\n", refusal: "InaccessiblePaths", hidden: true},
+		"InaccessiblePaths that may be missing":             {dir: inSrv, service: "InaccessiblePaths=-/srv/sixnet-test\n", refusal: "InaccessiblePaths", hidden: true},
+		"InaccessiblePaths with the directory among others": {dir: inSrv, made: []string{inSrv, "/srv/sixnet-test/other"}, service: "InaccessiblePaths=/srv/sixnet-test/other " + inSrv + "\n", refusal: "InaccessiblePaths", hidden: true},
+		"InaccessiblePaths that is beside it":               {dir: inSrv, made: []string{inSrv, "/srv/sixnet-test/other"}, service: "InaccessiblePaths=/srv/sixnet-test/other\n"},
+		"InaccessiblePaths that only begins as it does":     {dir: inSrv, made: []string{inSrv, "/srv/sixnet-test/6"}, service: "InaccessiblePaths=/srv/sixnet-test/6\n"},
+		"InaccessiblePaths that is inside it":               {dir: inSrv, made: []string{inSrv, inSrv + "/inner"}, service: "InaccessiblePaths=" + inSrv + "/inner\n"},
+		"PrivateDevices over a directory in /dev":           {dir: "/dev/sixnet-test/6net", service: "PrivateDevices=yes\n", refusal: "PrivateDevices=yes", hidden: true, byVersion: true},
+		"PrivateDevices and a directory elsewhere":          {dir: varLib, service: "PrivateDevices=yes\n"},
+		"ProtectKernelModules over a directory of modules":  {dir: "/usr/lib/modules/sixnet-test/6net", service: "ProtectKernelModules=yes\n", refusal: "ProtectKernelModules=yes", hidden: true},
+		"ProtectKernelModules and a directory elsewhere":    {dir: varLib, service: "ProtectKernelModules=yes\n"},
+		"PAMName": {dir: varLib, service: "PAMName=login\n", refusal: "PAMName=login"},
+		"LogNamespace over a directory of the journal's": {dir: "/run/systemd/journal/sixnet-test/6net", service: "LogNamespace=sixnettest\n", refusal: "LogNamespace=sixnettest", hidden: true, byVersion: true, after: []string{journal, "systemd-journald@sixnettest.socket", "systemd-journald-varlink@sixnettest.socket"}},
+		"LogNamespace and a directory elsewhere":         {dir: varLib, service: "LogNamespace=sixnettest\n", after: []string{journal, "systemd-journald@sixnettest.socket", "systemd-journald-varlink@sixnettest.socket"}},
+		"a directory among the service's credentials":    {dir: "/run/credentials/" + realUnit + "/6net", service: "LoadCredential=mark:/etc/hostname\n", refusal: "/run/credentials", hidden: true, byVersion: true},
+	}
+	for name, r := range rows {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() {
+				os.Remove(unitPath)
+				reload(t)
+				for _, unit := range r.after {
+					exec.Command("systemctl", "stop", unit).Run()
+				}
+			})
+			made := r.made
+			if made == nil {
+				made = []string{r.dir}
+			}
+			for _, dir := range made {
+				fresh(t, dir)
+			}
+			for link, target := range r.links {
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if info, err := os.Stat(r.dir); err != nil || !info.IsDir() {
+				t.Fatalf("the row made no %s: %v", r.dir, err)
+			}
+			random := make([]byte, 8)
+			if _, err := rand.Read(random); err != nil {
+				t.Fatal(err)
+			}
+			token := hex.EncodeToString(random)
+			write(t, filepath.Join(r.dir, "mark"), token)
+
+			o := Options{GOOS: "linux", StateDir: r.dir, Interface: true, BinaryPath: "/usr/local/bin/6net"}
+			text := unit(r.dir, r.service)
+			if r.rendered {
+				u, err := o.withDefaults().unit()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if text, err = RenderSystemd(u); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(text, "PrivateTmp") {
+					t.Fatalf("the renderer gave a private /tmp to a state directory in one:\n%s", text)
+				}
+				text = strings.Replace(text, "[Service]\n", "[Service]\nStandardOutput=file:"+said+"\n", 1)
+			}
+			write(t, unitPath, text)
+			reload(t)
+
+			got, err := UnitStateDir(o)
+			// What the service really does, from the daemon it starts.
+			argv, saw, started := ran(t)
+			found := started && saw == token && slices.Equal(argv, []string{"serve", "--state-dir", r.dir, "--interface"})
+			switch {
+			case !started:
+				t.Logf("the service did not start")
+			case found:
+				t.Logf("the daemon was started on the directory, and found the token there")
+			default:
+				t.Logf("the daemon was started with %q, and found %q where the token is %q", argv, saw, token)
+			}
+			if err == nil {
+				// The one thing that must never be: a directory read from a
+				// unit whose daemon is started on another.
+				if got != r.dir || !found {
+					t.Fatalf("UnitStateDir = %q, and the daemon (started: %t) ran with %q and found %q, not %q", got, started, argv, saw, token)
+				}
+				if r.refusal != "" && !r.byVersion {
+					t.Fatalf("UnitStateDir = %q: want a refusal with %q in it", got, r.refusal)
+				}
+				if r.refusal != "" {
+					t.Logf("this systemd does not act on it: the daemon has the directory, and it is read")
+				}
+				return
+			}
+			if r.refusal == "" || !strings.Contains(err.Error(), r.refusal) || !strings.Contains(err.Error(), unitPath) {
+				t.Fatalf("UnitStateDir = %q, %v: want %q in it", got, err, r.refusal)
+			}
+			t.Logf("refused: %v", err)
+			if found && r.hidden && !r.byVersion {
+				t.Fatalf("the daemon found the token: the row hid nothing")
+			}
+			if found {
+				t.Logf("refused though the daemon has the directory")
+			}
+			// Not the service of that directory, for leave or logout.
+			if runs, err := RunsStateDir(o); runs || err == nil {
+				t.Fatalf("RunsStateDir = %t, %v", runs, err)
+			}
+		})
 	}
 }

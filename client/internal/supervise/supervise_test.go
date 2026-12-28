@@ -499,3 +499,41 @@ func TestAUnitIsNotRenderedForAPathThatIsNotPlain(t *testing.T) {
 		}
 	}
 }
+
+// A service is given a /tmp of its own unless that is where its state is
+// kept, by name or by where the path leads: with one, the daemon would be
+// started on an empty directory of the same name.
+func TestRenderSystemdGivesNoPrivateTmpToAStateDirectoryInOne(t *testing.T) {
+	for _, tc := range []struct {
+		dir, found string
+		private    bool
+	}{
+		{"/var/lib/6net", "", true},
+		{"/tmp", "", false},
+		{"/tmp/6net", "", false},
+		{"/tmp/a/b/6net", "", false},
+		{"/var/tmp/6net", "", false},
+		{"/tmpfoo/6net", "", true},
+		{"/var/tmp.d/6net", "", true},
+		{"/srv/tmp/6net", "", true},
+		{"/var/lib/6net", "/tmp/elsewhere/6net", false},
+		{"/var/lib/6net", "/var/tmp/6net", false},
+		{"/var/lib/6net", "/data/6net", true},
+		{"/tmp/link/6net", "/srv/6net", false},
+	} {
+		for _, iface := range []bool{true, false} {
+			u := installed()
+			u.StateDir, u.StateDirFound, u.Interface = tc.dir, tc.found, iface
+			text, err := RenderSystemd(u)
+			if err != nil {
+				t.Fatalf("%q: %v", tc.dir, err)
+			}
+			if got := strings.Contains(text, "\nPrivateTmp=true\n"); got != tc.private {
+				t.Errorf("state directory %q, found at %q, interface %t: PrivateTmp written %t, want %t", tc.dir, tc.found, iface, got, tc.private)
+			}
+			if strings.Contains(text, tc.found) && tc.found != "" {
+				t.Errorf("state directory %q: the unit names %q, where its links lead", tc.dir, tc.found)
+			}
+		}
+	}
+}

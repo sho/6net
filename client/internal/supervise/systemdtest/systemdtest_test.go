@@ -20,7 +20,7 @@ func unit(service string) string {
 // answered for the same unit when it was asked.
 func TestAsWrittenAnswersAsSystemd252Did(t *testing.T) {
 	const name = "6net-connector.service"
-	properties := []string{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories"}
+	properties := []string{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories", "DynamicUser", "PAMName", "InaccessiblePaths", "PrivateTmp", "ProtectHome", "PrivateDevices", "ProtectKernelModules", "LogNamespace"}
 	for recording, files := range map[string]map[string]string{
 		"as-written":         {name: unit("ExecStart=/usr/local/bin/6net serve --state-dir /var/lib/6net --interface\n")},
 		"space-in-directory": {name: unit("ExecStart=/usr/local/bin/6net serve --state-dir \"/var/lib/6 net\" --interface\n")},

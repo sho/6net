@@ -1,6 +1,13 @@
-ExecStart={ path=/usr/local/bin/6net ; argv[]=/usr/local/bin/6net serve --state-dir /var/lib/6net --interface ; ignore_errors=no ; start_time=[Mon 2026-12-28 01:56:52 UTC] ; stop_time=[n/a] ; pid=851 ; code=(null) ; status=0/0 }
+ExecStart={ path=/usr/local/bin/6net ; argv[]=/usr/local/bin/6net serve --state-dir /var/lib/6net --interface ; ignore_errors=no ; start_time=[Mon 2026-12-28 03:25:46 UTC] ; stop_time=[n/a] ; pid=1380 ; code=(null) ; status=0/0 }
 RootDirectory=
 RootImage=
+DynamicUser=no
+PAMName=
+InaccessiblePaths=
+PrivateTmp=yes
+PrivateDevices=no
+ProtectKernelModules=no
+ProtectHome=no
 BindPaths=[unprintable]
 BindReadOnlyPaths=[unprintable]
 TemporaryFileSystem=[unprintable]
