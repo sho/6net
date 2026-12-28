@@ -7,6 +7,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
   alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
@@ -243,6 +244,50 @@ defmodule Sixnet.Release do
   defp line(name, values) do
     String.pad_trailing(name, 28) <>
       Enum.map_join(values, &(&1 |> to_string() |> String.pad_leading(10)))
+  end
+
+  @doc """
+  Numbers every device more than one tenant has claimed whose numbers are not
+  complete (`Sixnet.Overlay.TenantRevisions`). Run it once when the release
+  that first has the tables is deployed, and before that release takes
+  writes where that can be done:
+
+      bin/sixnet eval 'Sixnet.Release.fill_tenant_revisions()'
+
+  It prints counts, and for a device it could not fill the node's id and
+  the error. It is safe to run again, and while the service runs: a device
+  that is complete is left as it is, and each device is filled in a
+  transaction of its own under the render lock, so every render waits for
+  that one device. A device has thirty minutes. One that fails is rolled
+  back and the rest are still filled.
+
+  A device it has not reached is read from its stored revisions meanwhile,
+  to the same answer, and the first render that writes for it fills both its
+  documents then. That render reads the device's whole stored history under
+  the render lock, which every other render waits on. Running this first is
+  what keeps that out of the renders.
+
+  A render does not fill a document with more than
+  `Sixnet.Overlay.TenantRevisions.fill_limit/0` stored revisions (5,000): it
+  would not be sure to finish in the fifteen seconds a query gets. Such a
+  device stays read from its whole history, which is slow and right, and
+  each write to it logs a warning that names this command. Only this command
+  fills it.
+  """
+  def fill_tenant_revisions do
+    {:ok, %{devices: devices, filled: filled, rows: rows, failed: failed}} =
+      with_services(fn -> {:ok, TenantRevisions.fill_all()} end)
+
+    IO.puts(
+      "#{devices} devices are claimed by more than one tenant: filled #{filled} " <>
+        "(#{rows} rows), #{devices - filled - length(failed)} were complete, " <>
+        "#{length(failed)} could not be filled"
+    )
+
+    # A node's id and the database's own words, or the error's name. Nothing
+    # of a document.
+    for {node_id, why} <- failed, do: IO.puts("not filled: node #{node_id}: #{why}")
+    :ok
   end
 
   @doc """

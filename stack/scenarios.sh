@@ -46,7 +46,6 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # the run when it passes, so the line is removed with the fix. README.md has
 # each one under "What it found".
 known_q="a device added while its daemon runs is given its new configuration only when its poll for it times out, 50 to 90 s later; reported on T-1059, 2026-12-28"
-known_u="when one tenant's claim on a device lapses or is renewed, the other tenant is shown a new revision of the device, and the later tenant a gateway that comes and goes; #103 is the fix, and this line goes when it is merged"
 
 # ---------------------------------------------------------------------------
 

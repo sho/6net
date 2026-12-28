@@ -21,17 +21,32 @@ defmodule Sixnet.Api.Inspection do
   network it is in, and one the tenant has let go of goes on being given more for
   as long as another tenant has it, so it is `{:error, :not_found}` from then on.
   Where the device is another tenant's too, only what is in this tenant's
-  networks (`Sixnet.Overlay.TenantView`).
+  networks, with the gateway and egress those networks give it and numbered
+  as this tenant has seen it change (`Sixnet.Overlay.TenantView`).
   """
   @spec world(Tenant.t(), term(), term(), String.t() | nil) :: {:ok, map()} | error()
   def world(tenant, network_id, node_id, revision) do
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, node} <- Lookup.node(tenant, network, node_id),
          {:ok, revision} <- revision(revision) do
-      case Overlay.world(network, node.id, revision) do
-        {:error, {:no_such_revision, _asked}} -> {:error, :not_found}
-        {:ok, documents} -> {:ok, TenantView.documents(documents, node.id, tenant.id)}
-      end
+      if TenantView.shared?(node.id, tenant.id),
+        do: shared_world(tenant, node, revision),
+        else: own_world(tenant, network, node, revision)
+    end
+  end
+
+  defp own_world(tenant, network, node, revision) do
+    case Overlay.world(network, node.id, revision) do
+      {:error, {:no_such_revision, _asked}} -> {:error, :not_found}
+      {:ok, documents} -> {:ok, TenantView.documents(documents, node.id, tenant.id)}
+    end
+  end
+
+  # A numbered World there is none of is not found, as for any device.
+  defp shared_world(tenant, node, revision) do
+    case TenantView.own(node.id, tenant.id, revision) do
+      %{world: nil} when revision != :current -> {:error, :not_found}
+      documents -> {:ok, documents}
     end
   end
 
@@ -68,8 +83,11 @@ defmodule Sixnet.Api.Inspection do
          | # The sequence numbers count every tenant's changes.
            fan_out: Map.take(health.fan_out, [:lag, :served_at]),
            below_capver_floor: Enum.filter(health.below_capver_floor, &(&1.node_id in own)),
+           # A config another tenant's change wrote is not this one's to hear of.
            stale_config_revisions:
-             Enum.filter(health.stale_config_revisions, &(&1.node_id in own))
+             health.stale_config_revisions
+             |> Enum.filter(&(&1.node_id in own))
+             |> TenantView.stale(tenant.id)
        }}
     end
   end

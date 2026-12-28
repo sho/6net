@@ -541,13 +541,6 @@ defmodule Sixnet.Overlay.Render do
       "grants" => Enum.map(own_grants(grants, node.id), &place(&1, origins, expiries)),
       "services" => own_services(services, grants_by_place, node.id),
       "leasable" => leasable(node, services, grants_by_place, reach_grants, opts),
-      "egress" =>
-        egress(node, grants_by_place, by_id(services), reach_grants, org_egress, opts.now),
-      "gateway" => %{
-        "address" => opts.gateway.address,
-        "port" => opts.gateway.port,
-        "ca_pem" => opts.gateway.ca_pem
-      },
       "update" => %{
         "latest_version" => opts.update.latest_version,
         "min_version" => opts.update.min_version,
@@ -555,6 +548,7 @@ defmodule Sixnet.Overlay.Render do
         "checksums" => opts.update.checksums
       }
     }
+    |> Map.merge(home_for(node, grants, services, reach_grants, org_egress, opts))
     |> then(fn config ->
       if opts[:origin], do: Map.put(config, "origin", opts.origin), else: config
     end)
@@ -564,6 +558,35 @@ defmodule Sixnet.Overlay.Render do
         lapsed -> Map.put(config, "lapsed", lapsed)
       end
     end)
+  end
+
+  @doc """
+  The `gateway` and `egress` of `config_for/6`, which is where that document
+  gets them, from the rows those two keys read and no more: the gateway's
+  `opts.gateway`, and for the relay `org_egress`, its selected service, that
+  service's host's grant and the node's own paths. `opts.now` is the clock.
+
+  For `Sixnet.Overlay.RenderWorker.home_alone/2`, which answers what these two
+  would be without loading what the rest of the document is rendered from.
+  """
+  @spec home_for(
+          Node.t(),
+          [NodeGrant.t()],
+          [NodeService.t()],
+          [ReachGrant.t()],
+          OrgEgress.t() | nil,
+          map()
+        ) :: %{String.t() => map() | nil}
+  def home_for(%Node{} = node, grants, services, reach_grants, org_egress, opts) do
+    %{
+      "egress" =>
+        egress(node, by_place(grants), by_id(services), reach_grants, org_egress, opts.now),
+      "gateway" => %{
+        "address" => opts.gateway.address,
+        "port" => opts.gateway.port,
+        "ca_pem" => opts.gateway.ca_pem
+      }
+    }
   end
 
   defp place(%NodeGrant{} = grant, origins, expiries) do

@@ -308,9 +308,17 @@ defmodule Sixnet.Overlay.CA do
   a node may reach.
   """
   @spec trust_pem() :: String.t()
-  def trust_pem do
+  def trust_pem, do: read_trust_pem() || minted_trust_pem()
+
+  @doc """
+  `trust_pem/0` for a caller that only reads: nil where there is no root yet,
+  and none is minted. What a tenant is shown of a document nobody has been
+  given must not be what makes the root (`Sixnet.Overlay.TenantView`).
+  """
+  @spec read_trust_pem() :: String.t() | nil
+  def read_trust_pem do
     case live_certificates() do
-      [] -> minted_trust_pem()
+      [] -> nil
       certificates -> Enum.join(certificates)
     end
   end

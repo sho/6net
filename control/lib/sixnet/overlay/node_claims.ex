@@ -222,6 +222,76 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc """
+  Whether a tenant other than this one has ever claimed the node. Its claim
+  may have ended.
+  """
+  @spec another?(Ecto.UUID.t(), tenant_id()) :: boolean()
+  def another?(node_id, tenant_id) do
+    Repo.exists?(
+      from(claim in NodeClaim,
+        where: claim.node_id == ^node_id,
+        where: fragment("? IS DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id))
+      )
+    )
+  end
+
+  @doc """
+  Everyone that has ever claimed the node: each tenant's id once, and nil
+  once where a claim has no tenant. Their claims may have ended.
+  """
+  @spec claimants(Ecto.UUID.t()) :: [tenant_id()]
+  def claimants(node_id) do
+    Repo.all(
+      from(claim in NodeClaim,
+        where: claim.node_id == ^node_id,
+        distinct: true,
+        select: claim.tenant_id
+      )
+    )
+  end
+
+  @doc "The nodes more than one has ever claimed, as `claimants/1` counts them."
+  @spec shared() :: [Ecto.UUID.t()]
+  def shared, do: Repo.all(from(claim in shared_query(), order_by: claim.node_id))
+
+  @doc "`shared/0` as a query of node ids, for another query to read inside itself."
+  @spec shared_query() :: Ecto.Query.t()
+  def shared_query do
+    from(claim in NodeClaim,
+      group_by: claim.node_id,
+      having: fragment("count(DISTINCT coalesce(?::text, ''))", claim.tenant_id) > 1,
+      select: claim.node_id
+    )
+  end
+
+  @doc "Those of these nodes a tenant other than this one has ever claimed, in one read."
+  @spec others([Ecto.UUID.t()], tenant_id()) :: MapSet.t(Ecto.UUID.t())
+  def others(node_ids, tenant_id) do
+    from(claim in NodeClaim,
+      where: claim.node_id in ^node_ids,
+      where: fragment("? IS DISTINCT FROM ?", claim.tenant_id, type(^tenant_id, :binary_id)),
+      distinct: true,
+      select: claim.node_id
+    )
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  @doc "Those of these nodes the tenant is the one that enrolled, in one read."
+  @spec enrolled_among([Ecto.UUID.t()], tenant_id()) :: MapSet.t(Ecto.UUID.t())
+  def enrolled_among(node_ids, tenant_id) do
+    from(claim in NodeClaim,
+      where: claim.node_id in ^node_ids,
+      distinct: claim.node_id,
+      order_by: [asc: claim.node_id, asc: claim.claimed_at, asc: claim.id],
+      select: {claim.node_id, claim.tenant_id}
+    )
+    |> Repo.all()
+    |> MapSet.new(fn {node_id, enroller} -> enroller == tenant_id && node_id end)
+    |> MapSet.delete(false)
+  end
+
   @doc "The tenant a network belongs to."
   @spec tenant_of(Ecto.UUID.t()) :: tenant_id()
   def tenant_of(network_id),
