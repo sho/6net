@@ -847,4 +847,76 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
       for node <- [laptop, one.server], do: assert(outcome(node) in [:rendered, :unchanged])
     end
   end
+
+  # The routes a device calls through a gateway, as the gateway forwards
+  # them: with the device's address in the network as the peer. A call is
+  # answered by what the device is, and not by whether it waits.
+  describe "a device that waits is answered on the routes it calls through a gateway:" do
+    test "its config, its heartbeat and an enrolment's description, as before, at its address in either network",
+         ctx do
+      %{one: one, laptop: laptop} = ctx
+      [first, second] = one.networks
+      two = tenant!("https://two.example")
+      material = Map.take(mint!(two, %{label: "work"}, two.person), ~w(enrollment_id nonce))
+      path = path!(ctx, :outward, :revoke)
+      run_jobs()
+
+      calls = fn ->
+        for network <- [first, second] do
+          %{
+            config: as_device(laptop, network, :get, "/overlay/self/config", %{}),
+            presence: as_device(laptop, network, :post, "/overlay/self/presence", %{}),
+            described: as_device(laptop, network, :post, "/overlay/enroll/describe", material)
+          }
+        end
+      end
+
+      before = calls.()
+
+      for answers <- before do
+        assert {200, %{"grants" => [_place | _], "revision" => _number}} = answers.config
+        assert {204, nil} = answers.presence
+        assert {200, %{"enrollment_id" => _described}} = answers.described
+      end
+
+      # It waits, and a path of its ends: its World is written again without
+      # the path.
+      held = head_world(laptop)
+      gateway!([second], :declared)
+      path.end!.()
+      run_jobs()
+      assert outcome(laptop) == :awaiting_gateway
+      assert head_world(laptop)["revision"] == held["revision"] + 1
+
+      assert calls.() == before
+    end
+
+    test "and one with no place left is refused at the addresses it had", ctx do
+      %{one: one, laptop: laptop} = ctx
+      run_jobs()
+      had = for network <- one.networks, do: address!(network, laptop.id)
+
+      for network <- one.networks do
+        grant = Repo.get_by!(NodeGrant, node_id: laptop.id, organization_id: network)
+        {:ok, _ended} = Grants.deactivate(Actor.system(:test), grant, "test")
+      end
+
+      run_jobs()
+      assert outcome(laptop) == :ungranted
+      assert Repo.get!(Node, laptop.id).status == :active
+
+      for address <- had do
+        conn =
+          Plug.Test.conn(:get, "/overlay/self/config", "{}")
+          |> put_req_header("content-type", "application/json")
+          |> put_req_header("x-overlay-peer", address)
+          |> put_req_header("x-node-capver", "2")
+          |> put_req_header("authorization", "Bearer " <> laptop.credential)
+          |> OverlayRouter.call(OverlayRouter.init([]))
+
+        assert {conn.status, Jason.decode!(conn.resp_body)} ==
+                 {403, %{"error" => "unknown_peer"}}
+      end
+    end
+  end
 end
