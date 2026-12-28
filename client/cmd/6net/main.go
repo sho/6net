@@ -220,8 +220,13 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	// say-so. Decided before anything below claims the machine's interface or
 	// refuses an installed service, because neither is what is being asked for.
 	if cmd == "join" && !stage {
-		if node, err := (&state.Store{Dir: p.StateDir}).LoadNode(); err == nil {
+		switch node, err := (&state.Store{Dir: p.StateDir}).LoadNode(); {
+		case err == nil:
 			return joinAttach(ctx, p, node, path, origin, yes, in, out, stderr, deps)
+		case !state.IsNotEnrolled(err):
+			// Not "no device here": a device this command could not read,
+			// which is not one to join over.
+			return unreadIdentity(p.StateDir, err)
 		}
 	}
 	// A userspace session does not claim host routes or DNS.

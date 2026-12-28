@@ -277,7 +277,7 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 	case err == nil:
 		existingNodeID = node.NodeID
 	case !state.IsNotEnrolled(err):
-		return err
+		return unreadIdentity(p.StateDir, err)
 	}
 
 	// On a fresh login, refuse leftover tailscale/ or staged enrollment state
