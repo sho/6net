@@ -451,10 +451,11 @@ defmodule Sixnet.Overlay.OrgLinks do
       own; at most `:owners` people a pass (#{@owner_batch} unless told
       otherwise), taken in turn as the links are (below);
     * for every active link between two open organizations, the guests the
-      provider's exports call for and that are missing are made, and the
-      guests no longer exported are ended. A person's device whose owner is a
-      live member of the consumer is asked for no guest, and one whose own
-      place there has ended while its owner is not is.
+      provider's exports call for and that are missing are made, the guests
+      under the link that are not named for its provider are given their name,
+      and the guests no longer exported are ended. A person's device whose
+      owner is a live member of the consumer is asked for no guest, and one
+      whose own place there has ended while its owner is not is.
 
   Each guest made or ended is its own transaction and queues its renders in
   it. A pass that finds nothing to repair writes nothing: no event, no
@@ -500,9 +501,11 @@ defmodule Sixnet.Overlay.OrgLinks do
   ## A guest held under another link
 
   A node two providers export to one consumer has one grant there, and so one
-  guest. Where it is active under another link that is itself active it is
-  left to that link. A pass that took it would be undone by the next, once a
-  minute for ever.
+  guest: the first link's to bring it there. Where it is active under a link
+  that is itself active it is left to that link, by a sync as by the sweep, and
+  whether or not that link's provider is closed. Once that link is revoked, or
+  no longer exports the node, the guest is the other's by the next pass, at the
+  same address and under that provider's name.
 
   ## A pass is bounded
 
@@ -1008,8 +1011,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   rescue
     raised ->
       Logger.error(
-        "link sweep: link=#{link.id} could not be reconciled: " <>
-          Exception.format(:error, raised, __STACKTRACE__)
+        "link sweep: link=#{link.id} could not be reconciled: " <> Grants.refusal_kind(raised)
       )
 
       %{@nothing | links: 1, failed: 1}
@@ -1091,7 +1093,8 @@ defmodule Sixnet.Overlay.OrgLinks do
 
       %{
         links: 1,
-        # A sync asks for guests that are already there; only a repair's are new.
+        # A sync asks for guests that are already there; only a repair's are new,
+        # or newly named.
         made: if(mode == :repair, do: count_ok(made), else: 0),
         ended: count_ok(ended),
         refused: length(refusals),
@@ -1120,12 +1123,13 @@ defmodule Sixnet.Overlay.OrgLinks do
   # The exported nodes that need nothing made in the consumer: one with an
   # active place of its own there, which a guest never replaces; one whose own
   # there has ended, where it is a machine's or an administrator ended it; one
-  # whose guest is active under this link; and one whose guest is active under
-  # another link that is itself active, which is left to that link.
+  # whose guest is active under this link and named for its provider; and one
+  # whose guest is active under another link that is itself active, which is
+  # left to that link.
   #
-  # The writer refuses the first two again under its locks. They are left out
-  # here so that the sweep does not ask it for them each minute.
-  defp placed(%OrgLink{id: link_id, consumer_org_id: consumer_id}, node_ids) do
+  # The writer answers each of them the same way again under its locks. They are
+  # left out here so that the sweep does not ask it for them each minute.
+  defp placed(%OrgLink{id: link_id, consumer_org_id: consumer_id} = link, node_ids) do
     from(g in NodeGrant,
       left_join: l in OrgLink,
       on: l.id == g.link_id,
@@ -1142,6 +1146,9 @@ defmodule Sixnet.Overlay.OrgLinks do
       {%NodeGrant{link_id: nil, status: :inactive} = own, owner_id} ->
         is_nil(owner_id) or UserGrants.ended_by_an_administrator?(own)
 
+      {%NodeGrant{link_id: ^link_id} = guest, _owner_id} ->
+        Grants.named_for?(guest, link.provider_org.slug)
+
       _active ->
         true
     end)
@@ -1151,7 +1158,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   defp refused(source, link_id, node_id, reason) do
     Logger.error(
       "a link guest's write was refused (#{source}): link=#{link_id} node=#{node_id} " <>
-        "reason=#{inspect(reason)}"
+        "reason=#{Grants.refusal_kind(reason)}"
     )
 
     :telemetry.execute(@refused, %{count: 1}, %{

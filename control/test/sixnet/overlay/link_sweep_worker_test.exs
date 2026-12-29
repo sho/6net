@@ -286,9 +286,10 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
 
       call!(ctx.cred, :post, "/networks/#{ctx.acme}/links/accept", 200, %{token: token})
 
-      # The accept's own sync took the guest for the second link.
+      # The accept's own sync left the guest to the first link.
       holder = Repo.get!(NodeGrant, guest.id).link_id
-      assert holder == second_link
+      assert holder == ctx.link_id
+      refute holder == second_link
 
       events = grant_events()
 

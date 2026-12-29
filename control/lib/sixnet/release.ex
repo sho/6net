@@ -1259,6 +1259,76 @@ defmodule Sixnet.Release do
           do: line
   end
 
+  @doc """
+  Lists the places whose name is not the one their events give them, and with
+  `rewrite: true` writes each again from its events:
+
+      bin/sixnet eval 'Sixnet.Release.misnamed_places()'
+      bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
+
+  Run it once only this release runs. An instance of the release before the
+  rule that a place's name says whose it is
+  (`Sixnet.Overlay.Grants`, "The label is minted once") writes a place it
+  touches without reading the name in its later events.
+
+  Without `rewrite: true` it writes nothing. It starts no listener, so it is
+  safe beside the release that is serving, which does the renders. It prints,
+  for each network:
+
+      network <id> (<slug>), tenant <id>
+        phone.partner (node <id>): phone by its events
+      1 places have another name than their events give them, in 1 networks
+
+  and with `rewrite: true` a last line that says how many it rewrote and how
+  many were refused, with a `REFUSED` line for each of those: its node, its
+  network and the kind of error. A place is refused where another still has its
+  name, so run it again. Rewriting appends no event, and queues a render of each
+  node whose documents have the name.
+  """
+  def misnamed_places(opts \\ []) do
+    {places, rewritten} =
+      with_services(fn ->
+        places = Grants.misnamed()
+        rewrite? = Keyword.get(opts, :rewrite, false)
+        {places, if(rewrite?, do: Enum.map(places, &{&1, Grants.rewrite_from_events(&1)}))}
+      end)
+
+    IO.puts(Enum.join(misnamed_lines(places) ++ rewritten_lines(rewritten), "\n"))
+  end
+
+  defp misnamed_lines(places) do
+    networks = chunk_by(places, & &1.network)
+
+    lines =
+      for {network, in_network} <- networks,
+          line <- [
+            network_line(network)
+            | Enum.map(
+                in_network,
+                &"  #{&1.label} (node #{&1.node_id}): #{&1.named} by its events"
+              )
+          ],
+          do: line
+
+    lines ++
+      [
+        "#{length(places)} places have another name than their events give them, " <>
+          "in #{length(networks)} networks"
+      ]
+  end
+
+  defp rewritten_lines(nil), do: []
+
+  defp rewritten_lines(rewritten) do
+    refused =
+      for {place, {:error, reason}} <- rewritten do
+        "REFUSED: node #{place.node_id} in network #{place.network.id}: " <>
+          Grants.refusal_kind(reason)
+      end
+
+    refused ++ ["rewrote #{length(rewritten) - length(refused)}, refused #{length(refused)}"]
+  end
+
   defp to_owner_lines(%{edges: :unread} = place) do
     [
       "  #{place.label} (node #{place.node_id}), by a link from #{place.from}: " <>

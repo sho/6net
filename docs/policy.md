@@ -305,6 +305,14 @@ export names it. The provider ends it too: the device goes from the consumer
 when its place in the provider ends, as it does when its owner leaves the
 provider.
 
+Two providers may export one device to the same consumer. It is there by the
+first link that brought it, under that provider's name, for as long as that
+link stands and its export names the device. A provider that is closed for a
+time keeps it. When the first link ends or no longer exports it, it is there by
+the other within a minute or two: at the same address, as
+`<name>.<other-provider-slug>`, and the `link:` rules that name the other
+provider match it.
+
 A device has one place in an organisation. A person's device is in the
 consumer in its own right for as long as the person is a member there. While
 they are not, it is there by a link that exports it, if there is one. So when

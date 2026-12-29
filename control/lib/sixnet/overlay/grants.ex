@@ -53,6 +53,9 @@ defmodule Sixnet.Overlay.Grants do
 
   A place that changes hands is the one exception, because its name says whose
   it is: a link's is `<name>.<provider-slug>`, and the device's own `<name>`.
+  One that passes to a link of another provider's has that provider's slug in
+  its name, from the same event. One that passes to another link of the same
+  provider's keeps its name.
   A name a device has had as its own in an organization is not given to another
   device there, and the device has it again when its place is its own again. The
   place's events are what say it had it.
@@ -1300,9 +1303,16 @@ defmodule Sixnet.Overlay.Grants do
   (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`), and is
   `{:ok, :already_member}` as well.
 
+  A place that is active under another link stays that link's for as long as the
+  link is active, whether or not that link's provider is closed: `{:ok, :left}`,
+  and nothing is written. Any other place of a link's is this link's to take, by
+  one event that carries the link and, where the place is not named for this
+  link's provider, its name (`named_for?/2`). That event is written for a place
+  that is this link's already and has another provider's name, too.
+
   The membership is read under the person's lock, which this takes before the
-  consumer's. A device that has another owner by then is `{:ok, :left}`, for
-  the next pass to decide.
+  consumer's. A device that has another owner by then is `{:ok, :left}` as well,
+  for the next pass to decide.
 
   The link is read again under the consumer's grant lock, and a link that is
   not active there, or is not into this organization, is
@@ -1407,13 +1417,20 @@ defmodule Sixnet.Overlay.Grants do
       %NodeGrant{link_id: nil} ->
         {:ok, :already_member}
 
-      %NodeGrant{link_id: ^link_id, status: :active} = grant ->
-        {:ok, grant}
+      %NodeGrant{} = place ->
+        named? = named_for?(place, desired_label |> String.split(".") |> List.last())
 
-      %NodeGrant{id: grant_id} ->
-        append(actor, grant_id, org_id, [
-          %{kind: "reactivated", payload: %{"link_id" => link_id}}
-        ])
+        cond do
+          place.status == :active and place.link_id == link_id and named? ->
+            {:ok, place}
+
+          place.status == :active and place.link_id != link_id and
+              link_active(place.link_id, org_id) == :ok ->
+            {:ok, :left}
+
+          true ->
+            take_for_link(actor, place, {link_id, desired_label}, named?)
+        end
 
       nil ->
         with {:ok, host_index} <- spend_slot(org_id, node_id) do
@@ -1429,6 +1446,118 @@ defmodule Sixnet.Overlay.Grants do
         end
     end
   end
+
+  # A link's place, active or ended, as this link's from here on.
+  defp take_for_link(actor, place, {link_id, desired_label}, named?) do
+    %NodeGrant{id: grant_id, organization_id: org_id} = place
+
+    name =
+      if named?,
+        do: %{},
+        else: %{"dns_label" => mint_dns_label(%Node{name: desired_label}, org_id, grant_id)}
+
+    append(actor, grant_id, org_id, [
+      %{kind: "reactivated", payload: Map.put(name, "link_id", link_id)}
+    ])
+  end
+
+  @doc """
+  Whether a link's place has the name of one from this provider,
+  `<name>.<provider-slug>`. The slug is compared as a label has it, which is
+  as `Sixnet.Slug.slugify/1` writes it.
+  """
+  @spec named_for?(NodeGrant.t(), String.t()) :: boolean()
+  def named_for?(%NodeGrant{dns_label: label}, provider_slug),
+    do: String.ends_with?(label, "." <> Slug.slugify(provider_slug))
+
+  @typedoc "A place whose row has another name (`label`) than its events give it (`named`)."
+  @type misnamed :: %{
+          id: Ecto.UUID.t(),
+          network: Network.t(),
+          node_id: Ecto.UUID.t(),
+          label: String.t(),
+          named: String.t()
+        }
+
+  @doc """
+  The places, active and ended, whose row has another name than their events
+  give them: the one the last event that carries a name has
+  (`Sixnet.Overlay.NodeGrantReducer`). For `Sixnet.Release.misnamed_places/1`.
+  Reads only, in one statement. In the order of the network's slug, then the
+  name in the row.
+  """
+  @spec misnamed() :: [misnamed()]
+  def misnamed do
+    names =
+      from(event in NodeGrantEvent,
+        where: event.kind in ["granted", "reactivated"],
+        where: fragment("?->>'dns_label' IS NOT NULL", event.payload),
+        distinct: event.node_grant_id,
+        order_by: [desc: event.seq],
+        select: %{
+          node_grant_id: event.node_grant_id,
+          organization_id: event.organization_id,
+          label: fragment("?->>'dns_label'", event.payload)
+        }
+      )
+
+    from(place in NodeGrant,
+      join: name in subquery(names),
+      on: name.node_grant_id == place.id and name.organization_id == place.organization_id,
+      join: network in assoc(place, :organization),
+      where: place.dns_label != name.label,
+      select: %{
+        id: place.id,
+        network: network,
+        node_id: place.node_id,
+        label: place.dns_label,
+        named: name.label
+      }
+    )
+    |> Repo.all()
+    # Sorted here and not by the database, whose collation is not this order.
+    |> Enum.sort_by(&{&1.network.slug, &1.label, &1.node_id})
+  end
+
+  @doc """
+  Writes a place's row again from its events, and queues the renders a change of
+  its name owes, in one transaction. It appends no event.
+
+  It waits for the organization's grant lock, which every writer of the place
+  takes first, so `Sixnet.Ledger.rebuild/3` finds nobody at work under it.
+  """
+  @spec rewrite_from_events(misnamed()) :: {:ok, NodeGrant.t()} | {:error, term()}
+  def rewrite_from_events(%{id: grant_id, network: %Network{id: org_id}}) do
+    AfterCommit.transact(fn ->
+      with :ok <- lock_org(NodeGrantEvent, org_id),
+           {:ok, %NodeGrant{} = grant} <-
+             Ledger.rebuild(NodeGrantEvent.ledger_spec(), grant_id, organization_id: org_id),
+           {:ok, _renders} <- enqueue_after_grant_change(grant) do
+        ResourceChanges.announce(org_id, "node_grants", grant.node_id)
+        ResourceChanges.refusals_changed(org_id)
+        {:ok, grant}
+      end
+    end)
+  end
+
+  @doc """
+  What kind of refusal this is, for a line in the log or a report: the error's
+  name, with the database's code or the fields a changeset refused. None of the
+  values it was refused for.
+  """
+  @spec refusal_kind(term()) :: String.t()
+  def refusal_kind(%Postgrex.Error{postgres: %{code: code}}), do: "Postgrex.Error #{code}"
+
+  def refusal_kind(%Ecto.Changeset{errors: errors}),
+    do: Enum.join(["Ecto.Changeset" | errors |> Keyword.keys() |> Enum.uniq()], " ")
+
+  def refusal_kind(%module{}), do: inspect(module)
+  def refusal_kind(kind) when is_atom(kind), do: inspect(kind)
+
+  def refusal_kind(other) when is_tuple(other) and is_atom(elem(other, 0)),
+    do: inspect(elem(other, 0))
+
+  def refusal_kind(_other), do: "an error of no kind"
 
   # The person the organization's tenant has a device for, or nil.
   defp person_of(node_id, org_id) do
@@ -1466,10 +1595,11 @@ defmodule Sixnet.Overlay.Grants do
   ## `:only`, for a caller that read the guest before this takes the lock
 
   The guest is one row for a node in the consumer, whichever link holds it. A
-  new link's sync takes over a guest an older link left (`reactivated`, under
-  the consumer's grant lock), and after that the row is the new link's; and it
-  is the device's own once its owner is a member. A caller that read the guest
-  earlier and ends it by its id would end a place that is no longer the link's.
+  new link's sync takes over a guest left by a link that is no longer active
+  (`reactivated`, under the consumer's grant lock), and after that the row is
+  the new link's; and it is the device's own once its owner is a member. A
+  caller that read the guest earlier and ends it by its id would end a place
+  that is no longer the link's.
   So the guest is read again under the lock, and left alone as `{:ok, :left}`,
   with nothing written and nothing queued, unless it is still:
 
