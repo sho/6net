@@ -44,6 +44,7 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
 
   @step {__MODULE__, :step}
   @port 7_000
+  @render_lock "hashtextextended('overlay:render', 0)"
 
   # The installation's gateway is `new`. Two networks, of two tenants, have
   # `old` for theirs, and a service each.
@@ -247,6 +248,53 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
       assert %{world: %{}} = render!(old)
     end
 
+    # The holder lets go and cancels the wait in one statement, so the lock is
+    # the render's before the cancel arrives. A cancel that arrives once the
+    # wait is over cancels nothing, and it is done again.
+    test "is given back by a render whose wait for it is cancelled as it is had", %{old: old} do
+      cancelled =
+        Enum.find(1..50, fn _ ->
+          holder = lock_session()
+          asked = in_session(holder, "SELECT pg_advisory_lock(#{@render_lock})")
+          assert [[_void]] = asked
+
+          waiter = rendering_session(old)
+          assert eventually(fn -> waits?(waiter.session) end)
+
+          in_session(
+            holder,
+            "SELECT pg_advisory_unlock(#{@render_lock}), pg_cancel_backend(#{waiter.session})"
+          )
+
+          outcome = Task.await(waiter.task, 20_000)
+          assert eventually(fn -> render_lock_holders() == [] end)
+          end_session(holder)
+          match?(%Postgrex.Error{postgres: %{code: :query_canceled}}, outcome)
+        end)
+
+      assert cancelled
+      assert %{world: %{}} = render!(old)
+    end
+
+    test "is let go with its session where the unlock is not answered as one", %{old: old} do
+      test = self()
+
+      # The body gives the lock back itself, so the unlock after it finds none.
+      unboxed(fn ->
+        Store.locked_snapshot(fn _at ->
+          %{rows: [[session, true]]} =
+            Repo.query!("SELECT pg_backend_pid(), pg_advisory_unlock(#{@render_lock})")
+
+          send(test, {:session, session})
+          {:ok, nil}
+        end)
+      end)
+
+      assert_receive {:session, session}
+      assert eventually(fn -> not session?(session) end)
+      assert %{world: %{}} = render!(old)
+    end
+
     test "is not taken inside a transaction, whose moment may be before it" do
       unboxed(fn ->
         Repo.transaction(fn ->
@@ -420,6 +468,79 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
 
     if outcome == :ok, do: {:ok, Process.get(:tries)}, else: {outcome, Process.get(:tries)}
   end
+
+  # ── The render lock's sessions ────────────────────────────────────────────
+
+  # A session of its own, which runs what it is sent.
+  defp lock_session do
+    Task.async(fn ->
+      unboxed(fn ->
+        Stream.repeatedly(fn ->
+          receive do
+            {:run, from, sql} -> send(from, {:ran, Repo.query!(sql).rows})
+            :done -> :done
+          end
+        end)
+        |> Enum.find(&(&1 == :done))
+      end)
+    end)
+  end
+
+  defp in_session(session, sql) do
+    send(session.pid, {:run, self(), sql})
+    assert_receive {:ran, rows}, 10_000
+    rows
+  end
+
+  defp end_session(session) do
+    send(session.pid, :done)
+    Task.await(session)
+  end
+
+  # A render, the database's id of the session it runs in, and what it came to.
+  defp rendering_session(node) do
+    test = self()
+
+    task =
+      Task.async(fn ->
+        unboxed(fn ->
+          %{rows: [[session]]} = Repo.query!("SELECT pg_backend_pid()")
+          send(test, {:renders_in, session})
+
+          try do
+            RenderWorker.perform(%Oban.Job{id: 0, args: %{"node_id" => node.id}})
+          rescue
+            error in Postgrex.Error -> error
+          end
+        end)
+      end)
+
+    assert_receive {:renders_in, session}, 10_000
+    %{task: task, session: session}
+  end
+
+  defp waits?(session), do: [session] in advisory_locks("NOT granted")
+
+  # Nothing else holds an advisory lock while an unboxed test runs.
+  defp render_lock_holders, do: advisory_locks("granted")
+
+  defp advisory_locks(which) do
+    unboxed(fn ->
+      Repo.query!("""
+      SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND #{which}
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      """).rows
+    end)
+  end
+
+  defp session?(session) do
+    unboxed(fn ->
+      Repo.query!("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [session]).rows != []
+    end)
+  end
+
+  defp eventually(check),
+    do: Enum.any?(1..400, fn _ -> check.() or Process.sleep(10) != :ok end)
 
   # ── What the tests do and read ────────────────────────────────────────────
 

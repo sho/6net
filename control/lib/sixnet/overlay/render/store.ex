@@ -55,12 +55,12 @@ defmodule Sixnet.Overlay.Render.Store do
 
   ## And what a render write is, whether or not it wrote anything
 
-  `mark_rendered/4` stamps `overlay_render_marks` with the instant `clock/1`
-  read and the outcome the render came to. It is the one write that happens on
-  EVERY outcome, including the four that write no document at all, and it is
-  what `Sixnet.Overlay.Renders.stale_node_ids/1` measures a node's events
-  against. See `Sixnet.Overlay.RenderMark` for why the revisions could not
-  answer that question themselves.
+  `mark_rendered/4` stamps `overlay_render_marks` with the instant the render
+  was given (`locked_snapshot/1`) and the outcome it came to. It is the one
+  write that happens on EVERY outcome, including the four that write no
+  document at all, and it is what `Sixnet.Overlay.Renders.stale_node_ids/1`
+  measures a node's events against. See `Sixnet.Overlay.RenderMark` for why
+  the revisions could not answer that question themselves.
 
   ## Waking the head
 
@@ -249,9 +249,10 @@ defmodule Sixnet.Overlay.Render.Store do
     * **The lock is given back after the commit**, so the next to hold it sees
       all of this.
 
-  A session's lock outlives a transaction. It is given back whatever `fun`
-  does. Where the database does not answer that it was, the session is ended,
-  which releases it, as the pool ends the session of a process that dies here.
+  A session's lock outlives a transaction. It is given back whatever ends
+  `fun` or the wait for the lock. Where the database does not answer that it
+  was, the session is ended, which releases it, as the pool ends the session
+  of a process that dies here.
 
   The wait, `fun` and the commit have one checkout's time, the fifteen seconds
   that a transaction which waits for the lock itself has.
@@ -270,12 +271,23 @@ defmodule Sixnet.Overlay.Render.Store do
     end
 
     Repo.checkout(fn ->
-      Repo.query!("SELECT pg_advisory_lock(hashtextextended($1::text, 0))", [@lock_key])
-
+      # The wait is inside the `try` too: one that is cancelled as the lock is
+      # granted raises, and the session has the lock.
       try do
+        Repo.query!("SELECT pg_advisory_lock(hashtextextended($1::text, 0))", [@lock_key])
+
+        # A render that is made again keeps this reading, so its mark claims no
+        # more than it read. Nor does it draw what has run out since and cancel
+        # the job that says so: a lapse is queued with a row that records it,
+        # and a render that sees the job sees the row.
         at = wall_clock(Repo)
         Snapshot.transact(fn -> fun.(at) end)
       after
+        # After the commit, for the mark's sake. A document is written under
+        # the lock taken again in the transaction (`put_world/4`,
+        # `put_config/4`), which holds it to the commit wherever this is. The
+        # mark is not: with the lock given back sooner, the node's next render
+        # could meet a mark it does not see, and have to start over.
         give_back()
       end
     end)
@@ -287,7 +299,7 @@ defmodule Sixnet.Overlay.Render.Store do
         :ok
 
       _held_or_unknown ->
-        Logger.error("The render lock was not given back; ending the session that holds it")
+        Logger.error("The render lock was not said to be given back; ending the session")
 
         # The answer is the connection closing under the question.
         _closed = Repo.query("SELECT pg_terminate_backend(pg_backend_pid())")
@@ -321,9 +333,9 @@ defmodule Sixnet.Overlay.Render.Store do
   The database's wall clock, right now, inside the caller's transaction.
 
   `clock_timestamp()` and deliberately not `now()`: inside a transaction
-  `now()` is the instant the transaction STARTED, which for a render is before
-  it queued behind the `overlay:render` lock. A watermark dated from before the
-  wait would claim a render had seen events it could not have.
+  `now()` is the instant the transaction STARTED, which for one that has
+  waited for a lock is before the wait. A render has its instant from
+  `locked_snapshot/1`, read before its transaction starts.
 
   It is the database's clock rather than the caller's because everything that
   is compared against it — the ledgers' `inserted_at`, the mark's

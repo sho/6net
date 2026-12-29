@@ -697,9 +697,11 @@ defmodule Sixnet.Overlay.CA do
       :ok = lock()
 
       # Read again, under the lock. The read in `ensure_root/0` raced every
-      # other caller by design; the loser of that race has to find the winner's
-      # row here rather than write a second one, and the partial unique index
-      # on `label` is what catches a writer that took no lock at all.
+      # other caller by design, and the loser of that race finds the winner's
+      # row here. Two callers do not find it, and the partial unique index on
+      # `label` refuses their second root: a writer that took no lock, and a
+      # render, whose reads are all of a moment from before this lock
+      # (`Sixnet.Snapshot`). That render fails and its queue runs it again.
       case issuing_root() do
         %CAKey{} = root ->
           {:ok, root}
