@@ -301,7 +301,10 @@ func TestAnInstallIsRefusedAStateDirectoryByALinkInProc(t *testing.T) {
 				if stage {
 					opts.LookupEnv = environment(minted(t))
 				}
-				before := everything(t, opts.Root)
+				// What the machine's directories are under. None of them is
+				// there yet, and none is after.
+				machine := filepath.Dir(opts.Root)
+				before := everything(t, machine)
 				err := Install(t.Context(), opts, runner)
 				says(t, err, "refusing "+dir, "goes through a link in /proc", "Name the directory by a path that is the same for every process", "Nothing was written, and nothing was stopped")
 				if len(runner.calls) != 0 {
@@ -310,7 +313,7 @@ func TestAnInstallIsRefusedAStateDirectoryByALinkInProc(t *testing.T) {
 				if entries, err := os.ReadDir(top); err != nil || len(entries) != 0 {
 					t.Errorf("this process's working directory holds %v, %v", entries, err)
 				}
-				if got := everything(t, opts.Root); got != before {
+				if got := everything(t, machine); got != before {
 					t.Errorf("the machine changed:\n%s\nwas:\n%s", got, before)
 				}
 			})
