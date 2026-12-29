@@ -38,6 +38,8 @@ func TestParseTakesAKindAndAnAbsoluteSocket(t *testing.T) {
 	}
 }
 
+// There is no list of kinds: a word the server never marks is taken, and its
+// forward binds nothing (TestAForwardIsForItsOwnKindWhateverTheWord).
 func TestParseRefusesWhatItCannotCarry(t *testing.T) {
 	for value, says := range map[string]string{
 		"vmrunner":                   "wants <kind>=<socket>",
@@ -45,8 +47,6 @@ func TestParseRefusesWhatItCannotCarry(t *testing.T) {
 		"vmrunner=run/door.sock":     "wants <kind>=<socket>",
 		"vmrunner=/run/../door.sock": "wants <kind>=<socket>",
 		"vmrunner=":                  "wants <kind>=<socket>",
-		"egress=/run/door.sock":      "forwards only vmrunner",
-		"ssh=/run/door.sock":         "forwards only vmrunner",
 	} {
 		_, err := Parse(value)
 		if err == nil || !strings.Contains(err.Error(), says) {
