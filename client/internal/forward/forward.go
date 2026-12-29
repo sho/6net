@@ -2,14 +2,32 @@
 // overlay address to a Unix socket. Only the gateway may connect. The bytes
 // pass through untouched.
 //
-// A runner host uses `serve --forward`, limited to Kinds. A Sites guest uses
+// `serve --forward` names the kind, which is any word the server takes for a
+// kind of service: there is no list here. A Sites guest uses
 // `proxy --site-runtime`, with a fixed port and socket. Neither chooses what
 // the server marks forwardable. A runner host says in its heartbeat that it
 // has a runner (RunnerPort), which declares the service and no more: a person
-// approves it before the server marks it. A Sites guest declares nothing.
+// approves it before the server marks it. A Sites guest declares nothing, and
+// neither does a forward of any other kind: its service is put through the
+// server's API.
 //
-// The rule: the forward is bound only while the current document carries
-// exactly one approved, marked entry of the kind; otherwise nothing is bound,
+// A forward is one organization's door. A node may have a place in several
+// organizations, each with a gateway of its own, and whoever starts the
+// program decides who may reach its socket:
+//
+//   - A forward that names no organization is the home organization's, the
+//     one whose gateway the document names under `gateway`.
+//   - A forward that names one (`<kind>@<org>=<socket>`, by the
+//     organization's id or its slug) is that organization's. The name is
+//     read as an id or as a slug by its form, never as both (idWord).
+//
+// Nothing that stands in another organization is read: not its entries, not
+// its gateway. Only the door's own organization's gateway is let in.
+//
+// The rule: the forward is bound only while the current document carries, in
+// the door's organization, exactly one approved, marked entry of the kind
+// that names this node's address there, and names that organization's
+// gateway inside its prefix; otherwise nothing is bound,
 // the node beats offering nothing, and it waits. No document ends the process:
 // a start is not special. A node may start, or restart, while the entry is
 // absent, whatever makes the server declare it, and a supervisor does not
@@ -27,10 +45,8 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
@@ -40,8 +56,9 @@ import (
 	"github.com/sho/6net/client/internal/version"
 )
 
-// Kinds is every service kind accepted by `serve --forward`. It is a positive
-// list: a kind the server marks but that is not here is still refused.
+// Kinds is what ForwardKinds answered when `serve --forward` took one kind
+// and no other, kept for a program that reads it. Nothing here asks it: a
+// forward's kind is any word of the form the server takes (Parse).
 var Kinds = []string{KindRunner}
 
 const (
@@ -89,45 +106,127 @@ func SiteRuntimeFor(socket string) (Spec, error) {
 
 // CheckAllowed verifies that spec is well-formed and permitted by this binary's
 // build profile. A zero Spec is always allowed. KindSiteRuntime requires a
-// connector compiled with ts_omit_peerapiserver.
+// connector compiled with ts_omit_peerapiserver, and names no organization:
+// a Sites guest has one.
 func CheckAllowed(spec Spec) error {
 	if spec == (Spec{}) {
 		return nil
 	}
-	if spec.Kind == "" || !filepath.IsAbs(spec.Socket) || filepath.Clean(spec.Socket) != spec.Socket || strings.ContainsAny(spec.Socket, "\x00\r\n") {
-		return usage("--forward wants <kind>=<socket>, with an absolute socket path, not %q", spec.String())
+	if !kindWord(spec.Kind) || (spec.Org != "" && !orgWord(spec.Org)) || !socketPath(spec.Socket) {
+		return usage("%s, not %q", wants, spec.String())
 	}
 	if spec.Kind == KindSiteRuntime {
+		if spec.Org != "" {
+			return usage("site_runtime names no organization")
+		}
 		if tsnode.HasPeerAPIServer {
 			return usage("site_runtime requires a connector built with ts_omit_peerapiserver")
 		}
-		return nil
-	}
-	if !slices.Contains(Kinds, spec.Kind) {
-		return usage("--forward forwards only %s, not %q", strings.Join(Kinds, ", "), spec.Kind)
 	}
 	return nil
 }
 
-// Spec is the kind to forward and the socket to carry it to.
+// Spec is the kind to forward, the socket to carry it to and, where it names
+// one, the organization whose door it is.
 type Spec struct {
 	Kind   string
 	Socket string
+	// Org is the one organization this forward is for: its id, or its slug.
+	// Empty is the home organization, whichever that is in each document.
+	Org string
 }
 
-func (s Spec) String() string { return s.Kind + "=" + s.Socket }
+func (s Spec) String() string {
+	if s.Org != "" {
+		return s.Kind + "@" + s.Org + "=" + s.Socket
+	}
+	return s.Kind + "=" + s.Socket
+}
 
-// Parse reads `<kind>=<absolute unix socket path>`. Every refusal is a usage
-// error, made before the node joins anything.
+const wants = "--forward wants <kind>=<socket> or <kind>@<organization>=<socket>, with a kind as the server spells one, " +
+	"an organization's id or slug, and an absolute socket path"
+
+// Parse reads `<kind>=<absolute unix socket path>`, or
+// `<kind>@<organization>=<absolute unix socket path>`. The kind is any word
+// of the form the server takes for one. Every refusal is a usage error, made
+// before the node joins anything.
+//
+// site_runtime is not read here: a Sites guest's forward has a constructor
+// of its own (SiteRuntimeFor), which pins its socket.
 func Parse(value string) (Spec, error) {
-	kind, socket, ok := strings.Cut(value, "=")
-	if !ok || kind == "" || !filepath.IsAbs(socket) || filepath.Clean(socket) != socket {
-		return Spec{}, usage("--forward wants <kind>=<socket>, with an absolute socket path, not %q", value)
+	name, socket, ok := strings.Cut(value, "=")
+	kind, org, named := strings.Cut(name, "@")
+	if !ok || !kindWord(kind) || (named && !orgWord(org)) || !socketPath(socket) {
+		return Spec{}, usage("%s, not %q", wants, value)
 	}
-	if !slices.Contains(Kinds, kind) {
-		return Spec{}, usage("--forward forwards only %s, not %q", strings.Join(Kinds, ", "), kind)
+	if kind == KindSiteRuntime {
+		return Spec{}, usage("--forward does not forward %s: a Sites guest's forward is not started with it", kind)
 	}
-	return Spec{Kind: kind, Socket: socket}, nil
+	return Spec{Kind: kind, Socket: socket, Org: org}, nil
+}
+
+// kindWord is the form of a kind's name, as the server holds it: a lower-case
+// letter, then at most 31 lower-case letters, digits and underscores.
+func kindWord(word string) bool {
+	if len(word) < 1 || len(word) > 32 || word[0] < 'a' || word[0] > 'z' {
+		return false
+	}
+	for _, c := range []byte(word) {
+		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// orgWord is the form of an organization's slug, which an organization's id
+// has too: lower-case letters, digits and hyphens, at most 63, with a letter
+// or a digit at each end.
+func orgWord(word string) bool {
+	if len(word) < 1 || len(word) > 63 || word[0] == '-' || word[len(word)-1] == '-' {
+		return false
+	}
+	for _, c := range []byte(word) {
+		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// idWord is whether a name has the form of an organization's id: thirty-two
+// lower-case hexadecimal digits in groups of eight, four, four, four and
+// twelve, with a hyphen between.
+//
+// A forward's name is read one way and never both. A name of this form is an
+// id, and is looked for among the ids of the organizations the node has a
+// place in and nowhere else; any other name is a slug, and is looked for among
+// their slugs and nowhere else. An organization chooses its slug, and a slug
+// may have this form, so a name read both ways could be answered by an
+// organization that chose another's id as its slug. Such an organization is
+// named by its own id and no other way.
+func idWord(word string) bool {
+	if len(word) != 36 {
+		return false
+	}
+	for i, c := range []byte(word) {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// socketPath is an absolute, clean path with nothing in it that ends a line.
+func socketPath(socket string) bool {
+	return filepath.IsAbs(socket) && filepath.Clean(socket) == socket && !strings.ContainsAny(socket, "\x00\r\n")
 }
 
 // Forwarder carries one Spec. Apply every config document to it, and the
@@ -159,22 +258,27 @@ type Forwarder struct {
 	// when zero.
 	linger time.Duration
 
-	// mu orders Apply and Stop. The gateway has its own atomic, because a
-	// connection reads it while Apply, holding mu, waits for connections.
+	// mu orders Apply and Stop.
 	mu      sync.Mutex
 	current *binding
 	// reason is why nothing is bound, as last logged. Empty while bound.
-	reason  string
-	gateway atomic.Pointer[netip.Addr]
+	reason string
 }
 
-// target is where the forward listens: this node's own address in the
-// service's organization, and the service's port. No other address: a node
-// with a place in a second organization holds an address there too, and the
-// door is not bound on it, whatever that organization's policy opens.
+// target is where the forward listens and who it lets in: this node's own
+// address in the door's organization, the service's port, and that
+// organization's gateway. No other address: a node with a place in a second
+// organization holds an address there too, and the door is not bound on it,
+// whatever that organization's policy opens. No other gateway: each
+// organization has its own, and another's is a stranger at this door.
+//
+// A binding has one target for as long as it stands. A document that names
+// another, in any part, ends the binding and what is open through it: a
+// connection let in as one gateway's is not kept once the gateway is another.
 type target struct {
 	address netip.Addr
 	port    uint16
+	gateway netip.Addr
 }
 
 // Apply takes one config document and leaves the forward bound where it says,
@@ -184,16 +288,11 @@ func (f *Forwarder) Apply(ctx context.Context, document *config.Document) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	gateway, _ := netip.ParseAddr(document.Gateway.Address)
-	want, reason := f.target(document, gateway)
-	// A Sites gateway change also withdraws its open connections. Never
-	// publish a new org's gateway to the old org's listener.
-	changedGateway := f.Spec.Kind == KindSiteRuntime && f.currentGateway() != gateway
-	if f.current != nil && (f.current.target != want || changedGateway) {
+	want, reason := f.target(document)
+	if f.current != nil && f.current.target != want {
 		f.current.stop()
 		f.current = nil
 	}
-	f.gateway.Store(&gateway)
 	if f.current != nil {
 		return
 	}
@@ -237,28 +336,147 @@ func (f *Forwarder) Stop() {
 	}
 }
 
-// marked is every entry of this node's own services that is of the kind and
-// marked forwardable. Leasable is never read: it is other nodes' services.
-func (f *Forwarder) marked(document *config.Document) []config.Service {
-	var marked []config.Service
+// marked is every entry of this node's own services that is of the kind, in
+// the organization, and marked forwardable. Leasable is never read: it is
+// other nodes' services. An entry in another organization is not counted,
+// whatever it says.
+//
+// An entry is the organization's by where it is and not by what it is called
+// alone: it bears the organization's label and names an address inside the
+// organization's prefix. The label is a word the server wrote beside the
+// entry; the address is what the organization's own policy governs. elsewhere
+// counts the entries that bear the label and name no address inside.
+func (f *Forwarder) marked(document *config.Document, grant tsnode.ConfigGrant, prefix netip.Prefix) (marked []config.Service, elsewhere int) {
 	for _, service := range document.Services {
-		if service.Kind == f.Spec.Kind && service.Forwardable {
-			marked = append(marked, service)
+		if service.Kind != f.Spec.Kind || !service.Forwardable || service.Org != grant.Org {
+			continue
 		}
+		if address, err := netip.ParseAddr(service.Address); err != nil || !prefix.Contains(address) {
+			elsewhere++
+			continue
+		}
+		marked = append(marked, service)
 	}
-	return marked
+	return marked, elsewhere
 }
 
-// target is where the document says to listen, or the zero target and why
-// nothing is to be bound.
-func (f *Forwarder) target(document *config.Document, gateway netip.Addr) (target, string) {
-	marked := f.marked(document)
+// place is this node's place in the organization whose door this is, with
+// the organization's prefix: the one the forward names, or the home
+// organization's. Without one it says why.
+//
+// The home organization is the one the document's gateway is in. That is
+// read off the addresses, so it is the same question of a document from any
+// control service: the gateway answers in each organization at an address
+// inside that organization's prefix, and `gateway` is the home's.
+func (f *Forwarder) place(document *config.Document) (tsnode.ConfigGrant, netip.Prefix, string) {
+	if f.Spec.Org != "" {
+		// One name, one reading, decided by its form before any document is
+		// looked at: see idWord.
+		named := func(grant tsnode.ConfigGrant) string { return grant.Org }
+		if idWord(f.Spec.Org) {
+			named = func(grant tsnode.ConfigGrant) string { return grant.OrgID }
+		}
+		var found []tsnode.ConfigGrant
+		for _, grant := range document.Grants {
+			if named(grant) == f.Spec.Org {
+				found = append(found, grant)
+			}
+		}
+		switch len(found) {
+		case 0:
+			return tsnode.ConfigGrant{}, netip.Prefix{}, "this node has no place in " + f.Spec.Org
+		case 1:
+			prefix, err := prefixOf(found[0].Address)
+			if err != nil {
+				return found[0], prefix, notOurs(found[0])
+			}
+			return found[0], prefix, ""
+		default:
+			// Which of them is meant cannot be told, and a door is bound
+			// for one organization.
+			return tsnode.ConfigGrant{}, netip.Prefix{}, fmt.Sprintf(
+				"this node has %d places that answer to %s, and none is picked: name the organization by its id",
+				len(found), f.Spec.Org)
+		}
+	}
+
+	gateway, err := netip.ParseAddr(document.Gateway.Address)
+	var unread *tsnode.ConfigGrant
+	for i, grant := range document.Grants {
+		prefix, bad := prefixOf(grant.Address)
+		if bad != nil {
+			if unread == nil {
+				unread = &document.Grants[i]
+			}
+			continue
+		}
+		if err == nil && prefix.Contains(gateway) {
+			return grant, prefix, ""
+		}
+	}
+	if unread != nil {
+		// Which organization is home cannot be told while a place's address
+		// cannot be read, and a door is bound on no address but one of 6net's.
+		return tsnode.ConfigGrant{}, netip.Prefix{}, notOurs(*unread)
+	}
+	return tsnode.ConfigGrant{}, netip.Prefix{}, fmt.Sprintf("the document's gateway, %q, is in none of the organizations this node has a place in",
+		document.Gateway.Address)
+}
+
+// prefixOf is the organization's prefix an address of 6net's lies in. One
+// address, and one of 6net's: the wildcard would answer at every address the
+// node holds, so in each organization it has a place in, and only the
+// service's own organization closes the port to its other devices.
+func prefixOf(address string) (netip.Prefix, error) {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return tsnode.OrgPrefix(parsed)
+}
+
+func notOurs(grant tsnode.ConfigGrant) string {
+	return fmt.Sprintf("the address this node is given in %s, %q, is not one of 6net's, and a door is bound on no other",
+		grant.Org, grant.Address)
+}
+
+// gatewayOf is where the organization's gateway answers in it: what the
+// node's place there says, or, in a document that does not say, the
+// document's one gateway where that is this organization's. Otherwise it is
+// not known, and a door whose gateway is not known is not bound: there would
+// be nobody it could let in, or nobody it could tell from a stranger.
+func gatewayOf(document *config.Document, grant tsnode.ConfigGrant, prefix netip.Prefix) (netip.Addr, string) {
+	named := grant.GatewayAddress
+	if named == "" {
+		named = document.Gateway.Address
+	}
+	gateway, err := netip.ParseAddr(named)
+	if err != nil || !prefix.Contains(gateway) {
+		if grant.GatewayAddress == "" {
+			return netip.Addr{}, "the server names no gateway for " + grant.Org
+		}
+		return netip.Addr{}, fmt.Sprintf("the gateway the server names for %s, %q, is not inside that organization", grant.Org, named)
+	}
+	return gateway, ""
+}
+
+// target is where the document says to listen and who to let in, or the zero
+// target and why nothing is to be bound.
+func (f *Forwarder) target(document *config.Document) (target, string) {
+	grant, prefix, reason := f.place(document)
+	if reason != "" {
+		return target{}, reason
+	}
+
+	marked, elsewhere := f.marked(document, grant, prefix)
 	switch {
+	case len(marked) == 0 && elsewhere > 0:
+		return target{}, fmt.Sprintf("the %s service does not name this node's address in %s", f.Spec.Kind, grant.Org)
 	case len(marked) == 0:
-		return target{}, "the server declares no forwardable " + f.Spec.Kind + " service on this node"
+		return target{}, fmt.Sprintf("the server declares no forwardable %s service on this node in %s", f.Spec.Kind, grant.Org)
 	case len(marked) > 1:
-		return target{}, fmt.Sprintf("the server marks %d forwardable %s services on this node, and none is picked",
-			len(marked), f.Spec.Kind)
+		return target{}, fmt.Sprintf("the server marks %d forwardable %s services on this node in %s, and none is picked",
+			len(marked), f.Spec.Kind, grant.Org)
 	}
 
 	service := marked[0]
@@ -269,57 +487,33 @@ func (f *Forwarder) target(document *config.Document, gateway netip.Addr) (targe
 		return target{}, fmt.Sprintf("the %s service's port %d is not a TCP port", f.Spec.Kind, service.Port)
 	}
 
-	for _, grant := range document.Grants {
-		if grant.Org != service.Org {
-			continue
-		}
-		address, err := netip.ParseAddr(grant.Address)
-		if err != nil {
-			continue
-		}
-		// One address, and one of 6net's. The wildcard would answer at every
-		// address the node holds, so in each organization it has a place in,
-		// and only the service's own organization closes the port to its
-		// other devices.
-		if _, err := tsnode.OrgPrefix(address); err != nil {
-			return target{}, fmt.Sprintf("the address this node is given in %s, %q, is not one of 6net's, and a door is bound on no other",
-				service.Org, grant.Address)
-		}
-		if service.Kind == KindSiteRuntime {
-			trustedSocket := f.SiteRuntimeSocket
-			if trustedSocket == "" {
-				trustedSocket = DefaultSiteRuntimeSocket
-			}
-			if !filepath.IsAbs(trustedSocket) || filepath.Clean(trustedSocket) != trustedSocket ||
-				strings.ContainsAny(trustedSocket, "\x00\r\n") ||
-				f.Spec != (Spec{Kind: KindSiteRuntime, Socket: trustedSocket}) || service.Port != SiteRuntimePort {
-				return target{}, "site_runtime requires the watchdog socket and port 7471"
-			}
-			own, err := netip.ParseAddr(service.Address)
-			if err != nil || own != address {
-				return target{}, "site_runtime does not name this node's address in its organization"
-			}
-			prefix, err := tsnode.OrgPrefix(address)
-			if err != nil || !prefix.Contains(gateway) {
-				return target{}, "site_runtime has no gateway in its organization"
-			}
-		}
-		return target{address: address, port: uint16(service.Port)}, ""
+	address := netip.MustParseAddr(grant.Address)
+	// marked took only an entry that names an address inside the organization.
+	if own, _ := netip.ParseAddr(service.Address); own != address {
+		return target{}, fmt.Sprintf("the %s service does not name this node's address in %s", f.Spec.Kind, grant.Org)
 	}
-	return target{}, "this node holds no address in the service's organization " + service.Org
+	gateway, reason := gatewayOf(document, grant, prefix)
+	if reason != "" {
+		return target{}, reason
+	}
+
+	if service.Kind == KindSiteRuntime {
+		trustedSocket := f.SiteRuntimeSocket
+		if trustedSocket == "" {
+			trustedSocket = DefaultSiteRuntimeSocket
+		}
+		if !socketPath(trustedSocket) ||
+			f.Spec != (Spec{Kind: KindSiteRuntime, Socket: trustedSocket}) || service.Port != SiteRuntimePort {
+			return target{}, "site_runtime requires the watchdog socket and port 7471"
+		}
+	}
+	return target{address: address, port: uint16(service.Port), gateway: gateway}, ""
 }
 
 func (f *Forwarder) logf(format string, args ...any) {
 	if f.Log != nil {
 		f.Log(format, args...)
 	}
-}
-
-func (f *Forwarder) currentGateway() netip.Addr {
-	if gateway := f.gateway.Load(); gateway != nil {
-		return *gateway
-	}
-	return netip.Addr{}
 }
 
 func (f *Forwarder) dial(ctx context.Context) (net.Conn, error) {
@@ -387,7 +581,7 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 	defer b.untrack(peer)
 	defer peer.Close()
 
-	if err := f.admit(ctx, peer); err != nil {
+	if err := f.admit(ctx, b.target.gateway, peer); err != nil {
 		f.logf("forward %s: closed %s: %v", f.Spec, peer.RemoteAddr(), err)
 		return
 	}
@@ -483,9 +677,10 @@ func one(dst, src net.Conn) {
 }
 
 // admit is the second check after the reach rules: the head attributes the
-// connection to the address it came from, and that address is the organization's
-// gateway's, as the current document names it.
-func (f *Forwarder) admit(ctx context.Context, peer net.Conn) error {
+// connection to the address it came from, and that address is the gateway of
+// the door's organization, as the document the door was bound on names it.
+// The gateway of another organization this node has a place in is not it.
+func (f *Forwarder) admit(ctx context.Context, gateway netip.Addr, peer net.Conn) error {
 	remote, err := netip.ParseAddrPort(peer.RemoteAddr().String())
 	if err != nil {
 		return fmt.Errorf("the peer %q is not an overlay address and port", peer.RemoteAddr())
@@ -499,7 +694,6 @@ func (f *Forwarder) admit(ctx context.Context, peer net.Conn) error {
 	if err != nil {
 		return err
 	}
-	gateway := f.currentGateway()
 	if !gateway.IsValid() || attributed != gateway {
 		return fmt.Errorf("%s is not the gateway (%s)", attributed, gateway)
 	}

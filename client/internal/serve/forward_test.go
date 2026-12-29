@@ -29,7 +29,7 @@ func forwardDocument(services ...config.Service) *config.Document {
 	}
 }
 
-var markedRunner = config.Service{Kind: "vmrunner", Org: "acme", Port: 7470, State: "approved", Forwardable: true}
+var markedRunner = config.Service{Kind: "vmrunner", Org: "acme", Port: 7470, State: "approved", Address: inAcme, Forwardable: true}
 
 // channel is a config client against a server that answers one document and
 // then that nothing is new, polled as fast as the test can.

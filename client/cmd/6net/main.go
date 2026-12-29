@@ -36,7 +36,7 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser] 
 6net link list|offer|accept|revoke --org SLUG [TARGET]
 6net logout
 6net join --origin https://control.example [--stage] [--yes] [--file] PATH|-
-6net serve [--userspace [--socks5 ADDR [--socks5-password-file PATH]] [--forward-shares]]
+6net serve [--userspace [--socks5 ADDR [--socks5-password-file PATH]] [--forward-shares | --forward KIND[@ORG]=SOCKET]]
 6net status [--json]
 6net update [--check] [--pre]
 6net net check [--json] [--endpoints]
@@ -66,7 +66,12 @@ SIXNET_UPDATE=off silences the notice.
 Serve --userspace sets up no routes. With it, --socks5 127.0.0.1:PORT (or
 [::1]:PORT, or unix:/absolute/socket) gives programs on this machine a SOCKS5
 proxy into 6net and nowhere else, and --forward-shares carries each port this
-device shares to the same port on this machine.
+device shares to the same port on this machine. --forward KIND=/absolute/socket
+carries one service of that kind, which the control plane declares on this
+device and a person approves, to a Unix socket: only its organization's
+gateway is let in. It is the home organization's service unless
+KIND@ORG=/absolute/socket names another, by id or slug: a name of the form of
+an id is read as an id and never as a slug.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
 Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
@@ -128,8 +133,8 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	var path, origin, dir, place, proxy, proxyPassword string
-	var stage, userspace, iface, asJSON, yes, check, pre, shares bool
+	var path, origin, dir, place, proxy, proxyPassword, carries string
+	var stage, userspace, iface, asJSON, yes, check, pre, shares, forwards bool
 	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
 	switch cmd {
 	case "join":
@@ -146,6 +151,16 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		f.StringVar(&proxy, "socks5", "", "with --userspace: let programs on this machine reach 6net through a SOCKS5 proxy at 127.0.0.1:PORT, [::1]:PORT or unix:/absolute/socket")
 		f.StringVar(&proxyPassword, "socks5-password-file", "", "with --socks5: a private file holding the password a program must give, as user 6net")
 		f.BoolVar(&shares, "forward-shares", false, "with --userspace: carry each port this device shares to the same port on this machine")
+		// A flag that was given and is empty is not a flag that was not
+		// given: a unit whose variable is unset must not start a device that
+		// forwards nothing. One forward a process, so a second is refused too.
+		f.Func("forward", "with --userspace: carry one service the control plane declares on this device to a Unix socket, for its organization's gateway alone: KIND=/absolute/socket for the home organization's, KIND@ORG=/absolute/socket for another's", func(value string) error {
+			if forwards {
+				return errors.New("--forward is given once")
+			}
+			carries, forwards = value, true
+			return nil
+		})
 	case "status":
 		f.BoolVar(&asJSON, "json", false, "emit JSON")
 	case "update":
@@ -188,6 +203,15 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	p.StateDir = filepath.Clean(p.StateDir)
 	svc := sixnet.Service{Product: p, Output: stderr}
 	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares}
+	if forwards {
+		// Read before anything is done, so that a mistyped value, or an empty
+		// one, starts nothing.
+		forward, err := sixnet.ParseForward(carries)
+		if err != nil {
+			return err
+		}
+		c.Forward = forward
+	}
 	// The daemon's way back to how it was before it closed connections whose
 	// access was withdrawn, without another build. Read before anything is
 	// done, so that a mistyped value starts nothing.
