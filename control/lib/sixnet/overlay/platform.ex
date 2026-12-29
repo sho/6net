@@ -208,9 +208,12 @@ defmodule Sixnet.Overlay.Platform do
   # forms are one lock to two sessions: each excludes the other.
   #
   # Nothing else takes it. Every other caller places before its own
-  # transaction and its own locks, so there it is the first lock taken. The
-  # import takes it after its table locks, and a placement elsewhere takes it
-  # before it writes those tables. Neither waits for it without limit, so the
+  # transaction and its own locks, so there it is the first lock taken. A move
+  # of the gateway (`Sixnet.Overlay.GatewayMove.out_of/2`) takes it first in
+  # its own transaction, through `placing/2`, and the placement inside that
+  # asks again for what its session holds. The import takes it after its
+  # table locks, and a placement elsewhere takes it before it writes those
+  # tables. Neither waits for it without limit, so the
   # two cannot hold each other for ever: the one that cannot have it within
   # the wait gives up. It holds up nothing but another placement in the same
   # network.
@@ -246,8 +249,10 @@ defmodule Sixnet.Overlay.Platform do
   @placement_retry_ms 100
 
   @doc false
-  # Public, undocumented, so the tests can hold the lock around something that
-  # is not a placement: a raise, and a session that has lost the lock.
+  # Public, undocumented: for a move of the gateway, which holds the lock from
+  # before it removes the old listener, and so that the tests can hold it
+  # around something that is not a placement, a raise and a session that has
+  # lost the lock.
   @spec placing(Ecto.UUID.t(), (-> result)) :: result | {:error, :placement_busy}
         when result: term()
   def placing(org_id, fun) do

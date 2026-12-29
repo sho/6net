@@ -15,6 +15,7 @@ defmodule Sixnet.Api.Policy do
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
   alias Sixnet.Overlay.FirstClient
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
@@ -194,7 +195,8 @@ defmodule Sixnet.Api.Policy do
 
   @doc """
   What the tenant asks the gateway with for one connection to a service on one
-  of its nodes. Only a service the gateway has a live path to: anything else is
+  of its nodes. Only a service the network's gateway has a live path to:
+  anything else is
   `{:error, :not_leasable}`, which the gateway would also refuse. A
   `site_runtime` service is leasable only while `site_runtime/2` answers it, so
   a removed computer gets no more connections.
@@ -212,9 +214,12 @@ defmodule Sixnet.Api.Policy do
   defp open(%{closed_at: nil}), do: :ok
   defp open(_closed), do: {:error, :organization_closed}
 
+  # The gateway is the network's own. In a move of the gateway the
+  # installation's is another node until the network is moved, and the network
+  # is served by the one it has.
   defp leasable(network, service) do
     with :ok <- still_dedicated(network, service),
-         %{id: gateway_id} <- Overlay.platform_gateway_node(),
+         %NodeService{node_id: gateway_id} <- Grants.gateway_service(network.id),
          {:allowed, _path} <- Overlay.check(network, gateway_id, service.node_id, service.port) do
       :ok
     else

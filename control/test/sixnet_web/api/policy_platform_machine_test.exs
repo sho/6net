@@ -264,7 +264,9 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     {Policies, :machine_report, :machines_beside_the_gateway},
     {Policies, :machine_report, :compile},
     {Policies, :machine_report, :compile},
-    {Policies, :machine_report, :naming_platform_machines}
+    {Policies, :machine_report, :naming_platform_machines},
+    {Policies, :machines_known, :machines_beside_the_gateway},
+    {Policies, :naming_the_moved, :naming_the_gateway}
   ]
 
   # The same, read from the source: a call written `Compiler.name(`, or the
@@ -892,6 +894,29 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                    naming_platform_machines: fact
                  ] do
                call
+             end)},
+        # As a move would leave each organization: every compilation knows
+        # the organization's machines, and what differs is the listener.
+        {"the report of a move",
+         [
+           {Policies, :machine_report, :machines_beside_the_gateway},
+           {Policies, :machines_known, :machines_beside_the_gateway},
+           {Policies, :machine_report, :compile},
+           {Policies, :machine_report, :compile},
+           {Policies, :machine_report, :naming_platform_machines},
+           {Policies, :naming_the_moved, :naming_the_gateway}
+         ], fn -> Policies.platform_machine_report(moved: true) end,
+         &(&1 ==
+             for fact <- [:known, :elsewhere],
+                 call <- [
+                   machines_beside_the_gateway: fact,
+                   machines_beside_the_gateway: fact,
+                   compile: fact,
+                   compile: fact,
+                   naming_platform_machines: fact,
+                   naming_the_gateway: fact
+                 ] do
+               call
              end)}
       ]
 
@@ -1513,6 +1538,192 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                "  FAULT: the rule would open #{path} 1",
                "1 policies read: 0 lose a path at a machine of the platform's that is not " <>
                  "their gateway (0 paths), 0 lose a path from one (0 paths), 2 FAULTS"
+             ]
+    end
+  end
+
+  describe "the report of what a move of the gateway would take away" do
+    # Asked before the move. No policy opens anything at the gateway, so a
+    # move takes nothing there: an entry that names it as a destination opens
+    # nothing before or after, and is listed because it goes on naming the old
+    # node. What a move takes is what a rule from the gateway gave the node.
+    test "says before the move what the move then takes, and writes nothing",
+         %{one: one, old: old} do
+      policy!(one, old, %{acls: [rule("*", "was:#{@door}"), rule("was", "*:#{@door}")]})
+
+      [at_old, at_laptop, at_server] =
+        for node <- [old, one.laptop, one.server], do: cidr(one, node)
+
+      network = one.network
+      before = written()
+
+      # No move is part done, so the rule's own report has nothing to say.
+      assert Policies.platform_machine_report() == %{read: 2, organizations: [], unread: []}
+
+      assert %{
+               read: 2,
+               unread: [],
+               organizations: [
+                 %{
+                   network: %Network{id: ^network},
+                   revision: 2,
+                   machines: [%{node_id: ^old, cidr: ^at_old, dns_label: label}],
+                   destinations: [
+                     %{path: "$.acls[0].dst[0]", selector: "was", side: :dst, others: 0}
+                   ],
+                   sources: [%{path: "$.acls[1].src[0]", selector: "was", side: :src, others: 0}],
+                   at_machine: [],
+                   from_machine: from,
+                   elsewhere: [],
+                   opened: []
+                 }
+               ]
+             } = Policies.platform_machine_report(moved: true)
+
+      assert Enum.sort(from) ==
+               Enum.sort(for to <- [at_laptop, at_server], do: {at_old, to, 6, {@door, @door}})
+
+      %Network{slug: slug, tenant_id: tenant} = Repo.get!(Network, network)
+      [first, second] = Enum.map(from, &elem(&1, 1))
+
+      assert capture_io(fn -> Release.gateway_move_report() end) == """
+             network #{network} (#{slug}), tenant #{tenant}, policy revision 2
+               the gateway's node here: #{label} (#{at_old})
+               would lose at the gateway's node: 0 paths
+                 $.acls[0].dst[0] "was", which names nothing else
+               would lose from the gateway's node: 2 paths
+                 $.acls[1].src[0] "was", which names nothing else
+                 #{at_old} -> #{first} tcp #{@door}
+                 #{at_old} -> #{second} tcp #{@door}
+             2 policies read: 0 would lose a path at their gateway's node if the gateway moved from it (0 paths), 1 would lose a path from it (2 paths)
+             """
+
+      assert written() == before
+
+      # The move takes what was listed, and the report has nothing more to
+      # say of the network: the gateway it has now is named by no entry.
+      for to <- [one.laptop, one.server] do
+        assert at_both_ends(one, old, to) == @the_door
+      end
+
+      move!(one)
+
+      for to <- [one.laptop, one.server] do
+        assert at_both_ends(one, old, to) == @nothing
+      end
+
+      assert Policies.platform_machine_report(moved: true).organizations == []
+    end
+
+    # An earlier move's old node is a machine already, and has nothing more to
+    # lose: the report is of the gateway the network has now, and of the
+    # entries that name that.
+    test "where an earlier move left its old node, is of the gateway the network has now",
+         %{one: one, old: old} do
+      new = move!(one)
+      policy!(one, old, %{acls: [rule("was", "*:#{@door}"), rule(label(one, new), "*:22")]})
+      at_new = cidr(one, new)
+
+      assert %{
+               organizations: [
+                 %{
+                   machines: [%{node_id: ^new, cidr: ^at_new}],
+                   destinations: [],
+                   sources: [%{path: "$.acls[1].src[0]", others: 0}],
+                   at_machine: [],
+                   from_machine: from,
+                   elsewhere: [],
+                   opened: []
+                 }
+               ]
+             } = Policies.platform_machine_report(moved: true)
+
+      assert Enum.sort(from) ==
+               Enum.sort(
+                 for to <- [one.laptop, one.server], do: {at_new, cidr(one, to), 6, {22, 22}}
+               )
+    end
+
+    # A network whose listener is declared and not approved has no node
+    # rendered until it is approved, and is rendered then with the rule from
+    # its gateway: that is what a move would take. One with no listener has
+    # no gateway to move.
+    test "is of a network as it is next rendered, and says nothing of one with no gateway",
+         %{one: one, two: two, old: old} do
+      network = one.network
+
+      # The server's door is the gateway's alone: a service of a kind the
+      # tenant defined that only the gateway reaches. A rule from the gateway
+      # is given such a port once the listener is approved, and as the
+      # listener is stored below, declared, it is not: the path to the server
+      # is there only in the network as it is next rendered.
+      call!(one.credential, :put, "/service-kinds/printer", 200, %{reach: "gateway"})
+      service = "/networks/#{network}/nodes/#{one.server}/services/#{@door}"
+
+      assert %{"kind" => "printer"} =
+               call!(one.credential, :put, service, 200, %{kind: "printer", approve: true})
+
+      for tenant <- [one, two] do
+        policy!(tenant, old, %{acls: [rule("was", "*:#{@door}")]})
+      end
+
+      Repo.update_all(
+        from(service in NodeService,
+          where: service.organization_id == ^one.network and service.kind == :gateway
+        ),
+        set: [status: :declared]
+      )
+
+      :ok = remove!(two.network)
+
+      [at_old, at_server] = for node <- [old, one.server], do: cidr(one, node)
+
+      assert %{
+               read: 2,
+               organizations: [
+                 %{network: %Network{id: ^network}, from_machine: [_one, _two] = from}
+               ]
+             } = Policies.platform_machine_report(moved: true)
+
+      assert {at_old, at_server, 6, {@door, @door}} in from
+    end
+
+    # A move only takes away, and only from the gateway's node, so no stored
+    # policy makes the report say otherwise: the lines are printed from a
+    # report made by hand.
+    test "prints a path the move would open, or close elsewhere, as a FAULT", %{one: one} do
+      [opened, closed] =
+        for port <- [1, 2], do: {cidr(one, one.laptop), cidr(one, one.server), 6, {port, port}}
+
+      %Network{slug: slug, tenant_id: tenant} = network = Repo.get!(Network, one.network)
+
+      report = %{
+        read: 1,
+        unread: [],
+        organizations: [
+          %{
+            network: network,
+            revision: 4,
+            machines: [],
+            destinations: [],
+            sources: [],
+            at_machine: [],
+            from_machine: [],
+            elsewhere: [closed],
+            opened: [opened]
+          }
+        ]
+      }
+
+      path = "#{cidr(one, one.laptop)} -> #{cidr(one, one.server)} tcp"
+
+      assert Release.policy_platform_machine_lines(report, [], true) == [
+               "network #{network.id} (#{slug}), tenant #{tenant}, policy revision 4",
+               "  FAULT: the move would close #{path} 2, which is neither at the gateway's " <>
+                 "node nor from it",
+               "  FAULT: the move would open #{path} 1",
+               "1 policies read: 0 would lose a path at their gateway's node if the gateway " <>
+                 "moved from it (0 paths), 0 would lose a path from it (0 paths), 2 FAULTS"
              ]
     end
   end
