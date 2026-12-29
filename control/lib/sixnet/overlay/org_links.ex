@@ -78,9 +78,11 @@ defmodule Sixnet.Overlay.OrgLinks do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Repo
@@ -831,6 +833,233 @@ defmodule Sixnet.Overlay.OrgLinks do
     |> Repo.all()
     |> MapSet.new()
   end
+
+  @typedoc """
+  A service that stands on a device in an organization the device is in by a
+  link, and the paths to it that have not ended. `selected_exit?`: whether it
+  is the relay that organization's exit is set to.
+  """
+  @type guest_service :: %{
+          network: Network.t(),
+          provider_slug: String.t() | nil,
+          node_id: Ecto.UUID.t(),
+          label: String.t(),
+          place: :active | :inactive,
+          service_id: Ecto.UUID.t(),
+          kind: String.t(),
+          port: pos_integer(),
+          status: :declared | :approved,
+          selected_exit?: boolean(),
+          paths: [guest_path()]
+        }
+
+  @typedoc "One path to such a service. `open?`: whether it drew an edge before the rule."
+  @type guest_path :: %{
+          basis: atom(),
+          grantee_node_id: Ecto.UUID.t(),
+          grantee_label: String.t(),
+          expires_at: DateTime.t() | nil,
+          open?: boolean()
+        }
+
+  @doc """
+  Every service that is not removed on a device in an organization where the
+  device's place is by a link, with the paths to it that are not ended. It
+  writes nothing.
+
+  A device that is there by a link takes no service there
+  (`Sixnet.Overlay.Render`, "A device that is there by a link takes no
+  service"), so none of these renders: this is what was written before the
+  doors refused it. For `Sixnet.Release.link_guest_services_report/0`.
+
+  A path is `open?` where releases before the rule could draw an edge for it:
+  the service approved, the device's place and the grantee's active, and the
+  path not lapsed at `now`. Those are the edges the first render under the
+  rule takes away. It reads those four facts and no others, so it is the most
+  that goes and may be more than was drawn: no edge was drawn, for one, where
+  a tenant's claim on the node at either end has lapsed, or while the
+  organization has no gateway.
+
+  A relay the organization's exit is set to is `selected_exit?`
+  (`Sixnet.Overlay.EgressSelection`): no node leaves through it from the
+  first render under the rule, and the selection stays as it was made until
+  the organization selects another relay or clears it.
+
+  In the order of the organization's slug, then the device's label there, then
+  the port; a service's paths by basis, then the grantee's label.
+  """
+  @spec guest_services(DateTime.t()) :: [guest_service()]
+  def guest_services(now \\ DateTime.utc_now()) do
+    services =
+      from(service in NodeService,
+        join: place in NodeGrant,
+        on:
+          place.node_id == service.node_id and
+            place.organization_id == service.organization_id,
+        join: network in assoc(place, :organization),
+        left_join: link in OrgLink,
+        on: link.id == place.link_id,
+        left_join: provider in assoc(link, :provider_org),
+        left_join: exit in OrgEgress,
+        on:
+          exit.organization_id == service.organization_id and
+            exit.selected_service_id == service.id,
+        where: not is_nil(place.link_id) and service.status != :removed,
+        select: %{
+          network: network,
+          provider_slug: provider.slug,
+          node_id: service.node_id,
+          label: place.dns_label,
+          place: place.status,
+          service_id: service.id,
+          kind: service.kind,
+          port: service.port,
+          status: service.status,
+          selected_exit?: not is_nil(exit.organization_id)
+        }
+      )
+      |> Repo.all()
+      # Sorted here and not by the database, whose collation is not this order.
+      |> Enum.sort_by(&{&1.network.slug, &1.label, &1.port, &1.service_id})
+
+    paths =
+      from(reach in ReachGrant,
+        join: grantee in NodeGrant,
+        on:
+          grantee.node_id == reach.grantee_node_id and
+            grantee.organization_id == reach.organization_id,
+        where: reach.service_id in ^Enum.map(services, & &1.service_id),
+        where: reach.status == :active,
+        select:
+          {reach.service_id,
+           %{
+             id: reach.id,
+             basis: reach.basis,
+             grantee_node_id: reach.grantee_node_id,
+             grantee_label: grantee.dns_label,
+             expires_at: reach.expires_at,
+             grantee_place: grantee.status
+           }}
+      )
+      |> Repo.all()
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    for service <- services do
+      paths =
+        for path <-
+              paths
+              |> Map.get(service.service_id, [])
+              |> Enum.sort_by(&{to_string(&1.basis), &1.grantee_label, &1.id}) do
+          open? =
+            service.status == :approved and service.place == :active and
+              path.grantee_place == :active and not lapsed?(path, now)
+
+          path |> Map.drop([:grantee_place, :id]) |> Map.put(:open?, open?)
+        end
+
+      service |> Map.put(:kind, to_string(service.kind)) |> Map.put(:paths, paths)
+    end
+  end
+
+  @typedoc """
+  A path that has not ended, held by a device in an organization the device is
+  in by a link, to a service on a device whose place there is its own.
+  `open?`: whether it drew an edge before the rule.
+  """
+  @type guest_held_path :: %{
+          network: Network.t(),
+          provider_slug: String.t() | nil,
+          node_id: Ecto.UUID.t(),
+          label: String.t(),
+          place: :active | :inactive,
+          basis: atom(),
+          expires_at: DateTime.t() | nil,
+          service_id: Ecto.UUID.t(),
+          kind: String.t(),
+          port: pos_integer(),
+          host_node_id: Ecto.UUID.t(),
+          host_label: String.t(),
+          open?: boolean()
+        }
+
+  @doc """
+  Every path that is not ended and is held by a device in an organization
+  where the device's place is by a link. It writes nothing.
+
+  Such a device is given no path there (`Sixnet.Overlay.Render`, "A device
+  that is there by a link takes no service"), so none of these renders: this
+  is what was written before the writers refused it. For
+  `Sixnet.Release.link_guest_services_report/0`.
+
+  A path to a service that is itself on a device there by a link is left out:
+  `guest_services/1` lists it under that service.
+
+  A path is `open?` where releases before the rule could draw an edge for it:
+  the service approved, both places active and the path not lapsed at `now`.
+  It is the most that goes, as in `guest_services/1`.
+
+  In the order of the organization's slug, then the device's label there, then
+  the basis, the host's label and the port.
+  """
+  @spec guest_held_paths(DateTime.t()) :: [guest_held_path()]
+  def guest_held_paths(now \\ DateTime.utc_now()) do
+    from(reach in ReachGrant,
+      join: place in NodeGrant,
+      on:
+        place.node_id == reach.grantee_node_id and
+          place.organization_id == reach.organization_id,
+      join: service in NodeService,
+      on: service.id == reach.service_id,
+      join: host in NodeGrant,
+      on: host.node_id == service.node_id and host.organization_id == service.organization_id,
+      join: network in assoc(place, :organization),
+      left_join: link in OrgLink,
+      on: link.id == place.link_id,
+      left_join: provider in assoc(link, :provider_org),
+      where: reach.status == :active,
+      where: not is_nil(place.link_id) and is_nil(host.link_id),
+      select: %{
+        id: reach.id,
+        network: network,
+        provider_slug: provider.slug,
+        node_id: place.node_id,
+        label: place.dns_label,
+        place: place.status,
+        basis: reach.basis,
+        expires_at: reach.expires_at,
+        service_id: service.id,
+        kind: service.kind,
+        port: service.port,
+        status: service.status,
+        host_node_id: host.node_id,
+        host_label: host.dns_label,
+        host_place: host.status
+      }
+    )
+    |> Repo.all()
+    # Sorted here and not by the database, whose collation is not this order.
+    |> Enum.sort_by(
+      &{&1.network.slug, &1.label, &1.node_id, to_string(&1.basis), &1.host_label, &1.port, &1.id}
+    )
+    |> Enum.map(fn path ->
+      open? =
+        path.status == :approved and path.place == :active and path.host_place == :active and
+          not lapsed?(path, now)
+
+      path
+      |> Map.drop([:id, :status, :host_place])
+      |> Map.put(:kind, to_string(path.kind))
+      |> Map.put(:open?, open?)
+    end)
+  end
+
+  # The renderer's own clock on a path: one with no expiry stands only on a
+  # basis that needs none.
+  defp lapsed?(%{expires_at: nil, basis: basis}, _now),
+    do: basis not in ReachGrant.unbounded_bases()
+
+  defp lapsed?(%{expires_at: %DateTime{} = expires_at}, now),
+    do: DateTime.compare(expires_at, now) != :gt
 
   defp compute_provider_exports(provider_org_id, consumer_slug) do
     case Repo.get_by(NetworkPolicy, organization_id: provider_org_id) do

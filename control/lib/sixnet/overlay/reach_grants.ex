@@ -92,6 +92,10 @@ defmodule Sixnet.Overlay.ReachGrants do
   is the composite foreign key's refusal, read here first so the caller gets a
   message rather than a constraint name — the database is still the last word.
 
+  Neither end may be in that organization by a link: `{:error,
+  :node_not_active}` if the grantee's place there, or the place of the node
+  the service is on, is a link's (`neither_end_by_a_link/3`).
+
   And the organization must be the **scope's own**:
   `{:error, :service_not_in_organization}` otherwise. The tenant a path is
   written into comes off the service rather than off the caller, so without
@@ -104,10 +108,12 @@ defmodule Sixnet.Overlay.ReachGrants do
   @spec grant(Actor.t(), map()) :: {:ok, ReachGrant.t()} | {:error, term()}
   def grant(%Actor{network_id: scope_org_id} = actor, attrs) do
     with :ok <- grantable_basis(attrs.basis),
-         {:ok, %NodeService{organization_id: org_id}} <- fetch_service(attrs.service_id),
+         {:ok, %NodeService{organization_id: org_id, node_id: host_node_id}} <-
+           fetch_service(attrs.service_id),
          :ok <- service_in_organization(org_id, scope_org_id),
          :ok <- active_grantee(attrs.grantee_node_id),
-         :ok <- grantee_in_organization(attrs.grantee_node_id, org_id) do
+         :ok <- grantee_in_organization(attrs.grantee_node_id, org_id),
+         :ok <- neither_end_by_a_link(attrs.grantee_node_id, host_node_id, org_id) do
       reach_grant_id = UUIDv7.generate()
 
       payload = %{
@@ -319,7 +325,8 @@ defmodule Sixnet.Overlay.ReachGrants do
     AfterCommit.transact(fn ->
       candidate_id = UUIDv7.generate()
 
-      with :ok <- permitted_source(service, grantee_node_id, basis_fields),
+      with :ok <- neither_end_by_a_link(grantee_node_id, service.node_id, org_id),
+           :ok <- permitted_source(service, grantee_node_id, basis_fields),
            :ok <- active_grantee(grantee_node_id),
            :ok <-
              Ledger.lock_now(ReachGrantEvent.ledger_spec(), candidate_id, Repo,
@@ -648,6 +655,42 @@ defmodule Sixnet.Overlay.ReachGrants do
       )
 
     if exists?, do: :ok, else: {:error, :grantee_not_in_organization}
+  end
+
+  # A device that is in an organization by a link takes no service there and
+  # is given no path there (docs/policy.md, "Links between organisations"):
+  # what reaches it is the consumer's policy cut down to the provider's
+  # export, and the link goes one way. So no path is written where either end
+  # holds its place by a link: to a service on such a device, or for such a
+  # device to anything. `Sixnet.Overlay.Render` draws no edge for one that is
+  # already there.
+  #
+  # The refusal is `:node_not_active`, which is what
+  # `Sixnet.Overlay.Services` answers for a service on such a device: to this
+  # organization's paths it is not a node that is here.
+  #
+  # Every writer of this ledger passes here, the platform's included, so the
+  # derivers leave these places out before they get here
+  # (`Sixnet.Overlay.Grants.derive_platform_defaults/3`,
+  # `Sixnet.Overlay.OwnerReach`): a refusal from here would halt a derivation
+  # that has other paths to open.
+  #
+  # Read with no lock. A place is its node's own or a link's from its first
+  # event, and no later event makes one the other
+  # (`Sixnet.Overlay.NodeGrantReducer`); a path cannot be written before both
+  # places exist (the composite foreign keys). So no writer can make this
+  # answer stale.
+  defp neither_end_by_a_link(grantee_node_id, host_node_id, org_id) do
+    by_a_link? =
+      Repo.exists?(
+        from(place in NodeGrant,
+          where: place.organization_id == ^org_id,
+          where: place.node_id in ^[grantee_node_id, host_node_id],
+          where: not is_nil(place.link_id)
+        )
+      )
+
+    if by_a_link?, do: {:error, :node_not_active}, else: :ok
   end
 
   # `payload` is jsonb, so the expiry is stored as the string the reducer parses

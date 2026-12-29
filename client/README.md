@@ -1608,6 +1608,56 @@ neither is a connection from this device to itself.
   carried, in address and port order, and the log says once how many are
   not.
 
+`--forward-shares` carries `api`, `ssh` and `desk` services. A service of a
+kind an organisation defined for itself, open to the organisation or to its
+owner, is not carried: on a userspace device it shows approved and nothing
+listens. On a device with an interface the program listens on the device's
+6net address itself, and it works.
+
+**In, for the gateway alone: `--forward KIND=SOCKET`.** Some services are
+reached only by their organisation's gateway, which carries a lease to them:
+a machine that runs computers (`vmrunner`), or a kind an organisation defined
+with `reach` `gateway` and `carry` `socket`. `--forward` carries one such
+service from the device's 6net address in the service's organisation to a
+Unix socket on this machine.
+
+```sh
+6net serve --userspace --forward printer=/run/printer/door.sock
+6net serve --userspace --forward printer@acme-k7q2x=/run/printer/door.sock
+```
+
+- The kind is the word the control plane has for it. Nothing is bound until
+  the control plane lists one approved service of that kind on this device,
+  in the organisation the forward is for; the log says why while it waits.
+- Only that organisation's gateway is let in. Any other peer is closed before
+  the socket is opened, whatever the organisation's policy allows.
+- **Which organisation.** `KIND=SOCKET` is for the device's home organisation,
+  the one whose gateway its config names. `KIND@ORG=SOCKET` is for the
+  organisation named, by its id or its slug, and for no other. On a device
+  that is in more than one organisation the home can change, and a forward
+  that names none then follows it: a program that means one organisation
+  should name it.
+- **How the name is read.** As an id or as a slug by its form, never as both.
+  A name of the form of an id (`0195c0de-aaaa-7000-8000-00000000000a`:
+  thirty-two lower-case hexadecimal digits in groups of 8, 4, 4, 4 and 12) is
+  looked for among the ids of the device's organisations and nowhere else.
+  Any other name is looked for among their slugs and nowhere else. An
+  organisation whose slug has the form of an id is named by its id only.
+- **A forward that names no organisation was bound wherever its service
+  was.** It took the one service of its kind the config marked, in whichever
+  organisation that was. It is now the home organisation's alone, so a device
+  whose approved service is in another of its organisations binds nothing
+  until the forward names that organisation.
+- An organisation other than the home is served only by a control plane that
+  tells the device where that organisation's gateway is (`gateway_address` on
+  the device's place there). Until it does, a forward that names such an
+  organisation binds nothing and says so.
+- One forward a process: `--forward` given twice is refused, and so is one
+  given with an empty value, which is not the same as none. A device that
+  forwards runs no relay and does not take `--forward-shares`.
+- Only a `vmrunner` is announced by the device itself, on port 7470. A
+  service of any other kind is declared through the control plane's API.
+
 What userspace mode is not:
 
 - **Not an exit.** Nothing here carries a program's traffic to the internet,
@@ -2398,7 +2448,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   receiving `Binding` snapshots with `BaseURL`, `HTTP`, `Gateway`, `Credential`,
   `Origin`, `Interface`, `Organization`, `OrganizationID`, `NodeID`, `Revision`,
   `StateDir`), `Service`, `Diagnostics`, `LoadStatus`/`RenderStatus`/
-  `RenderStatusFor`, `SiteRuntimeForwardFor`, `NormalizeOrigin`,
+  `RenderStatusFor`, `ParseForward` (`<kind>=<socket>`, or
+  `<kind>@<organization>=<socket>`), `SiteRuntimeForwardFor`, `NormalizeOrigin`,
   `ErrNodeRevoked`/`StateRevoked`,
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay

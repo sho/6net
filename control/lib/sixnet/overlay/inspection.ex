@@ -656,11 +656,16 @@ defmodule Sixnet.Overlay.Inspection do
   defp proto_allowed?(protos, proto) when is_list(protos), do: proto in protos
 
   defp allowed_detail(from_reach, dst_grant, port, filter) do
+    # A path to a service on a device that is there by a link draws no edge
+    # (`Sixnet.Overlay.Render`), so it is not what allowed this: the policy
+    # and the provider's export are.
     reach =
-      Enum.find(from_reach, fn reach ->
-        reach.service.node_id == dst_grant.node_id and reach.service.port == port and
-          live_reach?(reach)
-      end)
+      if is_nil(dst_grant.link_id) do
+        Enum.find(from_reach, fn reach ->
+          reach.service.node_id == dst_grant.node_id and reach.service.port == port and
+            live_reach?(reach)
+        end)
+      end
 
     %{
       reach_grant_id: reach && reach.id,

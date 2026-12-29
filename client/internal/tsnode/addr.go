@@ -48,12 +48,18 @@ var ErrNoGrant = errors.New("it holds no address in that organization")
 // ExpiresAt is when the sign-in that holds this grant lapses, as RFC 3339,
 // and empty where it never does. It is for telling a person, and nothing is
 // decided on it here: the control service is what takes the grant away.
+//
+// GatewayAddress is where the organization's gateway answers in that
+// organization, on a place this node holds itself. It is empty on a place
+// held through a link, and in every document of a control service from
+// before it wrote the member: empty is not known, never "none".
 type ConfigGrant struct {
-	OrgID     string `json:"org_id,omitempty"`
-	Org       string `json:"org"`
-	Address   string `json:"address"`
-	Label     string `json:"label"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	OrgID          string `json:"org_id,omitempty"`
+	Org            string `json:"org"`
+	Address        string `json:"address"`
+	Label          string `json:"label"`
+	ExpiresAt      string `json:"expires_at,omitempty"`
+	GatewayAddress string `json:"gateway_address,omitempty"`
 }
 
 // Grant is one organization's address on this node — the node's half of a
