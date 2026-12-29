@@ -71,7 +71,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
-  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -445,6 +445,92 @@ defmodule Sixnet.Overlay.Grants do
     end)
   end
 
+  @doc """
+  The default paths to a service that are held by a node that is not the
+  organization's gateway: one whose listener there is removed or not approved,
+  or that never had one.
+
+  `Sixnet.Overlay.Render` draws none of them ("A default path to a service is
+  the gateway's"). These are the ones that nothing else keeps out of a World:
+  active, to an approved service that is not a gateway's listener and that
+  others may reach, with both ends holding a place in an open organization
+  that no lapsed claim takes them out of (`Sixnet.Overlay.ClaimExpiry`). For
+  `Sixnet.Release.policy_platform_machine_report/0`. Reads only.
+  """
+  @spec default_paths_beside_the_gateway() :: [
+          %{
+            network: Network.t(),
+            node_id: Ecto.UUID.t(),
+            service: NodeService.t(),
+            from: String.t(),
+            to: String.t()
+          }
+        ]
+  def default_paths_beside_the_gateway do
+    gateways =
+      from(listener in NodeService,
+        where: listener.kind == :gateway and listener.status == :approved,
+        select: {listener.organization_id, listener.node_id}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    from(path in ReachGrant,
+      join: service in NodeService,
+      on: service.id == path.service_id,
+      join: network in Network,
+      on: network.id == service.organization_id,
+      join: holder in NodeGrant,
+      on: holder.node_id == path.grantee_node_id and holder.organization_id == network.id,
+      join: host in NodeGrant,
+      on: host.node_id == service.node_id and host.organization_id == network.id,
+      where: path.basis == :platform_default and path.status == :active,
+      where: service.status == :approved and service.kind != :gateway,
+      where: holder.status == :active and host.status == :active,
+      where: is_nil(network.closed_at),
+      order_by: [asc: network.id, asc: service.port, asc: path.id],
+      select: {network, service, holder, host}
+    )
+    |> Repo.all()
+    |> Enum.reject(fn {network, service, holder, _host} ->
+      Map.get(gateways, network.id) == holder.node_id or
+        Kinds.reach(service) in [:gateway, :closed]
+    end)
+    |> without_lapsed_places()
+    |> Enum.map(fn {network, service, holder, host} ->
+      cidr = fn %NodeGrant{host_index: host_index} ->
+        %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, host_index)
+        "#{:inet.ntoa(address)}/128"
+      end
+
+      %{
+        network: network,
+        node_id: holder.node_id,
+        service: service,
+        from: cidr.(holder),
+        to: cidr.(host)
+      }
+    end)
+  end
+
+  # A place whose claim has lapsed is inactive to a render, so a path with
+  # such an end is drawn for nobody.
+  defp without_lapsed_places(paths) do
+    places =
+      for {network, _service, holder, host} <- paths,
+          place <- [holder, host],
+          do: %{place | organization: network}
+
+    live =
+      for %NodeGrant{status: :active, id: id} <- ClaimExpiry.view(places, ClaimExpiry.clock()),
+          into: MapSet.new(),
+          do: id
+
+    Enum.filter(paths, fn {_network, _service, holder, host} ->
+      holder.id in live and host.id in live
+    end)
+  end
+
   # The node's status is read rather than taken off the grant: a grant stays
   # `:active` in an organization the node was never removed from, and a revoked
   # node holds no address anywhere.
@@ -502,14 +588,14 @@ defmodule Sixnet.Overlay.Grants do
   # `gateway_service/1` and `networks_without_gateway/0` cannot disagree about
   # a network.
   defp gateway_services do
+    machines =
+      from(claim in NodeClaims.of_platform_machines(), select: %{node_id: claim.node_id})
+
     from(service in NodeService,
-      join: claim in NodeClaim,
-      on: claim.node_id == service.node_id and is_nil(claim.ended_at),
-      join: machine in Subject,
-      on: machine.id == claim.machine_id,
+      join: machine in subquery(machines),
+      on: machine.node_id == service.node_id,
       where: service.kind == :gateway,
-      where: service.status == :approved,
-      where: machine.organization_id == ^Network.platform_id()
+      where: service.status == :approved
     )
   end
 

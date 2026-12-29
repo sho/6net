@@ -56,6 +56,8 @@ Runs 6net's platform gateway. Configuration is entirely environment:
   OVERLAY_UPSTREAM         the control plane's overlay listener, http://host:port (required)
   OVERLAY_INGRESS_SECRET   the secret the control plane also holds (required)
   OVERLAY_LEASE_ADDR       where the lease API listens, never an overlay address (required)
+  OVERLAY_LEASE_ORG_SLOTS  how many of the 64 lease slots one organization's services may hold (32)
+  OVERLAY_LEASE_SILENCE    how long a lease may go nowhere before it is closed (10m)
   OVERLAY_PREAUTH_KEY      first boot only, with OVERLAY_ENROLLMENT_ID and OVERLAY_NONCE
 
 After the first boot the state directory is the identity, and the three
@@ -372,10 +374,19 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 // leaseDoor is the outbound door as this gateway was told to run it: a
 // gateway told to leave withdrawn connections open leaves a lease open whose
-// service has left its directory, too.
+// service has left its directory, too, and the door's two settings are the
+// ones the gateway was given, where it was given any.
 func leaseDoor(cfg gateway.Config, directory gateway.Directory, dial gateway.Dialer, say func(string, ...any)) *gateway.Lease {
 	leases := gateway.NewLease([][]byte{cfg.Secret}, directory, dial, say)
 	leases.LeaveWithdrawnOpen = cfg.Join.LeaveWithdrawnOpen
+	if cfg.LeaseOrgSlots != 0 {
+		leases.OrgSlots = cfg.LeaseOrgSlots
+		say("%s is set: the leases to one organization's services may hold %d of this gateway's lease slots", gateway.VarLeaseOrgSlots, leases.OrgSlots)
+	}
+	if cfg.LeaseSilence != 0 {
+		leases.Silence = cfg.LeaseSilence
+		say("%s is set: a lease that goes nowhere for %s is closed", gateway.VarLeaseSilence, leases.Silence)
+	}
 	return leases
 }
 

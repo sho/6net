@@ -153,29 +153,6 @@ defmodule Sixnet.Overlay.EgressSelection do
     Repo.get_by(OrgEgress, organization_id: org_id) || %OrgEgress{organization_id: org_id}
   end
 
-  @doc """
-  The relay an organization's own requests leave through: its selected
-  service's id, while that service is still an approved `:egress` listener —
-  or `nil`, which is this app's own address.
-
-  Read live on every call, like everything else that decides where traffic
-  goes: `Sixnet.Overlay.Services.remove/3` deselects a removed service in
-  the same transaction, and a selection that outlived its approval must not
-  keep routing.
-  """
-  @spec exit(Ecto.UUID.t()) :: Ecto.UUID.t() | nil
-  def exit(org_id) do
-    Repo.one(
-      from(org_egress in OrgEgress,
-        join: service in NodeService,
-        on: service.id == org_egress.selected_service_id,
-        where: org_egress.organization_id == ^org_id,
-        where: service.kind == :egress and service.status == :approved,
-        select: service.id
-      )
-    )
-  end
-
   @doc false
   # The selection half of design §8 invariant 4: a withdrawn decision takes what
   # rested on it, in the same transaction. Called from

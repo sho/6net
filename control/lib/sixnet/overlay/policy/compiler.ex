@@ -19,6 +19,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       machine and what reaches it is the platform's to say, by a path it
       grants. It is the node of the organization's gateway listener from the
       moment the listener is declared until it is removed.
+    * A machine of the platform's with a place in the organization and no
+      gateway listener there is given nothing by the organization's policy,
+      at either end and however a rule names it. That is the gateway's old
+      node part way through a move: it keeps its place and its address while
+      devices still hold a World that points at it, and it is on its way
+      out. A rule written for "the gateway" by address or label would
+      otherwise go on naming it. `:platform_machines` says which nodes those
+      are. The platform's own organization is handed none: its machines are
+      its own devices, and its own policy opens them.
     * Gateway-only service ports (`site_runtime`, `vmrunner`) are subtracted
       from every non-gateway source edge, and so is the port of a service
       whose kind this release has no row for; each from the moment the
@@ -46,6 +55,12 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     * `:claims` — `%{node_id => %{user_id: uuid | nil, handle: String.t() | nil}}`.
     * `:services` — `NodeService` structs in this org: at least the ones
       `Sixnet.Overlay.NodeService.read_by_policy/0` names.
+    * `:platform_machines` — the ids of the nodes with a place in this
+      organization that are machines of the platform's
+      (`Sixnet.Overlay.Policies.platform_machines/1`), the gateway among
+      them. Required, and an empty set for the platform's own organization: a
+      caller that leaves it out is refused here and compiles nothing, where it
+      would otherwise compile as if there were no such machine.
     * `:links_by_id` — optional `%{link_id => %{provider_slug: String.t()}}` for guest grants.
     * `:link_ceilings` — optional `%{{link_id, node_id} => [cap]}` from the provider's `exports`.
     * `:touching` — optional `MapSet` of CIDRs, each one address as an edge
@@ -54,7 +69,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       rule that names the gateway as its destination opens what it asks for
       there, and a gateway whose listener is only declared is a node like any
       other. For `Sixnet.Overlay.Policies.gateway_report/1` alone, which says
-      what the rule takes away; nothing that renders passes it.
+      what the rule takes away; nothing that renders passes it. It reads no
+      `:platform_machines`, and compiles as if the gateway were the only one.
 
   ## `:touching`
 
@@ -154,12 +170,83 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         path: "$.#{section}[#{at}].#{key}[#{nth}]",
         selector: selector,
         side: side,
-        others: length(named) - length(gateways),
+        others: others(side, named, & &1.gateway?),
         at_gateway:
           if(side == :dst, do: at_gateway(section, rule, entry, gateways, ctx), else: [])
       }
     end
   end
+
+  @typedoc """
+  A `src` or `dst` entry of `acls` or `grants` whose selector matches a
+  machine of the platform's that is not the organization's gateway: where it
+  is in the policy, the selector as the parsed policy holds it, which side of
+  its rule it is on, and how many nodes it names that it does open something
+  at or from.
+  """
+  @type machine_naming :: %{
+          path: String.t(),
+          selector: String.t(),
+          side: :src | :dst,
+          others: non_neg_integer()
+        }
+
+  @doc """
+  The entries of `parsed_policy` that name a machine of the platform's with a
+  place in the organization and no gateway listener there, in the order they
+  are written. `opts` as for `compile/2`.
+
+  Such an entry opens nothing at the machine and nothing from it. What it
+  names beside the machine it opens as before, and `others` counts those: as
+  a destination, the nodes that are not the platform's; as a source, the
+  nodes that are not such a machine, the gateway among them, since a rule
+  from the gateway stands.
+  """
+  @spec naming_platform_machines(map() | nil, map()) :: [machine_naming()]
+  def naming_platform_machines(nil, _opts), do: []
+
+  def naming_platform_machines(%{} = policy, opts) do
+    ctx = build_ctx(policy, opts)
+
+    for section <- ["acls", "grants"],
+        {rule, at} <- Enum.with_index(Map.get(policy, section, [])),
+        {side, key, mode} <- [{:src, "src", :local}, {:dst, "dst", :dst}],
+        {entry, nth} <- Enum.with_index(Map.get(rule, key, [])),
+        selector = written(entry),
+        named = named_by(selector, mode, rule, ctx),
+        Enum.any?(named, &machine?/1) do
+      %{
+        path: "$.#{section}[#{at}].#{key}[#{nth}]",
+        selector: selector,
+        side: side,
+        others: others(side, named, &machine?/1)
+      }
+    end
+  end
+
+  @typedoc "A machine of the platform's with a place here that is not the gateway."
+  @type machine :: %{node_id: Ecto.UUID.t(), dns_label: String.t(), cidr: String.t()}
+
+  @doc """
+  The machines of the platform's with a place in the organization and no
+  gateway listener there: the ones a policy gives nothing, at either end.
+  `opts` as for `compile/2`.
+  """
+  @spec machines_beside_the_gateway(map()) :: [machine()]
+  def machines_beside_the_gateway(opts) do
+    for endpoint <- build_ctx(%{}, opts).endpoints, machine?(endpoint) do
+      Map.take(endpoint, [:node_id, :dns_label, :cidr])
+    end
+  end
+
+  # A machine of the platform's that is not the gateway here.
+  defp machine?(endpoint), do: endpoint.platforms? and not endpoint.gateway?
+
+  # The nodes an entry names that it opens something at, or from, beside the
+  # ones `picked` picks. No destination opens anything at a machine of the
+  # platform's, so as a destination none of them is one of the others.
+  defp others(:dst, named, _picked), do: Enum.count(named, &(not &1.platforms?))
+  defp others(:src, named, picked), do: Enum.count(named, &(not picked.(&1)))
 
   # Every node an entry names, the gateway among them where it names it.
   # `autogroup:self` as a destination names no node of its own: it is, for
@@ -175,7 +262,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
   defp named_by(selector, mode, _rule, ctx), do: resolve_selector(selector, ctx, mode)
 
-  defp sources(rule, ctx), do: resolve_selectors(Map.get(rule, "src", []), ctx, :local)
+  defp sources(rule, ctx), do: rule_sources(Map.get(rule, "src", []), ctx)
+
+  # The sources of a rule: every node its `src` names, except a machine of
+  # the platform's that is not the gateway. A rule from the gateway stands. A
+  # rule from the platform's machine that is no longer the gateway, or never
+  # was, opens nothing: the tenant that wrote it for its gateway did not mean
+  # the node the gateway moved away from.
+  defp rule_sources(srcs, ctx),
+    do: srcs |> resolve_selectors(ctx, :local) |> Enum.reject(&machine?/1)
 
   # An `acls` destination is a target with its ports; every other entry is the
   # selector itself.
@@ -240,7 +335,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         endpoints =
           dsts
           |> resolve_selectors(ctx, :local)
-          |> Enum.reject(&(&1.gateway? or not is_nil(&1.link_id)))
+          |> Enum.reject(&(&1.platforms? or not is_nil(&1.link_id)))
 
         caps =
           Enum.flat_map(ips, fn %{"proto" => proto, "port_ranges" => ranges} ->
@@ -491,6 +586,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         |> MapSet.new(& &1.node_id)
       end
 
+    # The platform's machines with a place here: the gateway, and any other.
+    # `:gateway_as_named` knows of none but the gateway.
+    platform_machines =
+      if as_named?, do: MapSet.new(), else: Map.fetch!(opts, :platform_machines)
+
     gateway_only_ports = ports_by_node(services, &closed_to_policy?/1)
     closed_ports = ports_by_node(services, &closed_to_the_gateway?/1)
 
@@ -525,6 +625,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
           link_provider_slug: provider_slug,
           link_source_label: source_label,
           gateway?: MapSet.member?(standing_gateway_node_ids, grant.node_id),
+          platforms?:
+            MapSet.member?(standing_gateway_node_ids, grant.node_id) or
+              MapSet.member?(platform_machines, grant.node_id),
           gateway_source?: MapSet.member?(gateway_node_ids, grant.node_id)
         }
       end)
@@ -554,7 +657,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
          %{"action" => "accept", "proto" => proto, "src" => srcs, "dst" => dsts},
          ctx
        ) do
-    src_endpoints = resolve_selectors(srcs, ctx, :local)
+    src_endpoints = rule_sources(srcs, ctx)
 
     Enum.flat_map(dsts, fn %{"target" => target, "port_ranges" => raw_ranges} ->
       caps = Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
@@ -565,7 +668,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp compile_acl_rule(_other, _ctx), do: []
 
   defp compile_grant_rule(%{"src" => srcs, "dst" => dsts, "ip" => ips}, ctx) do
-    src_endpoints = resolve_selectors(srcs, ctx, :local)
+    src_endpoints = rule_sources(srcs, ctx)
 
     caps =
       Enum.flat_map(ips, fn %{"proto" => proto, "port_ranges" => raw_ranges} ->
@@ -603,7 +706,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       if Enum.member?(srcs, "autogroup:self") do
         Enum.filter(
           ctx.endpoints,
-          &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.gateway?)
+          &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?)
         )
       else
         Enum.filter(src_endpoints, &(is_nil(&1.link_id) and not is_nil(&1.user_id)))
@@ -635,7 +738,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp own_devices(%{gateway_as_named?: as_named?} = ctx) do
     Enum.filter(
       ctx.endpoints,
-      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and (as_named? or not &1.gateway?))
+      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and (as_named? or not &1.platforms?))
     )
   end
 
@@ -701,7 +804,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     do: resolve_selector(target, ctx, :dst)
 
   defp destinations(target, ctx),
-    do: target |> resolve_selector(ctx, :dst) |> Enum.reject(& &1.gateway?)
+    do: target |> resolve_selector(ctx, :dst) |> Enum.reject(& &1.platforms?)
 
   defp resolve_selectors(selectors, ctx, mode) do
     selectors
@@ -710,20 +813,20 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   defp resolve_selector("*", ctx, _mode) do
-    Enum.filter(ctx.endpoints, &(is_nil(&1.link_id) and not &1.gateway?))
+    Enum.filter(ctx.endpoints, &(is_nil(&1.link_id) and not &1.platforms?))
   end
 
   defp resolve_selector("autogroup:member", ctx, _mode) do
     Enum.filter(
       ctx.endpoints,
-      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.gateway?)
+      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?)
     )
   end
 
   defp resolve_selector("autogroup:self", ctx, _mode) do
     Enum.filter(
       ctx.endpoints,
-      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.gateway?)
+      &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?)
     )
   end
 

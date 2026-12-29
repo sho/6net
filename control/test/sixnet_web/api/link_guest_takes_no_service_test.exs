@@ -1182,6 +1182,26 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
     defp selections, do: Repo.aggregate(Sixnet.Overlay.OrgEgressEvent, :count)
 
+    # A service, and a device on the network's map, as the tenant is shown
+    # them.
+    defp shown(ctx, service),
+      do: call!(ctx.cred, :get, "/networks/#{ctx.acme}/services/#{service}", 200)
+
+    defp on_the_map(ctx, node) do
+      %{"machines" => machines} = call!(ctx.cred, :get, "/networks/#{ctx.acme}/map", 200)
+      Enum.find(machines, &(&1["node_id"] == node))
+    end
+
+    defp allow_host(ctx, host) do
+      path = "/networks/#{ctx.acme}/exit/allowed-hosts"
+      call!(ctx.cred, :put, path, 200, %{hosts: [host]}, acting(ctx.ada))
+    end
+
+    defp admission(relay_node, source_address) do
+      ask = %{source_address: source_address, host: "example.com", port: 443}
+      Overlay.admit_egress(Repo.get!(Node, relay_node), ask)
+    end
+
     # A case of the consumer's that starts, and the paths it is given to the
     # relay the consumer selected.
     defp case_starts(ctx) do
@@ -1251,6 +1271,11 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
       assert config(ctx.laptop)["egress"] == nil
 
+      # Nor is it said to be the selected one where a service or a device is
+      # shown.
+      refute shown(ctx, relay)["selected_for_egress"]
+      refute on_the_map(ctx, ctx.server)["selected_egress"]
+
       # A case that starts is given no path to it, and is not failed for it.
       {node, given} = case_starts(ctx)
       assert given == {:ok, []}
@@ -1271,6 +1296,10 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
       assert selections() == before
       assert %{"error" => "service_not_selectable"} = exit!(ctx, 409, relay)
       assert {_node, {:ok, [%ReachGrant{basis: :org_egress_selection}]}} = case_starts(ctx)
+
+      %NodeService{node_id: box} = Repo.get!(NodeService, own)
+      assert shown(ctx, own)["selected_for_egress"]
+      assert on_the_map(ctx, box)["selected_egress"]
     end
 
     # Naming the selection again writes nothing and is refused only for a
@@ -1324,6 +1353,85 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
       assert {:ok, %{decision: :admit, fact_id: _}} =
                Overlay.admit_egress(Repo.get!(Node, box), ask)
+    end
+
+    # The relay's second boundary (`Sixnet.Overlay.Egress`): a source is
+    # admitted on a path that stands, and a device that is there by a link is
+    # given none.
+    test "a case that is there by a link is not admitted to the organisation's relay", ctx do
+      own = own_relay!(ctx)
+      exit!(ctx, 200, own)
+      allow_host(ctx, "example.com")
+      %NodeService{node_id: box} = Repo.get!(NodeService, own)
+
+      # A case of the provider's, exported to the consumer, with a path to the
+      # relay written before the rule.
+      id = UUIDv7.generate()
+      subject = "/networks/#{ctx.partner}/subjects/#{id}"
+      call!(ctx.cred, :put, subject, 200, %{kind: "runtime", label: "run"})
+      guest = node!(ctx.partner, %{case_runtime_id: id})
+      tags = "/networks/#{ctx.partner}/nodes/#{guest}/tags"
+      call!(ctx.cred, :put, tags, 200, %{tags: [@export_tag]}, acting(ctx.ops))
+      settle()
+      assert %NodeGrant{status: :active, link_id: link} = guest!(guest, ctx.acme)
+      assert is_binary(link)
+
+      before_the_rule(ctx, guest, fn -> reach(ctx, 201, explicit(guest, own)) end)
+      assert held(ctx, guest) == [{:explicit, :egress, 8443, :active}]
+
+      assert {:ok, %{decision: :refuse, reason: "no_reach_grant"}} =
+               admission(box, address!(ctx.acme, guest))
+
+      # A case of the consumer's own, on the path its start gave it, is
+      # admitted to the same host.
+      {run, {:ok, [%ReachGrant{}]}} = case_starts(ctx)
+      assert {:ok, %{decision: :admit}} = admission(box, address!(ctx.acme, run))
+
+      # With its link revoked the guest's address there is no source at all.
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link}", 200)
+      settle()
+
+      assert {:ok, %{decision: :refuse, reason: "unknown_source"}} =
+               admission(box, address!(ctx.acme, guest))
+    end
+
+    # Whose a place is, is asked of the node's place in the organisation the
+    # relay is in. A box of the consumer's own that the consumer exports to
+    # another network is there by a link, and here in its own right.
+    test "the organisation's own relay on a box it exports elsewhere is its exit as ever", ctx do
+      own = own_relay!(ctx)
+      %NodeService{node_id: box} = Repo.get!(NodeService, own)
+      elsewhere = network!(ctx.cred)
+      slug = Repo.get!(Network, elsewhere).slug
+
+      call!(ctx.cred, :put, "/networks/#{ctx.acme}/policy", 200, %{
+        policy:
+          ~s({"tagOwners":{"#{@export_tag}":["*"]},"exports":[{"to":"#{slug}","dst":["#{@export_tag}"],"ip":["tcp:5432"]}]})
+      })
+
+      tags = "/networks/#{ctx.acme}/nodes/#{box}/tags"
+      call!(ctx.cred, :put, tags, 200, %{tags: [@export_tag]}, acting(ctx.ada))
+
+      %{"token" => token} =
+        call!(ctx.cred, :post, "/networks/#{ctx.acme}/links", 201, %{consumer_slug: slug})
+
+      call!(ctx.cred, :post, "/networks/#{elsewhere}/links/accept", 200, %{token: token})
+      settle()
+      assert %NodeGrant{status: :active, link_id: link} = guest!(box, elsewhere)
+      assert is_binary(link)
+
+      # Selected, and named again.
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+      assert %{"selected_service_id" => ^own} = exit!(ctx, 200, own)
+
+      assert %{"exits" => [%{"service_id" => ^own, "selected" => true}]} = exits(ctx)
+      assert shown(ctx, own)["selected_for_egress"]
+      assert on_the_map(ctx, box)["selected_egress"]
+
+      # A case that starts is given its path, and the relay is answered as
+      # the organisation's.
+      assert {_run, {:ok, [%ReachGrant{basis: :org_egress_selection}]}} = case_starts(ctx)
+      assert {:ok, %{decision: :admit}} = admission(box, address!(ctx.acme, gateway(ctx)))
     end
 
     test "one selected before the rule is cleared as ever", ctx do
