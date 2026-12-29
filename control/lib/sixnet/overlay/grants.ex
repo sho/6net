@@ -53,6 +53,9 @@ defmodule Sixnet.Overlay.Grants do
 
   A place that changes hands is the one exception, because its name says whose
   it is: a link's is `<name>.<provider-slug>`, and the device's own `<name>`.
+  A name a device has had as its own in an organization is not given to another
+  device there, and the device has it again when its place is its own again. The
+  place's events are what say it had it.
 
   ## A place is its device's own or a link's, and may change hands
 
@@ -397,6 +400,10 @@ defmodule Sixnet.Overlay.Grants do
   # nothing reads them (`NodeGrant.tags/1`). As the device's own place again it
   # has them on the terms of any that comes back (`reactivate/3`).
   #
+  # The renders are those of the events: each service and path withdrawn queues
+  # its far ends, and the return the device's node, with the organization's
+  # others where a policy may name it (`enqueue_after_grant_change/1`).
+  #
   # One transaction, so a hand-over that stops part way has not happened.
   defp hand_over(
          actor,
@@ -405,8 +412,7 @@ defmodule Sixnet.Overlay.Grants do
          reason,
          opts
        ) do
-    with {:ok, %NodeGrant{status: :inactive}} <- end_place(actor, place, reason),
-         {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
+    with {:ok, %NodeGrant{status: :inactive}} <- end_place(actor, place, reason) do
       moved = %{
         kind: "reactivated",
         payload: %{
@@ -423,10 +429,26 @@ defmodule Sixnet.Overlay.Grants do
   end
 
   # The name the place had when it was last the device's own, or nil.
-  defp own_label(%NodeGrant{id: grant_id, organization_id: org_id}) do
-    NodeGrantEvent.ledger_spec()
-    |> Ledger.stream(grant_id, Repo, organization_id: org_id)
-    |> NodeGrantReducer.own_label()
+  defp own_label(%NodeGrant{id: grant_id}) do
+    from([event, place] in own_labels(),
+      where: place.id == ^grant_id,
+      order_by: [desc: event.seq],
+      limit: 1,
+      select: fragment("?->>'dns_label'", event.payload)
+    )
+    |> Repo.one()
+  end
+
+  # The events that gave a place that is a link's, active or ended, a label as
+  # its device's own: those that carry one and name no link.
+  defp own_labels do
+    from(event in NodeGrantEvent,
+      join: place in NodeGrant,
+      on: place.id == event.node_grant_id and place.organization_id == event.organization_id,
+      where: not is_nil(place.link_id),
+      where: fragment("?->>'dns_label' IS NOT NULL", event.payload),
+      where: fragment("?->>'link_id' IS NULL", event.payload)
+    )
   end
 
   # The node as this organization's tenant has it: its name is the one the label
@@ -1273,8 +1295,10 @@ defmodule Sixnet.Overlay.Grants do
   its own right, or is to be: `{:ok, :already_member}`, and nothing is written.
   So is any device with an active place of its own there, and a machine's with
   one that has ended. A person's own place that has ended is the link's to take
-  once the person is no member, whatever ended it: it is the same row, on the
-  same host index, under the link's name for it.
+  once the person is no member: it is the same row, on the same host index,
+  under the link's name for it. One an administrator ended is not
+  (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`), and is
+  `{:ok, :already_member}` as well.
 
   The membership is read under the person's lock, which this takes before the
   consumer's. A device that has another owner by then is `{:ok, :left}`, for
@@ -1372,9 +1396,13 @@ defmodule Sixnet.Overlay.Grants do
       %NodeGrant{link_id: nil, status: :inactive} = own when not is_nil(owner_id) ->
         to = %{link_id: link_id, name: desired_label}
 
-        with {:ok, grant, _event_id} <-
-               hand_over(actor, own, to, "its owner is not a member", []),
-             do: {:ok, grant}
+        if UserGrants.ended_by_an_administrator?(own) do
+          {:ok, :already_member}
+        else
+          with {:ok, grant, _event_id} <-
+                 hand_over(actor, own, to, "its owner is not a member", []),
+               do: {:ok, grant}
+        end
 
       %NodeGrant{link_id: nil} ->
         {:ok, :already_member}
@@ -1441,8 +1469,9 @@ defmodule Sixnet.Overlay.Grants do
   new link's sync takes over a guest an older link left (`reactivated`, under
   the consumer's grant lock), and after that the row is the new link's; and it
   is the device's own once its owner is a member. A caller that read the guest
-  earlier and ends it by its id would end a place that is no longer the link's. So the guest is read again under the lock, and left alone as
-  `{:ok, :left}`, with nothing written and nothing queued, unless it is still:
+  earlier and ends it by its id would end a place that is no longer the link's.
+  So the guest is read again under the lock, and left alone as `{:ok, :left}`,
+  with nothing written and nothing queued, unless it is still:
 
     * `only: :under_link` — active under the link the caller read it under;
     * `only: :stray` — that, and the link is still not active.
@@ -1727,15 +1756,30 @@ defmodule Sixnet.Overlay.Grants do
   # unique on the FIRST segment: two Macs called harbor are `harbor.ada` and
   # `harbor-2.ada`, and the person's own name is never the thing misspelt.
   #
+  # A name a device has had as its own here is used, though its place is a
+  # link's now and shows the link's name: the place's events have it. A place
+  # that is its device's own shows its own name, so its events are not read.
+  #
   # `but` is the place being named, whose own label is not taken from it.
   defp mint_dns_label(%Node{name: name}, org_id, but \\ nil) do
-    taken =
+    shown =
       Repo.all(
         from(grant in NodeGrant,
           where: grant.organization_id == ^org_id,
           select: {grant.id, grant.dns_label}
         )
       )
+
+    kept =
+      Repo.all(
+        from([event, place] in own_labels(),
+          where: place.organization_id == ^org_id,
+          select: {place.id, fragment("?->>'dns_label'", event.payload)}
+        )
+      )
+
+    taken =
+      (shown ++ kept)
       |> Enum.reject(fn {id, _label} -> id == but end)
       |> MapSet.new(fn {_id, label} -> label end)
 

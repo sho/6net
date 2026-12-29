@@ -32,7 +32,8 @@ defmodule Sixnet.Overlay.UserGrants do
       that lacks an active one. A grant that reconciliation itself ended
       (its last `deactivated` says "membership ended") is reactivated, see
       `Sixnet.Overlay.Grants.ensure_in_transaction/4`; a grant an admin ended,
-      through `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
+      through `Sixnet.Overlay.deactivate_address/3`, stands and is left alone,
+      by a link as well (`ended_by_an_administrator?/1`).
     * it **ends** the active grants in organizations where the person has no
       live membership at all, as "membership ended". Only in organizations of
       the person's own tenant: their device may be another tenant's as well
@@ -59,9 +60,9 @@ defmodule Sixnet.Overlay.UserGrants do
       where an exported device ordinarily is.
     * where the third step ends the person's own place, the place becomes the
       link's in the same transaction if an active link's export names the
-      device (`Sixnet.Overlay.OrgLinks.take_over/4`). All the places that end
-      are ended first: a device that has left the provider too is exported by
-      it no longer.
+      device (`Sixnet.Overlay.OrgLinks.take_over/4`). All the places that end,
+      of all the person's devices, are ended first: a device that has left the
+      provider too is exported by it no longer, and the exports are read once.
 
   Ending the device's own place in the provider still ends the places the
   provider's links gave it (`Sixnet.Overlay.Grants.deactivate/3`), and a
@@ -436,8 +437,13 @@ defmodule Sixnet.Overlay.UserGrants do
     nodes = Nodes.active_for_user(user.id)
     :ok = lock_nodes_to_revoke(nodes, member_of)
 
-    nodes
-    |> Enum.reduce_while({:ok, %{ensured: [], ended: []}}, fn node, {:ok, acc} ->
+    with {:ok, outcome} <- reconcile_nodes(user, nodes, by_id, member_of, locked),
+         :ok <- leave_to_links(user, outcome.ended, member_of),
+         do: {:ok, outcome}
+  end
+
+  defp reconcile_nodes(user, nodes, by_id, member_of, locked) do
+    Enum.reduce_while(nodes, {:ok, %{ensured: [], ended: []}}, fn node, {:ok, acc} ->
       case reconcile_node(user, node, by_id, member_of, locked) do
         {:ok, outcome} ->
           {:cont,
@@ -513,20 +519,24 @@ defmodule Sixnet.Overlay.UserGrants do
       |> Enum.filter(&ours_to_ensure?(Map.get(by_org, &1)))
 
     with {:ok, ensured} <- ensure_each(node, to_ensure, by_id),
-         {:ok, ended} <- end_each(grants, member_of),
-         :ok <- leave_to_links(node, ended) do
+         {:ok, ended} <- end_each(grants, member_of) do
       {:ok, %{ensured: ensured, ended: ended}}
     end
   end
 
-  # Each place just ended, to a link that exports the device there, if one
-  # does. What cannot be read now the sweep of the links makes good.
-  defp leave_to_links(%Node{id: node_id, user_id: user_id}, ended) do
-    Enum.reduce_while(ended, :ok, fn %NodeGrant{organization_id: org_id}, :ok ->
+  # The places just ended, to the links that export the devices there, where
+  # one does. What cannot be read now the sweep of the links makes good. With no
+  # membership left the devices were let go, and no link has them.
+  defp leave_to_links(%Subject{id: user_id}, ended, member_of) do
+    ended
+    |> Enum.reject(fn _place -> MapSet.size(member_of) == 0 end)
+    |> Enum.group_by(& &1.organization_id, & &1.node_id)
+    |> Enum.sort()
+    |> Enum.reduce_while(:ok, fn {org_id, node_ids}, :ok ->
       organization = Repo.get!(Network, org_id)
 
-      case OrgLinks.take_over(actor(organization), node_id, organization, user_id) do
-        {:ok, _place_or_none} -> {:cont, :ok}
+      case OrgLinks.take_over(actor(organization), node_ids, organization, user_id) do
+        :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
@@ -543,18 +553,35 @@ defmodule Sixnet.Overlay.UserGrants do
   defp ours_to_ensure?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: true
   defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
 
-  defp ours_to_ensure?(%NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id}) do
+  defp ours_to_ensure?(%NodeGrant{} = ended), do: not ended_by_an_administrator?(ended)
+
+  @doc """
+  Whether a place of a device's own that has ended was ended by a decision
+  about the place, and so stands: no membership brings it back, and no link
+  takes it.
+
+  The reason its last `deactivated` gives is what says so. It is not such an
+  end where reconciliation wrote it, or where the network's tenant has claimed
+  the device since. An end nothing recorded is taken for one.
+  """
+  @spec ended_by_an_administrator?(NodeGrant.t()) :: boolean()
+  def ended_by_an_administrator?(%NodeGrant{
+        id: grant_id,
+        node_id: node_id,
+        organization_id: org_id,
+        status: :inactive,
+        link_id: nil
+      }) do
     case last_end(grant_id) do
       {@membership_ended, _ended_at} ->
-        true
+        false
 
       {_reason, ended_at} ->
         claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
-        not is_nil(claim) and DateTime.before?(ended_at, claim.claimed_at)
+        is_nil(claim) or not DateTime.before?(ended_at, claim.claimed_at)
 
-      # An end nothing recorded is not known to be ours.
       nil ->
-        false
+        true
     end
   end
 

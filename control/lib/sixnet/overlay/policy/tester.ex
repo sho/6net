@@ -41,12 +41,13 @@ defmodule Sixnet.Overlay.Policy.Tester do
   policy opens nothing at such a device but by a `link:` rule, within what the
   other side exports, and nothing from it. So its address, a `hosts` alias of
   that address and its own name there are answered as the device itself is: by
-  the edges compiled at it, and there are none once its place has ended. A
-  place's address and name are never given to another device, so they stay that
-  device's then. A place that becomes the device's own, as its person joins, is
-  a device of the organization's own from then on, under its own name. A range names none of these devices, in a test as in a rule:
-  one that no other device is in is given a device at an address in it that no
-  link's device has, and none if there is no such address.
+  the edges compiled at it, and there are none once its place has ended. An
+  ended place keeps its address and its name, and neither is another device's,
+  so they stay that device's then. A place that becomes the device's own, as its
+  person joins, is a device of the organization's own from then on, under its own
+  name. A range names none of these devices, in a test as in a rule: one that no
+  other device is in is given a device at an address in it that no link's device
+  has, and none if there is no such address.
   """
 
   alias Sixnet.Overlay.Network
@@ -324,6 +325,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
           do: claim[:handle] && String.downcase(claim[:handle]),
           else: nil
         ),
+      # No tag names a link's place in any case; its tags are asked for as
+      # everywhere else.
       tags: MapSet.new(NodeGrant.tags(grant)),
       link_id: grant.link_id,
       link_provider_slug: provider_slug,

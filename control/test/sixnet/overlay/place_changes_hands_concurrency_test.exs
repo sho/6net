@@ -264,6 +264,77 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
     end
   end
 
+  describe "what was read before the locks is read again under them:" do
+    test "the owner joins while the link's guest is asked for: the guest waits, and is not made",
+         ctx do
+      test = self()
+
+      joining =
+        Task.async(fn ->
+          unboxed(fn ->
+            Repo.transact(fn ->
+              :ok = UserGrants.lock(ctx.owner.id)
+              AccountsFixtures.organization_membership_fixture(ctx.consumer, ctx.owner)
+              send(test, :held)
+
+              receive do
+                :resume -> {:ok, :joined}
+              after
+                20_000 -> raise "never told to resume"
+              end
+            end)
+          end)
+        end)
+
+      assert_receive :held, 10_000
+      asking = Task.async(fn -> unboxed(fn -> ask_for_the_guest(ctx) end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      send(joining.pid, :resume)
+      assert {:ok, :joined} = Task.await(joining, 20_000)
+      assert {:ok, :already_member} = Task.await(asking, 20_000)
+    end
+
+    test "the device is another person's by then: it is left for the next pass", ctx do
+      own!(ctx)
+      withdrawn!(ctx)
+      {:ok, _left} = unboxed(fn -> leave(ctx) end)
+      assert %NodeGrant{status: :inactive, link_id: nil} = before = place(ctx)
+
+      asking =
+        paused_after(&(&1.source == "node_claims"), fn -> ask_for_the_guest(ctx) end)
+
+      unboxed(fn ->
+        [theirs] = Repo.all(from(c in NodeClaim, where: c.node_id == ^ctx.laptop.id))
+        claims = from(c in NodeClaim, where: c.node_id == ^ctx.phone.id)
+        {1, _} = Repo.update_all(claims, set: [user_id: theirs.user_id])
+      end)
+
+      assert {:ok, :left} = resume(asking)
+      assert place(ctx) == before
+    end
+
+    test "the place becomes the device's own as the provider's end reaches its links' guests",
+         ctx do
+      %NodeGrant{} =
+        there =
+        unboxed(fn ->
+          Repo.get_by!(NodeGrant, node_id: ctx.phone.id, organization_id: ctx.provider.id)
+        end)
+
+      ending =
+        paused_after(
+          &(&1.source == "node_grants" and &1.query =~ ~s(JOIN "org_links") and
+              &1.query =~ ~s("provider_org_id" = )),
+          fn -> Grants.deactivate(actor(), there, "an administrator's decision") end
+        )
+
+      own!(ctx)
+      assert {:ok, %NodeGrant{status: :inactive}} = resume(ending)
+      assert %NodeGrant{status: :active, link_id: nil} = place(ctx)
+    end
+  end
+
   describe "a hand-over is whole or has not happened" do
     test "to the owner: stopped after the end, before the return, it has changed nothing", ctx do
       join!(ctx)
@@ -286,6 +357,37 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
 
       killed_at(ended_and_reading_labels(), fn -> leave(ctx) end)
 
+      assert everything(ctx) == before
+      assert unboxed(fn -> Sixnet.Subjects.live_membership(ctx.consumer.id, ctx.owner.id) end)
+    end
+
+    test "to the link: an error of the database's while the exports are read fails the removal",
+         ctx do
+      own!(ctx)
+      before = everything(ctx)
+
+      # Held with the links read and the exports not, and its connection ended.
+      leaving =
+        paused_after(
+          &(&1.source == "org_links" and &1.query =~ ~s("consumer_org_id" = )),
+          fn ->
+            try do
+              leave(ctx)
+            rescue
+              raised -> {:raised, raised.__struct__}
+            end
+          end
+        )
+
+      unboxed(fn ->
+        Repo.query!("""
+        SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE datname = current_database() AND state = 'idle in transaction'
+        """)
+      end)
+
+      assert {:raised, raised} = resume(leaving)
+      assert raised in [DBConnection.ConnectionError, Postgrex.Error]
       assert everything(ctx) == before
       assert unboxed(fn -> Sixnet.Subjects.live_membership(ctx.consumer.id, ctx.owner.id) end)
     end
@@ -316,6 +418,15 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
   end
 
   defp leave(ctx), do: Roster.end_membership(ctx.owner, ctx.consumer)
+
+  # As a sync or the sweep does, having read no lock.
+  defp ask_for_the_guest(ctx),
+    do: Grants.ensure_link_guest(actor(), ctx.phone.id, ctx.consumer, ctx.link, "phone.p")
+
+  # The provider exports nothing, and the consumer has nothing by the link.
+  defp withdrawn!(ctx) do
+    {:ok, _policy, _checked} = unboxed(fn -> Policies.set(actor(), ctx.provider, "{}") end)
+  end
 
   defp seen(ctx) do
     Node |> Repo.get!(ctx.phone.id) |> Sixnet.Overlay.NodeClaims.seen_in(ctx.consumer.id)

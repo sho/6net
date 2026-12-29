@@ -94,8 +94,10 @@ defmodule Sixnet.Overlay.OrgLinks do
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Overlay.UserGrantWorker
+  alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
   alias Sixnet.Subjects.Membership
+  alias Sixnet.Subjects.Subject
 
   @token_prefix "6nl_"
 
@@ -107,8 +109,8 @@ defmodule Sixnet.Overlay.OrgLinks do
   # ends. What it does not reach is still there on the next pass.
   @stray_batch 500
 
-  # The most people one pass of the sweep queues a reconcile for. Each whose
-  # reconcile has run is no longer found.
+  # The most people one pass of the sweep queues a reconcile for. The next pass
+  # starts after them.
   @owner_batch 500
 
   @doc """
@@ -446,7 +448,8 @@ defmodule Sixnet.Overlay.OrgLinks do
     * for every person whose device is in an open organization with a gateway
       by a link, or was, and who is a live member there, a
       `Sixnet.Overlay.UserGrantWorker` is queued, which makes the place their
-      own; at most #{@owner_batch} people a pass;
+      own; at most `:owners` people a pass (#{@owner_batch} unless told
+      otherwise), taken in turn as the links are (below);
     * for every active link between two open organizations, the guests the
       provider's exports call for and that are missing are made, and the
       guests no longer exported are ended. A person's device whose owner is a
@@ -512,6 +515,12 @@ defmodule Sixnet.Overlay.OrgLinks do
   `nil` when the pass reached every link, and the next pass starts wherever
   it is told to.
 
+  The people whose reconcile is queued take turns in the same way, in the order
+  of their ids from just after `:owners_after`, and `:owners_next` is where the
+  next pass starts. So one whose reconcile fails every time is asked for again
+  once in each round, and holds nobody back: among N such people everyone is
+  asked for within N / #{@owner_batch} passes, rounded up.
+
   ## What it costs, and how long a guest can wait
 
   A pass with nothing to repair is three statements and eight more for each
@@ -535,7 +544,8 @@ defmodule Sixnet.Overlay.OrgLinks do
           ended: non_neg_integer(),
           refused: non_neg_integer(),
           failed: non_neg_integer(),
-          next: Ecto.UUID.t() | nil
+          next: Ecto.UUID.t() | nil,
+          owners_next: Ecto.UUID.t() | nil
         }
   def sweep(actor, opts \\ []) do
     started = System.monotonic_time(:millisecond)
@@ -549,7 +559,7 @@ defmodule Sixnet.Overlay.OrgLinks do
     end
 
     strays = end_strays(actor, Keyword.get(opts, :strays, @stray_batch))
-    :ok = queue_owners()
+    owners_next = queue_owners(opts)
     ring = active_links(Keyword.get(opts, :after))
 
     {counts, last, taken} =
@@ -561,7 +571,10 @@ defmodule Sixnet.Overlay.OrgLinks do
         end
       end)
 
-    Map.put(counts, :next, if(taken < length(ring), do: last))
+    Map.merge(counts, %{
+      next: if(taken < length(ring), do: last),
+      owners_next: owners_next
+    })
   end
 
   defp add(left, right), do: Map.merge(left, right, fn _key, a, b -> a + b end)
@@ -597,14 +610,27 @@ defmodule Sixnet.Overlay.OrgLinks do
     end)
   end
 
-  # A person's reconcile is unique while it waits, so one that has not run
-  # since the last pass is not queued twice.
-  defp queue_owners do
-    link_places_of_members()
-    |> Enum.map(& &1.owner_id)
-    |> Enum.uniq()
-    |> Enum.take(@owner_batch)
-    |> Enum.each(fn owner_id -> {:ok, _job} = UserGrantWorker.enqueue(owner_id) end)
+  # Answers the last person queued for where there are more, and nil where the
+  # pass reached them all. A person's reconcile is unique while it waits, so one
+  # that has not run since the last pass is not queued twice.
+  defp queue_owners(opts) do
+    owners =
+      link_places_of_members()
+      |> Enum.map(& &1.owner_id)
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> from_after(Keyword.get(opts, :owners_after), & &1)
+
+    turn = Enum.take(owners, Keyword.get(opts, :owners, @owner_batch))
+    Enum.each(turn, fn owner_id -> {:ok, _job} = UserGrantWorker.enqueue(owner_id) end)
+
+    if length(turn) < length(owners), do: List.last(turn)
+  end
+
+  # `sorted` from just after `cursor` and round to the start.
+  defp from_after(sorted, cursor, id) do
+    {before, rest} = Enum.split_with(sorted, &(is_binary(cursor) and id.(&1) <= cursor))
+    rest ++ before
   end
 
   @typedoc "A place that is, or was, a link's, of a device whose owner is a live member there."
@@ -742,7 +768,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   end
 
   # Of these nodes, the people's whose own place in the link's consumer has
-  # ended and who are no members there.
+  # ended, not by an administrator, and who are no members there.
   defp ended_of_people(%OrgLink{consumer_org: consumer, provider_org: provider}, node_ids) do
     node_ids = node_ids -- of_members(consumer.id, node_ids)
 
@@ -751,57 +777,87 @@ defmodule Sixnet.Overlay.OrgLinks do
       on: place.node_id == claim.node_id and place.organization_id == ^consumer.id,
       where: claim.node_id in ^node_ids and not is_nil(claim.user_id),
       where: is_nil(place.link_id) and place.status == :inactive,
-      select: {place.node_id, place.dns_label}
+      select: place
     )
     |> Repo.all()
-    |> Enum.map(fn {node_id, label} ->
+    |> Enum.reject(&UserGrants.ended_by_an_administrator?/1)
+    |> Enum.map(fn %NodeGrant{node_id: node_id, dns_label: label} ->
       %{network: consumer, node_id: node_id, label: label, to: provider.slug}
     end)
   end
 
   @doc """
-  Makes the place of a person's device in `consumer`, which the caller has
-  just ended because the person is no member there any more, the place of a
-  link whose export names the device. `{:ok, :none}` where none does.
+  Makes the places of a person's devices in `consumer`, which the caller has
+  just ended because the person is no member there any more, the places of the
+  links whose exports name the devices. A device that none names has no place
+  there.
 
   In the caller's transaction, `Sixnet.Overlay.UserGrants.reconcile_locked/2`'s,
-  so there is no moment between the two in which the device is not there. The
+  so there is no moment between the two in which such a device is not there. The
   caller holds the person's lock and every organization's lock that takes, the
   consumer's among them, and `Sixnet.Overlay.Grants` asks for the consumer's
   again. The links and the exports are read with no lock: a policy, a tag or a
   link that changes meanwhile syncs or ends its own guests after it commits.
 
-  The exports read are those of the providers the device is in, and no others,
-  in the order of the links' ids, up to the first that names it. One read is
-  one provider's nodes: 2 ms at ten of them, 25 ms at 1,000 (`sweep/2`).
+  The exports are read once for all the devices, in six queries however many
+  links there are, and of these devices alone: the time does not go with the
+  nodes of the providers. A device goes to the first link that names it, in the
+  order of the links' ids.
 
-  A provider whose exports cannot be read is logged and passed over, and
-  `sweep/2` tries it again: the person has left the consumer whatever another
-  organization's policy says.
+  A provider whose policy cannot be compiled is logged and passed over: the
+  person has left the consumer whatever another organization's policy says. A
+  device left with no place by that is logged as well, and `sweep/2` gives it
+  one once the policy can be. An error of the database's is raised, and ends the
+  caller's transaction.
   """
-  @spec take_over(term(), Ecto.UUID.t(), Network.t(), Ecto.UUID.t()) ::
-          {:ok, NodeGrant.t() | :none} | {:error, term()}
-  def take_over(_actor, _node_id, %Network{closed_at: closed}, _owner_id)
+  @spec take_over(term(), [Ecto.UUID.t()], Network.t(), Ecto.UUID.t()) :: :ok | {:error, term()}
+  def take_over(_actor, _node_ids, %Network{closed_at: closed}, _owner_id)
       when not is_nil(closed),
-      do: {:ok, :none}
+      do: :ok
 
-  def take_over(actor, node_id, %Network{id: consumer_id} = consumer, owner_id) do
+  def take_over(actor, node_ids, %Network{} = consumer, owner_id) do
+    {exports, unread} = consumer |> links_naming(node_ids) |> exports_of(consumer.slug, node_ids)
+
+    Enum.reduce_while(node_ids, :ok, fn node_id, :ok ->
+      case take_first(actor, node_id, consumer, owner_id, exports) do
+        {:ok, :none} ->
+          if unread != [], do: log_waiting(node_id, consumer)
+          {:cont, :ok}
+
+        {:ok, _taken_or_not_a_links} ->
+          {:cont, :ok}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  # The active links into the consumer from an open provider in which one of the
+  # devices has a place. Whether it is a place an export can name is
+  # `own_places/2`'s to ask.
+  defp links_naming(%Network{id: consumer_id}, node_ids) do
+    placed =
+      from(place in NodeGrant,
+        where: place.node_id in ^node_ids and place.status == :active,
+        select: place.organization_id
+      )
+
     from(link in OrgLink,
       join: provider in assoc(link, :provider_org),
-      join: place in NodeGrant,
-      on:
-        place.organization_id == provider.id and place.node_id == ^node_id and
-          place.status == :active and is_nil(place.link_id),
       where: link.consumer_org_id == ^consumer_id and link.status == :active,
-      where: is_nil(provider.closed_at),
+      where: link.provider_org_id in subquery(placed) and is_nil(provider.closed_at),
       order_by: link.id,
       preload: [provider_org: provider]
     )
     |> Repo.all()
-    |> Enum.reduce_while({:ok, :none}, fn link, none ->
-      with %{^node_id => %{source_label: source_label}} <- exports_or_none(link, consumer),
+  end
+
+  defp take_first(actor, node_id, consumer, owner_id, exports) do
+    Enum.reduce_while(exports, {:ok, :none}, fn {link, exported}, none ->
+      with %{^node_id => %{source_label: source_label}} <- exported,
            label = "#{source_label}.#{link.provider_org.slug}",
-           {:ok, %NodeGrant{}} = taken <-
+           {:ok, taken} <-
              Grants.ensure_link_guest_in_transaction(
                actor,
                node_id,
@@ -809,32 +865,126 @@ defmodule Sixnet.Overlay.OrgLinks do
                {link.id, label},
                owner_id
              ) do
-        {:halt, taken}
+        {:halt, {:ok, taken}}
       else
         %{} -> {:cont, none}
-        {:ok, _not_a_links} -> {:halt, none}
         {:error, reason} when reason in [:link_not_active, :node_not_active] -> {:cont, none}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
   end
 
-  # An error of the database's has ended the caller's transaction and is
-  # raised to it.
-  defp exports_or_none(%OrgLink{} = link, %Network{} = consumer) do
-    compute_provider_exports(link.provider_org_id, consumer.slug)
-  rescue
-    raised in [Postgrex.Error, DBConnection.ConnectionError] ->
-      reraise raised, __STACKTRACE__
+  # What each link exports of these devices, and the links whose provider's
+  # policy could not be compiled. Everything is read before anything is
+  # compiled, so no error of the database's is caught here.
+  defp exports_of([], _consumer_slug, _node_ids), do: {[], []}
 
-    raised ->
-      Logger.error(
-        "link=#{link.id}: the provider's exports could not be read " <>
-          "(#{inspect(raised.__struct__)}), and a device whose owner left the consumer " <>
-          "waits for the sweep"
+  defp exports_of(links, consumer_slug, node_ids) do
+    facts = links |> Enum.map(& &1.provider_org_id) |> facts_about(node_ids)
+
+    Enum.reduce(Enum.reverse(links), {[], []}, fn link, {exports, unread} ->
+      %{policy: policy} = facts = Map.fetch!(facts, link.provider_org_id)
+
+      try do
+        policy |> Compiler.compile_exports(consumer_slug, facts) |> Map.take(node_ids)
+      rescue
+        raised ->
+          Logger.error(
+            "link=#{link.id}: the provider's exports could not be read " <>
+              "(#{inspect(raised.__struct__)})"
+          )
+
+          {exports, [link.id | unread]}
+      else
+        exported -> {[{link, exported} | exports], unread}
+      end
+    end)
+  end
+
+  defp log_waiting(node_id, %Network{id: consumer_id}) do
+    Logger.error(
+      "node=#{node_id} network=#{consumer_id}: the device's owner left the network, and it " <>
+        "has no place there until the links' sweep can read the exports that could not be read"
+    )
+  end
+
+  # What `compute_provider_exports/2` reads, for several providers at once and
+  # for these devices alone.
+  #
+  # An export names a device by facts of the device's own, with one exception: a
+  # bare name is a person's handle where one of that handle has a device in the
+  # provider, and a device's name only otherwise. So the devices of people whose
+  # handle is the name of one of these are read as well.
+  defp facts_about(provider_ids, node_ids) do
+    devices = own_places(provider_ids, dynamic([place], place.node_id in ^node_ids))
+    names = devices |> Enum.map(fn {place, _claim} -> place.dns_label end) |> Enum.uniq()
+
+    namesakes =
+      own_places(
+        provider_ids,
+        dynamic(
+          [user: user],
+          fragment("lower(?)", user.handle) in ^names and is_nil(user.removed_at)
+        )
       )
 
-      %{}
+    places =
+      (devices ++ namesakes)
+      |> Enum.uniq_by(fn {place, _claim} -> place.id end)
+      |> Enum.group_by(fn {place, _claim} -> place.organization_id end)
+
+    services =
+      from(service in NodeService,
+        where: service.organization_id in ^provider_ids and service.node_id in ^node_ids,
+        where: ^NodeService.read_by_policy()
+      )
+      |> Repo.all()
+      |> Enum.group_by(& &1.organization_id)
+
+    policies =
+      from(policy in NetworkPolicy,
+        where: policy.organization_id in ^provider_ids,
+        select: {policy.organization_id, policy.parsed_policy}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    platform_machines = Policies.platform_machines(provider_ids)
+
+    Map.new(provider_ids, fn id ->
+      here = Map.get(places, id, [])
+
+      {id,
+       %{
+         policy: policies[id],
+         grants: Enum.map(here, &elem(&1, 0)),
+         claims: Map.new(here, fn {place, claim} -> {place.node_id, claim} end),
+         services: Map.get(services, id, []),
+         platform_machines: Map.fetch!(platform_machines, id)
+       }}
+    end)
+  end
+
+  # The active places of devices' own in these organizations, each with the
+  # claim its organization's tenant has on the device
+  # (`Sixnet.Overlay.Policies.claims_with_handles/1`).
+  defp own_places(org_ids, which) do
+    from(place in NodeGrant,
+      join: network in assoc(place, :organization),
+      left_join: claim in NodeClaim,
+      on:
+        claim.node_id == place.node_id and is_nil(claim.ended_at) and
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
+      left_join: user in Subject,
+      as: :user,
+      on: user.id == claim.user_id,
+      where: place.organization_id in ^org_ids,
+      where: place.status == :active and is_nil(place.link_id),
+      where: ^which,
+      preload: [organization: network],
+      select: {place, %{user_id: claim.user_id, handle: user.handle}}
+    )
+    |> Repo.all()
   end
 
   # One guest's write. In the sweep it is a transaction of its own, so
@@ -868,18 +1018,15 @@ defmodule Sixnet.Overlay.OrgLinks do
   # The active links between two open organizations, in the order of their
   # ids from just after `cursor` and round to the start.
   defp active_links(cursor) do
-    links =
-      from(l in OrgLink,
-        join: p in assoc(l, :provider_org),
-        join: c in assoc(l, :consumer_org),
-        where: l.status == :active and is_nil(p.closed_at) and is_nil(c.closed_at),
-        order_by: l.id,
-        preload: [provider_org: p, consumer_org: c]
-      )
-      |> Repo.all()
-
-    {before, rest} = Enum.split_with(links, &(is_binary(cursor) and &1.id <= cursor))
-    rest ++ before
+    from(l in OrgLink,
+      join: p in assoc(l, :provider_org),
+      join: c in assoc(l, :consumer_org),
+      where: l.status == :active and is_nil(p.closed_at) and is_nil(c.closed_at),
+      order_by: l.id,
+      preload: [provider_org: p, consumer_org: c]
+    )
+    |> Repo.all()
+    |> from_after(cursor, & &1.id)
   end
 
   # `:sync` asks every exported node for its guest and always renders, for a
@@ -896,7 +1043,8 @@ defmodule Sixnet.Overlay.OrgLinks do
       exported = compute_provider_exports(provider.id, consumer.slug)
       guests = active_guests(link)
 
-      # In the consumer in their own right, or to be.
+      # In the consumer in their own right, or to be. The writer asks this
+      # again under its locks; here it saves asking the writer.
       theirs = Map.drop(exported, of_members(consumer.id, Map.keys(exported)))
 
       wanted =
@@ -970,10 +1118,10 @@ defmodule Sixnet.Overlay.OrgLinks do
   end
 
   # The exported nodes that need nothing made in the consumer: one with an
-  # active place of its own there, which a guest never replaces; a machine's
-  # with one that has ended; one whose guest is active under this link; and one
-  # whose guest is active under another link that is itself active, which is
-  # left to that link.
+  # active place of its own there, which a guest never replaces; one whose own
+  # there has ended, where it is a machine's or an administrator ended it; one
+  # whose guest is active under this link; and one whose guest is active under
+  # another link that is itself active, which is left to that link.
   defp placed(%OrgLink{id: link_id, consumer_org_id: consumer_id}, node_ids) do
     from(g in NodeGrant,
       left_join: l in OrgLink,
@@ -982,11 +1130,19 @@ defmodule Sixnet.Overlay.OrgLinks do
       on: claim.node_id == g.node_id,
       where: g.organization_id == ^consumer_id and g.node_id in ^node_ids,
       where:
-        (is_nil(g.link_id) and (g.status == :active or is_nil(claim.user_id))) or
+        is_nil(g.link_id) or
           (g.status == :active and (g.link_id == ^link_id or l.status == :active)),
-      select: g.node_id
+      select: {g, claim.user_id}
     )
     |> Repo.all()
+    |> Enum.filter(fn
+      {%NodeGrant{link_id: nil, status: :inactive} = own, owner_id} ->
+        is_nil(owner_id) or UserGrants.ended_by_an_administrator?(own)
+
+      _active ->
+        true
+    end)
+    |> Enum.map(fn {place, _owner_id} -> place.node_id end)
   end
 
   defp refused(source, link_id, node_id, reason) do

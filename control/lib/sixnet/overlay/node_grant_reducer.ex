@@ -59,21 +59,6 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
     Enum.reduce(events, @initial, &apply_event/2)
   end
 
-  @doc """
-  The label of the grant when it was last the device's own and not a link's,
-  or `nil` if it never was.
-  """
-  @spec own_label([map()]) :: String.t() | nil
-  def own_label(events) when is_list(events) do
-    {_state, label} =
-      Enum.reduce(events, {@initial, nil}, fn event, {state, label} ->
-        state = apply_event(event, state)
-        {state, if(is_nil(state.link_id), do: state.dns_label, else: label)}
-      end)
-
-    label
-  end
-
   defp apply_event(event, state) do
     apply_kind(Map.fetch!(event, :kind), Map.fetch!(event, :payload) || %{}, state)
   end

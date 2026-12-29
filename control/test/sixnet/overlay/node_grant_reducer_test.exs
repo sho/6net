@@ -100,9 +100,6 @@ defmodule Sixnet.Overlay.NodeGrantReducerTest do
 
       assert %{status: :active, link_id: "link-2", dns_label: "phone.other", host_index: 7} =
                NodeGrantReducer.reduce(events ++ back)
-
-      # The label it had when it was last its own.
-      assert NodeGrantReducer.own_label(events ++ back) == "phone"
     end
 
     test "keeps both where its return names neither" do
@@ -110,8 +107,6 @@ defmodule Sixnet.Overlay.NodeGrantReducerTest do
 
       assert %{status: :active, link_id: "link-1", dns_label: "phone.partner"} =
                NodeGrantReducer.reduce(events)
-
-      assert NodeGrantReducer.own_label(events) == nil
     end
   end
 

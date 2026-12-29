@@ -32,9 +32,12 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrants
+  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.Renders
   alias Sixnet.Overlay.Services
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Overlay.UserGrants
@@ -429,19 +432,26 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert %{made: 0} = sweep()
     end
 
-    test "a place an admin ended before is the link's once they have left", ctx do
+    test "a place an administrator ended is nobody's: not the link's then, nor its own again",
+         ctx do
       actor = Actor.system(:test, network_id: ctx.acme)
       {:ok, _ended} = Grants.deactivate(actor, grant(ctx.phone, ctx.acme), "an admin's decision")
+      story = story(ctx)
 
-      # While they are a member the admin's end stands, and no link goes round
-      # it.
+      stands = fn ->
+        assert %{made: 0, ended: 0, refused: 0} = sweep()
+        assert :ok = OrgLinks.sync_provider(Actor.system(:test), ctx.partner)
+        assert report() == "nothing changes hands\n"
+        assert %NodeGrant{status: :inactive, link_id: nil} = grant(ctx.phone, ctx.acme)
+        assert story(ctx) == story
+      end
+
       reconciled!(ctx)
-      assert %{made: 0, ended: 0} = sweep()
-      assert %NodeGrant{status: :inactive, link_id: nil} = grant(ctx.phone, ctx.acme)
-
+      stands.()
       left!(ctx)
-      assert %{made: 1} = sweep()
-      the_links!(ctx)
+      stands.()
+      joins!(ctx)
+      stands.()
     end
 
     test "a provider whose exports cannot be read does not hold them there", ctx do
@@ -452,7 +462,9 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       )
 
       log = capture_log(fn -> left!(ctx) end)
-      assert log =~ "link=#{ctx.link_id}"
+      assert log =~ "link=#{ctx.link_id}: the provider's exports could not be read"
+      assert log =~ "node=#{ctx.phone} network=#{ctx.acme}: "
+      assert log =~ "no place there until the links' sweep can read"
 
       # By ids alone: no name, and nothing of the provider's policy.
       for word <- [ctx.acme_org.slug, ctx.partner_org.slug, ctx.own_name, "exports\" =>"],
@@ -485,6 +497,82 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert name == "#{ctx.own_name}.#{second.slug}"
     end
 
+    test "a second link takes it when the first cannot be read, and nothing waits", ctx do
+      second = second_link!(ctx)
+
+      Repo.update_all(from(p in NetworkPolicy, where: p.organization_id == ^ctx.partner),
+        set: [parsed_policy: %{"exports" => [%{"to" => ctx.acme_org.slug}]}]
+      )
+
+      log = capture_log(fn -> left!(ctx) end)
+      assert grant(ctx.phone, ctx.acme).link_id == second.id
+      assert log =~ "link=#{ctx.link_id}: the provider's exports could not be read"
+      refute log =~ "no place there"
+    end
+
+    test "a provider that is closed gives it no place, until it reopens", ctx do
+      call!(ctx.cred, :put, "/networks/#{ctx.partner}/closure", 200)
+
+      left!(ctx)
+      assert %NodeGrant{status: :active} = grant(ctx.phone, ctx.partner)
+      assert %NodeGrant{status: :inactive, link_id: nil} = grant(ctx.phone, ctx.acme)
+      assert %{made: 0} = sweep()
+
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/closure", 200)
+      sweep()
+      the_links!(ctx)
+    end
+
+    # What a removal reads of the exports is of the person's devices alone. The
+    # sweep reads the whole provider, and would make or end what differs.
+    test "it has the place the whole of the provider's export says, whatever the export names",
+         ctx do
+      # A device is named by a handle first: `cam` is a person with a device in
+      # the provider, and the name of the phone there.
+      cam = UUIDv7.generate()
+      call!(ctx.cred, :put, "/people/#{cam}", 200, %{label: "cam", handle: "cam"})
+      call!(ctx.cred, :put, "/networks/#{ctx.partner}/members/#{cam}", 200)
+      cams = node!(ctx.partner, %{user_id: cam})
+      name_there = from(g in NodeGrant, where: g.id == ^grant(ctx.phone, ctx.partner).id)
+
+      for {label, exported, names_it?} <- [
+            {ctx.own_name, "*", true},
+            {ctx.own_name, "tag:shared-db", true},
+            {ctx.own_name, "autogroup:member", true},
+            {ctx.own_name, "user:#{ctx.ops}", true},
+            {ctx.own_name, "ops@partner.test", true},
+            {ctx.own_name, "group:them", true},
+            {ctx.own_name, "here", true},
+            {ctx.own_name, address!(ctx.partner, ctx.phone), true},
+            {ctx.own_name, ctx.own_name, true},
+            {ctx.own_name, "user:#{cam}", false},
+            {ctx.own_name, "another", false},
+            {"cam", "cam", false}
+          ] do
+        Repo.update_all(name_there, set: [dns_label: label])
+
+        policy = %{
+          groups: %{"group:them": ["ops@partner.test"]},
+          hosts: %{here: address!(ctx.partner, ctx.phone)},
+          tagOwners: %{"tag:shared-db": ["*"]},
+          exports: [%{to: ctx.acme_org.slug, dst: [exported], ip: ["tcp:5432"]}]
+        }
+
+        call!(ctx.cred, :put, "/networks/#{ctx.partner}/policy", 200, %{
+          policy: Jason.encode!(policy)
+        })
+
+        joins!(ctx)
+        left!(ctx)
+        assert %NodeGrant{} = place = grant(ctx.phone, ctx.acme)
+        assert {exported, place.status == :active} == {exported, names_it?}
+        assert %{made: 0, ended: 0, refused: 0, failed: 0} = sweep()
+        assert grant(ctx.phone, ctx.acme) == place
+      end
+
+      assert %NodeGrant{status: :active} = grant(cams, ctx.acme)
+    end
+
     # Another organisation the owner is in, which exports everything to the
     # consumer.
     defp second_link!(ctx) do
@@ -504,6 +592,167 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       call!(ctx.cred, :post, "/networks/#{ctx.acme}/links/accept", 200, %{token: token})
       %{id: id, slug: Repo.get!(Network, provider).slug}
     end
+  end
+
+  describe "a name a device has had as its own" do
+    setup ctx do
+      joins!(ctx)
+      own!(ctx)
+      :ok
+    end
+
+    defp named!(ctx, name, owner) do
+      actor = Actor.system(:test, network_id: ctx.acme)
+      {_node, place} = granted_node_fixture(actor, %{user_id: owner}, name: name)
+      place
+    end
+
+    test "is not given to another device, and is its own again when its place is", ctx do
+      left!(ctx)
+      assert grant(ctx.phone, ctx.acme).dns_label == ctx.link_name
+
+      assert named!(ctx, ctx.own_name, ctx.ada_id).dns_label == "#{ctx.own_name}-2"
+      assert named!(ctx, ctx.own_name, ctx.ada_id).dns_label == "#{ctx.own_name}-3"
+
+      joins!(ctx)
+      assert grant(ctx.phone, ctx.acme).dns_label == ctx.own_name
+    end
+
+    test "is kept for it where its place, the link's since, has ended", ctx do
+      left!(ctx)
+      revoke_link!(ctx)
+
+      assert %NodeGrant{status: :inactive, link_id: link, dns_label: name} =
+               grant(ctx.phone, ctx.acme)
+
+      assert {link, name} == {ctx.link_id, ctx.link_name}
+
+      assert named!(ctx, ctx.own_name, ctx.ada_id).dns_label == "#{ctx.own_name}-2"
+
+      joins!(ctx)
+      assert grant(ctx.phone, ctx.acme).dns_label == ctx.own_name
+    end
+
+    test "is the one it had, though the device has been renamed", ctx do
+      left!(ctx)
+      node = Repo.get!(Node, ctx.phone)
+
+      {:ok, _renamed} =
+        Nodes.rename(Actor.system(:test, network_id: ctx.partner), node, "renamed")
+
+      joins!(ctx)
+      assert grant(ctx.phone, ctx.acme).dns_label == ctx.own_name
+    end
+
+    test "is each device's, of two a person has under one name", ctx do
+      actor = Actor.system(:test, network_id: ctx.partner)
+      {tablet, _place} = granted_node_fixture(actor, %{user_id: ctx.ops}, name: ctx.own_name)
+      tag!(ctx, tablet.id)
+      reconciled!(ctx)
+
+      names = fn -> for id <- [ctx.phone, tablet.id], do: grant(id, ctx.acme).dns_label end
+      assert names.() == [ctx.own_name, "#{ctx.own_name}-2"]
+
+      # The second is the first to come back.
+      left!(ctx)
+      slug = ctx.partner_org.slug
+      assert names.() == ["#{ctx.own_name}.#{slug}", "#{ctx.own_name}-2.#{slug}"]
+      joined!(ctx)
+
+      for id <- [tablet.id, ctx.phone] do
+        node = Repo.get!(Node, id)
+        assert {:ok, _own} = Grants.ensure(Actor.system(:test), node, consumer(ctx))
+      end
+
+      assert names.() == [ctx.own_name, "#{ctx.own_name}-2"]
+    end
+  end
+
+  # What a hand-over queues is what changes the World and the config of every
+  # node it touches, so that none waits for the reconciler.
+  describe "once the queue is empty, every node has what a render would give it now," do
+    for policy? <- [true, false] do
+      test "in a network with #{if policy?, do: "a", else: "no"} policy, after each move", ctx do
+        ada = "ada@acme.test"
+
+        if unquote(policy?) do
+          # The laptop reaches the phone by each of its names.
+          call!(ctx.cred, :put, "/networks/#{ctx.acme}/policy", 200, %{
+            policy:
+              Jason.encode!(%{
+                grants: [
+                  %{src: [ada], dst: ["link:#{ctx.partner_org.slug}/*"], ip: ["tcp:5432"]},
+                  %{src: [ada], dst: [ctx.own_name], ip: ["tcp:7000"]}
+                ]
+              })
+          })
+        else
+          call!(ctx.cred, :delete, "/networks/#{ctx.acme}/policy", 200)
+        end
+
+        settle()
+        emptied_queue()
+
+        own = fn ->
+          joins!(ctx)
+          %{"id" => id} = put_service(ctx, 200, 22, "ssh")
+          open_path(ctx, 201, ctx.ada_laptop, id)
+        end
+
+        for {move, link_id} <- [
+              {own, nil},
+              {fn -> left!(ctx) end, ctx.link_id},
+              {fn -> joins!(ctx) end, nil},
+              {fn -> left!(ctx) end, ctx.link_id},
+              {fn -> revoke_link(ctx) end, ctx.link_id},
+              {own, nil},
+              {fn -> left!(ctx) end, nil},
+              {fn -> link_again!(ctx) end, :another},
+              {fn -> joins!(ctx) end, nil}
+            ] do
+          move.()
+          Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
+
+          place = grant(ctx.phone, ctx.acme)
+
+          if link_id == :another,
+            do: assert(place.link_id),
+            else: assert(place.link_id == link_id)
+
+          assert Renders.stale_node_ids(slack_seconds: 0) == []
+          everyone = Repo.all(from(g in NodeGrant, distinct: true, select: g.node_id))
+          had = documents(everyone)
+          for node <- everyone, do: render(node)
+          assert documents(everyone) == had
+
+          for node <- [ctx.phone, ctx.ada_laptop, Grants.gateway_service(ctx.acme).node_id],
+              do: assert({%{}, %{}} = had[node])
+        end
+      end
+    end
+
+    defp revoke_link(ctx),
+      do: call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)
+
+    defp link_again!(ctx) do
+      %{"token" => token} =
+        call!(ctx.cred, :post, "/networks/#{ctx.partner}/links", 201, %{
+          consumer_slug: ctx.acme_org.slug
+        })
+
+      call!(ctx.cred, :post, "/networks/#{ctx.acme}/links/accept", 200, %{token: token})
+    end
+
+    # The newest World and config of each node. A render that would change
+    # neither writes neither.
+    defp documents(nodes) do
+      Map.new(nodes, fn node ->
+        {node, {document(Store.latest_world(node)), document(Store.latest_config(node))}}
+      end)
+    end
+
+    defp document(nil), do: nil
+    defp document(revision), do: Map.take(revision, [:id, :rendered])
   end
 
   describe "the sweep repairs what a reconcile missed" do
@@ -532,6 +781,20 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert_enqueued(worker: UserGrantWorker, args: %{user_id: ctx.ops})
       reconciled!(ctx)
       own!(ctx)
+    end
+
+    test "nobody is queued for a closed network, whatever membership it still has", ctx do
+      joined!(ctx)
+      Repo.delete_all(Oban.Job)
+      network = from(n in Network, where: n.id == ^ctx.acme)
+      Repo.update_all(network, set: [closed_at: DateTime.utc_now()])
+
+      sweep()
+      assert all_enqueued(worker: UserGrantWorker) == []
+
+      Repo.update_all(network, set: [closed_at: nil])
+      sweep()
+      assert [_one] = all_enqueued(worker: UserGrantWorker)
     end
 
     test "a member's device that is exported and has no place there is asked for no guest", ctx do
@@ -730,9 +993,14 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
 
     test "names one that becomes a link's, which the sweep then does", ctx do
       joins!(ctx)
-      actor = Actor.system(:test, network_id: ctx.acme)
-      {:ok, _ended} = Grants.deactivate(actor, grant(ctx.phone, ctx.acme), "an admin's decision")
+      path = "/networks/#{ctx.partner}/nodes/#{ctx.phone}/tags"
+      call!(ctx.cred, :put, path, 200, %{tags: []}, acting(ctx.ops))
       left!(ctx)
+
+      # The export names it again, and nothing has synced that.
+      Repo.update_all(from(g in NodeGrant, where: g.id == ^grant(ctx.phone, ctx.partner).id),
+        set: [tags: ["tag:shared-db"]]
+      )
 
       assert report() == """
              Places of a device's own that have ended and become a link's, as its owner is no member:

@@ -3698,8 +3698,9 @@ scenario_y() {
 # organisations").
 
 # called NETWORK DEVICE NAME: the organisation comes to give the device's
-# address that name, in half a minute at most: the place changes hands in a
-# job.
+# address that name, in half a minute at most: as its person joins, the place
+# changes hands in a job. It does not say how soon. That the place is the link's
+# when a removal has answered is held by the control plane's own tests.
 called() {
   local got deadline=$((SECONDS + 30))
   until
@@ -3751,7 +3752,7 @@ scenario_z() {
   reaches "it shares another port there, as a member's device does, and is reached on it" z2 "$from" z1 "$there" 8081
   holds z1 "$own" "$there"
 
-  # And leaves it. The place is the link's when the call is answered.
+  # And leaves it: the device comes to be there by the link again.
   api_ok DELETE "/networks/$south/members/$nora" > /dev/null
   called "$south" z1 "$name.z-north"
   denied "$south" z2 z1 8081

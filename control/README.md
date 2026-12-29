@@ -396,14 +396,15 @@ there, and by a link otherwise (see [`docs/policy.md`](../docs/policy.md),
     bin/sixnet eval 'Sixnet.Release.link_place_report()'
 
 It writes nothing. `nothing changes hands` is the whole of it where nothing
-does. Otherwise it lists each device under one of three headings:
+does. Otherwise it lists each device under one of three headings, and what it
+could not read apart:
 
 - **Places by a link that become the device's own.** The device's owner is a
-  member of the network. Under it is each path a `link:` rule opens to the
-  device now. Those stop. The device's name there loses the provider's slug,
-  and the network's rules for its members' devices apply to it. Tell the
-  tenant before the deploy: a path that is still wanted needs a rule that names
-  the device or its owner.
+  member of the network. A `link:` rule opens nothing to a member's device, so
+  the paths printed under it stop. The device's name there is without the
+  provider's slug, and the network's rules for its members' devices apply to
+  it. Tell the tenant before the deploy: a path that is still wanted needs a
+  rule that names the device or its owner.
 - **Places of a device's own that have ended and become a link's.** The
   device's owner is no member, and an active link's export names it. The
   `link:` rules of the network open to it what the export allows.
@@ -413,12 +414,17 @@ does. Otherwise it lists each device under one of three headings:
   before the deploy, and report it.
 
 **2. Deploy.** There is no migration, and nothing to run after it. The links'
-sweep runs once a minute. Its first pass makes the places of the second list
-the link's, and queues a reconcile of each owner in the other two.
+sweep runs once a minute. It makes the places of the second list the link's,
+and queues a reconcile of each owner in the other two, 500 people a pass. A
+device that becomes its owner's own while instances of the release before this
+one still serve may be named with a number after its name. There is nothing to
+do about it: that is its name from then on.
 
-**3. Run the report again** after two minutes, when only this release runs. It
-says `nothing changes hands`. A device it still lists has a write that is
-refused each time: the log has an error line with its link or its owner's job.
+**3. Run the report again** when only this release runs, two minutes after the
+deploy and a minute more for each further 500 people in the first and third
+lists. It says `nothing changes hands`. A device it still lists has a write
+that is refused each time, which holds no other device back: the log has an
+error line with its link or its owner's job.
 
 ### Rolling back to this release from a later one
 

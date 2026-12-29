@@ -320,7 +320,9 @@ changes hands:
   does, it has no place there.
 
 Either way it keeps its address, and the name it had the other way stops
-resolving. What was opened for it the one way is not carried over: its
+resolving. A name a device has had as its own in an organisation is not given
+to another device there, and the device has it again when its place is its own
+again. What was opened for it the one way is not carried over: its
 services in the consumer and the paths to and from it end, and are declared
 and allowed again if they are wanted. Tags the consumer set on it as a
 member's device are kept while it is there by a link, when nothing reads

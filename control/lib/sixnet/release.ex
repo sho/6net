@@ -1158,10 +1158,10 @@ defmodule Sixnet.Release do
       3 places change hands, in 1 networks
 
   The running service does all three by itself, from
-  `Sixnet.Overlay.LinkSweepWorker`, within a minute or two of the deploy:
-  there is nothing to run. Tell the tenant of the first list before it. What a
-  `link:` rule let through to such a device stops, and what the network's
-  other rules give it, as a member's device, starts.
+  `Sixnet.Overlay.LinkSweepWorker`, which takes a minute for each 500 owners:
+  there is nothing to run. Tell the tenant of the first list before the deploy.
+  A `link:` rule opens nothing to a member's device, and the network's other
+  rules are for it as for any other.
 
   `UNREAD` is a link whose provider's exports could not be read, or a network
   whose policy could not be: the report says nothing of what they would add.
