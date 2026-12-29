@@ -72,6 +72,49 @@ defmodule Sixnet.Overlay.NodeGrantReducerTest do
     assert %{status: :active, host_index: 7, dns_label: "harbor.ada"} = state
   end
 
+  describe "a grant that changes hands" do
+    @granted %{
+      "node_id" => "n-1",
+      "organization_id" => "org-1",
+      "host_index" => 7,
+      "dns_label" => "phone.partner",
+      "link_id" => "link-1"
+    }
+
+    test "takes the link and the label its return carries, on the address it had" do
+      events = [
+        event("granted", @granted),
+        event("tags_set", %{"tags" => ["tag:db"]}),
+        event("deactivated", %{"reason" => "its owner is a member"}),
+        event("reactivated", %{"link_id" => nil, "dns_label" => "phone"})
+      ]
+
+      own = NodeGrantReducer.reduce(events)
+      assert %{status: :active, link_id: nil, dns_label: "phone", host_index: 7} = own
+      assert own.tags == ["tag:db"]
+
+      back = [
+        event("deactivated", %{"reason" => "membership ended"}),
+        event("reactivated", %{"link_id" => "link-2", "dns_label" => "phone.other"})
+      ]
+
+      assert %{status: :active, link_id: "link-2", dns_label: "phone.other", host_index: 7} =
+               NodeGrantReducer.reduce(events ++ back)
+
+      # The label it had when it was last its own.
+      assert NodeGrantReducer.own_label(events ++ back) == "phone"
+    end
+
+    test "keeps both where its return names neither" do
+      events = [event("granted", @granted), event("deactivated", %{}), event("reactivated", %{})]
+
+      assert %{status: :active, link_id: "link-1", dns_label: "phone.partner"} =
+               NodeGrantReducer.reduce(events)
+
+      assert NodeGrantReducer.own_label(events) == nil
+    end
+  end
+
   test "a grant taken up again returns on the very same host index" do
     state =
       NodeGrantReducer.reduce([

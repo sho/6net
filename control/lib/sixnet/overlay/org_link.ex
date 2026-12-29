@@ -13,12 +13,10 @@ defmodule Sixnet.Overlay.OrgLink do
 
   ## A link's row is never deleted
 
-  A revoked link stays as a row. `node_grants.link_id` is `ON DELETE SET
-  NULL`, and a grant with no `link_id` reads everywhere as one of the
-  consumer's own: a deleted link would turn its guests into ordinary grants
-  in the consumer. Nothing deletes a link's row today, nor a network's,
-  which would take its links with it (`ON DELETE CASCADE`). Whatever comes
-  to delete either has to end the link's guests first.
+  A revoked link stays as a row, and the database refuses to delete one that a
+  place names (`node_grants.link_id` has no `ON DELETE` action): a place with
+  no `link_id` is its device's own. Nothing deletes a link's row, nor a
+  network's, which would take its links with it.
   """
 
   use Sixnet.Schema

@@ -290,12 +290,33 @@ it, and allowing a connection it was refused opens nothing. A relay on it is
 not an exit the consumer can select.
 
 A device that is there by a link stays for as long as the link stands and the
-export names it. It is not there by its owner's membership, and a person whose
-device is exported is ordinarily no member of the consumer. Their joining or
-leaving the consumer, or a third organisation, leaves the device where the
-link put it. The provider is another matter: the device goes from the consumer
+export names it. The provider ends it too: the device goes from the consumer
 when its place in the provider ends, as it does when its owner leaves the
 provider.
+
+A device has one place in an organisation. A person's device is in the
+consumer in its own right for as long as the person is a member there. While
+they are not, it is there by a link that exports it, if there is one. So when
+a person whose device is exported joins the consumer or leaves it, the place
+changes hands:
+
+- **They join.** The device is theirs there: its name is `<name>`, it takes
+  services and is given paths as any member's device is, and the consumer's
+  rules for its owner, its tags and `*` match it. A `link:` rule stops
+  matching it.
+- **They leave.** If a link's export names the device it is there by the link
+  again, as `<name>.<provider-slug>`, and `link:` rules match it. If none
+  does, it has no place there.
+
+Either way it keeps its address, and the name it had the other way stops
+resolving. What was opened for it the one way is not carried over: its
+services in the consumer and the paths to and from it end, and are declared
+and allowed again if they are wanted. Tags the consumer set on it as a
+member's device are kept while it is there by a link, when nothing reads
+them, and are its tags again if the person comes back under the same claim.
+
+A machine belongs to an organisation and not to a person, so an exported
+server stays there by the link whoever joins or leaves.
 
 Either organisation may revoke the link, with `6net link revoke`, and the
 provider may change or remove its export. Either ends the access. A device

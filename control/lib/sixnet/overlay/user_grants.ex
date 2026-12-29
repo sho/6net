@@ -48,16 +48,25 @@ defmodule Sixnet.Overlay.UserGrants do
   ## A place that is a link's
 
   A device may also be in an organization because another exports it there
-  over a link (`NodeGrant.link_id`, `Sixnet.Overlay.OrgLinks`). That place
-  follows the export and the link, not its owner's memberships, and it is the
-  link's to make and to end. So the second and third steps leave it as it
-  is: one that is active is not ended where its owner is no member, which is
-  where an exported device ordinarily is, and one that has ended is not
-  brought back where they are one, whatever ended it. `ensure_member_grant/4`
-  answers `:obsolete` for it. Ending the device's own place in the provider still
-  ends the places the provider's links gave it
-  (`Sixnet.Overlay.Grants.deactivate/3`), and a person's last membership
-  ending still lets the device go, with every place it holds in the tenant.
+  over a link (`NodeGrant.link_id`, `Sixnet.Overlay.OrgLinks`). It has one
+  place there, and a membership outranks a link:
+
+    * where the person is a live member, the second step makes a link's place
+      their own, active or ended, and `ensure_member_grant/4` does the same.
+      `Sixnet.Overlay.Grants` ("A place is its device's own or a link's") says
+      what that takes with it.
+    * where the person is no member, a link's place is left as it is. That is
+      where an exported device ordinarily is.
+    * where the third step ends the person's own place, the place becomes the
+      link's in the same transaction if an active link's export names the
+      device (`Sixnet.Overlay.OrgLinks.take_over/4`). All the places that end
+      are ended first: a device that has left the provider too is exported by
+      it no longer.
+
+  Ending the device's own place in the provider still ends the places the
+  provider's links gave it (`Sixnet.Overlay.Grants.deactivate/3`), and a
+  person's last membership ending still lets the device go, with every place
+  it holds in the tenant.
 
   Idempotent; a second run answers `{:ok, %{ensured: [], ended: []}}`.
 
@@ -97,6 +106,7 @@ defmodule Sixnet.Overlay.UserGrants do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.NodeSubject
@@ -309,6 +319,26 @@ defmodule Sixnet.Overlay.UserGrants do
   end
 
   @doc """
+  Whether the person is a live member of the network, read under their lock:
+  the transaction holds it already, or takes it here if nobody else has it.
+
+  For a writer that decides by a membership with organizations' locks in hand,
+  and so may not wait for this one (`lock/1` comes before them). It never
+  waits: `false` where another transaction has the lock, as that one is
+  changing what the answer would be read from, and queues a reconcile of the
+  person that decides it again.
+  """
+  @spec member_under_lock?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  def member_under_lock?(org_id, user_id) do
+    %{rows: [[held?]]} =
+      Repo.query!("SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))", [
+        "user_grants:" <> user_id
+      ])
+
+    held? and not is_nil(Subjects.live_membership(org_id, user_id))
+  end
+
+  @doc """
   Locks the full organization set after the person lock, enrollment before grant
   ledgers, and answers the set: what `reconcile_locked/2` may work in.
   """
@@ -483,9 +513,23 @@ defmodule Sixnet.Overlay.UserGrants do
       |> Enum.filter(&ours_to_ensure?(Map.get(by_org, &1)))
 
     with {:ok, ensured} <- ensure_each(node, to_ensure, by_id),
-         {:ok, ended} <- end_each(grants, member_of) do
+         {:ok, ended} <- end_each(grants, member_of),
+         :ok <- leave_to_links(node, ended) do
       {:ok, %{ensured: ensured, ended: ended}}
     end
+  end
+
+  # Each place just ended, to a link that exports the device there, if one
+  # does. What cannot be read now the sweep of the links makes good.
+  defp leave_to_links(%Node{id: node_id, user_id: user_id}, ended) do
+    Enum.reduce_while(ended, :ok, fn %NodeGrant{organization_id: org_id}, :ok ->
+      organization = Repo.get!(Network, org_id)
+
+      case OrgLinks.take_over(actor(organization), node_id, organization, user_id) do
+        {:ok, _place_or_none} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   # No grant yet is placed; an ended one is brought back only if
@@ -493,11 +537,11 @@ defmodule Sixnet.Overlay.UserGrants do
   # Letting a device go ends every grant it had, and a person who joins with it
   # again is starting over: no admin has ended the place it is asking for.
   #
-  # A place a link made is never ours, whatever ended it: the link's sweep
-  # brings it back while the link stands (`Sixnet.Overlay.OrgLinks`).
+  # A place that is a link's is to be the person's own, active or ended: this
+  # is asked only where they are a member.
   defp ours_to_ensure?(nil), do: true
+  defp ours_to_ensure?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: true
   defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
-  defp ours_to_ensure?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: false
 
   defp ours_to_ensure?(%NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id}) do
     case last_end(grant_id) do
@@ -561,7 +605,8 @@ defmodule Sixnet.Overlay.UserGrants do
     end)
   end
 
-  # A place a link made is not a membership's to end: the moduledoc says why.
+  # A place that is a link's is not a membership's to end: the moduledoc says
+  # why.
   defp end_each(grants, member_of) do
     grants
     |> Enum.filter(&(&1.status == :active and is_nil(&1.link_id)))

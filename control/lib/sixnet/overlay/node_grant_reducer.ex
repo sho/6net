@@ -19,18 +19,20 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
   it a property of the aggregate.
 
   Four kinds: `granted`, `deactivated`, `reactivated` and `tags_set`. A
-  `reactivated` brings the grant back as itself — a membership that ended and
-  returned — on the host index and under the label it already had, so it
-  carries nothing but, for a place that is a link's, the link. The tags are
+  `reactivated` brings the grant back on the host index it already had. With
+  nothing in it, that is the grant as it was: a membership that ended and
+  returned, under the same label. It may carry a `link_id`, which is whose the
+  place is from here on: a link's, or, where it is null, the device's own. One
+  that changes hands carries the `dns_label` it has there too. The tags are
   what the last `tags_set` says, whatever else has happened: a place brought
   back under a later claim than its tags were set under has an empty one
   written with its `reactivated` (`Sixnet.Overlay.Grants.ensure/4`).
 
   The `dns_label` is the one field a later `granted` would change, though no
-  writer appends one. **A rename does not relabel**: the label is minted once,
-  at grant time, out of the node's name as it stood then
-  (`Sixnet.Overlay.Grants`). A relabelling would be a new event kind, and a
-  future amendment.
+  writer appends one. **A rename does not relabel**: the label is minted at
+  grant time, and again only when the place changes hands
+  (`Sixnet.Overlay.Grants`), out of the node's name as it stood then. A
+  relabelling for a rename would be a new event kind, and a future amendment.
 
   An unrecognised kind is ignored rather than fatal, so a stream written by a
   newer deploy does not break an older reader mid-rollout.
@@ -57,6 +59,21 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
     Enum.reduce(events, @initial, &apply_event/2)
   end
 
+  @doc """
+  The label of the grant when it was last the device's own and not a link's,
+  or `nil` if it never was.
+  """
+  @spec own_label([map()]) :: String.t() | nil
+  def own_label(events) when is_list(events) do
+    {_state, label} =
+      Enum.reduce(events, {@initial, nil}, fn event, {state, label} ->
+        state = apply_event(event, state)
+        {state, if(is_nil(state.link_id), do: state.dns_label, else: label)}
+      end)
+
+    label
+  end
+
   defp apply_event(event, state) do
     apply_kind(Map.fetch!(event, :kind), Map.fetch!(event, :payload) || %{}, state)
   end
@@ -77,11 +94,16 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
 
   defp apply_kind("deactivated", _payload, state), do: %{state | status: :inactive}
 
-  # The same grant, back: the slot and the label were never given up (a slot
-  # is spent forever, design §2). A link guest grant reactivated for a new link
-  # updates `link_id` when carried in the payload.
+  # The same grant, back: the slot was never given up (a slot is spent
+  # forever, design §2). Whose it is and its label change where the payload
+  # names them; a `link_id` that is there and null is the device's own.
   defp apply_kind("reactivated", payload, state) do
-    %{state | status: :active, link_id: Map.get(payload, "link_id", state.link_id)}
+    %{
+      state
+      | status: :active,
+        link_id: Map.get(payload, "link_id", state.link_id),
+        dns_label: payload["dns_label"] || state.dns_label
+    }
   end
 
   defp apply_kind("tags_set", payload, state) do

@@ -314,7 +314,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
           do: claim[:handle] && String.downcase(claim[:handle]),
           else: nil
         ),
-      tags: MapSet.new(grant.tags || []),
+      tags: MapSet.new(NodeGrant.tags(grant)),
       link_id: grant.link_id,
       link_provider_slug: provider_slug,
       link_source_label: source_label

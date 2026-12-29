@@ -266,7 +266,8 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     {Policies, :machine_report, :compile},
     {Policies, :machine_report, :naming_platform_machines},
     {Policies, :machines_known, :machines_beside_the_gateway},
-    {Policies, :naming_the_moved, :naming_the_gateway}
+    {Policies, :naming_the_moved, :naming_the_gateway},
+    {Policies, :edges_to, :compile}
   ]
 
   # The same, read from the source: a call written `Compiler.name(`, or the
@@ -867,6 +868,12 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          fn -> export!(one, old) end,
          &({:compile_exports, :known} in &1 and
              Enum.all?(&1, fn {_called, fact} -> fact in [:known, :elsewhere] end))},
+        # What the policy opens to an address, for the report of the places
+        # that change hands.
+        {"the edges to an address", [{Policies, :edges_to, :compile}],
+         fn ->
+           {:ok, _edges} = Policies.edges_to(Repo.get!(Network, one.network), [])
+         end, once},
         # Of the gateway alone: it compiles as if there were no such machine,
         # and says so by handing an empty set. Two policies are stored.
         {"the gateway's report",

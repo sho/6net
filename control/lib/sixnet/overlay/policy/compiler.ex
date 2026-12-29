@@ -623,7 +623,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
           user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
           handle:
             if(is_nil(grant.link_id), do: normalize_handle(Map.get(claim, :handle)), else: nil),
-          tags: MapSet.new(grant.tags || []),
+          tags: MapSet.new(NodeGrant.tags(grant)),
           link_id: grant.link_id,
           link_provider_slug: provider_slug,
           link_source_label: source_label,
