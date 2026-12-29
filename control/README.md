@@ -454,6 +454,34 @@ lists. It says `nothing changes hands`. A device it still lists has a write
 that is refused each time, which holds no other device back: the log has an
 error line with its link or its owner's job.
 
+### A reopen gives each machine and runtime its place, at the deploy that first has that rule
+
+When a network is reopened, each machine and runtime registered there is given
+its place, if it has none. A place that somebody ended is not given again. A
+command does the same for the networks that are open. Once only this release
+runs, list them:
+
+    bin/sixnet eval 'Sixnet.Release.machines_without_a_place()'
+
+It writes nothing. It prints each machine under its network, and a line of
+totals:
+
+    network <id> (<slug>), tenant <id>
+      <name> (node <id>)
+    1 without a place, in 1 networks
+
+- **`0 without a place`**: there is nothing to do.
+- **A machine is listed**: run it again in a minute, since one that registered a
+  moment ago is listed until its grant has run. If it is still there, queue the
+  grants, which the running service then does:
+
+      bin/sixnet eval 'Sixnet.Release.machines_without_a_place(queue: true)'
+
+  A machine listed once more after that has a grant that is refused each time:
+  its `Sixnet.Overlay.GrantWorker` row in `oban_jobs` has the reason.
+
+There is no migration.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -1345,7 +1373,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 422 `invalid` with `fields.slug`: a new slug is not one (lower-case letters, digits and hyphens, 63 at most, begun and ended by a letter or a digit), or has the form of an id (32 hexadecimal digits in groups of 8, 4, 4, 4 and 12), which a device reads as an id; only a new slug is asked. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
-| `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |
+| `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended. Each machine and runtime registered there is given its place, if it has none |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
