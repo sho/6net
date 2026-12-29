@@ -76,6 +76,30 @@ func TestTheStagedEnrollmentIsReadFromAFileInTheDirectoryItself(t *testing.T) {
 			},
 			notAFile: true, says: "is a pipe",
 		},
+		"a socket": {
+			put: func(t *testing.T, path string) {
+				// A socket's name is bound through a short link to the
+				// directory: the whole path is longer than a socket's name
+				// may be.
+				short, err := os.MkdirTemp("", "s")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.RemoveAll(short) })
+				if err := os.Symlink(filepath.Dir(path), filepath.Join(short, "l")); err != nil {
+					t.Fatal(err)
+				}
+				fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { unix.Close(fd) })
+				if err := unix.Bind(fd, &unix.SockaddrUnix{Name: filepath.Join(short, "l", filepath.Base(path))}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			notAFile: true, says: "is a socket",
+		},
 	} {
 		for _, how := range []string{"by its path", "through the directory it holds"} {
 			t.Run(name+", "+how, func(t *testing.T) {

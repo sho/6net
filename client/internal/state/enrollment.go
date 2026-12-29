@@ -78,7 +78,8 @@ func (s *Store) LoadEnrollment() (Enrollment, error) {
 }
 
 // ErrEnrollmentNotAFile is enrollment material that is not a file in the
-// state directory itself: a symbolic link by its name, a directory, a pipe.
+// state directory itself: a symbolic link by its name, a directory, a pipe, a
+// socket.
 var ErrEnrollmentNotAFile = errors.New("the staged enrollment is not a regular file in the state directory")
 
 // maxEnrollment bounds what LoadStagedEnrollment reads. Real material is a
@@ -112,6 +113,10 @@ func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	case err == unix.ELOOP || err == unix.EMLINK:
 		// What an open that follows no link answers for a link.
 		return Enrollment{}, fmt.Errorf("%w: %s is a symbolic link", ErrEnrollmentNotAFile, path)
+	case err == unix.ENXIO || err == unix.EOPNOTSUPP:
+		// What an open answers for a socket: the first on Linux, the second
+		// on macOS.
+		return Enrollment{}, fmt.Errorf("%w: %s is a socket", ErrEnrollmentNotAFile, path)
 	case err != nil:
 		return Enrollment{}, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -148,8 +153,6 @@ func kindOf(mode os.FileMode) string {
 		return "a directory"
 	case mode&os.ModeNamedPipe != 0:
 		return "a pipe"
-	case mode&os.ModeSocket != 0:
-		return "a socket"
 	case mode&os.ModeDevice != 0:
 		return "a device"
 	}
