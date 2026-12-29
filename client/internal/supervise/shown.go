@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // shownProperties is what systemd is asked about a unit, by the names
@@ -442,6 +444,13 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 	// Absent from an answer that has everything else: a systemd from before
 	// the property, which is never one that holds something stale.
 	if stale := shown["NeedDaemonReload"]; len(stale) > 1 || (len(stale) == 1 && stale[0] != "no") {
+		// A newer systemd (252 and 257) goes on saying so, however often it
+		// reads its units, of one with a drop-in whose reading ended at a
+		// heading that does not end. An older one (239) says it of a change
+		// alone, and the heading is ended for either.
+		if path, line := unendedHeading(want.dropIns); path != "" {
+			return fmt.Errorf("its drop-in %s has a section heading that does not end, on line %d: systemd reads the file no further, and may say that the unit has changed on disk for as long as the heading is there, whatever it is told to read again. End the heading with `]`, or remove the drop-in, run `systemctl daemon-reload` as root, and try again", terminal.Text(path), line)
+		}
 		return errors.New("the unit or one of its drop-ins has changed on disk since systemd loaded it. Run `systemctl daemon-reload` as root, and try again")
 	}
 
@@ -697,13 +706,13 @@ var errNoCommandLine = errors.New("it has no command line, as a process that has
 // is before the daemon's program is started in it, and `systemctl restart`
 // returns in between. Until then the command line is systemd's own
 // (notStarted) and says nothing of the daemon, so it is read again, for
-// programWait.
-func (o Options) process(pid int) ([]string, error) {
+// programWait, or until ctx ends, which is then the error (its cause).
+func (o Options) process(ctx context.Context, pid int) ([]string, error) {
 	read, manager := o.Process, managerCommand
 	if read == nil {
 		read = func(pid int) ([]string, error) { return commandLine(pid, os.ReadFile, o.root(), othersHidden) }
 	}
-	for deadline := time.Now().Add(programWait); ; time.Sleep(programStep) {
+	for deadline := time.Now().Add(programWait); ; {
 		argv, err := read(pid)
 		switch {
 		case err == nil && !notStarted(argv, manager()):
@@ -715,6 +724,11 @@ func (o Options) process(pid int) ([]string, error) {
 		}
 		if !time.Now().Before(deadline) {
 			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(programStep):
 		}
 	}
 }
@@ -801,7 +815,9 @@ func (o Options) startedAsLoaded(unit string, want command) error {
 		return fmt.Errorf("systemd says the service is %s and names no process as its daemon, so what is running cannot be held to the unit", active)
 	}
 	name := strings.TrimSuffix(unit, ".service")
-	argv, err := o.process(pid)
+	// UnitStateDir and RunsStateDir are given no context: the wait is their
+	// caller's to sit out.
+	argv, err := o.process(context.Background(), pid)
 	if errors.Is(err, errProcessHidden) {
 		return fmt.Errorf("the service is running (process %d), and this account may not read that process on this machine, so the daemon cannot be held to the unit: /proc is mounted so that an account sees only its own processes (hidepid). Stop the service first (`systemctl stop %s`, as root) and run this again, or run this as root where the state directory is root's (%w)", pid, name, err)
 	}

@@ -334,7 +334,6 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		return nil, r.unchanged(fmt.Errorf("supervise: the install was called off before anything in %s was changed (%w)", opts.StateDir, context.Cause(ctx)),
 			"Run install again.")
 	}
-	daemon := &state.Store{Dir: opts.StateDir}
 	// The identity is read again now that no daemon is changing it. The
 	// daemon that was stopped ran until then, and one that was joining on a
 	// staged copy of this enrollment may have earned an identity with it
@@ -377,8 +376,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		free()
 		return nil, r.unchanged(err, anotherEnrollment(opts))
 	}
-	// What follows changes the directory, and what it writes it writes by the
-	// directory's name, so the name has to lead to the one that is held.
+	// What follows changes the directory that is held, by what was opened and
+	// not by its name. The daemon is started on the name, so an install whose
+	// name leads elsewhere by now has nothing to change it for.
 	if err := occupied.Held(); err != nil {
 		free()
 		return nil, r.elsewhere(err)
@@ -392,8 +392,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		before, listed := holds(opts.StateDir)
 		if err := occupied.ClearIdentity(); err != nil {
 			cause := fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
-			if after, again := holds(opts.StateDir); listed == nil && again == nil && after == before {
-				// Refused at the first thing it would have removed.
+			if after, again := holds(opts.StateDir); listed == nil && again == nil && after == before && occupied.Held() == nil {
+				// Refused at the first thing it would have removed, by a
+				// listing of the directory it would have removed it from.
 				free()
 				return nil, r.unchanged(cause, "Run install again once the directory can be written.")
 			}
@@ -403,7 +404,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		}
 	}
 
-	if err := daemon.SaveEnrollment(s.offer.enrollment); err != nil {
+	if beforeStaging != nil {
+		beforeStaging()
+	}
+	if err := occupied.StageEnrollment(s.offer.enrollment); err != nil {
 		cause := fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
 		if !s.discard {
 			free()
@@ -413,6 +417,20 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
 			cause, upperFirst(s.identity()), opts.Label, s.offer.origin, s.offer.enrollment.ExpiresAt, w.stays(down))
 	}
+	// The two steps that are left go by the directory's name: it is given to
+	// the daemon's account, and the daemon is started on it. So the name has to
+	// lead to what was staged, before the one and before the other.
+	leadsThere := func() error {
+		err := occupied.Held()
+		if err == nil {
+			return nil
+		}
+		return fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
+			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, w.stays(down))
+	}
+	if err := leadsThere(); err != nil {
+		return nil, err
+	}
 	// What was staged is root's, and the daemon may not be: it is given to
 	// whoever the daemon runs as before the daemon is started on it.
 	if err := handOver(finish, opts, runner, p); err != nil {
@@ -420,11 +438,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			"Run install again before the enrollment runs out at %s: it gives the directory to the daemon and starts it.%s",
 			err, opts.StateDir, opts.Label, r.discarded(), s.offer.enrollment.ExpiresAt, w.stays(down))
 	}
-	// The daemon is started on the name, so the name has to lead to what was
-	// staged. It is asked before the enrollment is cleared from where it came.
-	if err := occupied.Held(); err != nil {
-		return nil, fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
-			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, w.stays(down))
+	// It is asked before the enrollment is cleared from where it came.
+	if err := leadsThere(); err != nil {
+		return nil, err
 	}
 	// Staged first and cleared second: material lost between the two steps
 	// is a re-login, material duplicated is a second copy of two secrets.
@@ -460,6 +476,12 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	}
 	return r.done, nil
 }
+
+// beforeStaging is told that an install is about to stage the enrollment,
+// with everything asked that it asks before. Nothing sets it but a test, which
+// makes the directory's name lead elsewhere then, as something else on the
+// machine could.
+var beforeStaging func()
 
 // notTheDirectory reports whether err is the state directory's name not
 // leading to the directory itself: a link, or another directory than the one

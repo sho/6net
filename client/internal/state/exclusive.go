@@ -335,13 +335,13 @@ func Occupy(dir string) (release func(), err error) {
 	return release, err
 }
 
-// OccupyNamed is Occupy for an install, which writes in the directory by its
-// name and starts a daemon on that name. The daemon takes its directory by no
+// OccupyNamed is Occupy for an install, which starts a daemon on the
+// directory's name. The daemon takes its directory by no
 // link, and neither does this: one named by a link is ErrLinkedDir, and
 // nothing is made or written where it leads.
 //
-// The store it answers is on the directory that is held, and reads and deletes
-// through it (Opened). Its Held is ErrReplaced once the name leads anywhere
+// The store it answers is on the directory that is held, and reads, deletes
+// and stages an enrollment through it (Opened, StageEnrollment). Its Held is ErrReplaced once the name leads anywhere
 // else. It is of no use after the release, which closes the directory.
 func OccupyNamed(dir string) (held *Store, release func(), err error) {
 	d, release, err := occupy(dir, unix.O_NOFOLLOW)

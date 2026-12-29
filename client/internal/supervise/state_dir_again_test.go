@@ -75,6 +75,9 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				// staged says the enrollment was staged by then.
 				staged bool
 				linux  bool
+				// staging has it change with everything asked and the
+				// enrollment about to be written.
+				staging bool
 				// another has a directory there, and no link, and nowhere a
 				// link that leads nowhere.
 				another, nowhere bool
@@ -85,6 +88,8 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				"as the service is stopped, to nowhere":  {at: "stop", nowhere: true},
 				"with the lock taken":                    {clock: true},
 				"with the lock taken, another directory": {clock: true, another: true},
+				"as it is staged":                        {staging: true, staged: true},
+				"as it is staged, another directory":     {staging: true, staged: true, another: true},
 				"once it is staged":                      {chown: 2, linux: true, staged: true},
 				"once it is staged, another directory":   {chown: 2, linux: true, staged: true, another: true},
 			} {
@@ -112,6 +117,7 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 					other, own := everythingOrNone(t, e.other), everything(t, opts.StateDir)
 					chowns, stopped, freeAtResume := 0, false, false
 					var lines []string
+					ranBefore := 0
 					runner.before = func(line string) error {
 						lines = append(lines, line)
 						if strings.HasPrefix(line, "chown ") {
@@ -131,6 +137,10 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 							e.swap(t)
 						}
 						return now
+					}
+					if when.staging {
+						beforeStaging = func() { e.swap(t); ranBefore = len(lines) }
+						t.Cleanup(func() { beforeStaging = nil })
 					}
 					out := &strings.Builder{}
 					opts.Out = out
@@ -155,8 +165,18 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 					says(t, err, "Run install again once "+opts.StateDir+" is the state directory itself")
 					if when.staged {
 						says(t, err, "The enrollment was staged by then", "is left stopped")
-						if got := lines[len(lines)-1]; !strings.HasPrefix(got, "chown ") {
-							t.Errorf("the last command was %q, want nothing after the directory was given away", got)
+						// It is in the directory that was held, whatever the
+						// name led to as it was written.
+						if got := loadEnrollment(t, e.was); got != mintedEnrollment() {
+							t.Errorf("the directory that was held has %+v staged, want %+v", got, mintedEnrollment())
+						}
+						last := lines[len(lines)-1]
+						if when.staging {
+							if len(lines) != ranBefore {
+								t.Errorf("ran %q once it was staged, want nothing: the name leads to the other directory", lines[ranBefore:])
+							}
+						} else if !strings.HasPrefix(last, "chown ") {
+							t.Errorf("the last command was %q, want nothing after the directory was given away", last)
 						}
 						return
 					}
