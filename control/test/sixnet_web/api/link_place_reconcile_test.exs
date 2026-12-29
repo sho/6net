@@ -101,10 +101,9 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
 
   defp sweep, do: OrgLinks.sweep(Actor.system(:link_sweep))
 
-  # What a person's reconcile did to a link's place before it was left to the
-  # link, and so what the rows of an installation may hold: an end that says
-  # the membership ended, written by the same writer for the same actor.
-  defp ended_as_before!(ctx, host) do
+  # A link's place whose row says that a membership's end ended it, as the rows
+  # of an installation may: an ended place is the link's whatever ended it.
+  defp ended_by_a_membership!(ctx, host) do
     actor = Actor.system(:overlay_membership, network_id: ctx.acme)
     {:ok, _ended} = Grants.deactivate(actor, guest!(host, ctx.acme), "membership ended")
     :ok
@@ -386,7 +385,7 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
     # become of the link: its owner's memberships bring none back.
     test "ended as a membership's end, its link revoked since, it stays ended when its owner joins the consumer",
          ctx do
-      ended_as_before!(ctx, ctx.phone)
+      ended_by_a_membership!(ctx, ctx.phone)
       call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)
       before = story(ctx.phone, ctx.acme)
       assert {"deactivated", "membership ended"} = List.last(before)
@@ -408,7 +407,7 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
     test "ended as a membership's end under a link that stands, it is the sweep that brings it back",
          ctx do
       link = ctx.link_id
-      ended_as_before!(ctx, ctx.phone)
+      ended_by_a_membership!(ctx, ctx.phone)
       before = story(ctx.phone, ctx.acme)
 
       member(ctx, ctx.acme, ctx.ops)

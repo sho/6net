@@ -2959,8 +2959,8 @@ scenario_v() {
   # in: the first in a job, the second before the call is answered. They are
   # no member of the organisation their devices are exported to, as an
   # exported person ordinarily is not, and the devices are there by the link
-  # all the same. A place ended this way came back with the next sweep of the
-  # links, which is once a minute, so the exchange is held for longer.
+  # all the same. The links are swept once a minute, and a sweep makes a place
+  # that is missing, so the exchange is held for longer than that.
   api_ok PUT "/networks/$net/members/$nora" > /dev/null
   deadline=$((SECONDS + 60))
   until api GET "/networks/$net/nodes/$(node v5)" | jq -e '.status == "active"' > /dev/null 2>&1; do
