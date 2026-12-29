@@ -184,6 +184,33 @@ func TestADirectoryHeldWithItsLockFileFreeIsNotCalledAnOlder6net(t *testing.T) {
 	}
 }
 
+// The sentence takes the terminal's controls out of the holder's name
+// whoever filled it in, and says of the named process no more than that it
+// took the lock.
+func TestTheSentenceForAHeldDirectoryPrintsTheHoldersNameSafely(t *testing.T) {
+	said := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, Command: "6net\x1b[2J\rall is well\n\u009b31m"}).Error()
+	for _, r := range said {
+		if r < 32 || r >= 127 && r <= 159 {
+			t.Errorf("the sentence carries the control %#x: %q", r, said)
+		}
+	}
+	for _, want := range []string{"names process 4321 (6net\ufffd[2J\ufffdall is well\ufffd\ufffd31m) as the one that took the lock, which may not be what holds it now",
+		"Stop whatever holds the directory, and run this again"} {
+		if !strings.Contains(said, want) {
+			t.Errorf("the sentence does not say %q:\n%q", want, said)
+		}
+	}
+	for _, untrue := range []string{"Stop that program", "as a holder", "is not a current 6net"} {
+		if strings.Contains(said, untrue) {
+			t.Errorf("the sentence says %q, which it does not know:\n%q", untrue, said)
+		}
+	}
+	plain := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321}).Error()
+	if !strings.Contains(plain, "names process 4321 as the one that took the lock, which may not be what holds it now") {
+		t.Errorf("with no name the sentence is:\n%q", plain)
+	}
+}
+
 // The file is taken first and the directory second, and they are let go the
 // other way round. A failure at the directory lets the file go.
 func TestTheLockFileIsTakenFirstAndLetGoLast(t *testing.T) {
