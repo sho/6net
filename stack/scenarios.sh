@@ -180,17 +180,22 @@ joined() { # DEVICE NETWORK
 }
 
 # spent_key NAME: what there is to read of a device that stopped because the
-# head refused its key as already used. A key is for one registration, and the
-# device's last line does not say why the head held this one as used. So the
-# device's own last lines are printed, and with them the head's lines for
-# registrations and whatever it warned of. The head's lines name no device:
-# those from the device's last minute are among the last forty. Printed where
-# a failure is, because a step that joins several devices at once shows
+# head refused it with a key made for it alone. The head lets a device whose
+# registration it never answered register again, so what is left is a device
+# that has used up those attempts ("already used"), and the two cases in which
+# the control plane's answer to the head was lost and the two hold different
+# node keys: at the first registration ("a different machine") and at a later
+# one ("refused by the registry"). The device's last line does not say what was
+# lost. So the device's own last lines are printed, and with them the head's
+# lines for registrations and whatever it warned of. The head's lines name no
+# device: those from the device's last minute are among the last forty. Printed
+# where a failure is, because a step that joins several devices at once shows
 # nothing else of them.
 spent_key() {
-  grep -aq 'authkey already used' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
+  grep -aq -e 'authkey already used' -e 'authkey is bound to a different machine' \
+    -e 'node key rotation refused by the registry' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
   {
-    printf '       %s was refused its key as already used. Its own last lines:\n' "$1"
+    printf '       %s was refused its registration. Its own last lines:\n' "$1"
     tail -n 20 "$RUN/log/dev-$1.log" | cut -c1-400 | redact | sed 's/^/         /'
     printf '       The head, of registrations and of what it warned of, last:\n'
     grep -a 'path=/machine/register\| WRN \| ERR ' "$RUN/log/head.log" 2> /dev/null |
