@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -48,10 +48,12 @@ type Service struct {
 	held   os.FileInfo
 	absent bool
 	// free asks whether nothing holds the lock on the directory that is
-	// held (Of, Probing), and freeWait stands in for how long a daemon is
-	// given to take it (supervise.Options.FreeWait).
-	free     func() (bool, error)
-	freeWait time.Duration
+	// held (Of, Probing). holds and kin stand in for the system's lock
+	// table and for what it says of a process (supervise.Options.Holds,
+	// Kin).
+	free  func() (bool, error)
+	holds func() []state.HeldDirectory
+	kin   func(pid int) (parent int, group string, err error)
 }
 
 // Of is the service asked about the state directory a departure holds, and
@@ -120,7 +122,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, FreeWait: s.freeWait}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, Holds: s.holds, Kin: s.kin}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,18 +15,43 @@ import (
 	"github.com/sho/6net/client/internal/state"
 )
 
+// tableNames reports whether the system's lock table names the process as
+// holding the directory.
+func tableNames(t *testing.T, pid, dir string) bool {
+	t.Helper()
+	n, err := strconv.Atoi(pid)
+	if err != nil {
+		t.Fatalf("%q is no process", pid)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, held := range state.HeldDirectories() {
+		if held.PID == n && os.SameFile(held.Info, info) {
+			return true
+		}
+	}
+	return false
+}
+
 // A daemon holds the lock on its state directory for as long as it runs,
 // and a directory put where the daemon's was does not have it. Each row
 // puts another device's directory under the name the service's unit gives,
 // while the daemon runs on: by every name, there and in the daemon's own
 // root, the service is then that other directory's, and a `leave` of it
 // would stop a daemon that is running the first device. The lock on the
-// directory in hand is free, and that is the refusal.
+// directory in hand is free, the system's lock table names the daemon as
+// holding another, and that is the refusal.
+//
+// The directories are under /run, a file system of its own on a machine
+// with systemd: on a container's layered root the table may report another
+// device for a file than the one it is locked by, and then names nobody.
 func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T) {
 	const (
-		a     = "/srv/sixnet-test-lock-a/6net"
-		b     = "/srv/sixnet-test-lock-b/6net"
-		moved = "/srv/sixnet-test-lock-moved"
+		a     = "/run/sixnet-test-lock-a/6net"
+		b     = "/run/sixnet-test-lock-b/6net"
+		moved = "/run/sixnet-test-lock-moved"
 	)
 	run := func(t *testing.T, args ...string) {
 		t.Helper()
@@ -58,6 +84,8 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 		// systemd leaves it on a machine it started: what is mounted on it
 		// afterwards then reaches a service that has mounts of its own.
 		shared bool
+		// holds is how the refusal names the directory the daemon holds.
+		holds string
 	}{
 		{
 			name: "moved away, and another moved under its name while a person is asked",
@@ -70,6 +98,7 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 				run(t, "mv", b, a)
 				return nil, nil, ""
 			},
+			holds: "as holding " + moved,
 		},
 		{
 			name: "moved away, and another copied under its name",
@@ -79,9 +108,11 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 				held, info := hold(t, a)
 				return held, info, a
 			},
+			holds: "as holding " + moved,
 		},
 		{
 			name:   "another bound over it, on a mount the daemon sees",
+			holds:  "as holding the directory that was at " + a + " before another was mounted there",
 			shared: true,
 			swap: func(t *testing.T) (*state.Store, os.FileInfo, string) {
 				run(t, "mount", "--bind", b, a)
@@ -121,6 +152,10 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 				t.Fatalf("the service is %s: %s", state, systemdSays(t))
 			}
 			daemon := systemdSays(t)
+			if !tableNames(t, mainPID(t), a) {
+				t.Skipf("the system's lock table does not name the daemon (process %s) as holding %s here, and the names are all there is", mainPID(t), a)
+			}
+			process := mainPID(t)
 			ask := func(dir string, held *state.Store, info os.FileInfo, probe bool) (bool, error) {
 				asked := o
 				asked.StateDir, asked.Held = dir, info
@@ -154,12 +189,14 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 			}
 			began := time.Now()
 			runs, err := ask(named, held, info, true)
-			t.Logf("with the lock asked about, after %s: runs %t, %v", time.Since(began).Round(100*time.Millisecond), runs, err)
+			t.Logf("with the lock asked about, after %s: runs %t, %v", time.Since(began).Round(10*time.Millisecond), runs, err)
 			if runs || !errors.Is(err, ErrDaemonElsewhere) {
 				t.Fatalf("the daemon holds another directory than the one in hand: %t, %v, want ErrDaemonElsewhere", runs, err)
 			}
-			if elapsed := time.Since(began); elapsed < DefaultFreeWait {
-				t.Errorf("the daemon was given %s to take its directory, want %s", elapsed, DefaultFreeWait)
+			for _, said := range []string{"names process " + process + ", which is that service's, " + row.holds, "Nothing was stopped"} {
+				if !strings.Contains(err.Error(), said) {
+					t.Errorf("the refusal does not say %q:\n%v", said, err)
+				}
 			}
 			// Nothing was stopped, and the daemon is the one that was running.
 			if after := systemdSays(t); after != daemon {
@@ -167,9 +204,12 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 			}
 
 			// Restarted, the daemon is on the directory its unit's name
-			// leads to now, and holds it. A file named `late` has it take
-			// the lock a second after it starts, as a daemon that systemd
-			// has only just started has not taken it yet: it is waited for.
+			// leads to now. A file named `late` has it take the lock a
+			// second after it starts, as a daemon that systemd has only
+			// just started has not taken it yet: nothing holds the
+			// directory then and nothing shows the daemon on another, so
+			// it is the directory's service at once, and again once it
+			// holds it.
 			write(t, filepath.Join(a, "late"), "")
 			run(t, "systemctl", "restart", realUnit)
 			if state := is(t, "active"); state != "active" {
@@ -177,9 +217,18 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 			}
 			began = time.Now()
 			runs, err = ask(named, held, info, true)
-			t.Logf("after a restart, with the lock asked about, after %s: runs %t, %v", time.Since(began).Round(100*time.Millisecond), runs, err)
+			t.Logf("after a restart, with the lock asked about, after %s: runs %t, %v", time.Since(began).Round(10*time.Millisecond), runs, err)
 			if err != nil || !runs {
-				t.Errorf("after a restart the daemon holds the directory in hand: %t, %v", runs, err)
+				t.Errorf("after a restart, before the daemon has its directory: %t, %v", runs, err)
+			}
+			for i := 0; i < 300 && !tableNames(t, mainPID(t), named); i++ {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if !tableNames(t, mainPID(t), named) {
+				t.Fatalf("the daemon did not take %s in 6s: %s", named, systemdSays(t))
+			}
+			if runs, err := ask(named, held, info, true); err != nil || !runs {
+				t.Errorf("after a restart, with the daemon holding the directory in hand: %t, %v", runs, err)
 			}
 		})
 	}

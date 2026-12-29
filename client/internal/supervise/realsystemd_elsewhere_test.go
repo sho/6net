@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/internal/exitcodes"
@@ -19,16 +20,23 @@ import (
 // second directory, holding another device, that the link is then made to
 // lead to, under otherTop. It answers the install's machine, the directory
 // the daemon is on, and the one the name leads to now.
+//
+// Both are under /run, a file system of its own on a machine with systemd:
+// on a container's layered root the system's lock table may report another
+// device for a file than the one it is locked by, and then names nobody.
 func linked(t *testing.T, otherTop string) (m *realInstall, daemonOn, namedNow string) {
 	t.Helper()
-	const link = "/srv/sixnet-test-install-link"
+	const (
+		link = "/srv/sixnet-test-install-link"
+		top  = "/run/sixnet-test-install"
+	)
 	for _, path := range []string{link, otherTop} {
 		if _, err := os.Lstat(path); err == nil {
 			t.Fatalf("%s is there already", path)
 		}
 	}
-	m = machine(t)
-	if err := os.Symlink(installTop, link); err != nil {
+	m = machineAt(t, top)
+	if err := os.Symlink(top, link); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(link) })
@@ -48,7 +56,7 @@ func linked(t *testing.T, otherTop string) (m *realInstall, daemonOn, namedNow s
 	if err := os.Symlink(otherTop, link); err != nil {
 		t.Fatal(err)
 	}
-	return m, installDir, otherTop + "/6net"
+	return m, top + "/6net", otherTop + "/6net"
 }
 
 // A link in the unit's `--state-dir`, made to lead to another directory
@@ -58,10 +66,14 @@ func linked(t *testing.T, otherTop string) (m *realInstall, daemonOn, namedNow s
 // discarded the identity in the other directory and staged there, and
 // started a daemon there, and the device the daemon had been running was
 // left held by nothing, with nothing said of it. Nothing holds the directory
-// the name leads to now, and that is the refusal.
+// the name leads to now, the system's lock table names the daemon as holding
+// the other, and that is the refusal.
 func TestRealSystemdInstallRefusesADaemonOnTheDirectoryItsLinkLedTo(t *testing.T) {
-	m, daemonOn, namedNow := linked(t, "/srv/sixnet-test-install-other")
+	m, daemonOn, namedNow := linked(t, "/run/sixnet-test-install-other")
 	before, beforeNamed, daemon := everything(t, daemonOn), everything(t, namedNow), mainPID(t)
+	if !tableNames(t, daemon, daemonOn) {
+		t.Skipf("the system's lock table does not name the daemon (process %s) as holding %s here, and an install goes by the names", daemon, daemonOn)
+	}
 
 	runner := &between{}
 	err := m.install(t, runner)
@@ -69,8 +81,8 @@ func TestRealSystemdInstallRefusesADaemonOnTheDirectoryItsLinkLedTo(t *testing.T
 	if !errors.Is(err, ErrDaemonElsewhere) {
 		t.Fatalf("an install over a link that leads elsewhere than its daemon's directory = %v, want ErrDaemonElsewhere", err)
 	}
-	says(t, err, realUnit+" is running (process "+daemon+")", "its unit names "+m.opts.StateDir,
-		"its daemon is on another, which that name led to when it started",
+	says(t, err, realUnit+" is running (process "+daemon+")", "nothing holds "+m.opts.StateDir,
+		"the system's lock table names process "+daemon+", which is that service's, as holding "+daemonOn,
 		"Nothing of the installation was written, and nothing was stopped", "`systemctl restart 6net-connector`")
 	if len(runner.lines) != 0 {
 		t.Errorf("the refused install ran %q", runner.lines)
@@ -101,9 +113,9 @@ func TestRealSystemdInstallRefusesADaemonOnTheDirectoryItsLinkLedTo(t *testing.T
 // the service on a directory it could not take. The system's lock table
 // names who took the lock, and it is busy before anything is stopped.
 //
-// The other directory is under /run, which is a file system of its own on a
-// machine with systemd: on a container's layered root the table reports
-// another device for a file than the file is locked by, and names nobody.
+// The process that holds it is this test, which systemd did not start for
+// the service and keeps in no group of it: that is read from what the
+// system says of the two processes, and is what makes it busy.
 func TestRealSystemdInstallIsBusyOnADirectoryAnotherProcessHoldsUnderARunningService(t *testing.T) {
 	m, daemonOn, namedNow := linked(t, "/run/sixnet-test-install-other")
 	release, err := state.Occupy(namedNow)
@@ -126,8 +138,17 @@ func TestRealSystemdInstallIsBusyOnADirectoryAnotherProcessHoldsUnderARunningSer
 	if code, _ := exitcodes.Of(err); code != exitcodes.Temporary {
 		t.Errorf("exit code %d, want %d", code, exitcodes.Temporary)
 	}
-	says(t, err, fmt.Sprintf("The system's lock table names process %d (", os.Getpid()), "the installed service's daemon is process "+daemon,
-		"Nothing of the installation was written, and nothing was stopped", "Stop what holds the directory")
+	says(t, err, fmt.Sprintf("The system's lock table names process %d (", os.Getpid()), "that is no process of the installed service",
+		"the service's daemon is process "+daemon,
+		"Nothing of the installation was written, and nothing was stopped", "Stop what holds the directory, and run install again")
+	// Where the service's daemon is, is said when the table shows it, and
+	// only then.
+	if shown, said := tableNames(t, daemon, daemonOn), strings.Contains(err.Error(), "The service's own daemon holds "+daemonOn+" (process "+daemon+")"); shown != said {
+		t.Errorf("the table names the daemon as holding %s: %t, and the refusal says so: %t:\n%v", daemonOn, shown, said, err)
+	}
+	if strings.Contains(err.Error(), "on another directory") {
+		t.Errorf("the refusal says the daemon is on another directory, which it was not asked:\n%v", err)
+	}
 	if len(runner.lines) != 0 {
 		t.Errorf("the refused install ran %q", runner.lines)
 	}

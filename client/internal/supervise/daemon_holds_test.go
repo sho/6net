@@ -2,12 +2,12 @@ package supervise
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/sho/6net/client/internal/state"
 )
@@ -37,23 +37,53 @@ func heldUnit(t *testing.T, goos string, running func() (string, error)) (o Opti
 		})
 	}
 	o.Held = info
-	o.FreeWait = 150 * time.Millisecond
+	// The system's lock table names nobody as holding anything.
+	o.Holds = func() []state.HeldDirectory { return nil }
 	return o, dir
 }
 
 func active() (string, error)   { return "MainPID=4242\nActiveState=active\n", nil }
 func inactive() (string, error) { return "MainPID=0\nActiveState=inactive\n", nil }
 
-// A daemon holds the lock on its state directory for as long as it runs. A
-// service that is running, on the directory in hand by every name, while
-// nothing holds that directory, has its daemon on another directory: one
-// that was renamed away, copied over or mounted over after it started. It
-// is not the service of the directory in hand, and it is not stopped.
-func TestARunningServiceWhoseDaemonDoesNotHoldTheDirectoryIsNotItsService(t *testing.T) {
+// A daemon that holds the lock on a state directory holds it for as long as
+// it runs. A service that is running, on the directory in hand by every
+// name, while the system's lock table names a process of that service as
+// holding another directory, has its daemon on that one: one that was
+// renamed away, copied over or mounted over after it started. It is not the
+// service of the directory in hand, and it is not stopped.
+//
+// A directory that is free under a daemon is not that. `6net serve` holds
+// its directory; a daemon by the other ways a program runs a device took no
+// lock at client/v0.3.3, and a `leave` or a `logout` of its directory
+// waited three seconds and refused it as running on another. With nothing
+// that shows another directory, the service is the directory's by its
+// names, as it was before the lock was asked at all.
+func TestARunningServiceWhoseDaemonHoldsAnotherDirectoryIsNotItsService(t *testing.T) {
+	other := func(t *testing.T) (string, os.FileInfo) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "moved", "6net")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir, info
+	}
+	theDaemon := struct {
+		parent int
+		group  string
+	}{1, serviceGroup}
+
 	t.Run("something holds the directory", func(t *testing.T) {
 		o, _ := heldUnit(t, "linux", active)
 		var asked atomic.Int32
 		o.Free = func() (bool, error) { asked.Add(1); return false, nil }
+		o.Holds = func() []state.HeldDirectory {
+			t.Error("the table was asked what the service holds, and the directory in hand is held")
+			return nil
+		}
 		if runs, err := RunsStateDir(o); err != nil || !runs {
 			t.Fatalf("RunsStateDir = %t, %v, want the unit's directory", runs, err)
 		}
@@ -62,51 +92,83 @@ func TestARunningServiceWhoseDaemonDoesNotHoldTheDirectoryIsNotItsService(t *tes
 		}
 	})
 
-	t.Run("nothing holds the directory", func(t *testing.T) {
-		o, dir := heldUnit(t, "linux", active)
-		o.Free = func() (bool, error) { return true, nil }
-		started := time.Now()
-		runs, err := RunsStateDir(o)
-		if runs || !errors.Is(err, ErrDaemonElsewhere) {
-			t.Fatalf("RunsStateDir = %t, %v, want ErrDaemonElsewhere", runs, err)
-		}
-		// As long as it was told to, and not the three seconds it waits
-		// when it is told nothing.
-		if elapsed := time.Since(started); elapsed < o.FreeWait || elapsed > o.FreeWait+2*time.Second {
-			t.Errorf("the daemon was given %s to take its directory, want about %s", elapsed, o.FreeWait)
-		}
-		for _, said := range []string{"process 4242", dir, "Nothing was stopped", "run this again"} {
-			if !strings.Contains(err.Error(), said) {
-				t.Errorf("the refusal does not say %q: %v", said, err)
-			}
+	t.Run("nothing holds the directory, and the daemon holds no lock", func(t *testing.T) {
+		elsewhere, info := other(t)
+		for name, tc := range map[string]struct {
+			holds []state.HeldDirectory
+			kin   processes
+		}{
+			"the table names nobody":                     {},
+			"the table names another program's":          {holds: []state.HeldDirectory{{PID: 999, Path: elsewhere, Info: info}}, kin: processes{4242: theDaemon, 999: {1, loginGroup}}},
+			"the table names a process it cannot read":   {holds: []state.HeldDirectory{{PID: 999, Path: elsewhere, Info: info}}, kin: processes{4242: theDaemon}},
+			"the daemon's own group cannot be read":      {holds: []state.HeldDirectory{{PID: 999, Path: elsewhere, Info: info}}, kin: processes{999: {1, loginGroup}}},
+			"the daemon holds the directory in hand too": {holds: []state.HeldDirectory{{PID: 4242, Path: elsewhere, Info: info}, {PID: 4242, Path: "in hand"}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var looks, asked atomic.Int32
+				o, _ := heldUnit(t, "linux", func() (string, error) { looks.Add(1); return active() })
+				o.Free = func() (bool, error) { asked.Add(1); return true, nil }
+				holds := tc.holds
+				for i := range holds {
+					if holds[i].Info == nil {
+						holds[i].Info = o.Held
+					}
+				}
+				o.Holds = func() []state.HeldDirectory { return holds }
+				o.Kin = tc.kin.kin
+				// What systemd is asked with no lock to ask about at all.
+				plain := o
+				plain.Free = nil
+				if runs, err := RunsStateDir(plain); err != nil || !runs {
+					t.Fatalf("with no lock to ask about: %t, %v", runs, err)
+				}
+				before := looks.Load()
+				runs, err := RunsStateDir(o)
+				if err != nil || !runs {
+					t.Fatalf("RunsStateDir = %t, %v, want the unit's directory: nothing shows its daemon on another", runs, err)
+				}
+				// Asked once, and nothing waited for.
+				if asked.Load() != 1 {
+					t.Errorf("the lock was asked about %d times, want once", asked.Load())
+				}
+				if got := looks.Load() - before; got != before {
+					t.Errorf("systemd was asked for the service's process %d times, and %d times with no lock to ask about", got, before)
+				}
+			})
 		}
 	})
 
-	t.Run("a daemon that has only just started takes the directory a moment later", func(t *testing.T) {
-		o, _ := heldUnit(t, "linux", active)
-		var asked atomic.Int32
-		o.Free = func() (bool, error) { return asked.Add(1) < 4, nil }
-		if runs, err := RunsStateDir(o); err != nil || !runs {
-			t.Fatalf("RunsStateDir = %t, %v, want the unit's directory once its daemon held it", runs, err)
-		}
-		if asked.Load() != 4 {
-			t.Errorf("the lock was asked about %d times, want until it was held", asked.Load())
-		}
-	})
-
-	t.Run("a daemon that is gone by the next look has nothing running anywhere", func(t *testing.T) {
-		var looks atomic.Int32
-		o, _ := heldUnit(t, "linux", func() (string, error) {
-			// Whether the unit reads, whether the daemon is on the held
-			// directory, and then the looks while the lock is free.
-			if looks.Add(1) > 3 {
-				return inactive()
-			}
-			return active()
-		})
-		o.Free = func() (bool, error) { return true, nil }
-		if runs, err := RunsStateDir(o); err != nil || !runs {
-			t.Fatalf("RunsStateDir = %t, %v, want the unit's directory: no daemon is left to be elsewhere", runs, err)
+	t.Run("nothing holds the directory, and the daemon holds another", func(t *testing.T) {
+		elsewhere, info := other(t)
+		for name, tc := range map[string]struct {
+			holder int
+			kin    processes
+		}{
+			"the main process":                {holder: 4242},
+			"a process the main one started":  {holder: 5000, kin: processes{4242: theDaemon, 5000: {4242, loginGroup}}},
+			"one in the unit's control group": {holder: 6000, kin: processes{4242: theDaemon, 6000: {1, serviceGroup}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				o, dir := heldUnit(t, "linux", active)
+				var asked atomic.Int32
+				o.Free = func() (bool, error) { asked.Add(1); return true, nil }
+				o.Holds = func() []state.HeldDirectory {
+					return []state.HeldDirectory{{PID: tc.holder, Path: elsewhere, Info: info}}
+				}
+				o.Kin = tc.kin.kin
+				runs, err := RunsStateDir(o)
+				if runs || !errors.Is(err, ErrDaemonElsewhere) {
+					t.Fatalf("RunsStateDir = %t, %v, want ErrDaemonElsewhere", runs, err)
+				}
+				for _, said := range []string{"process 4242", dir, fmt.Sprintf("names process %d, which is that service's, as holding %s", tc.holder, elsewhere), "Nothing was stopped", "run this again"} {
+					if !strings.Contains(err.Error(), said) {
+						t.Errorf("the refusal does not say %q: %v", said, err)
+					}
+				}
+				if asked.Load() != 1 {
+					t.Errorf("the lock was asked about %d times, want once", asked.Load())
+				}
+			})
 		}
 	})
 
@@ -133,22 +195,12 @@ func TestARunningServiceWhoseDaemonDoesNotHoldTheDirectoryIsNotItsService(t *tes
 		}
 	})
 
-	t.Run("systemd stops answering while the daemon is waited for", func(t *testing.T) {
-		var looks atomic.Int32
-		o, _ := heldUnit(t, "linux", func() (string, error) {
-			if looks.Add(1) > 3 {
-				return "", errors.New("Failed to connect to bus")
-			}
-			return active()
-		})
-		o.Free = func() (bool, error) { return true, nil }
-		if runs, err := RunsStateDir(o); runs || err == nil || !strings.Contains(err.Error(), "Failed to connect to bus") {
-			t.Fatalf("RunsStateDir = %t, %v, want systemd's error", runs, err)
-		}
-	})
-
 	t.Run("a command that holds no lock to ask about asks nothing", func(t *testing.T) {
 		o, _ := heldUnit(t, "linux", active)
+		o.Holds = func() []state.HeldDirectory {
+			t.Error("the table was asked, and the command has no lock to ask about")
+			return nil
+		}
 		if runs, err := RunsStateDir(o); err != nil || !runs {
 			t.Fatalf("RunsStateDir = %t, %v", runs, err)
 		}
@@ -164,18 +216,16 @@ func TestARunningServiceWhoseDaemonDoesNotHoldTheDirectoryIsNotItsService(t *tes
 			t.Fatalf("RunsStateDir = %t, %v", runs, err)
 		}
 	})
-
-	t.Run("the default wait", func(t *testing.T) {
-		if DefaultFreeWait != 3*time.Second {
-			t.Errorf("a daemon is given %s to take its directory, and the README says 3 seconds", DefaultFreeWait)
-		}
-	})
 }
 
-// The same with the lock itself: the directory a command holds open, and a
-// daemon that holds it or does not.
+// The same with the lock itself and the system's own table: the directory a
+// command holds open, with a daemon that holds it, one that holds nothing,
+// and one that holds another directory. This process stands in for the
+// service's daemon, so what the table says of it is what is read.
 func TestTheLockOnTheHeldDirectoryIsWhatSaysTheDaemonIsOnIt(t *testing.T) {
-	o, dir := heldUnit(t, "linux", active)
+	self := func() (string, error) { return fmt.Sprintf("MainPID=%d\nActiveState=active\n", os.Getpid()), nil }
+	o, dir := heldUnit(t, "linux", self)
+	o.Holds = nil
 	held, err := state.Hold(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -191,14 +241,46 @@ func TestTheLockOnTheHeldDirectoryIsWhatSaysTheDaemonIsOnIt(t *testing.T) {
 	if runs, err := RunsStateDir(o); err != nil || !runs {
 		t.Fatalf("with the daemon holding the directory: %t, %v", runs, err)
 	}
-	// The daemon, on a directory that was renamed away, with another by the
-	// same name where it was: every name agrees, and the lock does not.
+	// A daemon that holds nothing: the names are all there is.
 	release()
-	if runs, err := RunsStateDir(o); runs || !errors.Is(err, ErrDaemonElsewhere) {
-		t.Fatalf("with nothing holding the directory: %t, %v, want ErrDaemonElsewhere", runs, err)
+	if runs, err := RunsStateDir(o); err != nil || !runs {
+		t.Fatalf("with a daemon that holds nothing: %t, %v, want the unit's directory", runs, err)
 	}
 	// Asking took nothing: the directory is still free to take.
 	if err := state.Exclusive(dir, func(*state.Store) error { return nil }); err != nil {
 		t.Errorf("the directory after it was asked about: %v", err)
+	}
+
+	// The daemon, on a directory that was renamed away, with another by the
+	// same name where it was: every name agrees, and the table does not.
+	moved := filepath.Join(filepath.Dir(filepath.Dir(dir)), "moved")
+	if err := os.Mkdir(moved, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(moved) })
+	release, err = state.Occupy(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	named := false
+	for _, holds := range state.HeldDirectories() {
+		named = named || holds.PID == os.Getpid()
+	}
+	runs, err := RunsStateDir(o)
+	if !named {
+		// No table here, or one that does not name this process for the
+		// directory: the names decide, as they do for a daemon that holds
+		// nothing.
+		if err != nil || !runs {
+			t.Fatalf("where the lock table names nobody: %t, %v, want the unit's directory", runs, err)
+		}
+		t.Skip("the system's lock table does not name this process as holding a directory here")
+	}
+	if runs || !errors.Is(err, ErrDaemonElsewhere) {
+		t.Fatalf("with the daemon holding another directory: %t, %v, want ErrDaemonElsewhere", runs, err)
+	}
+	if !strings.Contains(err.Error(), moved) {
+		t.Errorf("the refusal does not name the directory the daemon holds, %s: %v", moved, err)
 	}
 }

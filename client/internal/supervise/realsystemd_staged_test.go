@@ -71,8 +71,16 @@ const (
 // machine is a machine with the daemon's program in place, an identity in
 // the state directory and a record for the daemon to write in, and no
 // service yet. What it makes is taken away when the test ends.
-func machine(t *testing.T) *realInstall {
+func machine(t *testing.T) *realInstall { return machineAt(t, installTop) }
+
+// machineAt is machine with the state directory and the logs under top. The
+// tests that go by what the system's lock table says of the daemon have it
+// under /run, a file system of its own on a machine with systemd: on a
+// container's layered root the table may report another device for a file
+// than the one it is locked by, and then names nobody.
+func machineAt(t *testing.T, top string) *realInstall {
 	t.Helper()
+	installDir, installLogs := top+"/6net", top+"/log"
 	unitPath := realSystemd(t)
 	putProgram(t, "/usr/local/bin/6net")
 	fresh(t, installDir)

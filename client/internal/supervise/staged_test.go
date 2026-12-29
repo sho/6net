@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -127,9 +128,33 @@ func served(t *testing.T, goos string) (Options, *stepped) {
 		runner.stops = commandsOf(t, opts).stop
 		runner.letGo = heldAsADaemonHolds(t, opts.StateDir)
 		opts.Holders = func(string) []int { return []int{daemonPID} }
+		// And of no other directory: the table names nobody else.
+		opts.Holds = func() []state.HeldDirectory { return nil }
 	}
 	return opts, runner
 }
+
+// processes is what a test's system says of its processes: the parent and
+// the control group of each one it knows.
+type processes map[int]struct {
+	parent int
+	group  string
+}
+
+func (p processes) kin(pid int) (parent int, group string, err error) {
+	process, known := p[pid]
+	if !known {
+		return 0, "", fmt.Errorf("process %d cannot be read", pid)
+	}
+	return process.parent, process.group, nil
+}
+
+// The control group systemd keeps the installed service's processes in, and
+// one that is a login's.
+const (
+	serviceGroup = "/system.slice/6net-connector.service"
+	loginGroup   = "/user.slice/user-0.slice/session-3.scope"
+)
 
 // startedWith is a machine whose every process was started with argv.
 func startedWith(argv ...string) func(int) ([]string, error) {
@@ -1286,10 +1311,14 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 
 	t.Run("systemd cannot be asked", func(t *testing.T) {
 		opts, runner, node := replacing(t, "linux")
-		// It answered about the mask, which is asked first, and not after.
+		// It answered about the mask and the drop-ins, which are asked
+		// first, and not after.
 		opts.Show = func(unit string, properties []string) (string, error) {
-			if strings.Join(properties, ",") == "LoadState,FragmentPath" {
+			switch strings.Join(properties, ",") {
+			case "LoadState,FragmentPath":
 				return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
+			case "DropInPaths":
+				return "DropInPaths=\n", nil
 			}
 			return "", errors.New("Failed to connect to bus")
 		}

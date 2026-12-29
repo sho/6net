@@ -3,12 +3,11 @@ package supervise
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
@@ -30,6 +29,113 @@ func nothingDone(t *testing.T, opts Options, runner *stepped, unit, before strin
 	whole(t, opts.StateDir, node)
 }
 
+// otherDirectory is a second state directory, and what the system knows it
+// by.
+func otherDirectory(t *testing.T) (string, os.FileInfo) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "other", "6net")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, info
+}
+
+// asksOfTheProcess counts how often an install asks systemd for the
+// service's process.
+func asksOfTheProcess(opts *Options) *int {
+	asked := 0
+	opts.Show = saysRunning("active", "4242", &asked)
+	return &asked
+}
+
+// A daemon that takes no lock is a daemon all the same. `6net serve` holds
+// its state directory; the other ways a program runs a device (sixnet/join,
+// the egress modes, sixnet/embedded, 6net-gateway) took no lock at
+// client/v0.3.3, and a unit by the service's name runs those too. An install
+// over such a daemon waited three seconds for it to take a lock it never
+// takes, refused, and refused again on every run after. A directory nothing
+// holds, under a service with a daemon, is what an install has always gone
+// on over, and it goes on: the daemon is stopped, and the enrollment staged.
+func TestAnInstallGoesOnOverADaemonThatHoldsNoLock(t *testing.T) {
+	// The control: a daemon that holds its directory, and how often systemd
+	// is asked for its process then.
+	control, held, _ := replacing(t, "linux")
+	want := asksOfTheProcess(&control)
+	if err := Install(context.Background(), control, held); err != nil {
+		t.Fatalf("Install over a daemon that holds its directory: %v", err)
+	}
+
+	other, otherInfo := otherDirectory(t)
+	for name, tc := range map[string]struct {
+		holds func(opts Options) []state.HeldDirectory
+		kin   processes
+	}{
+		"and the table names nobody": {},
+		"and the table names another program's directory": {
+			holds: func(Options) []state.HeldDirectory {
+				return []state.HeldDirectory{{PID: 999, Path: other, Info: otherInfo}}
+			},
+			kin: processes{daemonPID: {1, serviceGroup}, 999: {1, loginGroup}},
+		},
+		"and a process that cannot be read holds another directory": {
+			holds: func(Options) []state.HeldDirectory {
+				return []state.HeldDirectory{{PID: 999, Path: other, Info: otherInfo}}
+			},
+			kin: processes{daemonPID: {1, serviceGroup}},
+		},
+		"and a process holds another directory, on a machine whose groups cannot be read": {
+			holds: func(Options) []state.HeldDirectory {
+				return []state.HeldDirectory{{PID: 999, Path: other, Info: otherInfo}}
+			},
+			kin: processes{999: {1, loginGroup}},
+		},
+		"and the daemon has come for it since the lock was asked": {
+			holds: func(opts Options) []state.HeldDirectory {
+				info, err := os.Stat(opts.StateDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []state.HeldDirectory{{PID: daemonPID, Path: other, Info: otherInfo}, {PID: daemonPID, Path: opts.StateDir, Info: info}}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, _ := replacing(t, "linux")
+			// The daemon runs, and holds nothing.
+			runner.letGo()
+			asked := asksOfTheProcess(&opts)
+			opts.Holders = func(string) []int {
+				t.Error("the table was asked who holds a directory that nothing holds")
+				return nil
+			}
+			if tc.holds != nil {
+				opts.Holds = func() []state.HeldDirectory { return tc.holds(opts) }
+			}
+			opts.Kin = tc.kin.kin
+
+			err := Install(context.Background(), opts, runner)
+			if err != nil {
+				t.Fatalf("Install over a daemon that holds no lock: %v", err)
+			}
+			if !wasRun(runner, commandsOf(t, opts).stop) {
+				t.Errorf("the daemon was not stopped:\n%v", runner.argv())
+			}
+			if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
+				t.Errorf("staged %+v, want %+v", got, mintedEnrollment())
+			}
+			// Nothing is waited for: systemd is asked for the process as
+			// often as it is over a daemon that holds its directory.
+			if *asked != *want {
+				t.Errorf("systemd was asked for the service's process %d times, and %d times over a daemon that holds its directory", *asked, *want)
+			}
+		})
+	}
+}
+
 // A name says where a path leads now. With a link in the unit's
 // `--state-dir` made to lead to another directory after the daemon started,
 // the unit and the daemon's command line both name the link and agree, and
@@ -39,106 +145,58 @@ func nothingDone(t *testing.T, opts Options, runner *stepped, unit, before strin
 // there, with nothing said of the device it had stopped.
 //
 // What the name cannot be made to do is hold the daemon's lock. A service
-// with a daemon, over a directory nothing holds, is refused.
-func TestAnInstallRefusesAServiceWhoseDaemonDoesNotHoldTheDirectory(t *testing.T) {
-	opts, runner, node := replacing(t, "linux")
-	// The daemon runs, and on another directory: nothing holds this one.
-	runner.letGo()
-	opts.FreeWait = 90 * time.Millisecond
-	unit, before := unitText(t, opts), everything(t, opts.StateDir)
-
-	began := time.Now()
-	err := Install(context.Background(), opts, runner)
-	if !errors.Is(err, ErrDaemonElsewhere) {
-		t.Fatalf("Install = %v, want ErrDaemonElsewhere", err)
-	}
-	switch waited := time.Since(began); {
-	case waited < opts.FreeWait:
-		t.Errorf("the daemon was given %s to take its directory, want %s", waited, opts.FreeWait)
-	case waited >= DefaultFreeWait:
-		t.Errorf("the daemon was waited for %s, as long as an install that was given no wait, and this one was given %s", waited, opts.FreeWait)
-	}
-	says(t, err, "6net-connector.service is running (process 4242)", "its unit names "+opts.StateDir,
-		"its daemon is on another, which that name led to when it started",
-		"the device the daemon runs would have nothing running it",
-		"Nothing of the installation was written, and nothing was stopped",
-		"`systemctl restart 6net-connector`", "or stop it, and run the install again")
-	if code, coded := exitcodes.Of(err); coded {
-		t.Errorf("the refusal carries exit code %d, and it is a plain failure: trying again changes nothing", code)
-	}
-	nothingDone(t, opts, runner, unit, before, node)
-}
-
-// A daemon that systemd has only just started has not taken its directory
-// yet. It is waited for, and the install goes on once it has.
-func TestAnInstallWaitsForADaemonThatHasOnlyJustStarted(t *testing.T) {
-	opts, runner, _ := replacing(t, "linux")
-	runner.letGo()
-	opts.FreeWait = 5 * time.Second
-
-	var mu sync.Mutex
-	var late func()
-	runner.letGo = func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if late != nil {
-			late()
-		}
-	}
-	taken := make(chan struct{})
-	go func() {
-		defer close(taken)
-		time.Sleep(150 * time.Millisecond)
-		mu.Lock()
-		defer mu.Unlock()
-		late = heldAsADaemonHolds(t, opts.StateDir)
-	}()
-
-	began := time.Now()
-	err := Install(context.Background(), opts, runner)
-	<-taken
-	if err != nil {
-		t.Fatalf("Install: %v", err)
-	}
-	if waited := time.Since(began); waited >= opts.FreeWait {
-		t.Errorf("the install took %s, and the daemon had its directory after a moment", waited)
-	}
-	if !wasRun(runner, commandsOf(t, opts).stop) {
-		t.Errorf("the daemon was not stopped:\n%v", runner.argv())
-	}
-	if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
-		t.Errorf("staged %+v, want %+v", got, mintedEnrollment())
-	}
-}
-
-// A service whose daemon is gone by the time it is asked again has nothing
-// running anywhere: the directory is free, and the install goes on.
-func TestAnInstallGoesOnWhenTheDaemonEndsWhileItIsWaitedFor(t *testing.T) {
-	opts, runner, _ := replacing(t, "linux")
-	runner.letGo()
-	opts.FreeWait = 5 * time.Second
-	counted, asked := 0, 0
-	up, gone := saysRunning("active", "4242", &counted), saysRunning("inactive", "0", &counted)
-	opts.Show = func(unit string, properties []string) (string, error) {
-		if strings.Join(properties, ",") == "ActiveState,MainPID" {
-			// The unit's reading asks once, and the lock's question once
-			// more, of a daemon that runs. After that it has ended.
-			if asked++; asked > 2 {
-				return gone(unit, properties)
+// whose process the system's lock table names as holding another directory,
+// over a directory nothing holds, is refused, and the refusal names both.
+func TestAnInstallRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		holder int
+		kin    processes
+	}{
+		"the service's main process":             {holder: daemonPID},
+		"a process the main process started":     {holder: 5000, kin: processes{5000: {daemonPID, loginGroup}}},
+		"one two starts from the main process":   {holder: 5001, kin: processes{5001: {5000, loginGroup}, 5000: {daemonPID, loginGroup}}},
+		"one in the unit's control group":        {holder: 6000, kin: processes{daemonPID: {1, serviceGroup}, 6000: {1, serviceGroup}}},
+		"one in a group inside the unit's group": {holder: 6000, kin: processes{daemonPID: {1, serviceGroup + "/supervisor"}, 6000: {1, serviceGroup + "/payload"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, node := replacing(t, "linux")
+			// The daemon runs, and on another directory: nothing holds this one.
+			runner.letGo()
+			other, otherInfo := otherDirectory(t)
+			// Another program's hold comes first, and is passed over.
+			opts.Holds = func() []state.HeldDirectory {
+				return []state.HeldDirectory{{PID: 999, Path: "/srv/another-program", Info: otherInfo}, {PID: tc.holder, Path: other, Info: otherInfo}}
 			}
-		}
-		return up(unit, properties)
-	}
+			kin := processes{999: {1, loginGroup}}
+			for pid, process := range tc.kin {
+				kin[pid] = process
+			}
+			if _, known := kin[daemonPID]; !known {
+				kin[daemonPID] = struct {
+					parent int
+					group  string
+				}{1, serviceGroup}
+			}
+			opts.Kin = kin.kin
+			unit, before := unitText(t, opts), everything(t, opts.StateDir)
 
-	began := time.Now()
-	if err := Install(context.Background(), opts, runner); err != nil {
-		t.Fatalf("Install: %v", err)
-	}
-	if waited := time.Since(began); waited >= opts.FreeWait {
-		t.Errorf("the install took %s, and the daemon was gone after a moment", waited)
-	}
-	if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
-		t.Errorf("staged %+v, want %+v", got, mintedEnrollment())
+			err := Install(context.Background(), opts, runner)
+			if !errors.Is(err, ErrDaemonElsewhere) {
+				t.Fatalf("Install = %v, want ErrDaemonElsewhere", err)
+			}
+			says(t, err, "6net-connector.service is running (process 4242)", "nothing holds "+opts.StateDir,
+				fmt.Sprintf("the system's lock table names process %d, which is that service's, as holding %s", tc.holder, other),
+				"the device the daemon runs would have nothing running it",
+				"Nothing of the installation was written, and nothing was stopped",
+				"`systemctl restart 6net-connector`", "or stop it, and run the install again")
+			if strings.Contains(err.Error(), "/srv/another-program") {
+				t.Errorf("the refusal names a directory another program holds:\n%v", err)
+			}
+			if code, coded := exitcodes.Of(err); coded {
+				t.Errorf("the refusal carries exit code %d, and it is a plain failure: trying again changes nothing", code)
+			}
+			nothingDone(t, opts, runner, unit, before, node)
+		})
 	}
 }
 
@@ -147,18 +205,48 @@ func TestAnInstallGoesOnWhenTheDaemonEndsWhileItIsWaitedFor(t *testing.T) {
 // taken for the service's own daemon: the install stopped the service's
 // daemon, which was on the other directory, found this one still held, and
 // started the service again on a directory it could not take. The system's
-// lock table says who holds a directory, and when it names only others it is
-// busy before anything is written or stopped.
+// lock table says who holds a directory, and when every process it names is
+// known to be no process of the service, it is busy before anything is
+// written or stopped.
+//
+// The process that took the lock need not be the one systemd calls the
+// service's. A unit whose command is a wrapper that stays has the wrapper
+// as its main process and the daemon under it: that was refused as busy on
+// every run, with the device up, and told its daemon was on another
+// directory. A holder is the service's when it is the main process, when
+// its parents lead to it, or when it is in the unit's control group.
 func TestAnInstallAsksTheLockTableWhoHoldsTheDirectory(t *testing.T) {
+	theDaemon := struct {
+		parent int
+		group  string
+	}{1, serviceGroup}
 	for name, tc := range map[string]struct {
 		holders []int
+		kin     processes
 		busy    bool
+		// elsewhere has the table name the service's daemon as holding
+		// another directory as well.
+		elsewhere bool
 	}{
-		"only another process":             {holders: []int{999}, busy: true},
-		"two others":                       {holders: []int{999, 1001}, busy: true},
-		"the daemon":                       {holders: []int{daemonPID}},
-		"the daemon and one that asks too": {holders: []int{999, daemonPID}},
-		"nobody the table names":           {},
+		"only another process": {holders: []int{999}, kin: processes{daemonPID: theDaemon, 999: {1, loginGroup}}, busy: true},
+		"two others":           {holders: []int{999, 1001}, kin: processes{daemonPID: theDaemon, 999: {1, loginGroup}, 1001: {999, loginGroup}}, busy: true},
+		"another, in a group whose name only starts as the unit's does": {holders: []int{999},
+			kin: processes{daemonPID: theDaemon, 999: {1, serviceGroup + ".d/payload"}}, busy: true},
+		"another, while the daemon holds another directory": {holders: []int{999}, kin: processes{daemonPID: theDaemon, 999: {1, loginGroup}}, busy: true, elsewhere: true},
+		"the daemon":                         {holders: []int{daemonPID}},
+		"another and then the daemon":        {holders: []int{999, daemonPID}, kin: processes{daemonPID: theDaemon, 999: {1, loginGroup}}},
+		"the daemon and then another":        {holders: []int{daemonPID, 999}, kin: processes{daemonPID: theDaemon, 999: {1, loginGroup}}},
+		"a wrapper's daemon":                 {holders: []int{5000}, kin: processes{daemonPID: theDaemon, 5000: {daemonPID, loginGroup}}},
+		"a wrapper's daemon, two starts on":  {holders: []int{5001}, kin: processes{daemonPID: theDaemon, 5001: {5000, loginGroup}, 5000: {daemonPID, loginGroup}}},
+		"one that left its parent":           {holders: []int{6000}, kin: processes{daemonPID: theDaemon, 6000: {1, serviceGroup}}},
+		"one in a group inside the unit's":   {holders: []int{6000}, kin: processes{daemonPID: {1, serviceGroup + "/supervisor"}, 6000: {1, serviceGroup + "/payload"}}},
+		"a process that cannot be read":      {holders: []int{999}, kin: processes{daemonPID: theDaemon}},
+		"a daemon whose group is not known":  {holders: []int{999}, kin: processes{999: {1, loginGroup}}},
+		"a daemon in no group of a unit":     {holders: []int{999}, kin: processes{daemonPID: {1, "/"}, 999: {1, loginGroup}}},
+		"a parent that cannot be read":       {holders: []int{999}, kin: processes{daemonPID: theDaemon, 999: {998, loginGroup}}},
+		"nobody the table names":             {},
+		"nobody, and the table has no kin":   {kin: processes{}},
+		"another whose parents go in a ring": {holders: []int{999}, kin: processes{daemonPID: theDaemon, 999: {998, loginGroup}, 998: {999, loginGroup}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, runner, node := replacing(t, "linux")
@@ -167,6 +255,13 @@ func TestAnInstallAsksTheLockTableWhoHoldsTheDirectory(t *testing.T) {
 					t.Errorf("the table was asked about %s, want %s", dir, opts.StateDir)
 				}
 				return tc.holders
+			}
+			opts.Kin = tc.kin.kin
+			other, otherInfo := otherDirectory(t)
+			if tc.elsewhere {
+				opts.Holds = func() []state.HeldDirectory {
+					return []state.HeldDirectory{{PID: daemonPID, Path: other, Info: otherInfo}}
+				}
 			}
 			unit, before := unitText(t, opts), everything(t, opts.StateDir)
 
@@ -183,11 +278,22 @@ func TestAnInstallAsksTheLockTableWhoHoldsTheDirectory(t *testing.T) {
 			if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
 				t.Fatalf("Install = %v (exit code %d), want state.ErrBusy with the temporary code", err, code)
 			}
-			says(t, err, "The system's lock table names process 999", "the installed service's daemon is process 4242",
-				"the service's daemon is on another directory", "Nothing of the installation was written, and nothing was stopped",
-				"Stop what holds the directory, or restart the service (`systemctl restart 6net-connector`)")
+			if errors.Is(err, ErrDaemonElsewhere) {
+				t.Errorf("the refusal is ErrDaemonElsewhere, and the directory is held:\n%v", err)
+			}
+			says(t, err, "The system's lock table names process 999", "that is no process of the installed service",
+				"the service's daemon is process 4242", "was not started by it and is not in its control group",
+				"Nothing of the installation was written, and nothing was stopped", "Stop what holds the directory, and run install again")
 			if len(tc.holders) == 2 {
 				says(t, err, "process 999 and process 1001")
+			}
+			// Where the daemon is, is said only when the table showed it.
+			onAnother := strings.Contains(err.Error(), "another directory") || strings.Contains(err.Error(), "`systemctl restart")
+			switch {
+			case tc.elsewhere:
+				says(t, err, "The service's own daemon holds "+other+" (process 4242)", "`systemctl restart 6net-connector`")
+			case onAnother || strings.Contains(err.Error(), other):
+				t.Errorf("the refusal says where the service's daemon is, or to restart it, and nothing showed that:\n%v", err)
 			}
 			nothingDone(t, opts, runner, unit, before, node)
 		})
@@ -196,29 +302,44 @@ func TestAnInstallAsksTheLockTableWhoHoldsTheDirectory(t *testing.T) {
 
 // With nothing holding the directory, whether the service has a daemon is
 // what decides, and a systemd that cannot be asked is a refusal: it used to
-// be gone on with, unasked.
+// be gone on with, unasked. It is a plain failure, as the same failure is
+// where an install asks systemd anything else: systemd not answering is not
+// a directory that is busy for a moment.
 func TestAFreeDirectoryUnderAServiceThatCannotBeAskedAboutIsRefused(t *testing.T) {
-	opts, runner, node := replacing(t, "linux")
-	runner.letGo()
-	counted, asked := 0, 0
-	answers := saysRunning("active", "4242", &counted)
-	opts.Show = func(unit string, properties []string) (string, error) {
-		if strings.Join(properties, ",") == "ActiveState,MainPID" {
-			if asked++; asked > 1 {
-				return "", errors.New("Failed to connect to bus")
+	for name, held := range map[string]bool{"nothing holds the directory": false, "the directory is held": true} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, node := replacing(t, "linux")
+			if !held {
+				runner.letGo()
 			}
-		}
-		return answers(unit, properties)
-	}
-	unit, before := unitText(t, opts), everything(t, opts.StateDir)
+			counted, asked := 0, 0
+			answers := saysRunning("active", "4242", &counted)
+			opts.Show = func(unit string, properties []string) (string, error) {
+				if strings.Join(properties, ",") == "ActiveState,MainPID" {
+					if asked++; asked > 1 {
+						return "", errors.New("Failed to connect to bus")
+					}
+				}
+				return answers(unit, properties)
+			}
+			unit, before := unitText(t, opts), everything(t, opts.StateDir)
 
-	err := Install(context.Background(), opts, runner)
-	if err == nil || errors.Is(err, ErrDaemonElsewhere) {
-		t.Fatalf("Install = %v, want a refusal that says systemd could not be asked", err)
+			err := Install(context.Background(), opts, runner)
+			if err == nil || errors.Is(err, ErrDaemonElsewhere) {
+				t.Fatalf("Install = %v, want a refusal that says systemd could not be asked", err)
+			}
+			says(t, err, "systemd could not be asked whether 6net-connector.service has a process", "Failed to connect to bus",
+				"Nothing of the installation was written, and nothing was stopped")
+			code, coded := exitcodes.Of(err)
+			switch {
+			case held && (code != exitcodes.Temporary || !errors.Is(err, state.ErrBusy)):
+				t.Errorf("a directory that is held, with a service that cannot be asked about, is exit code %d (%t), want busy and %d:\n%v", code, coded, exitcodes.Temporary, err)
+			case !held && (coded || errors.Is(err, state.ErrBusy)):
+				t.Errorf("a directory nothing holds, with a service that cannot be asked about, carries exit code %d, and it is a plain failure:\n%v", code, err)
+			}
+			nothingDone(t, opts, runner, unit, before, node)
+		})
 	}
-	says(t, err, "systemd could not be asked whether 6net-connector.service has a process", "Failed to connect to bus",
-		"Nothing of the installation was written, and nothing was stopped")
-	nothingDone(t, opts, runner, unit, before, node)
 }
 
 // The question is put where systemd can be asked for the service's process.
@@ -230,12 +351,31 @@ func TestAFreeDirectoryIsGoneOnWithWhereNoDaemonRuns(t *testing.T) {
 		runner.letGo()
 		asked := 0
 		opts.Show = saysRunning("inactive", "0", &asked)
+		opts.Holds = func() []state.HeldDirectory {
+			t.Error("the table was asked what a service with no process holds")
+			return nil
+		}
 		if err := Install(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Install: %v", err)
 		}
 	})
+	// A systemd that stands in is there to be asked, whatever the root: it
+	// is the system that decides that launchd is not asked for a process,
+	// and not only that nobody is there to ask.
 	t.Run("launchd, which names no process to hold to it", func(t *testing.T) {
 		opts, runner, _ := replacing(t, "darwin")
+		opts.Show = func(unit string, properties []string) (string, error) {
+			t.Errorf("systemd was asked about %s (%s) on macOS", unit, strings.Join(properties, ","))
+			return "", errors.New("there is no systemd on macOS")
+		}
+		opts.Holds = func() []state.HeldDirectory {
+			t.Error("the lock table was asked what a service holds on macOS")
+			return nil
+		}
+		opts.Kin = func(pid int) (int, string, error) {
+			t.Errorf("process %d was asked about on macOS", pid)
+			return 0, "", errors.New("there is no such table on macOS")
+		}
 		if err := Install(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Install: %v", err)
 		}
@@ -275,7 +415,7 @@ func TestAnInstallThatStagesRefusesADropInThatSetsExecStart(t *testing.T) {
 		"for every unit named 6net-":          {base: "/etc/systemd/system", dir: "6net-.service.d", text: elsewhere, says: "sets ExecStart"},
 		"for every service":                   {base: "/usr/lib/systemd/system", dir: "service.d", text: elsewhere, says: "sets ExecStart"},
 		"with no unit yet":                    {base: "/etc/systemd/system", dir: "6net-connector.service.d", text: elsewhere, noUnit: true, says: "sets ExecStart"},
-		"one systemd reads otherwise":         {base: "/etc/systemd/system", dir: "6net-connector.service.d", text: "[Service]\r\nEnvironment=A=b\r\n", says: "cannot be read as systemd reads it"},
+		"one systemd reads otherwise":         {base: "/etc/systemd/system", dir: "6net-connector.service.d", text: "[Service]\r\nEnvironment=A=b\r\n", says: "cannot be read to see whether it sets ExecStart: it cannot be read as systemd reads it"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, runner, node := replacing(t, "linux")
@@ -338,9 +478,27 @@ func TestADropInIsNoRefusalWhereItChangesNothingAnInstallDoes(t *testing.T) {
 		}
 		whole(t, opts.StateDir, node)
 	})
+	// Where a drop-in of the property list would be, if launchd read any:
+	// by the name of the file the install writes, and by each name
+	// dropInDirs makes of it.
 	t.Run("launchd has no drop-ins", func(t *testing.T) {
 		opts, runner, _ := replacing(t, "darwin")
-		dropIn(t, opts, "/etc/systemd/system", "io.6net.connector.service.d", "[Service]\nExecStart=/x\n")
+		p, err := platformFor(opts.withDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirs := dropInDirs(filepath.Base(p.unitPath))
+		if len(dirs) < 2 {
+			t.Fatalf("%s has the drop-in directories %q", p.unitPath, dirs)
+		}
+		for _, dir := range dirs {
+			for _, base := range unitLoadPath {
+				dropIn(t, opts, base, dir, "[Service]\nExecStart=/x\n")
+			}
+		}
+		if files, err := dropInFiles(opts.Root, filepath.Base(p.unitPath)); err != nil || len(files) == 0 {
+			t.Fatalf("the test put no drop-in where one of %s would be read: %q, %v", p.unitPath, files, err)
+		}
 		if err := Install(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Install: %v", err)
 		}

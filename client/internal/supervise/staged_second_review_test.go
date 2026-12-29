@@ -520,8 +520,12 @@ func TestAUnitThatDoesNotReadBackUnderAServiceThatCannotBeAskedAboutIsRefused(t 
 			t.Fatal(err)
 		}
 		opts.Show = func(unit string, properties []string) (string, error) {
-			if strings.Join(properties, ",") == "LoadState,FragmentPath" {
+			switch strings.Join(properties, ",") {
+			case "LoadState,FragmentPath":
 				return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
+			case "DropInPaths":
+				// It answers the two questions put before the unit is read.
+				return "DropInPaths=\n", nil
 			}
 			return "", errors.New("Failed to connect to bus")
 		}
