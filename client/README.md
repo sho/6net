@@ -2947,6 +2947,18 @@ environment, or finds an identity, does not read what is staged, and stages
 over the name without following it, as before. The daemon's own read of its
 directory is as it was.
 
+The identity in the daemon's directory (`node.json`) is read by an install
+the same way: from a file in that directory, with no link by its name
+followed. Followed, a link there had root read the file it led to as the
+identity here, and the refusal to replace an identity named the node in that
+file. A link, anything else that is not a regular file, or a file with a
+second name, is a refusal that names it (`state.ErrNodeNotAFile`), a plain
+failure with nothing written and nothing stopped, whether or not the install
+has an enrollment: put the file itself there and install again. It is never
+read as no identity. A file that does not parse is refused by where in it
+the reading stopped, and with nothing of what is in it. The daemon's own
+read of its identity is as it was, and follows a link.
+
 The questions an install puts to the state directory's lock leave an empty
 lock file (`.lock`) in a directory that had none, as every program that
 takes or asks the lock does. So an install that is refused at the lock says
