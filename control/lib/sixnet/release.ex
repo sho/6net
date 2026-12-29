@@ -512,45 +512,104 @@ defmodule Sixnet.Release do
     IO.puts(Enum.join(policy_platform_machine_lines(report), "\n"))
   end
 
+  @doc """
+  Says what the stored policies would lose if the gateway were moved to
+  another node now: the question to ask before the old node's listener is
+  removed in any network (see `docs/gateway-move.md`).
+
+      bin/sixnet eval 'Sixnet.Release.gateway_move_report()'
+
+  It writes nothing, queues nothing and starts no listener. It compiles each
+  open organization's stored policy twice, as the organization is rendered
+  today and with its gateway's listener removed, and prints, for each
+  organization whose policy names its gateway or would lose a path:
+
+      network <id> (<slug>), tenant <id>, policy revision <n>
+        the gateway's node here: gateway (fd06:6e7:0:1::1/128)
+        would lose at the gateway's node: 0 paths
+          $.acls[0].dst[1] "fd06:6e7:0:1::1", which names nothing else
+        would lose from the gateway's node: <n> paths
+          $.acls[1].src[0] "gateway", which names nothing else
+          fd06:6e7:0:1::1/128 -> fd06:6e7:0:1::2/128 tcp 22
+
+  and one last line with the totals. No policy opens anything at the gateway,
+  so nothing is lost there: an entry under that heading opens nothing today
+  and goes on naming the old node. A path lost from the gateway's node is one
+  a rule from the gateway gives it, which the node it moves to is not given
+  until the rule names it. `UNREAD` and `FAULT` are as in
+  `policy_platform_machine_report/0`.
+  """
+  def gateway_move_report do
+    report = with_services(fn -> Policies.platform_machine_report(moved: true) end)
+    IO.puts(Enum.join(policy_platform_machine_lines(report, true), "\n"))
+  end
+
   @doc false
-  # The report as lines, for `policy_platform_machine_report/0` and for the
-  # test that a fault is printed, which no stored policy makes.
-  @spec policy_platform_machine_lines(map()) :: [String.t()]
-  def policy_platform_machine_lines(%{read: read, organizations: organizations, unread: unread}) do
+  # The report as lines, for `policy_platform_machine_report/0`, for
+  # `gateway_move_report/0` (`moved?`), and for the test that a fault is
+  # printed, which no stored policy makes.
+  @spec policy_platform_machine_lines(map(), boolean()) :: [String.t()]
+  def policy_platform_machine_lines(report, moved? \\ false)
+
+  def policy_platform_machine_lines(
+        %{read: read, organizations: organizations, unread: unread},
+        moved?
+      ) do
     count = fn key -> Enum.count(organizations, &(Map.fetch!(&1, key) != [])) end
     paths = fn key -> organizations |> Enum.map(&length(Map.fetch!(&1, key))) |> Enum.sum() end
     faults = paths.(:opened) + paths.(:elsewhere)
 
+    {at, from} =
+      {{count.(:at_machine), paths.(:at_machine)}, {count.(:from_machine), paths.(:from_machine)}}
+
     totals =
-      "#{read} policies read: #{count.(:at_machine)} lose a path at a machine of the " <>
-        "platform's that is not their gateway (#{paths.(:at_machine)} paths), " <>
-        "#{count.(:from_machine)} lose a path from one (#{paths.(:from_machine)} paths)" <>
+      "#{read} policies read: " <>
+        machine_totals(moved?, at, from) <>
         if(unread != [], do: ", #{length(unread)} UNREAD", else: "") <>
         if(faults > 0, do: ", #{faults} FAULTS", else: "")
 
-    Enum.flat_map(organizations, &machine_lines/1) ++ Enum.map(unread, &unread_line/1) ++ [totals]
+    Enum.flat_map(organizations, &machine_lines(&1, moved?)) ++
+      Enum.map(unread, &unread_line/1) ++ [totals]
   end
 
-  defp machine_lines(%{network: network} = report) do
+  defp machine_totals(false, {at, at_paths}, {from, from_paths}) do
+    "#{at} lose a path at a machine of the platform's that is not their gateway " <>
+      "(#{at_paths} paths), #{from} lose a path from one (#{from_paths} paths)"
+  end
+
+  defp machine_totals(true, {at, at_paths}, {from, from_paths}) do
+    "#{at} would lose a path at their gateway's node if the gateway moved from it " <>
+      "(#{at_paths} paths), #{from} would lose a path from it (#{from_paths} paths)"
+  end
+
+  defp machine_lines(%{network: network} = report, moved?) do
+    {machine, loses, it, would} =
+      if moved? do
+        {"the gateway's node here", "would lose", "the gateway's node", "the move"}
+      else
+        {"the platform's machine here that is not the gateway", "loses", "such a machine",
+         "the rule"}
+      end
+
     [heading(network, report.revision)] ++
-      Enum.map(
-        report.machines,
-        &"  the platform's machine here that is not the gateway: #{&1.dns_label} (#{&1.cidr})"
-      ) ++
-      lost_at_end("at", report.destinations, report.at_machine) ++
-      lost_at_end("from", report.sources, report.from_machine) ++
+      Enum.map(report.machines, &"  #{machine}: #{&1.dns_label} (#{&1.cidr})") ++
+      lost_at_end("#{loses} at #{it}", report.destinations, report.at_machine) ++
+      lost_at_end("#{loses} from #{it}", report.sources, report.from_machine) ++
       Enum.map(
         report.elsewhere,
-        &("  FAULT: the rule would close " <>
-            edge(&1) <> ", which is neither at such a machine nor from one")
+        &("  FAULT: #{would} would close " <>
+            edge(&1) <> ", which is neither at #{it} nor from " <> one(moved?))
       ) ++
-      Enum.map(report.opened, &("  FAULT: the rule would open " <> edge(&1)))
+      Enum.map(report.opened, &("  FAULT: #{would} would open " <> edge(&1)))
   end
 
-  defp lost_at_end(_end, [], []), do: []
+  defp one(false), do: "one"
+  defp one(true), do: "it"
+
+  defp lost_at_end(_which, [], []), do: []
 
   defp lost_at_end(which, entries, paths) do
-    ["  loses #{which} such a machine: #{length(paths)} paths"] ++
+    ["  #{which}: #{length(paths)} paths"] ++
       shown(entries, &["    #{&1.path} #{inspect(&1.selector)}, #{beside(&1.others)}"], "    ") ++
       shown(paths, &["    " <> edge(&1)], "    ")
   end
