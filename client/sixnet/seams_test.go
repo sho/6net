@@ -26,10 +26,19 @@ func TestForwardSeamsAndMutualExclusion(t *testing.T) {
 		t.Fatalf("unexpected spec: %+v", spec)
 	}
 
-	if _, err := sixnet.ParseForward("ssh=/run/ssh.sock"); err == nil {
-		t.Fatal("expected unsupported kind error")
-	} else if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
-		t.Fatalf("expected Usage exit code, got code=%d fatal=%v err=%v", code, fatal, err)
+	// A kind is any word the server takes for one, and may be one organization's.
+	named, err := sixnet.ParseForward("printer@acme=/run/printer.sock")
+	if err != nil || named.Kind != "printer" || named.Org != "acme" || named.Socket != "/run/printer.sock" ||
+		named.String() != "printer@acme=/run/printer.sock" {
+		t.Fatalf("ParseForward of a kind and an organization = (%+v, %v)", named, err)
+	}
+
+	for _, value := range []string{"Printer=/run/printer.sock", "printer@Acme=/run/printer.sock", "site_runtime=/run/6net-sites/http.sock"} {
+		if _, err := sixnet.ParseForward(value); err == nil {
+			t.Fatalf("ParseForward(%q): expected a refusal", value)
+		} else if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+			t.Fatalf("ParseForward(%q): expected Usage exit code, got code=%d fatal=%v err=%v", value, code, fatal, err)
+		}
 	}
 
 	if _, err := sixnet.ParseForward("vmrunner=relative.sock"); err == nil {
