@@ -642,6 +642,64 @@ func TestANameIsReadAsAnIdOrAsASlugByItsFormAndNeverAsBoth(t *testing.T) {
 	})
 }
 
+// The organization a forward's door is for, by the id its place carries: what
+// the node's heartbeat says of the door it advertises. It is read off the
+// places alone, since a door is advertised before anybody has approved it.
+func TestTheOrganizationAForwardsDoorIsForIsReadOffItsPlace(t *testing.T) {
+	moved := func() *config.Document {
+		d := two()
+		d.Gateway.Address = elseGateway
+		return d
+	}
+	bare := func() *config.Document {
+		d := two()
+		for i := range d.Grants {
+			d.Grants[i].OrgID = ""
+		}
+		return d
+	}
+	misspelt := func() *config.Document {
+		d := two()
+		d.Grants[0].OrgID = "platform"
+		d.Grants[1].OrgID = strings.ToUpper(elseID)
+		return d
+	}
+	outside := func() *config.Document {
+		d := two()
+		d.Grants[1].Address = "192.0.2.7"
+		return d
+	}
+
+	for name, c := range map[string]struct {
+		org      string
+		document *config.Document
+		want     string
+	}{
+		"named by its id":                            {elseID, two(), elseID},
+		"named by its slug":                          {"elsewhere", two(), elseID},
+		"the home, named":                            {"platform", two(), platformID},
+		"no organization named: the home":            {"", two(), platformID},
+		"and the new home once the home has changed": {"", moved(), elseID},
+		"a named one stays where it is":              {"platform", moved(), platformID},
+		"with a door approved there or not":          {"elsewhere", two(door("vmrunner", "platform")), elseID},
+		"an organization the node is not in":         {"nowhere", two(), ""},
+		"an id no place has":                         {"0195c0de-cccc-7000-8000-00000000000c", two(), ""},
+		"a place that carries no id, named":          {"elsewhere", bare(), ""},
+		"a place that carries no id, the home":       {"", bare(), ""},
+		"a place whose id is no id, the home":        {"", misspelt(), ""},
+		"a place whose id is in capitals":            {"elsewhere", misspelt(), ""},
+		"a place whose address is not 6net's":        {"elsewhere", outside(), ""},
+		"no document":                                {"", nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &Forwarder{Spec: Spec{Kind: "vmrunner", Socket: "/run/door.sock", Org: c.org}}
+			if got := f.OrgID(c.document); got != c.want {
+				t.Fatalf("OrgID = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 // A port that is no TCP port is nobody's door.
 func TestADoorIsBoundOnNoPortThatIsNotATCPPort(t *testing.T) {
 	for _, port := range []int{-1, 0, 65536, 70000, 1 << 20} {

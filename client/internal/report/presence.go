@@ -89,6 +89,15 @@ type Service struct {
 	// Destination is for the kinds that name somewhere else. An egress relay
 	// names none — it is its own destination — so it is omitted.
 	Destination string `json:"destination,omitempty"`
+	// OrgID is the one organization the listener is for, by its id, where
+	// the node serves it for one and knows which: the door of a forward. The
+	// mothership then declares the service there and nowhere else. It can
+	// only narrow: whether the node's owner there may declare the kind is
+	// asked as it is without it. Omitted, the service is declared in every
+	// organization the node has a place in where its owner may declare it,
+	// which is what a mothership that does not read the member does with it
+	// too.
+	OrgID string `json:"org_id,omitempty"`
 }
 
 // Reporter beats presence for one node until its context is cancelled.

@@ -796,6 +796,21 @@ defmodule Sixnet.Overlay.Services do
   `{:ok, []}`. A node holding no live grant at all is
   `{:error, :node_not_granted}` — it is off the network and has nowhere to
   declare.
+
+  **An entry that names an organization is declared there and nowhere else.**
+  `:org_id` on an entry is the one organization the node serves that listener
+  for: the door of a forward, which lets in one organization's gateway. It can
+  only narrow. Where the entry may be declared, and whether the batch is
+  refused, are decided as they are without it, by each place's owner; then
+  every organization but the one named is left out. So a node cannot use it to
+  declare where it could not before, and a batch that was accepted is
+  accepted. An organization named in which the entry would not have been
+  declared anyway (the node has no place of its own there, or its owner there
+  may not declare the kind) declares nothing and is logged, not refused: a place ends
+  between two of the node's documents, and a refusal is of the whole heartbeat.
+
+  Nothing is withdrawn by it either. A listener an earlier beat declared in
+  another organization stays as it is until a person removes it.
   """
   @spec declare_advertised(Node.t(), [map()]) :: {:ok, [NodeService.t()]} | {:error, term()}
   def declare_advertised(%Node{}, []), do: {:ok, []}
@@ -855,6 +870,9 @@ defmodule Sixnet.Overlay.Services do
   # device that is one tenant's server and another's laptop advertises one set,
   # so a kind goes where its owner may declare it, and is refused only where no
   # owner of the device may.
+  #
+  # An entry that names an organization is narrowed to it last (`only_in/3`),
+  # once what is admitted and what is refused have been decided without it.
   defp parse_advertised(places, advertised) do
     Enum.reduce_while(advertised, {:ok, []}, fn entry, {:ok, acc} ->
       raw_kind = Map.fetch!(entry, :kind)
@@ -871,12 +889,32 @@ defmodule Sixnet.Overlay.Services do
         end
 
       cond do
-        admitted != [] -> {:cont, {:ok, acc ++ admitted}}
+        admitted != [] -> {:cont, {:ok, acc ++ only_in(admitted, entry, places)}}
         configured_runner?(places, raw_kind) -> {:cont, {:ok, acc}}
         true -> {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
       end
     end)
   end
+
+  # What is admitted, less every organization but the one the entry names.
+  # An entry that names none is admitted where it was.
+  defp only_in(admitted, %{org_id: named} = entry, [{_organization_id, node} | _places])
+       when is_binary(named) do
+    case Enum.filter(admitted, fn {organization_id, _declaration} -> organization_id == named end) do
+      [] ->
+        Logger.info(
+          "presence: node #{node.id} advertised #{entry.kind} for organization #{named}, " <>
+            "where it may not be declared; declared nothing for it"
+        )
+
+        []
+
+      there ->
+        there
+    end
+  end
+
+  defp only_in(admitted, _entry, _places), do: admitted
 
   # A runner host's connector says it has a runner wherever it runs. On one of
   # the platform's own configured runners that is true and declares nothing:

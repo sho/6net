@@ -1,0 +1,379 @@
+defmodule SixnetWeb.Api.AdvertisedWhereTest do
+  @moduledoc """
+  A heartbeat's service that says which organization it is for (`org_id` on
+  the entry) is declared there and nowhere else, on a device two tenants hold.
+
+  The member can only narrow. Where an entry may be declared, and whether the
+  heartbeat is refused, are what they are without it; then every organization
+  but the one named is left out. Nothing is withdrawn by it.
+
+  Over HTTP as each tenant and as the device, with the jobs run by hand, as
+  `SixnetWeb.Api.SharedDeviceTest` is: neither tenant is special, and each
+  case is run both ways.
+  """
+
+  # Not async, for the reason `SixnetWeb.Api.SharedDeviceTest` is not.
+  use SixnetWeb.ConnCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Ecto.Query
+  import ExUnit.CaptureLog
+  import Sixnet.OverlayFixtures
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodePresence
+  alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeServiceEvent
+  alias Sixnet.Repo
+  alias Sixnet.Tenants
+  alias SixnetWeb.OverlayRouter
+
+  @door 7470
+
+  setup do
+    previous = Application.get_env(:sixnet, :login_origin)
+    Application.put_env(:sixnet, :login_origin, "https://installation.example")
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:sixnet, :login_origin, previous),
+        else: Application.delete_env(:sixnet, :login_origin)
+    end)
+
+    platform!()
+    stub_head()
+    one = tenant!("https://one.example")
+    two = tenant!("https://two.example")
+
+    # One tenant's server, which the other holds as a server of its own too.
+    host = join!(one, machine_enrollment!(one))
+    assert {200, _attached} = attach(host, machine_enrollment!(two))
+    run_jobs()
+
+    %{one: one, two: two, host: host}
+  end
+
+  ## Two tenants and a device
+
+  defp tenant!(origin) do
+    {:ok, tenant, credential} =
+      Tenants.create("tenant-#{System.unique_integer([:positive])}", login_origin: origin)
+
+    network = network!(credential)
+
+    %{
+      id: tenant.id,
+      credential: credential,
+      network: network,
+      person: member!(credential, network)
+    }
+  end
+
+  defp machine_enrollment!(tenant) do
+    machine = machine!(tenant.credential, tenant.network)
+    path = "/networks/#{tenant.network}/subjects/#{machine}/enrollments"
+    %{"enrollment" => material} = call!(tenant.credential, :post, path, 201)
+    material
+  end
+
+  defp person_enrollment!(tenant) do
+    path = "/networks/#{tenant.network}/members/#{tenant.person}/enrollments"
+    %{"enrollment" => material} = call!(tenant.credential, :post, path, 201, %{label: "laptop"})
+    material
+  end
+
+  defp join!(_tenant, material) do
+    device = register!(material)
+    run_jobs()
+
+    assert {200, %{"node_credential" => credential}} =
+             as_device(Map.put(device, :credential, nil), :post, "/overlay/enroll/exchange", %{
+               enrollment_id: material["enrollment_id"],
+               nonce: material["nonce"]
+             })
+
+    Map.put(device, :credential, credential)
+  end
+
+  defp attach(device, material),
+    do:
+      as_device(
+        device,
+        :post,
+        "/overlay/enroll/attach",
+        Map.take(material, ~w(enrollment_id nonce))
+      )
+
+  defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
+
+  defp stub_head do
+    Req.Test.stub(Sixnet.Overlay.Head.Client, fn conn ->
+      if conn.method == "POST" and conn.request_path == "/api/v1/preauthkey" do
+        ordinal = System.unique_integer([:positive, :monotonic])
+        key = %{"id" => "pak-#{ordinal}", "key" => "hskey-auth-#{ordinal}"}
+        Req.Test.json(conn, %{"preAuthKey" => key})
+      else
+        Plug.Conn.send_resp(conn, 200, "{}")
+      end
+    end)
+  end
+
+  # One call from the device, as the gateway forwards it.
+  defp as_device(device, method, path, body) do
+    grant =
+      Repo.one!(
+        from(g in NodeGrant,
+          where: g.node_id == ^device.id,
+          order_by: [asc: g.status != :active, asc: g.inserted_at],
+          limit: 1
+        )
+      )
+
+    conn =
+      Plug.Test.conn(method, path, Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header(
+        "x-overlay-peer",
+        grant |> Repo.preload(:organization) |> grant_address_string()
+      )
+      |> put_req_header("x-node-capver", "2")
+
+    conn =
+      if device.credential,
+        do: put_req_header(conn, "authorization", "Bearer " <> device.credential),
+        else: conn
+
+    conn = OverlayRouter.call(conn, OverlayRouter.init([]))
+    {conn.status, if(conn.resp_body != "", do: Jason.decode!(conn.resp_body))}
+  end
+
+  # One heartbeat that advertises `services`, and what it was answered.
+  defp beats(device, services),
+    do:
+      as_device(device, :post, "/overlay/self/presence", %{version: "0.4.1", services: services})
+
+  defp door(member \\ %{}), do: Map.merge(%{kind: "vmrunner", port: @door}, member)
+
+  # The networks the device has a live service of the kind in, and its state
+  # in each.
+  defp declared(device, kind \\ "vmrunner") do
+    Repo.all(
+      from(s in NodeService,
+        where: s.node_id == ^device.id and s.kind == ^kind and s.status != :removed,
+        select: {s.organization_id, s.status}
+      )
+    )
+    |> Map.new()
+  end
+
+  defp events(device) do
+    Repo.all(
+      from(e in NodeServiceEvent,
+        join: s in NodeService,
+        on: s.id == e.node_service_id,
+        where: s.node_id == ^device.id,
+        order_by: e.id,
+        select: {s.organization_id, e.kind}
+      )
+    )
+  end
+
+  defp presence(device), do: Repo.get_by!(NodePresence, node_id: device.id).services
+
+  # Each case that names an organization is a test for either tenant, so that
+  # neither is the one it works for.
+  @sides [{:one, :two}, {:two, :one}]
+
+  # Tests log from `warning` up, and the line is written at `info`.
+  defp logged(fun) do
+    Logger.put_module_level(Sixnet.Overlay.Services, :info)
+
+    try do
+      capture_log([level: :info], fun)
+    after
+      Logger.delete_module_level(Sixnet.Overlay.Services)
+    end
+  end
+
+  ## Where it is declared
+
+  test "a door that names no organization is declared in both, as it always was", ctx do
+    assert {204, nil} = beats(ctx.host, [door()])
+
+    assert declared(ctx.host) ==
+             %{ctx.one.network => :declared, ctx.two.network => :declared}
+  end
+
+  for {here, there} <- @sides do
+    test "a door that names tenant #{here}'s is declared there and not in tenant #{there}'s",
+         ctx do
+      here = ctx[unquote(here)]
+      there = ctx[unquote(there)]
+
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: here.network})])
+      assert declared(ctx.host) == %{here.network => :declared}
+      refute is_map_key(declared(ctx.host), there.network)
+
+      # The heartbeat is kept as it was sent, the member with it.
+      assert presence(ctx.host) == [
+               %{"kind" => "vmrunner", "port" => @door, "org_id" => here.network}
+             ]
+
+      # Again, and nothing more: the next beat finds it standing.
+      before = events(ctx.host)
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: here.network})])
+      assert events(ctx.host) == before
+
+      # The tenant it names approves it; the other has nothing to approve.
+      [%{"id" => id}] = services(here, ctx.host)
+      assert services(there, ctx.host) == []
+      call!(here.credential, :put, "/networks/#{here.network}/services/#{id}/approval", 200)
+      assert declared(ctx.host) == %{here.network => :approved}
+    end
+  end
+
+  defp services(tenant, device) do
+    answer = call!(tenant.credential, :get, "/networks/#{tenant.network}/services", 200)
+    for %{"node_id" => node} = service <- answer["services"], node == device.id, do: service
+  end
+
+  test "an id in capitals, or null, is read: the one it names, and not said at all", ctx do
+    assert {204, nil} = beats(ctx.host, [door(%{org_id: String.upcase(ctx.two.network)})])
+    assert declared(ctx.host) == %{ctx.two.network => :declared}
+
+    assert {204, nil} = beats(ctx.host, [door(%{org_id: nil})])
+
+    assert declared(ctx.host) ==
+             %{ctx.one.network => :declared, ctx.two.network => :declared}
+  end
+
+  test "an organization the device has no place in: nothing is declared, the heartbeat is " <>
+         "taken and kept, and a line is logged",
+       ctx do
+    # One of the same tenant's, one of another's, and one nobody has.
+    elsewhere = network!(ctx.one.credential)
+    third = tenant!("https://three.example")
+
+    for nowhere <- [elsewhere, third.network, UUIDv7.generate()] do
+      log = logged(fn -> assert {204, nil} = beats(ctx.host, [door(%{org_id: nowhere})]) end)
+
+      assert declared(ctx.host) == %{}
+      assert events(ctx.host) == []
+      assert presence(ctx.host) == [%{"kind" => "vmrunner", "port" => @door, "org_id" => nowhere}]
+      assert log =~ "advertised vmrunner for organization #{nowhere}"
+      assert log =~ ctx.host.id
+    end
+  end
+
+  test "a member that is no id is refused as a heartbeat whose services cannot be read", ctx do
+    {status, answer} = beats(ctx.host, "none")
+    assert {status, answer} == {422, %{"error" => "invalid_request"}}
+
+    for member <- [
+          "",
+          "acme",
+          String.slice(ctx.one.network, 0, 35),
+          ctx.one.network <> "0",
+          String.replace(ctx.one.network, "-", ""),
+          "{#{String.slice(ctx.one.network, 0, 34)}}",
+          <<0::128>>,
+          7,
+          true,
+          [ctx.one.network],
+          %{id: ctx.one.network}
+        ] do
+      assert {422, %{"error" => "invalid_request"}} == beats(ctx.host, [door(%{org_id: member})]),
+             inspect(member)
+
+      assert declared(ctx.host) == %{}
+      assert Repo.get_by(NodePresence, node_id: ctx.host.id) == nil
+    end
+  end
+
+  ## It can only narrow
+
+  describe "on a device that is one tenant's server and a person's laptop in the other" do
+    setup ctx do
+      host = join!(ctx.one, machine_enrollment!(ctx.one))
+      assert {200, _attached} = attach(host, person_enrollment!(ctx.two))
+      run_jobs()
+      {:ok, host: host}
+    end
+
+    test "a door that names no organization is declared where a server's may be", ctx do
+      assert {204, nil} = beats(ctx.host, [door()])
+      assert declared(ctx.host) == %{ctx.one.network => :declared}
+    end
+
+    test "a door that names the organization where it is a person's is declared nowhere, " <>
+           "and the heartbeat is taken as it was",
+         ctx do
+      log =
+        logged(fn -> assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.two.network})]) end)
+
+      assert declared(ctx.host) == %{}
+      assert events(ctx.host) == []
+      assert log =~ "advertised vmrunner for organization #{ctx.two.network}"
+
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.one.network})])
+      assert declared(ctx.host) == %{ctx.one.network => :declared}
+    end
+  end
+
+  test "a kind no owner of the device may declare is refused, named or not", ctx do
+    laptop = join!(ctx.one, person_enrollment!(ctx.one))
+    refused = {422, %{"error" => "kind_refused", "detail" => %{"kind" => "vmrunner"}}}
+
+    assert beats(laptop, [door()]) == refused
+    assert beats(laptop, [door(%{org_id: ctx.one.network})]) == refused
+    assert beats(laptop, [door(%{org_id: ctx.two.network})]) == refused
+    assert declared(laptop) == %{}
+  end
+
+  test "of two services one of which names an organization, each is declared where it says",
+       ctx do
+    services = [door(%{org_id: ctx.two.network}), %{kind: "egress", port: 8443}]
+    assert {204, nil} = beats(ctx.host, services)
+    assert declared(ctx.host) == %{ctx.two.network => :declared}
+
+    assert declared(ctx.host, "egress") ==
+             %{ctx.one.network => :declared, ctx.two.network => :declared}
+  end
+
+  test "the member is any kind's: a relay for one organization alone", ctx do
+    assert {204, nil} = beats(ctx.host, [%{kind: "egress", port: 8443, org_id: ctx.one.network}])
+    assert declared(ctx.host, "egress") == %{ctx.one.network => :declared}
+  end
+
+  ## Nothing is withdrawn
+
+  for {here, there} <- @sides do
+    test "a door an earlier heartbeat declared in tenant #{there}'s stays as it is, declared " <>
+           "or approved, when the door names tenant #{here}'s",
+         ctx do
+      here = ctx[unquote(here)]
+      there = ctx[unquote(there)]
+
+      assert {204, nil} = beats(ctx.host, [door()])
+      [%{"id" => id}] = services(there, ctx.host)
+      standing = %{here.network => :declared, there.network => :declared}
+      assert declared(ctx.host) == standing
+      before = events(ctx.host)
+
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: here.network})])
+      assert declared(ctx.host) == standing
+      assert events(ctx.host) == before
+
+      call!(there.credential, :put, "/networks/#{there.network}/services/#{id}/approval", 200)
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: here.network})])
+      assert declared(ctx.host) == %{here.network => :declared, there.network => :approved}
+
+      # Removed by its tenant, it is not declared there again by a door that
+      # names the other.
+      call!(there.credential, :delete, "/networks/#{there.network}/services/#{id}", 200)
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: here.network})])
+      assert declared(ctx.host) == %{here.network => :declared}
+    end
+  end
+end

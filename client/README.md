@@ -1636,7 +1636,9 @@ Unix socket on this machine.
   organisation named, by its id or its slug, and for no other. On a device
   that is in more than one organisation the home can change, and a forward
   that names none then follows it: a program that means one organisation
-  should name it.
+  should name it. Named or not, a forward is for one organisation at a time,
+  and what the device announces says which (below): one that names none
+  announces its door for the home, as one that named the home would.
 - **How the name is read.** As an id or as a slug by its form, never as both.
   A name of the form of an id (`0195c0de-aaaa-7000-8000-00000000000a`:
   thirty-two lower-case hexadecimal digits in groups of 8, 4, 4, 4 and 12) is
@@ -1656,6 +1658,17 @@ Unix socket on this machine.
   forwards runs no relay and does not take `--forward-shares`.
 - Only a `vmrunner` is announced by the device itself, on port 7470. A
   service of any other kind is declared through the control plane's API.
+- **The door is announced for the organisation the forward is for**, and for
+  no other the device is in: the announcement carries that organisation's id
+  (`org_id` on the service in the device's heartbeat), and the control plane
+  declares the door there alone. Before the device has a place in that
+  organisation whose id it knows (a forward named for an organisation it is
+  not in, or a control plane that does not say the id), the announcement
+  carries none and the door is declared wherever the device may declare one,
+  as it was by every release before this. A control plane that does not read
+  the member does the same. Announcing never withdraws: a door an earlier
+  announcement declared in another organisation stays there, unserved, until
+  someone removes it.
 
 What userspace mode is not:
 
