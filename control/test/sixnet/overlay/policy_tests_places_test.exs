@@ -11,8 +11,10 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
   A test that names something nothing has is given a device made for it, and
   the device is added to that test's reading. So what can go wrong is a made
   device that a later selector of the same test does not find, or finds
-  without whose it is, and a place lost when one is added. Each is asked here
-  with an answer that hangs on it, and asked both ways round.
+  without whose it is, a place lost when one is added, a device a link brings
+  read as one of the organization's own, and a device made for one test left
+  in the next. Each is asked here with an answer that hangs on it, and asked
+  both ways round.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -53,7 +55,7 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
 
     # Not an empty question: a made device found again is a deny, and every
     # place there is is asked for after a device is made.
-    assert Enum.count(cells, &(not &1.accepted?)) == 6
+    assert Enum.count(cells, &(not &1.accepted?)) == 11
     assert asked.found == length(asked.places)
     assert asked.found > 20
   end
@@ -91,7 +93,7 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
 
   # ── The question ──────────────────────────────────────────────────────────
 
-  # `acme`'s policy with five rules more, each on a port no other rule
+  # `acme`'s policy with six rules more, each on a port no other rule
   # names, and tests: `cells`, each with whether it is accepted. `right` is
   # the policy with every test written as its answer is, and `wrong` with
   # every one written the other way.
@@ -156,7 +158,8 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
         "proto" => "tcp",
         "src" => ["*"],
         "dst" => Enum.map(local, &"[#{Render.address(&1)}]:30102")
-      }
+      },
+      %{"action" => "accept", "proto" => "tcp", "src" => ["*"], "dst" => ["tag:ghost:30103"]}
     ]
 
     grants = [
@@ -165,6 +168,8 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
     ]
 
     ghost = "nobody@example.com"
+    nobody = "user:#{Ecto.UUID.generate()}"
+    whole = whole(network)
 
     # {kind, source, target, the answer}
     made = [
@@ -178,7 +183,11 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       {"a handle nobody has, to another", ghost, "otherbox:30100", :accepted},
       {"a member with no device, by handle and then by id", absent.handle,
        "user:#{absent.id}:30100", :denied},
-      {"a member with no device, to another", absent.handle, "otherbox:30100", :accepted}
+      {"a member with no device, to another", absent.handle, "otherbox:30100", :accepted},
+      # A person or a tag named again as it was is another device of theirs.
+      {"a tag nothing carries, to the tag", "tag:ghost", "tag:ghost:30100", :accepted},
+      {"a handle nobody has, to the handle", ghost, "#{ghost}:30100", :accepted},
+      {"a person nobody is, to the person", nobody, "#{nobody}:30100", :accepted}
     ]
 
     read = [
@@ -202,8 +211,25 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
         Enum.map(guests, &{"a made device, to a device a link brings", "ghostbox", &1, :accepted}) ++
         [{"a made device, to the gateway", "ghostbox", "#{gateway.dns_label}:30100", :denied}]
 
+    # A device a link brings has an address in the organization's prefix, and
+    # no range names it: on the ports open at the links' devices alone, there
+    # is no way to anything the whole prefix names.
+    brought =
+      for port <- [5435, 6001], target <- ["[#{whole}]", "all"] do
+        {"a device, to a range a link's device is in", Render.address(one), "#{target}:#{port}",
+         :denied}
+      end
+
+    # Two tests in a row: the device made for the first is in the range the
+    # second names, and is not there any more.
+    in_a_row = [
+      {"a device, to a tag nothing carries", Render.address(one), "tag:ghost:30103", :accepted},
+      {"a device, to the whole prefix, in the test after", Render.address(one), "all:30103",
+       :denied}
+    ]
+
     cells =
-      for {kind, source, target, answer} <- made ++ read ++ found do
+      for {kind, source, target, answer} <- made ++ read ++ brought ++ in_a_row ++ found do
         %{kind: kind, source: source, target: target, accepted?: answer == :accepted}
       end
 
@@ -214,8 +240,13 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       |> Map.update!("grants", &(&1 ++ grants))
       |> Map.update!(
         "hosts",
-        &Map.merge(&1, %{"own" => Render.address(own), "nowhere" => nowhere_too})
+        &Map.merge(&1, %{
+          "own" => Render.address(own),
+          "nowhere" => nowhere_too,
+          "all" => whole
+        })
       )
+      |> Map.update!("tagOwners", &Map.put(&1, "tag:ghost", ["*"]))
 
     tests = fn way ->
       for cell <- cells do
@@ -250,6 +281,9 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       String.ends_with?(message, "to be accepted, but it was denied") -> :denied
     end
   end
+
+  defp whole(%Network{overlay_prefix: %Postgrex.INET{address: address, netmask: length}}),
+    do: "#{:inet.ntoa(address)}/#{length}"
 
   defp free(network, index) do
     %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, index)

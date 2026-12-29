@@ -200,11 +200,11 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
   end
 
   # What each call of `Compiler.compile/2` was given as `:touching`, and the
-  # edges it returned.
+  # edges it returned: `nil` for a call that raised.
   defp compiles(render) do
-    for %{arguments: [_policy, opts], returned: edges} <-
+    for %{arguments: [_policy, opts]} = call <-
           TracedCalls.during([{Compiler, :compile, 2}], render) do
-      {Map.get(opts, :touching), edges}
+      {Map.get(opts, :touching), call[:returned]}
     end
   end
 

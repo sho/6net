@@ -625,11 +625,11 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
 
   # Each call of `Compiler.compile/2` in order: what it was given as
   # `:touching`, its policy without the tests, its options, and the edges it
-  # returned.
+  # returned: `nil` for a call that raised.
   defp compiles(run) do
-    for %{arguments: [policy, opts], returned: edges} <-
+    for %{arguments: [policy, opts]} = call <-
           TracedCalls.during([{Compiler, :compile, 2}], run) do
-      {Map.get(opts, :touching), Map.delete(policy, "tests"), opts, edges}
+      {Map.get(opts, :touching), Map.delete(policy, "tests"), opts, call[:returned]}
     end
   end
 end
