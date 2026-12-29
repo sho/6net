@@ -328,6 +328,21 @@ func TestARootIsReplacedUnderAnEmbeddedNode(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A `6net serve` that once ran this device and was stopped left its last
+	// word on its last snapshot. What serves the device now takes the word
+	// out with its first document, and leaves the snapshot: `status` must
+	// not say the daemon stopped of a device that is being run.
+	written := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	if err := store.SaveStatus(state.Status{WrittenAt: written, Revision: 3, Connector: "0.3.5", PeerPaths: []state.PeerPath{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkStopped("0.3.5", state.Stopped{At: written.Add(time.Minute), Reason: state.StoppedAsked}); err != nil {
+		t.Fatal(err)
+	}
+	if last, err := store.LoadStatus(); err != nil || last.Stopped == nil {
+		t.Fatalf("the status before = %+v, %v; want a last word", last, err)
+	}
+
 	base, hop, err := enroll.NewHop(gateway.Address, stored.CAPEM, false, gateway.Dial, netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
@@ -341,6 +356,10 @@ func TestARootIsReplacedUnderAnEmbeddedNode(t *testing.T) {
 	defer n.Close()
 
 	gateway.Walk(t, old, next)
+
+	if last, err := store.LoadStatus(); err != nil || last.Stopped != nil || !last.WrittenAt.Equal(written) || last.Revision != 3 {
+		t.Fatalf("the status of a device that is being served = %+v, %v; want the last word taken out and the snapshot left", last, err)
+	}
 
 	// What a restart of the program would start from.
 	if held, err := store.LoadNode(); err != nil || held.CAPEM != next.PEM {
