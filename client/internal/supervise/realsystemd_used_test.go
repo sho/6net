@@ -1,0 +1,78 @@
+//go:build linux
+
+package supervise
+
+import (
+	"os"
+	"testing"
+
+	"github.com/sho/6net/client/internal/state"
+)
+
+// On a real systemd, with the daemon running on its identity and its record
+// naming the enrollment the install is offered: told to replace, the install
+// refuses before it stops the daemon or writes anything, and the daemon goes
+// on as the process it was. Not told to, the same. With nothing on offer the
+// same command is a reinstall that keeps the identity and the daemon.
+func TestRealSystemdInstallRefusesAUsedEnrollmentUnderARunningDaemon(t *testing.T) {
+	m := machine(t).served(t, false)
+	id := mintedEnrollment().EnrollmentID
+	if err := (&state.Store{Dir: m.dir}).StartClaims(m.node.NodeID, state.Claim{Via: state.ViaEnrollment, EnrollmentID: id, At: "2026-09-06T11:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := os.ReadFile(m.unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, daemon := everything(t, m.dir), mainPID(t)
+	if daemon == "0" || daemon == "" {
+		t.Fatalf("the service has no process: %s", systemdSays(t))
+	}
+
+	untouched := func(t *testing.T, runner *between) {
+		t.Helper()
+		if len(runner.lines) != 0 {
+			t.Errorf("commands were run:\n%v", runner.lines)
+		}
+		if got, err := os.ReadFile(m.unitPath); err != nil || string(got) != string(unit) {
+			t.Errorf("the unit was written: %v", err)
+		}
+		if got := everything(t, m.dir); got != before {
+			t.Errorf("the state directory changed:\n%s\nwas:\n%s", got, before)
+		}
+		whole(t, m.dir, m.node)
+		if got := mainPID(t); got != daemon {
+			t.Errorf("the service's process is %s, and was %s: the daemon was stopped or started", got, daemon)
+		}
+		if state := is(t, "active"); state != "active" {
+			t.Errorf("the service is %s: %s", state, systemdSays(t))
+		}
+		m.recorded(t, "start [] "+identity)
+	}
+
+	for _, replace := range []bool{true, false} {
+		m.opts.ReplaceIdentity = replace
+		runner := &between{}
+		err := m.install(t, runner)
+		used := usedEnrollment(t, err)
+		if want := (UsedEnrollmentError{StateDir: m.dir, NodeID: m.node.NodeID, EnrollmentID: id, Offered: "the OVERLAY_* environment"}); *used != want {
+			t.Errorf("replace %t: the refusal carries %+v, want %+v", replace, *used, want)
+		}
+		says(t, err, "Nothing was written, and nothing was stopped", "Unset the OVERLAY_* variables")
+		plainFailure(t, err)
+		untouched(t, runner)
+	}
+
+	// What the refusal says to do: with the variables unset, the install has
+	// nothing on offer.
+	m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), true
+	runner := &between{}
+	if err := m.install(t, runner); err != nil {
+		t.Fatalf("the install with nothing on offer: %v", err)
+	}
+	whole(t, m.dir, m.node)
+	if got := mainPID(t); got != daemon {
+		t.Errorf("the service's process is %s, and was %s: a reinstall that changed nothing restarted the daemon", got, daemon)
+	}
+	m.recorded(t, "start [] "+identity)
+}
