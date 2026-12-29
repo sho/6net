@@ -18,6 +18,10 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
       by a writer that takes no organization lock. None does today, and the
       test stands in for one by writing the node's row under the node's lock.
       The reconcile goes on: the person's other node gets its place.
+    * the same for the two other answers that come out as `:obsolete` in that
+      gap: a place that is a link's by then, which is one organization's
+      answer and not the node's, and a node that is somebody else's by then.
+      Each stand-in writes under the node's lock alone.
 
   It runs unsandboxed and deletes what it committed.
   """
@@ -38,28 +42,39 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
 
   # A person with two devices, joined through their own organization, and a
   # second organization they have just become a member of: neither device has
-  # its place there yet, and the next reconcile is to give each one.
-  setup do
+  # its place there yet, and the next reconcile is to give each one. With
+  # `@tag joined: n` they have just joined `n` of them, `others`, in the order a
+  # reconcile takes them.
+  setup context do
     discard_commits_on_exit()
     Req.Test.set_req_test_to_shared()
     stub_head!()
 
-    {scope, other, nodes, gateway} =
+    {scope, others, nodes, gateways} =
       unboxed(fn ->
         scope = workos_user_org_scope_fixture()
         {:ok, _prefix} = Overlay.prefix(network_of(scope))
-        other = organization_fixture()
-        {:ok, _prefix} = Overlay.prefix(other)
-        gateway = gateway_fixture(in_network(scope, other))
+
+        others =
+          for(_ <- 1..Map.get(context, :joined, 1), do: organization_fixture())
+          |> Enum.sort_by(& &1.id)
+
+        gateways =
+          for other <- others do
+            {:ok, _prefix} = Overlay.prefix(other)
+            gateway_fixture(in_network(scope, other))
+          end
 
         nodes =
           for _ <- 1..2 do
@@ -67,20 +82,21 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
             Repo.get!(Node, id)
           end
 
-        {:ok, _added} = Overlay.add_membership(person_of(scope), other)
-        {scope, other, nodes, gateway}
+        for other <- others, do: {:ok, _added} = Overlay.add_membership(person_of(scope), other)
+        {scope, others, nodes, gateways}
       end)
 
     on_exit(fn ->
       unboxed(fn ->
-        network_ids = [scope.network_id, other.id]
+        network_ids = [scope.network_id | Enum.map(others, & &1.id)]
+        gateway_ids = Enum.map(gateways, & &1.node.id)
 
-        machine_id =
-          Repo.one(from(n in Node, where: n.id == ^gateway.node.id, select: n.machine_id))
+        machine_ids =
+          Repo.all(from(n in Node, where: n.id in ^gateway_ids, select: n.machine_id))
 
         Repo.delete_all(from(n in Node, where: n.id in ^Enum.map(nodes, & &1.id)))
-        Repo.delete_all(from(n in Node, where: n.id == ^gateway.node.id))
-        Repo.delete_all(from(s in Subject, where: s.id == ^machine_id))
+        Repo.delete_all(from(n in Node, where: n.id in ^gateway_ids))
+        Repo.delete_all(from(s in Subject, where: s.id in ^machine_ids))
         Repo.delete_all(CAKey)
         Repo.delete_all(from(s in Subject, where: s.organization_id in ^network_ids))
         Repo.delete_all(from(o in Network, where: o.id in ^network_ids))
@@ -88,7 +104,7 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
     end)
 
     [first, second] = nodes
-    %{scope: scope, other: other, first: first, second: second}
+    %{scope: scope, other: hd(others), others: others, first: first, second: second}
   end
 
   # The revoke read the node's organizations before the reconcile placed it
@@ -136,6 +152,86 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
     assert places(ctx) == %{ctx.second.id => :active}
   end
 
+  @tag joined: 3
+  test "a place that is not the reconcile's to make costs the node no place before it or after it",
+       ctx do
+    [before, linked, later] = Enum.map(ctx.others, & &1.id)
+
+    holder = hold_node(ctx.first)
+    reconcile = start(fn -> UserGrants.reconcile(ctx.scope.id) end)
+    waits_for!(reconcile, holder)
+
+    # The reconcile has read that the node has no place in the three, and is at
+    # the first of them. In the second it has one now, which a link made there
+    # and which has ended: that one is the link's to bring back.
+    send(holder.task.pid, {:write, fn -> ended_link_place!(ctx, linked) end})
+    assert {:ok, :written} = Task.await(holder.task, 10_000)
+
+    assert {:ok, %{ensured: ensured, ended: []}} = Task.await(reconcile.task, 20_000)
+
+    # Both places are made and both are in the answer.
+    assert for(place <- ensured, place.node_id == ctx.first.id, do: place.organization_id) ==
+             [before, later]
+
+    assert places_of(ctx.first) == %{before => :active, linked => :inactive, later => :active}
+    assert places_of(ctx.second) == Map.new([before, linked, later], &{&1, :active})
+  end
+
+  test "a node that is somebody else's by the time its lock is had is given no place", ctx do
+    holder = hold_node(ctx.first)
+    reconcile = start(fn -> UserGrants.reconcile(ctx.scope.id) end)
+    waits_for!(reconcile, holder)
+
+    send(
+      holder.task.pid,
+      {:write,
+       fn ->
+         {1, _rows} =
+           Repo.update_all(
+             from(c in NodeClaim, where: c.node_id == ^ctx.first.id and is_nil(c.ended_at)),
+             set: [user_id: user_fixture().id]
+           )
+       end}
+    )
+
+    assert {:ok, :written} = Task.await(holder.task, 10_000)
+
+    assert {:ok, %{ensured: [placed], ended: []}} = Task.await(reconcile.task, 20_000)
+    assert placed.node_id == ctx.second.id
+    assert places(ctx) == %{ctx.second.id => :active}
+  end
+
+  # The row a link's place in `network_id` leaves when it has ended.
+  defp ended_link_place!(ctx, network_id) do
+    link =
+      Repo.insert!(%OrgLink{
+        provider_org_id: ctx.scope.network_id,
+        consumer_org_id: network_id,
+        status: :revoked,
+        token_hash: "test-#{unique()}",
+        revoked_at: DateTime.utc_now()
+      })
+
+    Repo.insert!(%NodeGrant{
+      id: UUIDv7.generate(),
+      node_id: ctx.first.id,
+      organization_id: network_id,
+      link_id: link.id,
+      host_index: 4_000,
+      dns_label: "link-#{unique()}",
+      status: :inactive
+    })
+  end
+
+  defp places_of(%Node{id: node_id}) do
+    unboxed(fn ->
+      Repo.all(
+        from(g in NodeGrant, where: g.node_id == ^node_id, select: {g.organization_id, g.status})
+      )
+    end)
+    |> Map.new()
+  end
+
   # The person's nodes' places in the organization they joined.
   defp places(ctx) do
     unboxed(fn ->
@@ -151,7 +247,8 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
   end
 
   # Holds the node's own lock in a transaction until it is told what to do:
-  # `:release` lets go of it, `:revoke` marks the node revoked first.
+  # `:release` lets go of it, `:revoke` marks the node revoked first, and
+  # `{:write, fun}` runs `fun` first.
   defp hold_node(%Node{id: node_id}) do
     start(fn ->
       AfterCommit.transact(fn ->
@@ -166,6 +263,10 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
               Repo.update_all(from(n in Node, where: n.id == ^node_id), set: [status: :revoked])
 
             {:ok, :revoked}
+
+          {:write, fun} ->
+            fun.()
+            {:ok, :written}
         after
           15_000 -> {:error, :never_told}
         end
