@@ -104,7 +104,8 @@ defmodule Sixnet.Overlay.ServiceKinds do
   @doc """
   Defines a kind: `name`, and `attrs` as the tenant sent them, which are
   `"reach"` (`"open"`, `"owner"` or `"gateway"`), `"carry"` (`"none"`, which it
-  is when absent, or `"socket"`) and `"port"` (the kind's one port, or absent).
+  is when absent, or `"socket"`; said, it is one of the two and nothing else,
+  null included) and `"port"` (the kind's one port; absent or null for none).
 
   Refused, in this order: a name that is not the form of one
   (`:kind_name_invalid`); one of the nine (`:kind_name_reserved`); an answer
@@ -145,11 +146,20 @@ defmodule Sixnet.Overlay.ServiceKinds do
 
   defp answers(attrs) do
     with {:ok, reach} <- word(@reaches, attrs["reach"]),
-         {:ok, carry} <- word(@carries, Map.get(attrs, "carry") || "none"),
+         {:ok, carry} <- carry(attrs),
          {:ok, port} <- port(attrs["port"]) do
       if carry == :socket and reach != :gateway,
         do: {:error, :carry_needs_gateway},
         else: {:ok, %{reach: reach, carry: carry, port: port}}
+    end
+  end
+
+  # `none` where it is not said at all. Said, it is one of its two words:
+  # null and false are neither.
+  defp carry(attrs) do
+    case Map.fetch(attrs, "carry") do
+      :error -> {:ok, :none}
+      {:ok, said} -> word(@carries, said)
     end
   end
 
@@ -240,11 +250,20 @@ defmodule Sixnet.Overlay.ServiceKinds do
   id, name}`: none, unless a release added a name to
   `Sixnet.Overlay.Kinds`' table that a tenant already had. One statement.
 
-  `{:error, :unreachable}` when the database could not be asked. A database
-  that has no such table yet holds no definition, and that is `{:ok, []}`.
+  A database that has no such table yet holds no definition, and that is
+  `{:ok, []}`. Where the statement was not answered, `{:error, {why, error}}`:
+
+    * `:unreachable`, the database could not be asked now: there was no
+      connection, or the server said it could not answer (it is starting or
+      shutting down, has no connection or no room left, or cancelled the
+      statement). Asking again later may be answered.
+    * `:failed`, the server refused the statement itself, for any other
+      reason. Asking again is refused again, so this is never read as a
+      database that cannot be reached, and never as no clash.
   """
   @spec clashes(Ecto.Repo.t()) ::
-          {:ok, [{Ecto.UUID.t(), String.t()}]} | {:error, :unreachable}
+          {:ok, [{Ecto.UUID.t(), String.t()}]}
+          | {:error, {:unreachable | :failed, Exception.t()}}
   def clashes(repo \\ Repo) do
     names = Enum.map(Kinds.names(), &Kinds.to_word/1)
 
@@ -257,18 +276,30 @@ defmodule Sixnet.Overlay.ServiceKinds do
       {:error, %Postgrex.Error{postgres: %{code: :undefined_table}}} ->
         {:ok, []}
 
-      {:error, _could_not_ask} ->
-        {:error, :unreachable}
+      {:error, error} ->
+        {:error, {unanswered(error), error}}
     end
   rescue
     # No connection to ask on.
-    DBConnection.ConnectionError -> {:error, :unreachable}
-    DBConnection.OwnershipError -> {:error, :unreachable}
+    error in [DBConnection.ConnectionError, DBConnection.OwnershipError] ->
+      {:error, {:unreachable, error}}
   end
+
+  # The classes of SQLSTATE in which the server says it cannot answer now:
+  # connection exception, insufficient resources, operator intervention.
+  @cannot_now ~w(08 53 57)
+
+  defp unanswered(%DBConnection.ConnectionError{}), do: :unreachable
+
+  defp unanswered(%Postgrex.Error{postgres: %{pg_code: <<class::binary-size(2), _rest::binary>>}})
+       when class in @cannot_now,
+       do: :unreachable
+
+  defp unanswered(_refused), do: :failed
 
   @doc """
   Raises where `clashes/1` finds any, naming each tenant and word, and where
-  the database could not be asked. `:ok` otherwise.
+  it was not answered, with the error. `:ok` otherwise.
   """
   @spec refuse_clashes!(Ecto.Repo.t()) :: :ok
   def refuse_clashes!(repo \\ Repo) do
@@ -280,11 +311,15 @@ defmodule Sixnet.Overlay.ServiceKinds do
         raise "this release does not serve this database: " <>
                 Enum.map_join(clashes, "; ", &describe/1)
 
-      {:error, :unreachable} ->
+      {:error, {_why, error}} ->
         raise "the database could not be asked whether a tenant's kind of service bears a " <>
-                "name the control plane defines"
+                "name the control plane defines: " <> said(error)
     end
   end
+
+  @doc "An error `clashes/1` was answered with, as one line."
+  @spec said(Exception.t()) :: String.t()
+  def said(error), do: error |> Exception.message() |> String.replace(~r/\s+/, " ")
 
   @doc "What `clashes/1` found, as a line for each: the tenant and the word."
   @spec describe({Ecto.UUID.t(), String.t()}) :: String.t()

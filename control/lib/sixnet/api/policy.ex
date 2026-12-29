@@ -73,14 +73,14 @@ defmodule Sixnet.Api.Policy do
   event on. `approve: true` approves it in the same call, whatever its reach.
 
   Such a kind has no destination, no install and no word of its own for
-  approval, and a withdrawn service of another kind does not become one: a
-  `destination`, a `desk_machine_id`, `rekind: true` and `approve:
-  "desk_door"` are each `{:error, :invalid}`. Where the definition names a
-  port, any other port is `{:error, :kind_port}`. A retired kind takes no new
-  service, `{:error, :kind_retired}`; a service of it that stands on the port
-  is answered as it is. It is declared only where the kind among the nine
-  with its reach may be (`Sixnet.Overlay.ServiceKind.twin/1`,
-  `Sixnet.Overlay.Services.declare/3`).
+  approval: a `destination`, a `desk_machine_id` and `approve: "desk_door"`
+  are each `{:error, :invalid}`. `rekind: true` lets the port's withdrawn
+  service become this kind, as it does for one of the nine. Where the
+  definition names a port, any other port is `{:error, :kind_port}`. A retired
+  kind takes no new service, `{:error, :kind_retired}`, with `rekind` or
+  without; a service of it that stands on the port is answered as it is. It is
+  declared only where the kind among the nine with its reach may be
+  (`Sixnet.Overlay.ServiceKind.twin/1`, `Sixnet.Overlay.Services.declare/3`).
 
   A word that is neither one of the nine nor a kind this tenant has defined is
   `{:error, :invalid}`, as every such word is where the setting is off. It is
@@ -96,7 +96,7 @@ defmodule Sixnet.Api.Policy do
          :ok <- on_its_port(definition, port),
          {:ok, destination} <- destination(kind, attrs["destination"]),
          {:ok, install} <- install(kind, attrs["desk_machine_id"]),
-         {:ok, rekind} <- rekind(definition, attrs["rekind"]),
+         {:ok, rekind} <- rekind(attrs["rekind"]),
          {:ok, approve} <- approve_at_once(kind, attrs),
          {:ok, service} <-
            Overlay.put_service(
@@ -143,13 +143,10 @@ defmodule Sixnet.Api.Policy do
   defp install(kind, id),
     do: if(FirstClient.names_install?(kind), do: Params.uuid(id), else: {:error, :invalid})
 
-  # Only one of the nine takes over a withdrawn service of another kind.
-  defp rekind(definition, asked) do
-    case {definition, Params.flag(asked)} do
-      {%ServiceKind{}, {:ok, true}} -> {:error, :invalid}
-      {_definition, {:ok, rekind?}} -> {:ok, if(rekind?, do: [rekind: :listener], else: [])}
-      {_definition, {:error, :invalid}} -> {:error, :invalid}
-    end
+  # Whichever kind this is, one of the nine or the tenant's own.
+  defp rekind(asked) do
+    with {:ok, rekind?} <- Params.flag(asked),
+         do: {:ok, if(rekind?, do: [rekind: :listener], else: [])}
   end
 
   # A Desk core's door, asked with the door's own word, first
