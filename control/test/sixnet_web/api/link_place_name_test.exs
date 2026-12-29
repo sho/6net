@@ -31,6 +31,7 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Release
   alias Sixnet.Repo
+  alias Sixnet.Slug
 
   setup do
     ctx = linked!()
@@ -67,20 +68,37 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
     gateway_fixture(Actor.new(:user, id: ctx.ada_id, network_id: provider, role: :manage))
     {:ok, _grant} = Grants.grant(actor(), Repo.get!(Node, ctx.host), org)
     save_exports!(ctx, provider)
+    %{provider: provider, link: link!(ctx, provider), slug: org.slug}
+  end
 
+  # An accepted link from the provider to the consumer.
+  defp link!(ctx, provider) do
     %{"link" => %{"id" => link}, "token" => token} =
       call!(ctx.cred, :post, "/networks/#{provider}/links", 201, %{
         consumer_slug: ctx.acme_org.slug
       })
 
     call!(ctx.cred, :post, "/networks/#{ctx.acme}/links/accept", 200, %{token: token})
-    %{provider: provider, link: link, slug: org.slug}
+    link
   end
 
   defp named_network!(ctx, slug) do
     id = UUIDv7.generate()
     call!(ctx.cred, :put, "/networks/#{id}", 201, %{name: "Network", slug: slug})
     id
+  end
+
+  # An event on the place, written as it is given.
+  defp reactivated!(ctx, payload) do
+    {:ok, _events, _place} =
+      Ledger.append_now_projected(
+        Repo,
+        NodeGrantEvent.ledger_spec(),
+        ctx.guest.id,
+        actor(),
+        [%{kind: "reactivated", payload: payload}],
+        organization_id: ctx.acme
+      )
   end
 
   defp save_exports!(ctx, provider) do
@@ -206,12 +224,7 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
     revoke_first!(ctx)
     count = length(events_after(ctx, 0))
 
-    %{"link" => %{"id" => link}, "token" => token} =
-      call!(ctx.cred, :post, "/networks/#{ctx.partner}/links", 201, %{
-        consumer_slug: ctx.acme_org.slug
-      })
-
-    call!(ctx.cred, :post, "/networks/#{ctx.acme}/links/accept", 200, %{token: token})
+    link = link!(ctx, ctx.partner)
 
     assert events_after(ctx, count) == [{"reactivated", %{"link_id" => link}}]
     assert %NodeGrant{status: :active, link_id: ^link, dns_label: name} = place(ctx)
@@ -223,15 +236,7 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
     defp passed_with_no_name!(ctx, second) do
       revoke_first!(ctx)
 
-      {:ok, _events, _place} =
-        Ledger.append_now_projected(
-          Repo,
-          NodeGrantEvent.ledger_spec(),
-          ctx.guest.id,
-          actor(),
-          [%{kind: "reactivated", payload: %{"link_id" => second.link}}],
-          organization_id: ctx.acme
-        )
+      reactivated!(ctx, %{"link_id" => second.link})
 
       assert %NodeGrant{status: :active, link_id: link, dns_label: name} = place(ctx)
       assert {link, name} == {second.link, "#{ctx.name}.#{ctx.partner_org.slug}"}
@@ -266,26 +271,122 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
       save_exports!(ctx, second.provider)
       assert place(ctx).dns_label == "#{ctx.name}.#{second.slug}"
     end
+  end
 
-    # A label has one hyphen where a slug has two, and 60 characters where a slug
-    # has up to 63.
-    test "is so by the slug as a label has it, so a pass names it once", ctx do
-      unique = System.unique_integer([:positive])
+  describe "a link's place has its provider's slug exactly as the provider has it" do
+    # A network's slug may have hyphens in a row, and up to 63 characters.
+    for {kind, base, length} <- [
+          {"a plain slug", "plain", nil},
+          {"two hyphens in a row", "two--hyphens", nil},
+          {"60 characters", "long", 60},
+          {"61 characters", "long", 61},
+          {"63 characters", "long", 63}
+        ] do
+      test "so a rule for all of the provider's or for one name matches it: #{kind}", ctx do
+        slug = slug(unquote(base), unquote(length))
+        %{host: host, name: name} = linked_from!(ctx, slug)
+        ctx = %{ctx | host: host}
+        label = "#{name}.#{slug}"
+        assert shown_name(ctx) == label
 
-      for slug <- ["two--hyphens-#{unique}", String.pad_trailing("long-#{unique}-", 63, "x")] do
-        second = second!(ctx, slug)
-        revoke_first!(ctx)
-        sweep()
+        for target <- ["*", name] do
+          open_to!(ctx, slug, target)
+          assert allowed?(ctx), "link:#{slug}/#{target} does not match #{label}"
+        end
 
-        assert %NodeGrant{status: :active, link_id: link} = place(ctx)
-        assert link == second.link
+        settle()
+
+        # Its own World and the one of the device that reaches it.
+        ada = Store.latest_world(ctx.ada_laptop).rendered
+        there = guest_address(guest!(host, ctx.acme))
+        assert [%{"port_ranges" => [[5432, 5432]]}] = admits(host, there)
+        assert names_told(ctx, host) == [label]
+
+        assert Enum.filter(ada["dns"], &(&1["addr"] == there)) ==
+                 [%{"name" => "#{label}.#{ada["base_domain"]}", "addr" => there}]
+
+        # Every part of the name is a DNS label.
+        assert Enum.all?(String.split(label, "."), &(byte_size(&1) in 1..63))
+      end
+    end
+
+    for {kind, base, length} <- [
+          {"two hyphens in a row", "two--hyphens", nil},
+          {"63 characters", "long", 63}
+        ] do
+      test "one with the slug written another way is renamed by one pass: #{kind}", ctx do
+        slug = slug(unquote(base), unquote(length))
+        %{host: host, name: name, link: link} = linked_from!(ctx, slug)
+        ctx = %{ctx | host: host, guest: guest!(host, ctx.acme)}
+        slugged = "#{name}.#{Slug.slugify(slug)}"
+        label = "#{name}.#{slug}"
+        refute slugged == label
+
+        reactivated!(ctx, %{"link_id" => link, "dns_label" => slugged})
+        assert place(ctx).dns_label == slugged
+        settle()
+        assert names_told(ctx, host) == [slugged]
+        count = length(events_after(ctx, 0))
+
+        assert %{made: 1, ended: 0, refused: 0} = sweep()
+
+        assert events_after(ctx, count) ==
+                 [{"reactivated", %{"link_id" => link, "dns_label" => label}}]
+
+        assert place(ctx).host_index == ctx.guest.host_index
+        settle()
+        assert names_told(ctx, host) == [label]
+
         events = grant_events()
+        before = emptied_queue()
         assert %{made: 0, ended: 0, refused: 0} = sweep()
         assert grant_events() == events
+        assert queued() == before
 
-        # For the next slug: nothing holds the place.
-        call!(ctx.cred, :delete, "/networks/#{second.provider}/links/#{link}", 200)
+        # A row left with the other name is one the command lists and rewrites.
+        named_in_the_row!(place(ctx), slugged)
+        assert names(rewrite: true) =~ "#{slugged} (node #{host}): #{label} by its events"
+        assert place(ctx).dns_label == label
       end
+    end
+
+    test "one that comes from another provider's link, or was its device's own", ctx do
+      slug = slug("two--hyphens", nil)
+      second = second!(ctx, slug)
+      revoke_first!(ctx)
+      assert %{made: 1} = sweep()
+      assert place(ctx).dns_label == "#{ctx.name}.#{slug}"
+
+      # A person's phone, there in its own right until the person leaves.
+      for network <- [second.provider, ctx.acme],
+          do: call!(ctx.cred, :put, "/networks/#{network}/members/#{ctx.ops_id}", 200)
+
+      phone = node!(second.provider, %{user_id: ctx.ops_id})
+      {:ok, _counts} = UserGrants.reconcile(ctx.ops_id)
+      assert %NodeGrant{link_id: nil, status: :active} = grant(phone, ctx.acme)
+
+      call!(ctx.cred, :delete, "/networks/#{ctx.acme}/members/#{ctx.ops_id}", 200)
+      {:ok, _counts} = UserGrants.reconcile(ctx.ops_id)
+      sweep()
+
+      assert %NodeGrant{status: :active, link_id: link, dns_label: name} = grant(phone, ctx.acme)
+      assert {link, name} == {second.link, "#{grant(phone, second.provider).dns_label}.#{slug}"}
+    end
+
+    # Unique, since a slug is one network's among all that tests make.
+    defp slug(base, nil), do: "#{base}-#{System.unique_integer([:positive])}"
+
+    defp slug(base, length),
+      do: base |> slug(nil) |> Kernel.<>("-") |> String.pad_trailing(length, "x")
+
+    # Another provider, with a machine of its own that its link brings.
+    defp linked_from!(ctx, slug) do
+      provider = named_network!(ctx, slug)
+      gateway_fixture(Actor.new(:user, id: ctx.ada_id, network_id: provider, role: :manage))
+      host = node!(provider, %{machine_id: machine!(ctx.cred, provider)})
+      save_exports!(ctx, provider)
+      link = link!(ctx, provider)
+      %{host: host, link: link, name: grant(host, provider).dns_label}
     end
   end
 

@@ -282,7 +282,7 @@ another (the consumer). Both must act, and both must say what they allow:
    or from standard input.
 3. The provider's policy has an `exports` rule `to` the consumer. Each device
    it matches is given an address in the consumer's `/80` and the name
-   `<name>.<provider-slug>` there.
+   `<name>.<provider-slug>` there, with the provider's slug exactly as it is.
 4. The consumer's policy has a rule whose `dst` is `link:<provider-slug>/<name>`
    or `link:<provider-slug>/*`.
 

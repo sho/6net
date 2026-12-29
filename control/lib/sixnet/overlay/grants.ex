@@ -52,7 +52,8 @@ defmodule Sixnet.Overlay.Grants do
   not something a reader should assume is already true.
 
   A place that changes hands is the one exception, because its name says whose
-  it is: a link's is `<name>.<provider-slug>`, and the device's own `<name>`.
+  it is: a link's is `<name>.<provider-slug>`, with the slug exactly as the
+  provider has it, and the device's own `<name>`.
   One that passes to a link of another provider's has that provider's slug in
   its name, from the same event. One that passes to another link of the same
   provider's keeps its name.
@@ -378,7 +379,7 @@ defmodule Sixnet.Overlay.Grants do
 
   defp take_from_link(actor, %NodeGrant{organization_id: org_id} = place, %Node{} = node, opts) do
     if UserGrants.member_under_lock?(org_id, node.user_id) do
-      own = %{link_id: nil, name: own_label(place) || node.name}
+      own = %{link_id: nil, segments: own_segments(own_label(place) || node.name)}
 
       with {:ok, grant, event_id} <- hand_over(actor, place, own, "its owner is a member", opts),
            {:ok, _derived} <- derive_for_grant(actor, grant, event_id) do
@@ -420,7 +421,7 @@ defmodule Sixnet.Overlay.Grants do
         kind: "reactivated",
         payload: %{
           "link_id" => to.link_id,
-          "dns_label" => mint_dns_label(%Node{name: to.name}, org_id, grant_id)
+          "dns_label" => mint_dns_label(to.segments, org_id, grant_id)
         }
       }
 
@@ -506,7 +507,7 @@ defmodule Sixnet.Overlay.Grants do
         "node_id" => node.id,
         "organization_id" => org_id,
         "host_index" => host_index,
-        "dns_label" => mint_dns_label(node, org_id)
+        "dns_label" => mint_dns_label(own_segments(node.name), org_id)
       }
 
       with {:ok, appended, grant} <-
@@ -1404,7 +1405,7 @@ defmodule Sixnet.Overlay.Grants do
   defp place_link_guest(actor, node_id, org_id, {link_id, desired_label}, owner_id) do
     case existing_grant(node_id, org_id) do
       %NodeGrant{link_id: nil, status: :inactive} = own when not is_nil(owner_id) ->
-        to = %{link_id: link_id, name: desired_label}
+        to = %{link_id: link_id, segments: link_segments(desired_label)}
 
         if UserGrants.ended_by_an_administrator?(own) do
           {:ok, :already_member}
@@ -1438,7 +1439,7 @@ defmodule Sixnet.Overlay.Grants do
             "node_id" => node_id,
             "organization_id" => org_id,
             "host_index" => host_index,
-            "dns_label" => mint_dns_label(%Node{name: desired_label}, org_id),
+            "dns_label" => mint_dns_label(link_segments(desired_label), org_id),
             "link_id" => link_id
           }
 
@@ -1454,7 +1455,7 @@ defmodule Sixnet.Overlay.Grants do
     name =
       if named?,
         do: %{},
-        else: %{"dns_label" => mint_dns_label(%Node{name: desired_label}, org_id, grant_id)}
+        else: %{"dns_label" => mint_dns_label(link_segments(desired_label), org_id, grant_id)}
 
     append(actor, grant_id, org_id, [
       %{kind: "reactivated", payload: Map.put(name, "link_id", link_id)}
@@ -1463,12 +1464,12 @@ defmodule Sixnet.Overlay.Grants do
 
   @doc """
   Whether a link's place has the name of one from this provider,
-  `<name>.<provider-slug>`. The slug is compared as a label has it, which is
-  as `Sixnet.Slug.slugify/1` writes it.
+  `<name>.<provider-slug>`, with the slug exactly as the provider has it. A
+  `link:` rule and the provider's DNS name have it so too.
   """
   @spec named_for?(NodeGrant.t(), String.t()) :: boolean()
   def named_for?(%NodeGrant{dns_label: label}, provider_slug),
-    do: String.ends_with?(label, "." <> Slug.slugify(provider_slug))
+    do: String.ends_with?(label, "." <> provider_slug)
 
   @typedoc "A place whose row has another name (`label`) than its events give it (`named`)."
   @type misnamed :: %{
@@ -1881,17 +1882,18 @@ defmodule Sixnet.Overlay.Grants do
   # same lock as the host index, for the same reason. Minted once: see the
   # moduledoc on why a rename does not reach this.
   #
-  # Slugged one segment at a time, so `harbor.ada` keeps its dot — the dot
-  # is what says which segment is the machine and which the person — and made
-  # unique on the FIRST segment: two Macs called harbor are `harbor.ada` and
-  # `harbor-2.ada`, and the person's own name is never the thing misspelt.
+  # The name comes as its segments (`own_segments/1`, `link_segments/1`), so
+  # `harbor.ada` keeps its dot — the dot is what says which segment is the
+  # machine and which the person — and is made unique on the FIRST segment:
+  # two Macs called harbor are `harbor.ada` and `harbor-2.ada`, and the
+  # person's own name is never the thing misspelt.
   #
   # A name a device has had as its own here is used, though its place is a
   # link's now and shows the link's name: the place's events have it. A place
   # that is its device's own shows its own name, so its events are not read.
   #
   # `but` is the place being named, whose own label is not taken from it.
-  defp mint_dns_label(%Node{name: name}, org_id, but \\ nil) do
+  defp mint_dns_label([head | rest], org_id, but \\ nil) do
     shown =
       Repo.all(
         from(grant in NodeGrant,
@@ -1913,7 +1915,6 @@ defmodule Sixnet.Overlay.Grants do
       |> Enum.reject(fn {id, _label} -> id == but end)
       |> MapSet.new(fn {_id, label} -> label end)
 
-    [head | rest] = name |> String.split(".") |> Enum.map(&Slug.slugify/1)
     rest = Enum.join(rest, ".")
 
     Stream.iterate(1, &(&1 + 1))
@@ -1923,6 +1924,19 @@ defmodule Sixnet.Overlay.Grants do
     end)
     |> Enum.find(fn candidate -> not MapSet.member?(taken, join(candidate, rest)) end)
     |> join(rest)
+  end
+
+  # A name's segments, each slugged on its own.
+  defp own_segments(name), do: name |> String.split(".") |> Enum.map(&Slug.slugify/1)
+
+  # The same for a link's place, `<name>.<provider-slug>`. The provider's slug is
+  # written as it is: it is a DNS label already, of up to 63 characters and with
+  # any run of hyphens, and slugging it again would make it another.
+  defp link_segments(label) do
+    case label |> String.split(".") |> Enum.split(-1) do
+      {[], [name]} -> [Slug.slugify(name)]
+      {name, [provider_slug]} -> Enum.map(name, &Slug.slugify/1) ++ [provider_slug]
+    end
   end
 
   defp join(head, ""), do: head

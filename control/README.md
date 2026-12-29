@@ -447,8 +447,9 @@ a number after its name. There is nothing to do about it: that is its name from
 then on. A place that such an instance writes to after it has changed hands may
 show the name it had before: step 4 puts that right. The sweep also gives a
 place by a link the name of its link's provider, `<name>.<provider-slug>`, where
-it has another provider's. Its timeline has a `reactivated` for that, and a rule
-written for the other name needs the new one.
+it has another provider's, or has the slug written otherwise than the provider
+has it. Its timeline has a `reactivated` for that, and a rule written for the
+other name needs the new one.
 
 **3. Run the report again** when only this release runs, two minutes after the
 deploy and a minute more for each further 500 people in the first and third
