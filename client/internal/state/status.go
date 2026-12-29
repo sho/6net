@@ -44,6 +44,34 @@ const StateRevoked = "revoked"
 // daemon is still waiting.
 const StateNoPlace = "no_place"
 
+// Stopped is the last word of a daemon that ended and knew it: when it
+// ended, why, and the code its process ended with. A Status carries one only
+// while no daemon runs on it (Store.MarkStopped); a daemon that starts takes
+// it out before it does anything else (Store.ClearStopped), and every
+// snapshot a running daemon writes is without one.
+//
+// It is an instant, one of two closed words and a number, and never the
+// error's own text. The file it is written in is readable by anyone, and an
+// error can carry an address or a URL. The text is in the daemon's log.
+type Stopped struct {
+	// At is when the daemon stopped.
+	At time.Time `json:"at"`
+	// Reason is StoppedAsked or StoppedFailed.
+	Reason string `json:"reason"`
+	// ExitCode is the code the daemon's process ended with: 0 where it was
+	// asked to stop, and otherwise what its error calls for (exitcodes.Of),
+	// or 1 where the error names none.
+	ExitCode int `json:"exit_code"`
+}
+
+const (
+	// StoppedAsked is a daemon that was told to stop: its supervisor's
+	// SIGTERM, or a person's interrupt.
+	StoppedAsked = "asked"
+	// StoppedFailed is a daemon that ended with an error.
+	StoppedFailed = "failed"
+)
+
 // Status is what the daemon was doing the last time it said so: the document it
 // holds, the path it holds it over, and the instant it wrote that down.
 //
@@ -58,6 +86,15 @@ type Status struct {
 	// StateNoPlace in those of a daemon that waits for a place, and empty in
 	// every snapshot of one that has a place.
 	State string `json:"state,omitempty"`
+
+	// Stopped is the daemon's last word, and nil in everything a running
+	// daemon writes. Everything else is then the last snapshot the daemon
+	// wrote while it ran, untouched, WrittenAt and State included: a reader
+	// that does not know this field reads the file as it reads that of a
+	// daemon that ended without a word. Where the daemon ended before it
+	// wrote any snapshot the word is all there is, and WrittenAt is zero,
+	// which that reader takes for no snapshot at all (LoadStatus).
+	Stopped *Stopped `json:"stopped,omitempty"`
 
 	// UnheardSince is when the first of the heartbeats the mothership has not
 	// taken failed, and zero while the last one landed. The daemon rewrites
@@ -275,7 +312,8 @@ type EgressStatus struct {
 
 // LoadStatus reads the last snapshot the daemon wrote. A missing file, or one
 // carrying no instant, is ErrNoStatus: a snapshot whose age cannot be told is
-// one nothing wrote.
+// one nothing wrote. The one file with no instant that is read is a daemon's
+// last word with no snapshot under it (Stopped), which has its own.
 func (s *Store) LoadStatus() (Status, error) {
 	var status Status
 
@@ -285,7 +323,7 @@ func (s *Store) LoadStatus() (Status, error) {
 		}
 		return Status{}, err
 	}
-	if status.WrittenAt.IsZero() {
+	if status.WrittenAt.IsZero() && status.Stopped == nil {
 		return Status{}, ErrNoStatus
 	}
 	return status, nil
@@ -333,6 +371,52 @@ func (s *Store) MarkNoPlace(now time.Time, connector string) error {
 		marked.SignInExpired = last.ExpiredSignIns(now)
 	}
 	return s.SaveStatus(marked)
+}
+
+// MarkStopped writes down, as the last thing a daemon does with the state
+// directory, that it stopped and why. The word is added to the last snapshot
+// and nothing else in it is changed: what the device was in, its name, its
+// revision, whether it had a place, and when the daemon wrote that. With no
+// snapshot, or one that cannot be read, the word is all it writes, with the
+// connector that wrote it and no instant of a snapshot. Only a program that
+// holds the directory calls it (Exclusive): the file is then nobody else's to
+// be writing.
+//
+// A device that was revoked keeps the word it has: that says more, and the
+// daemon that wrote it has ended too. Without an identity it writes nothing,
+// as MarkRevoked does not.
+func (s *Store) MarkStopped(connector string, word Stopped) error {
+	if _, err := s.LoadNode(); IsNotEnrolled(err) {
+		return nil
+	}
+	marked := Status{Revision: NoRevision, Connector: connector}
+	if last, err := s.LoadStatus(); err == nil {
+		if last.State == StateRevoked {
+			return nil
+		}
+		marked = last
+	}
+	marked.Stopped = &word
+	return s.SaveStatus(marked)
+}
+
+// ClearStopped takes the last word out of the snapshot, for a daemon that is
+// starting, and changes nothing else in it: the file is again the snapshot
+// the daemon before it last wrote. Where the word was all there was, the
+// file goes with it.
+func (s *Store) ClearStopped() error {
+	last, err := s.LoadStatus()
+	if err != nil || last.Stopped == nil {
+		return nil
+	}
+	if last.WrittenAt.IsZero() {
+		if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing %s: %w", statusFile, err)
+		}
+		return nil
+	}
+	last.Stopped = nil
+	return s.SaveStatus(last)
 }
 
 // ClearRevoked removes the mark of a device that is being served again. Serve
