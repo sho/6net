@@ -1,0 +1,18 @@
+6net 0.1.0 (node_capver 1)
+state      stopped 42s ago, failed with exit code 75
+name       cedar.morgan.acme.6net.io
+node       node-1  (relay-1)
+head       https://head.example
+config     revision 7, last applied
+
+organizations
+  acme     fd06:6e7:0:1::a/80  n1
+  widgets  fd06:6e7:0:2::a/80  n1
+
+sign-in expired
+  northwind  since 2026-09-01 08:15 UTC
+
+the daemon is not running: it ended with an error, which its log gives.
+Nothing was removed from this device. On a server, start it:
+
+  6net serve

@@ -384,6 +384,12 @@ func (n *Node) follow(
 		if err := store.ClearRevoked(); err != nil {
 			logf("embedded: %v", err)
 		}
+		// Nor is it one whose daemon stopped: a `6net serve` that once ran
+		// this device may have left its last word, and this writes no
+		// status to replace it.
+		if err := store.ClearStopped(); err != nil {
+			logf("embedded: %v", err)
+		}
 		n.mu.Lock()
 		n.grants = slices.Clone(document.Grants)
 		n.mu.Unlock()

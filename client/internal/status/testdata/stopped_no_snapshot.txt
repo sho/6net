@@ -1,0 +1,10 @@
+6net 0.1.0 (node_capver 1)
+state      stopped 5s ago, failed with exit code 2
+node       node-1  (relay-1)
+head       https://head.example
+config     no document applied yet
+
+the daemon is not running: it ended with an error, which its log gives.
+Nothing was removed from this device. On a server, start it:
+
+  6net serve

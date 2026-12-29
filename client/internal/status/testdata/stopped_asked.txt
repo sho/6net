@@ -1,0 +1,15 @@
+6net 0.1.0 (node_capver 1)
+state      stopped 3h0m0s ago, asked to stop
+name       cedar.morgan.acme.6net.io
+node       node-1  (relay-1)
+head       https://head.example
+config     revision 7, last applied
+
+organizations
+  acme     fd06:6e7:0:1::a/80  n1
+  widgets  fd06:6e7:0:2::a/80  n1
+
+the daemon is not running: it was told to stop. Nothing was removed from this
+device. On a server, start it:
+
+  6net serve
