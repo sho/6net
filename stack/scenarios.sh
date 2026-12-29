@@ -95,21 +95,29 @@ uuid() { (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr '[:upper
 later() { jq -rn 'now + 3600 | todate'; }
 
 # api METHOD PATH [JSON]: the answer on stdout, its status in $RUN/api.status.
-# As the scripted tenant, or as the one named in $TENANT.
+# As the scripted tenant, or as the one named in $TENANT. The answer is kept in
+# files, so what asks while something else does sets $API_OF to a name of its
+# own, and has its answers in $RUN/api.$API_OF.status and the like. Without
+# that one reads the other's (README.md, "What it found").
+api_files() { echo "$RUN/api${API_OF:+.$API_OF}"; }
 api() {
-  local args=(-sS -o "$RUN/api.body" -w '%{http_code}' --max-time 30 -X "$1"
+  local files
+  files=$(api_files)
+  local args=(-sS -o "$files.body" -w '%{http_code}' --max-time 30 -X "$1"
     -H "@$RUN/secrets/tenant-${TENANT:-stack}.header" -H 'content-type: application/json')
   [ $# -ge 3 ] && args+=(-d "$3")
-  curl "${args[@]}" "$CONTROL/api/v1$2" > "$RUN/api.status" || echo 000 > "$RUN/api.status"
-  cat "$RUN/api.body"
+  curl "${args[@]}" "$CONTROL/api/v1$2" > "$files.status" || echo 000 > "$files.status"
+  cat "$files.body"
 }
 
 # The same, and anything but a 2xx ends the scenario.
 api_ok() {
-  api "$@" > "$RUN/api.out"
-  case $(cat "$RUN/api.status") in
-    2*) cat "$RUN/api.out" ;;
-    *) fail "$1 $2 answered $(cat "$RUN/api.status"): $(head -c 300 "$RUN/api.out")" ;;
+  local files
+  files=$(api_files)
+  api "$@" > "$files.out"
+  case $(cat "$files.status") in
+    2*) cat "$files.out" ;;
+    *) fail "$1 $2 answered $(cat "$files.status"): $(head -c 300 "$files.out")" ;;
   esac
 }
 
@@ -189,19 +197,36 @@ joined() { # DEVICE NETWORK
 # one ("refused by the registry"). The device's last line does not say what was
 # lost. So the device's own last lines are printed, and with them the head's
 # lines for registrations and whatever it warned of. The head's lines name no
-# device: those from the device's last minute are among the last forty. Printed
-# where a failure is, because a step that joins several devices at once shows
-# nothing else of them.
+# device: those from the device's last minute are among the last forty. Before
+# them it says which enrolment the device was given, and which other device was
+# given the same one: the head refuses the second of two with one key, and is
+# right to. Printed where a failure is, because a step that joins several
+# devices at once shows nothing else of them.
 spent_key() {
   grep -aq -e 'authkey already used' -e 'authkey is bound to a different machine' \
     -e 'node key rotation refused by the registry' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
   {
     printf '       %s was refused its registration. Its own last lines:\n' "$1"
     tail -n 20 "$RUN/log/dev-$1.log" | cut -c1-400 | redact | sed 's/^/         /'
+    printf '       Its enrolment is %s\n' "$(enrolment_of "$1")"
     printf '       The head, of registrations and of what it warned of, last:\n'
     grep -a 'path=/machine/register\| WRN \| ERR ' "$RUN/log/head.log" 2> /dev/null |
       tail -n 40 | cut -c1-400 | redact | sed 's/^/         /'
   } >&2
+}
+
+# enrolment_of NAME: the id of the enrolment the device was given, and the other
+# devices that were given it.
+enrolment_of() {
+  local id f others=
+  id=$(jq -r '.enrollment.enrollment_id // empty' "$RUN/dev/$1.enrollment" 2> /dev/null) || true
+  [ -n "$id" ] || { echo "not known"; return 0; }
+  for f in "$RUN"/dev/*.enrollment; do
+    [ "$f" = "$RUN/dev/$1.enrollment" ] ||
+      [ "$(jq -r '.enrollment.enrollment_id // empty' "$f" 2> /dev/null)" != "$id" ] ||
+      others="$others $(basename "$f" .enrollment)"
+  done
+  echo "$id, given to ${others:+$1 and to}${others:-no other device}"
 }
 
 # given NAME: the path the device's daemon is started with. It is the
@@ -265,17 +290,18 @@ address() { # DEVICE NETWORK: the device's address in that organisation
 # a moment later ("Its new addresses arrive in a moment"). Read once, straight
 # after the command, the node can be answered 404.
 address_when_added() {
-  local path began=$SECONDS deadline=$((SECONDS + ${ADDED_WAIT:-30}))
+  local path files began=$SECONDS deadline=$((SECONDS + ${ADDED_WAIT:-30}))
+  files=$(api_files)
   path=/networks/$2/nodes/$(node "$1")
   until
-    api GET "$path" > "$RUN/api.out"
-    case $(cat "$RUN/api.status") in 2*) jq -e '.address | strings' "$RUN/api.out" > /dev/null 2>&1 ;; *) false ;; esac
+    api GET "$path" > "$files.out"
+    case $(cat "$files.status") in 2*) jq -e '.address | strings' "$files.out" > /dev/null 2>&1 ;; *) false ;; esac
   do
     [ "$SECONDS" -lt "$deadline" ] ||
-      fail "$((SECONDS - began)) s after $1 was added, GET $path answered $(cat "$RUN/api.status") and no address: $(head -c 300 "$RUN/api.out")"
+      fail "$((SECONDS - began)) s after $1 was added, GET $path answered $(cat "$files.status") and no address: $(head -c 300 "$files.out")"
     sleep 0.3
   done
-  jq -r '.address' "$RUN/api.out"
+  jq -r '.address' "$files.out"
 }
 
 listen() { # DEVICE ADDRESS PORT: serves "<device>:<port>" there
@@ -3506,12 +3532,12 @@ head_asked() {
 }
 
 # together NETWORK PERSON NAME...: the devices join at the same time, and the
-# scenario ends if one does not.
+# scenario ends if one does not. Each has its own answers from the control plane.
 together() {
   local net=$1 who=$2 name pids=
   shift 2
   for name in "$@"; do
-    (device "$name" "$net" "$who" > /dev/null) &
+    (API_OF=$name device "$name" "$net" "$who" > /dev/null) &
     pids="$pids $!"
   done
   for name in $pids; do
