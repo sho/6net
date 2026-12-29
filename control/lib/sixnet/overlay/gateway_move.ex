@@ -33,6 +33,14 @@ defmodule Sixnet.Overlay.GatewayMove do
   to remove. Each has a `:dry_run` that says what it would do and writes
   nothing.
 
+  Two things end a move part way. A node that joined and is not the one that
+  was meant is ended by `discard/1`, before it is named. A new node that is
+  revoked after it was named leaves the installation with no gateway: every
+  network not yet moved keeps the old node, and those that were moved have
+  none. Another move ends that. A key is minted, `begin/1` places the node that
+  joins with it, `out_of/2` moves the networks that kept the old node, and
+  `Sixnet.Overlay.GatewayPlacementWorker` places it in those that have none.
+
   Operators reach these through `Sixnet.Release`. `docs/gateway-move.md` is
   the whole procedure.
   """
@@ -46,6 +54,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.ReachGrants
@@ -53,6 +62,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   alias Sixnet.Repo
 
   @reason "the gateway moved to another node"
+  @discarded "it joined to take the gateway and was discarded"
 
   @typedoc """
   What `begin/1` did, or with `:dry_run` would do: `from` is the node the
@@ -84,7 +94,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   def begin(opts \\ []) do
     dry? = Keyword.get(opts, :dry_run, false)
     gateway = Overlay.platform_gateway_node()
-    from = gateway || moved_from()
+    from = gateway || GatewayBootstrap.moved_from()
     new = from && GatewayBootstrap.successor(from)
 
     cond do
@@ -119,19 +129,90 @@ defmodule Sixnet.Overlay.GatewayMove do
          do: :ok
   end
 
-  # The node whose listener was last taken out of the platform's own network,
-  # where nothing has been placed there since.
-  defp moved_from do
-    from(service in NodeService,
-      join: node in Node,
-      on: node.id == service.node_id,
-      where: service.organization_id == ^Network.platform_id(),
-      where: service.kind == :gateway and service.status == :removed,
-      order_by: [desc: service.updated_at, desc: service.id],
-      limit: 1,
-      select: node
-    )
-    |> Repo.one()
+  @doc """
+  Ends a node that joined for a move and is not the one that was meant, before
+  it is any network's gateway. It is revoked, which is final: it leaves the
+  network, `begin/1` no longer finds it, and
+  `Sixnet.Overlay.GatewayBootstrap.another/1` mints a key again. No network
+  loses anything by it, since the node was given nothing by joining.
+
+    * `{:ok, {:revoked, node}}`, or `{:ok, {:already_revoked, node}}` with
+      nothing written.
+    * `{:error, :not_found}`: there is no such node.
+    * `{:error, :not_the_gateways}`: the node did not join as the gateway's
+      machine, so no move would go to it: a tenant's device, or another
+      machine of the platform's.
+    * `{:error, :gateway}`: it is the installation's gateway.
+    * `{:error, {:gateway_of, networks}}`: it has the gateway's listener in
+      these networks, as the old node has until each is moved.
+    * `{:error, :was_gateway}`: it had the listener somewhere and has it
+      nowhere now, so a move came from it.
+
+  What it refuses is asked under the lock `begin/1` takes first, so a node is
+  not named the gateway while it is discarded.
+  """
+  @spec discard(Ecto.UUID.t()) ::
+          {:ok, {:revoked | :already_revoked, Node.t()}}
+          | {:error,
+             :not_found
+             | :not_the_gateways
+             | :gateway
+             | {:gateway_of, [Network.t()]}
+             | :was_gateway
+             | term()}
+  def discard(node_id) when is_binary(node_id) do
+    with {:ok, id} <- Ecto.UUID.cast(node_id),
+         %Node{} = node <- Repo.get(Node, id) do
+      Nodes.with_fresh_orgs(fn -> discard_together(node) end)
+    else
+      _none -> {:error, :not_found}
+    end
+  end
+
+  # The placement's lock first and the ledgers after it, as in `together/2`.
+  # The ledgers are those of every network the node is in, for a revocation.
+  defp discard_together(%Node{id: id}) do
+    platform = Overlay.platform_organization()
+
+    AfterCommit.transact(fn ->
+      Platform.placing(platform.id, fn ->
+        seeded = MapSet.new(Nodes.revocation_org_ids(id))
+
+        with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
+             %Node{status: :active} = node <- Repo.get!(Node, id),
+             :ok <- discardable(node),
+             {:ok, revoked} <-
+               Nodes.release(actor(platform.id), node, platform.tenant_id, @discarded, seeded) do
+          {:ok, {:revoked, revoked}}
+        else
+          %Node{} = node -> {:ok, {:already_revoked, node}}
+          {:error, reason} -> {:error, reason}
+        end
+      end)
+    end)
+  end
+
+  defp discardable(%Node{id: id} = node) do
+    listeners =
+      Repo.all(
+        from(service in NodeService,
+          join: network in Network,
+          on: network.id == service.organization_id,
+          where: service.node_id == ^id and service.kind == :gateway,
+          order_by: network.id,
+          select: {service.status, network}
+        )
+      )
+
+    serves = for {status, network} <- listeners, status != :removed, do: network
+
+    cond do
+      Enum.any?(serves, &(&1.id == Network.platform_id())) -> {:error, :gateway}
+      serves != [] -> {:error, {:gateway_of, serves}}
+      listeners != [] -> {:error, :was_gateway}
+      not GatewayBootstrap.joined?(node) -> {:error, :not_the_gateways}
+      true -> :ok
+    end
   end
 
   @typedoc """

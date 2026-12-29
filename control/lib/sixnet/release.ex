@@ -164,10 +164,12 @@ defmodule Sixnet.Release do
   node as the gateway's machine, once, within ten minutes. The node that
   joins is given nothing until `gateway_move_begin/1` names it the gateway.
 
-  It refuses where there is no gateway (`bootstrap_gateway/1` stands the first
-  one up), where a node has already joined for the move, and where the file
-  exists. A key minted before and not used is ended when another is minted,
-  so one key is good at a time.
+  It refuses where there has been no gateway (`bootstrap_gateway/1` stands the
+  first one up), where a node has already joined for the move
+  (`gateway_move_discard/1` ends one that is not the node you started), and
+  where the file exists. A key minted before and not used is ended when another
+  is minted, so one key is good at a time. Where the gateway was revoked, or its
+  listener removed, it mints one: another node is then the way to a gateway.
   """
   def gateway_move_key(path) when is_binary(path) do
     case with_services(fn -> GatewayBootstrap.another(path) end) do
@@ -184,7 +186,8 @@ defmodule Sixnet.Release do
       {:error, {:joined, node}} ->
         raise "Node #{node.id} (#{node.name}, head node #{node.head_node_id}) has joined to " <>
                 "take the gateway already. Go on with gateway_move_begin/1. If it is not " <>
-                "the node you started, delete it at the head before minting another key."
+                "the node you started, end it with gateway_move_discard(\"#{node.id}\") " <>
+                "and mint another key. To delete it at the head changes nothing here."
 
       {:error, :file_exists} ->
         raise "#{path} exists. If its key is still good, start the new gateway with it. " <>
@@ -202,6 +205,57 @@ defmodule Sixnet.Release do
         raise "No key was minted: #{inspect(reason)}"
     end
   end
+
+  @doc """
+  Ends a node that joined with `gateway_move_key/1`'s key and is not the one
+  you started, before `gateway_move_begin/1` names it:
+
+      bin/sixnet eval 'Sixnet.Release.gateway_move_discard("<node id>")'
+
+  The id is the one `gateway_move_begin(dry_run: true)` and
+  `gateway_move_key/1` print, and not the head's. The node is revoked, here and
+  at the head, and cannot be brought back. After it `gateway_move_key/1` mints
+  another key.
+
+  It refuses the installation's gateway, a node that is the gateway of any
+  network, the node a move came from, and a node that did not join as the
+  gateway's machine. Nothing is changed then.
+  """
+  def gateway_move_discard(node_id) when is_binary(node_id) do
+    case with_services(fn -> GatewayMove.discard(node_id) end) do
+      {:ok, {:revoked, node}} ->
+        IO.puts("""
+        revoked node #{node.id} (#{node.name}, head node #{node.head_node_id}): no move goes to it
+        No network's gateway was changed. Stop that gateway, and mint another key with gateway_move_key/1.
+        """)
+
+      {:ok, {:already_revoked, node}} ->
+        IO.puts("node #{node.id} (#{node.name}) is revoked already. Nothing was changed.")
+
+      {:error, reason} ->
+        raise "Node #{node_id} was not discarded, and nothing was changed: " <>
+                kept_node(reason)
+    end
+  end
+
+  defp kept_node(:not_found),
+    do:
+      "there is no such node. The id is the one " <>
+        "gateway_move_begin(dry_run: true) prints, and not the head's."
+
+  defp kept_node(:not_the_gateways),
+    do: "it did not join as the gateway's machine, so no move goes to it."
+
+  defp kept_node(:gateway),
+    do: "it is the installation's gateway. Another move takes the gateway from it."
+
+  defp kept_node({:gateway_of, networks}) do
+    "it is the gateway of #{length(networks)} network(s), " <>
+      "#{hd(networks).id} (#{hd(networks).slug}) among them."
+  end
+
+  defp kept_node(:was_gateway), do: "it was the gateway before, and a move came from it."
+  defp kept_node(reason), do: refusal(reason)
 
   @doc """
   Names the node that joined with `gateway_move_key/1`'s key the installation's

@@ -26,7 +26,9 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.NodeService
   alias Sixnet.Repo
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Subject
@@ -62,17 +64,19 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
 
   @doc """
   Mints the key another node joins with as the gateway's machine, on an
-  installation that has its gateway: the first step of moving the gateway to
-  another node (`Sixnet.Overlay.GatewayMove`). `path` as for `run/1`.
+  installation that has its gateway, or had one (`moved_from/0`): the first
+  step of moving the gateway to another node (`Sixnet.Overlay.GatewayMove`).
+  `path` as for `run/1`.
 
   The node that joins with it is given nothing by joining. It is the one
   `Sixnet.Overlay.GatewayMove.begin/1` then names the gateway, so the key is
   as much a secret as the first gateway's.
 
-    * `{:error, :no_gateway}`: there is no gateway to move. `run/1` stands
-      the first one up.
+    * `{:error, :no_gateway}`: there is no gateway and none was moved from.
+      `run/1` stands the first one up.
     * `{:error, {:joined, node}}`: a node has joined to take the gateway
-      already, and a second would leave two to choose from.
+      already, and a second would leave two to choose from. Where it is not
+      the one that was meant, `Sixnet.Overlay.GatewayMove.discard/1` ends it.
     * `{:error, :file_exists}`: as for `run/1`, and nothing is changed.
 
   One key is good at a time. A key minted before for the gateway's machine
@@ -95,7 +99,8 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
   def another(path) when is_binary(path) do
     actor = Actor.system(:gateway_move, network_id: Network.platform_id())
 
-    with %Node{} = gateway <- Overlay.platform_gateway_node() || {:error, :no_gateway},
+    with %Node{} = gateway <-
+           Overlay.platform_gateway_node() || moved_from() || {:error, :no_gateway},
          {:ok, machine} <- machine(),
          nil <- successor(machine, gateway),
          :ok <- vacant(path),
@@ -115,7 +120,8 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
   `gateway`, the last to join.
 
   A node that joined before the gateway's is the one a move came from, and is
-  never its successor: a move run twice does not go back.
+  never its successor: a move run twice does not go back. That holds where the
+  gateway's node is revoked too, so `gateway` may be `moved_from/0`'s.
   """
   @spec successor(Node.t() | nil) :: Node.t() | nil
   def successor(gateway) do
@@ -125,19 +131,60 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
     end
   end
 
-  defp successor(%Subject{id: machine_id}, gateway) do
-    joined = Nodes.active_for_machine(machine_id)
+  defp successor(%Subject{} = machine, gateway) do
+    active = Map.new(Nodes.active_for_machine(machine.id), &{&1.id, &1})
 
-    later =
-      case gateway && Enum.split_while(joined, &(&1.id != gateway.id)) do
-        nil -> joined
-        # The gateway's node is on another machine: every node of this one
-        # joined for a move.
-        {all, []} -> all
-        {_before, [_gateway | later]} -> later
-      end
+    # Where the gateway's node is on another machine it is not in the list, and
+    # every node of this one joined for a move.
+    machine
+    |> last_joined()
+    |> Enum.take_while(&(is_nil(gateway) or &1 != gateway.id))
+    |> Enum.find_value(&active[&1])
+  end
 
-    List.last(later)
+  # Every node that has joined as the machine, the last first. The revoked are
+  # among them: a gateway that was revoked still says which came after it.
+  defp last_joined(%Subject{id: machine_id}) do
+    Repo.all(
+      from(claim in NodeClaim,
+        where: claim.machine_id == ^machine_id,
+        order_by: [desc: claim.claimed_at, desc: claim.id],
+        select: claim.node_id
+      )
+    )
+  end
+
+  @doc """
+  The node that was the installation's gateway last, where there is none now:
+  the one whose listener was last taken out of the platform's own network. A
+  revocation of the gateway's node takes it out, and so does its removal by
+  hand. `nil` where there has been no gateway.
+  """
+  @spec moved_from() :: Node.t() | nil
+  def moved_from do
+    Repo.one(
+      from(service in NodeService,
+        join: node in Node,
+        on: node.id == service.node_id,
+        where: service.organization_id == ^Network.platform_id(),
+        where: service.kind == :gateway and service.status == :removed,
+        order_by: [desc: service.updated_at, desc: service.id],
+        limit: 1,
+        select: node
+      )
+    )
+  end
+
+  @doc "Whether the node is one that joined as the gateway's machine and is on the network."
+  @spec joined?(Node.t()) :: boolean()
+  def joined?(%Node{id: node_id}) do
+    case Repo.one(standing_machine()) do
+      nil ->
+        false
+
+      %Subject{id: machine_id} ->
+        Enum.any?(Nodes.active_for_machine(machine_id), &(&1.id == node_id))
+    end
   end
 
   # Ends the keys minted for the machine that nobody has joined with.

@@ -29,8 +29,10 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.GatewayPlacementWorker
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.HeadRemovalWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
@@ -39,12 +41,14 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrantEvent
+  alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.Services
   alias Sixnet.Release
   alias Sixnet.Repo
+  alias Sixnet.Subjects
 
   # The ledgers a move writes.
   @ledgers [NodeGrantEvent, NodeServiceEvent, ReachGrantEvent]
@@ -54,9 +58,10 @@ defmodule SixnetWeb.GatewayMoveTest do
   setup %{tmp_dir: dir} = context do
     path = Path.join(dir, "gateway.env")
 
-    if context[:gateway] == :another_machine do
-      %{node: node} = platform!()
-      %{path: path, old: node.id}
+    if context[:gateway] in [:another_machine, :none] do
+      if context[:gateway] == :none,
+        do: %{path: path},
+        else: %{path: path, old: platform!().node.id}
     else
       platform_head!()
       first = Path.join(dir, "first.env")
@@ -80,6 +85,8 @@ defmodule SixnetWeb.GatewayMoveTest do
 
   defp out_of(target, opts \\ []),
     do: capture_io(fn -> Release.gateway_move_out_of(target, opts) end)
+
+  defp discard(node), do: capture_io(fn -> Release.gateway_move_discard(node) end)
 
   # The file as `docker run --env-file` reads it.
   defp env(path) do
@@ -205,6 +212,42 @@ defmodule SixnetWeb.GatewayMoveTest do
         select: path.grantee_node_id
       )
     )
+  end
+
+  # What a tenant has in its network: its nodes' places, its services and the
+  # paths it opened. The gateway's place, listener and paths are the platform's.
+  defp held(network) do
+    gateways =
+      from(service in NodeService, where: service.kind == :gateway, select: service.node_id)
+
+    [
+      from(place in NodeGrant, where: place.node_id not in subquery(gateways)),
+      from(service in NodeService, where: service.kind != :gateway),
+      from(path in ReachGrant, where: path.basis != :platform_default)
+    ]
+    |> Enum.map(fn rows ->
+      Repo.all(
+        from(row in rows,
+          where: row.organization_id == ^network,
+          order_by: row.id,
+          select: {row.id, row.status}
+        )
+      )
+    end)
+  end
+
+  defp revoke!(node) do
+    actor = Actor.system(:test, network_id: Network.platform_id())
+    platform = Repo.get!(Network, Network.platform_id())
+    {:ok, revoked} = Overlay.revoke_node(actor, Repo.get!(Node, node), platform, "test")
+    revoked
+  end
+
+  defp platform_machine! do
+    id = UUIDv7.generate()
+    attrs = %{id: id, kind: "machine", label: "other", organization_id: Network.platform_id()}
+    {:ok, machine} = Subjects.put(attrs)
+    machine.id
   end
 
   # What a command printed, and what it raised when it had.
@@ -529,12 +572,206 @@ defmodule SixnetWeb.GatewayMoveTest do
       end
     end
 
-    test "is not minted where there is no gateway to move", %{path: path, old: old} do
-      :ok = remove!(Network.platform_id(), old)
-
+    @tag gateway: :none
+    test "is not minted where there has been no gateway", %{path: path} do
       assert_raise RuntimeError, ~r/There is no gateway to move/, fn -> key(path) end
       refute File.exists?(path)
       assert live_keys() == []
+    end
+
+    # The old node's listener is not put back, so another node is the only way
+    # to a gateway.
+    test "is minted where the gateway's listener was removed, and the old node is not " <>
+           "taken for one that joined",
+         %{path: path, old: old} do
+      :ok = remove!(Network.platform_id(), old)
+
+      new = joined!(path)
+      assert begin() =~ "placed node #{new}"
+      assert Overlay.platform_gateway_node().id == new
+    end
+
+    # The gateway last is the one whose listener went last from the platform's
+    # own network, and not the first a move came from, nor one whose listener
+    # was removed in some other network since.
+    test "is minted for a node after the last gateway where that one is still a node",
+         %{path: path, old: old, one: one} do
+      second = joined!(path)
+      begin()
+      :ok = remove!(Network.platform_id(), second)
+      :ok = remove!(one, old)
+
+      File.rm!(path)
+      third = joined!(path)
+      assert begin() =~ "placed node #{third}"
+      assert Overlay.platform_gateway_node().id == third
+    end
+  end
+
+  describe "a node that joined and is not the one that was meant" do
+    # The head tells the control plane nothing of a node deleted there, so the
+    # node is a member here still and the key is refused, with the command that
+    # ends it.
+    test "is ended by the command the refusal of a second key names, and a key is then " <>
+           "minted",
+         %{path: path, old: old, one: one, two: two} do
+      wrong = joined!(path)
+      File.rm!(path)
+      before = for network <- [one, two], do: {facts(network), held(network)}
+
+      {"", refused} = failed(fn -> Release.gateway_move_key(path) end)
+      assert refused =~ "Node #{wrong} (gateway, head node hn-"
+      assert refused =~ "To delete it at the head changes nothing here."
+      [command] = Regex.run(~r/gateway_move_discard\("[0-9a-f-]+"\)/, refused)
+
+      did = capture_io(fn -> Code.eval_string("Sixnet.Release." <> command) end)
+      assert did =~ "revoked node #{wrong} (gateway, head node hn-"
+      assert Repo.get!(Node, wrong).status == :revoked
+      assert_enqueued(worker: HeadRemovalWorker, args: %{node_id: wrong})
+      run_jobs()
+
+      # No move goes to it: there is nothing to name until another has joined.
+      assert begin() =~ "the gateway is node #{old} (gateway), and no node has joined after it."
+
+      new = joined!(path)
+      would = begin(dry_run: true)
+      assert would =~ "would place node #{new}"
+      refute would =~ wrong
+      assert for(network <- [one, two], do: {facts(network), held(network)}) == before
+
+      begin()
+      out_of(:all)
+      assert approved_in(one) == new and approved_in(two) == new
+    end
+
+    test "is ended once, and said to be when it is asked again", %{path: path} do
+      wrong = joined!(path)
+      discard(wrong)
+      before = ledgers() ++ [Repo.aggregate(NodeEvent, :count)]
+
+      assert discard(wrong) =~ "node #{wrong} (gateway) is revoked already. Nothing was changed."
+      assert ledgers() ++ [Repo.aggregate(NodeEvent, :count)] == before
+    end
+
+    test "is the only node that can be: a gateway anywhere, a node a move came from, a " <>
+           "tenant's device and another machine of the platform's are refused, and why is said",
+         %{path: path, old: old, credential: credential, one: one, two: two} = context do
+      device = Map.fetch!(context.devices, one)
+      other = node!(Network.platform_id(), %{machine_id: platform_machine!()})
+      statuses = fn -> Repo.all(from(n in Node, order_by: n.id, select: {n.id, n.status})) end
+
+      refused = fn node, why ->
+        before = {ledgers(), Repo.aggregate(NodeEvent, :count), statuses.()}
+        {"", said} = failed(fn -> Release.gateway_move_discard(node) end)
+        assert said =~ "Node #{node} was not discarded, and nothing was changed: "
+        assert said =~ why
+        assert {ledgers(), Repo.aggregate(NodeEvent, :count), statuses.()} == before
+      end
+
+      refused.(old, "it is the installation's gateway")
+      refused.(device, "it did not join as the gateway's machine")
+      refused.(other, "it did not join as the gateway's machine")
+      refused.(UUIDv7.generate(), "there is no such node")
+      refused.("hn-1", "there is no such node")
+
+      new = joined!(path)
+      begin()
+      refused.(new, "it is the installation's gateway")
+      refused.(old, "it is the gateway of 2 network(s), #{Enum.min([one, two])} (")
+      out_of(one)
+      refused.(old, "it is the gateway of 1 network(s), #{two} (")
+      out_of(two)
+      refused.(old, "it was the gateway before, and a move came from it")
+
+      # A device the gateway was never on is a tenant's still.
+      assert {201, _material} = enrol(credential, one)
+    end
+
+    # `begin/1` takes the same lock first, so of the two run at once one finds
+    # what the other did.
+    test "is asked about under the placement's lock, and then the ledgers' in their one order",
+         %{path: path} do
+      wrong = joined!(path)
+
+      stepped(fn -> discard(wrong) end, fn %{query: query, params: params} ->
+        cond do
+          query =~ "advisory_xact_lock" -> send(self(), {:seen, params})
+          query =~ ~s(FROM "node_services") -> send(self(), {:seen, :listeners})
+          true -> :ok
+        end
+      end)
+
+      platform = Network.platform_id()
+      {locks, [:listeners | _rest]} = Enum.split_while(seen(), &(&1 != :listeners))
+      assert [[_class, ^platform], [first] | _ledgers] = locks
+      assert first =~ "node_grant_events:org:"
+    end
+  end
+
+  describe "a new node that is revoked" do
+    # Its listeners go with it, so the installation has no gateway and neither
+    # has a network that was moved. One not yet moved keeps the old node.
+    for {moved, left} <- [{"part way through the move", 1}, {"after the whole of it", 0}] do
+      test "#{moved} is followed by another, from the key on: every network has one gateway, " <>
+             "and nothing a tenant holds is ended",
+           %{path: path, old: old, credential: credential} = context do
+        %{one: one, two: two, devices: devices} = context
+
+        services =
+          for network <- [one, two], into: %{} do
+            device = Map.fetch!(devices, network)
+            other = device!(credential, network)
+            run_jobs()
+            service = service!(credential, network, device, 8443)
+            reach = %{node_id: other, service_id: service, expires_at: in_an_hour()}
+            call!(credential, :post, "/networks/#{network}/reach", 201, reach)
+            {network, service}
+          end
+
+        second = joined!(path)
+        begin()
+        moved = if unquote(left) == 1, do: [one], else: [one, two]
+        Enum.each(moved, &out_of/1)
+        run_jobs()
+        before = for network <- [one, two], do: held(network)
+
+        revoke!(second)
+        run_jobs()
+        minute!()
+        assert Overlay.platform_gateway_node() == nil
+
+        for network <- [one, two],
+            do: assert(approved_in(network) == if(network in moved, do: nil, else: old))
+
+        # A network that kept the old node takes a device, and one with no
+        # gateway does not.
+        for network <- [one, two] do
+          {status, _answer} = enrol(credential, network)
+          assert status == if(network in moved, do: 409, else: 201)
+        end
+
+        # The old node is not gone back to, by any command.
+        assert_raise RuntimeError, ~r/no node that joined after it is there/, fn -> begin() end
+        assert Overlay.platform_gateway_node() == nil
+
+        File.rm!(path)
+        third = joined!(path)
+        assert begin(dry_run: true) =~ "would place node #{third}"
+        assert begin() =~ "placed node #{third}"
+        assert Overlay.platform_gateway_node().id == third
+
+        assert out_of(:all) =~ "#{unquote(left)} listeners removed"
+        minute!()
+
+        for network <- [one, two] do
+          assert approved_in(network) == third
+          assert holders(services[network]) == [third]
+        end
+
+        assert for(network <- [one, two], do: held(network)) == before
+        assert Grants.default_paths_beside_the_gateway() == []
+        assert GatewayMove.begin() == {:ok, {:nothing, Overlay.platform_gateway_node()}}
+      end
     end
   end
 
@@ -684,6 +921,53 @@ defmodule SixnetWeb.GatewayMoveTest do
   end
 
   describe "one network's move" do
+    # A placement that stopped half way leaves a listener that is declared and
+    # not approved. It is the old node's all the same, and while it stands the
+    # new node is not placed.
+    test "takes an old listener that was declared and never approved",
+         %{path: path, old: old, credential: credential} do
+      three = network!(credential)
+      actor = Actor.system(:test, network_id: three)
+      old_node = Repo.get!(Node, old)
+      {:ok, _place} = Grants.grant(actor, old_node, Repo.get!(Network, three))
+      attrs = %{organization_id: three, kind: :gateway, port: 443}
+      {:ok, %{status: :declared}} = Services.declare_or_reenter(actor, old_node, attrs)
+
+      new = joined!(path)
+      begin()
+      assert out_of(three) =~ "removed the gateway listener of node #{old}"
+      assert approved_in(three) == new
+    end
+
+    # The paths a move ends are the ones the platform gave its gateway. One
+    # that somebody decided on is another's to end: the old node keeps its
+    # place, and that path with it.
+    test "leaves a path the old node was given by a decision, and not as the gateway",
+         %{path: path, old: old, credential: credential, one: one} = context do
+      device = Map.fetch!(context.devices, one)
+
+      # Declared alone, so the platform gives its gateway no path to it.
+      %{"id" => service} =
+        call!(credential, :put, "/networks/#{one}/nodes/#{device}/services/8443", 200, %{
+          kind: "api"
+        })
+
+      {:ok, %{id: given}} =
+        ReachGrants.grant(Actor.system(:test, network_id: one), %{
+          grantee_node_id: old,
+          service_id: service,
+          basis: :explicit,
+          expires_at: DateTime.add(DateTime.utc_now(), 3600)
+        })
+
+      new = joined!(path)
+      begin()
+      out_of(one)
+
+      assert approved_in(one) == new
+      assert %{status: :active, basis: :explicit} = Repo.get!(ReachGrant, given)
+    end
+
     # What another session would find is what is there outside a transaction.
     # The read is after every query of the move, so one of them is between
     # the removal and the placement.

@@ -288,10 +288,10 @@ From this release a tenant's policy gives nothing to a machine of the
 platform's that has a place in the organization and is not its gateway:
 nothing at it and nothing from it, however a rule names it (see
 [`docs/policy.md`](../docs/policy.md)). That machine is the node a move of the
-gateway took the listener from, which keeps its place while the move goes on.
-`*` leaves it out at both ends, and a rule that names it by address or by name
-opens nothing. Where no move is part done there is no such machine and nothing
-changes. The same three steps as [the rule before it](#no-policy-opens-the-gateway-at-the-deploy-that-first-has-that-rule).
+gateway took the listener from. It keeps its place during the move and after
+it. `*` leaves it out at both ends, and a rule that names it by address or by
+name opens nothing. Where the gateway has never been moved there is no such
+machine and nothing changes. The same three steps as [the rule before it](#no-policy-opens-the-gateway-at-the-deploy-that-first-has-that-rule).
 
 **1. The report, before this release takes writes:**
 
@@ -654,11 +654,12 @@ The job leaves three things as they are. A listener that was removed on the
 node that still holds its place in the network: a removal is somebody's act,
 and nothing here undoes it. A network whose gateway listener is another
 node's: replacing it is a move, which an operator makes. And an installation
-with no gateway: somebody has to say which node it is, and a move leaves no
-such state. The first two are logged at error
-when first found, and `health` says which a network is in. Networks whose
-listener was removed cost a pass one question between them, and one error
-line each the first time: 1,500 of them are 1,500 lines from one pass.
+with no gateway: somebody has to say which node it is. A move leaves no such
+state; a gateway whose node is revoked does, and another move ends it. The
+first two are logged at error when first found, and `health` says which a
+network is in. Networks whose listener was removed cost a pass one question
+between them, and one error line each the first time: 1,500 of them are 1,500
+lines from one pass.
 
 A placement that is refused is refused before it writes anything, so a node
 is not left with an address in a network it is not the gateway of. That holds
