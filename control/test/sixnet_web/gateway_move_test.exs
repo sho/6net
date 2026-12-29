@@ -26,6 +26,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.GatewayPlacementWorker
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
@@ -305,6 +306,43 @@ defmodule SixnetWeb.GatewayMoveTest do
     end
   end
 
+  describe "a second move" do
+    # The way back from a move is another: a node that joins with a new key,
+    # on whatever host. The node a move came from is not gone back to.
+    test "goes on to a third node, and takes the listeners of both earlier nodes",
+         %{path: path, old: old, one: one, two: two} do
+      slug = fn network -> Repo.get!(Network, network).slug end
+
+      second = joined!(path)
+      begin()
+      out_of(one)
+      minute!()
+      assert gateway_of(one) == second and gateway_of(two) == old
+
+      File.rm!(path)
+      third = joined!(path)
+      did = begin()
+      assert did =~ "removed the gateway listener of node #{second} (gateway) in the platform's"
+      assert did =~ "placed node #{third}"
+      assert Overlay.platform_gateway_node().id == third
+
+      did = out_of(:all)
+
+      assert did =~
+               "network #{one} (#{slug.(one)}): removed the gateway listener of node #{second}"
+
+      assert did =~ "network #{two} (#{slug.(two)}): removed the gateway listener of node #{old}"
+      assert did =~ "2 listeners removed"
+      minute!()
+      assert gateway_of(one) == third and gateway_of(two) == third
+
+      before = ledgers()
+      assert begin() =~ "the gateway is node #{third} (gateway), and no node has joined after it."
+      assert out_of(:all) =~ "0 listeners removed, 0 would be. There is no other node's listener"
+      assert ledgers() == before
+    end
+  end
+
   describe "the key" do
     test "goes to a file only its owner can read, is neither printed nor logged, and is " <>
            "good once",
@@ -480,6 +518,15 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert_raise RuntimeError, ~r/The installation has no gateway/, fn -> out_of(one) end
       assert ledgers() == before
       assert gateway_of(one) == old
+    end
+
+    # Every network is asked for by the word, and a network by its id.
+    test "have no network they are for when none is named" do
+      for {module, function} <- [{Release, :gateway_move_out_of}, {GatewayMove, :out_of}] do
+        assert Code.ensure_loaded?(module)
+        assert function_exported?(module, function, 1)
+        refute function_exported?(module, function, 0)
+      end
     end
 
     # The way back in one network is an operator's: the new node's listener

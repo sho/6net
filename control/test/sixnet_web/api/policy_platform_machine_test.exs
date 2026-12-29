@@ -1264,10 +1264,25 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       :ok = remove!(two.network)
       network = one.network
 
+      # The server's door is made the gateway's alone. A rule from the gateway
+      # is given such a port once the listener is approved, and as the
+      # listener is stored now, declared, it is not: the path to the server is
+      # there only in the network as it is next rendered.
+      service = "/networks/#{network}/nodes/#{one.server}/services/#{@door}"
+
+      assert %{"id" => _id} =
+               call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
+
+      [at_old, at_server] = for node <- [old, one.server], do: cidr(one, node)
+
       assert %{
                read: 2,
-               organizations: [%{network: %Network{id: ^network}, from_machine: [_one, _two]}]
+               organizations: [
+                 %{network: %Network{id: ^network}, from_machine: [_one, _two] = from}
+               ]
              } = Policies.platform_machine_report(moved: true)
+
+      assert {at_old, at_server, 6, {@door, @door}} in from
     end
 
     # A move only takes away, and only from the gateway's node, so no stored

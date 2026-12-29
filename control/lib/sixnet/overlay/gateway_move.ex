@@ -126,12 +126,14 @@ defmodule Sixnet.Overlay.GatewayMove do
 
   @doc """
   Removes the old node's gateway listener from `target`: a network's id, or
-  `:all` for every network but the platform's own.
+  `:all` for every network. There is no default: every network is asked for
+  by that word.
 
   The old node's listener is a gateway listener that is not removed, on a node
-  that is not the installation's gateway. A network whose listener is the
-  gateway's own has none, so a second run removes nothing, and so does a run
-  before `begin/1`. A listener is kept, with `{:kept, :gateway_removed}`,
+  that is not the installation's gateway. One gateway listener stands in a
+  network at a time, so a network whose listener is the gateway's own has
+  none: the platform's own network after `begin/1`, every network before it,
+  and each network a second run comes to. A listener is kept, with `{:kept, :gateway_removed}`,
   where the gateway's own listener in that network was removed before: the
   job would not place it there again, and the network would be left with no
   gateway.
@@ -193,7 +195,7 @@ defmodule Sixnet.Overlay.GatewayMove do
         join: network in Network,
         on: network.id == service.organization_id,
         where: service.kind == :gateway and service.status != :removed,
-        where: service.node_id != ^gateway and network.id != ^Network.platform_id(),
+        where: service.node_id != ^gateway,
         order_by: network.id,
         select: {service, network}
       )
