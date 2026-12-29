@@ -131,8 +131,11 @@ func TestNetCheckStaleWriterFailsEvenWithRecentProbe(t *testing.T) {
 }
 
 // A daemon that stopped observes nothing, however lately it last wrote:
-// `net check` says so and fails at once, as it does on a status nobody is
-// refreshing, and does not wait for the status to be 90 seconds old.
+// `net check` says that it is not running and fails at once, as it does on
+// a status nobody is refreshing, and does not wait for the status to be 90
+// seconds old. It does not say to check that the daemon runs, which its own
+// word has answered, nor to update a daemon that had made no probe and
+// seen no peer when it stopped.
 func TestNetCheckOfAStoppedDaemonIsStale(t *testing.T) {
 	now := time.Now().UTC()
 	s := &state.Store{Dir: t.TempDir()}
@@ -151,7 +154,9 @@ func TestNetCheckOfAStoppedDaemonIsStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if code := netCheck([]string{"--state-dir", s.Dir}, &out, &stderr); code != 1 || !strings.Contains(out.String(), "Check that the Connector daemon is running") {
+	const notRunning = "The Connector daemon is not running: it said it stopped."
+	if code := netCheck([]string{"--state-dir", s.Dir}, &out, &stderr); code != 1 || !strings.Contains(out.String(), notRunning) ||
+		strings.Contains(out.String(), "Check that the Connector daemon is running") || !strings.Contains(out.String(), "UDP: a STUN round trip completed.") {
 		t.Fatalf("of a daemon that stopped, net check = %d:\n%s%s", code, out.String(), stderr.String())
 	}
 	out.Reset()
@@ -169,8 +174,37 @@ func TestNetCheckOfAStoppedDaemonIsStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if code := netCheck([]string{"--state-dir", alone.Dir}, &out, &stderr); code != 1 ||
-		!strings.Contains(out.String(), "Check that the Connector daemon is running") || !strings.Contains(out.String(), "UDP probe unavailable") {
-		t.Fatalf("of a daemon that ended before any status, net check = %d:\n%s%s", code, out.String(), stderr.String())
+	code := netCheck([]string{"--state-dir", alone.Dir}, &out, &stderr)
+	for _, want := range []string{notRunning, "UDP probe unavailable: the daemon had made none when it stopped.", "Peer paths unavailable: the daemon had observed none when it stopped."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("of a daemon that ended before any status, net check does not say %q:\n%s", want, out.String())
+		}
+	}
+	for _, wrong := range []string{"Update the Connector daemon", "Check that the Connector daemon is running", "wait for its first probe"} {
+		if strings.Contains(out.String(), wrong) {
+			t.Errorf("of a daemon that ended before any status, net check says %q:\n%s", wrong, out.String())
+		}
+	}
+	if code != 1 {
+		t.Errorf("of a daemon that ended before any status, net check = %d, want 1:\n%s%s", code, out.String(), stderr.String())
+	}
+	// A daemon that runs and has made no probe yet is still told what it
+	// was: the advice is the stopped daemon's alone to lose.
+	running := &state.Store{Dir: t.TempDir()}
+	if err := running.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := running.SaveStatus(state.Status{WrittenAt: now.Add(-5 * time.Second), Revision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	netCheck([]string{"--state-dir", running.Dir}, &out, &stderr)
+	for _, want := range []string{"UDP probe unavailable. Update the Connector daemon, or wait for its first probe.", "Peer paths unavailable. Update the Connector daemon."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("of a daemon that runs and has observed nothing, net check does not say %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), notRunning) {
+		t.Errorf("of a daemon that runs, net check says it is not running:\n%s", out.String())
 	}
 }
