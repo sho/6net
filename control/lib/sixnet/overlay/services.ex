@@ -878,8 +878,8 @@ defmodule Sixnet.Overlay.Services do
          do: {:ok, [service]}
   end
 
-  # Asked before the port is looked up: the column holds four bytes, and a
-  # query for a number past them raises.
+  # Asked before the port is looked up, so that nothing but a port is ever
+  # looked up.
   defp port_in_range(%Node{} = node, organization_id, declaration) do
     attrs =
       Map.merge(declaration, %{

@@ -363,7 +363,6 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
     refused = {422, %{"error" => "invalid_request"}}
     third = tenant!("https://three.example")
 
-    # The last three are past what the column holds.
     for port <- [-1, 0, 65_536, 70_000, 2 ** 31, 2 ** 63, -(2 ** 31) - 1],
         member <- [
           %{},
