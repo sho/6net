@@ -1161,18 +1161,34 @@ the command asks. A directory moved away after the daemon started, with
 another moved or copied under its name, or one bound over on a root mount
 the daemon shares with the rest of the machine, is where the name leads for
 the daemon's root as for everybody's, and no look at names sees it. The
-lock does. A daemon takes the lock on its state directory before it does
-anything else and keeps it until it ends, so on Linux a service that has a
-process is asked for that as well, by `leave` and by `logout`, when they
-decide whether the service is this directory's and again when they remove
-it: the lock on the open directory is tried, shared, and let go at once.
-Held, the daemon is on the directory in hand. Free, and still free three
-seconds later with the service's process still there (a daemon that systemd
-has only just started takes its lock a moment after), the daemon is on
-another directory than the one in hand. The command then says so, with the
-process and the directory the unit names, exits 1, and stops, removes and
-withdraws nothing. A service with no process is not asked, and is removed
-as its unit says. macOS does not ask.
+lock does, where the daemon holds one. `6net serve` takes the lock on its
+state directory before it does anything else and keeps it until it ends, so
+on Linux a service that has a process is asked for that as well, by `leave`
+and `logout`, when they decide whether the service is this directory's and
+again when they remove it: the lock on the open directory is tried once,
+shared, and let go at once. Held, the daemon is on the directory in hand.
+Free, the system's lock table (`/proc/locks`) is read for what the service's
+processes hold: when it names one of them as holding another state directory,
+the daemon is on that one. The command then says so, with the process and
+both directories, exits 1, and stops, removes and withdraws nothing.
+`6net uninstall` does not ask the lock: it goes by the names alone.
+
+It is refused on what the table shows and on nothing less. A directory that
+is free under a running daemon is not, by itself, a daemon on another
+directory: a daemon may take no lock at all (the table of releases is under
+[`install`](#install), with the rule), and one that systemd has only just
+started has not taken its lock yet. Such a service is the directory's by its
+names, as it was before the lock was asked, and is stopped and removed for
+it. Nothing is waited for. Before this the directory was given three seconds
+to become held and the service was then refused as running on another
+directory, every time, for a daemon that takes no lock. A service with no
+process is not asked, and is removed as its unit says. macOS does not ask.
+
+The limit is the table's: a directory put in the place of the daemon's own
+is caught only where the daemon holds a lock and the table names it for the
+reader. A daemon that takes none, one in another process namespace, a file
+system that reports another device for a file than the one it is locked by,
+or a machine with no such table, leaves the names as all there is.
 
 The other way round, with the directory in hand moved away from under the
 unit's name while its daemon runs on it, the service is left as it is, the
@@ -1830,7 +1846,11 @@ The one given (https://control.example) is not used.`
   says that the state directory is in use by a program that does not take
   enrollments, that nothing was added and that the enrollment was not
   spent, and exits 75. Stop that program, or restart the older daemon after
-  upgrading, and run the command again.
+  upgrading, and run the command again. Where the directory is held and its
+  lock file is free (a 6net from before the lock was a file, or another
+  program), it also names the process the system's lock table has for the
+  directory's lock, as every other command does
+  ([above](#one-program-on-a-state-directory)).
 - **With no daemon running** the command brings the node up in userspace for
   the length of the call.
 - **Run it as the account the state directory belongs to.** On Linux the
@@ -2834,29 +2854,151 @@ the refusal says to restart the service or stop it. launchd cannot be asked
 what a job was started with, and on macOS the property list is all that is
 read.
 
-**Known limits.** Two things this does not see.
+A drop-in that sets `ExecStart` is refused too, with
+`supervise.ErrUnitDropIn`, by an install that has an enrollment to stage.
+systemd starts the service with what the drop-in says, whatever the unit
+says, and with the service stopped there is no process whose command line
+could show it. So the drop-ins are read before anything is written, with a
+unit there or none yet, and one that sets `ExecStart` is the refusal,
+whichever directory its command names. It names the drop-in and says to
+remove it, or take `ExecStart` out of it, and run `systemctl daemon-reload`.
+A drop-in that sets anything else is passed over. An install with nothing to
+stage is not asked: it changes nothing in the state directory.
 
-A drop-in that sets `ExecStart`, under a service that is stopped. The unit
-file names the directory the install was given, there is no process whose
-command line could say otherwise, and an install does not read the drop-ins.
-A program that calls `supervise.Install` with an enrollment to stage and
-`ReplaceIdentity` gets no error: the identity in the directory it gave is
-discarded, the enrollment is staged there, the summary says the service is
-now supervised, and the daemon systemd starts is the drop-in's command, on
-whatever directory that names. `6net install` does not read the drop-ins
-either: what it asks first (`supervise.OwnsState`) is whether the unit file
-is one it wrote for the directory, a unit with an interface. But it has no
-way to be told to replace an identity, so it discards none.
-`supervise.RunsStateDir` is the question that reads the drop-ins, and
-refuses one that sets `ExecStart`; a program that calls the library with an
-identity to discard can ask it first.
+One of the unit's own drop-ins (those in `6net-connector.service.d`) that is
+a link leading nowhere, a directory or a link to a directory is refused at
+the same point and with the same error, in words of its own: `systemctl
+enable` refuses a unit that has one, and an install enables the unit once
+the service is stopped. The refusal names the drop-in and says to remove it.
+A link to `/dev/null` is no such thing: it is how a drop-in is masked.
 
-A link that was made to lead somewhere else after the daemon started. With
-`--state-dir /srv/link`, the unit and the daemon's command line both name
-the link, so they agree, and the install goes through on what the link
-leads to now. The daemon holds the directory the link led to when it
-started: it is stopped, and the identity there is left as it was, held by
+The drop-ins are read as systemd reads them, and no others, so that a
+machine that is in order is not refused:
+
+- **Which files.** Every `*.conf` in the unit's drop-in directories along
+  systemd's load path: `6net-connector.service.d`, then `6net-.service.d`,
+  in each place on the path, and after all of those `service.d` in each
+  place. One file is read for each file name, the first found, which is how
+  a drop-in is masked: a file of the same name earlier on the path, empty or
+  a link to `/dev/null`, is read in its place. A name that starts with a dot
+  is not read.
+- **What sets `ExecStart`.** The key in the section `[Service]`, on a line
+  as systemd puts lines together: a line that ends in a backslash runs on
+  into the next, so `ExecStart\` with `=<command>` on the line after is
+  `ExecStart`, and the key on the line after `Environment=A=b \` is part of
+  that value. The key in `[Unit]`, in `[Install]`, in a section a service
+  has none of, or before any section, sets nothing.
+- **What sets nothing.** A link to `/dev/null`, and, in a directory that is
+  not the unit's own, a link that leads nowhere or a directory with a
+  drop-in's name: systemd reads no command from them, and enables the unit.
+- **What is refused because it cannot be read.** A regular file the caller
+  may not read, anything else that is no file, and a file with a carriage
+  return, a NUL or a byte-order mark in it, which systemd may read
+  otherwise than this does.
+- **Where two releases of systemd differ**, both readings are made, and
+  either one that sets `ExecStart` is the refusal. systemd 252 and 257
+  drop a comment line before they join lines; systemd 239 joins first. So
+  a comment inside a line that runs on, or a comment that ends in a
+  backslash, with `ExecStart` after it, is refused on all three, though
+  each reads only one of the two as `ExecStart`. `service.d` is read
+  whatever the release (all three read it), though an older systemd may
+  not.
+
+systemd reads the drop-ins of every name a unit has, and a unit gets a
+second name by a link to its file. Those are not found by the unit's own
+name, so where systemd can be asked it is asked which drop-ins it has read
+(`DropInPaths`), and any that the files did not give is read the same way, by
+the name the file has: systemd writes some names between quotes, with a
+backslash before a `$` or another backslash. A drop-in it names that is not
+there any more sets nothing: an install has systemd read its units again
+before it starts the service. Not being able to ask is a plain refusal, as it
+is for every other question an install puts to systemd. Three things are not
+found: a drop-in under another name of the unit where systemd cannot be asked
+at all (the units are under another root than this machine's); one systemd
+will read by a name the unit does not have yet, by a link made where systemd
+has not read its units since, or where no unit is loaded; and one of the
+unit's own that `systemctl enable` cannot parse, such as one with a section
+heading that does not end (`[Unit`).
+
+And the names are half of it. A name says where a path leads now, and not
+where it led when the daemon started. With `--state-dir /srv/link`, and the
+link made to lead somewhere else after the daemon started, the unit and the
+daemon's command line both name the link, and agree. The daemon is on the
+directory the link led to before, and the device is there. An install went
+through on what the link leads to now: it stopped that daemon, staged in the
+other directory and started a daemon there, and the device was left held by
 nothing and run by nothing, with nothing said of it.
+
+What a name cannot be made to do is hold the daemon's lock, so on Linux the
+lock is asked, where systemd can be asked for the service's process, and
+the system's lock table (`/proc/locks`) is read for who holds what. **An
+install is refused only on what the table shows.**
+
+- **The service has a daemon and nothing holds the directory the install was
+  given.** The install goes on, as it always has: it stops the daemon,
+  stages, and starts the service. It is refused
+  (`supervise.ErrDaemonElsewhere`) only when the table names a process of
+  the service as holding another state directory. The daemon is then on that
+  one, and the refusal names it: restart the service, so that it runs where
+  its unit says, or stop it, and install again.
+- **The service has a daemon and the directory is held.** The table is asked
+  who took the lock. When it names nobody, or a process that is the
+  service's or may be, the install goes on, and takes the lock once the
+  daemon is stopped. When every process it names is known to be no process
+  of the service, the directory is another program's (a daemon started by
+  hand on it, say): refused as busy (`state.ErrBusy`, 75), naming them.
+  Before, the install stopped the service's daemon, found the directory
+  still held, and started the service again on a directory it could not
+  take. The refusal says where the service's own daemon is only when the
+  table showed that too.
+- **The service has no daemon.** Free goes on. Held is another program's:
+  busy, as before.
+
+What counts as a directory a process holds: a lock (`flock`) the table has
+for that process, found among the process's own open descriptors
+(`/proc/<pid>/fd`), on a directory itself or on the file `.lock` in one,
+where that file is the one by that name in that directory as the process
+finds it. A lock on anything else is no evidence: a daemon with an interface
+holds one on `/var/run/6net-interface.lock`, which is no directory's.
+
+What counts as a process of the service: its main process as systemd has
+it, a process whose parents lead to that one, or a process in the unit's
+control group (the group the main process is in, up to the unit's name, read
+from `/proc/<pid>/cgroup`). So a unit whose command is a wrapper that stays,
+with the daemon under it or left in its group, is the service's daemon
+holding its own directory. A process is said not to be the service's only
+when its parents and its group could all be read; one that ended meanwhile,
+or a machine whose groups cannot be read, is "may be", and nothing is
+refused on it.
+
+Nothing is waited for, and the lock is asked once. Asking takes the lock,
+shared, for a moment, and a daemon that comes for its directory in that
+moment finds it held and ends busy (75), which systemd starts again two
+seconds later. Before this, a directory that was free under a daemon was
+asked up to thirty times in three seconds and then refused: for a daemon
+that takes no lock that was a refusal on every run.
+
+Which daemons hold the directory, by release. A unit by the service's name
+may run any of them:
+
+| The daemon | `client/v0.3.2` | `client/v0.3.3` | After `v0.3.3` (not released yet) |
+| --- | --- | --- | --- |
+| `6net serve` (`sixnet.Client.Run`) | Holds it | Holds it | Holds it |
+| `sixnet/join` (`join.Run`) | No lock | No lock | Holds it |
+| `sixnet/egress` (`RunProxy`, `RunRelay`) | No lock | No lock | Holds it |
+| `sixnet/embedded` | No lock | No lock | Holds it |
+| `6net-gateway` | No lock | No lock | Holds it |
+
+What this does not catch is a name made to lead elsewhere under a daemon
+the table has nothing for: one that takes no lock (the rows above), one in
+another process namespace, one on a file system that reports another device
+for a file than the one it is locked by (an overlay may), or on a machine
+with no such table. There the names are all there is, as before the lock
+was asked. A process that the unit's command had another daemon start, as a
+container's client does, is in another control group and is not known to be
+the service's: when what holds the directory is the service's own payload,
+stop the service and install again. launchd names no process to hold to a directory, and on macOS the
+install goes by the property list and the lock as before.
 
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to
@@ -2871,8 +3013,10 @@ daemon can come up on, and the error says what is left and what to run.
 | Fails at | The state directory | The service | The error |
 | --- | --- | --- | --- |
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
-| 1, the state directory is on a file system that takes no locks | As it was. Nothing was written anywhere. | As it was. | `state.ErrNoLocks`, 2. |
-| 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one | As it was. Nothing was written anywhere. | As it was. | `state.ErrBusy`, 75. |
+| 1, the state directory is on a file system that takes no locks | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrNoLocks`, 2. |
+| 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
+| 1, on Linux, nothing holds the state directory and the lock table names a process of the service as holding another | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `supervise.ErrDaemonElsewhere`, plain. |
+| 1, on Linux, nothing holds the state directory and systemd cannot be asked whether the service has a process | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | Plain. |
 | 2, the binary, a directory, the unit, systemd reading it, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
 | 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
 | 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
@@ -2938,6 +3082,24 @@ A context that has ended before launchd is asked anything stops nothing.
 The person's state directory is opened once, when the enrollment is read
 from it, and the enrollment is cleared through that open directory. A name
 that has been made to lead somewhere else in the meantime is not followed.
+
+What is already staged in the daemon's own directory is read from a file in
+that directory, and a link by the file's name is not followed. The directory
+belongs to the account the daemon runs as, and that account can put a link
+there to any file on the machine: an install, which is root, read what the
+link led to and kept the link as what was staged. Now a link there, or
+anything else that is not a regular file, is a refusal that names it
+(`state.ErrEnrollmentNotAFile`), with nothing written and nothing stopped:
+remove it and install again. An install that has its enrollment from the
+environment, or finds an identity, does not read what is staged, and stages
+over the name without following it, as before. The daemon's own read of its
+directory is as it was.
+
+The questions an install puts to the state directory's lock leave an empty
+lock file (`.lock`) in a directory that had none, as every program that
+takes or asks the lock does. So an install that is refused at the lock says
+that nothing of the installation was written and that nothing was stopped,
+and that the lock file is the one thing it may have left.
 
 An install that is killed has nothing to say. What it leaves, by where it
 was killed:

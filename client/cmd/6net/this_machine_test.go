@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/sixnet"
 )
@@ -29,6 +32,22 @@ var asked struct{ installed, supervises, uninstall atomic.Int64 }
 // in a test is about the machine's own service, and no test may uninstall
 // it: a test that needs a service hands the command one (machine).
 func TestMain(m *testing.M) {
+	// This program as a daemon that systemd starts, for the tests that
+	// install a service on a machine that is nobody's: `<path> serve
+	// --state-dir <dir>`, as the unit says. It takes no lock, as a daemon
+	// by the ways a program runs a device took none at client/v0.3.3, and
+	// waits to be stopped. As `cleanup` it has nothing to clean.
+	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "cleanup") {
+		if os.Args[1] == "serve" {
+			stop := make(chan os.Signal, 1)
+			signal.Notify(stop, syscall.SIGTERM)
+			select {
+			case <-stop:
+			case <-time.After(10 * time.Minute):
+			}
+		}
+		return
+	}
 	thisMachine.installed = func(sixnet.Service) bool {
 		asked.installed.Add(1)
 		return false

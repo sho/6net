@@ -469,6 +469,9 @@ func TestUnitStateDirRefusesADropInThatSetsExecStart(t *testing.T) {
 		"adding a second command":             {"etc/systemd/system/" + unit + ".d/override.conf", "[Service]\nType=oneshot\nExecStart=/b serve --state-dir /srv/A\n"},
 		"the same command again":              {"etc/systemd/system/" + unit + ".d/override.conf", "[Service]\nExecStart=/usr/local/bin/6net serve --state-dir /var/lib/6net --interface\n"},
 		"among others that set none":          {"etc/systemd/system/" + unit + ".d/50-b.conf", reset},
+		// systemd joins a line that ends in a backslash to the next, and
+		// reads the two as the key and its value.
+		"split from its = by a line end": {"etc/systemd/system/" + unit + ".d/override.conf", "[Service]\nExecStart\\\n=/b serve --state-dir /srv/A\n"},
 	} {
 		o, unitPath := installed(t, "linux")
 		path := filepath.Join(o.Root, dropIn.path)

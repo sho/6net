@@ -25,6 +25,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // The defaults an install takes when nobody says otherwise.
@@ -205,15 +206,30 @@ type Options struct {
 	// then its unit, whatever the name has come to lead to since.
 	Absent bool
 	// Free answers whether nothing holds the lock on the state directory in
-	// hand (state.Store.Free). A daemon holds its directory for as long as
-	// it runs, so a service that has a daemon while the directory in hand
-	// is free has its daemon on another directory, whatever the names say,
-	// and is not this directory's to stop (daemonHolds). A command that
-	// holds the directory open sets it, with Held. Nil asks nothing.
+	// hand (state.Store.Free). A service that has a daemon while the
+	// directory in hand is free is asked about further: when the system's
+	// lock table names a process of that service as holding another
+	// directory, its daemon is on that one, whatever the names say, and it
+	// is not this directory's to stop (daemonHolds). A command that holds
+	// the directory open sets it, with Held. Nil asks nothing.
 	Free func() (bool, error)
-	// FreeWait is how long a daemon that has just been started is given to
-	// take its directory. Zero is DefaultFreeWait.
-	FreeWait time.Duration
+	// Holders answers the processes the system's lock table names as
+	// holding the lock on a state directory, by their numbers, and none
+	// when it names none. Nil is the table itself (state.Holders). It is
+	// asked only on Linux, by an install with an enrollment to stage, of a
+	// directory that is held while the installed service has a daemon.
+	Holders func(dir string) []int
+	// Holds answers the directories the system's lock table names
+	// processes as holding (state.HeldDirectories), and none where it
+	// cannot say. Nil is the table itself. It is asked only on Linux, of a
+	// state directory that is free while the installed service has a
+	// daemon.
+	Holds func() []state.HeldDirectory
+	// Kin answers what the system says of a process: its parent, and the
+	// control group it is in. Nil is /proc/<pid>/stat and
+	// /proc/<pid>/cgroup. It is asked to tell whether a process the lock
+	// table names is one of the installed service's (belongs).
+	Kin func(pid int) (parent int, group string, err error)
 	// Found answers where the system finds a place: the path with its
 	// symbolic links followed. Empty means following them on this machine,
 	// which is the only thing a real install ever wants; naming it is how a
@@ -838,6 +854,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		if err := staged.inTime(opts); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
 		}
+		if opts.GOOS == "linux" {
+			if err := opts.dropInsLeaveCommand(p.unitPath); err != nil {
+				return err
+			}
+		}
 		if hadUnit {
 			if sameDir, err = unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
 				return err
@@ -1185,6 +1206,72 @@ func (o Options) notLoadedMasked(unitPath string) error {
 		ErrUnitMasked, unit, by)
 }
 
+// ErrUnitDropIn is an install with an enrollment to stage refused because a
+// drop-in of the unit sets ExecStart, cannot be read to see that it sets
+// none, or is no file, which keeps systemd from enabling the unit. It is
+// refused before anything is written or stopped (dropInsLeaveCommand).
+var ErrUnitDropIn = errors.New("a drop-in of the unit is in the way of the install")
+
+// dropInsLeaveCommand is nil unless a drop-in of the unit sets ExecStart, one
+// cannot be read to see whether it does, or one of the unit's own is a link
+// that leads nowhere or a directory (ownDropInsAreFiles). It is asked of an
+// install that has an enrollment to stage, on Linux, before anything is
+// written, whether or not a unit is there yet: a drop-in needs none.
+//
+// systemd starts the service with what a drop-in's ExecStart says, in place
+// of the unit's command or after it. The install writes the unit for the
+// directory it was given, puts the enrollment there, discards an identity
+// there when it was told to, and starts the service: what then runs is the
+// drop-in's command, on whatever directory that names, and the summary said
+// the service was supervised. A service that is running was caught by the
+// command line of its process (startedOn). One that is stopped has no
+// process, and went through.
+//
+// The drop-ins are read as systemd reads them, and no others: the files it
+// would pick along its load path, under Options.Root as well, each by its
+// own rules for a line, a section and a key (dropInsSetNoExecStart). A
+// refusal for a file systemd does not read, or for a key where systemd does
+// not read it as one, would have a person take apart a machine that is in
+// order.
+//
+// Where systemd can be asked, it is then asked which drop-ins it has read,
+// and any that the files did not give is read the same way
+// (loadedDropInsSetNoExecStart): systemd reads the drop-ins of every name
+// the unit has, and only it knows the names. Where it cannot be asked (the
+// units are under another root than this machine's), a drop-in under
+// another name of the unit is not found. Nor is one that systemd will read
+// by a name the unit does not have yet: a link that gives the unit a second
+// name, made where systemd has not read its units since, or where no unit
+// is loaded at all.
+//
+// An install with nothing to stage is not asked: it changes nothing in the
+// state directory.
+func (o Options) dropInsLeaveCommand(unitPath string) error {
+	unit := filepath.Base(unitPath)
+	read, err := dropInsSetNoExecStart(o.Root, unit)
+	if err == nil {
+		err = ownDropInsAreFiles(o.Root, unit)
+	}
+	if err == nil {
+		err = o.loadedDropInsSetNoExecStart(unit, read)
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errDropInsUnasked):
+		// Plain, as systemd not answering is everywhere else in an install.
+		return fmt.Errorf("supervise: of the unit %s, %w. That is asked before an install with an enrollment writes anything. Nothing was written, and nothing was stopped", unit, err)
+	case errors.Is(err, errDropInNoFile):
+		return fmt.Errorf("supervise: %w: of the unit %s, %v. `systemctl enable` refuses a unit with such a drop-in, so an install that stopped the service could not start it again. "+
+			"Nothing was written, and nothing was stopped. Remove the drop-in, run `systemctl daemon-reload`, and run the install again",
+			ErrUnitDropIn, unit, err)
+	}
+	return fmt.Errorf("supervise: %w: of the unit %s, %v. systemd starts the service with what a drop-in's ExecStart says, whatever the unit says, "+
+		"so an install that put an enrollment in %s and started the service could not say which daemon it had started, or on which directory. "+
+		"Nothing was written, and nothing was stopped. Remove the drop-in, or take ExecStart out of it and make it readable, run `systemctl daemon-reload`, and run the install again",
+		ErrUnitDropIn, unit, err, o.StateDir)
+}
+
 // ErrUnitElsewhere is an install refused because the service that is
 // installed runs the daemon on another state directory than the one the
 // install was given, and the install has an enrollment to put in the one it
@@ -1335,16 +1422,16 @@ func (o Options) startedOn(p platform, dir string) error {
 	on, named := startedStateDir(argv)
 	if !named {
 		return fmt.Errorf("supervise: %s names the state directory %s, and the daemon that is running (process %d) was started with another command, which names no one directory (%s): the unit was changed after that daemon was started, or a drop-in starts something else. %s. %s",
-			p.unitPath, dir, pid, strings.Join(argv, " "), nothing, restart)
+			p.unitPath, dir, pid, terminal.Text(strings.Join(argv, " ")), nothing, restart)
 	}
 	same, err := sameDirectory(filepath.Clean(on), filepath.Clean(dir))
 	if err != nil {
-		return fmt.Errorf("supervise: %s is running (process %d) on %s, and whether that is %s, which its unit names, cannot be told: %w. %s", unit, pid, on, dir, err, nothing)
+		return fmt.Errorf("supervise: %s is running (process %d) on %s, and whether that is %s, which its unit names, cannot be told: %w. %s", unit, pid, terminal.Text(on), dir, err, nothing)
 	}
 	if !same {
 		return fmt.Errorf("supervise: %w: %s names %s, and the daemon that is running (process %d) was started on %s: the unit was changed after that daemon was started, or a drop-in starts it on another directory. "+
 			"This install would stop that daemon and start one on %s, and whatever device is in %s would have nothing running it. %s. %s",
-			ErrUnitElsewhere, p.unitPath, dir, pid, on, o.StateDir, on, nothing, restart)
+			ErrUnitElsewhere, p.unitPath, dir, pid, terminal.Text(on), o.StateDir, terminal.Text(on), nothing, restart)
 	}
 	return nil
 }
@@ -1588,24 +1675,177 @@ func plistStrings(plist string) ([]string, bool) {
 //     process: its daemon holds it, which is as it should be. The install
 //     goes on, stops it, and takes the lock then.
 //   - A directory that is free, or not there: the install goes on.
+//
+// Where systemd can be asked for the service's process by its number, the
+// last two are held to more than that, on what the system's lock table
+// says and on nothing less (daemonHasIt).
 func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, hadUnit bool) error {
 	free, err := state.Unoccupied(o.StateDir)
 	if err != nil {
-		return fmt.Errorf("supervise: asking whether the state directory is free, before anything is written: %w. Nothing was written, and nothing was stopped", err)
+		return fmt.Errorf("supervise: asking whether the state directory is free, before anything is written: %w. %s", err, nothingInstalled)
+	}
+	if o.asksForDaemon(hadUnit) {
+		return o.daemonHasIt(p, free)
 	}
 	if free {
 		return nil
 	}
 	has, err := serviceHasProcess(ctx, o, runner, p, hadUnit)
 	if err != nil {
-		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. Whether it is the installed service's daemon that holds it is not known: %v. Nothing was written, and nothing was stopped. Run install again once the directory is free, or the service can be asked about",
-			o.StateDir, state.ErrBusy, err))
+		return o.heldAndUnasked(err)
 	}
 	if has {
 		return nil
 	}
-	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. Nothing was written, and nothing was stopped. Run install again once the directory is free",
-		o.StateDir, state.ErrBusy))
+	return o.heldByAnother()
+}
+
+// nothingInstalled is what a refusal made at the lock says was done. The
+// question itself leaves a lock file in a state directory that had none
+// (state.Unoccupied), empty and the daemon's to use, so "nothing was
+// written" is said of the installation and not of the machine.
+const nothingInstalled = "Nothing of the installation was written, and nothing was stopped: the one thing this may have left is the state directory's empty lock file (.lock), where it had none"
+
+// heldAndUnasked is the refusal for a directory that is held when the
+// supervisor could not be asked whether the service has a process.
+func (o Options) heldAndUnasked(err error) error {
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. Whether it is the installed service's daemon that holds it is not known: %v. %s. Run install again once the directory is free, or the service can be asked about",
+		o.StateDir, state.ErrBusy, err, nothingInstalled))
+}
+
+// heldByAnother is the refusal for a directory that is held while the
+// installed service has no process.
+func (o Options) heldByAnother() error {
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. %s. Run install again once the directory is free",
+		o.StateDir, state.ErrBusy, nothingInstalled))
+}
+
+// asksForDaemon says whether systemd can be asked for the process of the
+// service that is installed: on Linux, where there is a unit, of the systemd
+// that runs this machine (or of what stands in for it).
+func (o Options) asksForDaemon(hadUnit bool) bool {
+	return o.GOOS == "linux" && hadUnit && (o.Show != nil || o.onThisMachine() == nil)
+}
+
+// daemonHasIt is lockAnswers where the service's process is known by its
+// number: nil unless the system's lock table shows that the directory, or
+// the service's daemon, is another's.
+//
+// The unit names the directory this install was given, and the daemon was
+// started with that name (unitRunsOn, startedOn). A name says where a path
+// leads now and not where it led when the daemon started: a link in it made
+// to lead to another directory since leaves the daemon on the one it led to
+// before, which is where the device is. The install then stopped that
+// daemon, staged its enrollment in the directory the name leads to now, and
+// started a daemon there, and the device was left with nothing running it
+// and nothing said of it. What a name cannot be made to do is hold the
+// daemon's lock.
+//
+// A refusal is made on what the lock table shows, and on nothing less. A
+// daemon that takes no lock is a daemon all the same: `6net serve` has held
+// its directory since before client/v0.3.2, and the other ways a program
+// runs a device (sixnet/join, the egress modes, sixnet/embedded, and
+// 6net-gateway) took none at client/v0.3.3. A service with such a daemon
+// over a directory that nothing holds is what an install has always gone on
+// over, and it goes on.
+//
+//   - The service has a daemon and nothing holds the directory: the install
+//     goes on, unless the table names a process of the service as holding
+//     another directory (heldElsewhere). Then the daemon is on that one, and
+//     it is a refusal (ErrDaemonElsewhere) that names it.
+//   - The service has a daemon and the directory is held: the table is asked
+//     by whom (state.Holders). When it names nobody, or a process that is
+//     the service's or may be (belongs), the install goes on, stops the
+//     daemon and takes the lock then. When every process it names is known
+//     to be no process of the service, the directory is another program's:
+//     refused as busy, where the install used to stop the daemon and find
+//     the directory held after.
+//   - The service has no daemon: free goes on, and held is another
+//     program's, as before.
+//
+// The lock is not asked again here, and nothing is waited for. A daemon
+// that systemd has only just started may not have taken its directory yet:
+// that is a directory nothing holds, and the install goes on. Asking takes
+// the lock for a moment, and a daemon that comes for its directory in that
+// moment ends busy, so it is asked once, where lockAnswers asks.
+//
+// What this does not catch: a link made to lead elsewhere under a daemon
+// that takes no lock, or one the table does not name for the reader (a
+// process in another process namespace, a file system that reports another
+// device for a file than the one it is locked by, a machine with no such
+// table). There the names are all there is, as before.
+func (o Options) daemonHasIt(p platform, free bool) error {
+	unit := filepath.Base(p.unitPath)
+	service := strings.TrimSuffix(unit, ".service")
+	_, pid, err := o.running(unit)
+	if err != nil {
+		asked := fmt.Errorf("systemd could not be asked whether %s has a process: %w", unit, err)
+		if !free {
+			return o.heldAndUnasked(asked)
+		}
+		// A plain failure, as the same failure is everywhere else in an
+		// install (loaded, serviceHasProcess): systemd not answering is not
+		// a directory that will be free in a moment.
+		return fmt.Errorf("supervise: %w, so whether the service has a daemon, and on which directory, is not known. %s", asked, nothingInstalled)
+	}
+	switch {
+	case pid == 0 && free:
+		return nil
+	case pid == 0:
+		return o.heldByAnother()
+	}
+	elsewhere, onAnother := o.heldElsewhere(unit, pid)
+	if free {
+		if !onAnother {
+			return nil
+		}
+		return fmt.Errorf("supervise: %s is running (process %d), and %w: nothing holds %s, and the system's lock table names process %d, which is that service's, as holding %s. "+
+			"The unit names the directory this install was given, and the path it names it by led to the other when the daemon started. "+
+			"This install would stop that daemon and start one on the directory it was given, and the device the daemon runs would have nothing running it. "+
+			"%s. Restart the service (`systemctl restart %s`), so that it runs where its unit says, or stop it, and run the install again",
+			unit, pid, ErrDaemonElsewhere, o.StateDir, elsewhere.PID, o.named(elsewhere), nothingInstalled, service)
+	}
+	var others []string
+	for _, holder := range o.holders(o.StateDir) {
+		if o.belongs(unit, pid, holder.PID) != notTheServices {
+			// The service's own, or not known not to be: the install goes
+			// on, and asks the lock again once the service is stopped.
+			return nil
+		}
+		who := fmt.Sprintf("process %d", holder.PID)
+		if holder.Command != "" {
+			who += " (" + holder.Command + ")"
+		}
+		others = append(others, who)
+	}
+	if len(others) == 0 {
+		// The table names nobody. Held, with a daemon that runs: taken for
+		// the daemon's, and the lock is asked again once it is stopped.
+		return nil
+	}
+	said := fmt.Sprintf("The system's lock table names %s as what took its lock, and that is no process of the installed service: "+
+		"the service's main process is %d, and what holds the directory was not started by it and is not in its control group. "+
+		"An install takes the directory once it has stopped the service, and stopping the service need not end a process that is not the service's. "+
+		"%s. Stop what holds the directory, or the service if it is the service that runs it, and run install again",
+		strings.Join(others, " and "), pid, nothingInstalled)
+	if onAnother {
+		said += fmt.Sprintf(". The service's own daemon holds %s (process %d): restart the service (`systemctl restart %s`) so that it runs where its unit says",
+			o.named(elsewhere), elsewhere.PID, service)
+	}
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. %s", o.StateDir, state.ErrBusy, said))
+}
+
+// holders are the processes the system's lock table names as holding the
+// lock on dir: Options.Holders, or the table itself (state.Holders).
+func (o Options) holders(dir string) []state.LockHolder {
+	if o.Holders == nil {
+		return state.Holders(dir)
+	}
+	var named []state.LockHolder
+	for _, pid := range o.Holders(dir) {
+		named = append(named, state.LockHolder{PID: pid})
+	}
+	return named
 }
 
 // loadedState is the supervisor's answer about a label: not held, held and
@@ -1978,9 +2218,20 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// Something is already staged where the daemon will look — including the
 	// case where the person's state directory is the daemon's. Whether that
 	// ends the handoff depends on whether the material is still alive.
-	if staged, err := daemon.LoadEnrollment(); err == nil {
+	//
+	// It is read as a file in that directory and nowhere else. The directory
+	// is the account's the daemon runs as, and that account can put a link by
+	// the file's name to any file on the machine: followed, root read the
+	// file the link led to and kept the link as what is staged
+	// (state.Store.LoadStagedEnrollment).
+	staged, err := daemon.LoadStagedEnrollment()
+	switch {
+	case err == nil:
 		return settleRestage(opts, staged)
-	} else if !state.IsNoEnrollment(err) {
+	case errors.Is(err, state.ErrEnrollmentNotAFile):
+		return nil, fmt.Errorf("supervise: %w. An install reads what is staged for the daemon from a file in %s itself, and follows no link there. "+
+			"Nothing was written, and nothing was stopped. Remove it, and run the install again", err, opts.StateDir)
+	case !state.IsNoEnrollment(err):
 		return nil, err
 	}
 

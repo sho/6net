@@ -230,6 +230,14 @@ func TestWhatRootWillNotReadFromIsRefusedBeforeAnythingIsRun(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, runner := served(t, "linux")
+			// The daemon's directory is not there: no daemon has run yet,
+			// and systemd says so.
+			runner.letGo()
+			if err := os.Remove(opts.StateDir); err != nil {
+				t.Fatal(err)
+			}
+			asked := 0
+			opts.Show = saysRunning("inactive", "0", &asked)
 			v := aVictim(t)
 			shape(t, &opts, v)
 			unit := unitText(t, opts)
@@ -256,21 +264,68 @@ func TestWhatRootWillNotReadFromIsRefusedBeforeAnythingIsRun(t *testing.T) {
 // what it likes there before an install: a link where the enrollment is
 // staged, links where an identity is discarded. The staging writes a file
 // beside the name and renames it over, and the discard removes names and
-// follows none, so what the links lead to is as it was.
+// follows none, so what the links lead to is as it was. And an install that
+// looks for what is staged there already reads a file in the directory and
+// follows no link: one that leads to another device's enrollment is not kept
+// as what is staged here.
 func TestLinksTheDaemonsAccountLeftInItsDirectoryLeadNowhereForAnInstall(t *testing.T) {
-	t.Run("where the enrollment is staged", func(t *testing.T) {
-		opts, runner := served(t, "linux")
-		seedEnrollment(t, opts.SourceStateDir)
-		asThePerson(t, &opts, opts.SourceStateDir, filepath.Join(opts.SourceStateDir, "enrollment.json"))
-		v := aVictim(t)
+	linked := func(t *testing.T, opts Options, target string) string {
+		t.Helper()
 		if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
 			t.Fatal(err)
 		}
 		staged := filepath.Join(opts.StateDir, "enrollment.json")
-		// To a name that is not there: written through, it would be made.
-		if err := os.Symlink(filepath.Join(v.dir, "made-through-the-link"), staged); err != nil {
+		if err := os.Symlink(target, staged); err != nil {
 			t.Fatal(err)
 		}
+		return staged
+	}
+
+	// An install that reads what is staged: with nothing in the environment
+	// and no identity. The link is refused whatever it leads to.
+	for name, target := range map[string]func(v victim) string{
+		"to a name that is not there":           func(v victim) string { return filepath.Join(v.dir, "made-through-the-link") },
+		"to another device's staged enrollment": func(v victim) string { return filepath.Join(v.dir, "enrollment.json") },
+	} {
+		t.Run("where the enrollment is staged, a link "+name+", read", func(t *testing.T) {
+			opts, runner := served(t, "linux")
+			seedEnrollment(t, opts.SourceStateDir)
+			asThePerson(t, &opts, opts.SourceStateDir, filepath.Join(opts.SourceStateDir, "enrollment.json"))
+			v := aVictim(t)
+			staged := linked(t, opts, target(v))
+			unit := unitText(t, opts)
+
+			err := Install(context.Background(), opts, runner)
+			if !errors.Is(err, state.ErrEnrollmentNotAFile) {
+				t.Fatalf("Install = %v, want state.ErrEnrollmentNotAFile", err)
+			}
+			says(t, err, staged+" is a symbolic link", "follows no link there", "Nothing was written, and nothing was stopped", "Remove it")
+			if len(runner.calls) != 0 {
+				t.Errorf("commands were run:\n%v", runner.argv())
+			}
+			if got := unitText(t, opts); got != unit {
+				t.Errorf("the unit was written:\n%s", got)
+			}
+			if got := contents(t, v.dir); got != v.was {
+				t.Errorf("what the link led to changed:\n%s\nwas:\n%s", got, v.was)
+			}
+			if info, err := os.Lstat(staged); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+				t.Errorf("the link is not as it was: %v, %v", info, err)
+			}
+			if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
+				t.Errorf("the person's directory holds %+v, want the enrollment left there", got)
+			}
+		})
+	}
+
+	// An install that has its enrollment from the environment reads nothing
+	// that is staged, and stages over the name.
+	t.Run("where the enrollment is staged, staged over", func(t *testing.T) {
+		opts, runner := served(t, "linux")
+		opts.LookupEnv = environment(minted(t))
+		v := aVictim(t)
+		// To a name that is not there: written through, it would be made.
+		staged := linked(t, opts, filepath.Join(v.dir, "made-through-the-link"))
 		if err := Install(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Install: %v", err)
 		}
@@ -280,8 +335,8 @@ func TestLinksTheDaemonsAccountLeftInItsDirectoryLeadNowhereForAnInstall(t *test
 		if info, err := os.Lstat(staged); err != nil || !info.Mode().IsRegular() {
 			t.Errorf("what is staged is not a file of its own: %v, %v", info, err)
 		}
-		if got := loadEnrollment(t, opts.StateDir); got != enrollment() {
-			t.Errorf("the daemon's directory holds %+v, want the enrollment that was staged", got)
+		if got := loadEnrollment(t, opts.StateDir); got.PreauthKey == "" || got == enrollment() {
+			t.Errorf("the daemon's directory holds %+v, want the enrollment from the environment", got)
 		}
 	})
 
