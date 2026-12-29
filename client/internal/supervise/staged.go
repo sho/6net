@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // staging is an enrollment an install has settled on putting in the daemon's
@@ -43,8 +46,55 @@ func (s staging) inTime(opts Options) error {
 	if unexpired(s.offer.enrollment, opts.Now().Add(offerMargin)) {
 		return nil
 	}
-	return fmt.Errorf("supervise: the enrollment from %s runs out at %s, which is less than %s from now, and a daemon started on it would not have joined by then",
-		s.offer.origin, s.offer.enrollment.ExpiresAt, offerMargin)
+	return fmt.Errorf("supervise: the enrollment from %s runs out at %s%s, which is less than %s from now, and a daemon started on it would not have joined by then",
+		s.offer.origin, s.offer.enrollment.ExpiresAt, s.offer.firstDated(opts), offerMargin)
+}
+
+// ErrJoinBegun is an install told to replace the identity, over a directory
+// that holds none yet: the enrollment on offer is staged there already, and a
+// daemon has begun to join with it.
+var ErrJoinBegun = errors.New("a daemon has begun to join with this enrollment already")
+
+// joinBegun is the refusal of a staging that would discard a join under way
+// with the very enrollment it stages (ErrJoinBegun), and nil for any other.
+//
+// The pre-auth key in an enrollment is used once, and what the join earned
+// with it is kept in tsnet's directory from then on: a daemon that is stopped
+// before it has its identity goes on from there when it is started again, for
+// as long as that directory and the enrollment are both there. An install
+// that discarded it and staged the same enrollment would leave a daemon with
+// a key the head has taken already. What tsnet's directory holds may also be
+// left from an identity that went, which cannot be told apart here: it is
+// refused as well, and the refusal says what goes on in either case.
+func (s staging) joinBegun(opts Options) error {
+	if !s.discard || s.node != nil {
+		return nil
+	}
+	staged, err := (&state.Store{Dir: opts.StateDir}).LoadStagedEnrollment()
+	if err != nil || staged.EnrollmentID != s.offer.enrollment.EnrollmentID {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(opts.StateDir, state.TSNetDir)); err != nil {
+		return nil
+	}
+	return fmt.Errorf("supervise: %w: the one %s offers (%s) is staged in %s, which holds no identity yet, and what a join keeps is beside it. "+
+		"An enrollment is used once, so discarding that and staging the same one again could leave a daemon that cannot join",
+		ErrJoinBegun, s.offer.origin, terminal.Text(s.offer.enrollment.EnrollmentID), opts.StateDir)
+}
+
+// awaitTheJoin is what to do about ErrJoinBegun.
+const awaitTheJoin = "There is no identity here to replace. A service that is running goes on with the join, and this machine then has its identity. " +
+	"If it does not come to that, run the install again without telling it to replace the identity, or mint a new enrollment for this machine"
+
+// firstDated says, of an offer whose date is the one its staged copy carries
+// (firstDate), where that date is from: whoever ran the install gave it none,
+// and is about to be told one. It is "" for any other offer.
+func (o offer) firstDated(opts Options) string {
+	if !o.kept {
+		return ""
+	}
+	return fmt.Sprintf(" (the date on the copy of it that is staged in %s: %s is not set, and an enrollment with no date of its own keeps the one its staged copy carries)",
+		opts.StateDir, enroll.VarExpiresAt)
 }
 
 // anotherEnrollment is how an install that refused an offer for its age says
@@ -56,7 +106,7 @@ func anotherEnrollment(opts Options) string {
 // identity is how a refusal names what a staging discards.
 func (s staging) identity() string {
 	if s.node != nil {
-		return "the identity of node " + s.node.NodeID
+		return "the identity of node " + terminal.Text(s.node.NodeID)
 	}
 	return "what was left of an identity"
 }
@@ -65,7 +115,7 @@ func (s staging) identity() string {
 func (s staging) lines(opts Options) []string {
 	var lines []string
 	if s.node != nil {
-		lines = append(lines, fmt.Sprintf("discarded node %s, its tsnet state and its status snapshot in %s", s.node.NodeID, opts.StateDir))
+		lines = append(lines, fmt.Sprintf("discarded node %s, its tsnet state and its status snapshot in %s", terminal.Text(s.node.NodeID), opts.StateDir))
 	}
 	if s.over {
 		return append(lines, fmt.Sprintf("replaced the enrollment staged in %s with the one from %s", opts.StateDir, s.offer.origin))
@@ -188,8 +238,10 @@ const finishTime = 2 * time.Minute
 //  3. the state directory's lock is taken, which is the proof that the
 //     daemon, and anything else that runs the device, has let go of it
 //     (state.Occupy): a stop that returned says less;
-//  4. the caller's context and the enrollment are looked at again, for the
-//     time the stop took;
+//  4. the caller's context, the identity and its record, and the enrollment
+//     are looked at again, for the time the stop took: the daemon may have
+//     joined with this enrollment since they were read (UsedEnrollmentError),
+//     or have begun to (ErrJoinBegun);
 //  5. the identity is discarded, when Options.ReplaceIdentity said so;
 //  6. the enrollment is staged, given to the account the daemon runs as, and
 //     cleared from where it came;
@@ -274,6 +326,40 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		return nil, r.unchanged(fmt.Errorf("supervise: the install was called off before anything in %s was changed (%w)", opts.StateDir, context.Cause(ctx)),
 			"Run install again.")
 	}
+	daemon := &state.Store{Dir: opts.StateDir}
+	// The identity is read again now that no daemon is changing it. The
+	// daemon that was stopped ran until then, and one that was joining on a
+	// staged copy of this enrollment may have earned an identity with it
+	// after settleEnrollment read the directory.
+	switch node, err := daemon.LoadNodeInPlace(); {
+	case err == nil:
+		if used := s.offer.usedFor(opts, node); used != nil {
+			used.Late = true
+			r.s.node = &node
+			free()
+			return nil, r.unchanged(used, used.remedy()+".")
+		}
+		if s.discard {
+			// The one that is discarded, and named as discarded.
+			s.node, r.s.node = &node, &node
+		}
+	case !state.IsNotEnrolled(err):
+		// Something is there that cannot be read: it is not discarded, and
+		// nothing is staged beside it.
+		advice := "Run install again once the identity can be read."
+		if errors.Is(err, state.ErrNodeNotAFile) {
+			err, advice = identityNotAFile(opts, err), putTheIdentityThere+"."
+		} else {
+			err = fmt.Errorf("supervise: reading the identity again before anything in %s is changed: %w", opts.StateDir, err)
+		}
+		r.s.node = nil
+		free()
+		return nil, r.unchanged(err, advice)
+	}
+	if err := s.joinBegun(opts); err != nil {
+		free()
+		return nil, r.unchanged(err, awaitTheJoin+".")
+	}
 	if err := s.inTime(opts); err != nil {
 		free()
 		return nil, r.unchanged(err, anotherEnrollment(opts))
@@ -283,7 +369,6 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	defer cancel()
 	r.ctx = finish
 
-	daemon := &state.Store{Dir: opts.StateDir}
 	if s.discard {
 		before, listed := holds(opts.StateDir)
 		if err := daemon.ClearIdentity(); err != nil {
@@ -526,7 +611,7 @@ func (r *stagedRun) stop() error {
 func (r *stagedRun) unchanged(cause error, advice string) error {
 	kept := fmt.Sprintf("Nothing in %s was changed.", r.opts.StateDir)
 	if r.s.node != nil {
-		kept = fmt.Sprintf("Nothing in %s was changed: the identity of node %s is whole.", r.opts.StateDir, r.s.node.NodeID)
+		kept = fmt.Sprintf("Nothing in %s was changed: the identity of node %s is whole.", r.opts.StateDir, terminal.Text(r.s.node.NodeID))
 	}
 	if advice != "" {
 		advice = " " + advice

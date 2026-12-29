@@ -4,12 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
 // enrollmentFile holds what `6net join --stage` was handed: the
@@ -107,48 +103,18 @@ const maxEnrollment = 64 << 10
 // and the sentence is printed for root.
 func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	path := filepath.Join(s.Dir, enrollmentFile)
-	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	var fd int
-	var err error
-	if dir, ok := s.at(); ok {
-		fd, err = openat(dir, enrollmentFile, flags)
-	} else {
-		fd, err = openat(unix.AT_FDCWD, path, flags)
-	}
+	data, err := s.readRegular(enrollmentFile, maxEnrollment)
+	// readRegular answers the error itself, never one that wraps it.
+	other, notRegular := err.(*notRegularError)
 	switch {
-	case err == unix.ENOENT:
+	case errors.Is(err, os.ErrNotExist):
 		return Enrollment{}, ErrNoEnrollment
-	case err == unix.ELOOP || err == unix.EMLINK:
-		// What an open that follows no link answers for a link.
-		return Enrollment{}, fmt.Errorf("%w: %s is a symbolic link", ErrEnrollmentNotAFile, path)
-	case err == unix.ENXIO || err == unix.EOPNOTSUPP:
-		// What an open answers for a socket: the first on Linux, the second
-		// on macOS.
-		return Enrollment{}, fmt.Errorf("%w: %s is a socket", ErrEnrollmentNotAFile, path)
-	case err != nil:
-		return Enrollment{}, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return Enrollment{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return Enrollment{}, fmt.Errorf("%w: %s is %s", ErrEnrollmentNotAFile, path, kindOf(info.Mode()))
-	}
-	// A file with a second name is another file's contents under this name:
-	// the account whose directory it is can link any file it may link here,
-	// and root would read it as what is staged.
-	if names, counted := linksTo(info); counted && names > 1 {
-		return Enrollment{}, fmt.Errorf("%w: %s is a file with %d names", ErrEnrollmentNotAFile, path, names)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxEnrollment+1))
-	if err != nil {
-		return Enrollment{}, fmt.Errorf("reading %s: %w", path, err)
-	}
-	if len(data) > maxEnrollment {
+	case notRegular:
+		return Enrollment{}, fmt.Errorf("%w: %s is %s", ErrEnrollmentNotAFile, path, other.kind)
+	case errors.Is(err, errTooLarge):
 		return Enrollment{}, fmt.Errorf("%s is larger than any enrollment", path)
+	case err != nil:
+		return Enrollment{}, err
 	}
 	var enrollment Enrollment
 	if err := json.Unmarshal(data, &enrollment); err != nil {
@@ -162,15 +128,6 @@ func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	return enrollment, nil
 }
 
-// linksTo is how many names a file has, where the system says.
-func linksTo(info os.FileInfo) (names uint64, counted bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, false
-	}
-	return uint64(st.Nlink), true
-}
-
 // whereInJSON says where a document stopped being read, by its position
 // alone, or nothing where the decoder does not say.
 func whereInJSON(err error) string {
@@ -181,19 +138,6 @@ func whereInJSON(err error) string {
 		return fmt.Sprintf(" (a value of another kind than the field it is for, at byte %d)", at.Offset)
 	}
 	return ""
-}
-
-// kindOf says what a thing that is no regular file is.
-func kindOf(mode os.FileMode) string {
-	switch {
-	case mode.IsDir():
-		return "a directory"
-	case mode&os.ModeNamedPipe != 0:
-		return "a pipe"
-	case mode&os.ModeDevice != 0:
-		return "a device"
-	}
-	return "not a regular file"
 }
 
 // SaveEnrollment writes the enrollment material, owner-readable only.
