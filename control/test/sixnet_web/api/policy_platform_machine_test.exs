@@ -945,6 +945,104 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     end
   end
 
+  describe "the gateway's default path to an approved service" do
+    # The gateway is given a way to each approved service others may reach,
+    # as a path of its own, and nothing ends that path when the gateway moves.
+    # It is drawn only for the gateway the network has now: the node the
+    # gateway moved away from keeps the row and reaches nothing by it.
+    test "is the gateway's alone: the node it moved away from has it at neither end, by " <>
+           "the check or on the map, with a policy and with none",
+         %{one: one, two: two, old: old} do
+      port = 8443
+
+      for tenant <- [one, two] do
+        service = "/networks/#{tenant.network}/nodes/#{tenant.server}/services/#{port}"
+
+        assert %{"id" => _id} =
+                 call!(tenant.credential, :put, service, 200, %{kind: "api", approve: true})
+      end
+
+      run_jobs()
+
+      # What each end's World has from `from` to the server's service, what
+      # the tenant is told when it asks, and whether the map draws it.
+      seen = fn tenant, from ->
+        [src, dst] = for node <- [from, tenant.server], do: cidr(tenant, node)
+
+        worlds =
+          for reader <- [from, tenant.server] do
+            assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+            world = Store.latest_world(reader).rendered
+
+            Enum.any?(world["filters"], fn
+              %{"src" => ^src, "dst" => ^dst, "ports" => ports} -> port in ports
+              %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} -> [port, port] in ranges
+              _other -> false
+            end)
+          end
+
+        check =
+          "/networks/#{tenant.network}/check?from=#{from}&to=#{tenant.server}&port=#{port}&proto=tcp"
+
+        told =
+          case call!(tenant.credential, :get, check, 200) do
+            %{"allowed" => true, "basis" => basis} -> "allowed, #{basis}"
+            %{"allowed" => false, "reason" => reason} -> "refused, #{reason}"
+          end
+
+        map = call!(tenant.credential, :get, "/networks/#{tenant.network}/map", 200)
+
+        drawn =
+          Enum.any?(map["connections"], fn connection ->
+            connection["source"] == from and connection["target"] == tenant.server and
+              (port in (connection["ports"] || []) or
+                 [port, port] in (connection["port_ranges"] || []))
+          end)
+
+        {worlds, told, drawn}
+      end
+
+      held = {[true, true], "allowed, platform_default", true}
+      gone = {[false, false], "refused, grant_expired", false}
+
+      assert seen.(one, old) == held
+      assert seen.(two, old) == held
+      assert Grants.default_paths_beside_the_gateway() == []
+
+      new = move!(one)
+
+      # The row is as it was, and is the old node's still.
+      assert [%{node_id: ^old, service: %NodeService{port: ^port}, from: from, to: to}] =
+               Grants.default_paths_beside_the_gateway()
+
+      assert {from, to} == {cidr(one, old), cidr(one, one.server)}
+
+      assert seen.(one, old) == gone
+      assert seen.(one, new) == held
+      # In the network it is still the gateway of, the old node has its path.
+      assert seen.(two, old) == held
+
+      # The same of a network with no policy, whose World is of the first
+      # shape.
+      call!(one.credential, :delete, "/networks/#{one.network}/policy", 200)
+      run_jobs()
+      assert seen.(one, old) == gone
+      assert seen.(one, new) == held
+
+      # The report says which paths these are, and counts them.
+      network = Repo.get!(Network, one.network)
+      printed = capture_io(fn -> Release.policy_platform_machine_report() end)
+
+      assert printed =~
+               "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}: the " <>
+                 "default path #{from} -> #{to} api #{port} is held by node #{old}, which is " <>
+                 "not the gateway here, and is not drawn"
+
+      assert printed =~
+               "; 1 default paths to a service are held by a node that is not the gateway there"
+    end
+  end
+
   describe "a tenant's own kind of service that only the gateway reaches" do
     # Its port is the gateway's alone: a rule from the gateway is given it,
     # and the gateway holds a path of its own to it. The node the gateway

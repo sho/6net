@@ -419,6 +419,67 @@ defmodule Sixnet.Overlay.Grants do
     end)
   end
 
+  @doc """
+  The default paths to a service that are held by a node that is not the
+  organization's gateway: the paths `derive_platform_defaults/3` wrote for a
+  gateway that has since moved to another node, or has no approved listener.
+
+  Nothing ends such a path when the gateway moves, and
+  `Sixnet.Overlay.Render` draws none of them ("A default path to a service is
+  the gateway's"). These are the ones it would otherwise draw: active, to an
+  approved service that is not a gateway's listener and that others may reach,
+  with both ends holding a place in an open organization. For
+  `Sixnet.Release.policy_platform_machine_report/0`, so that an operator sees
+  them before the release that stops drawing them serves. Reads only.
+  """
+  @spec default_paths_beside_the_gateway() :: [
+          %{
+            network: Network.t(),
+            node_id: Ecto.UUID.t(),
+            service: NodeService.t(),
+            from: String.t(),
+            to: String.t()
+          }
+        ]
+  def default_paths_beside_the_gateway do
+    gateways =
+      from(listener in NodeService,
+        where: listener.kind == :gateway and listener.status == :approved,
+        select: {listener.organization_id, listener.node_id}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    from(path in ReachGrant,
+      join: service in NodeService,
+      on: service.id == path.service_id,
+      join: network in Network,
+      on: network.id == service.organization_id,
+      join: holder in NodeGrant,
+      on: holder.node_id == path.grantee_node_id and holder.organization_id == network.id,
+      join: host in NodeGrant,
+      on: host.node_id == service.node_id and host.organization_id == network.id,
+      where: path.basis == :platform_default and path.status == :active,
+      where: service.status == :approved and service.kind != :gateway,
+      where: holder.status == :active and host.status == :active,
+      where: is_nil(network.closed_at),
+      order_by: [asc: network.id, asc: service.port, asc: path.id],
+      select: {network, path.grantee_node_id, service, holder.host_index, host.host_index}
+    )
+    |> Repo.all()
+    |> Enum.reject(fn {network, holder, service, _from, _to} ->
+      Map.get(gateways, network.id) == holder or Kinds.reach(service) in [:gateway, :closed]
+    end)
+    |> Enum.map(fn {network, holder, service, from, to} ->
+      cidr = fn host_index ->
+        %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, host_index)
+        "#{:inet.ntoa(address)}/128"
+      end
+
+      %{network: network, node_id: holder, service: service, from: cidr.(from), to: cidr.(to)}
+    end)
+  end
+
   # The node's status is read rather than taken off the grant: a grant stays
   # `:active` in an organization the node was never removed from, and a revoked
   # node holds no address anywhere.

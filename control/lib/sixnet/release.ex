@@ -7,6 +7,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.ServiceKinds
   alias Sixnet.Overlay.TenantRevisions
@@ -513,17 +514,39 @@ defmodule Sixnet.Release do
   and report it. `FAULT` is a path the rule would open, or one it would close
   that is neither at such a machine nor from one: it does neither, so do not
   deploy, and report it.
+
+  After the policies it prints a line for each of the platform's default paths
+  to a service that a node holds which is not the organization's gateway, and
+  where there is one counts them at the end of the last line:
+
+      network <id> (<slug>), tenant <id>: the default path fd06:6e7:0:1::1/128 ->
+        fd06:6e7:0:1::2/128 api 8443 is held by node <id>, which is not the gateway
+        here, and is not drawn
+
+  That is the way the gateway was given to an approved service, left with the
+  node the gateway moved away from. Releases before this one drew it, so the
+  old node reached the service; from the first render under this release it
+  does not, and the gateway the network has now holds its own.
   """
   def policy_platform_machine_report do
-    report = with_services(fn -> Policies.platform_machine_report() end)
-    IO.puts(Enum.join(policy_platform_machine_lines(report), "\n"))
+    {report, default_paths} =
+      with_services(fn ->
+        {Policies.platform_machine_report(), Grants.default_paths_beside_the_gateway()}
+      end)
+
+    IO.puts(Enum.join(policy_platform_machine_lines(report, default_paths), "\n"))
   end
 
   @doc false
   # The report as lines, for `policy_platform_machine_report/0` and for the
   # test that a fault is printed, which no stored policy makes.
-  @spec policy_platform_machine_lines(map()) :: [String.t()]
-  def policy_platform_machine_lines(%{read: read, organizations: organizations, unread: unread}) do
+  @spec policy_platform_machine_lines(map(), [map()]) :: [String.t()]
+  def policy_platform_machine_lines(report, default_paths \\ [])
+
+  def policy_platform_machine_lines(
+        %{read: read, organizations: organizations, unread: unread},
+        default_paths
+      ) do
     count = fn key -> Enum.count(organizations, &(Map.fetch!(&1, key) != [])) end
     paths = fn key -> organizations |> Enum.map(&length(Map.fetch!(&1, key))) |> Enum.sum() end
     faults = paths.(:opened) + paths.(:elsewhere)
@@ -533,9 +556,23 @@ defmodule Sixnet.Release do
         "platform's that is not their gateway (#{paths.(:at_machine)} paths), " <>
         "#{count.(:from_machine)} lose a path from one (#{paths.(:from_machine)} paths)" <>
         if(unread != [], do: ", #{length(unread)} UNREAD", else: "") <>
-        if(faults > 0, do: ", #{faults} FAULTS", else: "")
+        if(faults > 0, do: ", #{faults} FAULTS", else: "") <>
+        if(default_paths != [],
+          do:
+            "; #{length(default_paths)} default paths to a service are held by a node " <>
+              "that is not the gateway there",
+          else: ""
+        )
 
-    Enum.flat_map(organizations, &machine_lines/1) ++ Enum.map(unread, &unread_line/1) ++ [totals]
+    Enum.flat_map(organizations, &machine_lines/1) ++
+      Enum.map(unread, &unread_line/1) ++
+      Enum.map(default_paths, &default_path_line/1) ++ [totals]
+  end
+
+  defp default_path_line(%{network: network, node_id: node, service: service, from: from, to: to}) do
+    "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}: the default path " <>
+      "#{from} -> #{to} #{Sixnet.Overlay.Kinds.to_word(service.kind)} #{service.port} is held by " <>
+      "node #{node}, which is not the gateway here, and is not drawn"
   end
 
   defp machine_lines(%{network: network} = report) do
