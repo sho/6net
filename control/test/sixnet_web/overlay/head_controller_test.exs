@@ -15,6 +15,8 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
   import Ecto.Query, only: [from: 2]
   import Sixnet.OverlayFixtures
 
+  alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Head.Cursor
@@ -840,7 +842,7 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
       assert %NodeKey{active_until: nil} = Repo.get_by!(NodeKey, node_key: next)
     end
 
-    test "a rotation from a key the node does not have is refused as one, whatever it is to",
+    test "a rotation from a key the node does not have, to any key other than the one it has, is refused",
          ctx do
       {_id, other} = registered_node(ctx, ctx.scope)
       first = ctx.registration["node_key"]
@@ -851,6 +853,35 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
           new_key <- [other["node_key"], "nodekey:#{unique()}"] do
         assert ctx |> rotate(ctx.registration, old_key, new_key) |> json_response(409) ==
                  %{"error" => "refused"}
+      end
+
+      assert recorded() == before
+    end
+
+    # A key that would close before it opened is an invalid row, and no unique
+    # constraint is what refuses it.
+    test "an invalid row that is no conflict is not answered as one", ctx do
+      open = "nodekey:#{unique()}"
+
+      {:ok, _appended} =
+        Ledger.append_now(
+          Repo,
+          NodeEvent.ledger_spec(),
+          ctx.node_id,
+          Actor.system(:overlay_head),
+          [
+            %{
+              kind: "key_rotated",
+              payload: %{"old_key" => ctx.registration["node_key"], "new_key" => open},
+              occurred_at: DateTime.add(DateTime.utc_now(), 60, :second)
+            }
+          ]
+        )
+
+      before = recorded()
+
+      assert_raise RuntimeError, ~r/a rotation was not recorded/, fn ->
+        rotate(ctx, ctx.registration, open, "nodekey:#{unique()}")
       end
 
       assert recorded() == before
