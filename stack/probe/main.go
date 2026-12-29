@@ -89,7 +89,7 @@ func run(ctx context.Context) int {
 	flag.StringVar(&lease, "lease", "", "be a program on this machine and no device: hold a stream through the gateway lease this file asks for")
 	flag.StringVar(&name, "name", "", "the name of --lease's stream")
 	flag.StringVar(&streams, "streams", "", "the directory --lease's or --door's end of the stream is written to")
-	flag.StringVar(&carries, "forward", "", "carry the one service of this kind that the control plane marks to this socket: <kind>=<socket>")
+	flag.StringVar(&carries, "forward", "", "carry the one service of this kind that the control plane marks to this socket, for the home organization's gateway or the named one's: <kind>[@<organization>]=<socket>")
 	flag.StringVar(&door, "door", "", "be a program on this machine and no device: accept streams on this unix socket, as the program behind a door")
 	flag.Parse()
 	if answer != "" {

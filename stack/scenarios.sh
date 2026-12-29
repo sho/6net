@@ -39,7 +39,7 @@ title_s="a sign-in lapses and 6net login renews it: out of the person's organisa
 title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
 title_v="a place two devices shared ends, by a membership, a link or a path: nothing passes between them, and neither lists the other"
-title_w="a runner's door on a machine two tenants hold: its own organisation's gateway reaches it, and nothing of it listens at the machine's address in the other's"
+title_w="a runner's door on a machine two tenants hold: its own organisation's gateway reaches it, nothing of it listens at the machine's address in the other's, and where each tenant has a door there, each one's lease reaches the program whatever the other's door is"
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
@@ -3074,6 +3074,51 @@ runner() {
   done
 }
 
+# carries NAME SPEC: starts the daemon of a machine that has joined again, on
+# the identity it kept, with `--forward SPEC`.
+carries() {
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1
+    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$1" --control "$RUN/dev/$1.sock" --hostname "$1" --forward "$2"
+  ) >> "$RUN/log/dev-$1.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-$1"
+}
+
+# told_after REVISION DEVICE WHAT: waits until the device's daemon has applied
+# a configuration later than that one, which is how it learns of WHAT.
+told_after() {
+  local deadline=$((SECONDS + 60))
+  until [ "$(revision "$2" 2> /dev/null || echo 0)" -gt "$1" ]; do
+    kill -0 "$(cat "$RUN/pids/dev-$2")" 2> /dev/null ||
+      fail "$2's daemon stopped: $(tail -n 1 "$RUN/log/dev-$2.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] || fail "$2 was not told in a minute that $3"
+    sleep 0.3
+  done
+}
+
+# serving DEVICE SPEC ADDRESS: waits for the machine to say that it serves the
+# forward's door at that address, on the runner's port.
+serving() {
+  local deadline=$((SECONDS + 60))
+  until grep -qF "forward $2: serving [$3]:7470" "$RUN/log/dev-$1.log"; do
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+      fail "$1's daemon stopped: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$1 does not say that it serves the door at [$3]:7470: $(grep -F 'forward ' "$RUN/log/dev-$1.log" | tail -n 2 | cut -c1-300 | tr '\n' ';')"
+    sleep 0.3
+  done
+}
+
+# kept WHAT DEVICE SPEC ADDRESS: the machine bound the forward's door once, at
+# that address, and has not said since that nothing is bound.
+kept() {
+  [ "$(grep -cF "forward $3: serving" "$RUN/log/dev-$2.log")" = 1 ] &&
+    grep -F "forward $3: " "$RUN/log/dev-$2.log" | grep -e ': serving ' -e ': nothing bound' | tail -n 1 |
+    grep -qF "serving [$4]:7470" ||
+    fail "$1: $(grep -F "forward $3: " "$RUN/log/dev-$2.log" | grep -v ': closed ' | cut -c1-200 | tr '\n' ';')"
+  ok "$1"
+}
+
 # door_of NETWORK DEVICE: waits for the runner's door the device's heartbeat
 # declares there. $door is then its id and $state its state.
 door_of() {
@@ -3117,6 +3162,7 @@ turned_away() {
 
 scenario_w() {
   local north south socket door state a_n a_s c q ada quin pat open
+  local door_n door_s b_n b_s mine at unnamed named
   north=$(net w-north)
   socket=$RUN/dev/w1.door
   mkdir -p "$RUN/streams"
@@ -3163,7 +3209,7 @@ scenario_w() {
   TENANT=other api_ok POST "/networks/$south/members/$pat/enrollments" '{"label": "w1"}' > "$RUN/dev/w1.second"
   joins_too w1 "$RUN/dev/w1.second" "$CONTROL" --yes
   [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-w1.log" | cut -c1-260)"
-  a_s=$(TENANT=other address w1 "$south")
+  a_s=$(TENANT=other address_when_added w1 "$south")
   holds w1 "$a_n" "$a_s"
   ok "the machine is added to another tenant's organisation: the same node, $a_n as before and now $a_s"
 
@@ -3184,6 +3230,62 @@ scenario_w() {
   [ "$(grep -cF "forward vmrunner=$socket: serving" "$RUN/log/dev-w1.log")" = 1 ] ||
     fail "the machine bound the door more than once: $(grep -F 'forward ' "$RUN/log/dev-w1.log" | cut -c1-200 | tr '\n' ';')"
   ok "the machine bound the door once, at its address in the door's organisation"
+
+  # A second machine, which each tenant holds as a machine of its own. Its
+  # heartbeat declares a runner's door in each organisation, and each tenant
+  # approves its own. The program is started as before, with a forward that
+  # names no organisation: that is the door of the organisation the machine
+  # joined first.
+  unnamed="vmrunner=$socket"
+  runner w4 "$north" "$socket"
+  b_n=$(address w4 "$north")
+  door_of "$north" w4
+  door_n=$door
+  api_ok PUT "/networks/$north/services/$door_n/approval" > /dev/null
+  serving w4 "$unnamed" "$b_n"
+  leased w-north "$north" "$door_n"
+  ok "a second machine's door is approved and bound at [$b_n]:7470, and a stream through a lease from its organisation flows"
+
+  mine=$(uuid)
+  TENANT=other api_ok PUT "/networks/$south/subjects/$mine" '{"kind": "machine", "label": "w4"}' > /dev/null
+  TENANT=other api_ok POST "/networks/$south/subjects/$mine/enrollments" > "$RUN/dev/w4.second"
+  at=$(revision w4)
+  joins_too w4 "$RUN/dev/w4.second" "$CONTROL" --yes
+  [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-w4.log" | cut -c1-260)"
+  b_s=$(TENANT=other address_when_added w4 "$south")
+  holds w4 "$b_n" "$b_s"
+  TENANT=other door_of "$south" w4
+  door_s=$door
+  [ "$state" = declared ] || fail "the door the heartbeat declared in the other tenant's organisation is $state, and not declared"
+  told_after "$at" w4 "it has a place in the other tenant's organisation"
+  flows "the other tenant holds the machine as its own too, and its heartbeat declares a door there: the first tenant's stream flows" w-north
+
+  at=$(revision w4)
+  TENANT=other api_ok PUT "/networks/$south/services/$door_s/approval" > /dev/null
+  told_after "$at" w4 "the other tenant approved its door"
+  flows "the other tenant approves its door: the first tenant's stream flows" w-north
+  leased w-north-again "$north" "$door_n"
+  ok "and a new lease from the first tenant's organisation reaches the program"
+  kept "the machine bound one door, once, at its address in the organisation it joined first, and kept it through all of that" w4 "$unnamed" "$b_n"
+
+  # The program is started again, with a forward that names the other
+  # tenant's organisation, by its id. It is that organisation's door alone.
+  named="vmrunner@$south=$socket"
+  stops w4
+  carries w4 "$named"
+  serving w4 "$named" "$b_s"
+  TENANT=other leased w-south "$south" "$door_s"
+  ok "started with a forward that names the other tenant's organisation, the machine binds that door at [$b_s]:7470, and a stream through a lease from that organisation flows"
+
+  # The first tenant's door is approved still. Then the first tenant removes
+  # it.
+  at=$(revision w4)
+  api_ok DELETE "/networks/$north/services/$door_n" > /dev/null
+  told_after "$at" w4 "the first tenant removed its door"
+  flows "the first tenant removes its door: the other tenant's stream flows" w-south
+  TENANT=other leased w-south-again "$south" "$door_s"
+  ok "and a new lease from the other tenant's organisation reaches the program"
+  kept "the machine bound the named organisation's door once, at its address there, and kept it" w4 "$named" "$b_s"
 }
 
 # ---------------------------------------------------------------------------
