@@ -60,6 +60,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Kinds
+  alias Sixnet.Overlay.LeftOut
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
@@ -808,17 +809,26 @@ defmodule Sixnet.Overlay.Services do
   declared anyway (the node has no place of its own there, or its owner there
   may not declare the kind) declares nothing and is logged, not refused: a place ends
   between two of the node's documents, and a refusal is of the whole heartbeat.
+  It is logged when what is left out changes, and not on every beat
+  (`Sixnet.Overlay.LeftOut`).
+
+  A port outside 1 to 65535 is refused, whichever organization its entry
+  names and where it names none.
 
   Nothing is withdrawn by it either. A listener an earlier beat declared in
   another organization stays as it is until a person removes it.
   """
   @spec declare_advertised(Node.t(), [map()]) :: {:ok, [NodeService.t()]} | {:error, term()}
-  def declare_advertised(%Node{}, []), do: {:ok, []}
+  def declare_advertised(%Node{} = node, []) do
+    log_left_out(node, [])
+    {:ok, []}
+  end
 
   def declare_advertised(%Node{} = node, advertised) when is_list(advertised) do
     with %Node{status: :active} = node <- Repo.get!(Node, node.id),
          {:ok, [_ | _] = places} <- declaring_places(node),
          {:ok, declarations} <- parse_advertised(places, advertised) do
+      log_left_out(node, declarations)
       declare_into_each(node, declarations)
     else
       %Node{} -> {:error, :node_not_active}
@@ -850,12 +860,58 @@ defmodule Sixnet.Overlay.Services do
   # different projection error surfaces, so a partial batch is never a raise.
   defp declare_into_each(%Node{} = node, declarations) do
     declarations
-    |> Enum.reduce_while({:ok, []}, fn {organization_id, declaration}, {:ok, acc} ->
-      case ensure_declared(node, organization_id, declaration) do
-        {:ok, service} -> {:cont, {:ok, acc ++ [service]}}
+    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, acc} ->
+      case declare_entry(node, entry) do
+        {:ok, services} -> {:cont, {:ok, acc ++ services}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
+  end
+
+  defp declare_entry(node, {:left_out, organization_id, declaration}) do
+    with :ok <- port_in_range(node, organization_id, declaration), do: {:ok, []}
+  end
+
+  defp declare_entry(node, {organization_id, declaration}) do
+    with :ok <- port_in_range(node, organization_id, declaration),
+         {:ok, service} <- ensure_declared(node, organization_id, declaration),
+         do: {:ok, [service]}
+  end
+
+  # Asked before the port is looked up, so that nothing but a port is ever
+  # looked up.
+  defp port_in_range(%Node{} = node, organization_id, declaration) do
+    attrs =
+      Map.merge(declaration, %{
+        node_id: node.id,
+        organization_id: organization_id,
+        status: :declared
+      })
+
+    changeset = NodeService.changeset(%NodeService{}, attrs)
+    if Keyword.has_key?(changeset.errors, :port), do: {:error, changeset}, else: :ok
+  end
+
+  # One line for a beat, and only when it leaves out what the last one did
+  # not. It names twenty at most: a heartbeat may name hundreds.
+  defp log_left_out(%Node{} = node, declarations) do
+    left_out =
+      for(
+        {:left_out, organization_id, %{kind: kind}} <- declarations,
+        do: {kind, organization_id}
+      )
+      |> Enum.uniq()
+
+    if LeftOut.changed?(node.id, left_out) do
+      {named, more} = Enum.split(left_out, 20)
+      said = Enum.map_join(named, ", ", fn {kind, id} -> "#{kind} for organization #{id}" end)
+      more = if more == [], do: "", else: " and #{length(more)} more"
+
+      Logger.info(
+        "presence: node #{node.id} advertised #{said}#{more}, " <>
+          "where it may not be declared; declared nothing for it"
+      )
+    end
   end
 
   # Every advertised entry turned into a `{kind, port, destination}` the node's
@@ -871,7 +927,7 @@ defmodule Sixnet.Overlay.Services do
   # so a kind goes where its owner may declare it, and is refused only where no
   # owner of the device may.
   #
-  # An entry that names an organization is narrowed to it last (`only_in/3`),
+  # An entry that names an organization is narrowed to it last (`only_in/2`),
   # once what is admitted and what is refused have been decided without it.
   defp parse_advertised(places, advertised) do
     Enum.reduce_while(advertised, {:ok, []}, fn entry, {:ok, acc} ->
@@ -889,7 +945,7 @@ defmodule Sixnet.Overlay.Services do
         end
 
       cond do
-        admitted != [] -> {:cont, {:ok, acc ++ only_in(admitted, entry, places)}}
+        admitted != [] -> {:cont, {:ok, acc ++ only_in(admitted, entry)}}
         configured_runner?(places, raw_kind) -> {:cont, {:ok, acc}}
         true -> {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
       end
@@ -897,24 +953,17 @@ defmodule Sixnet.Overlay.Services do
   end
 
   # What is admitted, less every organization but the one the entry names.
-  # An entry that names none is admitted where it was.
-  defp only_in(admitted, %{org_id: named} = entry, [{_organization_id, node} | _places])
+  # Where that leaves none the entry is `:left_out`, and keeps its place in
+  # the batch. An entry that names none is admitted where it was.
+  defp only_in([{_organization_id, declaration} | _others] = admitted, %{org_id: named})
        when is_binary(named) do
     case Enum.filter(admitted, fn {organization_id, _declaration} -> organization_id == named end) do
-      [] ->
-        Logger.info(
-          "presence: node #{node.id} advertised #{entry.kind} for organization #{named}, " <>
-            "where it may not be declared; declared nothing for it"
-        )
-
-        []
-
-      there ->
-        there
+      [] -> [{:left_out, named, declaration}]
+      there -> there
     end
   end
 
-  defp only_in(admitted, _entry, _places), do: admitted
+  defp only_in(admitted, _entry), do: admitted
 
   # A runner host's connector says it has a runner wherever it runs. On one of
   # the platform's own configured runners that is true and declares nothing:

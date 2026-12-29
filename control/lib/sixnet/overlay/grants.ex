@@ -233,25 +233,66 @@ defmodule Sixnet.Overlay.Grants do
   def ensure(actor, node, organization, opts \\ [])
 
   def ensure(actor, %Node{} = node, %{id: org_id} = organization, opts) do
-    grant_id = UUIDv7.generate()
-
     # Prefix first and outside, exactly as `grant/3` does — see its comment.
     with {:ok, _prefix} <- Prefix.ensure(organization) do
-      AfterCommit.transact(fn ->
-        # The four canonical locks, in order, before any decision: the grant
-        # ledger's (org + this call's candidate subject), the service and reach
-        # ledgers' org locks (pre-acquired for the derivations below), then the
-        # node's own subject lock last.
-        with :ok <-
-               Ledger.lock_now(NodeGrantEvent.ledger_spec(), grant_id, Repo,
-                 organization_id: org_id
-               ),
-             :ok <- lock_org(NodeServiceEvent, org_id),
-             :ok <- lock_org(ReachGrantEvent, org_id),
-             :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node.id, Repo) do
-          ensure_under_locks(actor, grant_id, node.id, org_id, opts)
-        end
-      end)
+      AfterCommit.transact(fn -> ensure_locking(actor, node.id, org_id, opts) end)
+    end
+  end
+
+  @doc """
+  `ensure/4` for a caller that is in a transaction of its own and goes on
+  after `{:error, :obsolete}`: `Sixnet.Overlay.UserGrants`, which ensures a
+  person's nodes one organization after another in one transaction.
+
+  The same locks in the same order, the same decision and the same answers.
+  What differs is that it opens no transaction frame around them. `ensure/4`
+  does, and inside a caller's transaction a frame that answers `{:error, _}`
+  marks the whole of it rolled back (`Sixnet.Ledger`, "Transactions"): the
+  caller reads `:obsolete`, goes on, and is answered `{:error, :rollback}` at
+  its commit, with everything it had written gone. `:obsolete` is decided
+  here under the locks and before anything is written, so with no frame there
+  is nothing to roll back, and the caller's transaction is as usable after it
+  as before.
+
+  Any other `{:error, _}` may come from a write below, which opens frames of
+  its own. The caller must end its transaction on one, as it would on
+  `ensure/4`'s.
+
+  The organization must have its prefix already, and the pattern says so: a
+  prefix is assigned under an installation-wide lock that is never taken
+  inside another transaction (the moduledoc).
+  """
+  @spec ensure_in_transaction(term(), Node.t(), Network.ref(), keyword()) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def ensure_in_transaction(
+        actor,
+        %Node{} = node,
+        %{id: org_id, overlay_prefix: %Postgrex.INET{}},
+        opts \\ []
+      ) do
+    if not Repo.in_transaction?() do
+      raise ArgumentError,
+            "Sixnet.Overlay.Grants.ensure_in_transaction/4 must run inside a " <>
+              "transaction; outside one, call ensure/4"
+    end
+
+    ensure_locking(actor, node.id, org_id, opts)
+  end
+
+  # The four canonical locks, in order, before any decision: the grant
+  # ledger's (org + this call's candidate subject), the service and reach
+  # ledgers' org locks (pre-acquired for the derivations below), then the
+  # node's own subject lock last. In the caller's transaction, and with no
+  # frame of its own: `ensure_in_transaction/4` says why.
+  defp ensure_locking(actor, node_id, org_id, opts) do
+    grant_id = UUIDv7.generate()
+
+    with :ok <-
+           Ledger.lock_now(NodeGrantEvent.ledger_spec(), grant_id, Repo, organization_id: org_id),
+         :ok <- lock_org(NodeServiceEvent, org_id),
+         :ok <- lock_org(ReachGrantEvent, org_id),
+         :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
+      ensure_under_locks(actor, grant_id, node_id, org_id, opts)
     end
   end
 
