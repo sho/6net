@@ -66,6 +66,23 @@ func ifMadeHere(dir string) func() {
 	return func() { os.Remove(dir) }
 }
 
+// absentAbove names the directories above path that are not there, the
+// deepest first: the ones a write of path makes on its way, which a test
+// then removes (os.Remove, so one that came to hold something else stays).
+// A test that put a generator in /etc/systemd/system-generators, or a
+// drop-in under /etc/systemd/system.attached, used to leave those behind,
+// empty, on a systemd that ships without them.
+func absentAbove(path string) []string {
+	var absent []string
+	for dir := filepath.Dir(path); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(dir); err == nil {
+			break
+		}
+		absent = append(absent, dir)
+	}
+	return absent
+}
+
 func reload(t *testing.T) {
 	t.Helper()
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
@@ -370,17 +387,23 @@ func TestRealSystemdRefusesWhatTheUnitDoesNotSay(t *testing.T) {
 
 	for name, r := range rows {
 		t.Run(name, func(t *testing.T) {
-			var made []string
+			var made, above []string
 			unmake := ifMadeHere(controlDir)
 			t.Cleanup(func() {
 				stopped(t, "/var/lib/6net", "/b")
 				for _, path := range made {
 					os.RemoveAll(path)
 				}
+				// What the files' own directories were made under, where this
+				// test made it: the deepest first, and only when empty.
+				for _, dir := range above {
+					os.Remove(dir)
+				}
 				unmake()
 				reload(t)
 			})
 			for path, text := range r.files {
+				above = append(above, absentAbove(path)...)
 				write(t, path, text)
 				made = append(made, path)
 				if strings.HasSuffix(filepath.Dir(path), ".d") || strings.Contains(path, "/sixnet-test/") {
@@ -490,17 +513,21 @@ func TestRealSystemdDisagreesWithAFileItDoesNotRunAsWritten(t *testing.T) {
 	} {
 		files := r.files
 		t.Run(name, func(t *testing.T) {
-			var made []string
+			var made, above []string
 			unmake := ifMadeHere(controlDir)
 			t.Cleanup(func() {
 				stopped(t, "/var/lib/6net", "/b")
 				for _, path := range made {
 					os.RemoveAll(path)
 				}
+				for _, dir := range above {
+					os.Remove(dir)
+				}
 				unmake()
 				reload(t)
 			})
 			for path, text := range files {
+				above = append(above, absentAbove(path)...)
 				write(t, path, text)
 				made = append(made, path)
 				if strings.HasSuffix(filepath.Dir(path), ".d") {
@@ -871,7 +898,8 @@ func TestMain(m *testing.M) {
 }
 
 // daemonStandIn is the stand-in as a program: what the script does, the
-// lock a daemon holds on its state directory, and two things more. With a file named `fail` in its directory it ends with status
+// lock a daemon holds on its state directory, and two things more. With a
+// file named `fail` in its directory it ends with status
 // 3, as the daemon of a device that was refused or revoked does, which
 // systemd does not restart and leaves failed. And where there is a directory
 // for it (standInRecord), it writes down what its state directory held when
@@ -881,6 +909,15 @@ func TestMain(m *testing.M) {
 // directory is held without trying the lock itself, which the daemon would
 // find taken. There it also ends as the daemon does on a directory something
 // else holds: with status 75, which systemd starts again.
+//
+// Two files beside the record change what kind of daemon it is. With
+// `nolock` it takes no lock at all, as a daemon by sixnet/join, the egress
+// modes, sixnet/embedded or 6net-gateway took none at client/v0.3.3. With
+// `wrapper` it is a wrapper that stays: it starts the daemon as a process
+// under it and waits, so the service's main process is not the one that
+// holds the directory; and with the word `orphan` in that file the daemon
+// is started by a process in between that ends at once, so that it is left
+// in the unit's control group with no parent of the service's.
 func daemonStandIn(args []string) {
 	if args[0] != "serve" || len(args) < 3 {
 		os.Exit(0)
@@ -896,21 +933,53 @@ func daemonStandIn(args []string) {
 	os.Stdout.WriteString("saw=" + saw + "\nend\n")
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, unix.SIGTERM)
-	_, err := os.Stat(filepath.Dir(standInRecord))
+	beside := filepath.Dir(standInRecord)
+	_, err := os.Stat(beside)
 	recording := err == nil
+	under := func(role string) *exec.Cmd {
+		child := exec.Command(os.Args[0], os.Args[1:]...)
+		child.Env = append(os.Environ(), standInRole+"="+role)
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			os.Stderr.WriteString("the stand-in could not start the daemon under it: " + err.Error() + "\n")
+			os.Exit(1)
+		}
+		return child
+	}
+	switch how, err := os.ReadFile(filepath.Join(beside, "wrapper")); {
+	case os.Getenv(standInRole) == "between":
+		// Ends at once, and leaves the daemon with no parent of the
+		// service's.
+		under("daemon")
+		os.Exit(0)
+	case err == nil && os.Getenv(standInRole) == "":
+		role := "daemon"
+		if strings.TrimSpace(string(how)) == "orphan" {
+			role = "between"
+		}
+		go under(role).Wait()
+		select {
+		case <-stop:
+		case <-time.After(10 * time.Minute):
+		}
+		return
+	}
 	if os.MkdirAll(dir, 0o755) == nil {
 		// As the daemon does before anything else: the lock on its state
 		// directory, kept until it ends. With a file named `late` there it
-		// takes the lock a second after it starts.
+		// takes the lock a second after it starts, and with one named
+		// `nolock` beside the record it takes none.
 		if _, err := os.Stat(filepath.Join(dir, "late")); err == nil {
 			time.Sleep(time.Second)
 		}
-		if held, err := os.Open(dir); err == nil {
-			if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil && recording {
-				recordStandIn("busy", dir)
-				os.Exit(75)
+		if _, err := os.Stat(filepath.Join(beside, "nolock")); err != nil {
+			if held, err := os.Open(dir); err == nil {
+				if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil && recording {
+					recordStandIn("busy", dir)
+					os.Exit(75)
+				}
+				defer held.Close()
 			}
-			defer held.Close()
 		}
 		recordStandIn("start", dir)
 		os.WriteFile(filepath.Join(dir, "witness"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644)
@@ -929,6 +998,11 @@ func daemonStandIn(args []string) {
 // has made the directory for it. It is outside every state directory, so
 // that nothing a test does to one hides it.
 const standInRecord = "/run/sixnet-test-record/record"
+
+// standInRole is the variable a stand-in that is a wrapper sets for what it
+// starts under it: `daemon`, or `between` for a process that starts the
+// daemon and ends.
+const standInRole = "SIXNET_TEST_STAND_IN_ROLE"
 
 // standInUnit is a variable a test's unit may set for its daemon, so that
 // the record says which unit a daemon was started under.
