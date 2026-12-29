@@ -214,6 +214,28 @@ func TestADateTheEnvironmentCarriesIsNotChangedForAFirstDate(t *testing.T) {
 	}
 }
 
+// A date the mint gave that is about to pass is refused as it was, and is
+// not said to be a first date.
+func TestADateTheEnvironmentCarriesIsNotSaidToBeAFirstDate(t *testing.T) {
+	for name, staged := range map[string]bool{"nothing staged": false, "the same enrollment staged": true} {
+		t.Run(name, func(t *testing.T) {
+			opts := options(t, "linux")
+			vars := minted(t)
+			vars[enroll.VarExpiresAt] = "2026-09-06T11:00:30Z"
+			opts.LookupEnv = environment(vars)
+			if staged {
+				save(t, opts.StateDir, mintedEnrollment())
+			}
+			err := Install(context.Background(), opts, &fakeRunner{})
+			says(t, err, "the enrollment from the OVERLAY_* environment runs out at 2026-09-06T11:00:30Z, which is less than 1m0s from now")
+			var out *OutdatedEnrollmentError
+			if errors.As(err, &out) {
+				t.Errorf("a date the environment carries is refused as a first date that has passed: %v", err)
+			}
+		})
+	}
+}
+
 // Over an identity. An enrollment whose first date has passed is no offer to
 // replace the identity with: told to replace, the install does not discard
 // the identity for it, and not told to, it does not say that it could. With

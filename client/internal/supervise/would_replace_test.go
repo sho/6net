@@ -75,12 +75,33 @@ func TestAnEnrollmentBesideAnIdentityInTheDaemonsOwnDirectoryIsTheSameRefusal(t 
 }
 
 // A refusal lets go of the person's directory, which the install opened to
-// read the offer out of and would have cleared the offer through. Finalizers
-// are held off, so that a directory nobody closed stays open to be counted.
+// read the offer out of and would have cleared the offer through: the
+// refusal of a second identity, and the refusal of an enrollment that was
+// used. Finalizers are held off, so that a directory nobody closed stays
+// open to be counted.
 func TestARefusalToReplaceKeepsNoDirectoryOpen(t *testing.T) {
+	for name, used := range map[string]bool{"a second identity": false, "a used enrollment": true} {
+		t.Run(name, func(t *testing.T) { refusalKeepsNoDirectoryOpen(t, used) })
+	}
+}
+
+func refusalKeepsNoDirectoryOpen(t *testing.T, used bool) {
 	opts, runner := served(t, "linux")
-	exchanged(t, opts.StateDir)
+	node := exchanged(t, opts.StateDir)
 	seedEnrollment(t, opts.SourceStateDir)
+	refused := func(err error) {
+		t.Helper()
+		if used {
+			usedEnrollment(t, err)
+		} else {
+			wouldReplace(t, err)
+		}
+	}
+	if used {
+		if err := (&state.Store{Dir: opts.StateDir}).StartClaims(node.NodeID, state.Claim{Via: state.ViaEnrollment, EnrollmentID: enrollment().EnrollmentID}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	open := func() int {
 		entries, err := os.ReadDir("/dev/fd")
 		if err != nil {
@@ -89,10 +110,10 @@ func TestARefusalToReplaceKeepsNoDirectoryOpen(t *testing.T) {
 		return len(entries)
 	}
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
-	wouldReplace(t, Install(context.Background(), opts, runner))
+	refused(Install(context.Background(), opts, runner))
 	before := open()
 	for range 25 {
-		wouldReplace(t, Install(context.Background(), opts, runner))
+		refused(Install(context.Background(), opts, runner))
 	}
 	if after := open(); after > before {
 		t.Errorf("%d files are open after 25 refusals, and %d were before them: each refusal left one open", after, before)
