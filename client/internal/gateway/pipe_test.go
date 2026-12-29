@@ -702,6 +702,9 @@ type write struct {
 	// answers is the count the write answers where it is not what it took:
 	// a connection that is wrong about how much it wrote.
 	answers *int
+
+	// fails is the error the write ends with, where it is not a deadline.
+	fails error
 }
 
 type deadline struct{}
@@ -784,7 +787,7 @@ func (s *scripted) Write(b []byte) (int, error) {
 	if next.timeout {
 		return n, deadline{}
 	}
-	return n, nil
+	return n, next.fails
 }
 
 // A write is given up when it has taken nothing for the whole of the limit,
@@ -956,6 +959,102 @@ func TestAnEndThatStopsIsGivenUpALimitAfterItLastTook(t *testing.T) {
 			// the end of the wait it would be 3.4 s or more.
 			if lasted < limit || lasted > limit*8/5 {
 				t.Errorf("the end was given up %s after it last took anything, want %s and little more", lasted.Round(time.Millisecond), limit)
+			}
+		})
+	}
+}
+
+// The two directions are alike: an end that has stopped is given up a limit
+// after its connection last had room, whether it is the caller, behind on
+// what the service sends, or the service, behind on what the caller sends.
+func TestAnEndThatStopsIsGivenUpInTimeInEitherDirection(t *testing.T) {
+	const limit = 2 * time.Second
+
+	for name, want := range map[string]stall{
+		"the caller stops":  callerTookNothing,
+		"the service stops": serviceTookNothing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			callersNear, callersFar := pair(t)
+			servicesNear, servicesFar := pair(t)
+
+			// The end that stops has room for part of what is sent to it.
+			var caller, service net.Conn = callersNear, servicesNear
+			sender := servicesFar
+			if want == callerTookNothing {
+				caller = &unwoken{Conn: callersNear, room: 5}
+			} else {
+				service = &unwoken{Conn: servicesNear, room: 5}
+				sender = callersFar
+			}
+
+			gaveUp := make(chan stall, 1)
+			began := time.Now()
+			go pipe(caller, service, limit, func(why stall) {
+				gaveUp <- why
+				_ = caller.Close()
+				_ = service.Close()
+			})
+			if _, err := sender.Write([]byte("more than there is room for")); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case why := <-gaveUp:
+				// A limit, a try and the try after it are 2.4 s.
+				if took := time.Since(began); why != want || took < limit || took > limit*8/5 {
+					t.Errorf("the lease was given up for %v after %s, want %v after %s and little more", why, took.Round(time.Millisecond), want, limit)
+				}
+			case <-time.After(5 * limit):
+				t.Error("the lease was not given up in five limits")
+			}
+		})
+	}
+}
+
+// The try after the limit has a step to be made in, and a second at most
+// however long the limit is.
+func TestTheTryAfterTheLimitHasASecondAtMost(t *testing.T) {
+	for limit, want := range map[time.Duration]time.Duration{
+		leaseSilence:    time.Second,
+		leaseSilenceMin: time.Second,
+		5 * time.Second: 500 * time.Millisecond,
+	} {
+		conn := &scripted{}
+		out := writing(conn, limit)
+		out.moment()
+
+		if len(conn.ahead) != 1 || conn.ahead[0] > want || conn.ahead[0] < want/2 {
+			t.Errorf("with a limit of %s the try after it was given %v, want one deadline %s away", limit, conn.ahead, want)
+		}
+	}
+}
+
+// A write that ends with an error that is not a deadline ends its direction
+// with that error. It has not been shown to take nothing, so the lease is
+// not given up for it, on the try after the limit as on any other.
+func TestAWriteThatFailsIsNotAnEndThatTookNothing(t *testing.T) {
+	const limit = 100 * time.Millisecond
+
+	for name, before := range map[string][]write{
+		"on the first try":                 nil,
+		"when it is tried again":           {{after: limit / 10, timeout: true}},
+		"when it is tried after the limit": {{after: limit * 11 / 10, timeout: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var why []stall
+			conn := &scripted{writes: append(before, write{fails: syscall.ECONNRESET})}
+			p := &piped{quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
+			out := writing(conn, limit)
+
+			err := p.write(conn, &out, []byte("what the service sent"), callerTookNothing)
+			if !errors.Is(err, syscall.ECONNRESET) || len(why) != 0 {
+				t.Errorf("the write ended with %v and the lease was given up for %v, want %v and not given up", err, why, syscall.ECONNRESET)
+			}
+			if len(conn.writes) != 0 || conn.took != 0 {
+				t.Errorf("the write was made again after it failed: %d bytes were taken after it", conn.took)
 			}
 		})
 	}
