@@ -270,14 +270,18 @@ defmodule Sixnet.Api do
   is true, which revokes those nodes once the new key is minted: an enrolment
   that fails leaves them as they were. Each call mints a new key; one that is
   never used expires.
+
+  A closed network is `{:error, :organization_closed}`, with nothing minted and
+  no node revoked, as it is for a computer's machine (`enroll_computer/5`).
   """
   @spec enroll_machine(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | error()
   def enroll_machine(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
     with :ok <- no_claim_expiry(attrs),
-         {:ok, network} <- get_network(tenant, network_id),
+         {:ok, %Network{closed_at: closed_at} = network} <- get_network(tenant, network_id),
          {:ok, %Subject{kind: "machine", computer_id: nil, removed_at: nil} = machine} <-
            subject(tenant, network, id),
+         nil <- closed_at,
          {:ok, _gateway} <- Overlay.ensure_gateway(network),
          {:ok, done} <-
            Overlay.enroll_machine(
@@ -288,6 +292,7 @@ defmodule Sixnet.Api do
       {:ok, Map.take(done, [:enrollment, :replaced])}
     else
       {:ok, %Subject{}} -> {:error, :not_found}
+      %DateTime{} -> {:error, :organization_closed}
       other -> other
     end
   end
@@ -410,6 +415,11 @@ defmodule Sixnet.Api do
   Mints the join material for a device of a person who is a member of the
   network. `"label"` names the device.
 
+  Anybody else is `{:error, :not_found}`, and no gateway is placed for them. So
+  is everybody while the network is closed: the close ended their memberships.
+  `{:error, :organization_closed}` is for a member whose network closed while
+  the head was making the key.
+
   `"claim_expires_in"`, whole seconds, gives the tenant's claim on the device
   an expiry that long after the device joins or is attached with this
   material (`Sixnet.Overlay.ClaimExpiry`). Without it the claim never lapses.
@@ -421,6 +431,7 @@ defmodule Sixnet.Api do
          {:ok, person} <- Lookup.live_person(tenant, person_id),
          {:ok, label} <- device_label(attrs["label"]),
          {:ok, expiry} <- claim_expires_in(attrs),
+         %Membership{} <- Subjects.live_membership(network.id, person.id),
          {:ok, gateway} <- Overlay.ensure_gateway(network),
          {:ok, minted} <-
            Overlay.create_enrollment_for_user(
@@ -431,6 +442,7 @@ defmodule Sixnet.Api do
            ) do
       {:ok, %{enrollment: Overlay.join_material(minted, gateway)}}
     else
+      nil -> {:error, :not_found}
       {:error, :subject_not_in_organization} -> {:error, :not_found}
       other -> other
     end
