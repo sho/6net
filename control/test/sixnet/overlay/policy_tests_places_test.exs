@@ -59,7 +59,7 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
 
     # Not an empty question: a made device found again is a deny, and every
     # place there is is asked for after a device is made.
-    assert Enum.count(cells, &(not &1.accepted?)) == 12
+    assert Enum.count(cells, &(not &1.accepted?)) == 13
     assert asked.found == length(asked.places)
     assert asked.found > 20
   end
@@ -322,6 +322,8 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       {"a handle nobody has, to another", ghost, "otherbox:30100", :accepted},
       {"a member with no device, by handle and then by id", absent.handle,
        "user:#{absent.id}:30100", :denied},
+      {"a member with no device, by id and then by handle", "user:#{absent.id}",
+       "#{absent.handle}:30100", :denied},
       {"a member with no device, to another", absent.handle, "otherbox:30100", :accepted},
       # A person or a tag named again as it was is another device of theirs.
       {"a tag nothing carries, to the tag", "tag:ghost", "tag:ghost:30100", :accepted},
