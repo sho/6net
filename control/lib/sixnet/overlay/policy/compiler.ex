@@ -113,6 +113,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   Reads `parsed_policy` and an organization once, for a caller that compiles
   them many times with a few devices more each time: `compile_from/3`. `opts`
   as for `compile/2`; `:touching` is not read.
+
+  A reading is good for the one save, or the one check, it was made in. It
+  holds the policy and the organization as they were then and nothing tells it
+  that either has changed, so it is not kept past that, nor handed to another.
   """
   @spec prepare(map(), map()) :: prepared()
   def prepare(%{} = policy, opts), do: {policy, build_ctx(policy, opts)}

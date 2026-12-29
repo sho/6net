@@ -7,11 +7,8 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
   one of a target's. `Sixnet.Overlay.Policy.Tester` has the compiler read the
   policy and the organization once (`Sixnet.Overlay.Policy.Compiler.prepare/2`)
   and asks it, for each test, for the edges from the source's addresses and no
-  other (`compile_from/3`), and
-  `Sixnet.Overlay.Policies.set/4` checks a policy without counting its edges,
-  which `validate/2` alone does. Before, each test built every pair of
-  devices the policy's rules name, and a save built them once more to count
-  them and threw the count away.
+  other (`compile_from/3`). `Sixnet.Overlay.Policies.set/4` checks a policy
+  without counting its edges, which `validate/2` alone does.
 
   The set is of strings, and so is the question a test asks of an edge. They
   have to be the same strings for every way a test can name its source: a
