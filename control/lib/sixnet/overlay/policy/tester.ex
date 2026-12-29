@@ -5,6 +5,15 @@ defmodule Sixnet.Overlay.Policy.Tester do
   Runs against live organization grants AND synthesises ephemeral endpoints for
   users, `tag:*` selectors, `hosts` aliases, `link:` targets, or IPv6 literals
   named in a test that do not yet have an enrolled device.
+
+  A test is a question about one source: is there an edge from one of its
+  addresses to one of a target's, on this port. So each test's compile is
+  asked for the edges at its source's addresses and no other
+  (`Sixnet.Overlay.Policy.Compiler.compile/2`, `:touching`). The addresses are
+  the strings an edge is written with: both are made from the same places,
+  the devices a test synthesises among them, by the same call. A test's
+  compile is its own because its synthesised devices are its own, and what it
+  costs grows with the devices there are, not with the pairs of them.
   """
 
   alias Sixnet.Overlay.Network
@@ -47,7 +56,9 @@ defmodule Sixnet.Overlay.Policy.Tester do
     {aug_opts, src_cidrs, target_map} =
       augment_for_test(src_sel, accepts ++ denies, policy, network, opts)
 
-    edges = Compiler.compile(policy, aug_opts)
+    # `allowed?/5` reads the edges whose source is one of `src_cidrs`, by the
+    # same string, and no other edge: those are the ones built.
+    edges = Compiler.compile(policy, Map.put(aug_opts, :touching, MapSet.new(src_cidrs)))
 
     accept_failures =
       Enum.flat_map(accepts, fn %{"raw" => raw, "target" => target, "port" => port} ->

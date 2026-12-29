@@ -38,8 +38,10 @@ var ErrBusy = errors.New("the state directory is in use by another 6net program:
 // every two seconds to find the same file system.
 var ErrNoLocks = errors.New("the state directory is on a file system that does not take locks (flock), so nothing can tell whether another program is running this device. Keep the state directory on a local file system")
 
-// lock takes the exclusive lock on an open state directory without waiting.
-// A directory that is held is ErrBusy, with the exit code Temporary. Anything
+// lock takes one lock (flock) without waiting, on the open state directory d
+// or on its lock file, opened under the directory's name: take is what takes
+// a state directory's lock, and it takes both through here.
+// One that is held is ErrBusy, with the exit code Temporary. Anything
 // else the system answers is not busy and is not read as busy: a file system
 // with no locks is ErrNoLocks, with the exit code Usage, and the rest is the
 // system's own error, with none.
@@ -248,9 +250,10 @@ func SameDir(d *os.File, dir string) bool {
 // path would still be of the one it gave. They stay the same directory for
 // as long as nobody renames it away, which the store can be asked (Held).
 //
-// Ownership covers staging, the whole of a session and leaving. The lock is on
-// the directory itself, so unlinking a file in it never lets a second writer
-// slip in. The directory must be this account's and writable by nobody else,
+// Ownership covers staging, the whole of a session and leaving. The lock is
+// the directory's lock file and the directory itself (take). Nothing unlinks
+// the lock file, so unlinking a file in the directory never lets a second
+// writer slip in. The directory must be this account's and writable by nobody else,
 // which is also what makes a file found in it this account's word. What it
 // refuses a directory for, OpenFit refuses it for.
 func Exclusive(dir string, fn func(*Store) error) error {
@@ -267,10 +270,14 @@ func Exclusive(dir string, fn func(*Store) error) error {
 		return err
 	}
 	defer d.Close()
-	if err := lock(d, unix.LOCK_EX); err != nil {
+	taken, err := take(d, unix.LOCK_EX)
+	if err != nil {
 		return err
 	}
-	return fn(&Store{Dir: dir, held: d})
+	defer taken.release()
+	// The store is told what it holds, so that a lock asked of it (Lock)
+	// is the one it has and not a second try for the same file.
+	return fn(&Store{Dir: dir, held: d, taken: taken})
 }
 
 // ErrReplaced is a state directory whose path has come to name another
@@ -335,7 +342,8 @@ func Occupy(dir string) (release func(), err error) {
 		return nil, err
 	}
 	which := occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
-	if err := lock(d, unix.LOCK_EX); err != nil {
+	taken, err := take(d, unix.LOCK_EX)
+	if err != nil {
 		d.Close()
 		occupied.Lock()
 		ours := occupied.dirs[which]
@@ -357,15 +365,18 @@ func Occupy(dir string) (release func(), err error) {
 			occupied.Lock()
 			delete(occupied.dirs, which)
 			occupied.Unlock()
+			taken.release()
 			d.Close()
 		})
 	}, nil
 }
 
 // Unoccupied reports whether nothing holds the lock on a state directory, and
-// takes nothing: the lock is tried, shared, and let go at once. Like Occupy
-// it applies none of Exclusive's rules about the directory, follows links,
-// and makes nothing: a directory that is not there is held by nobody.
+// keeps nothing: the lock is tried, shared, and let go at once, as every
+// program takes it (take), so a directory with no lock file yet is left with
+// one. Like Occupy it applies none of Exclusive's rules about the directory
+// and follows links. It makes no directory: one that is not there is held by
+// nobody.
 //
 // It is for a caller that is about to stop a service and write beside the
 // directory before it takes the lock (an install that stages an enrollment),
@@ -385,8 +396,9 @@ func Unoccupied(dir string) (bool, error) {
 		return false, err
 	}
 	defer d.Close()
-	switch err := lock(d, unix.LOCK_SH); {
+	switch taken, err := take(d, unix.LOCK_SH); {
 	case err == nil:
+		taken.release()
 		return true, nil
 	case errors.Is(err, ErrBusy):
 		return false, nil
