@@ -72,12 +72,21 @@ func invalidCheckTime(observed, now time.Time) bool {
 
 func renderNetCheck(out io.Writer, check networkCheck) {
 	fmt.Fprintf(out, "Daemon observations written: %s\n", checkTime(check.WrittenAt, check.ReadAt))
-	if staleCheck(check.WrittenAt, check.ReadAt) {
+	switch {
+	case check.Stopped:
+		// The daemon's own word, and no guess from an age: nothing here is
+		// being refreshed, and a daemon that wrote no probe or no paths
+		// before it stopped is not one to update.
+		fmt.Fprintln(out, "The Connector daemon is not running: it said it stopped. What follows is the last it observed, and not a current check. `6net status` says when it stopped and how.")
+	case check.Stale || staleCheck(check.WrittenAt, check.ReadAt):
 		fmt.Fprintln(out, "Daemon observations are stale or have an invalid timestamp. Check that the Connector daemon is running and the machine's clock is correct.")
 	}
-	if check.Probe == nil {
+	switch {
+	case check.Probe == nil && check.Stopped:
+		fmt.Fprintln(out, "UDP probe unavailable: the daemon had made none when it stopped.")
+	case check.Probe == nil:
 		fmt.Fprintln(out, "UDP probe unavailable. Update the Connector daemon, or wait for its first probe.")
-	} else {
+	default:
 		p := check.Probe
 		fmt.Fprintf(out, "Daemon UDP probe: %s\n", checkTime(p.ObservedAt, check.ReadAt))
 		if invalidCheckTime(p.ObservedAt, check.ReadAt) {
@@ -99,6 +108,8 @@ func renderNetCheck(out io.Writer, check networkCheck) {
 	}
 	if check.Endpoints == nil {
 		switch {
+		case check.PeerPaths == nil && check.Stopped:
+			fmt.Fprintln(out, "Peer paths unavailable: the daemon had observed none when it stopped.")
 		case check.PeerPaths == nil:
 			fmt.Fprintln(out, "Peer paths unavailable. Update the Connector daemon.")
 		case len(check.PeerPaths) == 0:

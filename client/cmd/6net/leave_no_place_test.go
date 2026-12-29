@@ -64,77 +64,92 @@ func TestLeaveStillAsksAboutASharedDeviceThatIsOutOfItsOrganizations(t *testing.
 			waits: true,
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			revoked := make(chan struct{}, 1)
-			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/overlay/self/revoke" {
-					revoked <- struct{}{}
-				}
-				_, _ = io.WriteString(w, `{"status":"revoked"}`)
-			}))
-			defer origin.Close()
+		// And with the daemon stopped, by its own account, after any of
+		// that: its last word is added to the status and takes nothing from
+		// it, so the count is the same.
+		for stop, word := range map[string]*state.Stopped{
+			"":                                  nil,
+			", and the daemon was told to stop": {At: now.Add(time.Minute), Reason: state.StoppedAsked},
+			", and the daemon ended with 75":    {At: now.Add(time.Minute), Reason: state.StoppedFailed, ExitCode: 75},
+		} {
+			t.Run(name+stop, func(t *testing.T) {
+				revoked := make(chan struct{}, 1)
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/overlay/self/revoke" {
+						revoked <- struct{}{}
+					}
+					_, _ = io.WriteString(w, `{"status":"revoked"}`)
+				}))
+				defer origin.Close()
 
-			dir := t.TempDir()
-			store := &state.Store{Dir: dir}
-			mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
-			mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-1"}))
-			mustDo(t, store.SaveStatus(c.status))
-			if c.waits {
-				// What the daemon writes when it starts and is given no
-				// address, and again every thirty seconds.
-				mustDo(t, store.MarkNoPlace(now, version.Connector))
-				mustDo(t, store.MarkNoPlace(now.Add(30*time.Second), version.Connector))
-				if last, err := store.LoadStatus(); err != nil || last.State != state.StateNoPlace || len(last.Organizations) != 0 {
-					t.Fatalf("the mark = %+v, %v", last, err)
+				dir := t.TempDir()
+				store := &state.Store{Dir: dir}
+				mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+				mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-1"}))
+				mustDo(t, store.SaveStatus(c.status))
+				if c.waits {
+					// What the daemon writes when it starts and is given no
+					// address, and again every thirty seconds.
+					mustDo(t, store.MarkNoPlace(now, version.Connector))
+					mustDo(t, store.MarkNoPlace(now.Add(30*time.Second), version.Connector))
+					if last, err := store.LoadStatus(); err != nil || last.State != state.StateNoPlace || len(last.Organizations) != 0 {
+						t.Fatalf("the mark = %+v, %v", last, err)
+					}
 				}
-			}
-
-			uninstalled := false
-			deps := accountDeps{
-				IsTerminal:        func(io.Reader) bool { return false },
-				ServiceInstalled:  func(sixnet.Service) bool { return true },
-				ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
-				Euid:              func() int { return 0 },
-				UninstallService:  func(context.Context, sixnet.Service) error { uninstalled = true; return nil },
-			}
-			leave := func(args ...string) (int, string) {
-				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-				defer cancel()
-				var out, stderr bytes.Buffer
-				code := runWithDeps(ctx, append(args, "--state-dir", dir), nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
-				return code, stderr.String()
-			}
-			gone := func() bool {
-				select {
-				case <-revoked:
-					return true
-				default:
-					return false
+				if word != nil {
+					mustDo(t, store.MarkStopped(version.Connector, *word))
+					if last, err := store.LoadStatus(); err != nil || last.Stopped == nil || *last.Stopped != *word {
+						t.Fatalf("the last word = %+v, %v", last, err)
+					}
 				}
-			}
 
-			code, said := leave("leave")
-			if !c.shared {
-				// One organization and one claim: a device that joined once.
-				if code != 0 || !gone() || !uninstalled || store.HoldsMachine() {
-					t.Fatalf("leave = %d (revoked, uninstalled %t, holds %t): %s", code, uninstalled, store.HoldsMachine(), said)
+				uninstalled := false
+				deps := accountDeps{
+					IsTerminal:        func(io.Reader) bool { return false },
+					ServiceInstalled:  func(sixnet.Service) bool { return true },
+					ServiceSupervises: func(sixnet.Service) (bool, error) { return true, nil },
+					Euid:              func() int { return 0 },
+					UninstallService:  func(context.Context, sixnet.Service) error { uninstalled = true; return nil },
 				}
-				return
-			}
-			if code != exitcodes.Usage || !strings.Contains(said, "--yes") || !strings.Contains(said, "Nothing was removed") {
-				t.Fatalf("leave from a script = %d: %s\nwant it refused until it is given --yes", code, said)
-			}
-			if !strings.Contains(said, c.says) {
-				t.Fatalf("leave said %q, want it to say %q", said, c.says)
-			}
-			if gone() || uninstalled || !store.HoldsMachine() {
-				t.Fatalf("something was removed: uninstalled %t, holds %t", uninstalled, store.HoldsMachine())
-			}
+				leave := func(args ...string) (int, string) {
+					ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+					defer cancel()
+					var out, stderr bytes.Buffer
+					code := runWithDeps(ctx, append(args, "--state-dir", dir), nil, &out, &stderr, sixnet.Service.CheckOwner, deps)
+					return code, stderr.String()
+				}
+				gone := func() bool {
+					select {
+					case <-revoked:
+						return true
+					default:
+						return false
+					}
+				}
 
-			// Told to, it leaves.
-			if code, said := leave("leave", "--yes"); code != 0 || !gone() || store.HoldsMachine() {
-				t.Fatalf("leave --yes = %d, holds %t: %s", code, store.HoldsMachine(), said)
-			}
-		})
+				code, said := leave("leave")
+				if !c.shared {
+					// One organization and one claim: a device that joined once.
+					if code != 0 || !gone() || !uninstalled || store.HoldsMachine() {
+						t.Fatalf("leave = %d (revoked, uninstalled %t, holds %t): %s", code, uninstalled, store.HoldsMachine(), said)
+					}
+					return
+				}
+				if code != exitcodes.Usage || !strings.Contains(said, "--yes") || !strings.Contains(said, "Nothing was removed") {
+					t.Fatalf("leave from a script = %d: %s\nwant it refused until it is given --yes", code, said)
+				}
+				if !strings.Contains(said, c.says) {
+					t.Fatalf("leave said %q, want it to say %q", said, c.says)
+				}
+				if gone() || uninstalled || !store.HoldsMachine() {
+					t.Fatalf("something was removed: uninstalled %t, holds %t", uninstalled, store.HoldsMachine())
+				}
+
+				// Told to, it leaves.
+				if code, said := leave("leave", "--yes"); code != 0 || !gone() || store.HoldsMachine() {
+					t.Fatalf("leave --yes = %d, holds %t: %s", code, store.HoldsMachine(), said)
+				}
+			})
+		}
 	}
 }

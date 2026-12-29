@@ -234,6 +234,11 @@ func Run(ctx context.Context, opts Options) error {
 		if err := store.ClearRevoked(); err != nil {
 			say("%v", err)
 		}
+		// Nor is it one whose daemon stopped: a `6net serve` that once ran
+		// this device may have left its last word (state.Stopped).
+		if err := store.ClearStopped(); err != nil {
+			say("%v", err)
+		}
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
