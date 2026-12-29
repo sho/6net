@@ -72,6 +72,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.ClaimExpiry
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -188,7 +189,9 @@ defmodule Sixnet.Overlay.Grants do
   deactivated while the node stayed active is **reactivated**: the same row,
   the same slot, the same label, with a `reactivated` event and its platform
   edges derived afresh (the amendment's 'Several organisations': a membership
-  that ends and returns is the same name at the same address).
+  that ends and returns is the same name at the same address). Its tags are
+  the claim's they were set under: they return with it under that claim, and
+  tags set before the tenant's present claim are cleared as it returns.
 
   ## The locks, and why all four before any decision
 
@@ -393,15 +396,67 @@ defmodule Sixnet.Overlay.Grants do
   # the label was never freed, so the node returns at the address and under
   # the name it had. The paths `deactivate/3` withdrew are derived afresh,
   # caused by the `reactivated` itself; a reopened path keeps its own stream.
-  defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id}, opts) do
+  #
+  # Its tags come back with it only under the claim they were set under: a tag
+  # is the claim's, and one set before the present claim is cleared, whenever
+  # the place ended. That is in the same append, so no reader sees the place
+  # active with it.
+  defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id} = ended, opts) do
+    events = clear_tags(ended) ++ [%{kind: "reactivated", payload: %{}}]
+
     # This grant's subject lock is taken here, after `node_events`. Safe: we
     # already hold its org lock, and every holder of that subject lock takes
     # the org lock first, so no one can hold it while waiting on us.
-    with {:ok, appended, grant} <-
-           append_projected(actor, grant_id, org_id, [%{kind: "reactivated", payload: %{}}], opts),
+    with {:ok, appended, grant} <- append_projected(actor, grant_id, org_id, events, opts),
          {:ok, _derived} <- derive_for_grant(actor, grant, List.last(appended).id) do
       {:ok, grant}
     end
+  end
+
+  # `set_before_the_claim/0` is the question, and the report asks it too
+  # (`tagged_under_an_earlier_claim/0`): what one clears the other would list.
+  defp clear_tags(%NodeGrant{id: grant_id, tags: tags}) when tags not in [nil, []] do
+    earlier? =
+      set_before_the_claim()
+      |> where([place: place], place.id == ^grant_id)
+      |> Repo.exists?()
+
+    if earlier?, do: [%{kind: "tags_set", payload: %{"tags" => []}}], else: []
+  end
+
+  defp clear_tags(%NodeGrant{}), do: []
+
+  # The places that carry tags, the last of which were set before the network's
+  # tenant made the claim it has on the device now. A place that is a link's
+  # has none of its own.
+  #
+  # The two times compared are the `occurred_at` of the place's last `tags_set`
+  # and the claim's `claimed_at`, which is the `occurred_at` of its `claimed`:
+  # each is the clock of the host of this service that wrote the event, so
+  # between two hosts the answer is as good as their clocks agree.
+  defp set_before_the_claim do
+    last_set =
+      from(event in NodeGrantEvent,
+        where: event.node_grant_id == parent_as(:place).id and event.kind == "tags_set",
+        order_by: [desc: event.seq],
+        limit: 1,
+        select: %{occurred_at: event.occurred_at}
+      )
+
+    from(place in NodeGrant,
+      as: :place,
+      join: network in assoc(place, :organization),
+      as: :network,
+      join: claim in NodeClaim,
+      as: :claim,
+      on:
+        claim.node_id == place.node_id and is_nil(claim.ended_at) and
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
+      inner_lateral_join: set in subquery(last_set),
+      on: true,
+      where: is_nil(place.link_id) and place.tags != ^[],
+      where: set.occurred_at < claim.claimed_at
+    )
   end
 
   # Every path a grant's arrival makes derivable, caused by the `granted` or
@@ -1008,6 +1063,10 @@ defmodule Sixnet.Overlay.Grants do
 
   Tags are orthogonal to node ownership (`NodeClaim` / `user_id`): tagging a
   person's device never strips their ownership or breaks `autogroup:self`.
+
+  They last as long as the claim they were set under. A place that ends and
+  comes back under one claim keeps them; one that comes back under a later
+  claim has none (`ensure/4`).
   """
   @spec set_tags(term(), Ecto.UUID.t(), Ecto.UUID.t(), [String.t()]) ::
           {:ok, NodeGrant.t()} | {:error, :not_found | :invalid_tag | term()}
@@ -1034,6 +1093,42 @@ defmodule Sixnet.Overlay.Grants do
           other
       end
     end
+  end
+
+  @typedoc "A device's place in a network, with tags set before the present claim."
+  @type tagged_earlier :: %{
+          network: Network.t(),
+          node_id: Ecto.UUID.t(),
+          label: String.t(),
+          tags: [String.t()],
+          claimed_at: DateTime.t()
+        }
+
+  @doc """
+  The active places whose tags were set before the claim their network's tenant
+  has on the device now: `claimed_at` is that claim's. For
+  `Sixnet.Release.earlier_claim_tags_report/0`. Reads only.
+
+  A tag goes with the claim it was set under. `ensure/4` clears such tags when
+  it brings a place back, by this same comparison, so a place that has ended is
+  not listed: it has none when it returns, and until then nobody can set any.
+  In the order of the network's slug, then the device's label there.
+  """
+  @spec tagged_under_an_earlier_claim() :: [tagged_earlier()]
+  def tagged_under_an_earlier_claim do
+    from([place: place, network: network, claim: claim] in set_before_the_claim(),
+      where: place.status == :active,
+      select: %{
+        network: network,
+        node_id: place.node_id,
+        label: place.dns_label,
+        tags: place.tags,
+        claimed_at: claim.claimed_at
+      }
+    )
+    |> Repo.all()
+    # Sorted here and not by the database, whose collation is not this order.
+    |> Enum.sort_by(&{&1.network.slug, &1.label, &1.node_id})
   end
 
   defp normalize_tags(tags) do

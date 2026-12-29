@@ -18,9 +18,13 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
   other end. Expressing it here rather than trusting the writer is what makes
   it a property of the aggregate.
 
-  Three kinds: `granted`, `deactivated` and `reactivated`. A `reactivated`
-  brings the grant back as itself — a membership that ended and returned — on
-  the host index and under the label it already had, so it carries nothing.
+  Four kinds: `granted`, `deactivated`, `reactivated` and `tags_set`. A
+  `reactivated` brings the grant back as itself — a membership that ended and
+  returned — on the host index and under the label it already had, so it
+  carries nothing but, for a place that is a link's, the link. The tags are
+  what the last `tags_set` says, whatever else has happened: a place brought
+  back under a later claim than its tags were set under has an empty one
+  written with its `reactivated` (`Sixnet.Overlay.Grants.ensure/4`).
 
   The `dns_label` is the one field a later `granted` would change, though no
   writer appends one. **A rename does not relabel**: the label is minted once,
