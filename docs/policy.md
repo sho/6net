@@ -238,6 +238,12 @@ belonged to: it is still matched by their handle, by their groups, by
 `autogroup:member` and by `autogroup:self`, and it still leaves the
 organisation when they do.
 
+**A tag goes when the device is let go.** A device that is let go and joins
+again, for the same person or for another, starts with no tags. One whose
+owner leaves an organisation and comes back has the tags it had there, unless
+it was let go in between, as it is when its owner leaves the last of their
+organisations.
+
 Tags are set through the control API, the sign-in service or the command
 line:
 

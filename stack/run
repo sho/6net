@@ -4,9 +4,11 @@
 #
 #   stack/run [--client-ref REF] [--head-ref REF] [--head-repo URL|DIR]
 #             [--only a,c | --accounts | --no-accounts] [--keep]
+#   stack/run --stop DIR
 #
 # --accounts runs the scenarios that sign a person in, and --no-accounts the
-# others. Between them they run every scenario.
+# others. Between them they run every scenario. --stop stops a stack that was
+# kept, and removes its directory.
 #
 # Everything is a plain process: PostgreSQL, the control plane as a production
 # release, the head and the relay built from stack.lock, the gateway, the
@@ -23,9 +25,11 @@ TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
 
 # shellcheck source=stack.lock
 . "$HERE/stack.lock"
+# shellcheck source=processes.sh
+. "$HERE/processes.sh"
 
-CLIENT_REF= HEAD_REF= ONLY= HALF= KEEP=${STACK_KEEP:-}
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+CLIENT_REF= HEAD_REF= ONLY= HALF= KEEP=${STACK_KEEP:-} STOP=
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case $1 in
     --client-ref) CLIENT_REF=$2; shift 2 ;;
@@ -34,6 +38,7 @@ while [ $# -gt 0 ]; do
     --only) ONLY=$2; shift 2 ;;
     --accounts | --no-accounts) HALF=${1#--}; shift ;;
     --keep) KEEP=1; shift ;;
+    --stop) STOP=$2; shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -41,6 +46,15 @@ done
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'stack: %s\n' "$*" >&2; exit 1; }
+
+if [ -n "$STOP" ]; then
+  RUN=$(cd "$STOP" 2> /dev/null && pwd -P) || die "there is no directory $STOP"
+  case ${RUN##*/} in 6net-stack.*) ;; *) RUN= ;; esac
+  [ -n "$RUN" ] && [ -f "$RUN/started" ] || die "$STOP is not a run's directory"
+  stop_started || die "$RUN is left as it is"
+  rm -rf "$RUN"
+  exit
+fi
 
 for tool in git go mix curl jq openssl; do
   command -v "$tool" >/dev/null || die "$tool is needed and is not on PATH"
@@ -54,7 +68,7 @@ done
 RUN=$(cd "$(mktemp -d /tmp/6net-stack.XXXXXX)" && pwd -P)
 mkdir -p "$RUN"/{bin,log,pids,secrets,dev,net,web} "$CACHE"
 CACHE=$(cd "$CACHE" && pwd -P)
-PG_STARTED=
+: > "$RUN/started"
 
 # A secret this run made, as it would appear in a log.
 redact() {
@@ -68,9 +82,12 @@ redact() {
 }
 
 teardown() {
-  local code=$? pid f waited
+  local code=$? pid f
   trap - EXIT INT TERM
   set +e
+  # What this shell started and is not recorded: a command that was running
+  # when the run was told to stop.
+  for pid in $(under $$); do record "$pid"; done
   if [ "$code" -ne 0 ] && [ -d "$RUN/log" ]; then
     say
     say "The last lines of each log:"
@@ -83,52 +100,12 @@ teardown() {
   if [ -n "$KEEP" ]; then
     say
     say "Kept, as asked: $RUN"
-    # By their pids as well as by the directory's name: the control plane and
-    # the relay are started with nothing on their command lines that names it.
     say "Its processes are still running. Stop them and remove it with:"
-    say "  kill \$(cat '${RUN}'/pids/*); pkill -f '${RUN}'; rm -rf '${RUN}'"
+    say "  $HERE/run --stop '$RUN'"
     exit "$code"
   fi
 
-  # Devices, gateway, head and relay first: the control plane stops sooner
-  # once nothing holds a long poll open on it.
-  for f in "$RUN"/pids/*; do
-    [ -e "$f" ] || continue
-    case ${f##*/} in control) ;; *) kill -TERM "$(cat "$f")" 2>/dev/null ;; esac
-  done
-  sleep 1
-  [ -e "$RUN/pids/control" ] && kill -TERM "$(cat "$RUN/pids/control")" 2>/dev/null
-  waited=0
-  while [ "$waited" -lt 20 ]; do
-    pid=
-    for f in "$RUN"/pids/*; do
-      [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && pid=1
-    done
-    [ -z "$pid" ] && break
-    sleep 0.25
-    waited=$((waited + 1))
-  done
-  for f in "$RUN"/pids/*; do
-    [ -e "$f" ] && kill -KILL "$(cat "$f")" 2>/dev/null
-  done
-  sleep 0.2
-  for f in "$RUN"/pids/*; do
-    if [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; then
-      say "stack: ${f##*/} (process $(cat "$f")) would not stop"
-      [ "$code" -eq 0 ] && code=1
-    fi
-  done
-  if [ -n "$PG_STARTED" ]; then
-    "$PG_BIN/pg_ctl" -D "$RUN/pg" -m immediate -w stop >/dev/null 2>&1
-  fi
-  # Anything a process of this run left behind names the run directory.
-  pkill -KILL -f "$RUN/" 2>/dev/null
-  sleep 0.2
-  if pgrep -f "$RUN/" >/dev/null 2>&1; then
-    say "stack: processes of this run are still alive:"
-    pgrep -fl "$RUN/" | cut -c1-200
-    [ "$code" -eq 0 ] && code=1
-  fi
+  stop_started || [ "$code" -ne 0 ] || code=1
   rm -rf "$RUN"
   exit "$code"
 }
@@ -290,9 +267,10 @@ start_postgres() {
   openssl rand -hex 24 > "$RUN/secrets/postgres"
   quietly initdb.log "$PG_BIN/initdb" -D "$RUN/pg" -U sixnet --pwfile="$RUN/secrets/postgres" \
     --auth=scram-sha-256 --locale=C -E UTF8
-  PG_STARTED=1
+  echo "$PG_BIN" > "$RUN/pg-bin"
   quietly pg_ctl.log "$PG_BIN/pg_ctl" -D "$RUN/pg" -l "$RUN/log/postgres.log" -w start \
     -o "-p $PG_PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
+  started postgres "$(head -n 1 "$RUN/pg/postmaster.pid")"
   printf 'ecto://sixnet:%s@127.0.0.1:%s/postgres' "$(cat "$RUN/secrets/postgres")" "$PG_PORT" \
     > "$RUN/secrets/database-url"
 }
@@ -369,7 +347,7 @@ EOF
     export REGISTRY_BEARER
     exec "$HEAD_BIN" serve -c "$RUN/head/config.yaml"
   ) > "$RUN/log/head.log" 2>&1 &
-  echo $! > "$RUN/pids/head"
+  started head $!
   disown
   wait_until 30 "the head" http_ok "$HEAD/health"
 
@@ -428,7 +406,7 @@ launch_control() {
     . "$RUN/secrets/control.env"
     exec "$CONTROL_REL/bin/server"
   ) >> "$RUN/log/control.log" 2>&1 &
-  echo $! > "$RUN/pids/control"
+  started control $!
   disown
 }
 
@@ -456,7 +434,7 @@ start_relay() {
       RELEASE_DISTRIBUTION=none RELEASE_TMP=$RUN/relay/tmp
     exec "$RELAY_REL/bin/derpex" start
   ) > "$RUN/log/relay.log" 2>&1 &
-  echo $! > "$RUN/pids/relay"
+  started relay $!
   disown
   wait_until 30 "the relay" http_ok "http://127.0.0.1:$RELAY_PORT/derp/probe"
 }
@@ -481,7 +459,7 @@ launch_gateway() {
     TS_DEBUG_USE_DERP_HTTP=1
     exec "$RUN/bin/6net-gateway"
   ) >> "$RUN/log/$name.log" 2>&1 &
-  echo $! > "$RUN/pids/$name"
+  started "$name" $!
   disown
 }
 
@@ -522,7 +500,7 @@ start_mail() {
   mkdir -p "$RUN/mail/in"
   "$RUN/bin/mailsink" --listen "127.0.0.1:$MAIL_PORT" --authority "$RUN/mail/authority.pem" \
     --dir "$RUN/mail/in" > "$RUN/log/mail.log" 2>&1 &
-  echo $! > "$RUN/pids/mail"
+  started mail $!
   disown
   wait_until 15 "the mail server" grep -q 'taking mail' "$RUN/log/mail.log"
 }
@@ -569,7 +547,7 @@ EOF
     . "$RUN/secrets/accounts.env"
     exec "$ACCOUNTS_REL/bin/server"
   ) > "$RUN/log/accounts.log" 2>&1 &
-  echo $! > "$RUN/pids/accounts"
+  started accounts $!
   disown
   wait_until 60 "the accounts service" http_ok "$ACCOUNTS/readyz"
 }
