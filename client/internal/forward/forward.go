@@ -194,6 +194,25 @@ func orgWord(word string) bool {
 	return true
 }
 
+// OrgID is the id of the organization this forward's door is for, as the
+// node's place there carries it in the document: the organization named, or
+// the home for a forward that names none. It is "" where the node has no such
+// place, where the place carries no id (a control service from before a place
+// did), and where what it carries has not the form of one.
+//
+// It is what the node's heartbeat says of the door it advertises, so that the
+// door is declared where the forward is and nowhere else.
+func (f *Forwarder) OrgID(document *config.Document) string {
+	if document == nil {
+		return ""
+	}
+	grant, _, why := f.place(document)
+	if why != "" || !idWord(grant.OrgID) {
+		return ""
+	}
+	return grant.OrgID
+}
+
 // idWord is whether a name has the form of an organization's id: thirty-two
 // lower-case hexadecimal digits in groups of eight, four, four, four and
 // twelve, with a hyphen between.

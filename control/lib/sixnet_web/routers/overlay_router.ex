@@ -559,11 +559,22 @@ defmodule SixnetWeb.OverlayRouter do
   # `{kind, port}` objects is a relay bug the relay must fix, so it is `:error`
   # → 422, not a 500. Absent altogether is a node reporting no listeners, which
   # is the common beat and an empty list.
+  #
+  # An entry may say which one organization it is for, as `org_id`
+  # (`Sixnet.Overlay.Services.declare_advertised/2`). That is an id or it is
+  # the same bug: text of any other form, or what is no text, is `:error` too.
+  # Absent or null it is not said, and the entry is as it always was.
   defp advertised_services(%{"services" => services}) when is_list(services) do
     Enum.reduce_while(services, {:ok, []}, fn
       %{"kind" => kind, "port" => port} = service, {:ok, acc}
       when is_binary(kind) and is_integer(port) ->
-        {:cont, {:ok, acc ++ [advertised_service(kind, port, service)]}}
+        case advertised_in(service) do
+          {:ok, where} ->
+            {:cont, {:ok, acc ++ [Map.merge(advertised_service(kind, port, service), where)]}}
+
+          :error ->
+            {:halt, :error}
+        end
 
       _malformed, _acc ->
         {:halt, :error}
@@ -785,6 +796,21 @@ defmodule SixnetWeb.OverlayRouter do
         %{kind: kind, port: port}
     end
   end
+
+  # The organization an entry says it is for, as the member to add to it. An
+  # id as it is written, 36 characters, in either case; the 16 bytes
+  # `Ecto.UUID.cast/1` would also take are not text a heartbeat carries.
+  defp advertised_in(%{"org_id" => nil}), do: {:ok, %{}}
+
+  defp advertised_in(%{"org_id" => id}) when is_binary(id) and byte_size(id) == 36 do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> {:ok, %{org_id: id}}
+      :error -> :error
+    end
+  end
+
+  defp advertised_in(%{"org_id" => _not_an_id}), do: :error
+  defp advertised_in(_entry), do: {:ok, %{}}
 
   # `since` is a cursor for deciding, never for diffing (master §2.2), so
   # anything unreadable is simply no cursor — and no cursor gets the whole
