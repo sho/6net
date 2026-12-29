@@ -2196,9 +2196,19 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// An identity in node.json means the exchange already happened and the
 	// enrollment it was bought with was consumed and purged. The only question
 	// left is whether anybody is offering this machine a new one.
-	if node, err := daemon.LoadNode(); err == nil {
+	//
+	// It is read as a file in that directory and nowhere else, as what is
+	// staged there is below: followed, a link by its name had root read the
+	// file it led to, and the refusal to replace an identity named the node
+	// that file was for (state.Store.LoadNodeInPlace).
+	node, err := daemon.LoadNodeInPlace()
+	switch {
+	case err == nil:
 		return settleReplace(opts, node, fromEnv)
-	} else if !state.IsNotEnrolled(err) {
+	case errors.Is(err, state.ErrNodeNotAFile):
+		return nil, fmt.Errorf("supervise: %w. An install reads the daemon's identity from a file in %s itself, and follows no link there. "+
+			"Nothing was written, and nothing was stopped. Remove it, and run the install again", err, opts.StateDir)
+	case !state.IsNotEnrolled(err):
 		return nil, err
 	}
 
