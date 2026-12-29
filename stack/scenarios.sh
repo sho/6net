@@ -3165,6 +3165,44 @@ door_of() {
   door=${found%% *} state=${found#* }
 }
 
+# heard NETWORK DEVICE: when the control plane last heard the device's
+# heartbeat, as the organisation's tenant is told it.
+heard() {
+  api GET "/networks/$1/nodes" |
+    jq -r --arg n "$(node "$2")" '.nodes[] | select(.node_id == $n) | .presence.last_seen_at // ""'
+}
+
+# no_door WHAT NETWORK DEVICE: the control plane hears two more heartbeats of
+# the device, and no runner's door of the device is declared there. A
+# heartbeat is every half minute, so this is a minute at most of them, and two
+# minutes are given.
+no_door() {
+  local what=$1 last seen beats=0 deadline=$((SECONDS + 120)) found
+  last=$(heard "$2" "$3")
+  until [ "$beats" -ge 2 ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$what: the control plane heard $beats heartbeat(s) of $3 in two minutes"
+    sleep 1
+    seen=$(heard "$2" "$3")
+    [ -z "$seen" ] || [ "$seen" = "$last" ] || { beats=$((beats + 1)) last=$seen; }
+  done
+  found=$(api_ok GET "/networks/$2/services?kind=vmrunner&node_id=$(node "$3")" | jq -r '(.services // .) | length')
+  [ "$found" = 0 ] || fail "$what: $found runner's door(s) of $3 are declared there"
+  ok "$what"
+}
+
+# unbound DEVICE SPEC: waits for the machine to say that it binds nothing for
+# the forward.
+unbound() {
+  local deadline=$((SECONDS + 60))
+  until grep -qF "forward $2: nothing bound" "$RUN/log/dev-$1.log"; do
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+      fail "$1's daemon stopped: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$1 does not say that it binds nothing for $2: $(grep -F 'forward ' "$RUN/log/dev-$1.log" | tail -n 2 | cut -c1-300 | tr '\n' ';')"
+    sleep 0.3
+  done
+}
+
 # allowed NETWORK FROM TO PORT: asked, the control plane says the first device
 # may reach that port of the second.
 allowed() {
@@ -3194,7 +3232,7 @@ turned_away() {
 
 scenario_w() {
   local north south socket door state a_n a_s c q ada quin pat open
-  local door_n door_s b_n b_s mine at unnamed named
+  local door_n door_s b_n b_s mine at unnamed named first
   north=$(net w-north)
   socket=$RUN/dev/w1.door
   mkdir -p "$RUN/streams"
@@ -3263,11 +3301,10 @@ scenario_w() {
     fail "the machine bound the door more than once: $(grep -F 'forward ' "$RUN/log/dev-w1.log" | cut -c1-200 | tr '\n' ';')"
   ok "the machine bound the door once, at its address in the door's organisation"
 
-  # A second machine, which each tenant holds as a machine of its own. Its
-  # heartbeat declares a runner's door in each organisation, and each tenant
-  # approves its own. The program is started as before, with a forward that
-  # names no organisation: that is the door of the organisation the machine
-  # joined first.
+  # A second machine, which each tenant holds as a machine of its own. The
+  # program is started as before, with a forward that names no organisation:
+  # that is the door of the organisation the machine joined first, and its
+  # heartbeat says so, so the door is declared there and nowhere else.
   unnamed="vmrunner=$socket"
   runner w4 "$north" "$socket"
   b_n=$(address w4 "$north")
@@ -3286,29 +3323,52 @@ scenario_w() {
   [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-w4.log" | cut -c1-260)"
   b_s=$(TENANT=other address_when_added w4 "$south")
   holds w4 "$b_n" "$b_s"
+  told_after "$at" w4 "it has a place in the other tenant's organisation"
+  TENANT=other no_door "the other tenant holds the machine as its own too, and two heartbeats later no door is declared there: the door of a forward that names no organisation is its home organisation's alone" "$south" w4
+  door_of "$north" w4
+  [ "$door $state" = "$door_n approved" ] || fail "the first tenant's door is $door, $state, and not $door_n, approved"
+  flows "the first tenant's door stands, and its stream flows" w-north
+  kept "the machine bound one door, once, at its address in the organisation it joined first, and kept it through all of that" w4 "$unnamed" "$b_n"
+
+  # The other tenant's door comes of a forward that names its organisation,
+  # by its id: the machine is stopped and started with one, its heartbeat
+  # declares the door there, and until that tenant approves it the machine
+  # binds nothing.
+  named="vmrunner@$south=$socket"
+  stops w4
+  carries w4 "$named"
   TENANT=other door_of "$south" w4
   door_s=$door
   [ "$state" = declared ] || fail "the door the heartbeat declared in the other tenant's organisation is $state, and not declared"
-  told_after "$at" w4 "it has a place in the other tenant's organisation"
-  flows "the other tenant holds the machine as its own too, and its heartbeat declares a door there: the first tenant's stream flows" w-north
+  unbound w4 "$named"
+  ok "started with a forward that names the other tenant's organisation, the machine's heartbeat declares a door there, and until it is approved the machine binds nothing"
+
+  # Both doors stand now. The machine is started with a forward that names
+  # the first tenant's organisation: it serves that door, whatever becomes of
+  # the other.
+  first="vmrunner@$north=$socket"
+  stops w4
+  carries w4 "$first"
+  serving w4 "$first" "$b_n"
+  leased w-north-named "$north" "$door_n"
+  ok "started with a forward that names the first tenant's organisation, the machine binds that door at [$b_n]:7470, and a stream through a lease from that organisation flows"
 
   at=$(revision w4)
   TENANT=other api_ok PUT "/networks/$south/services/$door_s/approval" > /dev/null
   told_after "$at" w4 "the other tenant approved its door"
-  flows "the other tenant approves its door: the first tenant's stream flows" w-north
+  flows "the other tenant approves its door: the first tenant's stream flows" w-north-named
   leased w-north-again "$north" "$door_n"
   ok "and a new lease from the first tenant's organisation reaches the program"
   TENANT=other unreached "a lease from the other tenant's organisation, for its door, is given and reaches no program: the door the machine serves is the first tenant's" w-south-early "$south" "$door_s"
-  kept "the machine bound one door, once, at its address in the organisation it joined first, and kept it through all of that" w4 "$unnamed" "$b_n"
+  kept "the machine bound the first tenant's door once, at its address there, and kept it through all of that" w4 "$first" "$b_n"
 
-  # The program is started again, with a forward that names the other
-  # tenant's organisation, by its id. It is that organisation's door alone.
-  named="vmrunner@$south=$socket"
+  # The program is started again, with the forward that names the other
+  # tenant's organisation. It is that organisation's door alone.
   stops w4
   carries w4 "$named"
   serving w4 "$named" "$b_s"
   TENANT=other leased w-south "$south" "$door_s"
-  ok "started with a forward that names the other tenant's organisation, the machine binds that door at [$b_s]:7470, and a stream through a lease from that organisation flows"
+  ok "started again with the forward that names the other tenant's organisation, the machine binds that door at [$b_s]:7470, and a stream through a lease from that organisation flows"
 
   # The first tenant's door is approved still, and is not the one served.
   # Then the first tenant removes it.
@@ -3320,6 +3380,19 @@ scenario_w() {
   TENANT=other leased w-south-again "$south" "$door_s"
   ok "and a new lease from the other tenant's organisation reaches the program"
   kept "the machine bound the named organisation's door once, at its address there, and kept it" w4 "$named" "$b_s"
+
+  # The first machine is a person's device in the other tenant's
+  # organisation, and a person's device may declare no runner's door. Started
+  # with a forward that names that organisation, its heartbeat says the door
+  # is for it: none is declared there or anywhere, the heartbeat is taken,
+  # and the control plane's log says why.
+  stops w1
+  carries w1 "vmrunner@$south=$socket"
+  unbound w1 "vmrunner@$south=$socket"
+  TENANT=other no_door "a machine that is a person's device in the organisation its forward names declares no door there" "$south" w1
+  grep -qF "node $(node w1) advertised vmrunner for organization $south, where it may not be declared" "$RUN/log/control.log" ||
+    fail "the control plane's log does not say that w1 advertised a door where it may not be declared"
+  ok "and the control plane's log says that the door was advertised for an organisation where it may not be declared"
 }
 
 # ---------------------------------------------------------------------------
