@@ -52,8 +52,11 @@ func TestAnInstallRefusesAServiceWhoseDaemonDoesNotHoldTheDirectory(t *testing.T
 	if !errors.Is(err, ErrDaemonElsewhere) {
 		t.Fatalf("Install = %v, want ErrDaemonElsewhere", err)
 	}
-	if waited := time.Since(began); waited < opts.FreeWait {
+	switch waited := time.Since(began); {
+	case waited < opts.FreeWait:
 		t.Errorf("the daemon was given %s to take its directory, want %s", waited, opts.FreeWait)
+	case waited >= DefaultFreeWait:
+		t.Errorf("the daemon was waited for %s, as long as an install that was given no wait, and this one was given %s", waited, opts.FreeWait)
 	}
 	says(t, err, "6net-connector.service is running (process 4242)", "its unit names "+opts.StateDir,
 		"its daemon is on another, which that name led to when it started",
