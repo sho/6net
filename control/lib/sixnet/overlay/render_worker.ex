@@ -51,10 +51,13 @@ defmodule Sixnet.Overlay.RenderWorker do
   running has cancelled the jobs behind it and may not have committed yet:
   to everyone else they still read as waiting, and that render may have read
   its rows before the caller's fact committed. Such a job is locked by the
-  render that cancelled it, so the lookup takes `FOR KEY SHARE SKIP LOCKED`:
-  it passes over a job a render holds and a new one is inserted. It also
-  passes over a job a queue is fetching or the stager is moving at that
-  moment, which costs a render with nothing to write.
+  render that cancelled it, so the lookup takes `FOR UPDATE SKIP LOCKED`: it
+  passes over a job a render holds and a new one is inserted. And it writes
+  the job it joins, unchanged, for the render that has fixed its moment and not
+  yet cancelled: its cancel is refused, and it starts over at a later moment
+  ("One moment" below). The lookup also passes over a job a queue is fetching
+  or the stager is moving at that moment, which costs a render with nothing
+  to write.
 
   The sandbox hides this rule from an ordinary test. There every
   `Repo.transaction` of a test runs inside the one transaction the sandbox
@@ -559,19 +562,44 @@ defmodule Sixnet.Overlay.RenderWorker do
   #
   # Outside a transaction a job a render holds is one that render has
   # cancelled and not yet committed. It reads as waiting and will never run,
-  # so it is passed over and a job is inserted in its place. A transaction's
-  # own jobs are held by nobody: no other transaction can see them.
+  # so it is passed over and a job is inserted in its place. One that nothing
+  # holds is written, with nothing changed: a render whose moment is from
+  # before that may not cancel it, since the database refuses it a row that
+  # changed, and starts over at a moment that has the caller's facts. A
+  # transaction's own jobs are held by nobody: no other transaction can see
+  # them.
   defp joinable(repo, node_ids, queued_in) do
-    waiting = waiting() |> where([job], node_id(job) in ^node_ids) |> order_by(desc: :id)
+    waiting = where(waiting(), [job], node_id(job) in ^node_ids)
 
-    waiting =
-      if queued_in,
-        do: where(waiting, [job], fragment("?->>'queued_in'", job.meta) == ^queued_in),
-        else: lock(waiting, "FOR KEY SHARE SKIP LOCKED")
+    jobs =
+      if queued_in do
+        waiting
+        |> where([job], fragment("?->>'queued_in'", job.meta) == ^queued_in)
+        |> order_by(desc: :id)
+        |> repo.all()
+      else
+        repo |> touched(waiting) |> Enum.sort_by(& &1.id, :desc)
+      end
 
-    for job <- repo.all(waiting), into: %{} do
+    for job <- jobs, into: %{} do
       {job.args["node_id"], %{job | conflict?: true}}
     end
+  end
+
+  # These jobs, less any that is held, each written again as it is.
+  defp touched(repo, waiting) do
+    free = waiting |> select([job], %{id: job.id}) |> lock("FOR UPDATE SKIP LOCKED")
+
+    {_count, jobs} =
+      from(job in Oban.Job,
+        join: free in subquery(free),
+        on: free.id == job.id,
+        update: [set: [priority: job.priority]],
+        select: job
+      )
+      |> repo.update_all([])
+
+    jobs
   end
 
   # Postgres takes 65,535 parameters in one statement and an insert sends
@@ -611,8 +639,9 @@ defmodule Sixnet.Overlay.RenderWorker do
   # snapshot: a job seen here had committed by the moment the rows are read at,
   # so they carry its fact, and a job that commits later is not seen and keeps
   # its own render. It is the snapshot's first statement, because a job that a
-  # queue took since the moment has the render start over (`Sixnet.Snapshot`),
-  # and here that costs no load. See "What a render absorbs" in the moduledoc.
+  # queue took or a sweep joined since the moment has the render start over
+  # (`Sixnet.Snapshot`), and here that costs no load. See "What a render
+  # absorbs" in the moduledoc.
   #
   # `SKIP LOCKED`, so this waits for nobody: a job a queue is fetching, or the
   # stager is moving, is left to run. Two statements and not one `UPDATE` over

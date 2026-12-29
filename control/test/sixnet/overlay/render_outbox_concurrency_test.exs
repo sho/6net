@@ -312,6 +312,33 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
       assert again.conflict?
     end
 
+    # The render has fixed the moment it reads and has not cancelled yet, so
+    # the job it is about to cancel is one nothing holds.
+    test "a job is joined that a running render has yet to cancel, and the render has the " <>
+           "caller's fact",
+         ctx do
+      _first = service!(ctx, 20_033)
+      _second = service!(ctx, 20_034)
+      assert [_first, second] = waiting(ctx.server)
+      assert [job] = take(ctx.server, 1)
+
+      rendering =
+        paused_after("SET TRANSACTION ISOLATION LEVEL", fn -> run(job) end, fn ->
+          Repo.query!("SELECT count(*) FROM oban_jobs")
+        end)
+
+      # A fact that queues no job, and then a sweep that found it.
+      unboxed(fn ->
+        network = from(n in Network, where: n.id == ^ctx.scope.network_id)
+        {1, _} = Repo.update_all(network, set: [closed_at: DateTime.utc_now()])
+        assert {:ok, [joined]} = RenderWorker.enqueue([ctx.server.id])
+        assert joined.id == second.id
+      end)
+
+      assert renders_of(ctx.server, fn -> resume(rendering) end) == [:closed]
+      assert waiting(ctx.server) == []
+    end
+
     test "a job a queue starts between the lookup and its answer has read the caller's fact",
          ctx do
       service = service!(ctx, 20_032)
@@ -325,7 +352,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
 
       # A caller outside a transaction looks the waiting job up and stops.
       joining =
-        paused_after(~s(SELECT o0."id"), fn ->
+        paused_after(~s(UPDATE "oban_jobs"), fn ->
           unboxed(fn -> RenderWorker.enqueue([ctx.server.id]) end)
         end)
 
@@ -761,8 +788,9 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
   # ── Renders stopped part of the way through ───────────────────────────────
 
   # Runs `fun` in a process of its own and stops it when it has run the first
-  # statement that begins with `statement`, having told the test.
-  defp paused_after(statement, fun) do
+  # statement that begins with `statement`, having told the test. `first` is
+  # run there before it stops, on the connection the statement was run on.
+  defp paused_after(statement, fun, first \\ fn -> :ok end) do
     handler = {__MODULE__, make_ref()}
     test = self()
 
@@ -773,6 +801,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
         fn _event, _measurements, %{query: query}, _config ->
           if Process.get(handler) == :armed and String.starts_with?(query, statement) do
             Process.put(handler, :spent)
+            first.()
             send(test, {:paused, self()})
 
             receive do
