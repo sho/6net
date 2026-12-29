@@ -302,6 +302,58 @@ node whose World would not change gets no new revision, so it is safe to run
 again. Until a node's render is done, `GET /check` already answers by this
 release's rules, and the node's stored World is the later release's.
 
+### Letting tenants define kinds of service
+
+A tenant may define kinds of service of its own
+([a tenant's own kinds of service](#a-tenants-own-kinds-of-service)) only where
+the deployment lets it.
+
+- **What turns it on.** `SERVICE_KINDS=true` (or `1`) in the service's
+  environment. `false`, `0`, an empty value or no value is off, which is the
+  default.
+- **When it is read.** Once, when the service starts. Change it and restart.
+  Any other value stops the start: `SERVICE_KINDS must be true or false, not
+  "yes"`.
+- **Before it goes on.** The release you would roll back to must be one that
+  reads a kind it has no answers for as closed, which is the release
+  [Rolling back to this release from a later
+  one](#rolling-back-to-this-release-from-a-later-one) describes, or a later
+  one. An earlier release cannot read a service of a tenant's kind at all.
+- **While it is off.** The four calls of `/api/v1/service-kinds` answer 404 as
+  a path that does not exist does, before the credential is read. A service
+  takes one of the nine kinds the control plane defines and no other word:
+  anything else is 422 `invalid`. Every other request answers as it did before
+  there was such a setting.
+- **Turning it off again.** Nothing is deleted. The definitions stay in
+  `service_kinds` and are as they were left when it goes on again. A service of
+  a tenant's kind that exists is still listed with its word, approved, reached,
+  rendered to its node and removed. No new one can be put, and putting one that
+  stands again is 422 `invalid` too, since its word is no kind while the
+  setting is off. To take such services away, remove them through the API
+  first.
+
+Whether it is on or off, the service asks the database one thing as it starts,
+straight after it connects and before it runs a job or takes a request: whether
+any tenant's kind bears a name the control plane defines. That is one statement
+on `service_kinds`, by name. It cannot be so today, because a tenant is refused
+those names; it would be so if a later release added a name that a tenant had
+already taken, and that tenant's services would then be answered by rules it
+never chose.
+
+- No such name: it logs `no tenant's kind of service bears a name the control
+  plane defines` once and asks no more.
+- Such a name: it logs each tenant and word at `error` and the service does
+  not start. `bin/migrate` asks the same after the migrations have run and
+  fails in the same way, so a deploy stops there first.
+- The database cannot be asked: the start goes on, as it does today without a
+  database, and says so. It asks again after 2 seconds, then after twice as
+  long each time, up to once a minute, until it is answered. Then it does one
+  of the two things above, and on a clash stops the service with status 1.
+
+So no name is added to the control plane's own kinds while tenants can define
+theirs. A release that must add one first renames or removes every tenant's
+kind of that name.
+
 ## Relay regions
 
 With one relay, the six `OVERLAY_DERP_*` settings name it and nothing here
@@ -1145,7 +1197,7 @@ Who reaches what, under `/api/v1/networks/:id`:
 
 | Call | What it does |
 |---|---|
-| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first. 409 `node_not_active` for a node the tenant has let go of. Optional: `desk_machine_id`, `rekind` and `approve`, for [a Desk's door](#a-desks-door) |
+| `PUT /nodes/:node_id/services/:port` | Says what listens there: a `kind`, one of the nine the control plane defines or [one of the tenant's own](#a-tenants-own-kinds-of-service), and for a `db` or `preview` the `destination` (`host:port`) it forwards to. It carries nothing until approved. A port that holds something else is 409 `port_taken`: remove that first. 409 `node_not_active` for a node the tenant has let go of. Optional: `desk_machine_id`, `rekind` and `approve`, for [a Desk's door](#a-desks-door) |
 | `GET /services`, `GET /services/:service_id` | Reads them, removed ones included. Filters: `kind`, `state`, `node_id`, `desk_machine_id` |
 | `PUT /services/:service_id/approval` | Approves one |
 | `DELETE /services/:service_id` | Removes one, with every path to it |
@@ -1324,6 +1376,89 @@ it, on a service of kind `site_runtime`, which no other call can declare.
 
 `POST /reach` to this service is 409 `gateway_only`. Remove the old computer
 when a new one takes its place. Its lease requests are then 409 `not_leasable`.
+
+### A tenant's own kinds of service
+
+The control plane defines nine kinds: `db`, `preview`, `egress`, `api`,
+`gateway`, `ssh`, `desk`, `vmrunner` and `site_runtime`. Three of them,
+`vmrunner`, `site_runtime` and `desk`, are the first client's: they carry
+rules of that product, are open to every tenant as before, and are kept for
+compatibility. A second product defines kinds of its own, where the deployment
+[lets tenants define them](#letting-tenants-define-kinds-of-service). Where it
+does not, these four calls are 404.
+
+A definition is a name and three answers:
+
+- `reach`, who reaches an approved service of the kind. `open`, as an `api`:
+  the network's gateway, any node the tenant opens a path for, and any node a
+  policy opens the port to. `owner`, as an `ssh`: the same, but the gateway,
+  which is given no path. `gateway`, as a runner's door: the gateway alone;
+  `POST /reach` to it is 409 `gateway_only` and no policy opens its port. An
+  `open` or `owner` service on a person's device is reached by that person's
+  other devices in the network too, as an `api` or an `ssh` there is.
+- `carry`, `none` or `socket`. `socket` marks the service in its node's
+  document as one the node's client forwards to a socket on the machine. It is
+  allowed with `reach` `gateway` only. No released client forwards a tenant's
+  kind yet.
+- `port`, optional: the one port a service of the kind may be on.
+
+Under `/api/v1`, with the tenant's credential. A definition is the tenant's,
+not a network's.
+
+| Call | What it does |
+|---|---|
+| `PUT /service-kinds/:name` | Defines it: `reach`, and optionally `carry` (`none` when absent) and `port`. 200 with the definition. The same again is 200 and records nothing |
+| `GET /service-kinds` | `{"kinds": [...]}`: the tenant's own definitions, retired ones included, oldest first. The nine are not listed |
+| `GET /service-kinds/:name` | One of them, or 404 `not_found` |
+| `DELETE /service-kinds/:name` | Retires it, for good. 200 with the definition, also when it was retired already. 404 `not_found` for a name the tenant has not defined |
+
+A definition reads `name`, `reach`, `carry`, `port`, `state` (`defined` or
+`retired`), `defined_at` and `retired_at`.
+
+| Status | `error` | Why |
+|---|---|---|
+| 422 | `kind_name_invalid` | The name is not a lower-case letter followed by at most 31 lower-case letters, digits and `_` |
+| 422 | `kind_name_reserved` | The name is one of the nine |
+| 422 | `invalid` | `reach`, `carry` or `port` is missing where it is needed or is not one of its words |
+| 422 | `carry_needs_gateway` | `carry` is `socket` and `reach` is not `gateway` |
+| 409 | `kind_defined` | The name is defined with other answers. A definition never changes, since services have copied it |
+| 409 | `kind_retired` | The name is retired. It is never defined again |
+| 409 | `kind_limit` | The tenant holds 128 definitions, retired ones counted |
+
+A service of the kind is put as any other, with the name as its `kind`:
+`PUT /nodes/:node_id/services/:port`. It copies the definition's answers when
+it is declared and keeps them. Its `kind` is that word wherever a service is
+read, and no service has a field it did not have.
+
+- `approve: true` approves it in the same call, whatever its reach. A
+  `destination`, a `desk_machine_id`, `rekind: true` and `approve:
+  "desk_door"` are 422 `invalid`.
+- Where the definition has a `port`, any other port is 422 `kind_port`.
+- It goes where the kind among the nine with the same reach goes. `open`, as
+  `api`: a machine's node, a person's device, a case runtime's node. `owner`,
+  as `ssh`: a machine's node or a person's device. `gateway`: the tenant's own
+  machine, in its own network, and not one that is a computer's, which is where
+  a runner's door may be; unlike a runner's door, the tenant puts it and may
+  approve it. Anywhere else is 422 `kind_not_allowed`. The gateway's node is no
+  tenant's: 404 `not_found`.
+- A retired kind takes no new service: 409 `kind_retired`. A service of it
+  that stands is still read, approved, reached and removed, and putting it
+  again on its port answers 200 with it as it is.
+- A word that is neither one of the nine nor a kind this tenant has defined is
+  422 `invalid`, another tenant's kind included. Two tenants may each define
+  the same name with different answers, and neither reads the other's.
+- A node cannot advertise one in its heartbeat: 422 `kind_refused`.
+- A port whose service of a tenant's kind was removed is kept for that kind.
+  Put the service again to bring it back. Putting another kind there, with
+  `rekind` or without, and allowing a refusal at that port are 409
+  `port_taken` with the word as `kind` and `withdrawn: true`, and the
+  refusal's page offers no kind for it.
+
+On [a device two tenants have](#one-device-two-tenants) each may put a service
+of its own kind, of the same name and on the same port: a service is one
+node's, in one network, on one port. The device's own configuration lists both,
+since both are its services; they differ in `org`, `address` and `id`. What a
+tenant reads of the device holds its own alone.
 
 ### One device, two tenants
 
