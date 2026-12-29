@@ -48,6 +48,11 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
   @shut [[0, 7469], [7471, 65_535]]
   @open [[0, 65_535]]
 
+  # The path the reconciler's statement asked of a stored policy for each
+  # port, before it read every port a policy names at once
+  # (`Renders.named_ports/1`). Kept here so that the set is held to it.
+  @path_before "$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)"
+
   # The link's test makes its own two networks, platform and all, and the
   # compiler's needs none.
   setup ctx do
@@ -161,6 +166,16 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert declared_by_heartbeat(ctx) == :declared
       Repo.delete_all(Oban.Job)
       assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+    end
+
+    # PostgreSQL overestimates what reading a policy's ports gives by so much
+    # that it would compile the statement at every pass, which takes many
+    # times as long as running it. The setting is the transaction's, and a
+    # test is one transaction, so it is still there to be read.
+    test "the reconciler's comparison is not compiled by the database" do
+      Repo.query!("SET LOCAL jit = on")
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+      assert %Postgrex.Result{rows: [["off"]]} = Repo.query!("SHOW jit")
     end
   end
 
@@ -700,7 +715,8 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
           %Postgrex.Result{rows: rows} =
             Repo.query!(
               """
-              SELECT jsonb_path_exists(c.document, '#{Renders.port_path()}',
+              SELECT coalesce(c.port::numeric <@ #{Renders.named_ports("c.document")}, false),
+                     jsonb_path_exists(c.document, '#{@path_before}',
                                        jsonb_build_object('port', c.port))
                 FROM (SELECT d::jsonb AS document, p AS port, place
                         FROM unnest($1::text[], $2::int[]) WITH ORDINALITY AS u(d, p, place)) c
@@ -709,18 +725,27 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
               [Enum.map(documents, &Jason.encode!/1), ports]
             )
 
-          Enum.map(rows, fn [named?] -> named? end)
+          Enum.map(rows, fn [in_the_set?, by_path?] -> {in_the_set?, by_path?} end)
         end)
 
       differing =
-        for {{document, port}, by_path} <- Enum.zip(cases, answers),
-            by_path != Compiler.names_port?(document, port),
-            do: {document, port, by_path}
+        for {{document, port}, {in_the_set?, _by_path?}} <- Enum.zip(cases, answers),
+            in_the_set? != Compiler.names_port?(document, port),
+            do: {document, port, in_the_set?}
 
       assert differing == []
 
+      # And the set holds a port where the path the statement asked of each
+      # port before was true of it, and nowhere else.
+      moved =
+        for {{document, port}, {in_the_set?, by_path?}} <- Enum.zip(cases, answers),
+            in_the_set? != by_path?,
+            do: {document, port, in_the_set?}
+
+      assert moved == []
+
       # Both answers, often: 4,489 of these name their port.
-      named = Enum.count(answers, & &1)
+      named = Enum.count(answers, fn {in_the_set?, _by_path?} -> in_the_set? end)
       assert named > 3_000, "only #{named} of 20,000 documents name their port"
       assert named < 17_000, "#{named} of 20,000 documents name their port"
     end
@@ -1495,16 +1520,20 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
 
   # ── Documents ─────────────────────────────────────────────────────────────
 
-  # What the reconciler's path answers of a document, asked of the database.
+  # Whether the set of ports the reconciler's statement reads off a document
+  # holds the port, asked of the database. It is asked of the path the
+  # statement used to ask of each port as well, and the two must agree.
   defp path_names_port?(document, port) do
-    %Postgrex.Result{rows: [[named?]]} =
+    %Postgrex.Result{rows: [[in_the_set?, by_path?]]} =
       Repo.query!(
-        "SELECT jsonb_path_exists($1::text::jsonb, '#{Renders.port_path()}', " <>
-          "jsonb_build_object('port', $2::int))",
+        "SELECT coalesce($2::int::numeric <@ #{Renders.named_ports("d.document")}, false), " <>
+          "jsonb_path_exists(d.document, '#{@path_before}', jsonb_build_object('port', $2::int)) " <>
+          "FROM (SELECT $1::text::jsonb AS document) d",
         [Jason.encode!(document), port]
       )
 
-    named?
+    assert in_the_set? == by_path?, inspect(document)
+    in_the_set?
   end
 
   # A document made at random, to `depth`: most often a map, and otherwise a
