@@ -242,7 +242,7 @@ launch() { # NAME [VAR=VALUE...]: starts the device's daemon
     exec "$RUN/bin/stackprobe" --state-dir "$(given "$name")" --control "$RUN/dev/$name.sock" \
       --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name"
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-$name"
+  started "dev-$name" $!
 }
 
 resume() { # NAME: starts the daemon of a device that has joined, on the identity it kept
@@ -250,7 +250,7 @@ resume() { # NAME: starts the daemon of a device that has joined, on the identit
     export TS_DEBUG_USE_DERP_HTTP=1
     exec "$RUN/bin/stackprobe" --state-dir "$(given "$1")" --control "$RUN/dev/$1.sock"
   ) >> "$RUN/log/dev-$1.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-$1"
+  started "dev-$1" $!
 }
 
 # device NAME NETWORK PERSON [VAR=VALUE...]: enrols a device of the person's
@@ -413,7 +413,7 @@ revoked_status() {
 
 # stops DEVICE: its daemon is told to stop, and has.
 stops() {
-  kill -TERM "$(cat "$RUN/pids/dev-$1")" 2>/dev/null || true
+  signal TERM "$(cat "$RUN/pids/dev-$1")"
   ended "$1" 20
   [ "$code" != running ] || fail "$1's daemon did not stop when told to"
 }
@@ -561,7 +561,7 @@ logs_in() {
     exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name"
   ) > "$log" 2>&1 &
   pid=$!
-  echo "$pid" > "$RUN/pids/dev-$name"
+  started "dev-$name" "$pid"
   approves "$who" "$name" "$log" "$pid"
 
   # Two minutes and more: a device waits that long for the gateway's
@@ -606,6 +606,7 @@ logs_in_again() {
     exec "$RUN/bin/6net" login --accounts-origin "$ACCOUNTS" --no-browser --label "$name" "$@" < /dev/null
   ) > "$log" 2>&1 &
   pid=$!
+  record "$pid"
   approves "$who" "$name" "$log" "$pid"
   code=0
   wait "$pid" || code=$?
@@ -676,7 +677,7 @@ daemon() {
     export TS_DEBUG_USE_DERP_HTTP=1
     exec "$RUN/bin/6net" serve --userspace --state-dir "$RUN/dev/$name" "$@"
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-$name"
+  started "dev-$name" $!
 }
 
 # up NAME: waits for the daemon started last to have joined and to have
@@ -891,7 +892,7 @@ scenario_c() {
     exec "$RUN/bin/6net" join --userspace --origin "$CONTROL" --file "$enrollment"
   ) > "$RUN/log/dev-c3.log" 2>&1 &
   pid=$!
-  echo "$pid" > "$RUN/pids/dev-c3"
+  started "dev-c3" "$pid"
   wait_until 60 "6net join" node_named "$net" c3
   node_named "$net" c3 > "$RUN/dev/c3.node"
   deadline=$((SECONDS + 30))
@@ -1241,7 +1242,7 @@ scenario_l() {
 
   # A program on this machine that knows nothing of 6net.
   "$RUN/bin/stackprobe" --answer "127.0.0.1:$port" --say "l1:$port" >> "$RUN/log/dev-l1-program.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-l1-program"
+  started dev-l1-program $!
 
   # With the proxy as well, as a container that does both runs it.
   client l1 "$net" "$ada" --forward-shares --socks5 "127.0.0.1:$SOCKS_PORT"
@@ -2062,7 +2063,7 @@ restart_gateway() {
   local pid served deadline=$((SECONDS + 20))
   pid=$(cat "$RUN/pids/gateway")
   served=$(grep -c 'gateway: serving' "$RUN/log/gateway.log")
-  kill -TERM "$pid"
+  signal TERM "$pid"
   while kill -0 "$pid" 2> /dev/null; do
     [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not stop when told to"
     sleep 0.2
@@ -2083,7 +2084,7 @@ restart_gateway() {
 restart_control() {
   local pid deadline=$((SECONDS + 30))
   pid=$(cat "$RUN/pids/control")
-  kill -TERM "$pid"
+  signal TERM "$pid"
   while kill -0 "$pid" 2> /dev/null; do
     [ "$SECONDS" -lt "$deadline" ] || fail "the control plane did not stop when told to"
     sleep 0.2
@@ -2326,6 +2327,40 @@ stream() {
   done
 }
 
+# lease_program NAME NETWORK SERVICE: starts the program that asks the gateway
+# for a lease to the service and holds a stream of that name through it, unless
+# it runs already or the control plane does not say yet where to ask. Which
+# scenario asked for which lease is kept in $RUN/leases, for lease_lines.
+lease_program() {
+  local pid
+  pid=$(cat "$RUN/pids/dev-$1-program" 2> /dev/null) || pid=
+  [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null || return 0
+  api GET "/networks/$2/services/$3/lease-request" > "$RUN/streams/$1.lease"
+  [ "$(cat "$RUN/api.status")" = 200 ] || return 0
+  echo "$SCENARIO $1 $3" >> "$RUN/leases"
+  "$RUN/bin/stackprobe" --lease "$RUN/streams/$1.lease" --name "$1" --streams "$RUN/streams" \
+    >> "$RUN/log/dev-$1-program.log" 2>&1 &
+  started "dev-$1-program" $!
+}
+
+# lease_lines: every lease asked for in this run, with its scenario, its stream,
+# its node service and what its ends saw, and every line of the gateway's log
+# about leases, with whose lease it is where the line names a node service.
+lease_lines() {
+  local scenario name service line whose
+  : >> "$RUN/leases"
+  echo "       Every lease asked for in this run, as scenario, stream and node service:"
+  sort -u "$RUN/leases" | while read -r scenario name service; do
+    echo "         $scenario $name $service: $(ends "$name")"
+  done
+  echo "       What the gateway said of leases:"
+  grep -aE '(^|[^a-z])lease' "$RUN/log/gateway.log" 2> /dev/null | cut -c1-400 | redact | while IFS= read -r line; do
+    service=$(printf '%s\n' "$line" | sed -n 's/.*(node service \([^)]*\)).*/\1/p')
+    whose=$(awk -v s="$service" '$3 == s && !had[$1 $2]++ { printf "%s%s %s", sep, $1, $2; sep = ", " }' "$RUN/leases")
+    echo "         [${whose:-names no lease}] $line"
+  done
+}
+
 # leased NAME NETWORK SERVICE: a program on this machine that is no device
 # opens a stream of that name to the service through a gateway lease, as a
 # tenant's own server does: the control plane says where to ask and with what,
@@ -2333,19 +2368,11 @@ stream() {
 # connects there. Tried for a minute: the gateway learns of a new service a
 # moment after the control plane does, and refuses the lease until then.
 leased() {
-  local deadline=$((SECONDS + 60)) pid
+  local deadline=$((SECONDS + 60))
   until flowing "$1"; do
     [ "$SECONDS" -lt "$deadline" ] ||
       fail "no stream $1 through a lease: $(tail -n 1 "$RUN/log/dev-$1-program.log" 2> /dev/null | cut -c1-200) ($(ends "$1"))"
-    pid=$(cat "$RUN/pids/dev-$1-program" 2> /dev/null) || pid=
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then
-      api GET "/networks/$2/services/$3/lease-request" > "$RUN/streams/$1.lease"
-      if [ "$(cat "$RUN/api.status")" = 200 ]; then
-        "$RUN/bin/stackprobe" --lease "$RUN/streams/$1.lease" --name "$1" --streams "$RUN/streams" \
-          >> "$RUN/log/dev-$1-program.log" 2>&1 &
-        echo $! > "$RUN/pids/dev-$1-program"
-      fi
-    fi
+    lease_program "$1" "$2" "$3"
     sleep 1
   done
 }
@@ -2479,6 +2506,26 @@ told_at_the_stop() {
     fail "the listening end of the stream $1 was not told by the gateway that was stopped: its reading did not end with the end of the stream, nor before that gateway was gone, $(jq -n --argjson gone "$gone" --argjson w "${withdrawn:-0}" '$gone - $w | . * 10 | round / 10') s after the stop began: $(ends "$1")"
 }
 
+# closed_at_the_stop LINES NAME...: the gateway that was stopped closed the
+# leases of these streams, which are all the leases the scenario has open. The
+# far end of each was told by it, and it said, after the first LINES lines of
+# its log, that it closed as many or more.
+#
+# Or more, because its line has a number and names no lease, and the number is
+# of every lease it held. A lease whose device and program were both ended by
+# the harness can stay in its hands for minutes, so an earlier scenario's can be
+# among them. lease_lines says whose they may be.
+closed_at_the_stop() {
+  local lines=$1 name said
+  shift
+  for name in "$@"; do told_at_the_stop "$name"; done
+  said=$(tail -n "+$((lines + 1))" "$RUN/log/gateway.log" |
+    sed -n 's/.*gateway: \([0-9]*\) lease(s) were open when this gateway began to stop, and were closed at both ends.*/\1/p' | tail -n 1)
+  [ "${said:-0}" -ge $# ] ||
+    fail "the gateway was stopped with $# lease(s) of this scenario's open ($*), and said it closed ${said:-none}"
+  ok "stopped with $# lease(s) of this scenario's open, the gateway told the device's end as it stopped, and said it closed $said at both ends"
+}
+
 # received NAME: how many lines the listening end of the stream has had.
 received() { jq -er .rx "$RUN/streams/$1.listen.json"; }
 
@@ -2500,10 +2547,10 @@ left() {
 # the part is never left stopped.
 paused() {
   local answered=
-  kill -STOP "$(cat "$RUN/pids/$1")"
+  signal STOP "$(cat "$RUN/pids/$1")"
   sleep "$3"
   curl -s -o /dev/null --max-time 2 "$2" && answered=1
-  kill -CONT "$(cat "$RUN/pids/$1")"
+  signal CONT "$(cat "$RUN/pids/$1")"
   [ -z "$answered" ] || fail "the $1 process was stopped, and $2 still answered: nothing was learned"
 }
 
@@ -2516,13 +2563,13 @@ paused() {
 # is asked for its health, as `paused` asks.
 removed_unheard() {
   local answered= status
-  kill -STOP "$(cat "$RUN/pids/head")"
+  signal STOP "$(cat "$RUN/pids/head")"
   withdrawn=$(clock)
   api DELETE "/networks/$1/services/$2" > /dev/null
   status=$(cat "$RUN/api.status")
   sleep "$((BOUND + 1))"
   curl -s -o /dev/null --max-time 2 "$HEAD/health" && answered=1
-  kill -CONT "$(cat "$RUN/pids/head")"
+  signal CONT "$(cat "$RUN/pids/head")"
   case $status in
     2*) ;;
     *) fail "DELETE /networks/$1/services/$2 answered $status with the head stopped" ;;
@@ -2532,8 +2579,10 @@ removed_unheard() {
 
 scenario_x() {
   local north south ada bob cy a_n a_s b_n b_s c_n d_n node revoked unheld at given running service withdrawn had
-  local south_service
+  local south_service lines
   local all="one kept two lease-north lease-south left"
+  # However it fails. The scenario has a shell of its own.
+  trap '[ $? = 0 ] || lease_lines >&2' EXIT
   north=$(net x-north)
   south=$(net x-south)
   ada=$(person x-ada "$north" "$south")
@@ -2671,14 +2720,11 @@ scenario_x() {
   service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
   leased lease-stop "$north" "$service"
   flows "a lease to the service declared again is open" lease-stop
-  had=$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)
+  lines=$(wc -l < "$RUN/log/gateway.log")
   withdrawn=$(clock)
   restart_gateway
   severed "after the gateway was stopped" lease-stop
-  told_at_the_stop lease-stop
-  [ "$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)" -gt "$had" ] ||
-    fail "the gateway was stopped with one lease open, and did not say it closed it: $(grep 'began to stop' "$RUN/log/gateway.log" | tail -n 1 | cut -c1-260)"
-  ok "stopped with a lease open, the gateway told the device's end as it stopped, said it closed one lease at both ends, and is serving again"
+  closed_at_the_stop "$lines" lease-stop
 }
 
 # Scenario v: what is left between devices when a place they shared ends, by
@@ -3154,7 +3200,7 @@ scenario_v() {
 # of 6net accepts streams on that socket, as the program behind a door does.
 behind() {
   "$RUN/bin/stackprobe" --door "$1" --streams "$RUN/streams" >> "$RUN/log/door.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-door"
+  started dev-door $!
   local deadline=$((SECONDS + 15))
   until [ -S "$1" ]; do
     [ "$SECONDS" -lt "$deadline" ] || fail "the program behind the door did not start: $(tail -n 1 "$RUN/log/door.log" | cut -c1-200)"
@@ -3186,7 +3232,7 @@ runner() {
     exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$name" --control "$RUN/dev/$name.sock" \
       --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name" --forward "vmrunner=$socket"
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-$name"
+  started "dev-$name" $!
   until machine_joined "$name" "$net" > /dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
     kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || {
@@ -3204,7 +3250,7 @@ carries() {
     export TS_DEBUG_USE_DERP_HTTP=1
     exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$1" --control "$RUN/dev/$1.sock" --hostname "$1" --forward "$2"
   ) >> "$RUN/log/dev-$1.log" 2>&1 &
-  echo $! > "$RUN/pids/dev-$1"
+  started "dev-$1" $!
 }
 
 # told_after REVISION DEVICE WHAT: waits until the device's daemon has applied
@@ -3248,19 +3294,11 @@ kept() {
 # minute for the lease, as leased has, and twenty seconds for the stream to
 # end: the machine refuses the gateway at once where nothing listens.
 unreached() {
-  local what=$1 name=$2 deadline=$((SECONDS + 60)) pid
+  local what=$1 name=$2 deadline=$((SECONDS + 60))
   until [ -s "$RUN/streams/$name.dial.json" ]; do
     [ "$SECONDS" -lt "$deadline" ] ||
       fail "$what: no lease was given for the stream $name: $(tail -n 1 "$RUN/log/dev-$name-program.log" 2> /dev/null | cut -c1-200)"
-    pid=$(cat "$RUN/pids/dev-$name-program" 2> /dev/null) || pid=
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then
-      api GET "/networks/$3/services/$4/lease-request" > "$RUN/streams/$name.lease"
-      if [ "$(cat "$RUN/api.status")" = 200 ]; then
-        "$RUN/bin/stackprobe" --lease "$RUN/streams/$name.lease" --name "$name" --streams "$RUN/streams" \
-          >> "$RUN/log/dev-$name-program.log" 2>&1 &
-        echo $! > "$RUN/pids/dev-$name-program"
-      fi
-    fi
+    lease_program "$name" "$3" "$4"
     sleep 1
   done
   deadline=$((SECONDS + 20))
@@ -3538,6 +3576,7 @@ together() {
   shift 2
   for name in "$@"; do
     (API_OF=$name device "$name" "$net" "$who" > /dev/null) &
+    record $!
     pids="$pids $!"
   done
   for name in $pids; do
@@ -3550,7 +3589,7 @@ together() {
 switched_off() {
   local name
   for name in "$@"; do
-    kill -TERM "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || true
+    signal TERM "$(cat "$RUN/pids/dev-$name")"
     rm -f "$RUN/pids/dev-$name"
   done
 }
@@ -3592,6 +3631,7 @@ scenario_y() {
   # the path is revoked three seconds into their joining.
   (together "$net" "$crowd" y-l1 y-l2 y-l3) &
   i=$!
+  record "$i"
   sleep 3
   api_ok DELETE "/networks/$net/reach/$path" > /dev/null
   closes "its path was revoked while three devices joined" y1 "$a" "$b" 8080
@@ -3620,7 +3660,7 @@ stop_devices() {
   local f
   for f in "$RUN"/pids/dev-*; do
     [ -e "$f" ] || continue
-    kill -TERM "$(cat "$f")" 2>/dev/null || true
+    signal TERM "$(cat "$f")"
     rm -f "$f"
   done
 }
@@ -3738,18 +3778,10 @@ gateway_of() {
 # whether a stream opened is the answer. A stream that does not open is not a
 # failure here.
 lease_tried() {
-  local deadline=$((SECONDS + $4)) pid
+  local deadline=$((SECONDS + $4))
   until flowing "$1"; do
     [ "$SECONDS" -lt "$deadline" ] || return 1
-    pid=$(cat "$RUN/pids/dev-$1-program" 2> /dev/null) || pid=
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then
-      api GET "/networks/$2/services/$3/lease-request" > "$RUN/streams/$1.lease"
-      if [ "$(cat "$RUN/api.status")" = 200 ]; then
-        "$RUN/bin/stackprobe" --lease "$RUN/streams/$1.lease" --name "$1" --streams "$RUN/streams" \
-          >> "$RUN/log/dev-$1-program.log" 2>&1 &
-        echo $! > "$RUN/pids/dev-$1-program"
-      fi
-    fi
+    lease_program "$1" "$2" "$3"
     sleep 1
   done
 }
@@ -3827,7 +3859,7 @@ scenario_o() {
     fail "the discard of the gateway was not refused for what it is: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
   moves "the gateway is not discarded; the node that joined is" \
     "gateway_move_discard(\"$wrong\")" "revoked node $wrong"
-  kill -TERM "$(cat "$RUN/pids/gateway-wrong")" 2> /dev/null || true
+  signal TERM "$(cat "$RUN/pids/gateway-wrong")"
   moves "no move goes to it after that" 'gateway_move_begin()' 'no node has joined after it. Nothing was removed.'
 
   moves "another key is minted" "gateway_move_key(\"$file\")" "wrote $file"
@@ -3911,7 +3943,7 @@ scenario_o() {
     "0 listeners removed, 0 would be. There is no other node's listener to remove."
 
   pid=$(cat "$RUN/pids/gateway")
-  kill -TERM "$pid"
+  signal TERM "$pid"
   deadline=$((SECONDS + 20))
   while kill -0 "$pid" 2> /dev/null; do
     [ "$SECONDS" -lt "$deadline" ] || fail "the old gateway did not stop when told to"
@@ -3966,9 +3998,10 @@ run_scenarios() { # "a,c" or nothing for all
     # acted on at once and not when the scenario ends.
     (
       set -e
+      SCENARIO=$id
       "scenario_$id"
     ) &
-    echo $! > "$RUN/pids/scenario"
+    started scenario $!
     code=0
     wait $! || code=$?
     rm -f "$RUN/pids/scenario"
