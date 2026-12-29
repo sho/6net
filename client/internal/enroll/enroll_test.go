@@ -741,33 +741,36 @@ func TestExchange401AboutThePeerIsRetryable(t *testing.T) {
 	}
 }
 
-// A closed network's 401 is retryable, and the error says which it was. The
-// same exchange, made again once the network has reopened, joins.
-func TestExchange401OfAClosedNetworkIsNamedAndRetryable(t *testing.T) {
-	closed := true
-	env, store, base := setup(t, func(w http.ResponseWriter, _ *http.Request) {
-		if closed {
-			writeJSON(t, w, 401, map[string]string{"error": "organization_closed"})
-			return
+// A 401 about the network or the claim is retryable, and the error says which it
+// was. The same exchange, made again once the network has reopened or somebody
+// has signed in, joins.
+func TestExchange401ThatEndsIsNamedAndRetryable(t *testing.T) {
+	for _, reason := range []string{"organization_closed", "claim_expired"} {
+		refusing := true
+		env, store, base := setup(t, func(w http.ResponseWriter, _ *http.Request) {
+			if refusing {
+				writeJSON(t, w, 401, map[string]string{"error": reason})
+				return
+			}
+			writeJSON(t, w, 200, map[string]any{"node_id": "node-1", "node_credential": "cred-shhh"})
+		})
+
+		_, err := Exchange(context.Background(), nil, base, env, store)
+		var refused *HTTPError
+		if !errors.As(err, &refused) || refused.StatusCode != 401 || refused.Reason != reason {
+			t.Fatalf("want a 401 %s, got %v", reason, err)
 		}
-		writeJSON(t, w, 200, map[string]any{"node_id": "node-1", "node_credential": "cred-shhh"})
-	})
+		if !strings.Contains(err.Error(), reason) {
+			t.Fatalf("%s: the refusal does not name what the mothership said: %v", reason, err)
+		}
+		if code, fatal := exitcodes.Of(err); fatal {
+			t.Fatalf("%s: the 401 must be retryable, not exit %d: %v", reason, code, err)
+		}
 
-	_, err := Exchange(context.Background(), nil, base, env, store)
-	var refused *HTTPError
-	if !errors.As(err, &refused) || refused.StatusCode != 401 || refused.Reason != "organization_closed" {
-		t.Fatalf("want a 401 organization_closed, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "organization_closed") {
-		t.Fatalf("the refusal does not name what the mothership said: %v", err)
-	}
-	if code, fatal := exitcodes.Of(err); fatal {
-		t.Fatalf("a closed network's 401 must be retryable, not exit %d: %v", code, err)
-	}
-
-	closed = false
-	if node, err := Exchange(context.Background(), nil, base, env, store); err != nil || node.NodeCredential != "cred-shhh" {
-		t.Fatalf("the exchange after the reopen = %+v, %v", node, err)
+		refusing = false
+		if node, err := Exchange(context.Background(), nil, base, env, store); err != nil || node.NodeCredential != "cred-shhh" {
+			t.Fatalf("%s: the exchange after it ended = %+v, %v", reason, node, err)
+		}
 	}
 }
 

@@ -308,8 +308,8 @@ func read(response *http.Response) (material, error) {
 	//   - organization_closed: the network the enrolment is for, or the one this
 	//     node is asking from, is closed. The same exchange is good again once
 	//     it reopens;
-	//   - the claim on this node has lapsed in the network it is asking from. It
-	//     is good again once somebody signs in.
+	//   - claim_expired: the claim on this node has lapsed in the network it is
+	//     asking from. The exchange is good again once somebody signs in.
 	//
 	// Retryable, so the supervisor brings it back when that has been put right.
 	case http.StatusUnauthorized:
@@ -374,7 +374,7 @@ func refusal(response *http.Response) error {
 
 	// A proxy or malformed response may echo submitted secrets.
 	switch body.Error {
-	case "material_purged", "refused", "compromised", "unknown_peer", "organization_closed", "invalid_request", "no_overlay_peer", "ambiguous_peer", "peer_unverified", "no_credential", "bad_credential", "node_revoked":
+	case "material_purged", "refused", "compromised", "unknown_peer", "organization_closed", "claim_expired", "invalid_request", "no_overlay_peer", "ambiguous_peer", "peer_unverified", "no_credential", "bad_credential", "node_revoked":
 		return &HTTPError{StatusCode: response.StatusCode, Reason: body.Error}
 	default:
 		return &HTTPError{StatusCode: response.StatusCode}
