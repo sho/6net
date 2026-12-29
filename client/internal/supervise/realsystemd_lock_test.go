@@ -19,13 +19,20 @@ import (
 // holding the directory.
 func tableNames(t *testing.T, pid, dir string) bool {
 	t.Helper()
-	n, err := strconv.Atoi(pid)
-	if err != nil {
-		t.Fatalf("%q is no process", pid)
-	}
 	info, err := os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	return tableHas(t, pid, info)
+}
+
+// tableHas is tableNames for a directory in hand, whatever name leads to it
+// now.
+func tableHas(t *testing.T, pid string, info os.FileInfo) bool {
+	t.Helper()
+	n, err := strconv.Atoi(pid)
+	if err != nil {
+		t.Fatalf("%q is no process", pid)
 	}
 	for _, held := range state.HeldDirectories() {
 		if held.PID == n && os.SameFile(held.Info, info) {
@@ -80,9 +87,10 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 		// command holds, by the name it was given.
 		before func(t *testing.T) (*state.Store, os.FileInfo, string)
 		swap   func(t *testing.T) (*state.Store, os.FileInfo, string)
-		// shared has the root mount shared before the service starts, as
-		// systemd leaves it on a machine it started: what is mounted on it
-		// afterwards then reaches a service that has mounts of its own.
+		// shared has the mount the directories are on shared before the
+		// service starts, as systemd leaves /run on a machine it started:
+		// what is mounted on it afterwards then reaches a service that has
+		// mounts of its own.
 		shared bool
 		// holds is how the refusal names the directory the daemon holds.
 		holds string
@@ -140,9 +148,9 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 			for dir, id := range map[string]string{a: "a", b: "b"} {
 				write(t, filepath.Join(dir, "node.json"), id+"\n")
 			}
-			if row.shared && !rootIsShared(t) {
-				run(t, "mount", "--make-shared", "/")
-				t.Cleanup(func() { exec.Command("mount", "--make-private", "/").Run() })
+			if row.shared && !isShared(t, "/run") {
+				run(t, "mount", "--make-shared", "/run")
+				t.Cleanup(func() { exec.Command("mount", "--make-private", "/run").Run() })
 			}
 			o := rendered(t, unitPath, a)
 			if where, argv := started(t, a, b); where != a {
@@ -221,10 +229,10 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 			if err != nil || !runs {
 				t.Errorf("after a restart, before the daemon has its directory: %t, %v", runs, err)
 			}
-			for i := 0; i < 300 && !tableNames(t, mainPID(t), named); i++ {
+			for i := 0; i < 300 && !tableHas(t, mainPID(t), info); i++ {
 				time.Sleep(20 * time.Millisecond)
 			}
-			if !tableNames(t, mainPID(t), named) {
+			if !tableHas(t, mainPID(t), info) {
 				t.Fatalf("the daemon did not take %s in 6s: %s", named, systemdSays(t))
 			}
 			if runs, err := ask(named, held, info, true); err != nil || !runs {
@@ -234,10 +242,10 @@ func TestRealSystemdRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T
 	}
 }
 
-// rootIsShared reports whether what is mounted on the root mount reaches
+// isShared reports whether what is mounted on the mount at a path reaches
 // the other mount namespaces that have it: the kernel's list marks such a
 // mount `shared:`.
-func rootIsShared(t *testing.T) bool {
+func isShared(t *testing.T, at string) bool {
 	t.Helper()
 	list, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
@@ -245,8 +253,8 @@ func rootIsShared(t *testing.T) bool {
 	}
 	shared := false
 	for _, line := range strings.Split(string(list), "\n") {
-		// The last mount at / is the one in use.
-		if fields := strings.Fields(line); len(fields) > 6 && fields[4] == "/" {
+		// The last mount at the path is the one in use.
+		if fields := strings.Fields(line); len(fields) > 6 && fields[4] == at {
 			shared = false
 			for _, field := range fields[6:] {
 				if field == "-" {

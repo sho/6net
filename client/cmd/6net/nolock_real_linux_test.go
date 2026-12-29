@@ -30,8 +30,8 @@ import (
 // says that anything is on another directory.
 //
 // The daemon is this test's own program, started by systemd as the unit
-// says (`<path> serve --state-dir <dir>`), which takes no lock and waits to
-// be stopped. Nothing stands in for what the commands ask the machine.
+// says (`<path> serve --state-dir <dir> --interface`), which takes no lock
+// and waits to be stopped. Nothing stands in for what the commands ask the machine.
 //
 // It runs as root on a machine that is nobody's, with
 // SIXNET_TEST_REAL_SYSTEMD=throwaway.
@@ -120,7 +120,9 @@ func TestRealSystemdLeaveAndLogoutGoOnOverADaemonThatHoldsNoLock(t *testing.T) {
 			// The service, installed by the installer's own hand, with its
 			// daemon running on the identity and holding nothing.
 			var said bytes.Buffer
-			install := supervise.Options{GOOS: "linux", StateDir: dir, LogDir: top + "/log", BinaryPath: program, Out: &said}
+			// With an interface, as root's daemon: its directory is then
+			// root's, and root's `leave` and `logout` are let into it.
+			install := supervise.Options{GOOS: "linux", StateDir: dir, LogDir: top + "/log", BinaryPath: program, Interface: true, Out: &said}
 			if err := supervise.Install(t.Context(), install, supervise.Exec{Stderr: &said}); err != nil {
 				t.Fatalf("installing the service: %v\n%s", err, &said)
 			}
