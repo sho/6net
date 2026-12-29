@@ -157,6 +157,48 @@ defmodule SixnetWeb.Api.ServiceKindsOffTest do
              call!(ctx.credential, :delete, "#{ctx.base}/services/#{ctx.approved}", 200)
   end
 
+  test "the port of one removed is not kept for good: one of the nine takes it with rekind",
+       ctx do
+    path = "#{ctx.base}/nodes/#{ctx.node}/services"
+
+    # Removed while the setting is off, and one removed and its kind retired
+    # while it was on.
+    Application.put_env(:sixnet, :service_kinds, true)
+    call!(ctx.credential, :put, "/service-kinds/oldkind", 200, %{reach: "open"})
+    %{"id" => old} = call!(ctx.credential, :put, "#{path}/9102", 200, %{kind: "oldkind"})
+    call!(ctx.credential, :delete, "#{ctx.base}/services/#{old}", 200)
+    call!(ctx.credential, :delete, "/service-kinds/oldkind", 200)
+    Application.put_env(:sixnet, :service_kinds, false)
+    call!(ctx.credential, :delete, "#{ctx.base}/services/#{ctx.approved}", 200)
+
+    for {port, id, word} <- [{9100, ctx.approved, "printer"}, {9102, old, "oldkind"}] do
+      # Its own word is no kind while the setting is off, and another kind
+      # does not take the port unasked.
+      assert call!(ctx.credential, :put, "#{path}/#{port}", 422, %{kind: word}) ==
+               %{"error" => "invalid"}
+
+      assert call!(ctx.credential, :put, "#{path}/#{port}", 409, %{kind: "api"}) ==
+               %{"error" => "port_taken", "kind" => word, "withdrawn" => true}
+
+      assert %{"id" => ^id, "kind" => "api", "state" => "approved"} =
+               call!(ctx.credential, :put, "#{path}/#{port}", 200, %{
+                 kind: "api",
+                 rekind: true,
+                 approve: true
+               })
+
+      # The same service, and nothing of the kind it was is left on it.
+      assert %NodeService{kind: :api, status: :approved, reach: nil, carry: nil} =
+               Repo.get!(NodeService, id)
+    end
+
+    # One that stands keeps its port, with the word or without.
+    for body <- [%{kind: "api"}, %{kind: "api", rekind: true}] do
+      assert call!(ctx.credential, :put, "#{path}/9101", 409, body) ==
+               %{"error" => "port_taken", "kind" => "printer", "destination" => nil}
+    end
+  end
+
   test "turned on again, the definitions are as they were left", ctx do
     Application.put_env(:sixnet, :service_kinds, true)
 

@@ -329,8 +329,9 @@ the deployment lets it.
   a tenant's kind that exists is still listed with its word, approved, reached,
   rendered to its node and removed. No new one can be put, and putting one that
   stands again is 422 `invalid` too, since its word is no kind while the
-  setting is off. To take such services away, remove them through the API
-  first.
+  setting is off. To take such services away, remove them through the API,
+  before or after. The port of a removed one takes one of the nine with
+  `rekind: true`, and nothing else.
 
 Whether it is on or off, the service asks the database one thing as it starts,
 straight after it connects and before it runs a job or takes a request: whether
@@ -1465,11 +1466,16 @@ read, and no service has a field it did not have.
   422 `invalid`, another tenant's kind included. Two tenants may each define
   the same name with different answers, and neither reads the other's.
 - A node cannot advertise one in its heartbeat: 422 `kind_refused`.
-- A port whose service of a tenant's kind was removed is kept for that kind.
-  Put the service again to bring it back. Putting another kind there, with
-  `rekind` or without, and allowing a refusal at that port are 409
-  `port_taken` with the word as `kind` and `withdrawn: true`, and the
-  refusal's page offers no kind for it.
+- A port whose service of a tenant's kind was removed is kept for that kind
+  until a put says otherwise. Put the service again to bring it back. Putting
+  another kind there and allowing a refusal at that port are 409 `port_taken`
+  with the word as `kind` and `withdrawn: true`, and the refusal's page offers
+  no kind for it. One of the nine put there with `rekind: true` takes the
+  port: the same service, by its `id`, becomes that kind, as a withdrawn `api`
+  does. That holds whether or not the kind has been retired since, and where
+  the deployment has turned tenants' kinds off. It is how the port of a retired
+  kind's removed service is used again: the kind itself takes no service any
+  more, there or anywhere.
 
 On [a device two tenants have](#one-device-two-tenants) each may put a service
 of its own kind, of the same name and on the same port: a service is one
