@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -79,7 +80,7 @@ func (s *Store) LoadEnrollment() (Enrollment, error) {
 
 // ErrEnrollmentNotAFile is enrollment material that is not a file in the
 // state directory itself: a symbolic link by its name, a directory, a pipe, a
-// socket.
+// socket, or a file that has another name as well.
 var ErrEnrollmentNotAFile = errors.New("the staged enrollment is not a regular file in the state directory")
 
 // maxEnrollment bounds what LoadStagedEnrollment reads. Real material is a
@@ -95,8 +96,15 @@ const maxEnrollment = 64 << 10
 // anything else there that is no regular file. The account whose directory
 // it is can put a link there to any file on the machine, and a reader that
 // followed it would read that file as root and take what it said for the
-// enrollment staged here. A pipe is not waited on, and a file larger than any
-// enrollment is not read to its end.
+// enrollment staged here. A file with more than one name is refused the same
+// way: a second name is how that account puts another file's contents here
+// with no link to follow, wherever the system lets it make one. A pipe is
+// not waited on, and a file larger than any enrollment is not read to its
+// end.
+//
+// A file that does not parse is said to be no enrollment, by where it stops
+// being one and with nothing of what is in it: the file is that account's,
+// and the sentence is printed for root.
 func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	path := filepath.Join(s.Dir, enrollmentFile)
 	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
@@ -129,6 +137,12 @@ func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	if !info.Mode().IsRegular() {
 		return Enrollment{}, fmt.Errorf("%w: %s is %s", ErrEnrollmentNotAFile, path, kindOf(info.Mode()))
 	}
+	// A file with a second name is another file's contents under this name:
+	// the account whose directory it is can link any file it may link here,
+	// and root would read it as what is staged.
+	if names, counted := linksTo(info); counted && names > 1 {
+		return Enrollment{}, fmt.Errorf("%w: %s is a file with %d names", ErrEnrollmentNotAFile, path, names)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxEnrollment+1))
 	if err != nil {
 		return Enrollment{}, fmt.Errorf("reading %s: %w", path, err)
@@ -138,12 +152,35 @@ func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	}
 	var enrollment Enrollment
 	if err := json.Unmarshal(data, &enrollment); err != nil {
-		return Enrollment{}, fmt.Errorf("parsing %s: %w", path, err)
+		// Said without the decoder's own words, which quote what it read:
+		// the file is another account's, and this is printed for root.
+		return Enrollment{}, fmt.Errorf("parsing %s: it is not an enrollment as this program writes one%s", path, whereInJSON(err))
 	}
 	if enrollment.PreauthKey == "" {
 		return Enrollment{}, ErrNoEnrollment
 	}
 	return enrollment, nil
+}
+
+// linksTo is how many names a file has, where the system says.
+func linksTo(info os.FileInfo) (names uint64, counted bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Nlink), true
+}
+
+// whereInJSON says where a document stopped being read, by its position
+// alone, or nothing where the decoder does not say.
+func whereInJSON(err error) string {
+	switch at := err.(type) {
+	case *json.SyntaxError:
+		return fmt.Sprintf(" (it stops being JSON at byte %d)", at.Offset)
+	case *json.UnmarshalTypeError:
+		return fmt.Sprintf(" (a value of another kind than the field it is for, at byte %d)", at.Offset)
+	}
+	return ""
 }
 
 // kindOf says what a thing that is no regular file is.

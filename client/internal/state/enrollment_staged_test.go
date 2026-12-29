@@ -52,6 +52,14 @@ func TestTheStagedEnrollmentIsReadFromAFileInTheDirectoryItself(t *testing.T) {
 			},
 			notAFile: true, says: "is a symbolic link",
 		},
+		"a second name of another device's enrollment": {
+			put: func(t *testing.T, path string) {
+				if err := os.Link(elsewhere(t), path); err != nil {
+					t.Skipf("no second name can be made for a file here: %v", err)
+				}
+			},
+			notAFile: true, says: "is a file with 2 names",
+		},
 		"a link that leads nowhere": {
 			put: func(t *testing.T, path string) {
 				if err := os.Symlink(filepath.Join(t.TempDir(), "not-there"), path); err != nil {
@@ -196,5 +204,127 @@ func putText(t *testing.T, path, text string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A held store reads the directory it holds, whatever its name leads to by
+// then: an install reads what is staged a good while before it clears it,
+// with a daemon stopped in between, and the directory's name is the
+// account's to change.
+func TestTheStagedEnrollmentIsReadThroughTheDirectoryThatIsHeld(t *testing.T) {
+	first := Enrollment{EnrollmentID: "enr_01", PreauthKey: "tskey-auth-first", Nonce: "nonce-01", HeadURL: "https://head.example", ExpiresAt: "2026-09-06T12:00:00Z"}
+	second := first
+	second.EnrollmentID, second.PreauthKey = "enr_02", "tskey-auth-second"
+	for name, make := range map[string]func(d *os.File, dir string) *Store{
+		"a store that Hold made":   nil,
+		"a store on an opened one": Opened,
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := t.TempDir()
+			dir, moved := filepath.Join(top, "state"), filepath.Join(top, "moved")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := (&Store{Dir: dir}).SaveEnrollment(first); err != nil {
+				t.Fatal(err)
+			}
+			var held *Store
+			if make == nil {
+				var err error
+				if held, err = Hold(dir); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				d, err := os.Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				held = make(d, dir)
+			}
+			defer held.Close()
+
+			// Another directory, with another enrollment, under the name.
+			if err := os.Rename(dir, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := (&Store{Dir: dir}).SaveEnrollment(second); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := held.LoadStagedEnrollment(); err != nil || got != first {
+				t.Errorf("LoadStagedEnrollment = %+v, %v, want the enrollment in the directory that is held, %s", got, err, first.EnrollmentID)
+			}
+			if got, err := (&Store{Dir: dir}).LoadStagedEnrollment(); err != nil || got != second {
+				t.Errorf("by the name: %+v, %v, want %s", got, err, second.EnrollmentID)
+			}
+			// And with nothing under the name at all.
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := held.LoadStagedEnrollment(); err != nil || got != first {
+				t.Errorf("with nothing under the name: %+v, %v, want %s", got, err, first.EnrollmentID)
+			}
+		})
+	}
+}
+
+// The file is another account's, and what is said of it is printed for
+// root: a file that is no enrollment is said to be none, by where it stops
+// being one, and with no byte of what is in it. The decoder's own words
+// quote what it read.
+func TestAStagedEnrollmentThatDoesNotParseIsSaidWithNothingOfTheFileInIt(t *testing.T) {
+	for name, text := range map[string]string{
+		"not JSON":                           "root:$6$sekrit-hash:19000:0:99999:7:::\n",
+		"JSON that stops":                    `{"preauth_key":"tskey-auth-sekrit","nonce":"sekrit-nonce"`,
+		"a letter where a value starts":      `{"preauth_key":sekrit}`,
+		"a string where the object is":       `"tskey-auth-sekrit"`,
+		"a number for a field that is text":  `{"enrollment_id":"enr_sekrit","preauth_key":12345678901}`,
+		"an object for a field that is text": `{"preauth_key":{"sekrit":"sekrit-value"}}`,
+		"an escape that is none":             `{"preauth_key":"tskey-\qsekrit"}`,
+		"bytes that are no text":             "{\"preauth_key\":\"\xff\xfesekrit\x00\"",
+		"a list":                             `["sekrit-one","sekrit-two"]`,
+	} {
+		for _, how := range []string{"by its path", "through the directory it holds"} {
+			t.Run(name+", "+how, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "state")
+				if err := os.Mkdir(dir, 0o711); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, enrollmentFile)
+				putText(t, path, text)
+				store := &Store{Dir: dir}
+				if how != "by its path" {
+					held, err := Hold(dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer held.Close()
+					store = held
+				}
+				got, err := store.LoadStagedEnrollment()
+				if err == nil || errors.Is(err, ErrNoEnrollment) || got != (Enrollment{}) {
+					t.Fatalf("LoadStagedEnrollment = %+v, %v, want a refusal that says the file does not parse", got, err)
+				}
+				said := err.Error()
+				if !strings.Contains(said, "parsing "+path+": it is not an enrollment as this program writes one") {
+					t.Errorf("the refusal does not say what it could not read:\n%s", said)
+				}
+				// Nothing of the file: no run of four of its bytes, apart
+				// from what the path and the sentence themselves say.
+				plain := strings.ReplaceAll(said, path, "")
+				for i := 0; i+4 <= len(text); i++ {
+					if piece := text[i : i+4]; strings.Contains(plain, piece) && !strings.Contains("parsing : it is not an enrollment as this program writes one (it stops being JSON at byte ) (a value of another kind than the field it is for, at byte )", piece) {
+						t.Errorf("the refusal carries %q, which is in the file:\n%s", piece, said)
+					}
+				}
+				for _, r := range said {
+					if r < 32 || r == 0xfffd || r >= 127 && r <= 159 {
+						t.Errorf("the refusal carries the byte %#x:\n%q", r, said)
+					}
+				}
+			})
+		}
 	}
 }
