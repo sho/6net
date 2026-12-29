@@ -3262,7 +3262,7 @@ door_of() {
 # heard NETWORK DEVICE: when the control plane last heard the device's
 # heartbeat, as the organisation's tenant is told it.
 heard() {
-  api GET "/networks/$1/nodes" |
+  api_ok GET "/networks/$1/nodes" |
     jq -r --arg n "$(node "$2")" '.nodes[] | select(.node_id == $n) | .presence.last_seen_at // ""'
 }
 
@@ -3471,12 +3471,14 @@ scenario_w() {
 
   # The program is started as it was at first, with a forward that names no
   # organisation, while the other tenant's door is approved. That door stays
-  # as it is, and no other is declared beside it.
+  # as it is. This does not show that the heartbeat declares nothing there: the
+  # door that stands has the port, so a second is never made. The step where
+  # the other tenant has just taken the machine, and has no door on it, does.
   stops w4
   lines=$(wc -l < "$RUN/log/dev-w4.log")
   carries w4 "$unnamed"
   leased w-north-unnamed "$north" "$door_n"
-  TENANT=other doors_stay "started again with a forward that names no organisation, while the other tenant's door is approved: two heartbeats later that door is approved still, and no other is declared there" "$south" w4 "$door_s approved"
+  TENANT=other doors_stay "started again with a forward that names no organisation, while the other tenant's door is approved: two heartbeats later that door is as it was, and approved still" "$south" w4 "$door_s approved"
   flows "and a stream through a lease from the organisation the machine joined first flows throughout" w-north-unnamed
   [ "$(said_since "$lines" w4 | grep -e ': serving ' -e ': nothing bound' | tail -n 1 | grep -cF "forward $unnamed: serving [$b_n]:7470")" = 1 ] ||
     fail "the machine's log does not end with the door bound at [$b_n]:7470: $(said_since "$lines" w4 | grep -F 'forward ' | tail -n 2 | cut -c1-300 | tr '\n' ';')"
@@ -3503,7 +3505,7 @@ scenario_w() {
   # The first machine is a person's device in the other tenant's
   # organisation, and a person's device may declare no runner's door. Started
   # with a forward that names that organisation, its heartbeat says the door
-  # is for it: none is declared there or anywhere, the heartbeat is taken,
+  # is for it: none is declared there, the heartbeat is taken,
   # and the control plane's log says why.
   stops w1
   lines=$(wc -l < "$RUN/log/dev-w1.log")
