@@ -98,6 +98,31 @@ func TestAnEnrollmentThatIsUsedWhileAnInstallRunsIsRefusedOnceTheDirectoryIsHeld
 	}
 }
 
+// The node such a refusal names twice is printed without the terminal's
+// controls both times.
+func TestARefusalWithTheDirectoryHeldPrintsTheNodeSafely(t *testing.T) {
+	opts, runner := served(t, "linux")
+	opts.LookupEnv = environment(minted(t))
+	claim := state.Claim{Via: state.ViaEnrollment, EnrollmentID: mintedEnrollment().EnrollmentID}
+	stop := commandsOf(t, opts).stop
+	runner.before = func(line string) error {
+		if line == stop {
+			node := exchanged(t, opts.StateDir)
+			node.NodeID = "node\x1b[2J\a_01"
+			store := &state.Store{Dir: opts.StateDir}
+			if err := errors.Join(store.SaveNode(node), store.StartClaims(node.NodeID, claim)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	}
+	err := Install(context.Background(), opts, runner)
+	usedEnrollment(t, err)
+	if strings.ContainsAny(err.Error(), "\x1b\a") || strings.Count(err.Error(), "_01") < 2 {
+		t.Errorf("the refusal carries the terminal's controls, or not the node: %q", err.Error())
+	}
+}
+
 // An identity the daemon earned meanwhile with another enrollment is one an
 // install that was told to replace replaces, and the summary names it.
 func TestAnIdentityEarnedMeanwhileWithAnotherEnrollmentIsReplacedAndNamed(t *testing.T) {
@@ -141,8 +166,11 @@ func TestAnIdentityThatCannotBeReadOnceTheDirectoryIsHeldIsLeft(t *testing.T) {
 					}
 				}
 				path, held := filepath.Join(opts.StateDir, "node.json"), ""
-				c := commandsOf(t, opts)
+				c, freeAtResume := commandsOf(t, opts), false
 				runner.before = func(line string) error {
+					if line == c.resume {
+						freeAtResume = free(t, opts.StateDir)
+					}
 					if line == c.stop {
 						os.Remove(path)
 						if err := row.put(path); err != nil {
@@ -162,6 +190,9 @@ func TestAnIdentityThatCannotBeReadOnceTheDirectoryIsHeldIsLeft(t *testing.T) {
 				}
 				if ranLast(runner) != c.resume {
 					t.Errorf("the last command was %q, want %q", ranLast(runner), c.resume)
+				}
+				if !freeAtResume {
+					t.Error("the directory was still held when the service was started again")
 				}
 			})
 		}
@@ -198,9 +229,12 @@ func TestAJoinThatHasBegunIsNotDiscardedForTheSameEnrollment(t *testing.T) {
 					}
 					save(t, opts.StateDir, staged)
 					unit := unitText(t, opts)
-					c := commandsOf(t, opts)
+					c, freeAtResume := commandsOf(t, opts), false
 					if late {
 						runner.before = func(line string) error {
+							if line == c.resume {
+								freeAtResume = free(t, opts.StateDir)
+							}
 							if line == c.stop {
 								joinBegins(t, opts.StateDir)
 							}
@@ -224,6 +258,9 @@ func TestAJoinThatHasBegunIsNotDiscardedForTheSameEnrollment(t *testing.T) {
 						says(t, err, "Nothing in "+opts.StateDir+" was changed.", "was started again on what the directory held")
 						if ranLast(runner) != c.resume {
 							t.Errorf("the last command was %q, want %q", ranLast(runner), c.resume)
+						}
+						if !freeAtResume {
+							t.Error("the directory was still held when the service was started again")
 						}
 					} else {
 						says(t, err, "Nothing was written, and nothing was stopped")

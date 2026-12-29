@@ -93,6 +93,20 @@ func TestTheRefusalToReplacePrintsTheNodeSafely(t *testing.T) {
 	}
 }
 
+// So is the node an install discards, in the summary and in the failure of
+// one that stopped after discarding it.
+func TestADiscardedNodeIsPrintedSafely(t *testing.T) {
+	s := staging{discard: true, node: &state.Node{NodeID: "node\x1b[2J\a_01"}}
+	for _, said := range append(s.lines(Options{StateDir: "/var/lib/6net"}), s.identity()) {
+		if strings.ContainsAny(said, "\x1b\a") {
+			t.Errorf("%q carries the terminal's controls", said)
+		}
+	}
+	if !strings.Contains(s.identity(), "_01") {
+		t.Errorf("%q does not name the node", s.identity())
+	}
+}
+
 // A refusal lets go of the person's directory, which the install opened to
 // read the offer out of and would have cleared the offer through: the
 // refusal of a second identity, and the refusal of an enrollment that was
