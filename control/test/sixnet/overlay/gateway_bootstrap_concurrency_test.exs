@@ -58,4 +58,20 @@ defmodule Sixnet.Overlay.GatewayBootstrapConcurrencyTest do
     assert [{:ok, {:minted, %{enrollment_id: id}}}] = Enum.filter(results, &match?({:ok, _}, &1))
     assert File.read!(same) =~ "OVERLAY_ENROLLMENT_ID=#{id}\n"
   end
+
+  # The platform's own network is never closed, so its gateway's enrolment does
+  # not take the row lock a close waits for (`Sixnet.Overlay.EnrollmentFlow`).
+  test "a gateway enrols while another transaction holds the platform's row", ctx do
+    [first, second] = for n <- 1..2, do: Path.join(ctx.tmp_dir, "gateway-#{n}.env")
+    assert [{:ok, {:minted, _}}] = at_once([first])
+    platform = from(n in Network, where: n.id == ^Network.platform_id())
+
+    unboxed(fn ->
+      Repo.transaction(fn ->
+        assert [_held] = Repo.all(lock(platform, "FOR NO KEY UPDATE"))
+        run = Task.async(fn -> unboxed(fn -> GatewayBootstrap.run(second) end) end)
+        assert {:ok, {:ok, {:minted, _}}} = Task.yield(run, 5_000)
+      end)
+    end)
+  end
 end

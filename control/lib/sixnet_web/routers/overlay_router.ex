@@ -520,6 +520,10 @@ defmodule SixnetWeb.OverlayRouter do
   defp exchanged(conn, {:error, reason}) when reason in [:refused, :compromised],
     do: json(conn, 403, %{error: reason})
 
+  # As the ingress answers a device whose own address is in a closed network.
+  defp exchanged(conn, {:error, :organization_closed}),
+    do: json(conn, 401, %{error: :organization_closed})
+
   # The hour is up and there is nothing left to be idempotent with. 410 rather
   # than 403: the thing the node is asking for existed and is gone, and its
   # answer is to enrol again rather than to retry this.

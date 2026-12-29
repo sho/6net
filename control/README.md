@@ -1251,7 +1251,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws the addresses their nodes had there by it. A device of theirs that is there by a [link](../docs/policy.md#links-between-organisations) keeps its address: that is the link's. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
-| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. The network's gateway is placed with the first enrolment |
+| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. In a closed network it is 409 `network_closed`, with nothing minted and no node revoked. The network's gateway is placed with the first enrolment |
 | `POST /api/v1/networks/:id/computers/:computer_id/enrollments` | Lets a computer's machine join: see [a computer's node](#a-computers-node) |
 | `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
 | `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
@@ -1423,6 +1423,7 @@ has one, and an optional `reason` for replacing a node.
 - 201 `{"status": "minted", "enrollment_id": ..., "enrollment": {...}}`: join
   material, returned once. Any other node of the machine is revoked first, so
   if the call then fails the computer has none until the call is sent again.
+- 409 `network_closed`: the network is closed. Nothing is minted.
 
 ### A Desk's door
 

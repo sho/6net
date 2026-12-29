@@ -257,14 +257,18 @@ defmodule Sixnet.Api do
   is true, which revokes those nodes once the new key is minted: an enrolment
   that fails leaves them as they were. Each call mints a new key; one that is
   never used expires.
+
+  A closed network is `{:error, :organization_closed}`, with nothing minted and
+  no node revoked, as it is for a computer's machine (`enroll_computer/5`).
   """
   @spec enroll_machine(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | error()
   def enroll_machine(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
     with :ok <- no_claim_expiry(attrs),
-         {:ok, network} <- get_network(tenant, network_id),
+         {:ok, %Network{closed_at: closed_at} = network} <- get_network(tenant, network_id),
          {:ok, %Subject{kind: "machine", computer_id: nil, removed_at: nil} = machine} <-
            subject(tenant, network, id),
+         nil <- closed_at,
          {:ok, _gateway} <- Overlay.ensure_gateway(network),
          {:ok, done} <-
            Overlay.enroll_machine(
@@ -275,6 +279,7 @@ defmodule Sixnet.Api do
       {:ok, Map.take(done, [:enrollment, :replaced])}
     else
       {:ok, %Subject{}} -> {:error, :not_found}
+      %DateTime{} -> {:error, :organization_closed}
       other -> other
     end
   end

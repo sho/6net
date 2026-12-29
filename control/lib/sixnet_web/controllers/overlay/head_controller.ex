@@ -25,12 +25,12 @@ defmodule SixnetWeb.Overlay.HeadController do
     * **409** — the request contradicts what is recorded: a head node id moved
       after the node has already exchanged its material, a rotation computed
       against a key the node has moved on from, an enrollment somebody has
-      already ended, a person or machine no longer in the network its key was
-      minted for (`not_in_network`), a node key or head node id another node
-      holds (`conflict`), a key that is not a computer's on a session head
-      marked as through the computer listener (`computer_listener: true`,
-      `not_a_computer`), or a World asked for on a node the renderer has not
-      written yet. All but the last are for a human to look at; the last one is
+      already ended or whose network is closed, a person or machine no longer
+      in the network its key was minted for (`not_in_network`), a node key or
+      head node id another node holds (`conflict`), a key that is not a
+      computer's on a session head marked as through the computer listener
+      (`computer_listener: true`, `not_a_computer`), or a World asked for on a
+      node the renderer has not written yet. All but the last are for a human to look at; the last one is
       the only 409 here the head simply waits out, because the change stream
       is about to tell it the document exists.
     * **410** — spent. A pre-auth key past its ten minutes, or a change cursor

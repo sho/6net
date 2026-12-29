@@ -98,6 +98,27 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       `{:error, :material_purged}` and the runtime re-enrols (design §9 — a
       rebuild leaves the table empty and that is the stated answer).
 
+  ## A closed network
+
+  An enrollment for a closed network is refused: nothing is minted, and the
+  head is asked for no key. The answer is `{:error, :organization_closed}`, or
+  for a person `{:error, :subject_not_in_organization}`, because the close
+  ended their membership.
+
+  The head is asked between two transactions, so the network is read in both,
+  the one that writes `minting` and the one that writes `issued`, each time
+  under the row lock a close waits for (`Sixnet.Overlay.Roster`). A close that
+  commits while the head is answering is met by the second, which issues
+  nothing and withdraws the key: `{:error, :organization_closed}`. So nothing
+  is `issued` for a network after its close.
+
+  One issued before the close gives nobody a device while the network is
+  closed: `register/1` binds nothing, `attach/2` claims nothing, and
+  `exchange/2` hands a machine's or a runtime's node no credential. None of
+  them spends it or ends it, so it is good again if the network reopens within
+  its ten minutes. A person's node that has registered still exchanges: its
+  credential is for every network the person belongs to.
+
   ## Why every callback is a retry
 
   The head allocates its node id inside a gorm transaction and calls back
@@ -185,6 +206,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.NodeSubject
+  alias Sixnet.Overlay.Roster
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Overlay.WorldRevision
@@ -293,6 +315,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       withdrawal, same shape.
     * `{:error, :subject_not_in_organization}` — the runtime belongs to
       somebody else.
+    * `{:error, :organization_closed}` — the network is closed, or was closed
+      while the head was answering ("A closed network").
   """
   @spec create_for_runtime(Actor.t(), Subject.t()) ::
           {:ok, minted()}
@@ -309,8 +333,9 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     # makes it again and would be enough on its own for the append — but the
     # supersede below is itself a write, and an actor from another organization
     # must not be able to end that organization's enrollments on the way to
-    # being refused.
+    # being refused. A closed network is asked about here for the same reason.
     with :ok <- NodeSubject.in_organization(actor, subject),
+         :ok <- open(actor.network_id),
          :ok <- supersede_live(actor, run_id) do
       mint_and_issue(actor, subject)
     end
@@ -344,7 +369,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   The refusals are `create_for_runtime/2`'s, minus `:runtime_already_enrolled`:
   `{:error, :head_unavailable}`, `{:error, :not_minting}`,
-  `{:error, :enrollment_gone}` and `{:error, :subject_not_in_organization}`.
+  `{:error, :enrollment_gone}`, `{:error, :subject_not_in_organization}` and
+  `{:error, :organization_closed}`.
 
   A machine made for a loop's computer is `{:error, :computer_machine}`: its
   node is its guest's alone, by the join trade
@@ -533,10 +559,32 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   defp begin(%Actor{} = actor, subject) do
     nonce = 32 |> :crypto.strong_rand_bytes() |> Base.url_encode64(padding: false)
 
-    with {:ok, enrollment} <-
-           Enrollments.mint(actor, Map.put(subject, :nonce_hash, hash(nonce))),
-         do: {:ok, %{enrollment: enrollment, nonce: nonce}}
+    AfterCommit.transact(fn ->
+      with :ok <- hold_open(actor.network_id),
+           {:ok, enrollment} <-
+             Enrollments.mint(actor, Map.put(subject, :nonce_hash, hash(nonce))),
+           do: {:ok, %{enrollment: enrollment, nonce: nonce}}
+    end)
   end
+
+  # `:ok` while the network is open, and then held open to the end of the
+  # caller's transaction. Before any advisory lock, as a close takes it. The
+  # platform's own network is its gateway's and is never closed, so nothing
+  # waits for its row.
+  defp hold_open(org_id) do
+    if org_id == Network.platform_id(), do: :ok, else: Roster.hold_open(org_id)
+  end
+
+  # The same question without the lock: for a caller that holds it already, or
+  # one whose answer is asked for again under it.
+  defp open(org_id) do
+    with {:cancel, reason} <- Network.check_open(org_id), do: {:error, reason}
+  end
+
+  # Whether a machine's or a runtime's enrollment is for a network that is
+  # closed. A person's is decided by their membership, which the close ended.
+  defp closed_to?(%Enrollment{user_id: user_id, organization_id: org_id}),
+    do: is_nil(user_id) and open(org_id) != :ok
 
   defp finish(%Actor{} = actor, %{enrollment: enrollment, nonce: nonce}) do
     expires_at = DateTime.add(DateTime.utc_now(), @preauth_ttl_seconds, :second)
@@ -803,6 +851,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   # The enrollment is re-read under its own lock, because the sweeper may have
   # ended it while the head was answering — and an `issued` appended on top of
   # an `expired` would resurrect an enrollment whose key nobody is waiting for.
+  # The network is asked again too: it may have closed meanwhile.
   defp issue(
          %Actor{} = actor,
          %Enrollment{id: id, organization_id: org_id} = enrollment,
@@ -810,7 +859,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
          expires_at
        ) do
     AfterCommit.transact(fn ->
-      with :ok <- NodeSubject.lock(actor, subject(enrollment)),
+      with :ok <- hold_open(org_id),
+           :ok <- NodeSubject.lock(actor, subject(enrollment)),
            :ok <-
              Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo, organization_id: org_id),
            %Enrollment{state: :minting} = minting <- Repo.get(Enrollment, id) do
@@ -893,8 +943,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       pre-auth key that is already bound, in **any** state (master §6), or the
       enrollment was declared compromised earlier.
     * `:refused` — everything else: a different head node id after the
-      exchange, an enrollment somebody has already ended, and a registration
-      whose node has since been revoked.
+      exchange, an enrollment somebody has already ended, a registration
+      whose node has since been revoked, and the first registration of a
+      machine or a runtime while its network is closed. A person's is
+      `:subject_not_in_organization` then: the close ended their membership.
     * `:not_a_computer` — the session came through the computer listener
       (`computer_listener: true`) and the key's enrollment is not a live
       computer's (`Sixnet.Overlay.ComputerNodes`). Nothing is written.
@@ -923,6 +975,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
         committed(
           AfterCommit.transact(fn ->
             scope = actor(Repo.get!(Network, org_id))
+            _open_or_closed = hold_open(org_id)
 
             with :ok <- NodeSubject.lock(scope, subject(enrollment)),
                  :ok <-
@@ -986,13 +1039,16 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       the exchange the fold absorbs it and the row stays `exchanged` — the
       material has already been handed over, and the event is the record of who
       came looking for it a second time.
+    * `:organization_closed` — the enrollment is a machine's or a runtime's,
+      and its network is closed. Nothing is written, and the same exchange is
+      good again once the network reopens.
     * `:material_purged` — the enrollment is already `exchanged` and its hour is
       up. There is nothing left to be idempotent with, so the runtime re-enrols
       rather than being handed a second credential nobody could revoke.
   """
   @spec exchange(Node.t(), exchange_request()) ::
           {:ok, exchanged()}
-          | {:error, :refused | :compromised | :material_purged | term()}
+          | {:error, :refused | :compromised | :organization_closed | :material_purged | term()}
   def exchange(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
       when is_binary(nonce) do
     # Orgless, like `register/1` and for the same reason: the caller carries no
@@ -1011,6 +1067,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
         committed(
           AfterCommit.transact(fn ->
             scope = actor(Repo.get!(Network, org_id))
+            _open_or_closed = hold_open(org_id)
 
             with :ok <- NodeSubject.lock(scope, subject(enrollment)),
                  :ok <-
@@ -1201,6 +1258,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
           committed(
             AfterCommit.transact(fn ->
               scope = actor(Repo.get!(Network, org_id))
+              _open_or_closed = hold_open(org_id)
 
               # The same locks in the same order as `exchange/2`, and the node's
               # own last (`Nodes.claim/3`).
@@ -1255,12 +1313,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
        ) do
     with true <- live?(enrollment) || {:error, :refused},
          :ok <- admitted(enrollment),
-         :ok <- Network.check_open(enrollment.organization_id) do
-      claim(enrollment, node)
-    else
-      {:cancel, :organization_closed} -> {:error, :organization_closed}
-      {:error, reason} -> {:error, reason}
-    end
+         :ok <- open(enrollment.organization_id),
+         do: claim(enrollment, node)
   end
 
   defp attach_bound(%Enrollment{}, _node), do: {:error, :refused}
@@ -1364,9 +1418,17 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       # Revocation is terminal and terminal everywhere. The reducer would
       # absorb the events anyway, which is worse than refusing: the node would
       # be handed a credential no row records.
-      revoked?(enrollment.node_id) -> {:error, :refused}
-      state == :exchanged -> replay(enrollment, node)
-      true -> issue_material(enrollment, node)
+      revoked?(enrollment.node_id) ->
+        {:error, :refused}
+
+      closed_to?(enrollment) ->
+        {:error, :organization_closed}
+
+      state == :exchanged ->
+        replay(enrollment, node)
+
+      true ->
+        issue_material(enrollment, node)
     end
   end
 
@@ -1559,7 +1621,11 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     do: decide_state(enrollment, callback)
 
   defp decide_state(%Enrollment{state: :issued} = enrollment, callback) do
-    if live?(enrollment), do: bind(enrollment, callback), else: {:error, :expired}
+    cond do
+      not live?(enrollment) -> {:error, :expired}
+      closed_to?(enrollment) -> {:error, :refused}
+      true -> bind(enrollment, callback)
+    end
   end
 
   defp decide_state(%Enrollment{state: state} = enrollment, callback)
