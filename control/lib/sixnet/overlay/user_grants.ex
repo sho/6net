@@ -31,8 +31,8 @@ defmodule Sixnet.Overlay.UserGrants do
     * it **ensures** a grant in every organization of `organizations_for/1`
       that lacks an active one. A grant that reconciliation itself ended
       (its last `deactivated` says "membership ended") is reactivated, see
-      `Sixnet.Overlay.Grants.ensure/4`; a grant an admin ended, through
-      `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
+      `Sixnet.Overlay.Grants.ensure_in_transaction/4`; a grant an admin ended,
+      through `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
     * it **ends** the active grants in organizations where the person has no
       live membership at all, as "membership ended". Only in organizations of
       the person's own tenant: their device may be another tenant's as well
@@ -166,8 +166,10 @@ defmodule Sixnet.Overlay.UserGrants do
   read the memberships at different moments and undo each other, one ending a
   grant the other had just ensured. Nothing else takes this lock, and the grant
   writers' organization locks are taken inside it, so there is one lock
-  order. The first refusal from a writer rolls the run back as
-  `{:error, reason}`, and the next run does it all again; it is idempotent.
+  order. A writer that answers `:obsolete` has nothing to place there and wrote
+  nothing, and the run goes on. The first refusal of any other kind rolls the
+  run back as `{:error, reason}`, and the next run does it all again; it is
+  idempotent.
 
   The same lock is taken, and let go, before the nodes are read for the
   placement. `Sixnet.Overlay.UserGrantWorker` is unique per person, so a
@@ -492,10 +494,7 @@ defmodule Sixnet.Overlay.UserGrants do
   # again is starting over: no admin has ended the place it is asking for.
   #
   # A place a link made is never ours, whatever ended it: the link's sweep
-  # brings it back while the link stands (`Sixnet.Overlay.OrgLinks`). This
-  # asks before `Grants.ensure/4` is, which would answer `:obsolete` for it,
-  # because that answer comes from a transaction inside this one and would
-  # roll the whole run back.
+  # brings it back while the link stands (`Sixnet.Overlay.OrgLinks`).
   defp ours_to_ensure?(nil), do: true
   defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
   defp ours_to_ensure?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: false
@@ -527,15 +526,17 @@ defmodule Sixnet.Overlay.UserGrants do
   end
 
   # `:obsolete` is a node revoked between the read above and the grant's own
-  # lock: nothing to ensure, and not a failure.
+  # lock: nothing to ensure, and not a failure. `ensure_in_transaction/4` and
+  # not `ensure/4`, whose `:obsolete` comes out of a transaction frame of its
+  # own and so rolls this whole run back, the places already ensured with it.
   defp ensure_each(node, org_ids, by_id) do
     org_ids
     |> Enum.sort()
     |> Enum.reduce_while({:ok, []}, fn org_id, {:ok, done} ->
       organization = Map.fetch!(by_id, org_id)
 
-      # `Grants.ensure/4` calls `Prefix.ensure/1` first, and that must return
-      # at once here, never reaching `Prefix.assign/2`. A caller of
+      # No prefix may be assigned here, and `Grants.ensure_in_transaction/4`
+      # takes only an organization that has one. A caller of
       # `reconcile_locked/2` may hold a lock on the organizations row: the
       # close's `FOR NO KEY UPDATE`, or `insert_membership/1`'s `FOR SHARE`,
       # taken before `UserGrants.lock/1`. An assign would then wait for the
@@ -547,7 +548,12 @@ defmodule Sixnet.Overlay.UserGrants do
       # keeping only organizations with a gateway (a gateway implies a
       # prefix). `UserGrantsTest` pins it: `reconcile_locked/2` spends no
       # prefix slot.
-      case Grants.ensure(actor(organization), node, organization, owner_id: node.user_id) do
+      ensured =
+        Grants.ensure_in_transaction(actor(organization), node, organization,
+          owner_id: node.user_id
+        )
+
+      case ensured do
         {:ok, grant} -> {:cont, {:ok, done ++ [grant]}}
         {:error, :obsolete} -> {:cont, {:ok, done}}
         {:error, reason} -> {:halt, {:error, reason}}

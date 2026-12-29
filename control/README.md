@@ -353,6 +353,38 @@ is no event, and a stored World follows the rule from its node's next render.
 The other report, `policy_gateway_report/0`, is of the gateway alone and says
 nothing of such a machine under either release.
 
+### A tag goes with the claim, at the deploy that first has that rule
+
+A tag belongs to the claim it was set under and goes with it (see
+[`docs/policy.md`](../docs/policy.md)). A report lists the devices whose tags
+were set before their present claim, and the owner of the network clears them or
+sets them again.
+
+**Before this release serves, run the report:**
+
+    bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
+
+It writes nothing. It prints a line for each such device in each network, with
+when it was claimed again, and counts them. A place is one device in one
+network, so a device in two networks is two places:
+
+    network <id> (<slug>), tenant <id>
+      <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
+    1 places of 1 devices carry tags set before their present claim, in 1 networks
+
+- **`0 places`**: go on.
+- **A device is listed**: tell the network's owner which device and which tags,
+  and ask whether they are meant for it as it is held now. If not, the owner
+  clears them (`6net tag clear`, or `PUT …/nodes/:node_id/tags` with an empty
+  list), which always works. If they are, the owner sets the list again
+  (`6net tag set`, or the same `PUT`): where the network's policy has a
+  `tagOwners` section, it must still name each tag, and the owner as one who may
+  set it, or the call is 403 `tag_not_allowed`. Either way the device is no
+  longer listed in that network. It does not hold up the deploy.
+
+Run it once more when only this release runs, and do the same with what it
+lists. There is no migration.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -1464,7 +1496,9 @@ is declared nowhere it would not have been without it, and a heartbeat is
 refused (422 `kind_refused`) exactly when it would have been without it. A
 network named in which the entry would not have been declared (the machine has
 no place there, or its owner there may not declare the kind) declares nothing;
-the heartbeat is still 204. An `org_id` that is not an id is 422
+the heartbeat is still 204, and the log says so when what is left out changes.
+A port that is not a TCP port is 422 `invalid_request` whatever the entry
+names. An `org_id` that is not an id is 422
 `invalid_request`, as any `services` that cannot be read. Nothing is withdrawn
 by it: a service that an earlier heartbeat declared in another network stays as
 it is until it is removed.

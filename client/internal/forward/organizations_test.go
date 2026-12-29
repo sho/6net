@@ -669,32 +669,47 @@ func TestTheOrganizationAForwardsDoorIsForIsReadOffItsPlace(t *testing.T) {
 		d.Grants[1].Address = "192.0.2.7"
 		return d
 	}
+	twice := func() *config.Document {
+		d := two()
+		d.Grants[0].Org = "elsewhere"
+		return d
+	}
+	homeless := func() *config.Document {
+		d := two()
+		d.Gateway.Address = "fd06:6e7:0:9::9"
+		return d
+	}
 
 	for name, c := range map[string]struct {
 		org      string
 		document *config.Document
 		want     string
+		withheld string
 	}{
-		"named by its id":                            {elseID, two(), elseID},
-		"named by its slug":                          {"elsewhere", two(), elseID},
-		"the home, named":                            {"platform", two(), platformID},
-		"no organization named: the home":            {"", two(), platformID},
-		"and the new home once the home has changed": {"", moved(), elseID},
-		"a named one stays where it is":              {"platform", moved(), platformID},
-		"with a door approved there or not":          {"elsewhere", two(door("vmrunner", "platform")), elseID},
-		"an organization the node is not in":         {"nowhere", two(), ""},
-		"an id no place has":                         {"0195c0de-cccc-7000-8000-00000000000c", two(), ""},
-		"a place that carries no id, named":          {"elsewhere", bare(), ""},
-		"a place that carries no id, the home":       {"", bare(), ""},
-		"a place whose id is no id, the home":        {"", misspelt(), ""},
-		"a place whose id is in capitals":            {"elsewhere", misspelt(), ""},
-		"a place whose address is not 6net's":        {"elsewhere", outside(), ""},
-		"no document":                                {"", nil, ""},
+		"named by its id":                            {elseID, two(), elseID, ""},
+		"named by its slug":                          {"elsewhere", two(), elseID, ""},
+		"the home, named":                            {"platform", two(), platformID, ""},
+		"no organization named: the home":            {"", two(), platformID, ""},
+		"and the new home once the home has changed": {"", moved(), elseID, ""},
+		"a named one stays where it is":              {"platform", moved(), platformID, ""},
+		"with a door approved there or not":          {"elsewhere", two(door("vmrunner", "platform")), elseID, ""},
+		"an organization the node is not in":         {"nowhere", two(), "", "this node has no place in nowhere"},
+		"an id no place has":                         {"0195c0de-cccc-7000-8000-00000000000c", two(), "", "this node has no place in 0195c0de-cccc-7000-8000-00000000000c"},
+		"a place that carries no id, named":          {"elsewhere", bare(), "", ""},
+		"an id, where no place carries one":          {elseID, bare(), "", "this node has no place in " + elseID},
+		"a slug two places answer to":                {"elsewhere", twice(), "", "this node has 2 places that answer to elsewhere, and none is picked: name the organization by its id"},
+		"the home where it cannot be told":           {"", homeless(), "", ""},
+		"a place that carries no id, the home":       {"", bare(), "", ""},
+		"a place whose id is no id, the home":        {"", misspelt(), "", ""},
+		"a place whose id is in capitals":            {"elsewhere", misspelt(), "", ""},
+		"a place whose address is not 6net's":        {"elsewhere", outside(), "", notOurs(outside().Grants[1])},
+		"no document":                                {"", nil, "", ""},
+		"no document, an organization named":         {"nowhere", nil, "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := &Forwarder{Spec: Spec{Kind: "vmrunner", Socket: "/run/door.sock", Org: c.org}}
-			if got := f.OrgID(c.document); got != c.want {
-				t.Fatalf("OrgID = %q, want %q", got, c.want)
+			if got, withheld := f.Announced(c.document); got != c.want || withheld != c.withheld {
+				t.Fatalf("Announced = %q, %q, want %q, %q", got, withheld, c.want, c.withheld)
 			}
 		})
 	}

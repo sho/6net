@@ -371,7 +371,8 @@ defmodule Sixnet.Overlay.Policies do
     with {:ok, decoded} <- wrap_diagnostics(HuJSON.parse(raw_policy)),
          {:ok, parsed} <- wrap_diagnostics(Validator.validate(decoded, network.overlay_prefix)),
          eval_opts = load_eval_opts(network),
-         {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, eval_opts)) do
+         test_opts = Map.put(eval_opts, :link_places, link_places(network, parsed)),
+         {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, test_opts)) do
       warnings = Warnings.check(parsed, eval_opts)
       {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, eval_opts}
     end
@@ -653,6 +654,20 @@ defmodule Sixnet.Overlay.Policies do
 
   defp wrap_diagnostics({:ok, _} = ok), do: ok
   defp wrap_diagnostics({:error, diagnostics}), do: {:error, {:invalid_policy, diagnostics}}
+
+  # Every place a link has made in the organization, one that has ended among
+  # them: its address and its name stay its device's, and a policy's tests ask
+  # whose they are. Nothing else does, so a policy with no tests reads none.
+  # The active ones are read here too. A place that ends or comes back between
+  # this and the read of the active places is then in one of the two.
+  defp link_places(_network, %{"tests" => []}), do: []
+
+  defp link_places(%Network{id: org_id}, _policy) do
+    NodeGrant
+    |> where([g], g.organization_id == ^org_id and not is_nil(g.link_id))
+    |> select([g], map(g, [:host_index, :dns_label]))
+    |> Repo.all()
+  end
 
   defp load_eval_opts(%Network{id: org_id}) do
     grants =

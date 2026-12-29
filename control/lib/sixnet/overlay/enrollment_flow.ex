@@ -1542,6 +1542,11 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   what stops a rotation computed against a key the node has already rotated
   away from being applied on top of a newer one.
 
+  `{:error, changeset}`, with a unique constraint's error on `node_key`, when
+  `new_key` is on record already and is not this node's open one. A key is
+  recorded once in the installation, for the node that first held it, and stays
+  recorded when that node moves on from it or is revoked. Nothing is written.
+
   Both keys are guarded `is_binary/1` and a callback missing either one raises
   rather than being interpreted. A node with no open interval reads `nil`, so a
   rotation carrying `old_key: nil` would match it and rotate a key nobody
@@ -1555,8 +1560,9 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
         {:error, :unknown_node}
 
       %Node{id: node_id} ->
-        # Nothing here writes on a refusal, so the ordinary meaning holds:
-        # `{:error, _}` rolls back a transaction that has done nothing.
+        # The ordinary meaning of `{:error, _}` holds: it rolls back. A
+        # `:refused` has written nothing, and a key on record already is
+        # found as it is written, so that is undone.
         AfterCommit.transact(fn ->
           with :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
             rotate_key(Repo.get!(Node, node_id), open_key(node_id), old_key, new_key)

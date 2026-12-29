@@ -10,6 +10,9 @@
 # read of a device's address straight after `6net join` added it, which is
 # waited for (address_when_added), on a made-up control plane.
 #
+# And it stops a made-up run, beside another and beside a process that names its
+# directory, and looks at what is left (processes.sh).
+#
 # What it holds is in the names of the cases below. The one that matters most:
 # a scenario marked as expected to fail counts as expected only when it fails
 # at the step its mark names. Before that rule a mark hid whatever else went
@@ -27,8 +30,12 @@ die() { printf 'stack: %s\n' "$*" >&2; exit 1; }
 # stack/run's takes the run's secrets out of a log. There are none here.
 redact() { cat; }
 
+# shellcheck source=processes.sh
+. "$HERE/processes.sh"
 # shellcheck source=scenarios.sh
 . "$HERE/scenarios.sh"
+# The real scenario x, for the one case that is about it.
+eval "$(declare -f scenario_x | sed '1s/scenario_x/the_real_x/')"
 
 # The made-up scenarios need no organisations.
 prepare_networks() { :; }
@@ -69,6 +76,64 @@ try() {
   printf '%s\n' "$out" | sed 's/^/         /'
 }
 
+# holds NAME COMMAND...: a case that is a command, which has to answer 0.
+holds() {
+  local name=$1
+  shift
+  if "$@"; then
+    printf '   ok  %s\n' "$name"
+  else
+    failures=$((failures + 1))
+    printf '   NO  %s\n' "$name"
+  fi
+}
+
+say "what stops with a run"
+# Two made-up runs, and processes that are neither's: one that names the first
+# run's directory, and one that has a pid the first run recorded for a process
+# that is gone.
+runs() { kill -0 "$1" 2> /dev/null; }
+gone() { ! runs "$1"; }
+made_up_run() { # DIRECTORY COMMAND...: the command, with $RUN the directory
+  local RUN=$1
+  shift
+  "$@"
+}
+mkdir -p "$RUN"/6net-stack.{one,two}/pids
+one=$(cd "$RUN/6net-stack.one" && pwd -P) two=$(cd "$RUN/6net-stack.two" && pwd -P)
+sleep 60 & recorded=$!
+made_up_run "$one" started dev-a "$recorded"
+sleep 60 & unnamed=$!
+made_up_run "$one" record "$unnamed"
+bash -c 'trap "" TERM; sleep 60 & echo $! > "$0/child"; for i in {1..60}; do wait; sleep 1; done' "$one" & stubborn=$!
+disown
+made_up_run "$one" started dev-b "$stubborn"
+until [ -s "$one/child" ]; do sleep 0.1; done
+child=$(cat "$one/child")
+sleep 60 & others=$!
+made_up_run "$two" started dev-a "$others"
+bash -c 'sleep 60; :' "$one/log/dev-a.log" & bystander=$!
+sleep 60 & reused=$!
+echo "$reused" > "$one/pids/dev-c"
+echo "$reused Thu Jan  1 00:00:00 1970" >> "$one/started"
+holds "a run that was kept is stopped" "$HERE/run" --stop "$one"
+holds "a process the run started is stopped" gone "$recorded"
+holds "and one whose pid file is no longer there" gone "$unnamed"
+holds "and one that does not stop when told to" gone "$stubborn"
+holds "and what that one had started" gone "$child"
+holds "and the run's directory is removed" test ! -e "$one"
+holds "another run's process goes on" runs "$others"
+holds "a process that names the run's directory and is not the run's goes on" runs "$bystander"
+holds "a process that has the pid of one that is gone goes on" runs "$reused"
+kill "$others" "$bystander" "$reused" 2> /dev/null || true
+kill -KILL "$stubborn" "$child" 2> /dev/null || true # if a case above failed
+mkdir "$RUN/elsewhere"
+"$HERE/run" --stop "$RUN/elsewhere" > "$RUN/said" 2>&1 || true
+holds "a directory that is not a run's is refused, and left" test -d "$RUN/elsewhere" -a -s "$RUN/said"
+by_pattern() { ! grep -nE '(^|[^[:alnum:]_])(pkill|killall|pgrep|kill -[A-Z]+)([^[:alnum:]_]|$)' "$HERE/run" "$HERE/scenarios.sh" "$HERE/processes.sh"; }
+holds "nothing is found by what its command line looks like, and nothing signalled but through processes.sh" by_pattern
+
+say
 say "the outcome of a scenario"
 
 scenario_x() { passes; }
@@ -133,11 +198,44 @@ try "a marked scenario that fails as expected does not hide another's failure" \
   'known_y_step="the door is shut"' 'known_y="doors do not open, see the README"'
 
 say
+say "devices that join at the same time"
+# A made-up control plane that answers three enrolments at the same moment: each
+# answer is written, and the calls return once all three have been. The devices
+# are then those of a scenario that joins three together.
+mkdir "$RUN/dev" "$RUN/secrets" "$RUN/log"
+: > "$RUN/secrets/tenant-stack.header"
+CONTROL=http://made-up
+curl() {
+  local to="" waited=0
+  while [ $# -gt 0 ]; do
+    [ "$1" != -o ] || to=$2
+    shift
+  done
+  printf '{"enrollment":{"enrollment_id":"%s"}}' "$(basename "$(mktemp "$RUN/asked.XXXXXX")")" > "$to"
+  : > "$RUN/written.$BASHPID"
+  until [ "$(find "$RUN" -name 'written.*' | wc -l)" -ge 3 ] || [ "$waited" -ge 100 ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+  printf 201
+}
+scenario_x() {
+  launch() { sleep 60 & started "dev-$1" $!; }
+  joined() { true; }
+  together net-1 who-1 j1 j2 j3
+  [ "$(cat "$RUN"/dev/j?.enrollment | jq -r .enrollment.enrollment_id | sort -u | grep -c .)" = 3 ] ||
+    fail "two of the devices were given one enrolment"
+  ok "three enrolments"
+}
+try "each is given the enrolment that was made for it" \
+  0 "PASS  x  a made-up scenario" -- x
+unset -f curl
+rm -rf "${RUN:?}"/dev/* "$RUN"/asked.* "$RUN"/written.*
+
+say
 say "what a scenario leaves behind"
 
 # A made-up control plane: it writes down what it is asked and answers 200.
-mkdir "$RUN/dev" "$RUN/secrets" "$RUN/log"
-: > "$RUN/secrets/tenant-stack.header"
 api() {
   echo "$1 $2" >> "$RUN/api.calls"
   echo 200 > "$RUN/api.status"
@@ -337,6 +435,58 @@ lease EOF EOF
 rm -f "$RUN/gateway.gone"
 try "nothing says when the gateway was gone: it fails, and says so" \
   1 "NO  nothing says when the gateway that was stopped was gone" -- x
+
+say
+say "how many leases a gateway says it closed as it stopped"
+
+# The made-up lease is scenario x's, and an earlier scenario w had one that the
+# gateway still held. The first line of the log is from before the stop.
+echo 101 > "$RUN/gateway.gone"
+printf '%s\n' "w w-north service-9" "x lease service-1" > "$RUN/leases"
+closed_as_it_stopped() {
+  echo "gateway: $1 lease(s) were open when this gateway began to stop, and were closed at both ends"
+}
+scenario_x() {
+  trap '[ $? = 0 ] || lease_lines >&2' EXIT
+  closed_at_the_stop 1 lease
+}
+
+lease EOF EOF "$(closed_as_it_stopped 1)"
+try "it closed this scenario's one: it passes" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease EOF EOF "$(closed_as_it_stopped 5)"
+try "it closed this scenario's one and four that an earlier one had left: it passes" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease EOF "" "$(closed_as_it_stopped 4)"
+try "it closed four, and this scenario's was not told: it fails" \
+  1 "NO  the listening end of the stream lease was not told by the gateway that was stopped" -- x
+
+lease EOF EOF
+closed_as_it_stopped 1 > "$RUN/log/gateway.log"
+try "it said so at an earlier stop and not at this one: it fails" \
+  1 "NO  the gateway was stopped with 1 lease(s) of this scenario's open (lease), and said it closed none" -- x
+
+lease EOF EOF "$(closed_lease "[fd06:6e7:0:1:15::3]:9103" fd06:6e7:0:1:15::1 service-9)" "gateway: lease refused 404: no such service"
+try "when it fails, each lease of the run is said, with its scenario and its node service" \
+  1 "         x lease service-1: at the dialling end reading ended" -- x
+try "and those of earlier scenarios" \
+  1 "         w w-north service-9: there is no record of it" -- x
+try "and what the gateway said of a lease, with whose it is" \
+  1 "         [w w-north] gateway: closed the lease to [fd06:6e7:0:1:15::3]:9103" -- x
+try "and what it said that names none" \
+  1 "         [names no lease] gateway: lease refused 404" -- x
+
+scenario_x() {
+  net() { echo net-1; }
+  person() { echo who-1; }
+  device() { fail "a made-up failure"; }
+  the_real_x
+}
+try "the real scenario x says as much, wherever it fails" \
+  1 "         [w w-north] gateway: closed the lease to [fd06:6e7:0:1:15::3]:9103" -- x
+rm -f "$RUN/leases"
 unset withdrawn
 
 say
@@ -358,7 +508,7 @@ scenario_x() {
   api_ok() { echo '{}'; }
   launch() {
     (exit 0) &
-    echo $! > "$RUN/pids/dev-$1"
+    started "dev-$1" $!
     wait
   }
   joined() { false; }
@@ -398,6 +548,21 @@ for refusal in 'authkey is bound to a different machine' 'node key rotation refu
     printf '%s\n' "$said" | sed 's/^/         /'
   fi
 done
+# Which enrolment it was given, and who else was.
+printf '{"enrollment":{"enrollment_id":"e-1"}}' > "$RUN/dev/k1.enrollment"
+printf '{"enrollment":{"enrollment_id":"e-2"}}' > "$RUN/dev/k4.enrollment"
+for wanted in 'e-1, given to no other device' 'e-1, given to k1 and to k5'; do
+  said=$(spent_key k1 2>&1)
+  if printf '%s\n' "$said" | grep -qF "Its enrolment is $wanted"; then
+    printf '   ok  %s\n' "it says that its enrolment is $wanted"
+  else
+    failures=$((failures + 1))
+    printf '   NO  %s\n' "it says that its enrolment is $wanted"
+    printf '%s\n' "$said" | sed 's/^/         /'
+  fi
+  cp "$RUN/dev/k1.enrollment" "$RUN/dev/k5.enrollment"
+done
+rm -f "$RUN"/dev/k?.enrollment
 said=$(spent_key k2 2>&1)
 if [ -n "$said" ]; then
   failures=$((failures + 1))
