@@ -859,13 +859,13 @@ defmodule Sixnet.Overlay.OrgLinks do
   defp take_first(actor, node_id, consumer, owner_id, exports) do
     Enum.reduce_while(exports, {:ok, :none}, fn {link, exported}, none ->
       with %{^node_id => %{source_label: source_label}} <- exported,
-           label = "#{source_label}.#{link.provider_org.slug}",
+           name = {source_label, link.provider_org.slug},
            {:ok, taken} <-
              Grants.ensure_link_guest_in_transaction(
                actor,
                node_id,
                consumer,
-               {link.id, label},
+               {link.id, name},
                owner_id
              ) do
         {:halt, {:ok, taken}}
@@ -1057,8 +1057,8 @@ defmodule Sixnet.Overlay.OrgLinks do
 
       made =
         for {node_id, %{source_label: source_label}} <- wanted do
-          label = "#{source_label}.#{provider.slug}"
-          make = fn -> Grants.ensure_link_guest(actor, node_id, consumer, link.id, label) end
+          name = {source_label, provider.slug}
+          make = fn -> Grants.ensure_link_guest(actor, node_id, consumer, link.id, name) end
           {node_id, guest_write(mode, make)}
         end
 
@@ -1147,7 +1147,7 @@ defmodule Sixnet.Overlay.OrgLinks do
         is_nil(owner_id) or UserGrants.ended_by_an_administrator?(own)
 
       {%NodeGrant{link_id: ^link_id} = guest, _owner_id} ->
-        Grants.named_for?(guest, link.provider_org.slug)
+        NodeGrant.named_for?(guest, link.provider_org.slug)
 
       _active ->
         true

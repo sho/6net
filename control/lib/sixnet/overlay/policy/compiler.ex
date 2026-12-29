@@ -685,13 +685,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     link_info = grant.link_id && Map.get(facts.links_by_id, grant.link_id)
     provider_slug = link_info && link_info.provider_slug
 
-    # Guest dns_label is "<source_label>.<provider_slug>"; extract source_label.
-    source_label =
-      if provider_slug do
-        String.trim_trailing(grant.dns_label, "." <> provider_slug)
-      else
-        nil
-      end
+    source_label = provider_slug && NodeGrant.source_label(grant, provider_slug)
 
     %{
       node_id: grant.node_id,

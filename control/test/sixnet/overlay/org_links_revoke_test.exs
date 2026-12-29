@@ -366,7 +366,13 @@ defmodule Sixnet.Overlay.OrgLinksRevokeTest do
       events = grant_events()
 
       assert {:error, :link_not_active} =
-               Grants.ensure_link_guest(actor(), host, ctx.acme_org, ctx.link_id, "db.partner")
+               Grants.ensure_link_guest(
+                 actor(),
+                 host,
+                 ctx.acme_org,
+                 ctx.link_id,
+                 {"db", "partner"}
+               )
 
       assert grant_events() == events
       assert grant(host, ctx.acme).status == :inactive
@@ -395,7 +401,7 @@ defmodule Sixnet.Overlay.OrgLinksRevokeTest do
       other = Repo.get!(Sixnet.Overlay.Network, network!(ctx.cred))
 
       assert {:error, :link_not_active} =
-               Grants.ensure_link_guest(actor(), host, other, ctx.link_id, "db.partner")
+               Grants.ensure_link_guest(actor(), host, other, ctx.link_id, {"db", "partner"})
 
       assert grant(host, other.id) == nil
     end

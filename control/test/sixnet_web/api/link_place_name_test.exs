@@ -27,6 +27,7 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Release
@@ -373,6 +374,37 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
       assert {link, name} == {second.link, "#{grant(phone, second.provider).dns_label}.#{slug}"}
     end
 
+    # A slug stored before slugs had to be a DNS label's text. No `link:` rule
+    # can name one, and `*` in an export's `dst` still brings its devices.
+    for {kind, base, written} <- [
+          {"capitals and an underscore", "My_Corp", "mycorp"},
+          {"a dot", "My.two--hyphens", "my.two-hyphens"},
+          {"more than 63 characters", String.duplicate("x", 70), String.duplicate("x", 60)}
+        ] do
+      test "one that is not of a slug's format is slugged, and its place is made: #{kind}", ctx do
+        provider = network!(ctx.cred)
+        unique = System.unique_integer([:positive])
+        slug = "#{unquote(base)}-#{unique}"
+        written = String.slice("#{unquote(written)}-#{unique}", 0, 60)
+        refute slug =~ Network.slug_format()
+        update = from(n in Network, where: n.id == ^provider)
+        assert {1, _} = Repo.update_all(update, set: [slug: slug])
+
+        %{host: host, name: name, link: link} = brought_from!(ctx, provider)
+
+        assert %NodeGrant{status: :active, link_id: ^link, dns_label: label} =
+                 grant(host, ctx.acme)
+
+        assert label == "#{name}.#{written}"
+        settle()
+        assert names_told(ctx, host) == [label]
+
+        events = grant_events()
+        assert %{made: 0, ended: 0, refused: 0} = sweep()
+        assert grant_events() == events
+      end
+    end
+
     # Unique, since a slug is one network's among all that tests make.
     defp slug(base, nil), do: "#{base}-#{System.unique_integer([:positive])}"
 
@@ -380,13 +412,67 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
       do: base |> slug(nil) |> Kernel.<>("-") |> String.pad_trailing(length, "x")
 
     # Another provider, with a machine of its own that its link brings.
-    defp linked_from!(ctx, slug) do
-      provider = named_network!(ctx, slug)
+    defp linked_from!(ctx, slug), do: brought_from!(ctx, named_network!(ctx, slug))
+
+    defp brought_from!(ctx, provider) do
       gateway_fixture(Actor.new(:user, id: ctx.ada_id, network_id: provider, role: :manage))
       host = node!(provider, %{machine_id: machine!(ctx.cred, provider)})
       save_exports!(ctx, provider)
       link = link!(ctx, provider)
       %{host: host, link: link, name: grant(host, provider).dns_label}
+    end
+  end
+
+  describe "a device whose name ends in its provider's slug" do
+    # `harbor.ada` and `harbor` of the provider `ada`.
+    setup ctx do
+      slug = "ada-#{System.unique_integer([:positive])}"
+      provider = named_network!(ctx, slug)
+      gateway_fixture(Actor.new(:user, id: ctx.ada_id, network_id: provider, role: :manage))
+
+      [longer, shorter] =
+        for name <- ["harbor.#{slug}", "harbor"] do
+          scope = Actor.system(:test, network_id: provider)
+          owner = %{machine_id: machine!(ctx.cred, provider)}
+          {node, %NodeGrant{dns_label: ^name}} = granted_node_fixture(scope, owner, name: name)
+          node.id
+        end
+
+      save_exports!(ctx, provider)
+      link!(ctx, provider)
+      assert grant(longer, ctx.acme).dns_label == "harbor.#{slug}.#{slug}"
+      assert grant(shorter, ctx.acme).dns_label == "harbor.#{slug}"
+
+      %{slug: slug, longer: longer, shorter: shorter}
+    end
+
+    defp reached(ctx),
+      do: for(which <- [:longer, :shorter], allowed?(%{ctx | host: ctx[which]}), do: which)
+
+    test "is the one a rule for its whole name opens, and no other", ctx do
+      open_to!(ctx, ctx.slug, "harbor.#{ctx.slug}")
+      assert reached(ctx) == [:longer]
+
+      open_to!(ctx, ctx.slug, "harbor")
+      assert reached(ctx) == [:shorter]
+
+      open_to!(ctx, ctx.slug, "*")
+      assert reached(ctx) == [:longer, :shorter]
+    end
+
+    test "is the one a policy's test for its whole name asks about", ctx do
+      [longer, shorter] =
+        for name <- ["harbor.#{ctx.slug}", "harbor"], do: "link:#{ctx.slug}/#{name}"
+
+      for {opened, other} <- [{longer, shorter}, {shorter, longer}] do
+        document = %{
+          grants: [%{src: ["ada@acme.test"], dst: [opened], ip: ["tcp:5432"]}],
+          tests: [%{src: "ada@acme.test", accept: [opened <> ":5432"], deny: [other <> ":5432"]}]
+        }
+
+        assert {:ok, %{tests_passed: 1}} =
+                 Policies.validate(Repo.get!(Network, ctx.acme), Jason.encode!(document))
+      end
     end
   end
 

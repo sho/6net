@@ -202,7 +202,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
             ctx.late.id,
             ctx.consumer,
             ctx.link.id,
-            "late.provider"
+            {"late", "provider"}
           )
         end)
 
@@ -239,7 +239,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
               ctx.late.id,
               ctx.consumer,
               ctx.link.id,
-              "late.provider"
+              {"late", "provider"}
             )
           end)
         end)

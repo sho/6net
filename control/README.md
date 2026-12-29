@@ -462,9 +462,10 @@ release runs:
 
     bin/sixnet eval 'Sixnet.Release.misnamed_places()'
 
-It writes nothing. Where its one line says `0 places` there is nothing to do.
-Where it lists one, have each written again from its events, and its renders
-queued:
+It writes nothing. A name the sweep changes in step 2 is not listed beforehand:
+the sweep changes it, and the command lists what is still wrong afterwards.
+Where its one line says `0 places` there is nothing to do. Where it lists one,
+have each written again from its events, and its renders queued:
 
     bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
 

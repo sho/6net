@@ -53,10 +53,11 @@ defmodule Sixnet.Overlay.Grants do
 
   A place that changes hands is the one exception, because its name says whose
   it is: a link's is `<name>.<provider-slug>`, with the slug exactly as the
-  provider has it, and the device's own `<name>`.
+  provider has it (`NodeGrant.provider_part/1`), and the device's own `<name>`.
   One that passes to a link of another provider's has that provider's slug in
   its name, from the same event. One that passes to another link of the same
   provider's keeps its name.
+
   A name a device has had as its own in an organization is not given to another
   device there, and the device has it again when its place is its own again. The
   place's events are what say it had it.
@@ -1308,8 +1309,8 @@ defmodule Sixnet.Overlay.Grants do
   link is active, whether or not that link's provider is closed: `{:ok, :left}`,
   and nothing is written. Any other place of a link's is this link's to take, by
   one event that carries the link and, where the place is not named for this
-  link's provider, its name (`named_for?/2`). That event is written for a place
-  that is this link's already and has another provider's name, too.
+  link's provider, its name (`NodeGrant.named_for?/2`). That event is written
+  for a place that is this link's already and has another provider's name, too.
 
   The membership is read under the person's lock, which this takes before the
   consumer's. A device that has another owner by then is `{:ok, :left}` as well,
@@ -1323,14 +1324,14 @@ defmodule Sixnet.Overlay.Grants do
   link is being revoked is either made before the revoke reads its guests,
   and ended by it, or refused here after it.
   """
-  @spec ensure_link_guest(term(), Ecto.UUID.t(), Network.t(), Ecto.UUID.t(), String.t()) ::
+  @spec ensure_link_guest(term(), Ecto.UUID.t(), Network.t(), Ecto.UUID.t(), link_name()) ::
           {:ok, NodeGrant.t() | :already_member | :left} | {:error, :link_not_active | term()}
   def ensure_link_guest(
         actor,
         node_id,
         %Network{id: org_id} = consumer_org,
         link_id,
-        desired_label
+        {_source_label, _provider_slug} = name
       ) do
     with :ok <- node_active(node_id),
          {:ok, _prefix} <- Prefix.ensure(consumer_org) do
@@ -1338,7 +1339,7 @@ defmodule Sixnet.Overlay.Grants do
 
       AfterCommit.transact(fn ->
         with :ok <- if(owner_id, do: UserGrants.lock(owner_id), else: :ok) do
-          link_guest_locking(actor, node_id, org_id, {link_id, desired_label}, owner_id)
+          link_guest_locking(actor, node_id, org_id, {link_id, name}, owner_id)
         end
       end)
     end
@@ -1360,7 +1361,7 @@ defmodule Sixnet.Overlay.Grants do
           term(),
           Ecto.UUID.t(),
           Network.t(),
-          {Ecto.UUID.t(), String.t()},
+          {Ecto.UUID.t(), link_name()},
           Ecto.UUID.t()
         ) ::
           {:ok, NodeGrant.t() | :already_member | :left}
@@ -1369,7 +1370,7 @@ defmodule Sixnet.Overlay.Grants do
         actor,
         node_id,
         %Network{id: org_id, overlay_prefix: %Postgrex.INET{}},
-        {_link_id, _desired_label} = link,
+        {_link_id, {_source_label, _provider_slug}} = link,
         owner_id
       )
       when is_binary(owner_id) do
@@ -1384,7 +1385,7 @@ defmodule Sixnet.Overlay.Grants do
 
   # `owner_id` is the person whose lock the caller holds, nil for a device that
   # is no person's.
-  defp link_guest_locking(actor, node_id, org_id, {link_id, desired_label}, owner_id) do
+  defp link_guest_locking(actor, node_id, org_id, {link_id, name}, owner_id) do
     with :ok <- lock_ledgers_in_order(org_id),
          :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
          :ok <- node_active(node_id),
@@ -1397,15 +1398,17 @@ defmodule Sixnet.Overlay.Grants do
           {:ok, :already_member}
 
         true ->
-          place_link_guest(actor, node_id, org_id, {link_id, desired_label}, owner_id)
+          place_link_guest(actor, node_id, org_id, {link_id, name}, owner_id)
       end
     end
   end
 
-  defp place_link_guest(actor, node_id, org_id, {link_id, desired_label}, owner_id) do
+  defp place_link_guest(actor, node_id, org_id, {link_id, name}, owner_id) do
+    {_source_label, provider_slug} = name
+
     case existing_grant(node_id, org_id) do
       %NodeGrant{link_id: nil, status: :inactive} = own when not is_nil(owner_id) ->
-        to = %{link_id: link_id, segments: link_segments(desired_label)}
+        to = %{link_id: link_id, segments: link_segments(name)}
 
         if UserGrants.ended_by_an_administrator?(own) do
           {:ok, :already_member}
@@ -1419,7 +1422,7 @@ defmodule Sixnet.Overlay.Grants do
         {:ok, :already_member}
 
       %NodeGrant{} = place ->
-        named? = named_for?(place, desired_label |> String.split(".") |> List.last())
+        named? = NodeGrant.named_for?(place, provider_slug)
 
         cond do
           place.status == :active and place.link_id == link_id and named? ->
@@ -1430,7 +1433,7 @@ defmodule Sixnet.Overlay.Grants do
             {:ok, :left}
 
           true ->
-            take_for_link(actor, place, {link_id, desired_label}, named?)
+            take_for_link(actor, place, {link_id, name}, named?)
         end
 
       nil ->
@@ -1439,7 +1442,7 @@ defmodule Sixnet.Overlay.Grants do
             "node_id" => node_id,
             "organization_id" => org_id,
             "host_index" => host_index,
-            "dns_label" => mint_dns_label(link_segments(desired_label), org_id),
+            "dns_label" => mint_dns_label(link_segments(name), org_id),
             "link_id" => link_id
           }
 
@@ -1449,27 +1452,21 @@ defmodule Sixnet.Overlay.Grants do
   end
 
   # A link's place, active or ended, as this link's from here on.
-  defp take_for_link(actor, place, {link_id, desired_label}, named?) do
+  defp take_for_link(actor, place, {link_id, name}, named?) do
     %NodeGrant{id: grant_id, organization_id: org_id} = place
 
     name =
       if named?,
         do: %{},
-        else: %{"dns_label" => mint_dns_label(link_segments(desired_label), org_id, grant_id)}
+        else: %{"dns_label" => mint_dns_label(link_segments(name), org_id, grant_id)}
 
     append(actor, grant_id, org_id, [
       %{kind: "reactivated", payload: Map.put(name, "link_id", link_id)}
     ])
   end
 
-  @doc """
-  Whether a link's place has the name of one from this provider,
-  `<name>.<provider-slug>`, with the slug exactly as the provider has it. A
-  `link:` rule and the provider's DNS name have it so too.
-  """
-  @spec named_for?(NodeGrant.t(), String.t()) :: boolean()
-  def named_for?(%NodeGrant{dns_label: label}, provider_slug),
-    do: String.ends_with?(label, "." <> provider_slug)
+  @typedoc "What a link's place is named from: the device's name with the provider, and its slug."
+  @type link_name :: {source_label :: String.t(), provider_slug :: String.t()}
 
   @typedoc "A place whose row has another name (`label`) than its events give it (`named`)."
   @type misnamed :: %{
@@ -1929,15 +1926,10 @@ defmodule Sixnet.Overlay.Grants do
   # A name's segments, each slugged on its own.
   defp own_segments(name), do: name |> String.split(".") |> Enum.map(&Slug.slugify/1)
 
-  # The same for a link's place, `<name>.<provider-slug>`. The provider's slug is
-  # written as it is: it is a DNS label already, of up to 63 characters and with
-  # any run of hyphens, and slugging it again would make it another.
-  defp link_segments(label) do
-    case label |> String.split(".") |> Enum.split(-1) do
-      {[], [name]} -> [Slug.slugify(name)]
-      {name, [provider_slug]} -> Enum.map(name, &Slug.slugify/1) ++ [provider_slug]
-    end
-  end
+  # A link's place's: the name the device has with the provider, and then the
+  # provider's slug as such a name carries it (`NodeGrant.provider_part/1`).
+  defp link_segments({name, provider_slug}),
+    do: own_segments(name) ++ [NodeGrant.provider_part(provider_slug)]
 
   defp join(head, ""), do: head
   defp join(head, rest), do: "#{head}.#{rest}"

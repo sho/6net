@@ -33,6 +33,7 @@ defmodule Sixnet.Overlay.NodeGrant do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.OrgLink
+  alias Sixnet.Slug
 
   @statuses [:active, :inactive]
 
@@ -60,6 +61,39 @@ defmodule Sixnet.Overlay.NodeGrant do
   @spec tags(t()) :: [String.t()]
   def tags(%__MODULE__{link_id: nil, tags: tags}), do: tags || []
   def tags(%__MODULE__{}), do: []
+
+  @doc """
+  A provider's slug as it ends the name of a place its link brings,
+  `<name>.<provider-slug>`: exactly as it is, where it has the format of a slug
+  (`Network.slug_format/0`), as a `link:` rule and a DNS name have it.
+
+  An imported network may have a slug that is not of that format, which a name
+  cannot carry and no `link:` rule can say. It is slugged, one segment at a
+  time, so that its devices have a place all the same.
+  """
+  @spec provider_part(String.t()) :: String.t()
+  def provider_part(provider_slug) do
+    if provider_slug =~ Network.slug_format() do
+      provider_slug
+    else
+      provider_slug |> String.split(".") |> Enum.map_join(".", &Slug.slugify/1)
+    end
+  end
+
+  @doc "Whether a link's place has the name of one from this provider."
+  @spec named_for?(t(), String.t()) :: boolean()
+  def named_for?(%__MODULE__{dns_label: label}, provider_slug),
+    do: String.ends_with?(label, "." <> provider_part(provider_slug))
+
+  @doc """
+  The name a `link:<provider-slug>/<name>` rule or test has for a link's place:
+  its label without the provider's slug at the end. The slug is taken off once,
+  since a device's own name may end in it too: `harbor.ada` of the provider
+  `ada` is `harbor.ada.ada` in the consumer.
+  """
+  @spec source_label(t(), String.t()) :: String.t()
+  def source_label(%__MODULE__{dns_label: label}, provider_slug),
+    do: String.replace_suffix(label, "." <> provider_part(provider_slug), "")
 
   @doc false
   def changeset(node_grant, attrs) do

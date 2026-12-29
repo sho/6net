@@ -184,7 +184,13 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
       syncing =
         Task.async(fn ->
           unboxed(fn ->
-            Grants.ensure_link_guest(actor(), ctx.phone.id, ctx.consumer, ctx.link, "phone.p")
+            Grants.ensure_link_guest(
+              actor(),
+              ctx.phone.id,
+              ctx.consumer,
+              ctx.link,
+              {"phone", "p"}
+            )
           end)
         end)
 
@@ -421,7 +427,7 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
 
   # As a sync or the sweep does, having read no lock.
   defp ask_for_the_guest(ctx),
-    do: Grants.ensure_link_guest(actor(), ctx.phone.id, ctx.consumer, ctx.link, "phone.p")
+    do: Grants.ensure_link_guest(actor(), ctx.phone.id, ctx.consumer, ctx.link, {"phone", "p"})
 
   # The provider exports nothing, and the consumer has nothing by the link.
   defp withdrawn!(ctx) do
