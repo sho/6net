@@ -958,6 +958,112 @@ defmodule Sixnet.Overlay.RenderTest do
       assert Enum.map(config["grants"], & &1["org"]) == ["zeta", "alpha"]
       assert Enum.map(config["services"], & &1["org"]) == ["zeta", "alpha"]
     end
+
+    test "each place of the node's own names its organization's gateway there" do
+      acme = org("acme", 1)
+      beta = org("beta", 2)
+      server = node("server", "4")
+      grants = [grant(server, acme, 10, "n1"), grant(server, beta, 10, "n1")]
+      gateways = %{acme.id => "fd06:6e7:0:1:1::1", beta.id => "fd06:6e7:0:1:2::7"}
+
+      config =
+        Render.config_for(
+          server,
+          grants,
+          [],
+          [],
+          nil,
+          config_opts(%{gateway_addresses: gateways})
+        )
+
+      assert Enum.map(config["grants"], &{&1["org"], &1["gateway_address"]}) ==
+               [{"acme", "fd06:6e7:0:1:1::1"}, {"beta", "fd06:6e7:0:1:2::7"}]
+
+      # And nothing else of a place moves for it, nor the one gateway the
+      # document names.
+      plain = Render.config_for(server, grants, [], [], nil, config_opts())
+
+      assert Enum.map(config["grants"], &Map.delete(&1, "gateway_address")) == plain["grants"]
+      assert Map.delete(config, "grants") == Map.delete(plain, "grants")
+    end
+
+    test "a place that names a gateway keeps everything else it says: its sign-in address, when its claim lapses" do
+      acme = %{org("acme", 1) | tenant_id: "tenant-one"}
+      beta = %{org("beta", 2) | tenant_id: "tenant-two"}
+      server = node("server", "4")
+      grants = [grant(server, acme, 10, "n1"), grant(server, beta, 10, "n1")]
+
+      said = %{
+        origins: %{acme.id => "https://one.example", beta.id => "https://two.example"},
+        claim_expiries: %{"tenant-one" => ~U[2027-03-01 00:00:00Z]}
+      }
+
+      gateways = %{acme.id => "fd06:6e7:0:1:1::1", beta.id => "fd06:6e7:0:1:2::7"}
+      plain = Render.config_for(server, grants, [], [], nil, config_opts(said))
+
+      config =
+        Render.config_for(
+          server,
+          grants,
+          [],
+          [],
+          nil,
+          config_opts(Map.put(said, :gateway_addresses, gateways))
+        )
+
+      # The places say something to keep: an origin each, and one an expiry.
+      assert Enum.map(plain["grants"], &Map.keys/1) == [
+               ~w(address expires_at label org org_id origin),
+               ~w(address label org org_id origin)
+             ]
+
+      assert Enum.map(config["grants"], & &1["gateway_address"]) == Map.values(gateways)
+      assert Enum.map(config["grants"], &Map.delete(&1, "gateway_address")) == plain["grants"]
+      assert Map.delete(config, "grants") == Map.delete(plain, "grants")
+    end
+
+    test "a place names no gateway where its organization has none, and the key is left out" do
+      acme = org("acme", 1)
+      beta = org("beta", 2)
+      server = node("server", "4")
+      grants = [grant(server, acme, 10, "n1"), grant(server, beta, 10, "n1")]
+
+      for gateways <- [
+            %{acme.id => "fd06:6e7:0:1:1::1"},
+            %{acme.id => "fd06:6e7:0:1:1::1", beta.id => nil}
+          ] do
+        opts = config_opts(%{gateway_addresses: gateways})
+        [first, second] = Render.config_for(server, grants, [], [], nil, opts)["grants"]
+
+        assert first["gateway_address"] == "fd06:6e7:0:1:1::1"
+        assert second["org"] == "beta"
+        refute Map.has_key?(second, "gateway_address")
+      end
+
+      # Given no addresses at all, which is every caller that renders a
+      # document for a reason of its own, no place names one.
+      for place <- Render.config_for(server, grants, [], [], nil, config_opts())["grants"] do
+        refute Map.has_key?(place, "gateway_address")
+      end
+    end
+
+    test "a place held through a link names no gateway, whatever its organization has" do
+      acme = org("acme", 1)
+      beta = org("beta", 2)
+      server = node("server", "4")
+      guest = %{grant(server, beta, 10, "n1") | link_id: "link-1"}
+      grants = [grant(server, acme, 10, "n1"), guest]
+      gateways = %{acme.id => "fd06:6e7:0:1:1::1", beta.id => "fd06:6e7:0:1:2::7"}
+      opts = config_opts(%{gateway_addresses: gateways})
+
+      assert [
+               %{"org" => "acme", "gateway_address" => "fd06:6e7:0:1:1::1"},
+               %{"org" => "beta"} = held
+             ] =
+               Render.config_for(server, grants, [], [], nil, opts)["grants"]
+
+      refute Map.has_key?(held, "gateway_address")
+    end
   end
 
   describe "config_for/6 — the gateway's leasable directory" do

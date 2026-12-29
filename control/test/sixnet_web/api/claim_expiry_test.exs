@@ -421,7 +421,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
                   revision services update)
 
       for place <- config["grants"] do
-        assert place |> Map.keys() |> Enum.sort() == ~w(address label org org_id)
+        assert place |> Map.keys() |> Enum.sort() == ~w(address gateway_address label org org_id)
       end
 
       assert %{"claim_expires_at" => nil, "claim_lapsed" => false} = node(one, laptop)

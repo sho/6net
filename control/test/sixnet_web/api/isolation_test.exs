@@ -18,9 +18,13 @@ defmodule SixnetWeb.Api.IsolationTest do
 
   # Every one that names a record in its path. `GET /events` names none and
   # `GET /resolve` an address: they are `SixnetWeb.Api.EventsTest`'s and
-  # `SixnetWeb.Api.NodeLookupTest`'s.
+  # `SixnetWeb.Api.NodeLookupTest`'s. `GET /service-kinds` names none either,
+  # and a `PUT` of a kind's name defines the caller's own kind of that name,
+  # whoever else has one: both are `SixnetWeb.Api.ServiceKindsTest`'s. Reading
+  # and retiring a kind by its name are here.
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
-              path not in ["/events", "/resolve"],
+              path not in ["/events", "/resolve", "/service-kinds"],
+              {verb, path} != {:put, "/service-kinds/:name"},
               do: {verb, path}
 
   # Enough for each route to get past its own checks to the record.
@@ -70,6 +74,8 @@ defmodule SixnetWeb.Api.IsolationTest do
     %{"link" => %{"id" => link_id}} =
       call!(owner, :post, "/networks/#{network}/links", 201, %{consumer_slug: peer_slug})
 
+    call!(owner, :put, "/service-kinds/printer", 200, %{reach: "open"})
+
     stranger = credential!()
     own_network = network!(stranger)
     place_gateway!(stranger, own_network)
@@ -91,7 +97,8 @@ defmodule SixnetWeb.Api.IsolationTest do
         "refusal_id" => refusal.id,
         "enrollment_id" => site.enrollment.id,
         "link_id" => link_id,
-        "port" => "9000"
+        "port" => "9000",
+        "name" => "printer"
       }
     }
   end
@@ -118,14 +125,14 @@ defmodule SixnetWeb.Api.IsolationTest do
         call!(ctx.owner, :get, "/networks/#{ctx.ids["network_id"]}/#{path}", 200)
       end
 
-    {reads, Repo.aggregate(Event, :count)}
+    {reads, call!(ctx.owner, :get, "/service-kinds", 200), Repo.aggregate(Event, :count)}
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 62
+    assert length(@routes) == 64
 
     assert Enum.all?(@routes, fn {_verb, path} ->
-             path =~ ~r/\A\/(networks|people|nodes|enrollments)\/:/
+             path =~ ~r/\A\/(networks|people|nodes|enrollments|service-kinds)\/:/
            end)
   end
 

@@ -8,6 +8,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.ServiceKinds
   alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
   alias Sixnet.Tenants
@@ -19,7 +20,13 @@ defmodule Sixnet.Release do
     load_app()
 
     for repo <- repos() do
-      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+      {:ok, _, _} =
+        Ecto.Migrator.with_repo(repo, fn repo ->
+          Ecto.Migrator.run(repo, :up, all: true)
+          # After the migrations, and failing the step: this release does not
+          # serve a database where a tenant's kind bears one of its own names.
+          ServiceKinds.refuse_clashes!(repo)
+        end)
     end
   end
 

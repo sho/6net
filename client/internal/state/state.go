@@ -44,6 +44,9 @@ type Store struct {
 	// through is a store that reads and deletes through held and not by its
 	// path: one Hold made.
 	through bool
+	// taken is the directory's lock, for a held store that has taken it
+	// (Lock). Close lets it go.
+	taken *held
 }
 
 func DefaultDir() string { return product.Default().UserDir() }
