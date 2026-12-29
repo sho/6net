@@ -284,3 +284,52 @@ func TestTheLockOnTheHeldDirectoryIsWhatSaysTheDaemonIsOnIt(t *testing.T) {
 		t.Errorf("the refusal does not name the directory the daemon holds, %s: %v", moved, err)
 	}
 }
+
+// The directory in hand is the one the command holds open, and not whatever
+// its name leads to by the time the lock table is read. Both ways round: a
+// service whose daemon holds the directory that has the name now is not the
+// held directory's, and one whose daemon came for the held directory is,
+// whatever has its name.
+func TestTheDirectoryInHandIsTheOneThatIsHeldAndNotTheOneByItsName(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// onHeld has the daemon hold the directory that is held open, and
+		// otherwise it holds the one put in its place.
+		onHeld bool
+	}{
+		"the daemon holds the one that has its name now": {false},
+		"the daemon holds the one that is held":          {true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, dir := heldUnit(t, "linux", active)
+			moved := dir + "-moved"
+			var inPlace os.FileInfo
+			// The name comes to lead elsewhere once the names were compared.
+			o.Free = func() (bool, error) {
+				if err := os.Rename(dir, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if inPlace, err = os.Stat(dir); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil
+			}
+			o.Holds = func() []state.HeldDirectory {
+				if tc.onHeld {
+					return []state.HeldDirectory{{PID: 4242, Path: moved, Info: o.Held}}
+				}
+				return []state.HeldDirectory{{PID: 4242, Path: dir, Info: inPlace}}
+			}
+			_, err := RunsStateDir(o)
+			if inPlace == nil {
+				t.Fatalf("the lock was not asked about: %v", err)
+			}
+			if got := errors.Is(err, ErrDaemonElsewhere); got == tc.onHeld {
+				t.Errorf("ErrDaemonElsewhere is %t, and the daemon holds the directory in hand is %t: %v", got, tc.onHeld, err)
+			}
+		})
+	}
+}

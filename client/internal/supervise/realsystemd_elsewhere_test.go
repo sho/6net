@@ -139,8 +139,9 @@ func TestRealSystemdInstallIsBusyOnADirectoryAnotherProcessHoldsUnderARunningSer
 		t.Errorf("exit code %d, want %d", code, exitcodes.Temporary)
 	}
 	says(t, err, fmt.Sprintf("The system's lock table names process %d (", os.Getpid()), "that is no process of the installed service",
-		"the service's daemon is process "+daemon,
-		"Nothing of the installation was written, and nothing was stopped", "Stop what holds the directory, and run install again")
+		"the service's main process is "+daemon,
+		"Nothing of the installation was written, and nothing was stopped",
+		"Stop what holds the directory, or the service if it is the service that runs it, and run install again")
 	// Where the service's daemon is, is said when the table shows it, and
 	// only then.
 	if shown, said := tableNames(t, daemon, daemonOn), strings.Contains(err.Error(), "The service's own daemon holds "+daemonOn+" (process "+daemon+")"); shown != said {
@@ -219,4 +220,62 @@ func TestRealSystemdInstallRefusesADropInThatSetsExecStartUnderAStoppedService(t
 		t.Fatalf("the same command, with the drop-in gone: %v", err)
 	}
 	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn, "start [] "+enrolmentAlone)
+}
+
+// The state directory deleted under the daemon, and made again or not. The
+// daemon still runs, on the directory that was deleted, and holds it. The
+// install is refused and says so, whether or not the name leads anywhere now,
+// and goes through once the service is stopped.
+func TestRealSystemdInstallRefusesADaemonOnADirectoryThatWasDeleted(t *testing.T) {
+	for name, again := range map[string]bool{"and made again": true, "and not made again": false} {
+		t.Run(name, func(t *testing.T) {
+			m := machineAt(t, "/run/sixnet-test-install").served(t, false)
+			daemon := mainPID(t)
+			if !tableNames(t, daemon, m.dir) {
+				t.Skipf("the system's lock table does not name the daemon (process %s) as holding %s here", daemon, m.dir)
+			}
+			if err := os.RemoveAll(m.dir); err != nil {
+				t.Fatal(err)
+			}
+			if again {
+				if err := os.Mkdir(m.dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			runner := &between{}
+			err := m.install(t, runner)
+			plainFailure(t, err)
+			if !errors.Is(err, ErrDaemonElsewhere) {
+				t.Fatalf("Install = %v, want ErrDaemonElsewhere", err)
+			}
+			t.Log(err)
+			says(t, err, "nothing holds "+m.dir+",", "names process "+daemon+", which is that service's, as holding "+m.dir+" (deleted)",
+				"led to the other when the daemon started", "or stop it, and run the install again")
+			if strings.Contains(err.Error(), "leads to it now") {
+				t.Errorf("the refusal says where the name leads now, which is not asked:\n%v", err)
+			}
+			if len(runner.lines) != 0 {
+				t.Errorf("the refused install ran %q", runner.lines)
+			}
+			if got := mainPID(t); got != daemon {
+				t.Errorf("the daemon is process %s, and was %s before the refused install", got, daemon)
+			}
+			if _, err := os.Lstat(m.dir); again != (err == nil) {
+				t.Errorf("the state directory after the refused install: %v", err)
+			}
+
+			if out, err := exec.Command("systemctl", "stop", realUnit).CombinedOutput(); err != nil {
+				t.Fatalf("systemctl stop: %v: %s", err, out)
+			}
+			if err := m.install(t, &between{}); err != nil {
+				t.Fatalf("the same command, with the service stopped: %v", err)
+			}
+			got := loadEnrollment(t, m.dir)
+			got.ExpiresAt = mintedEnrollment().ExpiresAt
+			if got != mintedEnrollment() {
+				t.Errorf("staged %+v", got)
+			}
+		})
+	}
 }

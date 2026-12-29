@@ -116,8 +116,18 @@ func (l *Lease) awaits(id string, target Target, listener net.Listener) (*carrie
 	l.leases[c] = struct{}{}
 	l.mu.Unlock()
 
+	// A lease whose first look at the directory ends in a panic was never
+	// answered, so it is not left here for every later look to meet.
+	held := false
+	defer func() {
+		if !held {
+			l.drop(c)
+		}
+	}()
+
 	// The directory may have changed since it was asked about this lease.
 	l.settle()
+	held = true
 
 	return c, true
 }
@@ -184,13 +194,42 @@ func (l *Lease) settle() {
 		return
 	}
 
-	now := time.Now()
+	for _, c := range l.left(keeper, time.Now()) {
+		closed, connected := l.sever(c)
+		if !closed {
+			continue
+		}
+		// Which lease, and why: this line is the only place the reason is
+		// said. Both ends of a lease the gateway closes read the end of the
+		// stream and nothing more, and a caller that comes for a lease closed
+		// before it connected finds nothing listening.
+		which := "the lease"
+		if !connected {
+			which = "a lease nobody had connected to yet,"
+		}
+		l.logf("gateway: closed %s to %s from %s in %s (node service %s): the service was withdrawn, "+
+			"and has been out of this gateway's directory for %s",
+			which, c.target.Dest, c.target.Source, c.target.Org, c.id, l.Grace)
+	}
+}
+
+// left asks the directory about every lease, and answers the ones it has not
+// kept for the whole of Grace. It sets the timer for the next one whose
+// grace will be over.
+//
+// The door's lock is held while the directory is asked, and it is let go by
+// whatever ends this, a panic in the directory included: a request that
+// panicked here is recovered from by the server, and with the lock still
+// held every lease after it would wait for ever.
+func (l *Lease) left(keeper Keeper, now time.Time) []*carried {
 	var (
 		left []*carried
 		next time.Duration = -1
 	)
 
 	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	for c := range l.leases {
 		if c.closed {
 			continue
@@ -217,25 +256,7 @@ func (l *Lease) settle() {
 	if next >= 0 {
 		l.again = time.AfterFunc(next, l.settle)
 	}
-	l.mu.Unlock()
-
-	for _, c := range left {
-		closed, connected := l.sever(c)
-		if !closed {
-			continue
-		}
-		// Which lease, and why: this line is the only place the reason is
-		// said. Both ends of a lease the gateway closes read the end of the
-		// stream and nothing more, and a caller that comes for a lease closed
-		// before it connected finds nothing listening.
-		which := "the lease"
-		if !connected {
-			which = "a lease nobody had connected to yet,"
-		}
-		l.logf("gateway: closed %s to %s from %s in %s (node service %s): the service was withdrawn, "+
-			"and has been out of this gateway's directory for %s",
-			which, c.target.Dest, c.target.Source, c.target.Org, c.id, l.Grace)
-	}
+	return left
 }
 
 // sever closes a lease: its listener, and both ends of its connection if its
@@ -271,6 +292,49 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 	_ = client.Close()
 
 	return true, true
+}
+
+// abandon closes a lease that is going nowhere (pipe.go), at both ends, the
+// caller's first, and says which lease and why.
+//
+// The caller's end is closed with a reset where its connection can send
+// one, and not as the end of the stream: a caller that is still there is
+// waiting for an answer, and an answer cut short must not read as a whole
+// one. A lease closed because its service was withdrawn reads the end of the
+// stream (sever); the two are told apart by the gateway's log.
+//
+// The caller's end first, because closing the service's end ends the copy
+// that was reading the service, and that copy then tells the caller that
+// nothing more is coming. Told before the reset, a caller that was waiting
+// for an answer to a request the service never took would read the end of
+// the stream, which is an answer of nothing.
+func (l *Lease) abandon(c *carried, why stall) {
+	l.mu.Lock()
+	if _, held := l.leases[c]; !held || c.closed {
+		// Being closed already, for another reason, by what said so.
+		l.mu.Unlock()
+		return
+	}
+	c.closed = true
+	client, upstream := c.client, c.upstream
+	l.mu.Unlock()
+
+	reset(client)
+	if upstream != nil {
+		_ = upstream.Close()
+	}
+
+	var said string
+	switch why {
+	case serviceSilent:
+		said = "its caller had ended its side, and the service said nothing"
+	case serviceTookNothing:
+		said = "the service took nothing of what its caller sent"
+	case callerTookNothing:
+		said = "its caller took nothing of what the service sent"
+	}
+	l.logf("gateway: closed the lease to %s from %s in %s (node service %s): %s for %s",
+		c.target.Dest, c.target.Source, c.target.Org, c.id, said, l.Silence)
 }
 
 // Stop closes every lease that is open, and every listener of a lease nobody

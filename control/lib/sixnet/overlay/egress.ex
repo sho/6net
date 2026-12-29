@@ -37,7 +37,8 @@ defmodule Sixnet.Overlay.Egress do
        address is not a column — it is the org's prefix plus the grant's host
        index, so the pair is the lookup key). An unknown host index is
        `unknown_source`, now legitimately audited: the caller is the org's
-       selected relay;
+       selected relay. A place there that is a link's is given no path
+       there, and is `no_reach_grant`;
     5. → the node, and its `case_runtime_id`;
     6. → the live case runtime, which is an `agent_runs` row whose
        `completed_at` is still `nil` (master §6: there is no `case_runtimes`
@@ -263,6 +264,7 @@ defmodule Sixnet.Overlay.Egress do
 
     with %NodeGrant{} = grant <- grant_at(organization_id, host_index),
          partial = Map.put(partial, :source_node_id, grant.node_id),
+         :ok <- own_place(grant, partial),
          {:ok, node} <- source_node(grant.node_id, organization_id),
          {:ok, partial} <- standing(node, organization_id, partial),
          :ok <- reachable?(grant.node_id, service.id, partial) do
@@ -285,6 +287,14 @@ defmodule Sixnet.Overlay.Egress do
       )
     )
   end
+
+  # A node that is in the organization by a link is given no path there
+  # (docs/policy.md, "Links between organisations"), so it has none to the
+  # relay, whatever row names it: the writers give it none, and the render
+  # draws none for one that stands. It is refused as any source with no path
+  # is, before its runtime is asked about.
+  defp own_place(%NodeGrant{link_id: nil}, _partial), do: :ok
+  defp own_place(%NodeGrant{}, partial), do: {:refuse, "no_reach_grant", partial}
 
   # A grant's `node_id` is a foreign key, so the node always exists: a missing
   # row is a broken database, not a case to handle. Its runtime is the one the

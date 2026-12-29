@@ -126,11 +126,12 @@ func (f file) put(t *testing.T, root string) string {
 }
 
 // The drop-ins an install reads are the ones systemd reads, and no others.
-// A refusal for a file systemd passes over (a name that starts with a dot,
-// a drop-in masked by one of its name earlier on the load path, a link to
-// nothing, a directory) or for the key where systemd does not read it as
-// one had a person take apart a machine that was in order. And one systemd
-// does read is refused wherever on the load path it is.
+// A file systemd passes over (a name that starts with a dot, a drop-in masked
+// by one of its name earlier on the load path) is no refusal, and nor is the
+// key where systemd does not read it as one. One systemd does read is refused
+// wherever on the load path it is. And a link to nothing or a directory among
+// the unit's own drop-ins is refused, in words of its own: systemd reads
+// nothing from it, and does not enable the unit.
 func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 	const (
 		etc      = "/etc/systemd/system/6net-connector.service.d/"
@@ -149,6 +150,9 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 		// asNobody is a row that needs an account the system refuses a
 		// file to.
 		asNobody bool
+		// unenabled is a refusal for a drop-in systemd would not enable the
+		// unit with, and says so and nothing of ExecStart.
+		unenabled bool
 	}{
 		"the key split from its = by a line end": {files: []file{{at: etc + "override.conf", text: "[Service]\nExecStart\\\n=/usr/local/bin/6net serve --state-dir /srv/elsewhere\n"}},
 			refused: etc + "override.conf", says: "sets ExecStart"},
@@ -166,6 +170,23 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 			refused: etc + "override.conf", says: "sets ExecStart"},
 		"a file the account may not read": {files: []file{{at: etc + "override.conf", text: harmless, unreadable: true}},
 			refused: etc + "override.conf", says: "cannot be read to see whether it sets ExecStart", asNobody: true},
+		"one for a shorter name that sets it, before a vendor's for the unit": {files: []file{{at: prefix + "override.conf", text: sets}, {at: vendor + "override.conf", text: harmless}},
+			refused: prefix + "override.conf", says: "sets ExecStart"},
+		// systemd starts a service with one of these and does not enable it.
+		"a link to nothing": {files: []file{{at: etc + "override.conf", link: "/nonexistent/sixnet-test"}},
+			refused: etc + "override.conf", says: "is a link that leads nowhere", unenabled: true},
+		"a link to nothing, before a vendor's": {files: []file{{at: etc + "override.conf", link: "/nonexistent/sixnet-test"}, {at: vendor + "override.conf", text: sets}},
+			refused: etc + "override.conf", says: "is a link that leads nowhere", unenabled: true},
+		"a vendor's link to nothing, behind one for a shorter name": {files: []file{{at: prefix + "override.conf", text: harmless}, {at: vendor + "override.conf", link: "/nonexistent/sixnet-test"}},
+			refused: vendor + "override.conf", says: "is a link that leads nowhere", unenabled: true},
+		"a link that leads round to itself": {files: []file{{at: etc + "override.conf", link: "override.conf"}},
+			refused: etc + "override.conf", says: "is a link that leads nowhere", unenabled: true},
+		"a link that leads through a file": {files: []file{{at: "/etc/a-file", text: harmless}, {at: etc + "override.conf", link: "../../../a-file/x"}},
+			refused: etc + "override.conf", says: "is a link that leads nowhere", unenabled: true},
+		"a directory by a drop-in's name": {files: []file{{at: etc + "override.conf", dir: true}},
+			refused: etc + "override.conf", says: "is a directory", unenabled: true},
+		"a link to a directory": {files: []file{{at: etc + "override.conf", link: "."}},
+			refused: etc + "override.conf", says: "is a link to a directory", unenabled: true},
 		"something that is no file": {files: []file{{at: etc + "override.conf", link: "/dev/zero"}},
 			refused: etc + "override.conf", says: "cannot be read to see whether it sets ExecStart: it is neither a file nor a link to /dev/null"},
 
@@ -180,10 +201,14 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 		"a vendor's, masked from /run":                              {files: []file{{at: run + "override.conf", link: "/dev/null"}, {at: vendor + "override.conf", text: sets}}},
 		"one for every service, behind the unit's own of its name":  {files: []file{{at: vendor + "override.conf", text: harmless}, {at: every + "override.conf", text: sets}}},
 		"one for a shorter name, behind the unit's own of its name": {files: []file{{at: etc + "override.conf", text: harmless}, {at: prefix + "override.conf", text: sets}}},
-		"a link to nothing":                                         {files: []file{{at: etc + "override.conf", link: "/nonexistent/sixnet-test"}}},
-		"a link to nothing, before a vendor's":                      {files: []file{{at: etc + "override.conf", link: "/nonexistent/sixnet-test"}, {at: vendor + "override.conf", text: sets}}},
-		"a link that leads round to itself":                         {files: []file{{at: etc + "override.conf", link: "override.conf"}}},
-		"a directory by a drop-in's name":                           {files: []file{{at: etc + "override.conf", dir: true}}},
+		"one for a shorter name, before a vendor's for the unit":    {files: []file{{at: prefix + "override.conf", text: harmless}, {at: vendor + "override.conf", text: sets}}},
+		"a link to nothing, for a shorter name":                     {files: []file{{at: prefix + "override.conf", link: "/nonexistent/sixnet-test"}}},
+		"a link to nothing, for every service":                      {files: []file{{at: every + "override.conf", link: "/nonexistent/sixnet-test"}}},
+		"a directory by a drop-in's name, for a shorter name":       {files: []file{{at: prefix + "override.conf", dir: true}}},
+		"a vendor's link to nothing, masked by a file":              {files: []file{{at: etc + "override.conf", text: harmless}, {at: vendor + "override.conf", link: "/nonexistent/sixnet-test"}}},
+		"a vendor's directory, masked by a link to /dev/null":       {files: []file{{at: etc + "override.conf", link: "/dev/null"}, {at: vendor + "override.conf", dir: true}}},
+		"a link to nothing by a name that starts with a dot":        {files: []file{{at: etc + ".a.conf", link: "/nonexistent/sixnet-test"}}},
+		"a link to /dev/null, which masks nothing":                  {files: []file{{at: etc + "override.conf", link: "/dev/null"}}},
 		"a file where a drop-in directory would be":                 {files: []file{{at: "/etc/systemd/system/6net-connector.service.d", text: sets}}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -214,6 +239,12 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 				t.Fatalf("Install = %v, want ErrUnitDropIn", err)
 			}
 			says(t, err, "its drop-in "+filepath.Join(opts.Root, tc.refused)+" "+tc.says, "Nothing was written, and nothing was stopped")
+			if tc.unenabled {
+				says(t, err, "`systemctl enable` refuses a unit with such a drop-in", "Remove the drop-in, run `systemctl daemon-reload`")
+			}
+			if strings.Contains(err.Error(), "ExecStart") == tc.unenabled {
+				t.Errorf("a refusal for a unit systemd would not enable says so, and only another speaks of ExecStart:\n%v", err)
+			}
 			if code, coded := exitcodes.Of(err); coded {
 				t.Errorf("the refusal carries exit code %d, want a plain failure", code)
 			}
@@ -250,7 +281,10 @@ func TestAnInstallReadsTheDropInsSystemdSaysItReads(t *testing.T) {
 		// and raw is its answer as it stands, where that is the test.
 		listed []string
 		raw    *string
-		fails  error
+		// written is how systemd writes a path in its answer, where that is
+		// not as the path stands.
+		written func(path string) string
+		fails   error
 		// refusal is what the refusal says, and plain a refusal that is no
 		// drop-in's: systemd did not answer.
 		refusal []string
@@ -264,10 +298,33 @@ func TestAnInstallReadsTheDropInsSystemdSaysItReads(t *testing.T) {
 			listed: []string{own + "limits.conf", alias + "override.conf"}, refusal: []string{"by another name of the unit, sets ExecStart"}},
 		"one under another name that is no file": {files: []file{{at: alias + "override.conf", link: "/dev/zero"}}, listed: []string{alias + "override.conf"},
 			refusal: []string{"by another name of the unit, cannot be read to see whether it sets ExecStart"}},
-		"one that is not there any more": {listed: []string{alias + "override.conf"},
-			refusal: []string{"which is not there now", "it has not read its units since the file went", "`systemctl daemon-reload`"}},
 		"a name that cannot be told from the answer": {files: []file{{at: alias + "a b.conf", text: sets}}, listed: []string{alias + "a b.conf"},
-			refusal: []string{"is not there now"}},
+			refusal: []string{"whose name cannot be told from its answer"}},
+		"a name in quotes that do not end": {raw: ptr("DropInPaths=\"/etc/systemd/system/a.conf\n"),
+			refusal: []string{"whose name cannot be told from its answer"}},
+		"an escape in quotes that is none of systemd's": {raw: ptr("DropInPaths=\"/etc/systemd/system/\\q.conf\"\n"),
+			refusal: []string{"whose name cannot be told from its answer"}},
+		"one under another name, with a space, which sets it": {files: []file{{at: alias + "a b.conf", text: sets}}, listed: []string{alias + "a b.conf"}, written: quoted,
+			refusal: []string{alias + "a b.conf, which systemd reads for it by another name of the unit, sets ExecStart"}},
+		"one under another name, with a dollar, which sets it": {files: []file{{at: alias + "a$b.conf", text: sets}}, listed: []string{alias + "a$b.conf"}, written: quoted,
+			refusal: []string{alias + "a$b.conf, which systemd reads for it by another name of the unit, sets ExecStart"}},
+		"one under another name, with a backslash, which sets it": {files: []file{{at: alias + `a\x2db.conf`, text: sets}}, listed: []string{alias + `a\x2db.conf`}, written: quoted,
+			refusal: []string{alias + `a\x2db.conf, which systemd reads for it by another name of the unit, sets ExecStart`}},
+		"one with a backslash, as an older systemd writes it, which sets it": {files: []file{{at: alias + `a\x2db.conf`, text: sets}}, listed: []string{alias + `a\x2db.conf`},
+			refusal: []string{alias + `a\x2db.conf, which systemd reads for it by another name of the unit, sets ExecStart`}},
+		"one that is gone, before one that sets it": {files: []file{{at: alias + "b.conf", text: sets}}, listed: []string{alias + "a.conf", alias + "b.conf"},
+			refusal: []string{alias + "b.conf, which systemd reads for it by another name of the unit, sets ExecStart"}},
+
+		// systemd is told to read its units again before the service is
+		// started.
+		"one of the unit's own that is gone":       {listed: []string{own + "override.conf"}},
+		"one under another name that is gone":      {listed: []string{alias + "override.conf"}},
+		"the unit's own, in quotes, with a space":  {files: []file{{at: own + "my limits.conf", text: none}}, listed: []string{own + "my limits.conf"}, written: quoted},
+		"the unit's own, in quotes, with a dollar": {files: []file{{at: own + "a$b.conf", text: none}}, listed: []string{own + "a$b.conf"}, written: quoted},
+		"the unit's own, with a dollar, in none":   {files: []file{{at: own + "a$b.conf", text: none}}, listed: []string{own + "a$b.conf"}},
+		"the unit's own, in quotes, with the rest": {files: []file{{at: own + "a\t\"\\`'(b)*.conf", text: none}}, listed: []string{own + "a\t\"\\`'(b)*.conf"}, written: quoted},
+		"the unit's own, in quotes, one after another": {files: []file{{at: own + "a b.conf", text: none}, {at: own + "c d.conf", text: none}},
+			listed: []string{own + "a b.conf", own + "c d.conf"}, written: quoted},
 		"a piece that is no path": {raw: ptr("DropInPaths=override.conf\n"),
 			refusal: []string{"whose name cannot be told from its answer"}},
 
@@ -301,7 +358,11 @@ func TestAnInstallReadsTheDropInsSystemdSaysItReads(t *testing.T) {
 				}
 				var paths []string
 				for _, path := range tc.listed {
-					paths = append(paths, filepath.Join(opts.Root, path))
+					path = filepath.Join(opts.Root, path)
+					if tc.written != nil {
+						path = tc.written(path)
+					}
+					paths = append(paths, path)
 				}
 				return "DropInPaths=" + strings.Join(paths, " ") + "\n", nil
 			})
@@ -340,3 +401,39 @@ func TestAnInstallReadsTheDropInsSystemdSaysItReads(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// quoted is a path as systemd 252 and 257 write one that has a character of
+// the shell's in it.
+func quoted(path string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`", "\t", `\t`).Replace(path) + `"`
+}
+
+// The names of a systemd's own answer, as 239, 252 and 257 gave it for files
+// by these names. 239 writes a path with a space in it as `[unprintable]`,
+// and that one is not here.
+func TestADropInsNameIsReadBackFromHowSystemdWritesIt(t *testing.T) {
+	const dir = "/etc/systemd/system/zz-one.service.d/"
+	names := []string{"c(x).conf", "d$x.conf", `e\x2df.conf`, `g"h.conf`, "i'j.conf", "k`l.conf", "mé.conf", "n*o.conf", "p%q.conf"}
+	for systemd, tc := range map[string]struct {
+		names  []string
+		answer string
+	}{
+		"239": {names, dir + "c(x).conf " + dir + "d$x.conf " + dir + `e\x2df.conf ` + dir + `g"h.conf ` + dir + "i'j.conf " + dir + "k`l.conf " + dir + "mé.conf " + dir + "n*o.conf " + dir + "p%q.conf"},
+		"252 and 257": {append([]string{"a b.conf"}, append(names[:len(names):len(names)], "r\ttab.conf")...),
+			`"` + dir + `a b.conf" "` + dir + `c(x).conf" "` + dir + `d\$x.conf" "` + dir + `e\\x2df.conf" "` + dir + `g\"h.conf" "` + dir + `i'j.conf" "` + dir + "k\\`l.conf\" " +
+				dir + "mé.conf \"" + dir + `n*o.conf" ` + dir + `p%q.conf "` + dir + `r\ttab.conf"`},
+	} {
+		got, err := dropInPaths(tc.answer)
+		if err != nil {
+			t.Errorf("systemd %s: %v", systemd, err)
+			continue
+		}
+		var want []string
+		for _, name := range tc.names {
+			want = append(want, dir+name)
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("systemd %s wrote\n\t%s\nwhich was read as\n\t%s\nwant\n\t%s", systemd, tc.answer, strings.Join(got, "\n\t"), strings.Join(want, "\n\t"))
+		}
+	}
+}

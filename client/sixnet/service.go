@@ -90,12 +90,12 @@ func (s Service) On(held os.FileInfo) Service {
 
 // Probing is the service asked, besides, whether its daemon holds the lock
 // on the directory that is held open: free answers whether nothing does
-// (state.Store.Free). A daemon holds its directory for as long as it runs.
-// A service that is running, by every name on the directory in hand, while
-// nothing holds that directory, has its daemon on another directory that
-// the name led to when it started, and Supervises and Uninstall refuse it
-// (supervise.ErrDaemonElsewhere). Linux asks; a service that is not
-// running is not asked.
+// (state.Store.Free). Supervises and Uninstall refuse a service that is
+// running, by every name on the directory in hand, when nothing holds that
+// directory and the system's lock table names a process of the service as
+// holding another state directory (supervise.ErrDaemonElsewhere). A
+// directory that is free is no refusal by itself: a daemon may take no lock.
+// Linux asks; a service that is not running is not asked.
 func (s Service) Probing(free func() (bool, error)) Service {
 	s.free = free
 	return s

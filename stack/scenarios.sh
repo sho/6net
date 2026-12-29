@@ -41,6 +41,7 @@ title_u="a device two tenants hold, while one tenant's claim lapses and is renew
 title_v="a place two devices shared ends, by a membership, a link or a path: nothing passes between them, and neither lists the other"
 title_w="a runner's door on a machine two tenants hold: its own organisation's gateway reaches it, nothing of it listens at the machine's address in the other's, and where each tenant has a door there, each one's lease reaches the program whatever the other's door is"
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
+title_y="forty devices registered in one organisation: a device that joins costs the head few reads of the control plane, none is refused, and a path revoked while three join closes at once"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -64,6 +65,10 @@ WITH_ACCOUNTS="g h i j p q r s u"
 # the run when it fails anywhere else, or stops without a step saying why,
 # because that is something else that is wrong; and when it passes, so the
 # lines are removed with the fix. README.md has each one under "What it found".
+
+# What scenario y allows the head for one device joining an organisation of up
+# to forty nodes: reads of a World from the control plane.
+Y_READS_A_JOIN=20
 
 # ---------------------------------------------------------------------------
 
@@ -131,7 +136,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south y-acme"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -174,6 +179,25 @@ joined() { # DEVICE NETWORK
     [ "$(probe "$1" http://probe/addresses | jq length)" -ge 1 ]
 }
 
+# spent_key NAME: what there is to read of a device that stopped because the
+# head refused its key as already used. A key is for one registration, and the
+# device's last line does not say why the head held this one as used. So the
+# device's own last lines are printed, and with them the head's lines for
+# registrations and whatever it warned of. The head's lines name no device:
+# those from the device's last minute are among the last forty. Printed where
+# a failure is, because a step that joins several devices at once shows
+# nothing else of them.
+spent_key() {
+  grep -aq 'authkey already used' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
+  {
+    printf '       %s was refused its key as already used. Its own last lines:\n' "$1"
+    tail -n 20 "$RUN/log/dev-$1.log" | cut -c1-400 | redact | sed 's/^/         /'
+    printf '       The head, of registrations and of what it warned of, last:\n'
+    grep -a 'path=/machine/register\| WRN \| ERR ' "$RUN/log/head.log" 2> /dev/null |
+      tail -n 40 | cut -c1-400 | redact | sed 's/^/         /'
+  } >&2
+}
+
 # given NAME: the path the device's daemon is started with. It is the
 # device's directory, unless a scenario wrote another way of naming it in
 # dev/NAME.given.
@@ -213,8 +237,10 @@ device() {
   launch "$name" "$@"
   until joined "$name" "$net" > /dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
-    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || {
+      spent_key "$name"
       fail "$name stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    }
     sleep 0.3
   done
   took=$((SECONDS - began))
@@ -629,8 +655,10 @@ up() {
   until [ "$(grep -c 'config rev [0-9]* applied' "$RUN/log/dev-$1.log")" -gt "$before" ] &&
     "$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -er .node_id > "$RUN/dev/$1.node"; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$1 did not join"
-    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null || {
+      spent_key "$1"
       fail "$1 stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    }
     sleep 0.3
   done
 }
@@ -3068,8 +3096,10 @@ runner() {
   echo $! > "$RUN/pids/dev-$name"
   until machine_joined "$name" "$net" > /dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
-    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || {
+      spent_key "$name"
       fail "$name stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    }
     sleep 0.3
   done
 }
@@ -3165,6 +3195,44 @@ door_of() {
   door=${found%% *} state=${found#* }
 }
 
+# heard NETWORK DEVICE: when the control plane last heard the device's
+# heartbeat, as the organisation's tenant is told it.
+heard() {
+  api GET "/networks/$1/nodes" |
+    jq -r --arg n "$(node "$2")" '.nodes[] | select(.node_id == $n) | .presence.last_seen_at // ""'
+}
+
+# no_door WHAT NETWORK DEVICE: the control plane hears two more heartbeats of
+# the device, and no runner's door of the device is declared there. A
+# heartbeat is every half minute, so this is a minute at most of them, and two
+# minutes are given.
+no_door() {
+  local what=$1 last seen beats=0 deadline=$((SECONDS + 120)) found
+  last=$(heard "$2" "$3")
+  until [ "$beats" -ge 2 ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$what: the control plane heard $beats heartbeat(s) of $3 in two minutes"
+    sleep 1
+    seen=$(heard "$2" "$3")
+    [ -z "$seen" ] || [ "$seen" = "$last" ] || { beats=$((beats + 1)) last=$seen; }
+  done
+  found=$(api_ok GET "/networks/$2/services?kind=vmrunner&node_id=$(node "$3")" | jq -r '(.services // .) | length')
+  [ "$found" = 0 ] || fail "$what: $found runner's door(s) of $3 are declared there"
+  ok "$what"
+}
+
+# unbound DEVICE SPEC: waits for the machine to say that it binds nothing for
+# the forward.
+unbound() {
+  local deadline=$((SECONDS + 60))
+  until grep -qF "forward $2: nothing bound" "$RUN/log/dev-$1.log"; do
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+      fail "$1's daemon stopped: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$1 does not say that it binds nothing for $2: $(grep -F 'forward ' "$RUN/log/dev-$1.log" | tail -n 2 | cut -c1-300 | tr '\n' ';')"
+    sleep 0.3
+  done
+}
+
 # allowed NETWORK FROM TO PORT: asked, the control plane says the first device
 # may reach that port of the second.
 allowed() {
@@ -3194,7 +3262,7 @@ turned_away() {
 
 scenario_w() {
   local north south socket door state a_n a_s c q ada quin pat open
-  local door_n door_s b_n b_s mine at unnamed named
+  local door_n door_s b_n b_s mine at unnamed named first
   north=$(net w-north)
   socket=$RUN/dev/w1.door
   mkdir -p "$RUN/streams"
@@ -3263,11 +3331,10 @@ scenario_w() {
     fail "the machine bound the door more than once: $(grep -F 'forward ' "$RUN/log/dev-w1.log" | cut -c1-200 | tr '\n' ';')"
   ok "the machine bound the door once, at its address in the door's organisation"
 
-  # A second machine, which each tenant holds as a machine of its own. Its
-  # heartbeat declares a runner's door in each organisation, and each tenant
-  # approves its own. The program is started as before, with a forward that
-  # names no organisation: that is the door of the organisation the machine
-  # joined first.
+  # A second machine, which each tenant holds as a machine of its own. The
+  # program is started as before, with a forward that names no organisation:
+  # that is the door of the organisation the machine joined first, and its
+  # heartbeat says so, so the door is declared there and nowhere else.
   unnamed="vmrunner=$socket"
   runner w4 "$north" "$socket"
   b_n=$(address w4 "$north")
@@ -3286,29 +3353,52 @@ scenario_w() {
   [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-w4.log" | cut -c1-260)"
   b_s=$(TENANT=other address_when_added w4 "$south")
   holds w4 "$b_n" "$b_s"
+  told_after "$at" w4 "it has a place in the other tenant's organisation"
+  TENANT=other no_door "the other tenant holds the machine as its own too, and two heartbeats later no door is declared there: the door of a forward that names no organisation is its home organisation's alone" "$south" w4
+  door_of "$north" w4
+  [ "$door $state" = "$door_n approved" ] || fail "the first tenant's door is $door, $state, and not $door_n, approved"
+  flows "the first tenant's door stands, and its stream flows" w-north
+  kept "the machine bound one door, once, at its address in the organisation it joined first, and kept it through all of that" w4 "$unnamed" "$b_n"
+
+  # The other tenant's door comes of a forward that names its organisation,
+  # by its id: the machine is stopped and started with one, its heartbeat
+  # declares the door there, and until that tenant approves it the machine
+  # binds nothing.
+  named="vmrunner@$south=$socket"
+  stops w4
+  carries w4 "$named"
   TENANT=other door_of "$south" w4
   door_s=$door
   [ "$state" = declared ] || fail "the door the heartbeat declared in the other tenant's organisation is $state, and not declared"
-  told_after "$at" w4 "it has a place in the other tenant's organisation"
-  flows "the other tenant holds the machine as its own too, and its heartbeat declares a door there: the first tenant's stream flows" w-north
+  unbound w4 "$named"
+  ok "started with a forward that names the other tenant's organisation, the machine's heartbeat declares a door there, and until it is approved the machine binds nothing"
+
+  # Both doors stand now. The machine is started with a forward that names
+  # the first tenant's organisation: it serves that door, whatever becomes of
+  # the other.
+  first="vmrunner@$north=$socket"
+  stops w4
+  carries w4 "$first"
+  serving w4 "$first" "$b_n"
+  leased w-north-named "$north" "$door_n"
+  ok "started with a forward that names the first tenant's organisation, the machine binds that door at [$b_n]:7470, and a stream through a lease from that organisation flows"
 
   at=$(revision w4)
   TENANT=other api_ok PUT "/networks/$south/services/$door_s/approval" > /dev/null
   told_after "$at" w4 "the other tenant approved its door"
-  flows "the other tenant approves its door: the first tenant's stream flows" w-north
+  flows "the other tenant approves its door: the first tenant's stream flows" w-north-named
   leased w-north-again "$north" "$door_n"
   ok "and a new lease from the first tenant's organisation reaches the program"
   TENANT=other unreached "a lease from the other tenant's organisation, for its door, is given and reaches no program: the door the machine serves is the first tenant's" w-south-early "$south" "$door_s"
-  kept "the machine bound one door, once, at its address in the organisation it joined first, and kept it through all of that" w4 "$unnamed" "$b_n"
+  kept "the machine bound the first tenant's door once, at its address there, and kept it through all of that" w4 "$first" "$b_n"
 
-  # The program is started again, with a forward that names the other
-  # tenant's organisation, by its id. It is that organisation's door alone.
-  named="vmrunner@$south=$socket"
+  # The program is started again, with the forward that names the other
+  # tenant's organisation. It is that organisation's door alone.
   stops w4
   carries w4 "$named"
   serving w4 "$named" "$b_s"
   TENANT=other leased w-south "$south" "$door_s"
-  ok "started with a forward that names the other tenant's organisation, the machine binds that door at [$b_s]:7470, and a stream through a lease from that organisation flows"
+  ok "started again with the forward that names the other tenant's organisation, the machine binds that door at [$b_s]:7470, and a stream through a lease from that organisation flows"
 
   # The first tenant's door is approved still, and is not the one served.
   # Then the first tenant removes it.
@@ -3320,6 +3410,115 @@ scenario_w() {
   TENANT=other leased w-south-again "$south" "$door_s"
   ok "and a new lease from the other tenant's organisation reaches the program"
   kept "the machine bound the named organisation's door once, at its address there, and kept it" w4 "$named" "$b_s"
+
+  # The first machine is a person's device in the other tenant's
+  # organisation, and a person's device may declare no runner's door. Started
+  # with a forward that names that organisation, its heartbeat says the door
+  # is for it: none is declared there or anywhere, the heartbeat is taken,
+  # and the control plane's log says why.
+  stops w1
+  carries w1 "vmrunner@$south=$socket"
+  unbound w1 "vmrunner@$south=$socket"
+  TENANT=other no_door "a machine that is a person's device in the organisation its forward names declares no door there" "$south" w1
+  grep -qF "node $(node w1) advertised vmrunner for organization $south, where it may not be declared" "$RUN/log/control.log" ||
+    fail "the control plane's log does not say that w1 advertised a door where it may not be declared"
+  ok "and the control plane's log says that the door was advertised for an organisation where it may not be declared"
+}
+
+# ---------------------------------------------------------------------------
+# y. Many devices registered at the head, and what a join and a revoke cost.
+
+# head_asked: how many Worlds the head has read from the control plane so far
+# in this run, and how many of those reads were refused, as "READS REFUSED".
+# Counted from the control plane's log, as head_calls counts.
+head_asked() {
+  LC_ALL=C awk '
+    / GET \/overlay\/head\/world\// { asked[$2] = 1; reads++ }
+    / Sent 429 / && ($2 in asked) { refused++ }
+    END { printf "%d %d\n", reads, refused }' "$RUN/log/control.log"
+}
+
+# together NETWORK PERSON NAME...: the devices join at the same time, and the
+# scenario ends if one does not.
+together() {
+  local net=$1 who=$2 name pids=
+  shift 2
+  for name in "$@"; do
+    (device "$name" "$net" "$who" > /dev/null) &
+    pids="$pids $!"
+  done
+  for name in $pids; do
+    wait "$name" || exit 1
+  done
+}
+
+# switched_off NAME...: stops each device's daemon. The device stays
+# registered: the control plane and the head hold it as they did.
+switched_off() {
+  local name
+  for name in "$@"; do
+    kill -TERM "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || true
+    rm -f "$RUN/pids/dev-$name"
+  done
+}
+
+# The head holds a World for every node registered with it, whether or not the
+# node's device runs, and it is the head's reads of them that the control plane
+# limits (head_calls). So the organisation is filled to forty nodes, with two
+# devices running, and what is measured is what one more join costs the head,
+# and whether a path revoked while devices join still closes at once.
+scenario_y() {
+  local net crowd a b c path i before now reads refused each
+  net=$(net y-acme)
+  device y1 "$net" "$(person y-ada "$net")"
+  device y2 "$net" "$(person y-bob "$net")"
+  a=$(address y1 "$net")
+  b=$(address y2 "$net")
+  listen y2 "$b" 8080
+  path=$(share y2 "$net" 8080 y1)
+  reaches "the shared port answers" y1 "$a" y2 "$b" 8080
+
+  # Thirty-three more, three at a time, each switched off once it has joined.
+  # With the gateway and the two that run that is thirty-six nodes.
+  crowd=$(person y-crowd "$net")
+  before=$(head_asked)
+  i=1
+  while [ "$i" -le 33 ]; do
+    together "$net" "$crowd" "y-c$i" "y-c$((i + 1))" "y-c$((i + 2))"
+    switched_off "y-c$i" "y-c$((i + 1))" "y-c$((i + 2))"
+    i=$((i + 3))
+  done
+  now=$(head_asked)
+  reads=$((${now% *} - ${before% *}))
+  each=$((reads / 33))
+  [ "$each" -le "$Y_READS_A_JOIN" ] ||
+    fail "thirty-three devices joined and the head read the control plane $reads times, $each for each: $Y_READS_A_JOIN is allowed"
+  ok "thirty-three devices joined, and each cost the head $each reads of the control plane ($Y_READS_A_JOIN are allowed)"
+
+  # Three more join at once, which makes forty nodes with the gateway, and
+  # the path is revoked three seconds into their joining.
+  (together "$net" "$crowd" y-l1 y-l2 y-l3) &
+  i=$!
+  sleep 3
+  api_ok DELETE "/networks/$net/reach/$path" > /dev/null
+  closes "its path was revoked while three devices joined" y1 "$a" "$b" 8080
+  [ "$took" -le 10 ] ||
+    fail "a path revoked while three devices joined closed after $took s, and 10 s is allowed"
+  ok "a path revoked while three devices joined closed after $took s"
+  wait "$i" || exit 1
+
+  # A device that joined in that crowd is told of a path as any other is.
+  c=$(address y-l3 "$net")
+  listen y-l3 "$c" 8081
+  share y-l3 "$net" 8081 y1 > /dev/null
+  reaches "a device that joined among them is reached on a port it then shares" y1 "$a" y-l3 "$c" 8081
+
+  now=$(head_asked)
+  reads=$((${now% *} - ${before% *}))
+  refused=$((${now#* } - ${before#* }))
+  [ "$refused" -eq 0 ] ||
+    fail "the control plane refused the head $refused of the $reads reads it made while the organisation filled"
+  ok "the head read the control plane $reads times while the organisation filled to forty nodes, and none was refused"
 }
 
 # ---------------------------------------------------------------------------
@@ -3336,11 +3535,13 @@ stop_devices() {
 # remove_devices: lets go of every device the scenarios so far have left, for
 # each tenant that has it. The control plane then takes the node from the head
 # too. Without this a scenario's devices stay registered when it ends, stopped
-# and never asked after again, and the head goes on reading the World of every
-# one of them from the control plane each time it builds a map: by the middle
-# of a whole run it asked more often than the control plane answers it, and a
-# scenario failed for what an earlier one had left (README.md, "What it
-# found").
+# and never asked after again. The head this was written for went on reading
+# the World of every one of them from the control plane each time it built a
+# map: by the middle of a whole run it asked more often than the control plane
+# answers it, and a scenario failed for what an earlier one had left
+# (README.md, "What it found"). The head the lock names now reads a node when
+# it changes, and the devices are still removed: a scenario should meet what
+# it made and nothing else.
 #
 # It runs as the next scenario begins and not as one ends, so a stack that is
 # kept still has the devices of its last scenario. Letting go of a device that
@@ -3365,10 +3566,12 @@ remove_devices() {
 
 # head_calls: how often the head asked the control plane in this run, how
 # often in its busiest minute, and how often it was refused. It is said at the
-# end of every run and fails nothing. The control plane answers the head 600
-# times a minute (control/config/config.exs) and refuses it after that, so the
-# figures are printed where a rise in them is seen before it is a failure.
-# They are counted from the control plane's log.
+# end of every run, and a run in which the head was refused at all fails. The
+# control plane answers the head 600 times a minute (control/config/config.exs)
+# and refuses it after that. A head that is refused learns late what it asked
+# after, and the scenario that then fails is whichever was waiting, not the
+# one that made the head ask (README.md, "What it found"). The figures are
+# counted from the control plane's log.
 head_calls() {
   [ -s "$RUN/log/control.log" ] || return 0
   LC_ALL=C awk '
@@ -3377,13 +3580,17 @@ head_calls() {
     END {
       for (m in minute) if (minute[m] > most) most = minute[m]
       printf "HEAD  asked the control plane %d times: %d in its busiest minute, of the 600 a minute it is answered, and %d refused\n", total, most, refused
+      if (refused) {
+        printf "FAIL  the control plane refused the head %d times: it asked more often than it is answered\n", refused
+        exit 1
+      }
     }' "$RUN/log/control.log"
 }
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
 # Scenario v runs last: it leaves an organisation without its gateway.
-ORDER="f a b c d e k l m n w g h i j p q r s u x t v"
+ORDER="f a b c d e k l m n w g h i j p q r s u x y t v"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
@@ -3448,6 +3655,6 @@ run_scenarios() { # "a,c" or nothing for all
     sed 's/^/SEEN  /' "$RUN/seen"
   fi
   say
-  head_calls
+  head_calls || failed=1
   return "$failed"
 }

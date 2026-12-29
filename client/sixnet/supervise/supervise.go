@@ -33,16 +33,17 @@ var (
 	ErrUnitElsewhere = internal.ErrUnitElsewhere
 	// ErrUnitDropIn is an Install with an enrollment to stage refused,
 	// before anything is written or stopped, because a drop-in of the unit
-	// sets ExecStart, or cannot be read to see that it sets none: systemd
-	// would start what the drop-in says, whatever the unit says. The error
-	// names the drop-in.
+	// sets ExecStart, or cannot be read to see that it sets none (systemd
+	// would start what the drop-in says, whatever the unit says), or because
+	// one of the unit's own is a link that leads nowhere or a directory
+	// (systemd would not enable the unit). The error names the drop-in.
 	ErrUnitDropIn = internal.ErrUnitDropIn
 	// ErrDaemonElsewhere is an Install with an enrollment to stage refused,
 	// before anything of the installation is written or stopped, because
-	// the installed service has a daemon and nothing holds the state
-	// directory the install was given: the daemon is on another directory,
-	// which the unit's name for this one led to when it started. Linux
-	// only.
+	// nothing holds the state directory the install was given and the
+	// system's lock table names a process of the installed service as
+	// holding another, which the error names. A service whose daemon the
+	// table shows on no other directory is not refused. Linux only.
 	ErrDaemonElsewhere = internal.ErrDaemonElsewhere
 )
 

@@ -1207,15 +1207,16 @@ func (o Options) notLoadedMasked(unitPath string) error {
 }
 
 // ErrUnitDropIn is an install with an enrollment to stage refused because a
-// drop-in of the unit sets ExecStart, or cannot be read to see that it sets
-// none. It is refused before anything is written or stopped
-// (dropInsLeaveCommand).
-var ErrUnitDropIn = errors.New("a drop-in of the unit sets ExecStart, or cannot be read to see that it sets none")
+// drop-in of the unit sets ExecStart, cannot be read to see that it sets
+// none, or is no file, which keeps systemd from enabling the unit. It is
+// refused before anything is written or stopped (dropInsLeaveCommand).
+var ErrUnitDropIn = errors.New("a drop-in of the unit is in the way of the install")
 
-// dropInsLeaveCommand is nil unless a drop-in of the unit sets ExecStart, or
-// one cannot be read to see whether it does. It is asked of an install that
-// has an enrollment to stage, on Linux, before anything is written, whether
-// or not a unit is there yet: a drop-in needs none.
+// dropInsLeaveCommand is nil unless a drop-in of the unit sets ExecStart, one
+// cannot be read to see whether it does, or one of the unit's own is a link
+// that leads nowhere or a directory (ownDropInsAreFiles). It is asked of an
+// install that has an enrollment to stage, on Linux, before anything is
+// written, whether or not a unit is there yet: a drop-in needs none.
 //
 // systemd starts the service with what a drop-in's ExecStart says, in place
 // of the unit's command or after it. The install writes the unit for the
@@ -1249,6 +1250,9 @@ func (o Options) dropInsLeaveCommand(unitPath string) error {
 	unit := filepath.Base(unitPath)
 	read, err := dropInsSetNoExecStart(o.Root, unit)
 	if err == nil {
+		err = ownDropInsAreFiles(o.Root, unit)
+	}
+	if err == nil {
 		err = o.loadedDropInsSetNoExecStart(unit, read)
 	}
 	switch {
@@ -1257,6 +1261,10 @@ func (o Options) dropInsLeaveCommand(unitPath string) error {
 	case errors.Is(err, errDropInsUnasked):
 		// Plain, as systemd not answering is everywhere else in an install.
 		return fmt.Errorf("supervise: of the unit %s, %w. That is asked before an install with an enrollment writes anything. Nothing was written, and nothing was stopped", unit, err)
+	case errors.Is(err, errDropInNoFile):
+		return fmt.Errorf("supervise: %w: of the unit %s, %v. `systemctl enable` refuses a unit with such a drop-in, so an install that stopped the service could not start it again. "+
+			"Nothing was written, and nothing was stopped. Remove the drop-in, run `systemctl daemon-reload`, and run the install again",
+			ErrUnitDropIn, unit, err)
 	}
 	return fmt.Errorf("supervise: %w: of the unit %s, %v. systemd starts the service with what a drop-in's ExecStart says, whatever the unit says, "+
 		"so an install that put an enrollment in %s and started the service could not say which daemon it had started, or on which directory. "+
@@ -1792,8 +1800,8 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			return nil
 		}
 		return fmt.Errorf("supervise: %s is running (process %d), and %w: nothing holds %s, and the system's lock table names process %d, which is that service's, as holding %s. "+
-			"The unit names the directory this install was given by a path that leads to it now, and led to the other when the daemon started. "+
-			"This install would stop that daemon and start one on the directory the name leads to now, and the device the daemon runs would have nothing running it. "+
+			"The unit names the directory this install was given, and the path it names it by led to the other when the daemon started. "+
+			"This install would stop that daemon and start one on the directory it was given, and the device the daemon runs would have nothing running it. "+
 			"%s. Restart the service (`systemctl restart %s`), so that it runs where its unit says, or stop it, and run the install again",
 			unit, pid, ErrDaemonElsewhere, o.StateDir, elsewhere.PID, o.named(elsewhere), nothingInstalled, service)
 	}
@@ -1816,8 +1824,9 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 		return nil
 	}
 	said := fmt.Sprintf("The system's lock table names %s as what took its lock, and that is no process of the installed service: "+
-		"the service's daemon is process %d, and what holds the directory was not started by it and is not in its control group. "+
-		"This install would stop the service and could not take this directory after. %s. Stop what holds the directory, and run install again",
+		"the service's main process is %d, and what holds the directory was not started by it and is not in its control group. "+
+		"An install takes the directory once it has stopped the service, and stopping the service need not end a process that is not the service's. "+
+		"%s. Stop what holds the directory, or the service if it is the service that runs it, and run install again",
 		strings.Join(others, " and "), pid, nothingInstalled)
 	if onAnother {
 		said += fmt.Sprintf(". The service's own daemon holds %s (process %d): restart the service (`systemctl restart %s`) so that it runs where its unit says",
