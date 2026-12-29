@@ -56,6 +56,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.ComputerNodes
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.EgressSelection
+  alias Sixnet.Overlay.FarEndsWorker
   alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Kinds
@@ -66,7 +67,6 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.NodeServiceReducer
   alias Sixnet.Overlay.OrgEgressEvent
-  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
@@ -1450,23 +1450,32 @@ defmodule Sixnet.Overlay.Services do
   # its service standing appends nothing and so never comes here, which is
   # every heartbeat of a runner but its first.
   #
-  # They are queued behind every other render (`RenderWorker.behind/0`). The
-  # host's own, queued before these, is what stops the port being reached: its
-  # filter is the one that enforces. A far end's World says only where it may
-  # go, and until its render runs it is told of a port its packets are dropped
-  # at. There is one of these for every node of the network for each such
-  # event, so ten runners declaring in a network of three hundred queue three
-  # thousand, and at the same priority as everything else another
-  # organization's render would wait behind all of them.
+  # They are not queued here. One job is, `Sixnet.Overlay.FarEndsWorker`, in
+  # this transaction, and it queues them when it runs. Ten runners declaring
+  # in a network of three hundred insert ten rows from ten heartbeats, and
+  # each run of a fan-out queues at most one waiting render for each node.
+  # Runs started together may each queue one, and a node's first render
+  # cancels its others that wait.
+  #
+  # The fan-out queues them behind every other render
+  # (`RenderWorker.behind/0`). A pass of the reconciler that comes between
+  # this commit and the fan-out's run queues them at 0, as it does any node
+  # owed a render, and the fan-out leaves them there. They may wait because
+  # the host's own render, queued above, is what stops the port being reached:
+  # its filter is the one that enforces. A far end's World says only where it
+  # may go, and until its render runs it is told of a port its packets are
+  # dropped at.
+  #
+  # A fan-out that is not inserted raises, and takes the event with it: it is
+  # not one of the answers that say nothing moved.
   defp enqueue_far_ends(previous, %NodeService{organization_id: org_id} = service) do
     moved = Enum.uniq([Compiler.shut_port(previous), Compiler.shut_port(service)])
 
     with [_before, _after] <- moved,
          policy = Policies.parsed_by_org([org_id])[org_id],
-         true <- Enum.any?(moved, &names_shut_port?(policy, &1)),
-         {:ok, own} <- RenderWorker.enqueue_organization(org_id, RenderWorker.behind()),
-         {:ok, linked} <- OrgLinks.enqueue_consumers(org_id, RenderWorker.behind()) do
-      {:ok, own ++ linked}
+         true <- Enum.any?(moved, &names_shut_port?(policy, &1)) do
+      {:ok, fan_out} = FarEndsWorker.enqueue(org_id)
+      {:ok, [fan_out]}
     else
       _nothing_moved -> {:ok, []}
     end
