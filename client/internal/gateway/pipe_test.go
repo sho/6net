@@ -1024,3 +1024,32 @@ func benchPair(b *testing.B) (near, far net.Conn) {
 	}
 	return near, <-accepted
 }
+
+// A lease the gateway gives up is closed towards its service then, and not
+// when the service next says something or the limit has passed again: with a
+// service that neither takes nor says anything, the lease is over and its
+// slot is back at once. The limit here is an hour, so that nothing else
+// ends it.
+func TestALeaseTheGatewayGivesUpIsClosedTowardsItsServiceThen(t *testing.T) {
+	d := newDoor(t)
+	d.lease.Silence = time.Hour
+	d.open(acmeDatabase)
+
+	var held *carried
+	d.lease.mu.Lock()
+	for c := range d.lease.leases {
+		held = c
+	}
+	d.lease.mu.Unlock()
+	if held == nil {
+		t.Fatal("the gateway holds no lease, with one open")
+	}
+
+	d.lease.abandon(held, serviceTookNothing)
+	settled(t, "the slot of a lease the gateway gave up comes back, with its service saying nothing", func() bool {
+		return d.taken() == 0 && d.charged("acme") == 0
+	})
+	if said := d.log.String(); !strings.Contains(said, "the service took nothing of what its caller sent for 1h0m0s") {
+		t.Errorf("the gateway did not say that it gave the lease up, and why; it said:\n%s", said)
+	}
+}
