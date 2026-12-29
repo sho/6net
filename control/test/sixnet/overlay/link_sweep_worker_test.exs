@@ -936,3 +936,61 @@ defmodule Sixnet.Overlay.LinkSweepWorkerRefusedTest do
     end
   end
 end
+
+defmodule Sixnet.Overlay.LinkSweepWorkerCallsTest do
+  @moduledoc """
+  What a pass of the sweep asks of the writer of guests. The writer changes
+  nothing for a guest that is as it should be, and takes the consumer's grant
+  lock to find that out, so a pass asks it only for one that is not.
+
+  Not `async`: a function's calls are traced for the whole node.
+  """
+
+  use SixnetWeb.ConnCase, async: false
+
+  import Sixnet.OrgLinkFixtures
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Repo
+  alias Sixnet.TracedCalls
+
+  defp asked_for do
+    writer = {Grants, :ensure_link_guest, 5}
+    calls = TracedCalls.during([writer], fn -> OrgLinks.sweep(Actor.system(:link_sweep)) end)
+
+    for %{arguments: [_actor, node_id, _consumer, link_id, _name]} <- calls,
+        do: {node_id, link_id}
+  end
+
+  test "none for a device that is there by another active link, and one when that link ends" do
+    ctx = linked!()
+    [host] = ctx.hosts
+
+    second = network!(ctx.cred)
+
+    {:ok, _grant} =
+      Grants.grant(Actor.system(:test), Repo.get!(Node, host), Repo.get!(Network, second))
+
+    call!(ctx.cred, :put, "/networks/#{second}/policy", 200, %{
+      policy:
+        ~s({ "exports": [ { "to": "#{ctx.acme_org.slug}", "dst": ["*"], "ip": ["tcp:5432"] } ] })
+    })
+
+    %{"link" => %{"id" => link}, "token" => token} =
+      call!(ctx.cred, :post, "/networks/#{second}/links", 201, %{
+        consumer_slug: ctx.acme_org.slug
+      })
+
+    call!(ctx.cred, :post, "/networks/#{ctx.acme}/links/accept", 200, %{token: token})
+    assert asked_for() == []
+
+    call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)
+    assert asked_for() == [{host, link}]
+    assert asked_for() == []
+  end
+end

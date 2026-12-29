@@ -367,8 +367,8 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
       assert %NodeGrant{link_id: nil, status: :active} = grant(phone, ctx.acme)
 
       call!(ctx.cred, :delete, "/networks/#{ctx.acme}/members/#{ctx.ops_id}", 200)
+      # Before any pass of the sweep, which writes a name again that is not so.
       {:ok, _counts} = UserGrants.reconcile(ctx.ops_id)
-      sweep()
 
       assert %NodeGrant{status: :active, link_id: link, dns_label: name} = grant(phone, ctx.acme)
       assert {link, name} == {second.link, "#{grant(phone, second.provider).dns_label}.#{slug}"}
@@ -602,6 +602,16 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
       settle()
       assert names_told(ctx, phone) == [own.dns_label]
       assert names() =~ "0 places"
+    end
+
+    test "are read from the last event that has a name", ctx do
+      reactivated!(ctx, %{"link_id" => ctx.link_id})
+      given = place(ctx).dns_label
+      assert names() =~ "0 places"
+
+      named_in_the_row!(place(ctx), "another")
+      assert names(rewrite: true) =~ "  another (node #{ctx.host}): #{given} by its events\n"
+      assert place(ctx).dns_label == given
     end
 
     test "are an ended place's as well", ctx do

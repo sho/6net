@@ -1282,9 +1282,10 @@ defmodule Sixnet.Release do
 
   and with `rewrite: true` a last line that says how many it rewrote and how
   many were refused, with a `REFUSED` line for each of those: its node, its
-  network and the kind of error. A place is refused where another still has its
-  name, so run it again. Rewriting appends no event, and queues a render of each
-  node whose documents have the name.
+  network and the kind of error. A place whose name another device has is
+  refused and is left as it is. Each run asks again for every place it lists.
+  Rewriting appends no event, and queues a render of each node whose documents
+  have the name.
   """
   def misnamed_places(opts \\ []) do
     {places, rewritten} =

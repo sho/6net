@@ -445,7 +445,7 @@ owner in the other two, 500 people a pass. A device that becomes its owner's
 own while instances of the release before this one still serve may be named with
 a number after its name. There is nothing to do about it: that is its name from
 then on. A place that such an instance writes to after it has changed hands may
-show the name it had before: step 4 puts that right. The sweep also gives a
+show the name it had before: step 4 lists those. The sweep also gives a
 place by a link the name of its link's provider, `<name>.<provider-slug>`, where
 it has another provider's, or has the slug written otherwise than the provider
 has it. Its timeline has a `reactivated` for that, and a rule written for the
@@ -469,7 +469,8 @@ have each written again from its events, and its renders queued:
 
     bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
 
-A place is `REFUSED` where another still has its name: run it again.
+A place whose name another device has is listed as `REFUSED` and is left as it
+is. Each run asks again for every place it lists.
 
 ### A reopen gives each machine and runtime its place, at the deploy that first has that rule
 
