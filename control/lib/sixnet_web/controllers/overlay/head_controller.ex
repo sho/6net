@@ -27,7 +27,9 @@ defmodule SixnetWeb.Overlay.HeadController do
       against a key the node has moved on from, an enrollment somebody has
       already ended, a person or machine no longer in the network its key was
       minted for (`not_in_network`), a node key or head node id another node
-      holds (`conflict`), a key that is not a computer's on a session head
+      holds, or a rotation to a node key that is on record already, whichever
+      node it is on record for (`conflict`, which does not say whose it is), a
+      key that is not a computer's on a session head
       marked as through the computer listener (`computer_listener: true`,
       `not_a_computer`), or a World asked for on a node the renderer has not
       written yet. All but the last are for a human to look at; the last one is
@@ -271,17 +273,27 @@ defmodule SixnetWeb.Overlay.HeadController do
   defp registered(conn, {:error, :subject_not_in_organization}),
     do: refuse(conn, 409, "not_in_network")
 
-  # The database refusing a second holder of a node key or head node id. Any
-  # other invalid row is our own bug and still raises.
-  defp registered(conn, {:error, %Ecto.Changeset{errors: errors}} = result) do
-    if Enum.any?(errors, fn {_field, {_message, opts}} -> opts[:constraint] == :unique end),
-      do: refuse(conn, 409, "conflict"),
-      else: raise("a registration was not recorded: #{inspect(result)}")
-  end
+  # The database refusing a second holder of a node key or head node id.
+  defp registered(conn, {:error, %Ecto.Changeset{}} = result),
+    do: conflict(conn, result, "a registration")
 
   defp rotated(conn, :ok), do: send_resp(conn, 204, "")
   defp rotated(conn, {:error, :unknown_node}), do: refuse(conn, 404, "unknown_node")
   defp rotated(conn, {:error, :refused}), do: refuse(conn, 409, "refused")
+
+  # The database refusing to record a node key twice. A key a node has moved on
+  # from stays on record, that node's own included.
+  defp rotated(conn, {:error, %Ecto.Changeset{}} = result),
+    do: conflict(conn, result, "a rotation")
+
+  # A row the database refused as a second of its kind is a conflict, and the
+  # answer does not say with what. Any other invalid row is our own bug and
+  # raises.
+  defp conflict(conn, {:error, %Ecto.Changeset{errors: errors}} = result, what) do
+    if Enum.any?(errors, fn {_field, {_message, opts}} -> opts[:constraint] == :unique end),
+      do: refuse(conn, 409, "conflict"),
+      else: raise("#{what} was not recorded: #{inspect(result)}")
+  end
 
   defp document(nil), do: nil
   defp document(%WorldRevision{rendered: rendered}), do: rendered

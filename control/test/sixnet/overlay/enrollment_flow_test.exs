@@ -568,6 +568,20 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
       assert [%NodeKey{active_until: nil}] = keys(ctx.node)
     end
 
+    test "a key on record already is an invalid row, and nothing is kept of it", ctx do
+      first = ctx.callback.node_key
+      open = "nodekey:rotated-#{unique()}"
+      rotation = %{head_node_id: ctx.node.head_node_id, old_key: first, new_key: open}
+      assert :ok = EnrollmentFlow.rotate(rotation)
+      held = keys(ctx.node)
+
+      assert {:error, %Ecto.Changeset{errors: [node_key: {_message, opts}]}} =
+               EnrollmentFlow.rotate(%{rotation | old_key: open, new_key: first})
+
+      assert opts[:constraint] == :unique
+      assert keys(ctx.node) == held
+    end
+
     test "a head node id naming no node is refused", ctx do
       assert {:error, :unknown_node} =
                EnrollmentFlow.rotate(%{
