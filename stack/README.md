@@ -12,18 +12,19 @@ It needs Go, Elixir and Erlang (the versions `control/` needs), `git`, `curl`,
 `jq` and `openssl`, and PostgreSQL 18: either `initdb` on `PATH`, or a database
 it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABASE`.
 It needs no root, no TUN device and no Docker. The first run builds the head
-and the relay and takes some minutes. Later runs take about twenty-seven minutes
-on a Mac: about fifteen for scenarios a to f, k to n, t, v and x
-(`--no-accounts`), of which v and x are about three each, and about twelve for
-g to j and p to s (`--accounts`).
+and the relay and takes some minutes. Later runs take about twenty-nine minutes
+on a Mac: about seventeen for scenarios a to f, k to n, t and v to y
+(`--no-accounts`), of which v and x are about three each and y about two, and
+about twelve for g to j and p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
 scenario: `PASS`, `FAIL`, or `XFAIL` for one marked in
 [`scenarios.sh`](scenarios.sh) as expected to fail because the product is
 [wrong](#what-it-found) (none is, now). It exits 0 only if nothing failed.
-The last line, `HEAD`, says how often the head asked the control plane in the
-run, how often in its busiest minute, and how often it was
-[refused](#what-it-found).
+The `HEAD` line at the end says how often the head asked the control plane in
+the run, how often in its busiest minute, and how often it was
+[refused](#what-it-found). A run in which it was refused at all fails, and a
+`FAIL` line under it says so.
 
 A mark names the step that is expected to fail, and says what is wrong. The
 scenario is `XFAIL` only when it fails at that step. If it fails at another
@@ -51,7 +52,7 @@ told to.
 The control plane has three tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n, t and v to x drive
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to n, t and v to y drive
   `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
@@ -131,6 +132,7 @@ and holds open, and not on requests.
 | v | A place two devices shared ends, and each time nothing should pass between them and neither should list the other, within the half minute the harness allows; the seconds it took are printed. A person with two devices has their membership ended, by the call a tenant makes and with no device removed: the control plane says neither device may reach the other, neither does, and both stop by themselves as revoked. One of two people has theirs ended: nothing passes either way, the other person's device stops listing theirs and runs on. An organisation exports two devices to another over a [link](../docs/policy.md#links-between-organisations), and the link is revoked: the device that reached them reaches and lists neither, and each holds only its own organisation's address again. Paths are revoked while a device [waits for a gateway](#a-gateway-that-is-not-there): to a device that waits, from one that waits, between two that wait, and to one that waits from a device that keeps another path to it; the device that waits should stop listing a peer it has no path with, and should still reach the listener of the gateway it waits for. Last, a device's only place is ended and the device is [not removed](#a-gateway-that-is-not-there): nothing should pass to it or from it, no peer should list it, and it should hold no address and list no peer while its daemon runs on. This scenario runs last |
 | w | A runner's door, on a machine that two tenants hold. A machine of the scripted tenant's own joins as a runner's host does, with the daemon's `--forward vmrunner=SOCKET`, and a program that knows nothing of 6net listens on the socket. Its heartbeat declares the door, and until the tenant approves it the machine binds nothing and says so. Approved, the machine says that it serves the door at its address in the organisation, port 7470, and a stream through a lease from the organisation's gateway flows to the program. The organisation is then given a policy that opens every port of every device to every device: another device there reaches another port of the machine, the control plane says it may not reach the door's, and it does not. The machine is then added to an organisation of the other tenant's, with an enrolment that tenant minted for a person of its own and `6net join`: it is the same node, with a second address. That organisation has the same open policy and no door, so its rules let its own device in at port 7470 of the machine's address there, and the control plane, asked, says so: a door is its own organisation's, and [another organisation's policy](../docs/policy.md#what-a-policy-can-and-cannot-do) governs the machine's address there. The other tenant's device reaches a port a program listens on at that address, and a request to port 7470 there is refused by the machine at once, three times running, which is a machine with nothing listening and not a request the overlay dropped. The stream through the door's own gateway flowed throughout, a new lease reaches the program, and the machine's log has bound the door once. A second machine of the scripted tenant's own then joins in the same way, its door is approved and a stream through a lease flows. The other tenant makes the machine one of its own machines too, with a machine's enrolment and `6net join`, so the machine's heartbeat declares a door in that organisation as well, and that tenant approves it. After each of those the first tenant's stream is still flowing, a new lease from the first tenant's organisation reaches the program, and the machine's log has bound one door, once, at its address in the organisation it joined first: a forward that names no organisation is its home organisation's. A lease from the other tenant's organisation, for the door approved there, is given by the gateway and reaches no program. The machine is then stopped and started with `--forward vmrunner@ORGANISATION=SOCKET`, naming the other tenant's organisation by its id. It binds that door at its address there, a stream through a lease from that organisation flows, and a lease from the first tenant's organisation, whose door is approved still, reaches no program. The first tenant then removes its own door: the stream is still flowing, a new lease from the other tenant's organisation reaches the program, and the log has bound the named door once and kept it |
 | x | A connection that is open already when access to it is withdrawn. Two devices are each in two organisations, and two more are started as a node is that was told to leave such connections open. Six streams are opened and held, with a line each way every second: two between the first two devices in the first organisation, each on a path of its own, one between them in the second, one from a program on this machine through a gateway lease into each organisation, and one between the two devices told to leave theirs open. First what must close nothing. The tenant gives its claim on the dialling device twenty seconds and renews it after ten; the control plane is stopped where it stands for thirty seconds, and then the head; and after the control plane's job that finds a claim due has had its minute, all six streams still flow and none has gone five seconds without a line. Then what must close a connection, within ten seconds and at both ends, with an error at each, and at one end at least an error that says access to it was withdrawn (the lease's stream apart, which is last here). A path is revoked while the other still joins the two devices: its stream is closed and no new connection is let in on the port, while every other stream goes on. The path is given back: a new connection opens on it, and the closed one stays closed and delivers nothing that was written to it since. A path between the two devices told to leave theirs open is revoked: no new connection is let in, and eleven seconds later neither end of the open one has been told anything. The dialling device's person leaves the first organisation: the remaining stream there is closed, the same device's stream in the second organisation goes on, and its daemon keeps running. A service a lease is open to is removed: that lease's stream is closed, and the lease into the other organisation goes on. Three things close such a lease, the device's node, the gateway's node, and the gateway itself when the service leaves its directory, and whichever is first somebody must have said why: either an end is told that access to it was withdrawn or, when the gateway closes it before the device does and both ends read the end of the stream and no more, the gateway's log says so, of that lease by its two addresses, its port and its node service, or of that connection by its two addresses and its port; a stream that ended with none of these fails. Then the head is stopped where it stands, so that no node is given other rules, and the service the other lease is open to is removed: that lease is closed all the same, by the gateway, which holds a lease to its own directory, and there only the gateway's line about the lease will do; the stream between the two devices in that organisation goes on. Last the service is declared again, a lease is opened to it, and the gateway is stopped and started as a deploy of it does, with nothing withdrawn: the lease is closed at both ends within the bound, the device's end was told by the gateway that stopped (it read the end of the stream, or its reading ended before that gateway was gone: a gateway that stops and tells nobody leaves the device's end to read a reset from the one started next, seconds later and still inside the bound), and the gateway says it closed one lease as it stopped. Every device here has no interface, so every connection is one the client itself holds |
+| y | Forty nodes registered in one organisation, and what a device joining and a path revoked cost the head. The head holds a World for every node registered with it, whether or not the node's device runs, and the control plane answers the head 600 times a minute. Two devices run, and one reaches a port the other shares. Thirty-three more join, three at a time, and each is switched off once it has joined: it stays registered. The head's reads of Worlds are counted from the control plane's log, and a join may cost twenty; the count for each is printed. Three more join at once, and the path is revoked three seconds into their joining: nothing passes on it within ten seconds. One of those three then shares a port and is reached on it. The control plane has refused the head no read while the organisation filled |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -333,7 +335,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f, k to n, t, v and x: no accounts service is built or started
+    stack/run --no-accounts         # a to f, k to n, t and v to y: no accounts service is built or started
     stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
 
@@ -386,18 +388,44 @@ listen on this machine only. The ports are thirteen in a row between 20000 and
 
 ## What it found
 
-What the stack met that is wrong in the product, not in the harness, and is
-still so.
+What the stack met that is wrong in the product, not in the harness. Each is
+still so but the first, which the head the lock names mends, and which is kept
+for its figures.
 
-**The head reads the World of every node it has registered, from the control
-plane, each time it builds a map.** A node whose device has stopped is read as
-often as one that runs: about 44 times each in a busy minute, with 23
-registered. The control plane answers the head 600 times a minute and refuses
-it after that. On a Mac a whole `--no-accounts` run, with 26 nodes registered
-by its end, asked 1083 times in its busiest minute and was refused 857 times.
-The harness therefore removes a scenario's devices as the next begins, which
-mends nothing: the same run then asks 405 times in its busiest minute and is
-not refused. The `HEAD` line at the end of a run says how near it came.
+**The head read the World of every node it had registered, from the control
+plane, each time it built a map. The head the lock names now does not (scenario
+y).** A node whose device had stopped was read as often as one that ran, and
+every change had every node's map built again. The control plane answers the
+head 600 times a minute and refuses it after that, and a head that is refused
+learns late what it asked after. On a Mac a whole `--no-accounts` run on that
+head (`79cb2529`), with 26 nodes registered by its end, asked 1083 times in its
+busiest minute and was refused 857 times. The harness therefore removes a
+scenario's devices as the next begins, which mended nothing: the same run, on
+`main` at `f000402`, then asked 1769 times, 302 of them in its busiest minute,
+and was not refused. Scenario y, which fills one organisation to forty nodes,
+shows it without the rest: on that head, by its thirteenth device the head had
+asked 1470 times in a minute and been refused 729 times, and that device's
+enrolment was not answered in time.
+
+The head now keeps a copy of every node's World and reads a node when the
+control plane's change stream names it. On it scenario y's thirty-three
+devices cost two reads each, the organisation filled to forty nodes for 113
+reads with none refused, and the path revoked while three devices joined
+closed in 3 s. A whole `--no-accounts` run, scenario y in it, asked 553 times,
+93 of them in its busiest minute. The `HEAD` line at the end of a run now
+fails the run if the head was refused at all. The harness still removes a
+scenario's devices as the next begins.
+
+**A device was once refused its key as already used (scenario y), and why is
+not known.** In one whole `--no-accounts` run on the head the lock names, one
+of scenario y's devices stopped ten seconds or less after it was started, with
+`authkey already used` from the head. A key is for one registration, and the
+device had made no other. The head was refused nothing in that run, and made
+473 calls of the control plane in all of it, fewer than the 480 it may make at
+once. It has not happened again in about 800 joins made the same way, eight
+more runs of the scenario among them, and that run's logs were not kept. A
+device that stops with this now has its own last lines and the head's lines
+for registrations printed where the step fails.
 
 **A device that is refused while its sign-in has lapsed can be late with
 the configuration that follows (scenario s).** The control plane answers a

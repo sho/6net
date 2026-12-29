@@ -34,6 +34,7 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.Render
   alias Sixnet.Repo
+  alias Sixnet.TracedCalls
 
   @moduletag timeout: 300_000
 
@@ -221,14 +222,18 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
 
     assert several?.(ring)
 
-    # A person with several devices, of which one is named by a rule.
+    # A person with several devices, of which one is named by a rule: one of
+    # `group:eng`, whom `acme`'s own rule to `autogroup:self` is from.
+    stored = Jason.decode!(Policies.get(organization).raw_policy)
+    engineers = stored["groups"]["group:eng"]
+
     {person, [own | others]} =
       local
       |> Enum.filter(&claims[&1.node_id][:user_id])
       |> Enum.group_by(&claims[&1.node_id])
-      |> Enum.find(fn {_person, own} -> length(own) > 2 end)
+      |> Enum.find(fn {person, own} -> length(own) > 2 and person.handle in engineers end)
 
-    assert others != [] and person.handle
+    assert others != []
 
     tagged = Enum.filter(local, &("tag:db" in &1.tags))
     assert length(tagged) > 1
@@ -238,7 +243,11 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     [nowhere, nowhere_too] = for n <- [1000, 1001], do: free(network, top + n)
     nobody = "user:#{Ecto.UUID.generate()}"
 
-    to = fn port -> "#{target.dns_label}:#{port}" end
+    # To the device every rule here is to, or to another.
+    to = fn
+      {place, port} -> "#{place.dns_label}:#{port}"
+      port -> "#{target.dns_label}:#{port}"
+    end
 
     rule = fn src, port ->
       %{"action" => "accept", "proto" => "tcp", "src" => src, "dst" => [to.(port)]}
@@ -259,7 +268,12 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       {"an address", Render.address(one), 30_001, :accepted},
       {"another address", Render.address(outside), 30_001, :denied},
       {"a device by name", hd(tagged).dns_label, 30_006, :accepted},
-      {"a device by name, of another's rule", hd(tagged).dns_label, 30_001, :denied}
+      {"a device by name, of another's rule", hd(tagged).dns_label, 30_001, :denied},
+      # `acme`'s own rule from `group:eng` to `autogroup:self`: an edge
+      # between two devices of one person and no other.
+      {"a person's device, to another of their own", Render.address(own), {hd(others), 21_000},
+       :accepted},
+      {"a person's device, to nobody's, on that port", Render.address(own), 21_000, :denied}
     ]
 
     several = [
@@ -272,7 +286,9 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       {"a person by handle, through one of their devices", person.handle, 30_002, :accepted},
       {"a person, none of whose devices it is", "user:#{person.user_id}", 30_001, :denied},
       {"a tag", "tag:db", 30_006, :accepted},
-      {"a tag, of another's rule", "tag:db", 30_003, :denied}
+      {"a tag, of another's rule", "tag:db", 30_003, :denied},
+      {"a person, to one of their own devices", "user:#{person.user_id}", {hd(others), 21_000},
+       :accepted}
     ]
 
     synthesised = [
@@ -305,8 +321,7 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       end
 
     policy =
-      Policies.get(organization).raw_policy
-      |> Jason.decode!()
+      stored
       |> Map.update!("acls", &(&1 ++ rules))
       |> Map.update!("tagOwners", &Map.put(&1, "tag:nothing", ["*"]))
       |> Map.update!("hosts", fn hosts ->
@@ -382,40 +397,9 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
   # `:touching`, its policy without the tests, its options, and the edges it
   # returned.
   defp compiles(run) do
-    test = self()
-    # A process is not sent the trace of its own calls, so another keeps them.
-    tracer = spawn_link(fn -> keep_calls(test, []) end)
-    target = {Compiler, :compile, 2}
-    Code.ensure_loaded!(Compiler)
-    assert :erlang.trace_pattern(target, [{:_, [], [{:return_trace}]}], []) == 1
-    :erlang.trace(self(), true, [:call, {:tracer, tracer}])
-
-    try do
-      run.()
-    after
-      :erlang.trace(self(), false, [:call])
-      :erlang.trace_pattern(target, false, [])
-    end
-
-    delivery = :erlang.trace_delivered(self())
-    assert_receive {:trace_delivered, _pid, ^delivery}
-    send(tracer, :calls)
-    assert_receive {:calls, calls}
-    calls
-  end
-
-  defp keep_calls(test, calls) do
-    receive do
-      {:trace, _pid, :call, {Compiler, :compile, [policy, opts]}} ->
-        asked = {Map.get(opts, :touching), Map.delete(policy, "tests"), opts, nil}
-        keep_calls(test, [asked | calls])
-
-      {:trace, _pid, :return_from, {Compiler, :compile, 2}, edges} ->
-        [{set, policy, opts, nil} | earlier] = calls
-        keep_calls(test, [{set, policy, opts, edges} | earlier])
-
-      :calls ->
-        send(test, {:calls, Enum.reverse(calls)})
+    for %{arguments: [policy, opts], returned: edges} <-
+          TracedCalls.during([{Compiler, :compile, 2}], run) do
+      {Map.get(opts, :touching), Map.delete(policy, "tests"), opts, edges}
     end
   end
 end

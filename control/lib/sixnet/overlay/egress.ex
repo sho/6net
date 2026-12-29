@@ -232,10 +232,24 @@ defmodule Sixnet.Overlay.Egress do
     end
   end
 
+  # A node that is in the organization by a link takes no service there
+  # (docs/policy.md, "Links between organisations"), so a relay on one is not
+  # the organization's relay, whatever the selection still names:
+  # `Sixnet.Overlay.EgressSelection` refuses to select one, and a selection
+  # made before it did stays as the organization made it. The caller is then
+  # one the organization did not select, which is answered as any other is and
+  # writes no fact there.
   defp selected_service_on_relay(service_id, %Node{} = relay) do
     NodeService
     |> where([service], service.id == ^service_id and service.node_id == ^relay.id)
     |> where([service], service.kind == :egress and service.status == :approved)
+    |> join(:left, [service], by_a_link in NodeGrant,
+      on:
+        by_a_link.node_id == service.node_id and
+          by_a_link.organization_id == service.organization_id and
+          not is_nil(by_a_link.link_id)
+    )
+    |> where([_service, by_a_link], is_nil(by_a_link.id))
     |> Repo.one()
   end
 
