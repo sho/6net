@@ -114,7 +114,7 @@ func New(srv *tsnet.Server) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			return resettable{TCPConn: conn, stack: under}, nil
+			return newResettable(conn, under), nil
 		},
 		whois: func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 			client, err := srv.LocalClient()

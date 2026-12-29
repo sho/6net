@@ -717,7 +717,7 @@ func (l *Lease) hold(ctx context.Context, held *carried, requester netip.Addr, e
 // It is what ends a lease whose caller went without a word: its host
 // stopped, or its close or its reset never reached the gateway. Such a
 // caller is found two and a half minutes after the last thing heard from
-// it, and from then it is a caller whose direction has ended (pipe.go). One
+// it, and its connection is then one that broke (pipe.go). One
 // whose reset was lost answers the first question with a reset, fifteen
 // seconds after. Without it nothing would end such a lease while
 // nothing is being sent to its caller: a caller that says nothing is, to
@@ -754,7 +754,8 @@ func keptAlive(conn net.Conn) {
 // The gateway has held the lease since it was asked for (open.go): it is
 // closed when its service leaves the directory, and when the gateway stops,
 // and a lease closed before its caller connected is not dialled.
-func (l *Lease) forward(ctx context.Context, held *carried, client net.Conn) {
+func (l *Lease) forward(ctx context.Context, held *carried, conn net.Conn) {
+	client := callers(conn)
 	defer client.Close()
 	target := held.target
 

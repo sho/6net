@@ -1,0 +1,457 @@
+package gateway
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+)
+
+// An end of a lease is told that nothing more is coming only where the other
+// end said so (pipe.go, caller.go).
+
+// breaks closes conn with a reset, as a program that is killed or a host that
+// refuses what it is sent does.
+func breaks(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+}
+
+// slotBack waits for the door to hold no lease.
+func (d *door) slotBack() {
+	d.t.Helper()
+	settled(d.t, "the slot of a lease that is over comes back", func() bool { return d.taken() == 0 })
+}
+
+// readsPart reads want from conn and then a reset.
+func readsPart(t *testing.T, who string, conn net.Conn, want string) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got, err := io.ReadAll(conn)
+	if string(got) != want {
+		t.Errorf("the %s read %q, want %q", who, got, want)
+	}
+	if err == nil || timedOut(err) {
+		t.Errorf("the %s's reading ended with %v (nil is the end of the stream), want a reset", who, err)
+	}
+}
+
+// Each end of a lease reads a reset after what it was sent, and not the end
+// of the stream, where the other end's connection broke, and the lease is
+// over then.
+func TestAnEndWhoseOtherEndBrokeIsReset(t *testing.T) {
+	t.Run("the service breaks partway through its answer", func(t *testing.T) {
+		d := newDoor(t)
+		caller, service := d.open(acmeDatabase)
+		sends(t, service, "part of an answer")
+		arrives(t, caller, "part")
+		breaks(t, service)
+
+		readsPart(t, "caller", caller, " of an answer")
+		d.slotBack()
+	})
+
+	t.Run("the service breaks when its caller has ended its side", func(t *testing.T) {
+		d := newDoor(t)
+		caller, service := d.open(acmeDatabase)
+		_ = caller.(*net.TCPConn).CloseWrite()
+		if got, err := io.ReadAll(service); len(got) != 0 || err != nil {
+			t.Fatalf("the service read %q and %v, want the end of what its caller sent", got, err)
+		}
+		breaks(t, service)
+
+		readsPart(t, "caller", caller, "")
+		d.slotBack()
+	})
+
+	t.Run("the caller breaks partway through its request", func(t *testing.T) {
+		d := newDoor(t)
+		caller, service := d.open(acmeDatabase)
+		sends(t, caller, "part of a request")
+		arrives(t, service, "part")
+		breaks(t, caller)
+
+		readsPart(t, "service", service, " of a request")
+		d.slotBack()
+	})
+
+	t.Run("the caller breaks while the service is answering", func(t *testing.T) {
+		d := newDoor(t)
+		caller, service := d.open(acmeDatabase)
+		floods(service)
+		arrives(t, caller, "\x00")
+		breaks(t, caller)
+
+		readsPart(t, "service", service, "")
+		d.slotBack()
+	})
+}
+
+// sends writes what is given to conn.
+func sends(t *testing.T, conn net.Conn, what string) {
+	t.Helper()
+	if _, err := conn.Write([]byte(what)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// arrives reads what is given from conn.
+func arrives(t *testing.T, conn net.Conn, what string) {
+	t.Helper()
+	got := make([]byte, len(what))
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != what {
+		t.Fatalf("read %q and %v, want %q", got, err, what)
+	}
+}
+
+// A caller that ended its side and then broke had sent the whole of its
+// request: its service reads the end of the stream, whatever was being
+// answered.
+func TestAServiceReadsTheEndOfARequestThatEnded(t *testing.T) {
+	d := newDoor(t)
+	caller, service := d.open(acmeDatabase)
+	sends(t, caller, "a whole request")
+	_ = caller.(*net.TCPConn).CloseWrite()
+	arrives(t, service, "a whole request")
+	if n, err := service.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("the service read %d bytes and %v, want the end of the stream", n, err)
+	}
+	breaks(t, caller)
+	floods(service)
+	d.slotBack()
+}
+
+// An answer that ended is read whole and to its end by a caller that is still
+// sending when its service has answered and hung up.
+func TestAnAnswerThatEndedIsNotCutByWhatItsCallerIsStillSending(t *testing.T) {
+	d := newDoor(t)
+	caller, service := d.open(acmeDatabase)
+
+	// The service answers without reading, and hangs up.
+	answer := bytes.Repeat([]byte("answer "), 8<<10)
+	if _, err := service.Write(answer); err != nil {
+		t.Fatal(err)
+	}
+	_ = service.(*net.TCPConn).CloseWrite()
+	go func() {
+		// Hung up only once there is something it has not read, so that what
+		// its caller sends is refused.
+		time.Sleep(50 * time.Millisecond)
+		_ = service.Close()
+	}()
+
+	// The caller sends well past that, ends its side, and only then reads.
+	chunk := make([]byte, 16<<10)
+	for until := time.Now().Add(500 * time.Millisecond); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+		if _, err := caller.Write(chunk); err != nil {
+			t.Fatalf("the caller was cut off while it was sending: %v", err)
+		}
+	}
+	_ = caller.(*net.TCPConn).CloseWrite()
+
+	_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got, err := io.ReadAll(caller)
+	if err != nil || !bytes.Equal(got, answer) {
+		t.Errorf("the caller read %d bytes of an answer of %d and then %v, want all of it and the end of the stream", len(got), len(answer), err)
+	}
+	d.slotBack()
+	if said := d.log.String(); strings.Contains(said, "gateway: closed") {
+		t.Errorf("the gateway closed a lease whose ends had ended it:\n%s", said)
+	}
+}
+
+// Such a caller does not hold its lease for ever: it has the limit from the
+// end of its answer, and the gateway says that it closed the lease and why.
+func TestACallerThatNeverEndsItsSideAfterItsServiceIsGoneHasTheLimit(t *testing.T) {
+	d := silent(t)
+	caller, service := d.open(acmeDatabase)
+	sends(t, service, "a whole answer")
+	_ = service.Close()
+
+	arrives(t, caller, "a whole answer")
+	if n, err := caller.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("the caller read %d bytes and %v, want the end of the stream", n, err)
+	}
+	began := time.Now()
+	go func() {
+		for {
+			if _, err := caller.Write([]byte("more")); err != nil {
+				return
+			}
+			time.Sleep(testSilence / 30)
+		}
+	}()
+
+	d.slotBack()
+	if took := time.Since(began); took < testSilence*9/10 || took > testSilence+5*time.Second {
+		t.Errorf("the lease was closed %s after the answer ended, want the limit of %s", took.Round(time.Millisecond), testSilence)
+	}
+	if said := d.log.String(); strings.Count(said, "gateway: closed") != 1 ||
+		!strings.Contains(said, "the service had ended its answer and took no more, and its caller did not end its side for "+testSilence.String()) {
+		t.Errorf("the gateway did not say once that it closed the lease, and why:\n%s", said)
+	}
+}
+
+// The limit is from the end of the answer and not from when the service took
+// no more: an answer that is still being read then is not cut.
+func TestAnAnswerIsNotCutBecauseItsServiceTookNoMoreLongAgo(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	near, caller := pair(t)
+	answer := bytes.Repeat([]byte("."), 20)
+	service := &gone{answer: answer, every: limit / 5}
+
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		end := callers(near)
+		pipe(end, service, limit, func(why stall) {
+			t.Logf("given up: %d", why)
+			_ = end.Reset()
+		})
+		_ = end.Close()
+	}()
+	sends(t, caller, "refused")
+
+	_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got, err := io.ReadAll(caller)
+	if err != nil || !bytes.Equal(got, answer) {
+		t.Errorf("the caller read %d bytes of an answer of %d and then %v, want all of it and the end of the stream", len(got), len(answer), err)
+	}
+	<-over
+}
+
+// gone is a service that takes nothing it is sent, and whose answer comes a
+// byte at a time and then ends.
+type gone struct {
+	net.Conn
+	answer []byte
+	every  time.Duration
+}
+
+func (g *gone) Read(b []byte) (int, error) {
+	time.Sleep(g.every)
+	if len(g.answer) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b[:1], g.answer)
+	g.answer = g.answer[n:]
+	return n, nil
+}
+
+func (g *gone) Write([]byte) (int, error)        { return 0, syscall.ECONNRESET }
+func (g *gone) SetReadDeadline(time.Time) error  { return nil }
+func (g *gone) SetWriteDeadline(time.Time) error { return nil }
+func (g *gone) CloseWrite() error                { return nil }
+func (g *gone) Close() error                     { return nil }
+
+// blocked is a connection whose reading has ended and whose write waits until
+// its deadline is brought forward, and then ends with the error given. A write
+// after that one is taken.
+type blocked struct {
+	net.Conn
+	begun chan struct{}
+	due   chan struct{}
+	once  sync.Once
+	made  atomic.Int32
+	fails error
+}
+
+func (b *blocked) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (b *blocked) Write(p []byte) (int, error) {
+	if b.made.Add(1) > 1 {
+		return len(p), nil
+	}
+	close(b.begun)
+	<-b.due
+	return 0, b.fails
+}
+
+func (b *blocked) SetWriteDeadline(at time.Time) error {
+	if at.Before(time.Now()) {
+		b.once.Do(func() { close(b.due) })
+	}
+	return nil
+}
+
+// The system gives a broken connection's error to one call only. Where a
+// write had it, the read that says the stream ended is not taken at its word:
+// not after the write has come back, and not while it is on its way.
+func TestAnEndReadAfterAWriteWasToldOfABreakIsNotAnEnd(t *testing.T) {
+	for name, c := range map[string]struct {
+		fails error
+		broke bool
+	}{
+		"the write was told of a reset":                        {fails: syscall.ECONNRESET, broke: true},
+		"the write was told that the caller stopped answering": {fails: syscall.ETIMEDOUT, broke: true},
+		"the write was told that nothing takes it":             {fails: syscall.EPIPE},
+		"the write waited":                                     {fails: os.ErrDeadlineExceeded},
+	} {
+		for _, when := range []string{"before the read", "during it"} {
+			if c.fails == os.ErrDeadlineExceeded && when == "before the read" {
+				continue
+			}
+			t.Run(name+", "+when, func(t *testing.T) {
+				conn := &blocked{begun: make(chan struct{}), due: make(chan struct{}), fails: &net.OpError{Op: "write", Err: c.fails}}
+				end := callers(conn)
+				wrote := make(chan struct{})
+				go func() {
+					defer close(wrote)
+					_, _ = end.Write([]byte("answer"))
+				}()
+				<-conn.begun
+				if when == "before the read" {
+					conn.once.Do(func() { close(conn.due) })
+					<-wrote
+				}
+
+				_, err := end.Read(make([]byte, 1))
+				if broke := errors.Is(err, errCallerBroke); broke != c.broke || !broke && err != io.EOF {
+					t.Errorf("the read said %v; the connection broke: %v", err, c.broke)
+				}
+				<-wrote
+			})
+		}
+	}
+}
+
+// A caller that ends its side while its answer is waiting for it to read is
+// not kept from the rest of it: the service is told at once that the request
+// ended, and the write that was waiting goes on where it was.
+func TestACallerThatEndsItsSideWithItsAnswerWaitingReadsAllOfIt(t *testing.T) {
+	for name, quiet := range map[string]time.Duration{"with no limit": 0, "with a limit": time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			near, caller := pair(t)
+			onwardNear, service := pair(t)
+			go func() {
+				pipe(near, onward{onwardNear}, quiet, func(why stall) { t.Errorf("the lease was given up: %d", why) })
+				_ = near.Close()
+				_ = onwardNear.Close()
+			}()
+
+			const size = 32 << 20
+			go func() {
+				_, _ = io.Copy(service, stream(3, size))
+				_ = service.(*net.TCPConn).CloseWrite()
+			}()
+			time.Sleep(300 * time.Millisecond) // until nothing more fits
+			_ = caller.(*net.TCPConn).CloseWrite()
+
+			_ = service.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if n, err := service.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Fatalf("the service read %d bytes and %v with its answer waiting, want the end of the request", n, err)
+			}
+			if got := (transfer{turn: answers}).runs(caller); got.err != nil || got.bytes != size || got.digest != digestOf(3, size) {
+				t.Errorf("the caller read %d bytes of %d and then %v, or not the same ones", got.bytes, size, got.err)
+			}
+		})
+	}
+}
+
+// resets is a connection that keeps whether it was reset.
+type resets struct {
+	onward
+	reset atomic.Bool
+}
+
+func (r *resets) Reset() error {
+	r.reset.Store(true)
+	return r.Close()
+}
+
+// A caller's connection that the gateway closed is not one that broke: the
+// service's was closed with it, by what closed both, and is not reset after.
+func TestTheGatewaysOwnCloseOfACallerDoesNotResetItsService(t *testing.T) {
+	for name, waits := range map[string]bool{"while it is read": false, "while it is written to": true} {
+		t.Run(name, func(t *testing.T) {
+			near, _ := pair(t)
+			onwardNear, far := pair(t)
+			service := &resets{onward: onward{onwardNear}}
+			end := callers(near)
+			over := make(chan struct{})
+			go func() {
+				defer close(over)
+				pipe(end, service, 0, nil)
+			}()
+			if waits {
+				sendsUntilFull(t, far)
+			}
+
+			_ = end.Reset()
+			time.Sleep(100 * time.Millisecond)
+			if service.reset.Load() {
+				t.Error("the service's connection was reset because the gateway closed the caller's")
+			}
+			_ = service.Close()
+			<-over
+		})
+	}
+}
+
+// held is the gateway's connection to the caller of the one lease it carries.
+func (c *carrying) held() *callersEnd {
+	c.t.Helper()
+	c.lease.mu.Lock()
+	defer c.lease.mu.Unlock()
+	for held := range c.lease.leases {
+		if end, ok := held.client.(*callersEnd); ok {
+			return end
+		}
+	}
+	c.t.Fatal("the gateway carries no lease")
+	return nil
+}
+
+// A lease the gateway closes for its service's withdrawal, or because it is
+// stopping, resets its caller, and a caller whose answer had ended reads all
+// of it and its end.
+func TestALeaseTheGatewayClosesResetsACallerWhoseAnswerHadNotEnded(t *testing.T) {
+	for name, closes := range map[string]func(*carrying){
+		"its service left the directory": func(c *carrying) { c.say([]config.Service{}) },
+		"the gateway stops":              func(c *carrying) { c.lease.Stop() },
+	} {
+		t.Run(name+", partway through the answer", func(t *testing.T) {
+			c := carries(t, approvedService())
+			caller, service := c.opened()
+			sends(t, service, "part of an answer")
+			arrives(t, caller, "part")
+			closes(c)
+
+			readsPart(t, "caller", caller, " of an answer")
+			settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+		})
+
+		t.Run(name+", after the answer", func(t *testing.T) {
+			c := carries(t, approvedService())
+			caller, service := c.opened()
+			sends(t, service, "a whole answer")
+			_ = service.(*net.TCPConn).CloseWrite()
+			held := c.held()
+			settled(t, "the caller is told that its answer has ended", func() bool {
+				held.ending.Lock()
+				defer held.ending.Unlock()
+				return held.whole
+			})
+			closes(c)
+			settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+
+			arrives(t, caller, "a whole answer")
+			if n, err := caller.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Errorf("the caller read %d bytes and %v, want the end of the stream", n, err)
+			}
+		})
+	}
+}

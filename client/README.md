@@ -2125,7 +2125,10 @@ a device removed.
   withdrawn: the device's node and the gateway's node, each by its own rules,
   and the gateway itself, by its directory ("A gateway's leases", below). Any
   of them can be first. The program that asked for the lease is not told why:
-  its connection is to the gateway, and it reads the end of the stream (EOF).
+  its connection is to the gateway. When the gateway or its node closes the
+  lease, that program reads a reset, so that an answer that was cut does not
+  read as a whole one. If its answer had ended before then, it reads all of it
+  and the end of the stream (EOF).
   The program on the device is told, as above, when its own node closes
   first. When the gateway is first, that program too may read a plain end of
   stream and nothing more, and the gateway's log says why, in one of two
@@ -2216,9 +2219,11 @@ a device removed.
   inside them is carried, and closed three seconds after the service left
   unless it is back; one that comes later finds nothing listening, nothing
   is dialled for it, and the gateway's line says `closed a lease nobody had
-  connected to yet, to [address]:port` and the rest as below. Each end sees its stream end (EOF, then an error on its next
-  write) and is not told why: whoever consumes a lease cannot tell this
-  close from the service hanging up. The reason is in the gateway's log,
+  connected to yet, to [address]:port` and the rest as below. The
+  service sees its stream end (EOF, then an error on its next write). The
+  caller reads a reset or, if its answer had ended already, the rest of it and
+  the end of the stream. Neither is told why: whoever consumes a lease cannot
+  tell this close from the service's connection breaking. The reason is in the gateway's log,
   one line for each lease: `gateway: closed the lease to [address]:port
   from address in org (node service id): the service was withdrawn, and has
   been out of this gateway's directory for 3s`. This does not wait for the
@@ -2231,6 +2236,22 @@ a device removed.
   lease the gateway's node closes by its own rules is closed towards its
   caller at once too, and gives up its slot, whether or not the caller hangs
   up.
+- **A lease one of whose ends breaks.** Each end of a lease reads the end of
+  the stream only where the other end ended its side. Where the other end's
+  connection broke instead (it was reset, or it stopped answering), the end
+  reads what had arrived and then a reset, and the lease is over. So neither a
+  request nor an answer that was cut reads as a whole one. A program that
+  reads and writes at once has to heed the error of either, as below. What an
+  end had sent before it ended its side is whole, whatever becomes of its
+  connection afterwards. A service may answer without reading all of its
+  request, and hang up: the caller reads all of the answer and its end, though
+  it is still sending. The gateway throws away what such a caller goes on
+  sending, until the caller ends its side or ten minutes have passed since its
+  answer ended. Then it closes the lease and says one line, as below: `the
+  service had ended its answer and took no more, and its caller did not end
+  its side for 10m0s`. A caller that is still reading its answer by then can
+  lose what is left of it, and reads an error. `OVERLAY_LEASE_SILENCE` sets
+  this time too.
 - **A lease that is going nowhere.** A lease whose caller is gone is not held
   open by a silent service. Once the caller's direction has ended (it ended
   its side or it hung up: the gateway reads the same end of the stream for
@@ -2260,7 +2281,8 @@ a device removed.
   caller took nothing of what the service sent`. Both ends are closed with a
   reset, because an answer or a request cut short must not read as a whole
   one, and what the gateway had queued for either end is dropped with the
-  lease. The give-up itself tells neither end that the other has ended its
+  lease. Only a caller whose answer had ended is closed without one. The
+  give-up itself tells neither end that the other has ended its
   side. An end can still read what had reached it, and the first call on it
   that meets the reset, a read or a write, gets the error. Only that call
   gets it: after it a read says the end of the stream and a write fails, so
@@ -2268,7 +2290,8 @@ a device removed.
   The reset is sent once. A service that is only waiting to read, and to
   which that one packet is lost, learns of it at its next write or by its
   own keep-alive. A lease closed for a withdrawal, or because the gateway
-  stops, reads the end of the stream at both ends, as above.
+  stops, is reset towards its caller in the same way, and its service reads
+  the end of the stream, as above.
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
   What this does not do:
@@ -2290,11 +2313,9 @@ a device removed.
     What does is keep-alive on the caller's connection, which the gateway
     sets itself: with nothing passing, the caller is asked after 15 seconds
     and every 15 seconds after, and one that has not answered nine times is
-    gone, two and a half minutes after the last thing heard from it. From
-    then it is a caller whose direction has ended, as above: a service that
-    says anything more, or ends its side, ends the lease there, and one that
-    says nothing has its ten minutes, so twelve and a half minutes at the
-    most. A caller whose reset was lost answers the first question, 15
+    gone, two and a half minutes after the last thing heard from it. Its
+    connection is then one that broke, as above, and the lease ends there. A
+    caller whose reset was lost answers the first question, 15
     seconds after. Keep-alive asks only where nothing is waiting to be
     acknowledged. Where the gateway has sent such a caller something it
     never acknowledged, the system sends that again and gives up by its own

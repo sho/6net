@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -63,6 +64,22 @@ import (
 // that has taken what had arrived or a write, gets the error. Only that call
 // does: after it a read says the end of the stream, and a write fails.
 //
+// **An end is told that nothing more is coming only where the other end said
+// so.** An end whose connection broke, or that the gateway's node closed
+// because access to it was withdrawn, did not say so, and the other end is
+// reset. Which of the two it was is what a read of it says: a write that
+// fails is told that the connection is broken and not whether the end had
+// finished first, so what the end had sent is read to its last byte before
+// anything is made of it.
+//
+// **An answer that ended is not cut.** Once the caller has been told that its
+// answer has ended, nothing that becomes of the service or of the lease
+// resets the caller (callersEnd). And a caller that is still sending when its
+// service has answered and gone is read, and what it sends is thrown away,
+// until it ends its side, or for Silence from the end of its answer: a
+// connection that is closed with something on it unread is closed by the
+// system with a reset, and the answer that is queued on it is lost.
+//
 // **A lease whose caller has not ended its direction is not touched** for
 // saying nothing, nor is the service: a connection held open and idle, as one
 // in a pool is, stays open.
@@ -83,6 +100,9 @@ const (
 	// callerTookNothing: the caller took nothing of what the service sent
 	// for Silence.
 	callerTookNothing
+	// callerWentOn: the service had ended its answer and took no more, and
+	// the caller had not ended its side Silence later.
+	callerWentOn
 )
 
 // pipeBuffer is how much one direction reads at a time, which is what
@@ -91,19 +111,23 @@ const pipeBuffer = 32 << 10
 
 // piped is one lease's copy, both ways.
 type piped struct {
-	caller, service net.Conn
+	caller  *callersEnd
+	service net.Conn
 
 	// quiet is Silence. Zero is no limit at all.
 	quiet time.Duration
 	// giveUp is called once, when the copy finds the lease going nowhere. It
 	// closes both connections, which is what ends the other direction.
 	giveUp func(stall)
-	gaveUp sync.Once
 
 	// ended says the caller's direction has ended.
 	ended atomic.Bool
-	// over says the lease has been given up. From then neither end is told
-	// that nothing more is coming: the other did not say so.
+	// answered says the caller has been told that its answer has ended, and
+	// refused that the service takes no more of what the caller sends.
+	answered, refused atomic.Bool
+	// over says the lease has been given up, or an end of it broke. Both ends
+	// are closed by whoever said so first, and nothing more is told to
+	// either.
 	over atomic.Bool
 }
 
@@ -113,16 +137,15 @@ type piped struct {
 // so a protocol that half-closes is not cut short in the direction that is
 // still talking. Nothing here reads what it copies.
 //
-// A copy that ends because the gateway's node closed the onward connection
-// for a withdrawal is not a half-close: nothing more goes either way. The
-// caller is told the stream has ended and then both connections are closed,
-// so the other copy ends too and the lease does not go on holding its slot
-// for a caller that never hangs up.
+// Where its source broke instead, or was closed by the gateway's node for a
+// withdrawal, nothing more goes either way: the other end is reset and the
+// lease is over, so it does not go on holding its slot for an end that never
+// hangs up.
 //
 // quiet is the limit the comment at the top of this file is about, and
 // giveUp is called when it is passed. giveUp closes both connections.
 func pipe(caller, service net.Conn, quiet time.Duration, giveUp func(stall)) {
-	p := &piped{caller: caller, service: service, quiet: quiet, giveUp: giveUp}
+	p := &piped{caller: callers(caller), service: service, quiet: quiet, giveUp: giveUp}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -138,51 +161,98 @@ func pipe(caller, service net.Conn, quiet time.Duration, giveUp func(stall)) {
 }
 
 // fromCaller copies what the caller sends to the service, until the caller's
-// direction ends.
+// direction ends or the service takes no more.
 func (p *piped) fromCaller() {
 	out := writing(p.service, p.quiet)
 	buf := make([]byte, pipeBuffer)
 
-	var err error
-	for err == nil {
+	var err, refused error
+	for err == nil && refused == nil {
 		var n int
 		n, err = p.caller.Read(buf)
 		if n > 0 {
-			if werr := p.write(p.service, &out, buf[:n], serviceTookNothing); werr != nil {
-				err = werr
-			}
+			refused = p.write(p.service, &out, buf[:n], serviceTookNothing)
 		}
 	}
 
 	// From here the service is listened to against the clock. A read of it
 	// that is waiting already is given the whole of the limit, from now.
+	p.ended.Store(true)
 	if p.quiet > 0 {
-		p.ended.Store(true)
 		_ = p.service.SetReadDeadline(time.Now().Add(p.quiet))
 	}
 
-	p.done(p.service, err)
+	switch {
+	case refused != nil:
+		// What is made of it is for the copy that reads the service.
+		if miswrote(refused) {
+			p.broke(p.caller, p.service)
+		}
+		p.discard(err)
+	case errors.Is(err, io.EOF):
+		p.finished(p.service)
+	case !errors.Is(err, net.ErrClosed):
+		// Closed is what the gateway did itself, to both ends (open.go).
+		p.broke(p.service, p.caller)
+	}
+}
+
+// discard reads what the caller sends and throws it away, until its direction
+// ends or it has gone on for the whole of the limit after its answer ended.
+func (p *piped) discard(err error) {
+	p.refused.Store(true)
+	p.lastly()
+	buf := make([]byte, pipeBuffer)
+	for err == nil {
+		_, err = p.caller.Read(buf)
+	}
+	if timedOut(err) {
+		p.stalled(callerWentOn)
+	}
+}
+
+// lastly gives a caller the limit to end its side in, once its answer has
+// ended and its service takes no more. Each of the two calls it when it is so.
+func (p *piped) lastly() {
+	if p.quiet > 0 && p.answered.Load() && p.refused.Load() {
+		_ = p.caller.SetReadDeadline(time.Now().Add(p.quiet))
+	}
 }
 
 // fromService copies what the service sends to the caller, until the
-// service's direction ends or the lease is given up.
+// service's direction ends, the caller takes no more or the lease is given
+// up.
 func (p *piped) fromService() {
 	in := reading(p.service, p.quiet)
 	out := writing(p.caller, p.quiet)
 	buf := make([]byte, pipeBuffer)
 
-	var err error
-	for err == nil {
+	var err, refused error
+	for err == nil && refused == nil {
 		var n int
 		n, err = p.listen(&in, buf)
 		if n > 0 {
-			if werr := p.write(p.caller, &out, buf[:n], callerTookNothing); werr != nil {
-				err = werr
-			}
+			refused = p.write(p.caller, &out, buf[:n], callerTookNothing)
 		}
 	}
 
-	p.done(p.caller, err)
+	switch {
+	case refused != nil:
+		// The caller is gone, or the gateway closed it. A caller that broke
+		// without ending its side is known by the error, and its service is
+		// reset. Where it had ended its side, or may have, it is for the copy
+		// that reads the caller, which reads what had come from it first.
+		unknown := p.ended.Load() || errors.Is(refused, syscall.EPIPE) || errors.Is(refused, net.ErrClosed)
+		if miswrote(refused) || !unknown {
+			p.broke(p.service, p.caller)
+		}
+	case errors.Is(err, io.EOF):
+		p.finished(p.caller)
+		p.answered.Store(true)
+		p.lastly()
+	default:
+		p.broke(p.caller, p.service)
+	}
 }
 
 // listen reads from the service. Once the caller's direction has ended, a
@@ -270,33 +340,38 @@ func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 // written. io.Copy answers an error for the same.
 var errWrote = errors.New("gateway: a write answered a count that is not one it was given")
 
-// done ends one direction: dst is told that nothing more is coming, unless
-// the lease has been given up. A direction that ends then ended because the
-// gateway closed the lease, and an end told so before its own connection is
-// reset would take what was cut short for the whole of it. giveUp closes both
-// ends.
-func (p *piped) done(dst net.Conn, err error) {
+// miswrote reports whether err is a write that answered wrongly, which says
+// nothing of whether its connection is still open.
+func miswrote(err error) bool {
+	return errors.Is(err, errWrote) || errors.Is(err, io.ErrShortWrite)
+}
+
+// finished tells dst that nothing more is coming: the other end said so.
+func (p *piped) finished(dst net.Conn) {
 	if p.over.Load() {
 		return
 	}
 	if half, ok := dst.(interface{ CloseWrite() error }); ok {
 		_ = half.CloseWrite()
-		if withdrawn(err) {
-			_ = p.caller.Close()
-			_ = p.service.Close()
-		}
 		return
 	}
 	_ = dst.Close()
 }
 
+// broke ends the lease because the connection to one of its ends, gone, is
+// no more. The other is reset: what it was being sent has been cut short, and
+// must not read as the whole of it.
+func (p *piped) broke(other, gone net.Conn) {
+	if p.over.CompareAndSwap(false, true) {
+		reset(other)
+		_ = gone.Close()
+	}
+}
+
 func (p *piped) stalled(why stall) {
-	p.gaveUp.Do(func() {
-		p.over.Store(true)
-		if p.giveUp != nil {
-			p.giveUp(why)
-		}
-	})
+	if p.over.CompareAndSwap(false, true) && p.giveUp != nil {
+		p.giveUp(why)
+	}
 }
 
 // writeTries is how many times in each limit a write that is waiting is
@@ -367,9 +442,11 @@ func (w *watch) arm(until time.Time) {
 	_ = w.set(until)
 }
 
-// timedOut reports whether err is a deadline passing.
+// timedOut reports whether err is a deadline passing. ETIMEDOUT is not one,
+// for all that it says it is a timeout: it is the system's word that the far
+// end stopped answering, and the connection is broken.
 func timedOut(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, syscall.ETIMEDOUT) {
 		return false
 	}
 	if errors.Is(err, os.ErrDeadlineExceeded) {

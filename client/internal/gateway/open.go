@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"net"
 	"time"
 
@@ -200,9 +199,10 @@ func (l *Lease) settle() {
 			continue
 		}
 		// Which lease, and why: this line is the only place the reason is
-		// said. Both ends of a lease the gateway closes read the end of the
-		// stream and nothing more, and a caller that comes for a lease closed
-		// before it connected finds nothing listening.
+		// said. The caller of a lease the gateway closes reads a reset and its
+		// service the end of the stream, and nothing more, and a caller that
+		// comes for a lease closed before it connected finds nothing
+		// listening.
 		which := "the lease"
 		if !connected {
 			which = "a lease nobody had connected to yet,"
@@ -264,9 +264,10 @@ func (l *Lease) left(keeper Keeper, now time.Time) []*carried {
 // the one that closed it, and whether its caller had connected.
 //
 // The far end first because its close goes through the node, and at a stop
-// the node is the next thing to go. The caller is told with a close of the
-// gateway's writing half, which it reads as the end of the stream, and then
-// the connection is closed, which also ends the copy that was reading it.
+// the node is the next thing to go. The caller is closed with a reset, so that
+// an answer that was cut does not read as a whole one, unless its answer had
+// ended already (callersEnd). Closing it also ends the copy that was reading
+// it.
 func (l *Lease) sever(c *carried) (closed, connected bool) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {
@@ -286,10 +287,7 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 	if upstream != nil {
 		_ = upstream.Close()
 	}
-	if half, ok := client.(interface{ CloseWrite() error }); ok {
-		_ = half.CloseWrite()
-	}
-	_ = client.Close()
+	reset(client)
 
 	return true, true
 }
@@ -299,13 +297,14 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 //
 // Each end is closed with a reset where its connection can send one, and not
 // as the end of the stream: what was on its way to it has been cut short, and
-// an answer or a request cut short must not read as a whole one. The copy
+// an answer or a request cut short must not read as a whole one. A caller
+// whose answer had ended is closed the ordinary way (callersEnd). The copy
 // says nothing to either end from when the lease is given up (piped.over), so
 // the reset is what the give-up tells each. Nothing that was queued for either
 // end is kept.
 //
-// A lease closed because its service was withdrawn reads the end of the
-// stream (sever); the two are told apart by the gateway's log.
+// A lease closed because its service was withdrawn is closed towards its
+// caller in the same way (sever); the two are told apart by the gateway's log.
 func (l *Lease) abandon(c *carried, why stall) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {
@@ -330,6 +329,8 @@ func (l *Lease) abandon(c *carried, why stall) {
 		said = "the service took nothing of what its caller sent"
 	case callerTookNothing:
 		said = "its caller took nothing of what the service sent"
+	case callerWentOn:
+		said = "the service had ended its answer and took no more, and its caller did not end its side"
 	}
 	l.logf("gateway: closed the lease to %s from %s in %s (node service %s): %s for %s",
 		c.target.Dest, c.target.Source, c.target.Org, c.id, said, l.Silence)
@@ -363,7 +364,3 @@ func (l *Lease) Stop() int {
 
 	return open
 }
-
-// withdrawn reports whether a copy ended because the gateway's node closed
-// the onward connection for a withdrawal.
-func withdrawn(err error) bool { return errors.Is(err, tsnode.ErrWithdrawn) }

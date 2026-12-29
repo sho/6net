@@ -62,12 +62,6 @@ func TestALeaseWhoseCallerIsGoneIsNotHeldOpenByASilentService(t *testing.T) {
 		"the caller hung up": func(caller net.Conn) {
 			_ = caller.Close()
 		},
-		// The gateway reads an error and not the end of the stream, and the
-		// caller is as gone.
-		"the caller hung up with a reset": func(caller net.Conn) {
-			_ = caller.(*net.TCPConn).SetLinger(0)
-			_ = caller.Close()
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := silent(t)

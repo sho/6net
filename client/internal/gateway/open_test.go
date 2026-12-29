@@ -90,6 +90,12 @@ func (n *noted) Close() error {
 	return n.Conn.Close()
 }
 
+func (n *noted) Reset() error {
+	n.once.Do(func() { n.order.note(n.name) })
+	reset(n.Conn)
+	return nil
+}
+
 func (n *noted) CloseWrite() error {
 	if half, ok := n.Conn.(interface{ CloseWrite() error }); ok {
 		return half.CloseWrite()
@@ -316,7 +322,8 @@ func moved(service config.Service, change func(*config.Service)) config.Service 
 }
 
 // A lease is closed, at both ends, when the directory would no longer make
-// it: after the grace and not before, and the gateway says which service.
+// it: after the grace and not before, and the gateway says which service. Its
+// caller reads a reset.
 func TestALeaseIsClosedAtBothEndsWhenItsServiceLeavesTheDirectory(t *testing.T) {
 	another := moved(approvedService(), func(s *config.Service) { s.ID = "0198f3c1-0000-0000-0000-00000000000a"; s.Port = 4445 })
 
@@ -365,7 +372,10 @@ func TestALeaseIsClosedAtBothEndsWhenItsServiceLeavesTheDirectory(t *testing.T) 
 			if took, did := ends(service, testGrace/2); did {
 				t.Fatalf("the lease was closed %s after its service left, inside a grace of %s", took.Round(time.Millisecond), testGrace)
 			}
-			bothEnd(t, caller, service, 5*time.Second)
+			if _, did := ends(service, 5*time.Second); !did {
+				t.Error("the lease was not closed at its service's end")
+			}
+			readsPart(t, "caller", caller, "")
 			if took := time.Since(left); took < testGrace {
 				t.Errorf("the lease was closed %s after its service left, before the grace of %s was over", took.Round(time.Millisecond), testGrace)
 			}
@@ -978,7 +988,10 @@ func TestAStopClosesEveryLeaseTheFarEndFirst(t *testing.T) {
 	}
 
 	for i := range callers {
-		bothEnd(t, callers[i], far[i], 5*time.Second)
+		if _, did := ends(far[i], 5*time.Second); !did {
+			t.Errorf("lease %d was not closed at its service's end", i+1)
+		}
+		readsPart(t, "caller", callers[i], "")
 	}
 	got := closes.String()
 	for _, n := range []string{"1", "2"} {
@@ -1333,7 +1346,7 @@ func (w *withdrawing) CloseWrite() error {
 	return nil
 }
 
-// A lease whose onward connection the node closed for a withdrawal is closed
+// A lease whose onward connection the node closed for a withdrawal is reset
 // towards its caller too, and gives its slot back, though the caller never
 // hangs up. A far end that ends its stream in the ordinary way still leaves
 // the other direction open.
@@ -1354,9 +1367,7 @@ func TestALeaseTheNodeClosedForAWithdrawalIsClosedTowardsItsCaller(t *testing.T)
 		lease, caller, _, onward := open(t)
 		onward.withdraw()
 
-		if took, did := ends(caller, 5*time.Second); !did {
-			t.Fatalf("the caller's connection was still open %s after the withdrawal", took.Round(time.Millisecond))
-		}
+		readsPart(t, "caller", caller, "")
 		settled(t, "the lease gives its slot back with its caller still connected", func() bool { return lease.slotsTaken() == 0 })
 	})
 
