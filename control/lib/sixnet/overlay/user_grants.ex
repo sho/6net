@@ -31,8 +31,8 @@ defmodule Sixnet.Overlay.UserGrants do
     * it **ensures** a grant in every organization of `organizations_for/1`
       that lacks an active one. A grant that reconciliation itself ended
       (its last `deactivated` says "membership ended") is reactivated, see
-      `Sixnet.Overlay.Grants.ensure/4`; a grant an admin ended, through
-      `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
+      `Sixnet.Overlay.Grants.ensure_in_transaction/4`; a grant an admin ended,
+      through `Sixnet.Overlay.deactivate_address/3`, stands and is left alone.
     * it **ends** the active grants in organizations where the person has no
       live membership at all, as "membership ended". Only in organizations of
       the person's own tenant: their device may be another tenant's as well
@@ -166,8 +166,10 @@ defmodule Sixnet.Overlay.UserGrants do
   read the memberships at different moments and undo each other, one ending a
   grant the other had just ensured. Nothing else takes this lock, and the grant
   writers' organization locks are taken inside it, so there is one lock
-  order. The first refusal from a writer rolls the run back as
-  `{:error, reason}`, and the next run does it all again; it is idempotent.
+  order. A writer that answers `:obsolete` has nothing to place there and wrote
+  nothing, and the run goes on. The first refusal of any other kind rolls the
+  run back as `{:error, reason}`, and the next run does it all again; it is
+  idempotent.
 
   The same lock is taken, and let go, before the nodes are read for the
   placement. `Sixnet.Overlay.UserGrantWorker` is unique per person, so a

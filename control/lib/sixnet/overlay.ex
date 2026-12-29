@@ -217,11 +217,12 @@ defmodule Sixnet.Overlay do
 
   `Sixnet.Overlay.UserGrants.reconcile/1` is a cascade of the same kind,
   from a membership and a node rather than from a decision: it grants the
-  person's nodes where they belong (`Sixnet.Overlay.Grants.ensure/4`), and
-  first places the platform's gateway in each of those organizations that has
-  none, through `Sixnet.Overlay.Platform.place_gateway/3` — the facts
-  `place_gateway/3` writes, not that door, whose `:overlay_platform_manage` is
-  a role rule no system principal holds.
+  person's nodes where they belong
+  (`Sixnet.Overlay.Grants.ensure_in_transaction/4`), and first places the
+  platform's gateway in each of those organizations that has none, through
+  `Sixnet.Overlay.Platform.place_gateway/3` — the facts `place_gateway/3`
+  writes, not that door, whose `:overlay_platform_manage` is a role rule no
+  system principal holds.
 
   ### The two reads
 
