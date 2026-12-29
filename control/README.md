@@ -317,6 +317,14 @@ Under each heading are the entries that name the machine, then the paths, at
 most five of each with how many more there are. A path with no entry above it
 is one that `*` or an autogroup opened.
 
+From this release too, the way the platform gives a network's gateway to each
+approved service is drawn only for the node that is the gateway there now.
+Before its last line the report prints each such path that another node
+holds, and counts them at the end of that line when there are any:
+
+    network <id> (<slug>), tenant <id>: the default path fd06:6e7:0:1::1/128 -> fd06:6e7:0:1::2/128 api 8443 is held by node <id>, which is not the gateway here, and is not drawn
+    <n> policies read: … ; <n> default paths to a service are held by a node that is not the gateway there
+
 - **The last line alone, with `0 lose`**: no move is part done, or no policy
   reaches the old node. Go on.
 - **An organization loses paths**: its devices reach the node its gateway
@@ -326,6 +334,12 @@ is one that `*` or an autogroup opened.
   name: it should name the gateway the network has now. Its next save answers
   the warning `platform_machine_destination` or `platform_machine_source`
   where the entry names the old node alone.
+- **A default path line**: the node it names was given a way to that service
+  as the network's gateway and kept it when the gateway moved. It reaches the
+  service until the first render under this release and not after. The
+  gateway the network has now holds a path of its own, so nothing is asked of
+  the tenant. A holder that was never that network's gateway is not expected:
+  report the line.
 - **`UNREAD`** is as in the other report.
 - **A line beginning `FAULT`**, or `FAULTS` in the last line, is a path this
   release would open, or one it would close that is neither at such a machine
