@@ -167,6 +167,16 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       Repo.delete_all(Oban.Job)
       assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
     end
+
+    # PostgreSQL overestimates what reading a policy's ports gives by so much
+    # that it would compile the statement at every pass, which takes many
+    # times as long as running it. The setting is the transaction's, and a
+    # test is one transaction, so it is still there to be read.
+    test "the reconciler's comparison is not compiled by the database" do
+      Repo.query!("SET LOCAL jit = on")
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+      assert %Postgrex.Result{rows: [["off"]]} = Repo.query!("SHOW jit")
+    end
   end
 
   describe "the reconciler's comparison, of an organization with more doors than one" do

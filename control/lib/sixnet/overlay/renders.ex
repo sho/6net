@@ -250,31 +250,37 @@ defmodule Sixnet.Overlay.Renders do
   #     first to the greatest in the second. What is no number is in no span,
   #     and a span whose first is past its second holds no port.
   #
-  # The `CASE`s are there because PostgreSQL promises no order between the
-  # parts of a `WHERE`: `jsonb_array_length` of what is no list raises.
+  # `-> 0` and `-> 1` of what is no list, or of a list too short, are null, and
+  # a span with a null end holds no port.
+  #
+  # Each policy is walked for each statement, so what it costs for one rule
+  # counts: over two thousand policies of a hundred rules each, the two
+  # subqueries asked of every rule, plain pair of numbers or not, took the
+  # comparison from six tenths of a second to two and a half. They are asked
+  # only of an end that is a list, which the parser writes nowhere, and
+  # `OFFSET 0` keeps the planner from working out both ends twice, once to
+  # compare them and once to give them.
   @named_ports """
   (SELECT range_agg(numrange(span.first, span.last, '[]'))
-     FROM (SELECT (SELECT min((n.value #>> '{}')::numeric)
-                     FROM jsonb_array_elements(
-                            CASE WHEN jsonb_typeof(member.value -> 0) = 'array'
-                                 THEN member.value -> 0
-                                 ELSE jsonb_build_array(member.value -> 0) END) n
-                    WHERE jsonb_typeof(n.value) = 'number') AS first,
-                  (SELECT max((n.value #>> '{}')::numeric)
-                     FROM jsonb_array_elements(
-                            CASE WHEN jsonb_typeof(member.value -> 1) = 'array'
-                                 THEN member.value -> 1
-                                 ELSE jsonb_build_array(member.value -> 1) END) n
-                    WHERE jsonb_typeof(n.value) = 'number') AS last
+     FROM (SELECT CASE jsonb_typeof(member.value -> 0)
+                    WHEN 'number' THEN (member.value ->> 0)::numeric
+                    WHEN 'array' THEN
+                      (SELECT min((n.value #>> '{}')::numeric)
+                         FROM jsonb_array_elements(member.value -> 0) n
+                        WHERE jsonb_typeof(n.value) = 'number') END AS first,
+                  CASE jsonb_typeof(member.value -> 1)
+                    WHEN 'number' THEN (member.value ->> 1)::numeric
+                    WHEN 'array' THEN
+                      (SELECT max((n.value #>> '{}')::numeric)
+                         FROM jsonb_array_elements(member.value -> 1) n
+                        WHERE jsonb_typeof(n.value) = 'number') END AS last
              FROM jsonb_path_query(DOCUMENT, 'strict $.**."port_ranges"', '{}', true)
                     AS ranges(value)
             CROSS JOIN LATERAL jsonb_array_elements(
                     CASE WHEN jsonb_typeof(ranges.value) = 'array'
                          THEN ranges.value
                          ELSE '[]'::jsonb END) member
-            WHERE CASE WHEN jsonb_typeof(member.value) = 'array'
-                       THEN jsonb_array_length(member.value) >= 2
-                       ELSE false END) span
+           OFFSET 0) span
     WHERE span.first <= span.last)
   """
 
@@ -472,9 +478,19 @@ defmodule Sixnet.Overlay.Renders do
   def named_ports(document) when is_binary(document),
     do: String.replace(@named_ports, "DOCUMENT", document)
 
+  # Without compiling the statement (`jit`). PostgreSQL decides that by its
+  # estimate, and it takes each function that opens a `jsonb` value for a
+  # hundred or a thousand rows whatever the value holds: the ports of one
+  # policy are estimated at hundreds of thousands, where the statement for a
+  # small deployment takes a few milliseconds. It would be compiled at every
+  # pass, which takes longer than running it does. The setting is for the
+  # transaction, and in a caller's own transaction it lasts to that one's end.
   defp stale(slack, limit) do
-    %Postgrex.Result{rows: rows} =
-      Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])
+    {:ok, %Postgrex.Result{rows: rows}} =
+      Repo.transact(fn ->
+        Ecto.Adapters.SQL.query!(Repo, "SET LOCAL jit = off", [])
+        {:ok, Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])}
+      end)
 
     Enum.map(rows, fn [node_id] -> Ecto.UUID.load!(node_id) end)
   end
