@@ -154,7 +154,10 @@ defmodule Sixnet.Api do
     end
   end
 
-  @doc "Reopens a closed network, restoring the memberships the close ended."
+  @doc """
+  Reopens a closed network, restoring the memberships the close ended. Each
+  machine and runtime registered there is given its place, if it has none.
+  """
   @spec reopen_network(Tenant.t(), term()) :: {:ok, Network.t()} | error()
   def reopen_network(%Tenant{} = tenant, id) do
     with {:ok, network} <- get_network(tenant, id) do
