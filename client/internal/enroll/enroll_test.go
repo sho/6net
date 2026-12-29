@@ -721,10 +721,10 @@ func TestExchange403IsEnrollRefused(t *testing.T) {
 	}
 }
 
-// The exchange presents no bearer, so a 401 can only be the ingress: no
-// X-Overlay-Peer, two of them, or a verifier that would not believe the one
-// there was. Every one of those is the gateway's, and the nonce is good for an
-// hour — so the answer is to come back, not to throw the enrollment away.
+// A 401 about the peer is the ingress: no X-Overlay-Peer, two of them, or a
+// verifier that would not believe the one there was. Every one of those is the
+// gateway's, and the nonce is good for an hour — so the answer is to come back,
+// not to throw the enrollment away.
 func TestExchange401AboutThePeerIsRetryable(t *testing.T) {
 	for _, reason := range []string{"no_overlay_peer", "ambiguous_peer", "peer_unverified"} {
 		env, store, base := setup(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -738,6 +738,50 @@ func TestExchange401AboutThePeerIsRetryable(t *testing.T) {
 		if _, fatal := exitcodes.Of(err); fatal {
 			t.Fatalf("%s: a 401 on the exchange is the gateway's and must be retryable: %v", reason, err)
 		}
+	}
+}
+
+// A closed network's 401 is retryable, and the error says which it was. The
+// same exchange, made again once the network has reopened, joins.
+func TestExchange401OfAClosedNetworkIsNamedAndRetryable(t *testing.T) {
+	closed := true
+	env, store, base := setup(t, func(w http.ResponseWriter, _ *http.Request) {
+		if closed {
+			writeJSON(t, w, 401, map[string]string{"error": "organization_closed"})
+			return
+		}
+		writeJSON(t, w, 200, map[string]any{"node_id": "node-1", "node_credential": "cred-shhh"})
+	})
+
+	_, err := Exchange(context.Background(), nil, base, env, store)
+	var refused *HTTPError
+	if !errors.As(err, &refused) || refused.StatusCode != 401 || refused.Reason != "organization_closed" {
+		t.Fatalf("want a 401 organization_closed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "organization_closed") {
+		t.Fatalf("the refusal does not name what the mothership said: %v", err)
+	}
+	if code, fatal := exitcodes.Of(err); fatal {
+		t.Fatalf("a closed network's 401 must be retryable, not exit %d: %v", code, err)
+	}
+
+	closed = false
+	if node, err := Exchange(context.Background(), nil, base, env, store); err != nil || node.NodeCredential != "cred-shhh" {
+		t.Fatalf("the exchange after the reopen = %+v, %v", node, err)
+	}
+}
+
+// Text that is not a word this connector knows is dropped: a proxy or a
+// malformed answer may echo what was sent.
+func TestExchange401WithAnUnknownWordNamesOnlyTheStatus(t *testing.T) {
+	env, store, base := setup(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, 401, map[string]string{"error": "organization_closed nonce-echoed"})
+	})
+
+	_, err := Exchange(context.Background(), nil, base, env, store)
+	var refused *HTTPError
+	if !errors.As(err, &refused) || refused.Reason != "" || strings.Contains(err.Error(), "echoed") {
+		t.Fatalf("want a 401 with no reason, got %v", err)
 	}
 }
 

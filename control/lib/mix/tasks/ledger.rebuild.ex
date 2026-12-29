@@ -13,8 +13,9 @@ defmodule Mix.Tasks.Ledger.Rebuild do
 
   `Sixnet.Ledger.Rebuild` is the whole of it: what `--dry-run` reads, why a
   ledger without a `rebuild:` refuses, and why a busy subject is skipped
-  rather than queued. In a release there is no Mix, so the same body runs
-  through `Sixnet.Release.ledger_rebuild/1`.
+  rather than queued. A release has no Mix and no command of its own for this:
+  the same body is `Sixnet.Ledger.Rebuild.run/1`, which takes these switches as
+  options and needs `Sixnet.Repo` started.
   """
 
   use Mix.Task

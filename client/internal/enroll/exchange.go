@@ -298,13 +298,20 @@ func read(response *http.Response) (material, error) {
 	case http.StatusForbidden:
 		return material{}, exitcodes.Wrap(exitcodes.EnrollRefused, refusal(response))
 
-	// The peer identity was never established — no header, two headers, or a
-	// verifier that would not believe the one there was. The exchange presents
-	// no bearer, so a 401 here can be nothing else: it is the gateway being
-	// misconfigured or a signature that has gone stale, neither of which this
-	// node can do anything about and neither of which enrolling again would
-	// change. Retryable, so the supervisor brings it back when whoever holds
-	// the gateway has fixed it — the nonce is good for an hour.
+	// Nothing was decided about the enrolment, and nothing was spent. The
+	// exchange presents no bearer, so a 401 here is never about this node's
+	// credential. It is one of these, and none is a refusal of the enrolment:
+	//
+	//   - the peer identity was not established: no header, two headers, or a
+	//     verifier that would not believe the one there was. The gateway is
+	//     misconfigured, or a signature has gone stale;
+	//   - organization_closed: the network the enrolment is for, or the one this
+	//     node is asking from, is closed. The same exchange is good again once
+	//     it reopens;
+	//   - the claim on this node has lapsed in the network it is asking from. It
+	//     is good again once somebody signs in.
+	//
+	// Retryable, so the supervisor brings it back when that has been put right.
 	case http.StatusUnauthorized:
 		return material{}, refusal(response)
 
@@ -367,7 +374,7 @@ func refusal(response *http.Response) error {
 
 	// A proxy or malformed response may echo submitted secrets.
 	switch body.Error {
-	case "material_purged", "refused", "compromised", "unknown_peer", "invalid_request", "no_overlay_peer", "ambiguous_peer", "peer_unverified", "no_credential", "bad_credential", "node_revoked":
+	case "material_purged", "refused", "compromised", "unknown_peer", "organization_closed", "invalid_request", "no_overlay_peer", "ambiguous_peer", "peer_unverified", "no_credential", "bad_credential", "node_revoked":
 		return &HTTPError{StatusCode: response.StatusCode, Reason: body.Error}
 	default:
 		return &HTTPError{StatusCode: response.StatusCode}

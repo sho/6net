@@ -1115,12 +1115,16 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   presented to `attach/2`. Each answer is logged, with the device that asked.
 
   It answers only for an enrolment `attach/2` could still take: issued, not
-  expired, bound to no device, and not a runtime's, a computer's or the
-  platform's. An enrolment's string outlives its use, and is not a lasting
-  key to what its person belongs to.
+  expired, bound to no device, not a runtime's, a computer's or the
+  platform's, and for a network that is open. An enrolment's string outlives
+  its use, and is not a lasting key to what its person belongs to.
 
-  `:refused` is the one refusal, and says no more than its name: there is no
-  such enrolment, the nonce is not its nonce, or it is one of those.
+  The refusals, in the order `attach/2` comes to them:
+
+    * `:refused` — says no more than its name: there is no such enrolment, the
+      nonce is not its nonce, or it can be presented by nobody any more.
+    * `:organization_closed` — any other enrolment, whose network is closed. The
+      same question is answered once the network reopens.
   """
   @spec describe(Node.t(), exchange_request()) ::
           {:ok,
@@ -1132,13 +1136,14 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
              person: boolean(),
              networks: [%{id: Ecto.UUID.t(), name: String.t(), slug: String.t()}]
            }}
-          | {:error, :refused}
+          | {:error, :refused | :organization_closed}
   def describe(%Node{} = node, %{enrollment_id: enrollment_id, nonce: nonce})
       when is_binary(nonce) do
     with %Enrollment{nonce_hash: nonce_hash} = enrollment when is_binary(nonce_hash) <-
            Repo.get(Enrollment, enrollment_id),
          true <- Plug.Crypto.secure_compare(hash(nonce), nonce_hash),
          :ok <- presentable(enrollment),
+         :ok <- open(enrollment.organization_id),
          %Network{} = home <- Repo.get(Network, enrollment.organization_id) do
       networks = [home | Enum.reject(belonged_to(enrollment), &(&1.id == home.id))]
 
@@ -1157,6 +1162,14 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
          networks: for(network <- networks, do: Map.take(network, [:id, :name, :slug]))
        }}
     else
+      {:error, :organization_closed} ->
+        Logger.info(
+          "overlay describe named an enrollment for a closed network - " <>
+            "enrollment_id: #{enrollment_id}, node_id: #{node.id}"
+        )
+
+        {:error, :organization_closed}
+
       _no ->
         Logger.warning(
           "overlay describe named no enrollment, not with its nonce, or one that " <>
