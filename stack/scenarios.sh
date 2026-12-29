@@ -3119,6 +3119,38 @@ kept() {
   ok "$1"
 }
 
+# unreached WHAT NAME NETWORK SERVICE: a lease for the service is given, the
+# stream of that name is opened through it, and it reaches no program: it ends
+# having carried no line, and the program behind the door never saw it. A
+# minute for the lease, as leased has, and twenty seconds for the stream to
+# end: the machine refuses the gateway at once where nothing listens.
+unreached() {
+  local what=$1 name=$2 deadline=$((SECONDS + 60)) pid
+  until [ -s "$RUN/streams/$name.dial.json" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$what: no lease was given for the stream $name: $(tail -n 1 "$RUN/log/dev-$name-program.log" 2> /dev/null | cut -c1-200)"
+    pid=$(cat "$RUN/pids/dev-$name-program" 2> /dev/null) || pid=
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then
+      api GET "/networks/$3/services/$4/lease-request" > "$RUN/streams/$name.lease"
+      if [ "$(cat "$RUN/api.status")" = 200 ]; then
+        "$RUN/bin/stackprobe" --lease "$RUN/streams/$name.lease" --name "$name" --streams "$RUN/streams" \
+          >> "$RUN/log/dev-$name-program.log" 2>&1 &
+        echo $! > "$RUN/pids/dev-$name-program"
+      fi
+    fi
+    sleep 1
+  done
+  deadline=$((SECONDS + 20))
+  until jq -e '(.read_err // "") != "" or (.write_err // "") != ""' "$RUN/streams/$name.dial.json" > /dev/null 2>&1; do
+    [ ! -e "$RUN/streams/$name.listen.json" ] || fail "$what: the stream $name reached the program behind the door"
+    [ "$SECONDS" -lt "$deadline" ] || fail "$what: the stream $name was neither carried nor ended: $(ends "$name")"
+    sleep 0.5
+  done
+  [ ! -e "$RUN/streams/$name.listen.json" ] && jq -e '.rx == 0' "$RUN/streams/$name.dial.json" > /dev/null ||
+    fail "$what: the stream $name reached the program behind the door: $(ends "$name")"
+  ok "$what"
+}
+
 # door_of NETWORK DEVICE: waits for the runner's door the device's heartbeat
 # declares there. $door is then its id and $state its state.
 door_of() {
@@ -3266,6 +3298,7 @@ scenario_w() {
   flows "the other tenant approves its door: the first tenant's stream flows" w-north
   leased w-north-again "$north" "$door_n"
   ok "and a new lease from the first tenant's organisation reaches the program"
+  TENANT=other unreached "a lease from the other tenant's organisation, for its door, is given and reaches no program: the door the machine serves is the first tenant's" w-south-early "$south" "$door_s"
   kept "the machine bound one door, once, at its address in the organisation it joined first, and kept it through all of that" w4 "$unnamed" "$b_n"
 
   # The program is started again, with a forward that names the other
@@ -3277,8 +3310,9 @@ scenario_w() {
   TENANT=other leased w-south "$south" "$door_s"
   ok "started with a forward that names the other tenant's organisation, the machine binds that door at [$b_s]:7470, and a stream through a lease from that organisation flows"
 
-  # The first tenant's door is approved still. Then the first tenant removes
-  # it.
+  # The first tenant's door is approved still, and is not the one served.
+  # Then the first tenant removes it.
+  unreached "a lease from the first tenant's organisation, whose door is approved still, is given and reaches no program: the door the machine serves is the organisation's it names" w-north-late "$north" "$door_n"
   at=$(revision w4)
   api_ok DELETE "/networks/$north/services/$door_n" > /dev/null
   told_after "$at" w4 "the first tenant removed its door"
