@@ -148,6 +148,11 @@ defmodule Sixnet.Overlay do
   issues and asserts the sequence — the org locks per organization, and the
   subject locks in the whole order above.
 
+  It does not read try-locks, and there is one out of this order:
+  `Sixnet.Overlay.UserGrants.member_under_lock?/2` asks for the person's
+  `user_grants` lock while it holds the organizations'. It never waits for it,
+  so it cannot be half of a cycle.
+
   ## What a reducer does with a word it does not know
 
   Both halves of this are deliberate, and they are opposite:
