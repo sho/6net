@@ -130,6 +130,19 @@ defmodule Sixnet.Overlay.Render do
   node's grants and services go with it in one transaction — and it is here
   because this list is the one that authorises a connection.
 
+  ## A default path to a service is the gateway's
+
+  `Sixnet.Overlay.Grants.derive_platform_defaults/3` writes a
+  `platform_default` path for two things only: a node's own way to the
+  gateway's listener, and the gateway's way to an approved service, with the
+  organization's gateway as its grantee. The second is drawn, in the filters
+  and in `leasable`, only while its grantee is the node with the
+  organization's approved gateway listener (`gateways/1`), whatever row a node
+  holds: a machine of the platform's that is not the gateway reaches no
+  service of a tenant's. While an organization has no approved gateway no such
+  path is drawn, and a node that waits for one holds its World less that rule
+  (`Sixnet.Overlay.RenderWorker`, `:awaiting_gateway`).
+
   ## A path to a Sites computer or a runner's door is its own gateway's
 
   A `site_runtime` or `vmrunner` service is drawn, in the filters and in
@@ -327,6 +340,7 @@ defmodule Sixnet.Overlay.Render do
     services_by_id = by_id(services)
     policies = Map.get(opts, :policies, %{})
     claims = Map.get(opts, :claims, %{})
+    platform_machines = Map.get(opts, :platform_machines, %{})
     links_by_org = Map.get(opts, :links_by_org, %{})
     link_ceilings_by_org = Map.get(opts, :link_ceilings_by_org, %{})
     touching_reach = Enum.filter(reach_grants, &touches?(&1, node.id, services_by_id))
@@ -348,6 +362,7 @@ defmodule Sixnet.Overlay.Render do
            services: services,
            policies: policies,
            claims: claims,
+           platform_machines: platform_machines,
            links_by_org: links_by_org,
            link_ceilings_by_org: link_ceilings_by_org,
            node_id: node.id,
@@ -417,8 +432,10 @@ defmodule Sixnet.Overlay.Render do
   gateway's replacement. Nothing else to that address is kept for being to
   it: a rule to another port there is cut like any other, to what `now` has
   between the same two ends. A rule *from* a gateway is not spared at all:
-  its paths to a node's listeners are the node's own listeners' to lose, and
-  `now` has them for as long as they stand.
+  its paths to a node's listeners are default paths, which `now` draws only
+  for the organization's approved gateway ("A default path to a service is
+  the gateway's"). A node that waits loses them, and is given the paths of
+  the gateway that is placed.
 
   ## Two shapes of rule
 
@@ -926,6 +943,7 @@ defmodule Sixnet.Overlay.Render do
     gateways = gateways(services)
     policies = Map.get(input, :policies, %{})
     claims = Map.get(input, :claims, %{})
+    platform_machines = Map.get(input, :platform_machines, %{})
     links_by_org = Map.get(input, :links_by_org, %{})
     link_ceilings_by_org = Map.get(input, :link_ceilings_by_org, %{})
     node_id = Map.get(input, :node_id)
@@ -942,6 +960,7 @@ defmodule Sixnet.Overlay.Render do
         grants,
         services,
         claims,
+        platform_machines,
         links_by_org,
         link_ceilings_by_org,
         node_id
@@ -951,7 +970,16 @@ defmodule Sixnet.Overlay.Render do
     |> collapse_v2()
   end
 
-  defp compile_policy_edges(policies, _grants, _services, _claims, _links, _ceilings, _node_id)
+  defp compile_policy_edges(
+         policies,
+         _grants,
+         _services,
+         _claims,
+         _machines,
+         _links,
+         _ceilings,
+         _id
+       )
        when map_size(policies) == 0,
        do: []
 
@@ -960,6 +988,7 @@ defmodule Sixnet.Overlay.Render do
          grants,
          services,
          claims,
+         platform_machines,
          links_by_org,
          link_ceilings_by_org,
          node_id
@@ -987,6 +1016,9 @@ defmodule Sixnet.Overlay.Render do
           grants: org_grants,
           services: org_services,
           claims: org_claims,
+          # Fetched, not defaulted: a caller that loads a policy and not the
+          # platform's machines in its organization is refused here.
+          platform_machines: Map.fetch!(platform_machines, org_id),
           links_by_id: Map.get(links_by_org, org_id, %{}),
           link_ceilings: Map.get(link_ceilings_by_org, org_id, %{})
         })
@@ -1161,16 +1193,20 @@ defmodule Sixnet.Overlay.Render do
   # A path to a service of a kind this release has no row for renders
   # nowhere, whoever holds it (`Sixnet.Overlay.Kinds`).
   defp permitted_source?(%NodeService{} = service, reach, gateways) do
+    gateways? = Map.get(gateways, service.organization_id) == reach.grantee_node_id
+
     case Kinds.reach(service) do
       :gateway ->
-        reach.basis == :platform_default and
-          Map.get(gateways, service.organization_id) == reach.grantee_node_id
+        reach.basis == :platform_default and gateways?
 
       :closed ->
         false
 
+      # A default path is a node's own to the gateway's listener, or the
+      # gateway's to a service: see the moduledoc, "A default path to a
+      # service is the gateway's".
       _open_or_owner ->
-        true
+        reach.basis != :platform_default or service.kind == :gateway or gateways?
     end
   end
 

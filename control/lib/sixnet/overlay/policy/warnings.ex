@@ -4,8 +4,10 @@ defmodule Sixnet.Overlay.Policy.Warnings do
 
   Catches common Tailscale-style typo footguns (misspelled handles, missing
   `dns_label`s, empty groups, or `exports`/`link:` rules naming orgs without an
-  active bilateral link) without blocking pre-staged policies, and a
-  destination that is the organization's gateway and so opens nothing.
+  active bilateral link) without blocking pre-staged policies, and an entry
+  that opens nothing because what it names is the platform's: a destination
+  that is the organization's gateway, and a destination or a source that is a
+  machine of the platform's which is not the gateway.
   """
 
   alias Sixnet.Overlay.Policy.Compiler
@@ -21,6 +23,8 @@ defmodule Sixnet.Overlay.Policy.Warnings do
     * `:active_import_slugs` — `MapSet` of provider org slugs with active incoming links
     * `:services` — as `Sixnet.Overlay.Policy.Compiler.compile/2` takes them,
       for which node is the gateway
+    * `:platform_machines` — as `compile/2` takes it, for which nodes are the
+      platform's
   """
   @spec check(map(), map()) :: [warning()]
   def check(%{} = policy, opts) do
@@ -52,7 +56,42 @@ defmodule Sixnet.Overlay.Policy.Warnings do
       check_acls(Map.get(policy, "acls", []), ctx) ++
       check_grants(Map.get(policy, "grants", []), ctx) ++
       check_exports(Map.get(policy, "exports", []), ctx) ++
-      check_gateway(policy, opts)
+      check_gateway(policy, opts) ++
+      check_platform_machines(policy, opts)
+  end
+
+  # An entry that names a machine of the platform's which is not the gateway,
+  # and nothing it opens anything at or from, opens nothing: the policy gives
+  # such a machine nothing at either end (`Sixnet.Overlay.Policy.Compiler`).
+  # It is the gateway's old node part way through a move, still named by an
+  # address or a label a rule was written with.
+  defp check_platform_machines(policy, opts) do
+    for %{others: 0} = naming <-
+          Compiler.naming_platform_machines(policy, Map.put_new(opts, :grants, [])) do
+      %{
+        path: naming.path,
+        code: "platform_machine_#{end_of(naming.side)}",
+        message: platform_machine(naming.selector) <> "; " <> opens_nothing(naming.side)
+      }
+    end
+  end
+
+  defp end_of(:dst), do: "destination"
+  defp end_of(:src), do: "source"
+
+  defp opens_nothing(:dst),
+    do: "a policy opens nothing at it, so this destination opens nothing"
+
+  defp opens_nothing(:src),
+    do: "a policy opens nothing from it, so this source opens nothing"
+
+  defp platform_machine("autogroup:self") do
+    ~s("autogroup:self" reaches a machine of the platform's that is not this organization's ) <>
+      "gateway, and no other device"
+  end
+
+  defp platform_machine(selector) do
+    "#{inspect(selector)} is a machine of the platform's that is not this organization's gateway"
   end
 
   # A destination that names the gateway and nothing else opens nothing: no
