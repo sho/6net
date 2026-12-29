@@ -172,12 +172,14 @@ refuses it. They are asked of the policy's own rules only: a reach grant does
 not make an `accept` pass or a `deny` fail. A person, tag, host or address
 that no device has yet is given a stand-in device for the test, so a policy
 can be tested before anything has joined. A target finds the stand-in given to
-the test's `src`, and none given to another target: a prefix, or a second name
-for the same person, is answered the same whatever targets are written before
-it. The exception is two targets that come to one address where at least one
-has a stand-in: a way to that address counts for both. A `link:` target gets no
-stand-in: it passes an `accept` only while the link is live and the other side
-exports that device.
+the test's `src`, and none given to another target, so it is answered as it
+would be alone in the test. There are two exceptions. Two targets that come to
+one address, where at least one has a stand-in, share an answer: a way to that
+address counts for both. And a rule that names a stand-in by its label or its
+address is asked of all the test's stand-ins together. A member with no device
+is the same person by handle and by `user:<id>`, in a rule and in a test. A
+`link:` target gets no stand-in: it passes an `accept` only while the link is
+live and the other side exports that device.
 
 ## Selectors
 
