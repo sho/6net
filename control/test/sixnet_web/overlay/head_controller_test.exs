@@ -885,6 +885,15 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
       end
 
       assert recorded() == before
+
+      # One that is a conflict too is answered as the conflict.
+      {_id, other} = registered_node(ctx, ctx.scope)
+      before = recorded()
+
+      assert ctx |> rotate(ctx.registration, open, other["node_key"]) |> json_response(409) ==
+               %{"error" => "conflict"}
+
+      assert recorded() == before
     end
 
     test "a head node id nobody carries is a 404", ctx do
