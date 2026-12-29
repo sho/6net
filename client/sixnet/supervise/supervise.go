@@ -62,13 +62,17 @@ type (
 	// UsedEnrollmentError is an Install refused because the enrollment it
 	// is offered was used already for the identity the machine holds, by
 	// the daemon's own record of it, or may have been. It is refused with
-	// or without Options.ReplaceIdentity, before anything is written, and
-	// carries which copy to delete (errors.As).
+	// or without Options.ReplaceIdentity, and carries which copy to delete
+	// (errors.As). It is made before anything is written or stopped, or,
+	// when the daemon joined with the enrollment while the install ran,
+	// with the daemon stopped and before the state directory is changed
+	// (Late): the service is then started again.
 	UsedEnrollmentError = internal.UsedEnrollmentError
 	// OutdatedEnrollmentError is an Install refused because the enrollment
-	// in its environment carries no date, an earlier Install staged it in
-	// the same state directory, and the date it was given then has passed.
-	// It is refused before anything is written (errors.As).
+	// in its environment carries no date, a copy of it is staged in the
+	// state directory, and the date on that copy has passed. It is refused
+	// before anything is written, and carries the node the machine is, if
+	// it is one (errors.As).
 	OutdatedEnrollmentError = internal.OutdatedEnrollmentError
 )
 

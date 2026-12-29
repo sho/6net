@@ -67,18 +67,12 @@ var offers = map[string]func(t *testing.T, opts *Options) (id, origin, copy stri
 	},
 }
 
-// The sequence this is for. An install staged a person's enrollment, the
-// daemon joined on it, and the install failed at its last step, clearing the
-// person's copy. The same command again found an identity and what looked
-// like a fresh enrollment. Told to replace, it discarded the identity the
-// daemon had just earned and staged the used copy, which the control plane
-// refuses: the machine was no device at all. Not told to, it refused as a
-// choice between two identities, and said to replace or to wait.
-//
-// The daemon's own record of how its identity came to be held names the
-// enrollment by its id. An enrollment on that record is refused by reading,
-// before anything is written or stopped, with or without the option, from
-// each place an install reads one.
+// An enrollment is exchanged once, and a copy of it can outlive the exchange:
+// in the person's directory, beside the identity, or in the environment. The
+// daemon's own record of how its identity came to be held names it by its id,
+// and an enrollment on that record is refused by reading, before anything is
+// written or stopped, with or without the option, from each place an install
+// reads one.
 func TestAnInstallRefusesAnEnrollmentThatWasUsedForTheIdentityThatIsThere(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		for from, offer := range offers {
@@ -130,7 +124,7 @@ func everythingOrNone(t *testing.T, dir string) string {
 	return everything(t, dir)
 }
 
-// A claim written down before its enrollment was presented, which the
+// A claim written down before its enrollment is presented, which the
 // control plane has not been heard to make: the answer may have been lost on
 // the way back. It is refused too, and the refusal says what is known, which
 // is that the enrollment may have been used.
@@ -156,9 +150,9 @@ func TestAnInstallRefusesAnEnrollmentThatMayHaveBeenUsed(t *testing.T) {
 				t.Errorf("the refusal carries %+v, want %+v", *used, want)
 			}
 			says(t, err, "("+id+") may already have been used for the identity that is there",
-				"says this enrollment was presented for it, and not whether the control plane took it",
+				"says this enrollment may have been presented for it, and not whether the control plane took it",
 				"Nothing was written, and nothing was stopped", "Delete "+copy)
-			for _, more := range []string{"has already been used", "was spent", "names this enrollment as one the identity was claimed with"} {
+			for _, more := range []string{"has already been used", "was spent", "was presented", "names this enrollment as one the identity was claimed with"} {
 				if strings.Contains(err.Error(), more) {
 					t.Errorf("the refusal says %q, which is more than the record does:\n%v", more, err)
 				}
@@ -179,10 +173,8 @@ func TestAnInstallRefusesAnEnrollmentThatMayHaveBeenUsed(t *testing.T) {
 
 // The record is read for this refusal and for nothing else, and only a
 // record that can be read whole, about this node, makes it. Anything else by
-// its name is no record, and the install does what it did before there was
-// one: refuses as a choice between two identities where it was not told to
-// replace, and replaces where it was. The directory is the account's the
-// daemon runs as, so what is there may be anything.
+// its name is no record: the install refuses as a choice between two
+// identities where it was not told to replace, and replaces where it was.
 func TestWhatIsNoRecordOfAUsedEnrollmentStopsNoInstall(t *testing.T) {
 	const id = "enr_env"
 	record := func(nodeID string, claims ...state.Claim) string {
@@ -271,9 +263,9 @@ func TestWhatIsNoRecordOfAUsedEnrollmentStopsNoInstall(t *testing.T) {
 	}
 }
 
-// An enrollment that is not on the record is as it was: the record of the
-// join that made the identity says nothing of a new one.
-func TestAnEnrollmentThatIsNotOnTheRecordIsStagedAsBefore(t *testing.T) {
+// An enrollment that is not on the record is staged: the record of the join
+// that made the identity says nothing of a new one.
+func TestAnEnrollmentThatIsNotOnTheRecordIsStaged(t *testing.T) {
 	opts, runner, node := replacing(t, "linux")
 	store := &state.Store{Dir: opts.StateDir}
 	if err := store.StartClaims(node.NodeID, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr_before"}); err != nil {

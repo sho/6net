@@ -13,11 +13,9 @@ import (
 )
 
 // The identity in the daemon's directory is read by an install as a file in
-// that directory and nowhere else. The directory is the account's the daemon
-// runs as, and a link by the identity's name led root to any file on the
-// machine: read as the identity here, with the node it named printed in the
-// refusal to replace it. It is refused before anything is stopped or
-// written, and the refusal says nothing of what the name led to.
+// that directory itself. A link by its name, and a file with a second name,
+// are refused before anything is stopped or written, and the refusal says
+// nothing of what the name leads to.
 func TestAnIdentityThatIsALinkIsRefusedByAnInstallAndNotRead(t *testing.T) {
 	// Another device's identity, where the name leads.
 	another := state.Node{NodeID: "node_another_device", NodeCredential: "cred-of-another", LastRevision: 3, HeadURL: "https://head.example", Hostname: "another-host"}
@@ -41,8 +39,6 @@ func TestAnIdentityThatIsALinkIsRefusedByAnInstallAndNotRead(t *testing.T) {
 		for offered, offer := range map[string]func(t *testing.T, opts *Options){
 			// A reinstall, which keeps the device it finds.
 			"with nothing offered": func(*testing.T, *Options) {},
-			// On the identity that was read through the link, this was the
-			// refusal to replace it, which named that identity's node.
 			"with an enrollment in the environment": func(t *testing.T, opts *Options) {
 				opts.LookupEnv = environment(minted(t))
 			},

@@ -41,14 +41,10 @@ func outdated(t *testing.T, err error) *OutdatedEnrollmentError {
 }
 
 // The unattended recipe, run and run again. Its variables carry no date, so
-// the first install dates the material ten minutes out. Before, every later
-// run of the same command dated the same material ten minutes out again:
-// the daemon was handed, an hour on, a key that had ended fifty minutes
-// before, as one with ten minutes left.
-//
-// The material keeps the first date it was given in the daemon's directory,
-// for as long as its staged copy is there. Once that date has passed the
-// install refuses, by reading, and says to mint another.
+// the first install dates the material ten minutes out, and each later run of
+// the same command keeps the date on the staged copy, for as long as that copy
+// is there. Once that date has passed the install refuses, by reading, and
+// says to mint another.
 func TestTheSameCommandAgainDoesNotDateAnEnrollmentTenMinutesMore(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		t.Run(goos, func(t *testing.T) {
@@ -74,7 +70,7 @@ func TestTheSameCommandAgainDoesNotDateAnEnrollmentTenMinutesMore(t *testing.T) 
 			runner := &fakeRunner{}
 			unit, before := unitText(t, opts), everything(t, opts.StateDir)
 			err := Install(context.Background(), opts, runner)
-			says(t, err, "the enrollment from the OVERLAY_* environment runs out at 2026-09-06T11:10:00Z (the date an earlier install gave it when it staged it in "+opts.StateDir+": "+enroll.VarExpiresAt+" is not set",
+			says(t, err, "the enrollment from the OVERLAY_* environment runs out at 2026-09-06T11:10:00Z (the date on the copy of it that is staged in "+opts.StateDir+": "+enroll.VarExpiresAt+" is not set",
 				"which is less than 1m0s from now", "Nothing was written, and nothing was stopped")
 			if len(runner.calls) != 0 || unitText(t, opts) != unit || everything(t, opts.StateDir) != before {
 				t.Errorf("the refused install ran %v, or wrote the unit or the state directory", runner.argv())
@@ -90,7 +86,7 @@ func TestTheSameCommandAgainDoesNotDateAnEnrollmentTenMinutesMore(t *testing.T) 
 					t.Errorf("%s after: the refusal carries %+v, want %+v", later, *refusal, want)
 				}
 				says(t, err, "the enrollment the OVERLAY_* environment offers (enr_env) is staged in "+opts.StateDir+" already",
-					"the date it was given then, 2026-09-06T11:10:00Z, has passed", enroll.VarExpiresAt+" is not set",
+					"the date on that copy, 2026-09-06T11:10:00Z, has passed", enroll.VarExpiresAt+" is not set",
 					"Nothing was written, and nothing was stopped", "Mint a new enrollment for this machine")
 				if len(runner.calls) != 0 {
 					t.Errorf("%s after: commands were run:\n%v", later, runner.argv())
@@ -123,8 +119,7 @@ func TestTheSameCommandAgainDoesNotDateAnEnrollmentTenMinutesMore(t *testing.T) 
 // directory, with a date that can be read, is a first date, and it never
 // dates the material later than reading it now would. Anything else by the
 // staged copy's name is none: the install dates the material ten minutes
-// from now and stages it over what is there, as it did. The directory is the
-// account's the daemon runs as, so what is there may be anything.
+// from now and stages it over what is there.
 func TestWhatIsNoFirstDateLeavesAnEnrollmentItsTenMinutes(t *testing.T) {
 	copyOf := func(change func(*state.Enrollment)) func(*testing.T, string) {
 		return func(t *testing.T, dir string) {
@@ -214,25 +209,34 @@ func TestADateTheEnvironmentCarriesIsNotChangedForAFirstDate(t *testing.T) {
 	}
 }
 
-// A date the mint gave that is about to pass is refused as it was, and is
-// not said to be a first date.
+// A date the mint gave that is about to pass, or has passed, is refused as
+// that, and is not said to be the date of a staged copy: the variable is set,
+// and the refusal does not say that it is not.
 func TestADateTheEnvironmentCarriesIsNotSaidToBeAFirstDate(t *testing.T) {
-	for name, staged := range map[string]bool{"nothing staged": false, "the same enrollment staged": true} {
-		t.Run(name, func(t *testing.T) {
-			opts := options(t, "linux")
-			vars := minted(t)
-			vars[enroll.VarExpiresAt] = "2026-09-06T11:00:30Z"
-			opts.LookupEnv = environment(vars)
-			if staged {
-				save(t, opts.StateDir, mintedEnrollment())
+	for passed, date := range map[string]string{"about to pass": "2026-09-06T11:00:30Z", "passed": "2026-09-06T10:59:00Z"} {
+		for name, staged := range map[string]bool{"nothing staged": false, "the same enrollment staged": true} {
+			for over, replace := range map[string]bool{"no identity": false, "an identity to replace": true} {
+				t.Run(passed+", "+name+", "+over, func(t *testing.T) {
+					opts := options(t, "linux")
+					vars := minted(t)
+					vars[enroll.VarExpiresAt] = date
+					opts.LookupEnv = environment(vars)
+					if replace {
+						exchanged(t, opts.StateDir)
+						opts.ReplaceIdentity = true
+					}
+					if staged {
+						save(t, opts.StateDir, mintedEnrollment())
+					}
+					err := Install(context.Background(), opts, &fakeRunner{})
+					says(t, err, "the enrollment from the OVERLAY_* environment runs out at "+date+", which is less than 1m0s from now")
+					var out *OutdatedEnrollmentError
+					if errors.As(err, &out) || strings.Contains(err.Error(), enroll.VarExpiresAt) {
+						t.Errorf("a date the environment carries is refused as one it does not: %v", err)
+					}
+				})
 			}
-			err := Install(context.Background(), opts, &fakeRunner{})
-			says(t, err, "the enrollment from the OVERLAY_* environment runs out at 2026-09-06T11:00:30Z, which is less than 1m0s from now")
-			var out *OutdatedEnrollmentError
-			if errors.As(err, &out) {
-				t.Errorf("a date the environment carries is refused as a first date that has passed: %v", err)
-			}
-		})
+		}
 	}
 }
 
@@ -253,8 +257,14 @@ func TestAnIdentityIsNotReplacedWithAnEnrollmentWhoseFirstDateHasPassed(t *testi
 
 			err := Install(context.Background(), opts, runner)
 			refusal := outdated(t, err)
-			if want := (OutdatedEnrollmentError{StateDir: opts.StateDir, EnrollmentID: "enr_env", ExpiredAt: "2026-09-06T10:59:00Z"}); *refusal != want {
+			if want := (OutdatedEnrollmentError{StateDir: opts.StateDir, NodeID: node.NodeID, EnrollmentID: "enr_env", ExpiredAt: "2026-09-06T10:59:00Z"}); *refusal != want {
 				t.Errorf("the refusal carries %+v, want %+v", *refusal, want)
+			}
+			// The machine is a device: how it stays one is said first.
+			said := err.Error()
+			keep, mint := strings.Index(said, "to keep this machine the device it is, unset the OVERLAY_* variables"), strings.Index(said, "mint a new enrollment")
+			if keep < 0 || mint < keep || !strings.Contains(said, "holds the identity of node "+node.NodeID) {
+				t.Errorf("the refusal does not say how to keep the device before it says to mint another enrollment:\n%v", err)
 			}
 			nothingDone(t, opts, runner, unit, before, node)
 
@@ -264,6 +274,13 @@ func TestAnIdentityIsNotReplacedWithAnEnrollmentWhoseFirstDateHasPassed(t *testi
 				t.Fatal(err)
 			}
 			usedEnrollment(t, Install(context.Background(), opts, runner))
+
+			// What the refusal says to do keeps the device.
+			opts.LookupEnv = environment(nil)
+			if err := Install(context.Background(), opts, runner); err != nil {
+				t.Fatalf("the install with the variables unset: %v", err)
+			}
+			whole(t, opts.StateDir, node)
 		})
 	}
 
@@ -304,7 +321,7 @@ func TestAnIdentityIsNotReplacedWithAnEnrollmentWhoseFirstDateHasPassed(t *testi
 // the daemon's directory, and printed on root's terminal: the terminal's
 // controls are taken out.
 func TestTheRefusalForAnOutdatedEnrollmentPrintsItsNamesSafely(t *testing.T) {
-	err := &OutdatedEnrollmentError{StateDir: "/var/lib/6net", EnrollmentID: "enr\x1b]0;x\a_01", ExpiredAt: "2026\x1b[2J"}
+	err := &OutdatedEnrollmentError{StateDir: "/var/lib/6net", NodeID: "node\x1b[2J_01", EnrollmentID: "enr\x1b]0;x\a_01", ExpiredAt: "2026\x1b[2J"}
 	if said := err.Error(); strings.ContainsAny(said, "\x1b\a") {
 		t.Errorf("the refusal carries the terminal's controls: %q", said)
 	}

@@ -223,8 +223,8 @@ const maxClaims = 1 << 20
 // ClaimedWith reports whether the record says the enrolment enrollmentID
 // made a claim on nodeID, and answers the claim: the one that made the
 // identity, or one that gave it to somebody after. A claim that is marked
-// Uncertain is answered as it is: its enrolment was presented, and whether
-// the control plane took it is not on record.
+// Uncertain is answered as it is: its enrolment may have been presented, and
+// whether the control plane took it is not on record.
 //
 // It is for one question, an install's: whether an enrolment it is offered
 // was used already for the identity in this directory. The reader is root,
@@ -233,8 +233,7 @@ const maxClaims = 1 << 20
 // (readRegular). And it only ever answers yes to a record it can read whole:
 // no file, one that is no regular file, one that cannot be read or parsed,
 // one of a version or a shape this program does not know, and one about
-// another node are all "no record", and false. Nothing an account can put
-// by the record's name stops an install that has no such claim to find.
+// another node are all "no record", and false.
 func (s *Store) ClaimedWith(nodeID, enrollmentID string) (Claim, bool) {
 	if nodeID == "" || enrollmentID == "" {
 		return Claim{}, false

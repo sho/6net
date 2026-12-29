@@ -3,7 +3,9 @@
 package supervise
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/internal/state"
@@ -75,4 +77,55 @@ func TestRealSystemdInstallRefusesAUsedEnrollmentUnderARunningDaemon(t *testing.
 		t.Errorf("the service's process is %s, and was %s: a reinstall that changed nothing restarted the daemon", got, daemon)
 	}
 	m.recorded(t, "start [] "+identity)
+}
+
+// The same on a daemon that earns its identity with the enrollment while the
+// install runs, after the install has read the directory. The install finds
+// it once the daemon is stopped and the directory held: it discards nothing,
+// stages nothing, and the daemon is running again on that identity.
+func TestRealSystemdInstallRefusesAnEnrollmentThatWasUsedWhileItRan(t *testing.T) {
+	for _, replace := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replace %t", replace), func(t *testing.T) {
+			m := machine(t).served(t, false)
+			store := &state.Store{Dir: m.dir}
+			// The daemon runs, and has not joined.
+			if err := store.ClearNode(); err != nil {
+				t.Fatal(err)
+			}
+			m.opts.ReplaceIdentity = replace
+			id := mintedEnrollment().EnrollmentID
+			before := ""
+			runner := &between{before: func(line string) error {
+				if line == m.c.stop {
+					if err := store.StartClaims(m.node.NodeID, state.Claim{Via: state.ViaEnrollment, EnrollmentID: id}); err != nil {
+						t.Fatal(err)
+					}
+					if err := store.SaveNode(m.node); err != nil {
+						t.Fatal(err)
+					}
+					before = everything(t, m.dir)
+				}
+				return nil
+			}}
+			err := m.install(t, runner)
+			used := usedEnrollment(t, err)
+			if want := (UsedEnrollmentError{StateDir: m.dir, NodeID: m.node.NodeID, EnrollmentID: id, Offered: "the OVERLAY_* environment", Late: true}); *used != want {
+				t.Errorf("the refusal carries %+v, want %+v", *used, want)
+			}
+			plainFailure(t, err)
+			says(t, err, "the identity of node "+m.node.NodeID+" is whole", "was started again on the identity it had", "Unset the OVERLAY_* variables")
+			if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
+				t.Errorf("the last command was %q, want %q", last, m.c.resume)
+			}
+			m.record(t, 3)
+			if state := is(t, "active"); state != "active" {
+				t.Errorf("the service is %s: %s", state, systemdSays(t))
+			}
+			whole(t, m.dir, m.node)
+			// The witness is what the daemon that was started wrote.
+			if got := strings.Replace(everything(t, m.dir), "\n"+m.dir+"/witness", "", 1); got != strings.Replace(before, "\n"+m.dir+"/witness", "", 1) {
+				t.Errorf("the state directory changed:\n%s\nwas:\n%s", got, before)
+			}
+		})
+	}
 }

@@ -74,6 +74,25 @@ func TestAnEnrollmentBesideAnIdentityInTheDaemonsOwnDirectoryIsTheSameRefusal(t 
 	}
 }
 
+// The node the refusal names is read from a file and printed on root's
+// terminal: the terminal's controls are taken out. The error carries it as it
+// is written.
+func TestTheRefusalToReplacePrintsTheNodeSafely(t *testing.T) {
+	opts, runner, node := replacing(t, "linux")
+	opts.ReplaceIdentity = false
+	node.NodeID = "node\x1b[2J\a_01"
+	if err := (&state.Store{Dir: opts.StateDir}).SaveNode(node); err != nil {
+		t.Fatal(err)
+	}
+	err := Install(context.Background(), opts, runner)
+	if would := wouldReplace(t, err); would.NodeID != node.NodeID {
+		t.Errorf("the refusal carries node %q, want %q", would.NodeID, node.NodeID)
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\a") || !strings.Contains(err.Error(), "_01") {
+		t.Errorf("the refusal carries the terminal's controls, or not the node: %q", err.Error())
+	}
+}
+
 // A refusal lets go of the person's directory, which the install opened to
 // read the offer out of and would have cleared the offer through: the
 // refusal of a second identity, and the refusal of an enrollment that was

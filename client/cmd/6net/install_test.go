@@ -110,7 +110,7 @@ func TestInstallSaysWhatA6netUserCanDoAboutAUsedEnrollment(t *testing.T) {
 	unsure := *refusal
 	unsure.Uncertain = true
 	said = installSays(&unsure).Error()
-	if !strings.Contains(said, "which may be used up: whether the control plane took it was not recorded") || strings.Contains(said, "which is used up") {
+	if !strings.Contains(said, "may have been presented for that identity, and may be used up: whether the control plane took it was not recorded") || strings.Contains(said, "which is used up") {
 		t.Errorf("of a claim whose answer was lost, the refusal says:\n%s", said)
 	}
 
@@ -120,6 +120,15 @@ func TestInstallSaysWhatA6netUserCanDoAboutAUsedEnrollment(t *testing.T) {
 	hostile.NodeID, hostile.EnrollmentID = "node\x1b[2J", "enr\x1b]0;x\a"
 	if said := installSays(&hostile).Error(); strings.ContainsAny(said, "\x1b\a") {
 		t.Errorf("the refusal carries the terminal's controls: %q", said)
+	}
+
+	// One made after the daemon was stopped is said as the library says it,
+	// with what became of the service.
+	late := *refusal
+	late.Late = true
+	wrapped := fmt.Errorf("%w. The service was started again", &late)
+	if err := installSays(wrapped); err != wrapped {
+		t.Errorf("installSays reworded a refusal made after the daemon was stopped: %v", err)
 	}
 
 	// One from the environment is not this command's: it reads none there.

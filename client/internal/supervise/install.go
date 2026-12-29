@@ -2206,23 +2206,22 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// enrollment it was bought with was consumed and purged. The only question
 	// left is whether anybody is offering this machine a new one.
 	//
-	// It is read as a file in that directory and nowhere else, as what is
-	// staged there is below: followed, a link by its name had root read the
-	// file it led to, and the refusal to replace an identity named the node
-	// that file was for (state.Store.LoadNodeInPlace).
+	// It is read as a file in that directory itself, as what is staged there
+	// is below: no link by its name is followed, and what is not a file there
+	// is refused (state.Store.LoadNodeInPlace). It is read again once the
+	// directory is held (installStaged).
 	node, err := daemon.LoadNodeInPlace()
 	switch {
 	case err == nil:
 		return settleReplace(opts, node, fromEnv)
 	case errors.Is(err, state.ErrNodeNotAFile):
-		return nil, fmt.Errorf("supervise: %w. An install reads the daemon's identity from a file in %s itself, and follows no link there. "+
-			"Nothing was written, and nothing was stopped. Put the identity's own file there in its place, or remove it if it is not this machine's identity, and run the install again", err, opts.StateDir)
+		return nil, fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", identityNotAFile(opts, err), putTheIdentityThere)
 	case !state.IsNotEnrolled(err):
 		return nil, err
 	}
 
 	if fromEnv != nil {
-		if err := fromEnv.outdated(opts); err != nil {
+		if err := fromEnv.outdated(opts, ""); err != nil {
 			return nil, err
 		}
 		return &staging{offer: *fromEnv, discard: opts.ReplaceIdentity}, nil
@@ -2275,6 +2274,16 @@ func settleEnrollment(opts Options) (*staging, error) {
 	return &staging{offer: offer{enrollment: enrolling, from: source, origin: source, dir: dir}, discard: opts.ReplaceIdentity}, nil
 }
 
+// identityNotAFile says of an identity that is no regular file in the state
+// directory (state.ErrNodeNotAFile) why an install does not go on, and
+// putTheIdentityThere what to do about it. What was and was not done by then
+// is the caller's to say between them.
+func identityNotAFile(opts Options, err error) error {
+	return fmt.Errorf("supervise: %w. An install reads the daemon's identity from a file in %s itself, and follows no link there", err, opts.StateDir)
+}
+
+const putTheIdentityThere = "Put the identity's own file there in its place, or remove it if it is not this machine's identity, and run the install again"
+
 // closeDir closes a directory loadSourceEnrollment answered, when the
 // material read from it is not going to be staged.
 func closeDir(d *os.File) {
@@ -2300,18 +2309,43 @@ type offer struct {
 	// stopped (clear). Nil when there is nothing to clear.
 	dir *os.File
 	// kept says the enrollment's expiry is not one it came with or was given
-	// now, but the first one it was given in the daemon's state directory
-	// (firstDate). Such a date may have passed.
+	// now, but the one its copy staged in the daemon's state directory
+	// carries (firstDate). Such a date may have passed.
 	kept bool
 }
 
+// theEnvironment is the origin of an offer read out of the environment.
+const theEnvironment = "the OVERLAY_* environment"
+
 // outdated is the refusal of an offer whose first date has passed, and nil
-// for any other (OutdatedEnrollmentError).
-func (o offer) outdated(opts Options) error {
+// for any other (OutdatedEnrollmentError). nodeID is the node the state
+// directory holds the identity of, and "" for none.
+func (o offer) outdated(opts Options, nodeID string) error {
 	if !o.kept || unexpired(o.enrollment, opts.Now()) {
 		return nil
 	}
-	return &OutdatedEnrollmentError{StateDir: opts.StateDir, EnrollmentID: o.enrollment.EnrollmentID, ExpiredAt: o.enrollment.ExpiresAt}
+	return &OutdatedEnrollmentError{StateDir: opts.StateDir, NodeID: nodeID, EnrollmentID: o.enrollment.EnrollmentID, ExpiredAt: o.enrollment.ExpiresAt}
+}
+
+// usedFor is the refusal of an offer that the daemon's record says was used,
+// or may have been, for node, the identity in the state directory, and nil
+// for any other (UsedEnrollmentError).
+func (o offer) usedFor(opts Options, node state.Node) *UsedEnrollmentError {
+	claim, used := (&state.Store{Dir: opts.StateDir}).ClaimedWith(node.NodeID, o.enrollment.EnrollmentID)
+	if !used {
+		return nil
+	}
+	refusal := &UsedEnrollmentError{
+		StateDir:     opts.StateDir,
+		NodeID:       node.NodeID,
+		EnrollmentID: o.enrollment.EnrollmentID,
+		Offered:      o.origin,
+		Uncertain:    claim.Uncertain,
+	}
+	if o.origin != theEnvironment {
+		refusal.Copy = filepath.Join(o.origin, "enrollment.json")
+	}
+	return refusal
 }
 
 // close lets go of the directory the offer was read from.
@@ -2601,7 +2635,7 @@ func environmentOffer(opts Options) (*offer, error) {
 			// already read it.
 			GatewayCA: env.GatewayCA,
 		},
-		origin: "the OVERLAY_* environment",
+		origin: theEnvironment,
 		kept:   kept,
 	}, nil
 }
@@ -2615,11 +2649,11 @@ func environmentOffer(opts Options) (*offer, error) {
 // field is what restage and `serve` both decide on, and inventing ten minutes
 // for something somebody typed wrong would be inventing a fuse.
 //
-// Material with no date of its own is dated ten minutes from now, and keeps
-// the first date it was given in this state directory (firstDate): the same
-// command run again does not give it ten minutes more. kept says the date is
-// such a one, which may have passed: whoever takes the offer up asks
-// (offer.outdated).
+// Material with no date of its own is dated ten minutes from now, unless a
+// copy of it is staged in this state directory: it then keeps the date that
+// copy carries (firstDate), and the same command run again does not give it
+// ten minutes more. kept says the date is such a one, which may have passed:
+// whoever takes the offer up asks (offer.outdated).
 func expiresAt(opts Options, enrollmentID string) (expires string, kept bool, err error) {
 	value, _ := opts.LookupEnv(enroll.VarExpiresAt)
 	if value == "" {
@@ -2638,25 +2672,21 @@ func expiresAt(opts Options, enrollmentID string) (expires string, kept bool, er
 	return value, false, nil
 }
 
-// firstDate is the date an enrollment with no date of its own was given the
-// first time an install staged it in this state directory: the expiry of the
-// copy that is staged there, when that copy is the same enrollment. It
-// answers the instant, and the date as it is written in that copy.
+// firstDate is the date an enrollment with no date of its own keeps: the
+// expiry of the copy that is staged in this state directory, when that copy
+// is the same enrollment. It answers the instant, and the date as it is
+// written in that copy.
 //
-// Without it every run of the same command dated the same material ten
-// minutes out again. The key in it is used once and lives ten minutes from
-// its minting, so the first date an install gave it is already no earlier
-// than its end, and each later one told the daemon, and whoever reads the
-// refusal that names the date, that dead material had time on it.
+// The key in it is used once and lives ten minutes from its minting, so the
+// date of a copy that was staged is no earlier than the key's end, whether
+// an install or the mint gave it, and dating the same material afresh would
+// only say that it lives longer than it does.
 //
-// It is the daemon's directory, and what is there by the staged copy's name
-// may be anything. It is read as a file in that directory and no link is
-// followed (state.Store.LoadStagedEnrollment); anything that is not a staged
-// copy of this enrollment, with a date that can be read, is no first date,
-// and the install goes on as it did. A first date never dates the material
-// later than reading it afresh would (expiresAt), so what the account that
-// owns the directory can do with one is make an install refuse this
-// enrollment as out of date, and nothing more.
+// The copy is read as a file in that directory itself, and no link is
+// followed (state.Store.LoadStagedEnrollment). Anything that is not a staged
+// copy of this enrollment, with a date that can be read, is no first date.
+// Nor does a first date ever date the material later than reading it afresh
+// would (expiresAt).
 //
 // Material that was never staged here, or whose staged copy is gone, has no
 // first date. A daemon removes the copy once it has an identity for it, and
@@ -2676,16 +2706,19 @@ func firstDate(opts Options, enrollmentID string) (first time.Time, written stri
 }
 
 // OutdatedEnrollmentError is an install refused because the enrollment it was
-// given in the environment, with no date of its own, was staged in this state
-// directory by an earlier install, and the date it was given then has passed.
-// It is made by reading, before anything is written or stopped, and whether
-// or not the install was told to replace an identity: an identity is not
-// discarded for material that cannot join. Where the identity that is there
-// was claimed with this enrollment, that is the refusal, and not this
+// given in the environment, with no date of its own, is staged in this state
+// directory already, and the date on that copy has passed. It is made by
+// reading, before anything is written or stopped, and whether or not the
+// install was told to replace an identity: an identity is not discarded for
+// material that cannot join. Where the identity that is there was claimed
+// with this enrollment, that is the refusal, and not this
 // (UsedEnrollmentError).
 type OutdatedEnrollmentError struct {
 	// StateDir is the daemon's state directory, where the copy is staged.
 	StateDir string
+	// NodeID is the node this machine is, and empty when the state directory
+	// holds no identity.
+	NodeID string
 	// EnrollmentID is the enrollment's id. Nothing else of it is carried.
 	EnrollmentID string
 	// ExpiredAt is the date the staged copy carries, as it is written there.
@@ -2693,11 +2726,15 @@ type OutdatedEnrollmentError struct {
 }
 
 func (e *OutdatedEnrollmentError) Error() string {
-	return fmt.Sprintf("supervise: the enrollment the OVERLAY_* environment offers (%s) is staged in %s already, by an earlier install, "+
-		"and the date it was given then, %s, has passed. %s is not set, and an enrollment with no date of its own keeps the first one "+
-		"an install gives it, which is %s after that install read it: running the same command again does not give it more. "+
-		"Nothing was written, and nothing was stopped. Mint a new enrollment for this machine, and run the install with its variables",
-		terminal.Text(e.EnrollmentID), e.StateDir, terminal.Text(e.ExpiredAt), enroll.VarExpiresAt, enrollmentWindow)
+	remedy := "Mint a new enrollment for this machine, and run the install with its variables"
+	if e.NodeID != "" {
+		remedy = fmt.Sprintf("%s holds the identity of node %s: to keep this machine the device it is, unset the OVERLAY_* variables this install was run with, and run the install again. "+
+			"To make it a new device, mint a new enrollment for it", e.StateDir, terminal.Text(e.NodeID))
+	}
+	return fmt.Sprintf("supervise: the enrollment the OVERLAY_* environment offers (%s) is staged in %s already, "+
+		"and the date on that copy, %s, has passed. %s is not set, and an enrollment with no date of its own keeps the one its staged copy carries: "+
+		"running the same command again does not give it more. Nothing was written, and nothing was stopped. %s",
+		terminal.Text(e.EnrollmentID), e.StateDir, terminal.Text(e.ExpiredAt), enroll.VarExpiresAt, remedy)
 }
 
 // WouldReplaceError is an install refused because going on would replace the
@@ -2731,35 +2768,34 @@ func (e *WouldReplaceError) Error() string {
 			"an install will not choose between two identities, and nothing was changed. It discards the node "+
 			"this machine is and joins the overlay as the one the new enrollment names only when it is told "+
 			"to replace the identity",
-		e.StateDir, e.NodeID, e.Offered)
+		e.StateDir, terminal.Text(e.NodeID), e.Offered)
 }
 
 // UsedEnrollmentError is an install refused because the enrollment it is
 // offered is on record as one the identity this machine holds was claimed
 // with: the join that made the identity, or one that gave the device to
-// somebody after. It is made by reading, before anything is written or
-// stopped, whether or not the install was told to replace the identity
-// (Options.ReplaceIdentity).
+// somebody after. It is refused whether or not the install was told to
+// replace the identity (Options.ReplaceIdentity).
 //
-// An enrollment is exchanged once. The copy a person joined with is cleared
-// from their directory by the install that staged it, as its last step, and
-// an install that failed at that step left it there with the daemon already
-// joined on the staged copy. The same command run again found an identity
-// and a fresh-looking enrollment: without ReplaceIdentity it was refused as
-// a choice between two identities (WouldReplaceError), whose remedy is to
-// replace or to wait; with it, the identity just earned was discarded and
-// the used copy staged in its place, which the control plane refuses, and
-// the machine was left as no device at all. The same holds for a recipe that
-// exports the OVERLAY_* variables and runs the install a second time.
+// An enrollment is exchanged once, and a copy of it can outlive the exchange:
+// in the person's directory, when the install that staged it could not clear
+// it; in the environment, for as long as the variables are set; and beside
+// the identity, when the daemon was stopped before it removed it. Put in the
+// identity's place, such a copy would leave the machine with neither.
+//
+// It is looked for twice. The first time is by reading, before anything is
+// written or stopped. The second is with the daemon stopped and the state
+// directory held (Late), since a daemon that was running at the first may
+// have joined with the enrollment after it.
 //
 // What says so is the record the daemon keeps of how its identity came to be
 // held (claims.json in its state directory), which names each enrollment by
 // its id. The id is not a secret, and it is all of the enrollment this error
 // carries or says, with the terminal's controls taken out of it: it is read
 // from a file or a variable, and printed. A record that is not there, cannot
-// be read, or is about another node is no record, and the install goes on as
-// it did (state.Store.ClaimedWith): identities made before the record was
-// kept have none.
+// be read, or is about another node is no record, and refuses nothing
+// (state.Store.ClaimedWith). An identity can be older than the record, and
+// have none.
 type UsedEnrollmentError struct {
 	// StateDir is the daemon's state directory, which holds the identity
 	// and the record.
@@ -2774,10 +2810,26 @@ type UsedEnrollmentError struct {
 	// Copy is the file to delete, and empty for an enrollment in the
 	// environment.
 	Copy string
-	// Uncertain is a record that says the enrollment was presented for this
-	// identity, and not whether the control plane took it: the answer may
-	// have been lost on the way back.
+	// Uncertain is a record that says the enrollment may have been presented
+	// for this identity, and not whether the control plane took it: a claim
+	// is written down before its enrollment is presented, and confirmed by
+	// the answer.
 	Uncertain bool
+	// Late is a refusal of the second look. By then the install had written
+	// the unit, and had stopped the service if it was running: the error this
+	// one is wrapped in says what became of the service. Nothing in the state
+	// directory was changed.
+	Late bool
+}
+
+// remedy is what to do about the refusal.
+func (e *UsedEnrollmentError) remedy() string {
+	first := "Unset the OVERLAY_* variables this install was run with"
+	if e.Copy != "" {
+		first = "Delete " + e.Copy
+	}
+	return first + ", and run the install again: with no enrollment on offer it installs the service and keeps the identity. " +
+		"To make this machine a new device, mint a new enrollment for it"
 }
 
 func (e *UsedEnrollmentError) Error() string {
@@ -2785,18 +2837,17 @@ func (e *UsedEnrollmentError) Error() string {
 	record := "names this enrollment as one the identity was claimed with"
 	if e.Uncertain {
 		used = "may already have been used for the identity that is there"
-		record = "says this enrollment was presented for it, and not whether the control plane took it"
+		record = "says this enrollment may have been presented for it, and not whether the control plane took it"
 	}
-	remedy := "Unset the OVERLAY_* variables this install was run with"
-	if e.Copy != "" {
-		remedy = "Delete " + e.Copy
-	}
-	return fmt.Sprintf(
+	said := fmt.Sprintf(
 		"supervise: the enrollment %s offers (%s) %s: %s holds node %s, and its record of how that identity came to be held %s. "+
-			"An enrollment is exchanged once, so an install that put this one in the identity's place would leave this machine with no identity and an enrollment the control plane refuses. "+
-			"Nothing was written, and nothing was stopped. %s, and run the install again: with no enrollment on offer it installs the service and keeps the identity. "+
-			"To make this machine a new device, mint a new enrollment for it",
-		e.Offered, terminal.Text(e.EnrollmentID), used, e.StateDir, terminal.Text(e.NodeID), record, remedy)
+			"An enrollment is exchanged once, so an install that put this one in the identity's place would leave this machine with no identity and an enrollment the control plane refuses",
+		e.Offered, terminal.Text(e.EnrollmentID), used, e.StateDir, terminal.Text(e.NodeID), record)
+	if e.Late {
+		// What was done, and then the remedy, follow from whoever looked.
+		return said
+	}
+	return said + ". Nothing was written, and nothing was stopped. " + e.remedy()
 }
 
 // settleReplace is what an install means for a machine that has already
@@ -2827,25 +2878,15 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 	// Before either answer: an enrollment that was used already for the
 	// identity that is here is no offer to replace it with, and no reason
 	// to tell anybody to replace it either (UsedEnrollmentError).
-	if claim, used := (&state.Store{Dir: opts.StateDir}).ClaimedWith(node.NodeID, offered.enrollment.EnrollmentID); used {
+	if used := offered.usedFor(opts, node); used != nil {
 		offered.close()
-		refusal := &UsedEnrollmentError{
-			StateDir:     opts.StateDir,
-			NodeID:       node.NodeID,
-			EnrollmentID: offered.enrollment.EnrollmentID,
-			Offered:      offered.origin,
-			Uncertain:    claim.Uncertain,
-		}
-		if offered != fromEnv {
-			refusal.Copy = filepath.Join(offered.origin, "enrollment.json")
-		}
-		return nil, refusal
+		return nil, used
 	}
 
 	// Nor is material whose time is known to be over: the identity is not
 	// discarded for it, and nobody is told they may replace the identity
 	// with it (OutdatedEnrollmentError).
-	if err := offered.outdated(opts); err != nil {
+	if err := offered.outdated(opts, node.NodeID); err != nil {
 		offered.close()
 		return nil, err
 	}

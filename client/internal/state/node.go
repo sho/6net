@@ -122,20 +122,19 @@ func (s *Store) LoadNode() (Node, error) {
 // file that has another name as well.
 var ErrNodeNotAFile = errors.New("the identity is not a regular file in the state directory")
 
-// maxNode bounds what LoadNodeInPlace reads. A real identity is a few hundred
-// bytes.
+// maxNode bounds what LoadNodeInPlace reads. An identity is a few hundred
+// bytes, and the gateway's CA certificates (Node.CAPEM) on top of them, which
+// are a few thousand more.
 const maxNode = 1 << 20
 
 // LoadNodeInPlace is LoadNode for a reader that is not the account the
 // directory belongs to: an install, which runs as root and reads the identity
 // in the directory of the account the daemon runs as.
 //
-// What it reads is a regular file in the directory itself, with the one name
-// (readRegular). That account can put a link by the file's name to any file
-// on the machine, and a reader that followed it would read that file as root,
-// take what it said for the identity here, and name it in what it prints.
-// Anything else by the name is ErrNodeNotAFile, and never ErrNotEnrolled: an
-// install that took it for no identity would stage an enrollment over one.
+// What it reads is a regular file in the directory itself, with the one name,
+// and no link is followed (readRegular). Anything else by the name is
+// ErrNodeNotAFile, and never ErrNotEnrolled: an install that took it for no
+// identity would stage an enrollment over one.
 //
 // A file that does not parse is said to be no identity, by where it stops
 // being one and with nothing of what is in it.

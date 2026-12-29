@@ -2740,8 +2740,10 @@ directory held:
 4. It takes the state directory's lock. A stop that returned says less: the
    lock is the proof that the daemon, and anything else that runs the
    device, has let go.
-5. It looks at the enrollment again, for the time the stop took, and wants a
-   minute of life left.
+5. It reads the identity and its record again, now that nothing else can
+   change them, and refuses an enrollment the daemon has used, or may have
+   used, since step 1. Then it looks at the enrollment again, for the time
+   the stop took, and wants a minute of life left.
 6. It discards the identity, when it was told to.
 7. It stages the enrollment, gives it to the account the daemon runs as, and
    clears it from where it came.
@@ -2768,69 +2770,70 @@ enrollment has run out, to stay the device the machine is.
 An enrollment that was used already for the identity that is there is
 refused before that, with or without `ReplaceIdentity`: a
 `*supervise.UsedEnrollmentError` (`errors.As`). An enrollment is exchanged
-once. An install whose last step failed, clearing the person's copy, had
-already started a daemon that joined on the staged one, and the same command
-again found an identity and what looked like a fresh enrollment: told to
-replace, it discarded the identity the daemon had just earned and staged the
-used copy, which the control plane refuses, and the machine was no device at
-all. The same went for a recipe that exports the `OVERLAY_*` variables and
-runs the install twice, and for a daemon that joined and was killed before
-it removed its enrollment, which leaves both in its directory.
+once, and a copy of it can outlive the exchange: in the person's directory,
+when the install that staged it could not clear it; in the environment, for
+as long as the `OVERLAY_*` variables are set; and beside the identity, when
+the daemon was stopped before it removed it. Put in the identity's place,
+such a copy would leave the machine with neither.
+
+It is looked for twice. The first time is step 1, by reading: nothing is
+written and nothing is stopped. The second is step 5, for a daemon that was
+still joining at the first and has its identity by now, as when the same
+command is run twice in a row. The error then says so (`Late`): the unit had
+been written, nothing in the state directory was changed, and a service that
+was stopped for the install is started again, on the identity it earned. What
+is by the identity's name then and cannot be read as one is a refusal as
+well, and is not discarded.
 
 What says an enrollment was used is the record the daemon keeps of how its
 identity came to be held (`claims.json` in the state directory), which names
 each enrollment the identity was claimed with by its id. The install reads
 it for this refusal and for nothing else, as a file in that directory,
 following no link. A record that is not there, is not a regular file, cannot
-be read whole, or is about another node is no record, and never stops an
-install: it goes on as it did before, to the refusal of a second identity or
-to the replacing. An identity made by a daemon from before the record was
-kept has none. A claim the record holds as not yet confirmed (the enrollment
-was presented, and the answer did not come back) is refused too, and the
-refusal says what is known: the enrollment may already have been used.
+be read whole, or is about another node is no record, and refuses nothing:
+the install goes on to the refusal of a second identity or to the replacing.
+An identity can be older than the record, and have none. A claim is written
+down before its enrollment is presented, and confirmed by the answer. One
+that is not yet confirmed is refused too, and the refusal says what is known:
+the enrollment may have been presented, and may already have been used.
 
 The refusal carries the state directory, the node, the enrollment's id,
 where the enrollment is, and the copy to delete (none for the environment,
 where the variables are unset). It says nothing else of the enrollment, and
-no secret. Nothing is written and nothing is stopped; with the copy deleted,
-the same install has nothing on offer and keeps the identity. `6net install`
+no secret. With the copy deleted, or the variables unset, the same install
+has nothing on offer and keeps the identity. `6net install`
 says it in its own words, with `sudo 6net leave` for a machine that is to
 become a new device.
 
-The state directory belongs to the account the daemon runs as. That account
-can write a record there that names an enrollment's id, and have an install
-of that enrollment over its identity refused, or remove the record, and have
-the install go as it did before there was one. Either is less than it can do
-to the identity already, which is its own.
+The record is the word of the account the daemon runs as, whose directory it
+is in. It decides whether this refusal is made, and nothing else.
 
 An enrollment in the environment that carries no date (`OVERLAY_EXPIRES_AT`
 is unset) is dated ten minutes from when the install reads it, which is the
-life of the key in it. It keeps the first date it was given. While the copy
-an install staged is in the daemon's directory, a later install of the same
-enrollment, by its id, takes that copy's date, and does not date it ten
-minutes out again. Before, every run of the same command did, and a daemon
-was handed a key that had ended long before as one with ten minutes left.
+life of the key in it, unless a copy of the same enrollment, by its id, is
+staged in the daemon's directory. It then keeps the date that copy carries,
+and running the same command again does not give it ten minutes more.
 
 Once that date has passed the install refuses, with a
 `*supervise.OutdatedEnrollmentError` (`errors.As`), before anything is
 written or stopped, whether or not the directory holds an identity and
-whether or not it was told to replace one: mint another enrollment. In the
-date's last minute it refuses as it does any enrollment that is about to run
-out, and says where a date nobody gave it is from. Where the identity that
-is there was claimed with this enrollment, that is the refusal instead.
+whether or not it was told to replace one. On a machine that holds an
+identity it says first that unsetting the variables keeps the device, and
+then to mint another enrollment for a new one; on any other, to mint
+another. In the date's last minute it refuses as it does any enrollment that
+is about to run out, and says that the date is the staged copy's. Where the
+identity that is there was claimed with this enrollment, that is the refusal
+instead.
 
-An enrollment that was never staged in this directory has no first date,
-and neither has one whose staged copy is gone: a daemon removes the copy
-once it has joined with it. Such an enrollment is dated ten minutes out each
-time it is read, as before, however long ago it was minted: one that has
-run out by then, or was used, is staged, and the head refuses it when the
-daemon presents it. A date the mint gave is carried through
+An enrollment with no staged copy in this directory has no such date, and a
+daemon removes the copy once it has joined with it. Such an enrollment is
+dated ten minutes out each time it is read, however long ago it was minted:
+one that has run out by then, or was used, is staged, and the head refuses it
+when the daemon presents it. A date the mint gave is carried through
 unchanged, whatever is staged. The staged copy is read as a file in the
 daemon's directory, following no link, and anything there that is not a copy
-of the same enrollment with a date that can be read is no first date. A
-first date never dates an enrollment later than reading it now would, so
-all the account that owns the directory can do with one is have an install
-of that enrollment refused as out of date.
+of the same enrollment with a date that can be read is no date. The copy's
+date is taken only when it is earlier than ten minutes from now.
 
 An install of a masked unit is refused the same way, whether or not it has
 anything to stage, `6net install` included: `supervise.ErrUnitMasked`, "the
@@ -3082,7 +3085,8 @@ daemon can come up on, and the error says what is left and what to run.
 | --- | --- | --- | --- |
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
 | 1, the enrollment was used already for the identity that is there, or may have been, by the daemon's record | As it was. Nothing was written anywhere. | As it was. | `*supervise.UsedEnrollmentError`, plain: 1. Delete the copy it names, or unset the variables, and the same install keeps the identity. |
-| 1, the enrollment in the environment carries no date, and the first date an install gave it in this directory has passed | As it was. Nothing was written anywhere. | As it was. | `*supervise.OutdatedEnrollmentError`, plain: 1. Mint another. |
+| 1, the enrollment in the environment carries no date, and the date on its copy staged in this directory has passed | As it was. Nothing was written anywhere. | As it was. | `*supervise.OutdatedEnrollmentError`, plain: 1. With an identity, unset the variables to keep it. Otherwise mint another. |
+| 1, the identity is a link, is no regular file, or has a second name | As it was. Nothing was written anywhere. | As it was. | `state.ErrNodeNotAFile`, plain: 1. |
 | 1, the state directory is on a file system that takes no locks | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrNoLocks`, 2. |
 | 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
 | 1, on Linux, nothing holds the state directory and the lock table names a process of the service as holding another | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `supervise.ErrDaemonElsewhere`, plain. |
@@ -3091,6 +3095,8 @@ daemon can come up on, and the error says what is left and what to run.
 | 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
 | 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
 | 4, the install is called off (its context ends) during the stop | As it was. | Started again, once the supervisor has let the service go. On macOS that is waited for on a context of the install's own, for up to 30 seconds, whatever became of the caller's. A label launchd still holds after that is the stop refused, the row for step 3. | Plain. |
+| 5, the enrollment was used for the identity that is there, or may have been, since step 1 | As it was: the identity is whole. | Started again. | `*supervise.UsedEnrollmentError` with `Late`, plain: 1. Delete the copy it names, or unset the variables. |
+| 5, what is by the identity's name cannot be read as one | As it was. | Started again. | Plain. |
 | 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
 | 6, before anything was removed | As it was. | Started again. | Plain. |
 | 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
@@ -3154,31 +3160,36 @@ from it, and the enrollment is cleared through that open directory. A name
 that has been made to lead somewhere else in the meantime is not followed.
 
 What is already staged in the daemon's own directory is read from a file in
-that directory, and a link by the file's name is not followed. The directory
-belongs to the account the daemon runs as, and that account can put a link
-there to any file on the machine: an install, which is root, read what the
-link led to and kept the link as what was staged. Now a link there, or
-anything else that is not a regular file, is a refusal that names it
-(`state.ErrEnrollmentNotAFile`), with nothing written and nothing stopped:
-remove it and install again. An install that finds an identity does not read
-what is staged. One that has its enrollment from the environment reads it
-the same way, for the first date of an enrollment that carries none and for
-nothing else: what is not a staged copy there is no date, and no refusal.
-Both stage over the name without following it, as before. The daemon's own
-read of its directory is as it was.
+that directory, and a link by the file's name is not followed. Which installs
+read it:
+
+- one with no identity in the directory and no enrollment in the
+  environment, to see whether what is staged is still good. A link there, or
+  anything else that is not a regular file, is a refusal that names it
+  (`state.ErrEnrollmentNotAFile`), with nothing written and nothing stopped:
+  remove it and install again;
+- one over an identity, with no enrollment in the environment, whose person's
+  directory is the daemon's own, as `6net install`'s is: what is beside the
+  identity is then what is on offer, and is read as a file in a person's
+  directory is;
+- one with an enrollment in the environment that carries no date, whether or
+  not there is an identity, for the date on the staged copy and for nothing
+  else: what is not a staged copy there is no date, and no refusal.
+
+An install that stages an enrollment stages it over the name, without
+following it. The daemon's own read of its directory follows a link.
 
 The identity in the daemon's directory (`node.json`) is read by an install
-the same way: from a file in that directory, with no link by its name
-followed. Followed, a link there had root read the file it led to as the
-identity here, and the refusal to replace an identity named the node in that
-file. A link, anything else that is not a regular file, or a file with a
-second name, is a refusal that names it (`state.ErrNodeNotAFile`), a plain
-failure with nothing written and nothing stopped, whether or not the install
-has an enrollment: put the identity's own file there in its place, or remove
-what is there if it is not this machine's identity, and install again. It is never
-read as no identity. A file that does not parse is refused by where in it
-the reading stopped, and with nothing of what is in it. The daemon's own
-read of its identity is as it was, and follows a link.
+the same way: in place, from a regular file in that directory with that one
+name, and no link followed. Anything else by the name is a refusal that
+names it (`state.ErrNodeNotAFile`), a plain failure with nothing written and
+nothing stopped, whether or not the install has an enrollment: put the
+identity's own file there in its place, or remove what is there if it is not
+this machine's identity, and install again. It is never read as no identity.
+A file that does not parse is refused by where in it the reading stopped,
+and with nothing of what is in it. The daemon's own read of its identity
+follows a link. A state directory whose own path is a loop of links is
+refused as that.
 
 The questions an install puts to the state directory's lock leave an empty
 lock file (`.lock`) in a directory that had none, as every program that

@@ -11,8 +11,7 @@ import (
 )
 
 // The identity an install reads is a regular file in the directory itself,
-// with the one name. The directory is the account's the daemon runs as, and
-// a link there leads wherever that account likes.
+// with the one name, and anything else by the name is refused.
 func TestTheIdentityAnInstallReadsIsAFileInTheDirectoryItself(t *testing.T) {
 	identity := Node{NodeID: "node_01", NodeCredential: "cred-secret", LastRevision: 7, HeadURL: "https://head.example", Hostname: "shipyard"}
 	another := Node{NodeID: "node_another_device", NodeCredential: "cred-of-another", LastRevision: 3, HeadURL: "https://head.example", Hostname: "another"}
@@ -150,8 +149,7 @@ func TestTheIdentityAnInstallReadsIsAFileInTheDirectoryItself(t *testing.T) {
 	}
 }
 
-// LoadNode, which the daemon reads its own directory with, is as it was: it
-// follows a link.
+// LoadNode, which the daemon reads its own directory with, follows a link.
 func TestTheDaemonsOwnReadOfItsIdentityFollowsALink(t *testing.T) {
 	identity := Node{NodeID: "node_01", NodeCredential: "cred-secret", LastRevision: 7, HeadURL: "https://head.example", Hostname: "shipyard"}
 	other := &Store{Dir: filepath.Join(t.TempDir(), "kept-elsewhere")}
@@ -205,6 +203,44 @@ func TestAnIdentityThatDoesNotParseIsSaidWithNothingOfWhatIsInIt(t *testing.T) {
 				t.Errorf("LoadNodeInPlace answered an identity with its refusal: %+v", node)
 			}
 		})
+	}
+}
+
+// An identity carries the gateway's CA, which is most of it: a chain of
+// certificates is read whole, and is not taken for too large.
+func TestAnIdentityWithTheGatewaysCAIsReadInPlace(t *testing.T) {
+	pem := "-----BEGIN CERTIFICATE-----\n" + strings.Repeat(strings.Repeat("A", 64)+"\n", 30) + "-----END CERTIFICATE-----\n"
+	identity := Node{NodeID: "node_01", NodeCredential: "cred-secret", LastRevision: 7, GatewayAddr: "fd06:6e7:0:1::9", GatewayPort: 443,
+		CAPEM: strings.Repeat(pem, 4), HeadURL: "https://head.example", Hostname: "shipyard"}
+	store := &Store{Dir: t.TempDir()}
+	if err := store.SaveNode(identity); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.LoadNodeInPlace(); err != nil || got != identity {
+		t.Fatalf("LoadNodeInPlace = %+v, %v, want the identity that was written", got, err)
+	}
+}
+
+// A state directory whose own path is a loop of links is said to be that, and
+// what is by a name in it is not: nothing there was seen.
+func TestAStateDirectoryThatIsALoopOfLinksIsSaidToBeThat(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Symlink(dir, dir); err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{Dir: dir}
+	_, node := store.LoadNodeInPlace()
+	_, staged := store.LoadStagedEnrollment()
+	for of, err := range map[string]error{"the identity": node, "the staged enrollment": staged} {
+		if !errors.Is(err, syscall.ELOOP) || !strings.Contains(err.Error(), dir+" cannot be opened: its own path is a loop of symbolic links") {
+			t.Errorf("%s: %v, want the directory's path said to be a loop", of, err)
+		}
+		if errors.Is(err, ErrNodeNotAFile) || errors.Is(err, ErrEnrollmentNotAFile) || IsNotEnrolled(err) || IsNoEnrollment(err) {
+			t.Errorf("%s is said to be something, or to be absent, and was not seen: %v", of, err)
+		}
+	}
+	if _, used := store.ClaimedWith("node_01", "enr_01"); used {
+		t.Error("ClaimedWith answered yes in a directory that cannot be opened")
 	}
 }
 

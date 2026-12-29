@@ -13,9 +13,8 @@ import (
 
 // ClaimedWith answers yes to one thing: a record it can read whole, as a
 // regular file in the directory itself, about the node it is asked of, that
-// holds a claim by the enrolment it is asked of. Its reader is root, in the
-// directory of the account the daemon runs as, and everything else that
-// account can put by the record's name is no record.
+// holds a claim by the enrolment it is asked of. Everything else by the
+// record's name is no record.
 func TestClaimedWithAnswersOnlyARecordItCanReadWhole(t *testing.T) {
 	record := func(nodeID string, claims ...Claim) string {
 		text, err := json.Marshal(claimsDocument{Version: claimsVersion, NodeID: nodeID, Claims: claims})

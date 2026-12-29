@@ -39,15 +39,17 @@ var installService = func(ctx context.Context, svc sixnet.Service, placeBinary s
 // identity came to be held names the enrollment. There is nothing to wait
 // for then, and the copy is deleted.
 //
-// Each refusal is made by reading, before anything is written or stopped, so
-// "nothing was changed" is true of the unit and the directory both. Every
-// other error is returned as it is.
+// Each refusal it words is made by reading, before anything is written or
+// stopped, so "nothing was changed" is true of the unit and the directory
+// both. Every other error is returned as it is, the library's refusal of a
+// used enrollment after the daemon was stopped (UsedEnrollmentError.Late)
+// among them.
 func installSays(err error) error {
 	var used *supervise.UsedEnrollmentError
-	if errors.As(err, &used) && used.Copy != "" {
+	if errors.As(err, &used) && used.Copy != "" && !used.Late {
 		beside := "the enrollment that identity was claimed with, which is used up"
 		if used.Uncertain {
-			beside = "an enrollment that was presented for that identity, which may be used up: whether the control plane took it was not recorded"
+			beside = "an enrollment that may have been presented for that identity, and may be used up: whether the control plane took it was not recorded"
 		}
 		return &installRefused{cause: err, said: fmt.Sprintf(
 			"%s holds the identity of this device, node %s, and %s (%s). "+

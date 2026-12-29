@@ -29,13 +29,9 @@ var errTooLarge = errors.New("the file is larger than it can be")
 // which runs as root and reads in the directory of the account the daemon
 // runs as.
 //
-// That account can put anything by the name: a link to any file on the
-// machine, which a reader that followed it would read as root and take for
-// the store's; a second name of another file, wherever the system lets it
-// make one, which is that file's contents with no link to follow; a pipe,
-// which a reader would wait on; a file with no end. So no link is followed,
-// nothing is waited on, what is there has to be a regular file with the one
-// name, and no more than max bytes of it are read.
+// It is read in place: no link by the name is followed, nothing is waited on,
+// what is there has to be a regular file with the one name, and no more than
+// max bytes of it are read. Anything else is refused.
 //
 // A name that is not there is os.ErrNotExist, what is no regular file is a
 // *notRegularError, and a file with more than max bytes is errTooLarge.
@@ -51,7 +47,12 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 	}
 	switch {
 	case err == unix.ELOOP || err == unix.EMLINK:
-		// What an open that follows no link answers for a link.
+		// What an open that follows no link answers for a link, and what any
+		// open answers for a directory whose own path is a loop of links.
+		// Looking at the name without opening it fails only for the second.
+		if _, looked := os.Lstat(path); errors.Is(looked, unix.ELOOP) {
+			return nil, fmt.Errorf("the state directory %s cannot be opened: its own path is a loop of symbolic links, or goes through too many of them: %w", s.Dir, err)
+		}
 		return nil, &notRegularError{path: path, kind: "a symbolic link"}
 	case err == unix.ENXIO || err == unix.EOPNOTSUPP:
 		// What an open answers for a socket: the first on Linux, the second
@@ -69,9 +70,7 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, &notRegularError{path: path, kind: kindOf(info.Mode())}
 	}
-	// A file with a second name is another file's contents under this name:
-	// the account whose directory it is can link any file it may link here,
-	// and root would read it as the store's.
+	// A file with a second name is not the store's alone.
 	if names, counted := linksTo(info); counted && names > 1 {
 		return nil, &notRegularError{path: path, kind: fmt.Sprintf("a file with %d names", names)}
 	}
