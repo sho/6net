@@ -12,6 +12,12 @@
 // The doors the command does have, --socks5 and --forward-shares, are tested
 // with the command itself and not with this (scenarios k and l).
 //
+// One door only a product built on the client has: --forward, which carries
+// the one service the control plane marks to a socket on this machine, as a
+// runner's host does (client/internal/forward). It is the daemon's own option
+// (serve.Options.Forward), set here as such a product sets it, and the program
+// behind the socket is this command again with --door (scenario w).
+//
 // It holds the state directory for as long as it runs, as the daemon does
 // (sixnet.Client.Run), and with it the lock that says a daemon takes
 // enrolments. Those are how a `6net` command tells that a daemon is running:
@@ -67,7 +73,7 @@ func main() {
 }
 
 func run(ctx context.Context) int {
-	var dir, socket, origin, file, hostname, answer, say, lease, name, streams string
+	var dir, socket, origin, file, hostname, answer, say, lease, name, streams, carries, door string
 	var leave, writeUnit bool
 	var serviceRoot string
 	flag.StringVar(&dir, "state-dir", "", "device state directory (absolute)")
@@ -82,13 +88,18 @@ func run(ctx context.Context) int {
 	flag.StringVar(&say, "say", "", "what --answer answers")
 	flag.StringVar(&lease, "lease", "", "be a program on this machine and no device: hold a stream through the gateway lease this file asks for")
 	flag.StringVar(&name, "name", "", "the name of --lease's stream")
-	flag.StringVar(&streams, "streams", "", "the directory --lease's end of the stream is written to")
+	flag.StringVar(&streams, "streams", "", "the directory --lease's or --door's end of the stream is written to")
+	flag.StringVar(&carries, "forward", "", "carry the one service of this kind that the control plane marks to this socket: <kind>=<socket>")
+	flag.StringVar(&door, "door", "", "be a program on this machine and no device: accept streams on this unix socket, as the program behind a door")
 	flag.Parse()
 	if answer != "" {
 		return fail(local(ctx, answer, say))
 	}
 	if lease != "" {
 		return fail(leased(ctx, lease, name, streams))
+	}
+	if door != "" {
+		return fail(behind(ctx, door, streams))
 	}
 	if writeUnit && dir != "" && serviceRoot != "" {
 		return fail(writeUnitUnder(serviceRoot, dir))
@@ -99,6 +110,16 @@ func run(ctx context.Context) int {
 	if dir == "" || socket == "" || (file == "") != (origin == "") {
 		fmt.Fprintln(os.Stderr, "stackprobe: need --state-dir and --control, and --origin with --file")
 		return exitcodes.Usage
+	}
+
+	// Read as `serve --forward` reads it, before anything is joined.
+	var forwards sixnet.ForwardSpec
+	if carries != "" {
+		spec, err := sixnet.ParseForward(carries)
+		if err != nil {
+			return fail(err)
+		}
+		forwards = spec
 	}
 
 	p := sixnet.DefaultProduct()
@@ -161,7 +182,7 @@ func run(ctx context.Context) int {
 			}
 			defer release()
 		}
-		return serve.Run(ctx, serve.Options{StateDir: store.Dir, Hostname: hostname, Product: p}, deps)
+		return serve.Run(ctx, serve.Options{StateDir: store.Dir, Hostname: hostname, Product: p, Forward: forwards}, deps)
 	}))
 }
 
