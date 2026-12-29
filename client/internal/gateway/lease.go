@@ -179,8 +179,8 @@ var (
 	ErrUnknownService = errors.New("gateway: no such node service in this node's config document")
 
 	// ErrNotReachable is an id the config document carries that this gateway
-	// may not reach — not approved, no address, or no grant in its
-	// organization.
+	// may not reach — not approved, no address, no grant in its organization,
+	// or an address that is this gateway's own.
 	ErrNotReachable = errors.New("gateway: this gateway may not reach that node service")
 )
 
@@ -291,7 +291,8 @@ func (s *Services) Changed(f func()) {
 // It answers true where it cannot say: before any document has carried a
 // directory, and for an entry that is there and approved whose address or
 // port cannot be read. An entry in an organization this gateway holds no
-// grant in is a no: both were read. Only a directory that was read and says
+// grant in is a no, and so is one at an address of this gateway's own: both
+// were read. Only a directory that was read and says
 // no closes a lease.
 func (s *Services) Keeps(nodeServiceID string, target Target) bool {
 	s.mu.RLock()
@@ -309,9 +310,10 @@ func (s *Services) Keeps(nodeServiceID string, target Target) bool {
 			return false
 		}
 		now, err := resolve(service, s.readGrants)
-		if errors.Is(err, tsnode.ErrNoGrant) {
+		if errors.Is(err, tsnode.ErrNoGrant) || errors.Is(err, tsnode.ErrOwnAddress) {
 			// The entry was read and so were the grants, and this gateway
-			// holds none in the entry's organization.
+			// holds none in the entry's organization, or holds the entry's
+			// own address.
 			return false
 		}
 		if err != nil {
@@ -358,6 +360,9 @@ func (s *Services) Lookup(nodeServiceID string) (Target, error) {
 // document's `org` label — `tsnode.SourceFor` is the authority on that, and it
 // is the same function every other outbound connection in this binary goes
 // through. The label is carried onto the Target for diagnostics only.
+//
+// A lease goes to another node. An address this gateway holds itself is
+// refused.
 func resolve(service config.Service, grants []tsnode.Grant) (Target, error) {
 	address, err := netip.ParseAddr(service.Address)
 	if err != nil {
@@ -366,6 +371,12 @@ func resolve(service config.Service, grants []tsnode.Grant) (Target, error) {
 
 	if service.Port <= 0 || service.Port > 65535 {
 		return Target{}, fmt.Errorf("%w: %d is not a port", ErrNotReachable, service.Port)
+	}
+
+	for _, grant := range grants {
+		if grant.Address == address.WithZone("") {
+			return Target{}, fmt.Errorf("%w: %w", ErrNotReachable, tsnode.ErrOwnAddress)
+		}
 	}
 
 	source, err := tsnode.SourceFor(grants, address)

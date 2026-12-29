@@ -345,6 +345,9 @@ func TestALeaseIsClosedAtBothEndsWhenItsServiceLeavesTheDirectory(t *testing.T) 
 		"the gateway has another address there": func(c *carrying) {
 			c.apply(&config.Document{Leasable: []config.Service{approvedService()}}, "fd06:6e7:0:1::2")
 		},
+		"the service is at an address of the gateway's own": func(c *carrying) {
+			c.say([]config.Service{moved(approvedService(), func(s *config.Service) { s.Address = gatewaySource })})
+		},
 		"another service has taken its id's row": func(c *carrying) {
 			c.say([]config.Service{another, moved(approvedService(), func(s *config.Service) { s.State = "removed" })})
 		},

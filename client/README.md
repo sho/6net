@@ -2200,7 +2200,9 @@ a device removed.
   and leaves it open.
 - **A node's own addresses.** A connection from one of a node's own
   addresses to another, or to the same one, is left alone. No rule admits
-  it, and none is asked for it: the node carries it itself.
+  it, and none is asked for it: the node carries it itself. The SOCKS5 proxy,
+  a gateway's leases and `embedded.Node.DialInOrg` make no such connection:
+  each refuses the node's own addresses.
 - **Rules that cannot be read.** A node counts nothing and closes nothing
   while it cannot read the rules its engine has in force. After five
   readings that fail running it says so, and says when they can be read
@@ -2750,6 +2752,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   over `Options.OnEnded` when a shutdown handler closes over the `*Node`
   returned by `Join`/`Rejoin`. A revoked node ends with
   `embedded.ErrNodeRevoked`, marks `status.json`, and closes itself.
+  `Node.DialInOrg` reaches other devices: one of the node's own addresses is
+  refused with `embedded.ErrOwnAddress`.
 - `sixnet/state` — atomic `0600`/`0711` state store (`Store`, `Node`,
   `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`). `Store` owns node
   identity, staged enrollments, status snapshots, and net-check observations
