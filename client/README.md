@@ -2614,7 +2614,9 @@ is there was claimed with this enrollment, that is the refusal instead.
 An enrollment that was never staged in this directory has no first date,
 and neither has one whose staged copy is gone: a daemon removes the copy
 once it has joined with it. Such an enrollment is dated ten minutes out each
-time it is read, as before. A date the mint gave is carried through
+time it is read, as before, however long ago it was minted: one that has
+run out by then, or was used, is staged, and the head refuses it when the
+daemon presents it. A date the mint gave is carried through
 unchanged, whatever is staged. The staged copy is read as a file in the
 daemon's directory, following no link, and anything there that is not a copy
 of the same enrollment with a date that can be read is no first date. A
