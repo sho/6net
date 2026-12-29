@@ -255,6 +255,7 @@ defmodule Sixnet.Overlay do
   no tenant answers nothing.
   """
 
+  require Ecto.Query
   require Logger
 
   alias Sixnet.Access
@@ -1840,7 +1841,10 @@ defmodule Sixnet.Overlay do
   """
   @spec runner_door(Ecto.UUID.t()) :: {:ok, NodeService.t()} | {:error, :no_runner_door}
   def runner_door(node_id) do
-    case Repo.all_by(NodeService, node_id: node_id, kind: :vmrunner, status: :approved) do
+    NodeService
+    |> Ecto.Query.where(^FirstClient.where_runner())
+    |> Repo.all_by(node_id: node_id, status: :approved)
+    |> case do
       [door] -> {:ok, door}
       _none_or_many -> {:error, :no_runner_door}
     end
