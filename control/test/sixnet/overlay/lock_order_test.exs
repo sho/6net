@@ -496,8 +496,9 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
       assert_whole_order(tables)
 
-      assert tables ==
-               ~w[node_grant_events node_service_events reach_grant_events node_events]
+      # All five, whatever becomes of the place: whether it changes hands is
+      # decided under the node's lock, and ending it then takes every one.
+      assert tables == @order ++ ["node_events"]
     end
   end
 
