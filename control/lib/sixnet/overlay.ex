@@ -1196,7 +1196,8 @@ defmodule Sixnet.Overlay do
   destination must be this organization's own machine or a person's
   (`Sixnet.Overlay.Refusals.allowable?/1`) — never the platform's gateway,
   which holds a grant in every customer organization — else
-  `:not_allowable`;
+  `:not_allowable`, as is an edge whose source machine is there by a link
+  (`Sixnet.Overlay.Refusals.allowable_from?/1`);
   `:this_machine` needs an `expires_at` (`:expiry_required`, invariant 3) in
   the future and at most a year out (else `:invalid_choice`), and
   is `:invalid_choice` on an edge between one person's machines — owner reach
@@ -1252,7 +1253,7 @@ defmodule Sixnet.Overlay do
          {:ok, edge, %{refusal: refusal, source: source, destination: destination}} <-
            Refusals.visible_edge(viewer, refusal_id),
          :ok <- may_allow(viewer, destination.node),
-         :ok <- allowable(destination),
+         :ok <- allowable(source, destination),
          :ok <- not_a_desk_door(destination, refusal.port, edge),
          :ok <- reach_shape(reach, choice, source.node, destination.node),
          :ok <- allowable_kind(destination, kind) do
@@ -1330,8 +1331,10 @@ defmodule Sixnet.Overlay do
     DateTime.after?(at, now) and not DateTime.after?(at, DateTime.shift(now, year: 1))
   end
 
-  defp allowable(%NodeGrant{} = destination) do
-    if Refusals.allowable?(destination), do: :ok, else: {:error, :not_allowable}
+  defp allowable(%NodeGrant{} = source, %NodeGrant{} = destination) do
+    if Refusals.allowable_from?(source) and Refusals.allowable?(destination),
+      do: :ok,
+      else: {:error, :not_allowable}
   end
 
   # The gateway reaches a person's `api`, never what is theirs alone (`ssh`,
@@ -1431,6 +1434,11 @@ defmodule Sixnet.Overlay do
   address in the organization is `{:error, :node_not_active}`, and a service
   that is withdrawn or another organization's is `{:error, :service_removed}`
   or `{:error, :unknown_service}`.
+
+  A node that is in the organization by a link is `{:error, :node_not_active}`
+  too, as the node the path is for or as the node the service is on
+  (`Sixnet.Overlay.ReachGrants`): such a device takes no service there and is
+  given no path there.
   """
   @spec open_reach(Actor.t(), Network.t(), Node.t(), Ecto.UUID.t(), DateTime.t()) ::
           {:ok, {:opened | :exists, ReachGrant.t()}} | {:error, term()}
@@ -1679,6 +1687,18 @@ defmodule Sixnet.Overlay do
     with :ok <- manages(actor, organization) do
       EgressSelection.select_service(actor, organization, service_id)
     end
+  end
+
+  @doc """
+  Whether the relay the organization's egress already leaves through may be
+  named again, if the actor may read that organization: `:ok`, or `{:error,
+  :service_not_selectable}`. It writes nothing. See
+  `Sixnet.Overlay.EgressSelection.reselectable/2`.
+  """
+  @spec egress_service_reselectable(Actor.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          :ok | {:error, term()}
+  def egress_service_reselectable(actor, %Network{id: org_id} = organization, service_id) do
+    with :ok <- reads(actor, organization), do: EgressSelection.reselectable(service_id, org_id)
   end
 
   @doc """
