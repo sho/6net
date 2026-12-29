@@ -188,7 +188,9 @@ defmodule Sixnet.Overlay.Grants do
   deactivated while the node stayed active is **reactivated**: the same row,
   the same slot, the same label, with a `reactivated` event and its platform
   edges derived afresh (the amendment's 'Several organisations': a membership
-  that ends and returns is the same name at the same address).
+  that ends and returns is the same name at the same address). Its tags are
+  the claim's they were set under: they return with it under that claim, and a
+  device claimed again since starts with none.
 
   ## The locks, and why all four before any decision
 
@@ -352,15 +354,60 @@ defmodule Sixnet.Overlay.Grants do
   # the label was never freed, so the node returns at the address and under
   # the name it had. The paths `deactivate/3` withdrew are derived afresh,
   # caused by the `reactivated` itself; a reopened path keeps its own stream.
-  defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id}, opts) do
+  #
+  # Its tags come back with it only under the claim they were set under: a tag
+  # is the claim's, and a device claimed since starts with none. They are
+  # cleared in the same append, so no reader sees the place active with them.
+  defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id} = ended, opts) do
+    events = clear_tags(ended) ++ [%{kind: "reactivated", payload: %{}}]
+
     # This grant's subject lock is taken here, after `node_events`. Safe: we
     # already hold its org lock, and every holder of that subject lock takes
     # the org lock first, so no one can hold it while waiting on us.
-    with {:ok, appended, grant} <-
-           append_projected(actor, grant_id, org_id, [%{kind: "reactivated", payload: %{}}], opts),
+    with {:ok, appended, grant} <- append_projected(actor, grant_id, org_id, events, opts),
          {:ok, _derived} <- derive_for_grant(actor, grant, List.last(appended).id) do
       {:ok, grant}
     end
+  end
+
+  # Only an active place can be tagged (`set_tags/4`), so one that ended before
+  # the claim was made has no tag that was set under it.
+  defp clear_tags(%NodeGrant{tags: tags} = ended) when tags not in [nil, []] do
+    if ended_before_claim?(ended, last_end(ended.id)),
+      do: [%{kind: "tags_set", payload: %{"tags" => []}}],
+      else: []
+  end
+
+  defp clear_tags(%NodeGrant{}), do: []
+
+  @doc """
+  Why and when a place last ended, as `{reason, ended_at}`, or nil for one
+  whose stream records no end.
+  """
+  @spec last_end(Ecto.UUID.t()) :: {String.t() | nil, DateTime.t()} | nil
+  def last_end(grant_id) do
+    Repo.one(
+      from(e in NodeGrantEvent,
+        where: e.node_grant_id == ^grant_id and e.kind == "deactivated",
+        order_by: [desc: e.seq],
+        limit: 1,
+        select: {e.payload["reason"], e.occurred_at}
+      )
+    )
+  end
+
+  @doc """
+  Whether a place's last end, as `last_end/1` has it, came before the
+  organization's tenant last claimed the device: the place is then what an
+  earlier claim left. False where the tenant has no live claim, or the place no
+  recorded end.
+  """
+  @spec ended_before_claim?(NodeGrant.t(), {String.t() | nil, DateTime.t()} | nil) :: boolean()
+  def ended_before_claim?(%NodeGrant{}, nil), do: false
+
+  def ended_before_claim?(%NodeGrant{node_id: node_id, organization_id: org_id}, {_why, at}) do
+    claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
+    not is_nil(claim) and DateTime.before?(at, claim.claimed_at)
   end
 
   # Every path a grant's arrival makes derivable, caused by the `granted` or
@@ -967,6 +1014,10 @@ defmodule Sixnet.Overlay.Grants do
 
   Tags are orthogonal to node ownership (`NodeClaim` / `user_id`): tagging a
   person's device never strips their ownership or breaks `autogroup:self`.
+
+  They last as long as the claim they were set under. A place that ends and
+  comes back under one claim keeps them; one that comes back under a later
+  claim has none (`ensure/4`).
   """
   @spec set_tags(term(), Ecto.UUID.t(), Ecto.UUID.t(), [String.t()]) ::
           {:ok, NodeGrant.t()} | {:error, :not_found | :invalid_tag | term()}

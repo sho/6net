@@ -1281,6 +1281,155 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     assert length(addresses(ctx.one, ctx.laptop)) == 2
   end
 
+  describe "a tag is the claim's it was set under:" do
+    setup ctx do
+      attach!(ctx)
+      for tenant <- [ctx.one, ctx.two], do: tag!(tenant, ctx.laptop, ["tag:db"])
+      :ok
+    end
+
+    defp tag!(tenant, laptop, tags) do
+      for network <- tenant.networks do
+        path = "/networks/#{network}/nodes/#{laptop.id}/tags"
+        assert %{"tags" => ^tags} = call!(tenant.credential, :put, path, 200, %{tags: tags})
+      end
+    end
+
+    # In every network of the tenant's the device is in, and every answer that
+    # carries them.
+    defp tags(tenant, laptop) do
+      get = &call!(tenant.credential, :get, "/networks/#{&1}#{&2}", 200)
+
+      for network <- tenant.networks do
+        find = fn entries -> Enum.find(entries, &(&1["node_id"] == laptop.id)) end
+
+        if listed = find.(get.(network, "/nodes")["nodes"]) do
+          assert get.(network, "/nodes/#{laptop.id}")["tags"] == listed["tags"]
+          assert find.(get.(network, "/map")["machines"])["tags"] == listed["tags"]
+          listed["tags"]
+        end
+      end
+    end
+
+    # What the tenant's timeline tells of the laptop's place in its first
+    # network, oldest first.
+    defp place_events(tenant, laptop) do
+      tenant
+      |> read("/timeline?limit=200&node_id=#{laptop.id}")
+      |> Map.fetch!("events")
+      |> Enum.filter(&(&1["ledger"] == "node_grant_events"))
+      |> Enum.map(& &1["type"])
+      |> Enum.reverse()
+    end
+
+    # The second tenant's enrolment of the laptop for another of its people,
+    # who is in both of its networks.
+    defp for_another_person(ctx) do
+      [first, second] = ctx.two.networks
+      person = member!(ctx.two.credential, first)
+      call!(ctx.two.credential, :put, "/networks/#{second}/members/#{person}", 200)
+      mint!(ctx.two, person)
+    end
+
+    test "a new owner's claim starts with none, at the address it had", ctx do
+      before = addresses(ctx.two, ctx.laptop)
+      material = for_another_person(ctx)
+      revoke!(ctx.two, ctx.laptop)
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [nil, nil]
+
+      assert {200, _attached} = attach(ctx.laptop, material)
+      run_jobs()
+      assert addresses(ctx.two, ctx.laptop) == before
+      assert tags(ctx.two, ctx.laptop) == [[], []]
+
+      assert place_events(ctx.two, ctx.laptop) ==
+               ~w(granted tags_set deactivated tags_set reactivated)
+
+      # The other tenant's claim is as it was, and so are its tags.
+      assert tags(ctx.one, ctx.laptop) == [["tag:db"], ["tag:db"]]
+    end
+
+    test "so does the same person's next claim, and what it is given then is kept", ctx do
+      revoke!(ctx.two, ctx.laptop)
+      attach!(ctx)
+      assert tags(ctx.two, ctx.laptop) == [[], []]
+
+      tag!(ctx.two, ctx.laptop, ["tag:web"])
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [["tag:web"], ["tag:web"]]
+    end
+
+    test "a place that had none is brought back with nothing said of tags", ctx do
+      tag!(ctx.two, ctx.laptop, [])
+      revoke!(ctx.two, ctx.laptop)
+      attach!(ctx)
+
+      assert place_events(ctx.two, ctx.laptop) ==
+               ~w(granted tags_set tags_set deactivated reactivated)
+    end
+
+    test "and a machine's", ctx do
+      [network, _other] = ctx.two.networks
+      machine = machine!(ctx.two.credential, network)
+      path = "/networks/#{network}/subjects/#{machine}/enrollments"
+      %{"enrollment" => material} = call!(ctx.two.credential, :post, path, 201)
+      revoke!(ctx.two, ctx.laptop)
+      run_jobs()
+
+      assert {200, _attached} = attach(ctx.laptop, material)
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [[], nil]
+    end
+
+    test "a place whose membership ended before the device was let go has none either", ctx do
+      [_first, second] = ctx.two.networks
+      member = "/networks/#{second}/members/#{ctx.two.person}"
+      call!(ctx.two.credential, :delete, member, 200)
+      run_jobs()
+      revoke!(ctx.two, ctx.laptop)
+      call!(ctx.two.credential, :put, member, 200)
+      attach!(ctx)
+      assert tags(ctx.two, ctx.laptop) == [[], []]
+    end
+
+    test "a membership that ends and returns under one claim keeps them", ctx do
+      [_first, second] = ctx.two.networks
+      member = "/networks/#{second}/members/#{ctx.two.person}"
+      call!(ctx.two.credential, :delete, member, 200)
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [["tag:db"], nil]
+
+      call!(ctx.two.credential, :put, member, 200)
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [["tag:db"], ["tag:db"]]
+    end
+
+    test "a policy's rule for the tag no longer matches the device", ctx do
+      %{two: two, laptop: laptop} = ctx
+      [network, _other] = two.networks
+
+      text = """
+      {
+        "tagOwners": {"tag:db": ["*"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["tag:db:5432", "*:80"]}]
+      }
+      """
+
+      call!(two.credential, :put, "/networks/#{network}/policy", 200, %{policy: text})
+
+      allowed? = fn port ->
+        query = URI.encode_query(from: two.server, to: laptop.id, port: port)
+        read(two, "/check?" <> query)["allowed"]
+      end
+
+      assert {allowed?.(5432), allowed?.(80)} == {true, true}
+      revoke!(two, laptop)
+      attach!(ctx)
+      assert {allowed?.(5432), allowed?.(80)} == {false, true}
+    end
+  end
+
   describe "a device both have, by its own id:" do
     setup ctx do
       attach!(ctx)
