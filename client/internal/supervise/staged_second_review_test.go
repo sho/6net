@@ -158,15 +158,27 @@ func TestAnInstallCalledOffBeforeLaunchdIsAskedStopsNothing(t *testing.T) {
 	whole(t, opts.StateDir, node)
 }
 
+// unanswered is a runner whose questions are cut short: the caller's context
+// ends while one is being asked.
+type unanswered struct {
+	*fakeRunner
+	cancel func()
+}
+
+func (u unanswered) Output(ctx context.Context, name string, args ...string) (string, error) {
+	u.cancel()
+	return "", ctx.Err()
+}
+
 // An uninstall with no plist asks launchd whether a job is loaded by the
 // label all the same. Not being able to ask is said as that, and not as a
 // job that is loaded, nor as none.
 func TestUninstallSaysWhenLaunchdCouldNotBeAsked(t *testing.T) {
 	opts := options(t, "darwin")
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	runner := &fakeRunner{loaded: true}
-	err := Uninstall(ctx, opts, runner)
+	defer cancel()
+	// Called off while launchd is being asked.
+	err := Uninstall(ctx, opts, unanswered{&fakeRunner{loaded: true}, cancel})
 	says(t, err, "launchd could not be asked whether it has a job loaded by this label", "Nothing was stopped, and nothing was removed")
 	if err != nil && strings.Contains(err.Error(), "launchd has a job loaded") {
 		t.Errorf("the refusal says a job is loaded, which nobody answered:\n%v", err)

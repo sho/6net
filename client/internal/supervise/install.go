@@ -2008,12 +2008,25 @@ func (e *StopError) Error() string {
 //
 // A stop the supervisor refused is a *StopError, returned last; any other
 // error ends Uninstall where it happened.
+//
+// The caller's context calls it off until it begins, and not after. One that
+// has ended by then is that context's error, with nothing stopped and nothing
+// removed. An uninstall that has begun goes to its end, on contexts of its
+// own (Finishing): a unit removed from a service that was not stopped, or a
+// supervisor that was not told of it, is no place to stop at.
 func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 
 	p, err := platformFor(opts)
 	if err != nil {
 		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		if cause := context.Cause(ctx); !errors.Is(cause, err) {
+			err = fmt.Errorf("%w (%w)", cause, err)
+		}
+		return fmt.Errorf("supervise: the uninstall was called off before anything was stopped or removed: %w", err)
 	}
 
 	if len(p.loaded) > 0 {
@@ -2029,7 +2042,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 
 	var refused []error
 	for _, argv := range p.deactivate {
-		if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+		if err := runToItsEnd(ctx, runner, argv); err != nil {
 			// A supervisor asked to stop something it is not running says so
 			// and exits non-zero. That is the answer to a second uninstall,
 			// not a failure of this one — say it and carry on removing. Which
@@ -2056,7 +2069,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	// holds is then this program's own leftover, which the next command
 	// knows for what it is (NoUnitElsewhere).
 	for _, argv := range p.forget {
-		if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+		if err := runToItsEnd(ctx, runner, argv); err != nil {
 			fmt.Fprintf(opts.Out, "note: %v\n", err)
 			continue
 		}
@@ -2102,7 +2115,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	var refused []error
 	if installed && booted {
 		for _, argv := range p.deactivate {
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+			if err := runToItsEnd(ctx, runner, argv); err != nil {
 				// Said and carried on from: the unit is removed all the
 				// same, and what it means is the caller's to judge
 				// (StopError).
@@ -2146,7 +2159,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		// What systemd still holds is then this program's own leftover,
 		// which the next command knows for what it is (NoUnitElsewhere).
 		for _, argv := range p.forget {
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+			if err := runToItsEnd(ctx, runner, argv); err != nil {
 				fmt.Fprintf(opts.Out, "note: %v\n", err)
 				continue
 			}
@@ -2157,7 +2170,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		// answer the question for a unit they do not hold with an error.
 		if active, _, err := opts.running(filepath.Base(p.unitPath)); err == nil && active == "failed" {
 			argv := []string{"systemctl", "reset-failed", name}
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+			if err := runToItsEnd(ctx, runner, argv); err != nil {
 				fmt.Fprintf(opts.Out, "note: %v\n", err)
 			} else {
 				fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
@@ -2176,6 +2189,34 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		return &StopError{Failures: refused}
 	}
 	return nil
+}
+
+// Finishing is the context for one step of something that has begun and goes
+// to its end whatever becomes of its caller. It does not end with ctx. It
+// ends finishTime after ctx has, or after the step began when ctx had ended
+// before it, so that a step that hangs does not hold a caller who gave up.
+// For a caller who has not, it has no limit. The function lets go of it, and is called when the step is over.
+func Finishing(ctx context.Context) (context.Context, context.CancelFunc) {
+	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		limit := time.NewTimer(finishTime)
+		defer limit.Stop()
+		select {
+		case <-limit.C:
+			cancel()
+		case <-own.Done():
+		}
+	})
+	return own, func() { stop(); cancel() }
+}
+
+// runToItsEnd runs one command of an uninstall that has begun (Finishing).
+// Each has the time for itself: one that took all of it leaves the next, the
+// supervisor being told that the unit is gone, its own.
+func runToItsEnd(ctx context.Context, runner Runner, argv []string) error {
+	own, done := Finishing(ctx)
+	defer done()
+	return runner.Run(own, argv[0], argv[1:]...)
 }
 
 // unloadedByNobody is Uninstall on launchd when there is no plist.
