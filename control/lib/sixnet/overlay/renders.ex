@@ -191,16 +191,15 @@ defmodule Sixnet.Overlay.Renders do
   #   * `named`: the ports the rules of each of those organizations' policies
   #     name, as one set of ranges for each (`named_ports/1`). A policy is
   #     walked once, whatever the number of ports its organization's doors
-  #     have held. Asked of each port instead, the policy was walked once for
-  #     each pair of organization and port, and a removed service never leaves
-  #     `doors`: forty thousand such pairs under a policy of five hundred
-  #     rules ran past the statement's timeout.
+  #     have held. Asked of each port instead, the policy would be walked
+  #     again for every port a service has ever held, since a removed service
+  #     never leaves `doors`.
   #   * `shut`: of the doors, those whose port is in its organization's set,
   #     to one moment for each organization. The set holds a port that any
   #     `port_ranges` anywhere in the stored document holds, and
-  #     `Compiler.names_port?/2` answers the same of every document, one the
-  #     parser would not write among them: a test asks both of documents made
-  #     at random and holds them equal.
+  #     `Compiler.names_port?/2` answers the same of every document the
+  #     parser writes, and of others: a test asks both of documents made at
+  #     random and holds them equal.
   #   * `far_ends`: the organization itself, and every organization it exports
   #     to over an active link. A link to a closed organization is not left
   #     out, as it is where the event is queued: that only names more.
@@ -253,13 +252,9 @@ defmodule Sixnet.Overlay.Renders do
   # `-> 0` and `-> 1` of what is no list, or of a list too short, are null, and
   # a span with a null end holds no port.
   #
-  # Each policy is walked for each statement, so what it costs for one rule
-  # counts: over two thousand policies of a hundred rules each, the two
-  # subqueries asked of every rule, plain pair of numbers or not, took the
-  # comparison from six tenths of a second to two and a half. They are asked
-  # only of an end that is a list, which the parser writes nowhere, and
-  # `OFFSET 0` keeps the planner from working out both ends twice, once to
-  # compare them and once to give them.
+  # The subqueries are asked only of an end that is a list, which the parser
+  # writes nowhere, and `OFFSET 0` keeps the planner from working out both ends
+  # twice.
   @named_ports """
   (SELECT range_agg(numrange(span.first, span.last, '[]'))
      FROM (SELECT CASE jsonb_typeof(member.value -> 0)
@@ -475,12 +470,11 @@ defmodule Sixnet.Overlay.Renders do
     do: String.replace(@named_ports, "DOCUMENT", document)
 
   # Without compiling the statement (`jit`). PostgreSQL decides that by its
-  # estimate, and it takes each function that opens a `jsonb` value for a
-  # hundred or a thousand rows whatever the value holds: the ports of one
-  # policy are estimated at hundreds of thousands, where the statement for a
-  # small deployment takes a few milliseconds. It would be compiled at every
-  # pass, which takes longer than running it does. The setting is for the
-  # transaction, and in a caller's own transaction it lasts to that one's end.
+  # estimate, and it takes the path that reads a policy for a thousand rows
+  # whatever the policy holds. From a few dozen organizations on it would
+  # compile the statement at every pass, which takes longer than running it
+  # does. The setting is for the transaction, and in a caller's own
+  # transaction it lasts to that one's end.
   defp stale(slack, limit) do
     {:ok, %Postgrex.Result{rows: rows}} =
       Repo.transact(fn ->

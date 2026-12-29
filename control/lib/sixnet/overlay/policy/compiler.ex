@@ -464,8 +464,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   one set of ranges), and the two are one question: what queues a network's
   renders when a service is declared, and what the reconciler says was owed,
   must name the same ports. So this answers what that set answers of every
-  document, one the parser would never write among them, and a test asks both
-  of documents made at random. What the set holds, said here:
+  document the parser writes, whose ports are whole numbers, and of others
+  too: a test asks both of documents made at random, many of which the parser
+  would never write. The two part only on a number with more digits than a
+  float keeps, which is rounded here and is exact there. What the set holds,
+  said here:
 
     * every value under a key `port_ranges` is read, at any depth, in a map
       or in a list of maps;
