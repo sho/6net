@@ -762,8 +762,9 @@ defmodule Sixnet.Overlay.Nodes do
   Whether this node's control channel is refused because its organization is
   closed. See `Sixnet.Overlay.node_for_control/2` for which closure
   counts: a live machine's organization for a machine's node, and every
-  organization it holds a live grant in for any other. A node several tenants
-  have is refused only when it is closed to all of them.
+  organization it holds a live grant of its own in for any other. A place a
+  link gave it (`NodeGrant.link_id`) counts for neither. A node several
+  tenants have is refused only when it is closed to all of them.
 
   `told` asks it of one tenant's claim and networks alone, which says nothing
   about anybody else's.
@@ -798,6 +799,8 @@ defmodule Sixnet.Overlay.Nodes do
     )
   end
 
+  # Its own places, and not a link's: a device is in the organization it is
+  # exported to for as long as the link stands, and is served from its own.
   defp every_place_closed?(node_id, told) do
     closed =
       Repo.all(
@@ -805,6 +808,7 @@ defmodule Sixnet.Overlay.Nodes do
           join: org in ^of_tenant(Network, told),
           on: org.id == grant.organization_id,
           where: grant.node_id == ^node_id and grant.status == :active,
+          where: is_nil(grant.link_id),
           select: not is_nil(org.closed_at)
         )
       )

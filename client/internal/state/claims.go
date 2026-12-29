@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -213,4 +214,50 @@ func (s *Store) OnlyLogin(nodeID string) bool {
 		}
 	}
 	return true
+}
+
+// maxClaims bounds what ClaimedWith reads. A record is a few hundred bytes
+// for each time the device was given to somebody.
+const maxClaims = 1 << 20
+
+// ClaimedWith reports whether the record says the enrolment enrollmentID
+// made a claim on nodeID, and answers the claim: the one that made the
+// identity, or one that gave it to somebody after. A claim that is marked
+// Uncertain is answered as it is: its enrolment may have been presented, and
+// whether the control plane took it is not on record.
+//
+// It is for one question, an install's: whether an enrolment it is offered
+// was used already for the identity in this directory. The reader is root,
+// in the directory of the account the daemon runs as, so the record is read
+// as a regular file in the directory itself, with no link followed
+// (readRegular). And it only ever answers yes to a record it can read whole:
+// no file, one that is no regular file, one that cannot be read or parsed,
+// one of a version or a shape this program does not know, and one about
+// another node are all "no record", and false.
+func (s *Store) ClaimedWith(nodeID, enrollmentID string) (Claim, bool) {
+	if nodeID == "" || enrollmentID == "" {
+		return Claim{}, false
+	}
+	data, err := s.readRegular(claimsFile, maxClaims)
+	if err != nil {
+		return Claim{}, false
+	}
+	var document claimsDocument
+	if json.Unmarshal(data, &document) != nil || document.Version != claimsVersion || document.NodeID != nodeID {
+		return Claim{}, false
+	}
+	var found *Claim
+	for i, claim := range document.Claims {
+		if claim.Via != ViaLogin && claim.Via != ViaEnrollment && claim.Via != ViaUnknown {
+			return Claim{}, false
+		}
+		// A claim that stands is answered before one that may.
+		if claim.EnrollmentID == enrollmentID && (found == nil || found.Uncertain && !claim.Uncertain) {
+			found = &document.Claims[i]
+		}
+	}
+	if found == nil {
+		return Claim{}, false
+	}
+	return *found, true
 }

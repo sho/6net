@@ -180,17 +180,22 @@ joined() { # DEVICE NETWORK
 }
 
 # spent_key NAME: what there is to read of a device that stopped because the
-# head refused its key as already used. A key is for one registration, and the
-# device's last line does not say why the head held this one as used. So the
-# device's own last lines are printed, and with them the head's lines for
-# registrations and whatever it warned of. The head's lines name no device:
-# those from the device's last minute are among the last forty. Printed where
-# a failure is, because a step that joins several devices at once shows
+# head refused it with a key made for it alone. The head lets a device whose
+# registration it never answered register again, so what is left is a device
+# that has used up those attempts ("already used"), and the two cases in which
+# the control plane's answer to the head was lost and the two hold different
+# node keys: at the first registration ("a different machine") and at a later
+# one ("refused by the registry"). The device's last line does not say what was
+# lost. So the device's own last lines are printed, and with them the head's
+# lines for registrations and whatever it warned of. The head's lines name no
+# device: those from the device's last minute are among the last forty. Printed
+# where a failure is, because a step that joins several devices at once shows
 # nothing else of them.
 spent_key() {
-  grep -aq 'authkey already used' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
+  grep -aq -e 'authkey already used' -e 'authkey is bound to a different machine' \
+    -e 'node key rotation refused by the registry' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
   {
-    printf '       %s was refused its key as already used. Its own last lines:\n' "$1"
+    printf '       %s was refused its registration. Its own last lines:\n' "$1"
     tail -n 20 "$RUN/log/dev-$1.log" | cut -c1-400 | redact | sed 's/^/         /'
     printf '       The head, of registrations and of what it warned of, last:\n'
     grep -a 'path=/machine/register\| WRN \| ERR ' "$RUN/log/head.log" 2> /dev/null |
@@ -2713,6 +2718,36 @@ denied() {
     fail "asked whether $2 may reach $3 on $4, the control plane says $(head -c 200 "$RUN/check.json")"
 }
 
+# never_ended WHAT NETWORK DEVICE: the organisation's own record of the
+# device holds no end of its place there.
+never_ended() {
+  api_ok GET "/networks/$2/timeline?node_id=$(node "$3")" > "$RUN/timeline.json"
+  jq -e '.events | map(select(.ledger == "node_grant_events")) | length > 0 and all(.type != "deactivated")' \
+    "$RUN/timeline.json" > /dev/null ||
+    fail "$1: the organisation's record of $3's place is $(jq -c '[.events[] | select(.ledger == "node_grant_events") | .type]' "$RUN/timeline.json" | head -c 200)"
+}
+
+# answers WHAT FROM FROM-ADDRESS TO TO-ADDRESS PORT SECONDS: the device goes
+# on being answered for that long, asked once a second. One request that is
+# not answered is asked again at once, and two running are a failure: a
+# request lost on a busy machine is not a place that ended, and a place that
+# ended stays ended for longer than two requests take.
+answers() {
+  local deadline=$((SECONDS + $7)) missed=0 got
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    got=$(fetch "$2" "$3" "$5" "$6" 2s)
+    if [ "$got" = "$4:$6" ]; then
+      missed=0
+      sleep 1
+    else
+      missed=$((missed + 1))
+      [ "$missed" -lt 2 ] ||
+        fail "$1: $((deadline - SECONDS))s before the end, $2 got no answer from $4 on $6, twice running"
+    fi
+  done
+  ok "$1"
+}
+
 # gateway_removed NETWORK: marks the service of the organisation's gateway
 # removed, on the node that is still the gateway there. A service only
 # declared would do for a moment: the control plane places the gateway again
@@ -2922,6 +2957,35 @@ scenario_v() {
   listen v6 "$e2" 8080
   reaches "a link between two organisations: a device of the second reaches the first device the other exports" v7 "$s" v5 "$e1" 8080
   reaches "and the second" v7 "$s" v6 "$e2" 8080
+
+  # The person whose devices are exported joins a third organisation and
+  # leaves it again. Each is a membership of theirs written, and each has the
+  # control plane make their devices' places follow the organisations they are
+  # in: the first in a job, the second before the call is answered. They are
+  # no member of the organisation their devices are exported to, as an
+  # exported person ordinarily is not, and the devices are there by the link
+  # all the same. The links are swept once a minute, and a sweep makes a place
+  # that is missing, so the exchange is held for longer than that.
+  api_ok PUT "/networks/$net/members/$nora" > /dev/null
+  deadline=$((SECONDS + 60))
+  until api GET "/networks/$net/nodes/$(node v5)" | jq -e '.status == "active"' > /dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "a minute after its person joined a third organisation, v5 has no place in it"
+    sleep 0.5
+  done
+  allowed "$south" v7 v5 8080
+  allowed "$south" v7 v6 8080
+  api_ok DELETE "/networks/$net/members/$nora" > /dev/null
+  allowed "$south" v7 v5 8080
+  allowed "$south" v7 v6 8080
+  answers "the exporter joins a third organisation and leaves it: the device of the second goes on being answered by the first exported device, for 75 s" v7 "$s" v5 "$e1" 8080 75
+  reaches "and is answered by the second" v7 "$s" v6 "$e2" 8080
+  never_ended "the exporter joined a third organisation and left it" "$south" v5
+  never_ended "the exporter joined a third organisation and left it" "$south" v6
+  holds v5 "$n1" "$e1"
+  holds v6 "$n2" "$e2"
+  ok "the control plane allowed both throughout, its record of neither device shows an end, and each holds the addresses it held"
+
   api_ok DELETE "/networks/$north/links/$link" > /dev/null
   denied "$south" v7 v5 8080
   denied "$south" v7 v6 8080
