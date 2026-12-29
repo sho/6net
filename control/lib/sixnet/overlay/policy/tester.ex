@@ -8,12 +8,13 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   A test is a question about one source: is there an edge from one of its
   addresses to one of a target's, on this port. So each test's compile is
-  asked for the edges at its source's addresses and no other
-  (`Sixnet.Overlay.Policy.Compiler.compile/2`, `:touching`). The addresses are
-  the strings an edge is written with: both are made from the same places,
-  the devices a test synthesises among them, by the same call. A test's
-  compile is its own because its synthesised devices are its own, and what it
-  costs grows with the devices there are, not with the pairs of them.
+  asked for the edges from its source's addresses and no other
+  (`Sixnet.Overlay.Policy.Compiler.compile_from/3`). The addresses are the
+  strings an edge is written with: both are made from the same places, the
+  devices a test synthesises among them, by the same call. The compiler reads
+  the policy and the places once a run (`prepare/2`). A test's compile is its
+  own because its synthesised devices are its own, and what it costs grows
+  with the devices there are, not with the pairs of them.
 
   A target a test denies is read to the last edge when the test holds. So a
   test that denies two or more reads its edges once, for those from its
@@ -54,11 +55,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   def run(%{"tests" => tests} = policy, %Network{} = network, opts) when is_list(tests) do
     places = places(policy, network, opts)
+    prepared = Compiler.prepare(policy, opts)
 
     failures =
       tests
       |> Enum.with_index()
-      |> Enum.flat_map(&run_one(&1, policy, places, opts))
+      |> Enum.flat_map(&run_one(&1, prepared, places))
 
     if failures == [] do
       {:ok, length(tests)}
@@ -71,33 +73,29 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   defp run_one(
          {%{"src" => src_sel, "proto" => proto, "accept" => accepts, "deny" => denies}, idx},
-         policy,
-         places,
-         opts
+         prepared,
+         places
        ) do
-    {aug_opts, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places, opts)
+    {made, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places)
 
     # A test reads the edges whose source is one of `src_cidrs`, by the same
     # string, and no other edge: those are the ones built.
-    sources = MapSet.new(src_cidrs)
-    edges = Compiler.compile(policy, Map.put(aug_opts, :touching, sources))
+    edges = Compiler.compile_from(prepared, made, MapSet.new(src_cidrs))
 
     # A target is asked of the edges one at a time, to the first that answers
     # it: a denied one, where the test holds, to the last. There are as many
     # edges as the source's rules reach devices, so a test that denies two or
-    # more keeps, in one pass, the edges from its source to an address one of
-    # its targets names, and asks each target of those. No edge a target could
-    # be answered by is left out, so `allowed?/5` says of the kept ones what
-    # it says of them all. The pass costs about what one denied target does,
-    # so a test that denies fewer is asked of the edges as they are.
+    # more keeps, in one pass, the edges to an address one of its targets
+    # names, and asks each target of those. No edge a target could be answered
+    # by is left out, so `allowed?/5` says of the kept ones what it says of
+    # them all. The pass costs about what one denied target does, so a test
+    # that denies fewer is asked of the edges as they are.
     asked =
       case denies do
         [_, _ | _] ->
           named = target_map |> Map.values() |> Enum.concat() |> MapSet.new()
 
-          Enum.filter(edges, fn {src, dst, _proto, _range} ->
-            MapSet.member?(sources, src) and MapSet.member?(named, dst)
-          end)
+          Enum.filter(edges, fn {_src, dst, _proto, _range} -> MapSet.member?(named, dst) end)
 
         _fewer ->
           edges
@@ -160,18 +158,16 @@ defmodule Sixnet.Overlay.Policy.Tester do
   # What every test starts from: the organization's places, each as a test's
   # selectors read it. It is the same for every test of a run, so it is made
   # once. A test adds the devices it synthesises to its own copy, and no test
-  # sees another's.
+  # sees another's. `made` is those devices, as the compiler takes them.
   defp places(policy, network, opts) do
     grants = Enum.filter(opts.grants, &(&1.status == :active))
     claims = Map.get(opts, :claims, %{})
     links_by_id = Map.get(opts, :links_by_id, %{})
 
     %{
-      grants: grants,
+      made: %{grants: [], claims: %{}},
       endpoints: Enum.map(grants, &endpoint(&1, claims, links_by_id)),
-      claims: claims,
       links_by_id: links_by_id,
-      link_ceilings: Map.get(opts, :link_ceilings, %{}),
       used_indices: MapSet.new(grants, & &1.host_index),
       next_synthetic: 0xFFFF_0000,
       hosts: Map.get(policy, "hosts", %{}),
@@ -180,7 +176,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     }
   end
 
-  defp augment_for_test(src_sel, targets, state, opts) do
+  defp augment_for_test(src_sel, targets, state) do
     {src_cidrs, state} = ensure_endpoint(src_sel, :src, state)
 
     # Every target is looked up among the places and what was made for the
@@ -196,14 +192,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
         {Map.put(map, target, cidrs), %{st | endpoints: state.endpoints}}
       end)
 
-    aug_opts =
-      opts
-      |> Map.put(:grants, state.grants)
-      |> Map.put(:claims, state.claims)
-      |> Map.put(:links_by_id, state.links_by_id)
-      |> Map.put(:link_ceilings, state.link_ceilings)
-
-    {aug_opts, src_cidrs, target_map}
+    {state.made, src_cidrs, target_map}
   end
 
   defp ensure_endpoint(selector, role, state) do
@@ -426,9 +415,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     claims =
       if claim_info.user_id || claim_info.handle do
-        Map.put(state.claims, node_id, %{user_id: claim_info.user_id, handle: claim_info.handle})
+        Map.put(state.made.claims, node_id, %{
+          user_id: claim_info.user_id,
+          handle: claim_info.handle
+        })
       else
-        state.claims
+        state.made.claims
       end
 
     # The new device is read as the places are, with the claim just made for
@@ -437,9 +429,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     new_state = %{
       state
-      | grants: [grant | state.grants],
+      | made: %{grants: [grant | state.made.grants], claims: claims},
         endpoints: [endpoint | state.endpoints],
-        claims: claims,
         used_indices: used,
         next_synthetic: next_syn
     }
