@@ -404,7 +404,7 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       revoke_link!(ctx)
       own!(ctx)
 
-      left!(ctx)
+      assert capture_log(fn -> left!(ctx) end) == ""
       assert %NodeGrant{status: :inactive, link_id: nil} = grant(ctx.phone, ctx.acme)
     end
 
@@ -452,6 +452,14 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       stands.()
       joins!(ctx)
       stands.()
+
+      # Claimed since, it is as a device that has had no place there.
+      later = DateTime.add(DateTime.utc_now(), 3600)
+      claims = from(c in NodeClaim, where: c.node_id == ^ctx.phone and is_nil(c.ended_at))
+      assert {1, _} = Repo.update_all(claims, set: [claimed_at: later])
+      left!(ctx)
+      assert %{made: 1} = sweep()
+      the_links!(ctx)
     end
 
     test "a provider whose exports cannot be read does not hold them there", ctx do
@@ -490,11 +498,18 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert grant(ctx.phone, ctx.acme).link_id == Enum.min([ctx.link_id, second.id])
       joins!(ctx)
 
-      revoke_link!(ctx)
+      # Named by the other of them alone, which is read all the same.
+      path = "/networks/#{ctx.partner}/nodes/#{ctx.phone}/tags"
+      call!(ctx.cred, :put, path, 200, %{tags: []}, acting(ctx.ops))
       left!(ctx)
       assert %NodeGrant{status: :active, dns_label: name} = place = grant(ctx.phone, ctx.acme)
       assert place.link_id == second.id
       assert name == "#{ctx.own_name}.#{second.slug}"
+      joins!(ctx)
+
+      revoke_link!(ctx)
+      left!(ctx)
+      assert grant(ctx.phone, ctx.acme).link_id == second.id
     end
 
     test "a second link takes it when the first cannot be read, and nothing waits", ctx do

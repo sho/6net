@@ -438,7 +438,7 @@ defmodule Sixnet.Overlay.UserGrants do
     :ok = lock_nodes_to_revoke(nodes, member_of)
 
     with {:ok, outcome} <- reconcile_nodes(user, nodes, by_id, member_of, locked),
-         :ok <- leave_to_links(user, outcome.ended, member_of),
+         :ok <- leave_to_links(user, outcome.ended),
          do: {:ok, outcome}
   end
 
@@ -526,10 +526,10 @@ defmodule Sixnet.Overlay.UserGrants do
 
   # The places just ended, to the links that export the devices there, where
   # one does. What cannot be read now the sweep of the links makes good. With no
-  # membership left the devices were let go, and no link has them.
-  defp leave_to_links(%Subject{id: user_id}, ended, member_of) do
+  # membership left every place of theirs in the tenant has ended, so no export
+  # names one.
+  defp leave_to_links(%Subject{id: user_id}, ended) do
     ended
-    |> Enum.reject(fn _place -> MapSet.size(member_of) == 0 end)
     |> Enum.group_by(& &1.organization_id, & &1.node_id)
     |> Enum.sort()
     |> Enum.reduce_while(:ok, fn {org_id, node_ids}, :ok ->

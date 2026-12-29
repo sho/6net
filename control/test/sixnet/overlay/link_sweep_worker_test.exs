@@ -457,6 +457,11 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
         {^count, _} = Repo.insert_all(schema, Enum.map(rows, &stamped.(row.(&1))))
       end
 
+      # The planner has no statistics of rows this transaction wrote, and a
+      # nested loop over them takes seconds, for which every other test that
+      # places a gateway would wait.
+      Repo.query!("SET LOCAL enable_nestloop = off")
+
       insert.(Subject, fn {person, _node, _index} ->
         %{id: person, kind: "user", label: "one of many", tenant_id: tenant}
       end)

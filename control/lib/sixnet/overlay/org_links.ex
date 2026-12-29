@@ -1122,6 +1122,9 @@ defmodule Sixnet.Overlay.OrgLinks do
   # there has ended, where it is a machine's or an administrator ended it; one
   # whose guest is active under this link; and one whose guest is active under
   # another link that is itself active, which is left to that link.
+  #
+  # The writer refuses the first two again under its locks. They are left out
+  # here so that the sweep does not ask it for them each minute.
   defp placed(%OrgLink{id: link_id, consumer_org_id: consumer_id}, node_ids) do
     from(g in NodeGrant,
       left_join: l in OrgLink,
