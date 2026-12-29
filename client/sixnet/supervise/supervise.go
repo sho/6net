@@ -64,6 +64,11 @@ type (
 	// or without Options.ReplaceIdentity, before anything is written, and
 	// carries which copy to delete (errors.As).
 	UsedEnrollmentError = internal.UsedEnrollmentError
+	// OutdatedEnrollmentError is an Install refused because the enrollment
+	// in its environment carries no date, an earlier Install staged it in
+	// the same state directory, and the date it was given then has passed.
+	// It is refused before anything is written (errors.As).
+	OutdatedEnrollmentError = internal.OutdatedEnrollmentError
 )
 
 // Install installs and activates the connector's system service unit.

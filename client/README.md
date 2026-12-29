@@ -2595,6 +2595,33 @@ of that enrollment over its identity refused, or remove the record, and have
 the install go as it did before there was one. Either is less than it can do
 to the identity already, which is its own.
 
+An enrollment in the environment that carries no date (`OVERLAY_EXPIRES_AT`
+is unset) is dated ten minutes from when the install reads it, which is the
+life of the key in it. It keeps the first date it was given. While the copy
+an install staged is in the daemon's directory, a later install of the same
+enrollment, by its id, takes that copy's date, and does not date it ten
+minutes out again. Before, every run of the same command did, and a daemon
+was handed a key that had ended long before as one with ten minutes left.
+
+Once that date has passed the install refuses, with a
+`*supervise.OutdatedEnrollmentError` (`errors.As`), before anything is
+written or stopped, whether or not the directory holds an identity and
+whether or not it was told to replace one: mint another enrollment. In the
+date's last minute it refuses as it does any enrollment that is about to run
+out, and says where a date nobody gave it is from. Where the identity that
+is there was claimed with this enrollment, that is the refusal instead.
+
+An enrollment that was never staged in this directory has no first date,
+and neither has one whose staged copy is gone: a daemon removes the copy
+once it has joined with it. Such an enrollment is dated ten minutes out each
+time it is read, as before. A date the mint gave is carried through
+unchanged, whatever is staged. The staged copy is read as a file in the
+daemon's directory, following no link, and anything there that is not a copy
+of the same enrollment with a date that can be read is no first date. A
+first date never dates an enrollment later than reading it now would, so
+all the account that owns the directory can do with one is have an install
+of that enrollment refused as out of date.
+
 An install of a masked unit is refused the same way, whether or not it has
 anything to stage, `6net install` included: `supervise.ErrUnitMasked`, "the
 unit is masked". Two things are read, and either is a refusal.
@@ -2835,6 +2862,7 @@ daemon can come up on, and the error says what is left and what to run.
 | --- | --- | --- | --- |
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
 | 1, the enrollment was used already for the identity that is there, or may have been, by the daemon's record | As it was. Nothing was written anywhere. | As it was. | `*supervise.UsedEnrollmentError`, plain: 1. Delete the copy it names, or unset the variables, and the same install keeps the identity. |
+| 1, the enrollment in the environment carries no date, and the first date an install gave it in this directory has passed | As it was. Nothing was written anywhere. | As it was. | `*supervise.OutdatedEnrollmentError`, plain: 1. Mint another. |
 | 1, the state directory is on a file system that takes no locks | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrNoLocks`, 2. |
 | 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
 | 1, on Linux, nothing holds the state directory and the lock table names a process of the service as holding another | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `supervise.ErrDaemonElsewhere`, plain. |

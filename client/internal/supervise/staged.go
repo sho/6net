@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -43,8 +44,20 @@ func (s staging) inTime(opts Options) error {
 	if unexpired(s.offer.enrollment, opts.Now().Add(offerMargin)) {
 		return nil
 	}
-	return fmt.Errorf("supervise: the enrollment from %s runs out at %s, which is less than %s from now, and a daemon started on it would not have joined by then",
-		s.offer.origin, s.offer.enrollment.ExpiresAt, offerMargin)
+	return fmt.Errorf("supervise: the enrollment from %s runs out at %s%s, which is less than %s from now, and a daemon started on it would not have joined by then",
+		s.offer.origin, s.offer.enrollment.ExpiresAt, s.offer.firstDated(opts), offerMargin)
+}
+
+// firstDated says, of an offer whose date is the first one it was given in
+// the daemon's directory (firstDate), where that date is from: whoever ran
+// the install gave it none, and is about to be told one. It is "" for any
+// other offer.
+func (o offer) firstDated(opts Options) string {
+	if !o.kept {
+		return ""
+	}
+	return fmt.Sprintf(" (the date an earlier install gave it when it staged it in %s: %s is not set, and an enrollment with no date of its own keeps the first one it is given)",
+		opts.StateDir, enroll.VarExpiresAt)
 }
 
 // anotherEnrollment is how an install that refused an offer for its age says
