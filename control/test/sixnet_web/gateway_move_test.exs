@@ -44,26 +44,26 @@ defmodule SixnetWeb.GatewayMoveTest do
 
   # An installation with its gateway, and a tenant with two networks, a device
   # in each.
-  setup %{tmp_dir: dir} do
-    platform_head!()
-    first = Path.join(dir, "first.env")
-    capture_io(fn -> Release.bootstrap_gateway(first) end)
-    old = join!(first)
-    capture_io(fn -> Release.bootstrap_gateway(first) end)
+  setup %{tmp_dir: dir} = context do
+    path = Path.join(dir, "gateway.env")
 
-    credential = credential!()
-    [one, two] = for _network <- 1..2, do: network!(credential)
-    devices = for network <- [one, two], into: %{}, do: {network, device!(credential, network)}
-    run_jobs()
+    if context[:gateway] == :another_machine do
+      %{node: node} = platform!()
+      %{path: path, old: node.id}
+    else
+      platform_head!()
+      first = Path.join(dir, "first.env")
+      capture_io(fn -> Release.bootstrap_gateway(first) end)
+      old = join!(first)
+      capture_io(fn -> Release.bootstrap_gateway(first) end)
 
-    %{
-      path: Path.join(dir, "gateway.env"),
-      old: old.id,
-      credential: credential,
-      one: one,
-      two: two,
-      devices: devices
-    }
+      credential = credential!()
+      [one, two] = for _network <- 1..2, do: network!(credential)
+      devices = for network <- [one, two], into: %{}, do: {network, device!(credential, network)}
+      run_jobs()
+
+      %{path: path, old: old.id, credential: credential, one: one, two: two, devices: devices}
+    end
   end
 
   defp run_jobs, do: Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
@@ -427,6 +427,26 @@ defmodule SixnetWeb.GatewayMoveTest do
 
       assert begin() =~ "placed node #{new}"
       assert Overlay.platform_gateway_node().id == new
+    end
+
+    # The gateway `bootstrap_gateway/1` stood up is a node of the machine it
+    # made. One an import brought is another machine's, and the node that
+    # joins with the key is then the first of the gateway's machine.
+    @tag gateway: :another_machine
+    test "takes the gateway from a node that is another machine's", %{path: path, old: old} do
+      assert Overlay.platform_gateway_node().id == old
+      new = joined!(path)
+
+      assert begin(dry_run: true) =~ "would place node #{new}"
+      assert Overlay.platform_gateway_node().id == old
+      did = begin()
+      assert did =~ "removed the gateway listener of node #{old}"
+      assert did =~ "placed node #{new}"
+      assert Overlay.platform_gateway_node().id == new
+
+      before = ledgers()
+      assert begin() =~ "the gateway is node #{new} (gateway), and no node has joined after it."
+      assert ledgers() == before
     end
 
     test "refuses where the old listener is removed and no node has joined after it",
