@@ -6,7 +6,7 @@ second gateway up beside the first, names it the installation's gateway, and
 then moves the networks to it, one or all at a time. Devices keep their
 addresses and do not join again.
 
-Four commands do the work. Each is run by an operator of the platform, from
+Five commands do the work. Each is run by an operator of the platform, from
 the service's own image with the service's settings, and writes what no
 tenant's call can:
 
@@ -14,6 +14,7 @@ tenant's call can:
 |---|---|
 | `Sixnet.Release.gateway_move_report/0` | Says what each stored policy would lose by the move. Writes nothing |
 | `Sixnet.Release.gateway_move_key/1` | Mints the key the new gateway joins with, into a file |
+| `Sixnet.Release.gateway_move_discard/1` | Ends a node that joined and is not the one you started, before it is named |
 | `Sixnet.Release.gateway_move_begin/1` | Names the node that joined the installation's gateway |
 | `Sixnet.Release.gateway_move_out_of/2` | Moves one network to the new gateway, or every network |
 
@@ -47,8 +48,28 @@ gateway and the gateway the setting names are different nodes. The steps below
 make that time as short as it can be: the setting is changed after the new
 node is named and just before the networks are moved, so it runs, for each
 network, from the service's restart until that network is moved and the new
-gateway has been told of its services. With many networks the last one waits
-for the ones before it. A move is announced to tenants beforehand for this.
+gateway has been told of its services. In that time a lease request is still
+answered 200, with the new gateway's address, and that gateway refuses the
+lease.
+
+A lease that is open ends when its network is moved, at both of its ends, and
+not when the old gateway is stopped: the move takes the old node's way to the
+service. A program opens another through the new gateway.
+
+With many networks most of them wait for a lease until the whole move is over,
+because the new gateway is told of all its networks in one configuration, and
+that is not finished while networks are still being moved to it. Measured from
+the start of `gateway_move_out_of(:all)` on one machine, with one device and
+one service in each network:
+
+| Networks | | First | Median | Last |
+|---|---|---|---|---|
+| 150 | moved | 0.07 s | 3.3 s | 6.1 s |
+| 150 | a lease can open | 0.16 s | 3.3 s | 6.2 s |
+| 1,500 | moved | 0.07 s | 31.9 s | 64.7 s |
+| 1,500 | a lease can open | 0.16 s | 72.4 s | 87.6 s |
+
+A move is announced to tenants beforehand for all of this.
 
 ## Before you start
 
@@ -67,7 +88,8 @@ go on, and report the line.
 at either end, with what stops working when its network is moved, and that the
 rule is to name the new node once it is: its address and its name are on the
 network's list of nodes from then. And every tenant with a service it reaches
-by a lease, with the time.
+by a lease, with the time: a lease that is open ends when its network is moved,
+and no new one opens for a while before and after.
 
 **3. A host for the new gateway**, with the settings the old one has, a state
 directory of its own, and an address the service can reach its lease listener
@@ -87,9 +109,10 @@ it. The key joins one node, once, within ten minutes. Start the new gateway
 with the file as its environment. The node that joins is given nothing yet,
 and the old gateway goes on serving every network.
 
-A second key is refused once a node has joined. If the key ran out unused,
-delete the file and mint another: the first is ended when the second is
-minted, so one key is good at a time.
+A second key is refused once a node has joined; if that node is not the one
+you started, step 2 says how to end it. If the key ran out unused, delete the
+file and mint another: the first is ended when the second is minted, so one
+key is good at a time.
 
 **2. Name the new node.**
 
@@ -98,15 +121,26 @@ minted, so one key is good at a time.
 
 The dry run names the node whose listener it would remove from the platform's
 own network and the node it would place there, with the time that node
-joined. Check that it is the node you started. If it is not, delete that node
-at the head and begin again from step 1.
+joined. Check that it is the node you started. If it is not, do not name it.
+Discard it by the id the dry run printed, stop the gateway that joined as it,
+and begin again from step 1:
+
+    bin/sixnet eval 'Sixnet.Release.gateway_move_discard("<node id>")'
+
+The node is revoked, here and at the head, and no network is changed. To delete
+it at the head alone changes nothing here: the head does not report it, so the
+node is still the one a move would go to, and a key is still refused. The
+command refuses the installation's gateway, a node that is the gateway of any
+network, the node a move came from and a node that did not join with such a
+key, and says which it is.
 
 From here the new node is the installation's gateway: a network that gets its
 first device is given the new node. Every network that had the old node keeps
 it, and is served by it, until step 4. Delete the key's file.
 
 **3. Point leases at the new gateway.** Have step 4's commands ready: from the
-restart until a network is moved, no new lease opens in it. Set
+restart until a network is moved, no new lease opens in it. A lease request is
+answered 200 with the new gateway's address, and that gateway refuses it. Set
 `OVERLAY_GATEWAY_LEASE_URL` to the new gateway's lease listener and restart
 the service.
 
@@ -124,7 +158,9 @@ restart.
 The dry run lists every network it would move. `:all` is every network, and
 is asked for by that word: there is no default. One network can be moved
 first, by its id, to see it work; the others' leases wait that much longer.
-A network that is closed is moved like any other.
+A network that is closed is moved like any other. A lease that is open in a
+network ends when the network is moved, and "Leases" above says how long it
+may be until a new one opens.
 
 In each network the old node's listener is removed, the paths it held as the
 gateway are revoked and the new gateway is placed, in one transaction, so no
@@ -146,8 +182,8 @@ configuration, or to join. Its connections to other devices do not wait.
     0 listeners removed, 0 would be. There is no other node's listener to remove.
 
 **6. Stop the old gateway**, once the devices that are online have been given
-the configuration that names the new one. A lease that is still open through
-the old gateway ends when it stops.
+the configuration that names the new one. No lease is open through it by then:
+each ended when its network was moved.
 
 A device that was off for the whole of the move still names the old gateway
 when it comes back. The client then looks for another gateway in the names
@@ -163,7 +199,8 @@ gateway still. Run it again.
 **The old node's listener was removed from the platform's own network by
 hand.** The installation then has no gateway, and an enrolment in a network
 that has none yet answers 409 `no_gateway`. Where a node has joined for the
-move, `gateway_move_begin/1` places it.
+move, `gateway_move_begin/1` places it. Where none has, start from step 1: the
+key is minted in this state too.
 
 **`gateway_move_out_of/2` prints `FAILED` for a network.** That network is as
 it was, with the old node for its gateway, and is named with the reason. The
@@ -173,8 +210,21 @@ not. The reasons:
 | Reason | What it is |
 |---|---|
 | `:placement_busy` | Another placement in that network held the lock for five seconds. Run the command again |
-| `:node_not_active` | The new node was revoked. Every network not yet moved keeps the old node. Start again from step 1 with another node |
+| `:node_not_active` | The new node was revoked. See below |
 | `node_id: {"has already been taken", …}` | The new node had a place in that network that has ended, and a place is not given twice. That network stays with the old node until another node takes the gateway |
+
+**The new node is revoked**, part way through the move or after it. The
+installation then has no gateway. Every network not yet moved keeps the old
+node and is served by it. A network that was moved has none: its devices keep
+the connections and the configuration they have and are given no other until
+there is a gateway, and an enrolment there answers 409 `no_gateway`. Start
+again from step 1 with another node; the old node is not gone back to. The key
+is minted in this state too. Once `gateway_move_begin/1` has named the node
+that joined with it, a job places it within its minute in every network that
+has no gateway, and `gateway_move_out_of(:all)` moves the ones that kept the
+old node. Each network then has the one gateway, and the devices, services and
+paths its tenant had. Step 3 is due again as well, since the lease setting
+names the gateway that was revoked.
 
 **It prints `kept` for a network.** The new node's own listener there was
 removed before, by somebody's act, and a placement does not put it back. The
