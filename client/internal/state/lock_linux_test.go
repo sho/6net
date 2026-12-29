@@ -3,11 +3,15 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/exitcodes"
 )
 
 // A limit, pinned: an overlay file system shows its upper directory again
@@ -64,4 +68,93 @@ func TestALockOnAnOverlaysUpperDirectoryIsNotSeenThroughTheMergedView(t *testing
 	if ex, hold := seen(t, inUpper); ex != nil || hold != nil {
 		t.Errorf("Exclusive = %v, Hold and Lock = %v: a lock taken through the merged view is now seen on the upper directory, and the README's limit is out of date", ex, hold)
 	}
+}
+
+// A state directory on a file system that is read-only. The lock file an
+// earlier run made cannot be opened for writing there, and is taken by
+// reading it, so the directory is locked as it was before the file was
+// opened for writing. With no file, nothing can make one: what would run the
+// device ends with the system's error for the file, and what only asks asks
+// the directory alone. That is what a directory the program may not write in
+// does (TestAStateDirectoryThatCannotBeWrittenIn), and nothing new.
+//
+// It mounts, so it runs where the tests against systemd run.
+func TestAStateDirectoryOnAReadOnlyFileSystem(t *testing.T) {
+	if os.Getenv("SIXNET_TEST_REAL_SYSTEMD") != "throwaway" {
+		t.Skip("set SIXNET_TEST_REAL_SYSTEMD=throwaway, on a machine that is nobody's, to run this: it mounts")
+	}
+	if os.Geteuid() != 0 {
+		t.Fatal("mounting needs root")
+	}
+	mounted := func(t *testing.T, withFile bool) string {
+		t.Helper()
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		must(t, err)
+		if err := unix.Mount("tmpfs", base, "tmpfs", 0, "mode=0700"); err != nil {
+			t.Skipf("no file system can be mounted here: %v", err)
+		}
+		t.Cleanup(func() { _ = unix.Unmount(base, unix.MNT_DETACH) })
+		dir := filepath.Join(base, "state")
+		must(t, os.Mkdir(dir, 0o700))
+		if withFile {
+			must(t, Exclusive(dir, func(*Store) error { return nil }))
+		}
+		must(t, unix.Mount("", base, "", unix.MS_REMOUNT|unix.MS_RDONLY, ""))
+		if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0o600); !errors.Is(err, unix.EROFS) {
+			t.Fatalf("a write on the file system that was mounted read-only = %v, want it refused as read-only", err)
+		}
+		return dir
+	}
+	t.Run("with a lock file made while it could be: taken as ever", func(t *testing.T) {
+		dir := mounted(t, true)
+		a := each(t, dir)
+		for name, err := range a.takers() {
+			if err != nil {
+				t.Errorf("%s = %v, want the lock taken", name, err)
+			}
+		}
+		if !a.free || a.freeErr != nil {
+			t.Errorf("Free = %v, %v, want a free directory", a.free, a.freeErr)
+		}
+		if free, err := Unoccupied(dir); !free || err != nil {
+			t.Errorf("Unoccupied = %v, %v, want a free directory", free, err)
+		}
+		release, err := Occupy(dir)
+		must(t, err)
+		defer release()
+		b := each(t, dir)
+		for name, err := range b.takers() {
+			if !busy(err) || heldDir(err) != nil {
+				t.Errorf("%s = %v with the directory held, want a plain busy", name, err)
+			}
+		}
+		if free, err := Unoccupied(dir); free || err != nil {
+			t.Errorf("Unoccupied = %v, %v with the directory held, want not free", free, err)
+		}
+	})
+	t.Run("with no lock file: nothing takes it, and a probe asks the directory", func(t *testing.T) {
+		dir := mounted(t, false)
+		a := each(t, dir)
+		for name, err := range a.takers() {
+			if err == nil || !errors.Is(err, unix.EROFS) || !strings.Contains(err.Error(), "making the state directory's lock file") {
+				t.Errorf("%s = %v, want the lock file not makeable", name, err)
+			}
+			if errors.Is(err, ErrBusy) || errors.Is(err, ErrNoLocks) {
+				t.Errorf("%s = %v, which is read as busy or as no locks", name, err)
+			}
+			if code, ok := exitcodes.Of(err); ok {
+				t.Errorf("%s = %v has the exit code %d, want none of its own", name, err, code)
+			}
+		}
+		if !a.free || a.freeErr != nil {
+			t.Errorf("Free = %v, %v, want a free directory, asked without a file", a.free, a.freeErr)
+		}
+		if free, err := Unoccupied(dir); !free || err != nil {
+			t.Errorf("Unoccupied = %v, %v, want a free directory, asked without a file", free, err)
+		}
+		before(t, dir, unix.LOCK_EX)
+		if free, err := Unoccupied(dir); free || err != nil {
+			t.Errorf("Unoccupied = %v, %v with the directory held, want not free", free, err)
+		}
+	})
 }

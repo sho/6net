@@ -9,6 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // lockFile is the file in a state directory whose lock is the directory's.
@@ -49,9 +50,11 @@ func (e *LockFileError) Error() string {
 
 // HeldDirError is a state directory that is itself locked while its lock
 // file is free. A program of this version or later holds the file, and holds
-// it first, so whatever holds the directory is something else: a 6net from
-// before the lock was a file, or any other program that has the directory
-// open and has locked it. Which of the two is not known, and is not said.
+// it first, so whatever holds the directory did not take the file that is
+// there now: a 6net from before the lock was a file, a current 6net whose
+// lock file was removed while it ran (it holds the one that was removed, and
+// this program made another), or any other program that has the directory
+// open and has locked it. Which of the three is not known, and is not said.
 //
 // It is busy like any other held directory (errors.Is ErrBusy), and what
 // answers with it carries the exit code Temporary: the directory is free
@@ -63,7 +66,12 @@ type HeldDirError struct {
 	// and 0 where it does not say: on a system with no lock table to read,
 	// for a holder in another process namespace, for a lock held from
 	// another machine, or when the table may not be read. Command is that
-	// process's name, where it can be read.
+	// process's name, where it can be read, with the terminal's controls
+	// taken out of it: a process names itself, and the name is printed.
+	//
+	// The table names whoever took the lock. That program may have handed
+	// the open directory on and ended, and its number may be another
+	// program's by now, so the name is a place to look and not a holder.
 	PID     int
 	Command string
 }
@@ -72,12 +80,13 @@ func (e *HeldDirError) Error() string {
 	who := ""
 	switch {
 	case e.PID != 0 && e.Command != "":
-		who = fmt.Sprintf(" The system's lock table names process %d (%s) as a holder.", e.PID, e.Command)
+		// Taken out again here, for a name that was not read by holderOf.
+		who = fmt.Sprintf(" The system's lock table names process %d (%s) as the one that took the lock, which may not be what holds it now.", e.PID, terminal.Text(e.Command))
 	case e.PID != 0:
-		who = fmt.Sprintf(" The system's lock table names process %d as a holder.", e.PID)
+		who = fmt.Sprintf(" The system's lock table names process %d as the one that took the lock, which may not be what holds it now.", e.PID)
 	}
-	return fmt.Sprintf("the state directory %s is locked by a program that is not a current 6net: its lock file (%s) is free, and a current 6net holds that file first. "+
-		"It is a 6net from before the lock was a file, or another program that has the directory open and has locked it.%s Stop that program, and run this again",
+	return fmt.Sprintf("the state directory %s is locked while its lock file (%s) is free, and a current 6net holds that file first. "+
+		"What holds the directory is a 6net from before the lock was a file, a current 6net whose lock file was removed while it ran, or another program that has the directory open and has locked it.%s Stop whatever holds the directory, and run this again",
 		e.Dir, lockFile, who)
 }
 
@@ -143,7 +152,7 @@ func (h *held) release() {
 // not one this program made is a LockFileError.
 func take(d *os.File, how int) (*held, error) {
 	for tries := 0; ; tries++ {
-		f, err := openLockFile(d)
+		f, err := openLockFile(d, how == unix.LOCK_EX)
 		if err != nil {
 			if how == unix.LOCK_SH && cannotMake(err) {
 				// Nothing made, and nothing that can be made: the directory
@@ -206,31 +215,48 @@ func (e *makeError) Is(target error) bool { return target == errCannotMake }
 // openLockFile opens the lock file in the open state directory d, by way of
 // d and not by a path, and makes it when it is not there.
 //
+// For an exclusive lock it is opened for writing as well as reading: a file
+// system that keeps its locks on a server (NFS) gives an exclusive one only
+// to a descriptor that may write. Where the file is there and cannot be
+// opened for writing (a file system that is read-only, a file its owner
+// took its own write bit off), it is opened for reading, which is all a
+// local file system asks: a state directory that cannot be written in is
+// then locked as it was before, with a file an earlier run made.
+//
 // A file it makes is empty, owner-only, and the directory owner's: a command
 // run as root on a directory the service's account owns leaves a file that
 // account's daemon can open.
 //
 // A file it finds is refused (LockFileError) unless it is what this would
-// have made: a regular file and no link, with one name, that nobody but its
-// owner may open, and whose owner is the directory's, root, or the account
-// this program runs as. Anything else is something another account put
-// there or changed, and a lock on it is one that account can hold, or a lock
-// on some other file by another name. Nothing is changed in a file that was
-// found: it is not this program's to mend.
-func openLockFile(d *os.File) (*os.File, error) {
+// have made: a regular file and no link, that nobody but its owner may open,
+// and whose owner is the directory's, root, or the account this program
+// runs as. Anything else is something another account put there or changed,
+// and a lock on it is one that account can hold, or a lock on some other
+// file. So is one that is there and that this program may not open at all.
+// Who may open the file is decided by its owner and mode, so how many names
+// it has is not asked. Nothing is changed in a file that was found: it is
+// not this program's to mend.
+func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
 	dirfd := int(d.Fd())
 	path := filepath.Join(d.Name(), lockFile)
 	var dir unix.Stat_t
 	if err := unix.Fstat(dirfd, &dir); err != nil {
 		return nil, err
 	}
+	access := unix.O_RDONLY
+	if exclusive {
+		access = unix.O_RDWR
+	}
 	for tries := 0; ; tries++ {
 		// Without waiting on what is opened: a pipe put there by this name
 		// would otherwise hold the open until somebody wrote to it.
-		fd, err := openat(dirfd, lockFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
+		fd, err := openat(dirfd, lockFile, access|unix.O_NOFOLLOW|unix.O_NONBLOCK)
+		if exclusive && (err == unix.EROFS || err == unix.EACCES) {
+			fd, err = openat(dirfd, lockFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
+		}
 		made := false
 		if err == unix.ENOENT {
-			fd, err = unix.Openat(dirfd, lockFile, unix.O_RDONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, filePerm)
+			fd, err = makeAt(dirfd, lockFile, access|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW)
 			if err == unix.EEXIST && tries < 3 {
 				// Made by another program in between: it is opened as found.
 				continue
@@ -241,11 +267,29 @@ func openLockFile(d *os.File) (*os.File, error) {
 			made = true
 		}
 		if err != nil {
-			// What a link in the last place answers differs from one system
-			// to the next, so it is looked at and not read off the error.
+			// The name is there and was not opened. What a link, a socket or
+			// a directory in the last place answers differs from one system
+			// to the next, so what is there is looked at and not read off
+			// the error. Each of these is as wrong on the next start as on
+			// this one, and is refused as such: answered with the system's
+			// error alone, a daemon would be started again every two
+			// seconds to find the same thing.
 			var st unix.Stat_t
-			if unix.Fstatat(dirfd, lockFile, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
-				return nil, exitcodes.Wrap(exitcodes.Usage, &LockFileError{Path: path, Why: "is a symbolic link"})
+			if unix.Fstatat(dirfd, lockFile, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+				why := ""
+				switch {
+				case st.Mode&unix.S_IFMT == unix.S_IFLNK:
+					why = "is a symbolic link"
+				case st.Mode&unix.S_IFMT != unix.S_IFREG:
+					why = notAFile(&st)
+				case err == unix.EACCES || err == unix.EPERM:
+					if why = wrongOwner(&st, &dir); why == "" {
+						why = fmt.Sprintf("cannot be opened by the account this runs as, uid %d: it belongs to uid %d and has mode %04o", euid(), ownerOf(&st), st.Mode&0o7777)
+					}
+				}
+				if why != "" {
+					return nil, exitcodes.Wrap(exitcodes.Usage, &LockFileError{Path: path, Why: why})
+				}
 			}
 			return nil, fmt.Errorf("opening the state directory's lock file, %s: %w", path, err)
 		}
@@ -265,13 +309,11 @@ func openLockFile(d *os.File) (*os.File, error) {
 		why := ""
 		switch {
 		case st.Mode&unix.S_IFMT != unix.S_IFREG:
-			why = "is not a regular file"
-		case st.Nlink > 1:
-			why = "has another name as well (a hard link)"
+			why = notAFile(&st)
 		case st.Mode&0o077 != 0:
 			why = fmt.Sprintf("can be opened by more than its owner (mode %04o)", st.Mode&0o7777)
-		case ownerOf(&st) != dir.Uid && ownerOf(&st) != 0 && int(ownerOf(&st)) != euid():
-			why = fmt.Sprintf("belongs to uid %d, which is not the directory's owner (uid %d), root, or the account this runs as", ownerOf(&st), dir.Uid)
+		default:
+			why = wrongOwner(&st, &dir)
 		}
 		if why != "" {
 			f.Close()
@@ -279,6 +321,49 @@ func openLockFile(d *os.File) (*os.File, error) {
 		}
 		return f, nil
 	}
+}
+
+// makeAt makes name in the open directory dir and opens it, closed to any
+// program this one starts.
+func makeAt(dir int, name string, flags int) (int, error) {
+	for {
+		fd, err := unix.Openat(dir, name, flags|unix.O_CLOEXEC, filePerm)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+// notAFile is what is said of a lock file that is not a regular file, with
+// what it is.
+func notAFile(st *unix.Stat_t) string {
+	what := "something else"
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		what = "a directory"
+	case unix.S_IFIFO:
+		what = "a pipe"
+	case unix.S_IFSOCK:
+		what = "a socket"
+	case unix.S_IFCHR, unix.S_IFBLK:
+		what = "a device"
+	}
+	return "is not a regular file (it is " + what + ")"
+}
+
+// wrongOwner is what is said of a lock file that belongs to an account whose
+// file it may not be, and nothing of one that belongs to the directory's
+// owner, to root, or to the account this program runs as.
+//
+// A program that is root reaches this with the file open. One that is not
+// reaches it with the file refused to it, since another account's file that
+// only its owner may open is not opened by anybody else.
+func wrongOwner(st, dir *unix.Stat_t) string {
+	owner := ownerOf(st)
+	if owner == dir.Uid || owner == 0 || int(owner) == euid() {
+		return ""
+	}
+	return fmt.Sprintf("belongs to uid %d, which is not the directory's owner (uid %d), root, or the account this runs as", owner, dir.Uid)
 }
 
 // madeOurs makes a lock file this program has just made what one is: owner

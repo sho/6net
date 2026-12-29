@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,7 +121,7 @@ func TestAProgramFromBeforeTheLockFileAndOneAfterExcludeEachOtherBothWays(t *tes
 			// Refused at the file, by a program that holds the file: this
 			// is a current 6net, and is not said to be anything else.
 			if heldDir(err) != nil {
-				t.Errorf("%s = %v, which says the holder is not a current 6net, and it is one", name, err)
+				t.Errorf("%s = %v, which is the sentence for a directory held with its lock file free, and the file is held", name, err)
 			}
 		}
 		if a.free || a.freeErr != nil {
@@ -168,7 +169,9 @@ func TestADirectoryHeldWithItsLockFileFreeIsNotCalledAnOlder6net(t *testing.T) {
 		t.Fatalf("Exclusive = %v, want the typed case for %s", err, dir)
 	}
 	said := err.Error()
-	for _, want := range []string{dir, "not a current 6net", "a 6net from before the lock was a file, or another program", lockFile} {
+	for _, want := range []string{dir, "is locked while its lock file (.lock) is free", "a 6net from before the lock was a file",
+		"a current 6net whose lock file was removed while it ran", "or another program that has the directory open and has locked it",
+		"Stop whatever holds the directory"} {
 		if !strings.Contains(said, want) {
 			t.Errorf("the sentence does not say %q:\n%s", want, said)
 		}
@@ -355,13 +358,6 @@ func TestALockFileThatIsNotWhatThisMakesIsRefused(t *testing.T) {
 			t.Errorf("something was made where the link leads: %v", err)
 		}
 	})
-	t.Run("more than one name", func(t *testing.T) {
-		base, dir := stateDir(t)
-		other := filepath.Join(base, "other")
-		must(t, os.WriteFile(other, nil, 0o600))
-		must(t, os.Link(other, filepath.Join(dir, lockFile)))
-		refused(t, dir, "another name")
-	})
 	for name, mode := range map[string]os.FileMode{"group bits": 0o640, "other bits": 0o604, "both": 0o666, "group may lock it": 0o620} {
 		t.Run(name, func(t *testing.T) {
 			_, dir := stateDir(t)
@@ -379,6 +375,13 @@ func TestALockFileThatIsNotWhatThisMakesIsRefused(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(dir, lockFile), nil, 0o600))
 		// The file is this account's, and so is the directory. With the
 		// file's owner read as a third account, it is nobody's that counts.
+		//
+		// That stand-in is what brings this test to the refusal with the
+		// file open, which in life only root comes to: a program that is
+		// not root is refused another account's owner-only file by the
+		// system, and says the same of it from there. That is shown with
+		// real accounts, as root, by
+		// TestALockFileTheServiceAccountMayNotOpenIsRefusedToIt.
 		was := ownerOf
 		ownerOf = func(st *unix.Stat_t) uint32 { return st.Uid + 4242 }
 		defer func() { ownerOf = was }()
@@ -387,12 +390,299 @@ func TestALockFileThatIsNotWhatThisMakesIsRefused(t *testing.T) {
 	t.Run("not a file: a directory", func(t *testing.T) {
 		_, dir := stateDir(t)
 		must(t, os.Mkdir(filepath.Join(dir, lockFile), 0o700))
-		refused(t, dir, "not a regular file")
+		refused(t, dir, "not a regular file (it is a directory)")
 	})
 	t.Run("not a file: a pipe, which is not waited on", func(t *testing.T) {
 		_, dir := stateDir(t)
 		must(t, unix.Mkfifo(filepath.Join(dir, lockFile), 0o600))
-		refused(t, dir, "not a regular file")
+		refused(t, dir, "not a regular file (it is a pipe)")
+	})
+	t.Run("not a file: a socket, which the system does not open", func(t *testing.T) {
+		_, dir := stateDir(t)
+		// Made under a short name and moved: a socket's own path has a
+		// length the test's directory is past.
+		short, err := os.MkdirTemp("/tmp", "s")
+		must(t, err)
+		defer os.RemoveAll(short)
+		listener, err := net.Listen("unix", filepath.Join(short, "s"))
+		must(t, err)
+		listener.(*net.UnixListener).SetUnlinkOnClose(false)
+		defer listener.Close()
+		if err := os.Rename(filepath.Join(short, "s"), filepath.Join(dir, lockFile)); err != nil {
+			t.Skipf("the socket cannot be moved into the test's directory: %v", err)
+		}
+		refused(t, dir, "not a regular file (it is a socket)")
+	})
+	// A file that is there, is this account's or one that may own it, and
+	// that the system does not open for this account. Root opens these.
+	for name, mode := range map[string]os.FileMode{"its own file with no bits": 0, "its own file it may only write": 0o200} {
+		t.Run(name, func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root opens a file whatever its mode says")
+			}
+			_, dir := stateDir(t)
+			path := filepath.Join(dir, lockFile)
+			must(t, os.WriteFile(path, nil, 0o600))
+			must(t, os.Chmod(path, mode))
+			refused(t, dir, fmt.Sprintf("cannot be opened by the account this runs as, uid %d: it belongs to uid %d and has mode %04o", os.Getuid(), os.Getuid(), mode))
+			if info, err := os.Lstat(path); err != nil || info.Mode().Perm() != mode {
+				t.Errorf("the file that was found was changed: %v, %v", info, err)
+			}
+		})
+	}
+}
+
+// How many names a lock file has is not asked: who may open it is decided
+// by its owner and mode, which are. One with a second name is taken as any
+// other, by every way the lock is taken, and holds the directory.
+func TestALockFileWithASecondNameIsTakenAsUsual(t *testing.T) {
+	base, dir := stateDir(t)
+	other := filepath.Join(base, "other")
+	must(t, os.WriteFile(other, nil, 0o600))
+	must(t, os.Link(other, filepath.Join(dir, lockFile)))
+	a := each(t, dir)
+	for name, err := range a.takers() {
+		if err != nil {
+			t.Errorf("%s = %v, want the lock taken", name, err)
+		}
+	}
+	if !a.free || a.freeErr != nil {
+		t.Errorf("Free = %v, %v, want a free directory", a.free, a.freeErr)
+	}
+	release, err := Occupy(dir)
+	must(t, err)
+	defer release()
+	b := each(t, dir)
+	for name, err := range b.takers() {
+		if !busy(err) || heldDir(err) != nil {
+			t.Errorf("%s = %v with the directory held, want a plain busy", name, err)
+		}
+	}
+	if b.free || b.freeErr != nil {
+		t.Errorf("Free = %v, %v with the directory held, want not free", b.free, b.freeErr)
+	}
+	var st unix.Stat_t
+	must(t, unix.Lstat(filepath.Join(dir, lockFile), &st))
+	if st.Nlink != 2 {
+		t.Errorf("the lock file has %d names after it was taken, want the two it had", st.Nlink)
+	}
+}
+
+// A store that Exclusive made holds the lock, and one that Hold made holds
+// it from its first Lock: the lock asked of either again is the one it has,
+// and not a second try for a file it holds itself.
+func TestAStoreThatHoldsTheLockIsNotBusyAgainstItself(t *testing.T) {
+	t.Run("inside Exclusive", func(t *testing.T) {
+		_, dir := stateDir(t)
+		must(t, Exclusive(dir, func(s *Store) error {
+			for i := 0; i < 2; i++ {
+				if err := s.Lock(); err != nil {
+					t.Errorf("Lock, asked of the store Exclusive holds the directory for (time %d) = %v, want nil", i+1, err)
+				}
+			}
+			if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) || heldDir(err) != nil {
+				t.Errorf("a second program on the directory = %v, want a plain busy", err)
+			}
+			return nil
+		}))
+		// And it is let go once, by Exclusive.
+		must(t, Exclusive(dir, func(*Store) error { return nil }))
+	})
+	t.Run("a held store, locked twice", func(t *testing.T) {
+		_, dir := stateDir(t)
+		held, err := Hold(dir)
+		must(t, err)
+		for i := 0; i < 2; i++ {
+			if err := held.Lock(); err != nil {
+				t.Errorf("Lock (time %d) = %v, want nil", i+1, err)
+			}
+		}
+		if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) {
+			t.Errorf("a second program on the directory = %v, want busy", err)
+		}
+		must(t, held.Close())
+		must(t, Exclusive(dir, func(*Store) error { return nil }))
+	})
+}
+
+// descriptors is every descriptor this process has open on the directory dir
+// or on its lock file, and whether each is closed to a program this one
+// starts.
+func descriptors(t *testing.T, dir string) (onDir, onFile, inherited int) {
+	t.Helper()
+	var d, f unix.Stat_t
+	must(t, unix.Stat(dir, &d))
+	must(t, unix.Lstat(filepath.Join(dir, lockFile), &f))
+	for fd := 0; fd < 4096; fd++ {
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil {
+			continue
+		}
+		switch {
+		case st.Dev == d.Dev && st.Ino == d.Ino:
+			onDir++
+		case st.Dev == f.Dev && st.Ino == f.Ino:
+			onFile++
+		default:
+			continue
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		must(t, err)
+		if flags&unix.FD_CLOEXEC == 0 {
+			inherited++
+			t.Errorf("descriptor %d, on the state directory or its lock file, stays open in a program this one starts", fd)
+		}
+	}
+	return onDir, onFile, inherited
+}
+
+// A lock belongs to the open file, and a program started with that file
+// open holds the lock for as long as it runs: a daemon's child would keep
+// the directory after the daemon ended. So the directory and the lock file
+// are closed to anything this program starts, each way they are opened, with
+// the file made and with it found.
+func TestTheDirectoryAndItsLockFileAreClosedToAProgramThisOneStarts(t *testing.T) {
+	check := func(t *testing.T, dir, how string) {
+		t.Helper()
+		onDir, onFile, _ := descriptors(t, dir)
+		if onDir == 0 || onFile == 0 {
+			t.Errorf("%s: %d descriptors on the directory and %d on its lock file were found, want both looked at", how, onDir, onFile)
+		}
+	}
+	for _, found := range []bool{false, true} {
+		name := "the file made"
+		if found {
+			name = "the file found"
+		}
+		t.Run(name, func(t *testing.T) {
+			fresh := func() string {
+				_, dir := stateDir(t)
+				if found {
+					must(t, os.WriteFile(filepath.Join(dir, lockFile), nil, 0o600))
+				}
+				return dir
+			}
+			dir := fresh()
+			must(t, Exclusive(dir, func(*Store) error { check(t, dir, "Exclusive"); return nil }))
+
+			dir = fresh()
+			release, err := Occupy(dir)
+			must(t, err)
+			check(t, dir, "Occupy")
+			release()
+
+			dir = fresh()
+			held, err := Hold(dir)
+			must(t, err)
+			must(t, held.Lock())
+			check(t, dir, "Hold and Lock")
+			must(t, held.Close())
+
+			// What only asks keeps nothing, so it is looked at while it has
+			// the file: at the moment it asks for the lock.
+			for asks, ask := range map[string]func(dir string){
+				"Free": func(dir string) {
+					probe, err := Hold(dir)
+					must(t, err)
+					defer probe.Close()
+					if _, err := probe.Free(); err != nil {
+						t.Errorf("Free = %v", err)
+					}
+				},
+				"Unoccupied": func(dir string) {
+					if _, err := Unoccupied(dir); err != nil {
+						t.Errorf("Unoccupied = %v", err)
+					}
+				},
+			} {
+				dir := fresh()
+				was := flock
+				looked := false
+				flock = func(fd, how int) error {
+					if !looked {
+						looked = true
+						check(t, dir, asks)
+					}
+					return was(fd, how)
+				}
+				ask(dir)
+				flock = was
+				if !looked {
+					t.Errorf("%s took no lock to look at", asks)
+				}
+			}
+		})
+	}
+}
+
+// An exclusive lock is taken on a descriptor that may write, which a file
+// system that keeps its locks on a server needs for one, and a shared lock
+// on one that reads. A file that is there and may not be written is taken
+// by reading it, as a local file system allows: a state directory that
+// cannot be written in is locked as it was.
+func TestTheLockFileIsOpenedForWritingWhenTheLockIsExclusive(t *testing.T) {
+	access := func(t *testing.T, f *os.File) int {
+		t.Helper()
+		flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+		must(t, err)
+		return flags & unix.O_ACCMODE
+	}
+	for _, found := range []bool{false, true} {
+		name := "the file made"
+		if found {
+			name = "the file found"
+		}
+		t.Run(name, func(t *testing.T) {
+			fresh := func() *os.File {
+				_, dir := stateDir(t)
+				if found {
+					must(t, os.WriteFile(filepath.Join(dir, lockFile), nil, 0o600))
+				}
+				d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+				must(t, err)
+				t.Cleanup(func() { d.Close() })
+				return d
+			}
+			taken, err := take(fresh(), unix.LOCK_EX)
+			must(t, err)
+			if got := access(t, taken.file); got != unix.O_RDWR {
+				t.Errorf("for an exclusive lock the file is open with access %#o, want reading and writing, %#o", got, unix.O_RDWR)
+			}
+			taken.release()
+			taken, err = take(fresh(), unix.LOCK_SH)
+			must(t, err)
+			if got := access(t, taken.file); got != unix.O_RDONLY {
+				t.Errorf("for a shared lock the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
+			}
+			taken.release()
+		})
+	}
+	t.Run("a file that may not be written is taken by reading it", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes a file whatever its mode says; as root this is the test on a read-only file system")
+		}
+		_, dir := stateDir(t)
+		path := filepath.Join(dir, lockFile)
+		must(t, os.WriteFile(path, nil, 0o600))
+		must(t, os.Chmod(path, 0o400))
+		d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+		must(t, err)
+		defer d.Close()
+		taken, err := take(d, unix.LOCK_EX)
+		must(t, err)
+		if got := access(t, taken.file); got != unix.O_RDONLY {
+			t.Errorf("the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
+		}
+		if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) || heldDir(err) != nil {
+			t.Errorf("a second program on the directory = %v, want a plain busy", err)
+		}
+		taken.release()
+		a := each(t, dir)
+		for name, err := range a.takers() {
+			if err != nil {
+				t.Errorf("%s = %v, want the lock taken", name, err)
+			}
+		}
 	})
 }
 

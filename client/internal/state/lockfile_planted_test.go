@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,10 +88,6 @@ func TestALockFilePlantedByAnotherAccountIsRefusedToRoot(t *testing.T) {
 			t.Errorf("the file the link leads to is uid %d, mode %o after root came for the lock", st.Uid, st.Mode&0o777)
 		}
 	})
-	t.Run("more than one name", func(t *testing.T) {
-		dir := plant(t, stranger, 0o700, "chmod 600 ../target && ln ../target .lock")
-		ask(t, dir, "another name")
-	})
 	t.Run("group and other bits", func(t *testing.T) {
 		dir := plant(t, stranger, 0o700, "umask 0 && : > .lock && chmod 666 .lock")
 		ask(t, dir, "more than its owner")
@@ -108,6 +105,90 @@ func TestALockFilePlantedByAnotherAccountIsRefusedToRoot(t *testing.T) {
 		must(t, err)
 		release()
 	})
+	// Nor is that file with a second name: who may open it is decided by
+	// its owner and mode, which are as this would have made them.
+	t.Run("the directory owner's own file with a second name is taken", func(t *testing.T) {
+		dir := plant(t, stranger, 0o700, "umask 077 && : > .lock && ln .lock ../second")
+		var st unix.Stat_t
+		must(t, unix.Lstat(filepath.Join(dir, lockFile), &st))
+		if st.Nlink != 2 {
+			t.Fatalf("the lock file has %d names, want 2", st.Nlink)
+		}
+		release, err := Occupy(dir)
+		must(t, err)
+		release()
+	})
+}
+
+// asTheServiceAccount takes the lock on dir as the stranger does, in a
+// process of its own, and answers what that process said: `taken`, or
+// `refused: ` with the error and `code: ` with its exit code.
+func asTheServiceAccount(t *testing.T, base, dir string) string {
+	t.Helper()
+	// This test binary, where the stranger can run it.
+	program := filepath.Join(base, "t.test")
+	if _, err := os.Lstat(program); err != nil {
+		self, err := os.ReadFile(os.Args[0])
+		must(t, err)
+		must(t, os.WriteFile(program, self, 0o755))
+		must(t, os.Chmod(program, 0o755))
+	}
+	cmd := exec.Command(program, "-test.run", "^TestTheServiceAccountTakesALockFileRootMade$", "-test.v")
+	cmd.Dir = base
+	cmd.Env = append(os.Environ(), "SIXNET_TEST_LOCK_AS_STRANGER="+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: stranger, Gid: stranger}}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the daemon's part: %v: %s", err, out)
+	}
+	return string(out)
+}
+
+// A lock file that is there and that the service's account may not open,
+// with a daemon that is not root coming for the lock: the system refuses it
+// the file, and it says what the file is and ends with the exit code Usage,
+// which nothing starts it again on. Answered with the system's error alone
+// it ended with 1, and was started again every two seconds to find the same
+// file. Root, who opens any file, comes to the same sentence for another
+// account's file with the file open.
+func TestALockFileTheServiceAccountMayNotOpenIsRefusedToIt(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root, to make a file that is another account's than the one that comes for the lock")
+	}
+	for name, c := range map[string]struct {
+		owner int
+		why   string
+	}{
+		"root's own file, made by hand": {owner: 0,
+			why: "cannot be opened by the account this runs as, uid 65534: it belongs to uid 0 and has mode 0600"},
+		"a third account's file": {owner: 4242,
+			why: "belongs to uid 4242, which is not the directory's owner (uid 65534), root, or the account this runs as"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, err := os.MkdirTemp("", "unopened")
+			must(t, err)
+			t.Cleanup(func() { os.RemoveAll(base) })
+			must(t, os.Chmod(base, 0o755))
+			dir := filepath.Join(base, "state")
+			must(t, os.Mkdir(dir, 0o700))
+			must(t, os.Chown(dir, stranger, stranger))
+			path := filepath.Join(dir, lockFile)
+			must(t, os.WriteFile(path, nil, 0o600))
+			must(t, os.Chown(path, c.owner, c.owner))
+
+			out := asTheServiceAccount(t, base, dir)
+			for _, want := range []string{"refused: ", c.why, "code: 2\n", "Look at what is there, remove it, and run this again"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the service account's daemon did not say %q:\n%s", want, out)
+				}
+			}
+			var st unix.Stat_t
+			must(t, unix.Lstat(path, &st))
+			if int(st.Uid) != c.owner || st.Mode&0o7777 != 0o600 {
+				t.Errorf("the file that was found is uid %d, mode %04o after the daemon came for it, want it unchanged", st.Uid, st.Mode&0o7777)
+			}
+		})
+	}
 }
 
 // Root, taking the lock on a directory that is the service account's, makes
@@ -118,7 +199,11 @@ func TestTheServiceAccountTakesALockFileRootMade(t *testing.T) {
 		// The daemon's part, run as the stranger.
 		release, err := Occupy(dir)
 		if err != nil {
-			os.Stdout.WriteString("refused: " + err.Error() + "\n")
+			code, typed := exitcodes.Of(err)
+			if !typed {
+				code = 1
+			}
+			os.Stdout.WriteString(fmt.Sprintf("refused: %v\ncode: %d\n", err, code))
 			return
 		}
 		release()
@@ -136,24 +221,9 @@ func TestTheServiceAccountTakesALockFileRootMade(t *testing.T) {
 	must(t, os.Mkdir(dir, 0o700))
 	must(t, os.Chown(dir, stranger, stranger))
 
-	// This test binary, where the stranger can run it.
-	self, err := os.ReadFile(os.Args[0])
-	must(t, err)
-	program := filepath.Join(base, "t.test")
-	must(t, os.WriteFile(program, self, 0o755))
-	must(t, os.Chmod(program, 0o755))
-
 	daemon := func() string {
 		t.Helper()
-		cmd := exec.Command(program, "-test.run", "^TestTheServiceAccountTakesALockFileRootMade$", "-test.v")
-		cmd.Dir = base
-		cmd.Env = append(os.Environ(), "SIXNET_TEST_LOCK_AS_STRANGER="+dir)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: stranger, Gid: stranger}}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("the daemon's part: %v: %s", err, out)
-		}
-		return string(out)
+		return asTheServiceAccount(t, base, dir)
 	}
 
 	release, err := Occupy(dir)
@@ -163,7 +233,7 @@ func TestTheServiceAccountTakesALockFileRootMade(t *testing.T) {
 	if st.Uid != stranger || st.Mode&0o7777 != 0o600 {
 		t.Errorf("the lock file root made is uid %d, mode %04o, want the directory's owner, %d, and 0600", st.Uid, st.Mode&0o7777, stranger)
 	}
-	if out := daemon(); !strings.Contains(out, "refused: ") || !strings.Contains(out, ErrBusy.Error()) || strings.Contains(out, "not a current 6net") {
+	if out := daemon(); !strings.Contains(out, "refused: ") || !strings.Contains(out, ErrBusy.Error()) || !strings.Contains(out, "code: 75\n") || strings.Contains(out, "is locked while its lock file") {
 		t.Errorf("with root holding the directory the service account's daemon said:\n%s\nwant a plain busy", out)
 	}
 	release()

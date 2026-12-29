@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // procLocks is the system's table of locks, and procDir where it keeps what
@@ -70,8 +72,11 @@ func holderOf(d *os.File) (pid int, command string) {
 		if err != nil || n <= 0 {
 			continue
 		}
+		// The name is the process's own word for itself, and any account
+		// can give a process any name: the terminal's controls are taken
+		// out of it here, before it is anybody's to print.
 		name, _ := os.ReadFile(filepath.Join(procDir, strconv.Itoa(n), "comm"))
-		return n, strings.TrimSpace(string(name))
+		return n, terminal.Text(strings.TrimSpace(string(name)))
 	}
 	return 0, ""
 }

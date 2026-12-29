@@ -242,7 +242,7 @@ func TestLogoutOfADirectorySomethingElseHoldsAsksTheAccountNothing(t *testing.T)
 	// The lock on the directory alone, which is every 6net from before the
 	// lock was a file and anything else that has the directory open.
 	t.Run("held by what is not a current 6net", func(t *testing.T) {
-		logoutOfAHeldDirectory(t, func(t *testing.T, dir string) io.Closer { return runningBefore(t, dir) }, "is locked by a program that is not a current 6net")
+		logoutOfAHeldDirectory(t, func(t *testing.T, dir string) io.Closer { return runningBefore(t, dir) }, "is locked while its lock file (.lock) is free")
 	})
 }
 

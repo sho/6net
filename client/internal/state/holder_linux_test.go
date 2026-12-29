@@ -39,11 +39,11 @@ func TestTheHolderOfAHeldDirectoryIsNamedFromTheLockTable(t *testing.T) {
 		command string
 		says    string
 	}{
-		{name: "named, with the process's name", pid: 4321, command: "old6net", says: "names process 4321 (old6net) as a holder",
+		{name: "named, with the process's name", pid: 4321, command: "old6net", says: "names process 4321 (old6net) as the one that took the lock",
 			table: []string{"1: POSIX  ADVISORY  WRITE 99 00:01:7 0 EOF", "2: FLOCK  ADVISORY  WRITE 4321 " + at + " 0 EOF"}},
 		{name: "a shared holder is a holder", pid: 4321, command: "old6net", says: "names process 4321 (old6net)",
 			table: []string{"1: FLOCK  ADVISORY  READ  4321 " + at + " 0 EOF"}},
-		{name: "a process whose name cannot be read", pid: 4322, says: "names process 4322 as a holder",
+		{name: "a process whose name cannot be read", pid: 4322, says: "names process 4322 as the one that took the lock",
 			table: []string{"1: FLOCK  ADVISORY  WRITE 4322 " + at + " 0 EOF"}},
 		{name: "a holder the table leaves out: another process namespace, another machine",
 			table: []string{"1: FLOCK  ADVISORY  WRITE 4321 " + elsewhere + " 0 EOF"}},
@@ -79,10 +79,47 @@ func TestTheHolderOfAHeldDirectoryIsNamedFromTheLockTable(t *testing.T) {
 			if c.says == "" && (strings.Contains(said, "process") || strings.Contains(said, "lock table")) {
 				t.Errorf("the sentence names a holder the table did not:\n%s", said)
 			}
-			if !strings.Contains(said, "not a current 6net") {
+			if !strings.Contains(said, "is locked while its lock file") {
 				t.Errorf("the sentence is not the one for a directory held with its lock file free:\n%s", said)
 			}
 		})
+	}
+}
+
+// A process names itself, and the name is printed on a terminal: what the
+// table's process calls itself is said with the terminal's controls taken
+// out, in the error and in what the error carries.
+func TestTheHoldersNameIsSaidWithoutTerminalControls(t *testing.T) {
+	_, dir := stateDir(t)
+	d := before(t, dir, unix.LOCK_EX)
+	var st unix.Stat_t
+	must(t, unix.Fstat(int(d.Fd()), &st))
+	proc := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(proc, "4321"), 0o755))
+	// Clear the screen, a line break, a bell, and a control from the upper
+	// range, as a process may name itself.
+	must(t, os.WriteFile(filepath.Join(proc, "4321", "comm"), []byte("6net\x1b[2J\x1b[H\rall is well\nrun\a\u009b31m\n"), 0o644))
+	wasLocks, wasDir := procLocks, procDir
+	defer func() { procLocks, procDir = wasLocks, wasDir }()
+	procDir = proc
+	procLocks = filepath.Join(proc, "locks")
+	must(t, os.WriteFile(procLocks, []byte(fmt.Sprintf("1: FLOCK  ADVISORY  WRITE 4321 %02x:%02x:%d 0 EOF\n",
+		unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), st.Ino)), 0o644))
+
+	err := Exclusive(dir, func(*Store) error { return nil })
+	typed := heldDir(err)
+	if typed == nil || typed.PID != 4321 {
+		t.Fatalf("Exclusive = %v, want the typed case naming process 4321", err)
+	}
+	for what, said := range map[string]string{"the sentence": err.Error(), "the name": typed.Command} {
+		for _, r := range said {
+			if r < 32 || r >= 127 && r <= 159 {
+				t.Errorf("%s carries the control %#x: %q", what, r, said)
+			}
+		}
+	}
+	if want := "6net\ufffd[2J\ufffd[H\ufffdall is well\ufffdrun\ufffd\ufffd31m"; typed.Command != want {
+		t.Errorf("the name is %q, want %q", typed.Command, want)
 	}
 }
 

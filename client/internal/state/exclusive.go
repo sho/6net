@@ -275,7 +275,9 @@ func Exclusive(dir string, fn func(*Store) error) error {
 		return err
 	}
 	defer taken.release()
-	return fn(&Store{Dir: dir, held: d})
+	// The store is told what it holds, so that a lock asked of it (Lock)
+	// is the one it has and not a second try for the same file.
+	return fn(&Store{Dir: dir, held: d, taken: taken})
 }
 
 // ErrReplaced is a state directory whose path has come to name another
@@ -370,9 +372,11 @@ func Occupy(dir string) (release func(), err error) {
 }
 
 // Unoccupied reports whether nothing holds the lock on a state directory, and
-// takes nothing: the lock is tried, shared, and let go at once. Like Occupy
-// it applies none of Exclusive's rules about the directory, follows links,
-// and makes nothing: a directory that is not there is held by nobody.
+// keeps nothing: the lock is tried, shared, and let go at once, as every
+// program takes it (take), so a directory with no lock file yet is left with
+// one. Like Occupy it applies none of Exclusive's rules about the directory
+// and follows links. It makes no directory: one that is not there is held by
+// nobody.
 //
 // It is for a caller that is about to stop a service and write beside the
 // directory before it takes the lock (an install that stages an enrollment),
@@ -392,8 +396,9 @@ func Unoccupied(dir string) (bool, error) {
 		return false, err
 	}
 	defer d.Close()
-	switch err := lock(d, unix.LOCK_SH); {
+	switch taken, err := take(d, unix.LOCK_SH); {
 	case err == nil:
+		taken.release()
 		return true, nil
 	case errors.Is(err, ErrBusy):
 		return false, nil

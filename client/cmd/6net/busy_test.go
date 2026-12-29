@@ -88,7 +88,7 @@ func TestACommandOnADirectoryHeldByWhatIsNotACurrent6netExitsTemporaryAndSaysSo(
 			if code != 75 {
 				t.Errorf("exit %d, want 75: %s%s", code, out, stderr)
 			}
-			for _, want := range []string{"is locked by a program that is not a current 6net", "a 6net from before the lock was a file, or another program"} {
+			for _, want := range []string{"is locked while its lock file (.lock) is free", "a 6net from before the lock was a file", "or another program that has the directory open and has locked it"} {
 				if !strings.Contains(stderr, want) {
 					t.Errorf("the command did not say %q:\n%s", want, stderr)
 				}
