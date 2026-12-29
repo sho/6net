@@ -312,13 +312,15 @@ defmodule Sixnet.Overlay.Refusals do
   # the organization's slug, so a reader holding several organizations knows
   # whose allow page the edge is on. An edge into a withdrawn Desk door's port
   # is allowed by nobody: the door returns when its Desk restarts (T-241). Nor
-  # is one into a port that holds a service nobody reaches.
+  # is one into a port that holds a service nobody reaches, nor one either of
+  # whose machines is there by a link (`allowable?/1`, `allowable_from?/1`):
+  # the Allow page offers no kind for it, and this says the same.
   defp view(edge, viewer, doors) do
     door? = MapSet.member?(doors, {edge.destination_node_id, edge.port})
 
     edge
-    |> Map.drop([:source_owner_id, :destination_owner_id])
-    |> Map.put(:can_allow, not door? and may_allow?(viewer, edge))
+    |> Map.drop([:source_owner_id, :destination_owner_id, :by_a_link?])
+    |> Map.put(:can_allow, not door? and not edge.by_a_link? and may_allow?(viewer, edge))
     |> Map.put(:organization_slug, viewer.organization.slug)
   end
 
@@ -372,8 +374,15 @@ defmodule Sixnet.Overlay.Refusals do
   organization owns is never one — the platform's gateway holds a grant in
   every customer organization, and no tenant writes policy onto it — nor is a
   case runtime.
+
+  Nor is a device that is there by a link, whoever owns it. It is the
+  provider's, and what reaches it is the consumer's policy cut down to the
+  provider's export (docs/policy.md, "Links between organisations"): a service
+  put on it here, and the paths to that service, would go round the export.
   """
   @spec allowable?(NodeGrant.t()) :: boolean()
+  def allowable?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: false
+
   def allowable?(%NodeGrant{node: %Node{user_id: user_id}}) when not is_nil(user_id), do: true
 
   def allowable?(%NodeGrant{node: %Node{machine_id: machine_id}, organization_id: org_id})
@@ -386,6 +395,16 @@ defmodule Sixnet.Overlay.Refusals do
   end
 
   def allowable?(%NodeGrant{}), do: false
+
+  @doc """
+  Whether an Allow may open anything from this source grant: not where the
+  machine is there by a link. A device that is in an organisation by a link is
+  given no path there (docs/policy.md, "Links between organisations": the link
+  goes one way), so an Allow of a connection it was refused opens nothing,
+  whatever it would land on.
+  """
+  @spec allowable_from?(NodeGrant.t()) :: boolean()
+  def allowable_from?(%NodeGrant{link_id: link_id}), do: is_nil(link_id)
 
   @doc """
   The kinds an Allow may declare on this destination grant: a person's
@@ -417,7 +436,7 @@ defmodule Sixnet.Overlay.Refusals do
   sooner. So is a port whose live service nobody reaches
   (`reached_by_nobody?/1`: of a kind this release has no row for, carrying no
   `reach` somebody is in): no Allow opens it, and a path that stands to it is
-  not `open`.
+  not `open`. So is an edge either of whose machines is there by a link.
   Read through `visible_edge/2`, so a viewer who may not see the edge is
   `:not_found` whatever became of its machines.
   """
@@ -441,7 +460,11 @@ defmodule Sixnet.Overlay.Refusals do
            visible_edge(viewer, refusal_id) do
       withdrawn = withdrawn_service(destination, refusal.port)
       service = live_service(destination, refusal.port)
-      kinds = if reached_by_nobody?(service), do: [], else: kinds_for(destination, withdrawn)
+
+      kinds =
+        if reached_by_nobody?(service) or not allowable_from?(source),
+          do: [],
+          else: kinds_for(destination, withdrawn)
 
       {:ok,
        %{
@@ -643,6 +666,7 @@ defmodule Sixnet.Overlay.Refusals do
         destination: destination.dns_label,
         destination_node_id: destination.node_id,
         destination_owner_id: destination.node.user_id,
+        by_a_link?: not is_nil(source.link_id) or not is_nil(destination.link_id),
         protocol: to_string(total.protocol),
         port: total.port,
         count: total.count,
@@ -686,16 +710,26 @@ defmodule Sixnet.Overlay.Refusals do
   # A path into a service nobody reaches (`Sixnet.Overlay.Kinds.reach/1`: of a
   # kind with no row, carrying no `reach` somebody is in) opens nothing: it
   # renders nowhere and `check` refuses it, so its edge stays listed and its
-  # page says it is shut.
+  # page says it is shut. So does a path either of whose ends is a device that
+  # is there by a link, the service's or the grantee's
+  # (`Sixnet.Overlay.Render`, "A device that is there by a link takes no
+  # service").
   defp open_paths(org_id) do
     now = DateTime.utc_now()
 
     from(reach in ReachGrant,
       join: service in NodeService,
       on: service.id == reach.service_id,
+      join: host in NodeGrant,
+      on: host.node_id == service.node_id and host.organization_id == service.organization_id,
+      join: grantee in NodeGrant,
+      on:
+        grantee.node_id == reach.grantee_node_id and
+          grantee.organization_id == service.organization_id,
       where: reach.organization_id == ^org_id and reach.status == :active,
       where: is_nil(reach.expires_at) or reach.expires_at > ^now,
       where: service.status == :approved,
+      where: is_nil(host.link_id) and is_nil(grantee.link_id),
       select:
         {{reach.grantee_node_id, service.node_id, service.port}, reach.expires_at,
          %{kind: service.kind, reach: service.reach}}
