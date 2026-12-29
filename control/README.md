@@ -639,12 +639,17 @@ The command does whichever step is due, so it is safe to run again:
 There is no more to do for other networks. Each is given the gateway with its
 first enrolment, and a job each minute gives it to every open network in which
 a node holds a place and there is no gateway: one a placement left half done,
-and, when the gateway is moved to another node, each network whose old
-listener has been removed. A pass with nothing to do reads and writes nothing
-more than three questions, whatever the number of networks. A pass with a
-network to place asks about 120 questions for each and queues five renders,
-so a move of the gateway across many networks is a pass of some length: one
-pass runs at a time, and the next minute's is not started beside it.
+and one whose listener was removed on a node that is no longer the gateway. A
+pass with nothing to do reads and writes nothing more than three questions,
+whatever the number of networks. A pass with a network to place asks about
+120 questions for each and queues five renders, so a pass over many networks
+is of some length: one pass runs at a time, and the next minute's is not
+started beside it.
+
+To move the gateway to another node, follow
+[`docs/gateway-move.md`](../docs/gateway-move.md). A move does not wait for
+the job: each network is given the new node in the act that removes the old
+node's listener there.
 
 The job leaves three things as they are. A listener that was removed on the
 node that still holds its place in the network: a removal is somebody's act,

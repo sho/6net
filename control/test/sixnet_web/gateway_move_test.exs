@@ -523,6 +523,39 @@ defmodule SixnetWeb.GatewayMoveTest do
   end
 
   describe "naming the new node" do
+    # As one network's move is read, below.
+    test "leaves the installation with a gateway in every state that is not inside its " <>
+           "transaction",
+         %{path: path, old: old} do
+      new = joined!(path)
+      look = fn -> {Repo.in_transaction?(), gateway_of(Network.platform_id())} end
+
+      stepped(fn -> begin() end, fn _query -> send(self(), {:seen, look.()}) end)
+      seen = seen() ++ [look.()]
+
+      assert {true, nil} in seen
+      assert Enum.dedup(for {false, gateway} <- seen, do: gateway) == [old, new]
+    end
+
+    test "leaves the old node the gateway when it ends between the two steps",
+         %{path: path, old: old} do
+      _new = joined!(path)
+      before = ledgers()
+
+      stop = fn _query ->
+        if Process.get(:stopped) != true and Repo.in_transaction?() and
+             gateway_of(Network.platform_id()) == nil do
+          Process.put(:stopped, true)
+          {:error, %Postgrex.Error{}} = Repo.query("SELECT 1/0")
+        end
+      end
+
+      stepped(fn -> assert_raise Postgrex.Error, fn -> begin() end end, stop)
+      assert Process.get(:stopped)
+      assert Overlay.platform_gateway_node().id == old
+      assert ledgers() == before
+    end
+
     test "finishes a run that removed the old listener and did not place the new node",
          %{path: path, old: old} do
       new = joined!(path)
@@ -651,6 +684,35 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert {true, nil} in seen
       assert Enum.dedup(for {false, gateway} <- seen, do: gateway) == [old, new]
       assert gateway_of(two) == old
+    end
+
+    # The order `Sixnet.Overlay` gives, read as `SixnetWeb.Api.LockOrderTest`
+    # reads it. The removal by itself would take the services' ledger first
+    # and the placement after it the grants', which comes before.
+    test "takes the placement's lock, and then the ledgers' in their one order",
+         %{path: path, one: one} do
+      _new = joined!(path)
+      begin()
+      run_jobs()
+
+      stepped(fn -> out_of(one) end, fn %{query: query, params: params} ->
+        if query =~ "advisory_xact_lock", do: send(self(), {:seen, params})
+      end)
+
+      order = ~w(node_grant_events:org: node_service_events:org: reach_grant_events:org:
+                 org_egress_events:org: node_events:)
+
+      assert [[_class, ^one] | ledgers] = seen()
+
+      ranks =
+        for [key] <- ledgers,
+            is_binary(key),
+            rank = Enum.find_index(order, &String.starts_with?(key, &1)),
+            uniq: true,
+            do: rank
+
+      assert [0, 1, 2 | _later] = ranks
+      assert ranks == Enum.sort(ranks)
     end
 
     test "renders a device there once, with the old gateway's rule out and the new one's " <>

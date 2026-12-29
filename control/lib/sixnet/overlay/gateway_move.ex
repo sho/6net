@@ -13,15 +13,17 @@ defmodule Sixnet.Overlay.GatewayMove do
        installation's gateway, and every network still holds the old node's
        listener;
     3. `out_of/2` moves a network, or all of them: it removes the old node's
-       listener there and places the new node, in one transaction for each
-       network. The old node keeps its place there, with its address.
+       listener there and places the new node. The old node keeps its place
+       there, with its address.
 
-  A network is never committed without a gateway by `out_of/2`: its nodes do
-  not wait for one, and each is rendered with the new gateway's rules where it
-  had the old one's. Where the placement is refused the removal is taken back
-  with it, and the network is as it was. `Sixnet.Overlay.GatewayPlacementWorker`
-  places the gateway in a network that has none, within its minute, as it
-  does for any network: after a move it has nothing to do.
+  In each network, the platform's own among them, the removal and the
+  placement are one transaction. So no network is committed without a
+  gateway by a move: its nodes do not wait for one, and each is rendered with
+  the new gateway's rules where it had the old one's. Where the placement is
+  refused the removal is taken back with it, and the network is as it was.
+  `Sixnet.Overlay.GatewayPlacementWorker` places the gateway in a network
+  that has none, within its minute, as it does for any network: after a move
+  it has nothing to do.
 
   Nothing here removes a listener unless there is a node to place after it.
   `begin/1` does nothing until a node has joined after the gateway's, and
@@ -52,7 +54,7 @@ defmodule Sixnet.Overlay.GatewayMove do
 
   @typedoc """
   What `begin/1` did, or with `:dry_run` would do: `from` is the node the
-  gateway was on, `nil` where an earlier run had removed its listener already.
+  gateway was on, `nil` where its listener had been removed already.
   """
   @type begun :: {:moved | :would_move, %{from: Node.t() | nil, to: Node.t()}}
 
@@ -60,20 +62,20 @@ defmodule Sixnet.Overlay.GatewayMove do
   Names the node that joined for the move the installation's gateway.
 
     * `{:ok, {:moved, %{from: old, to: new}}}`: the old node's listener is out
-      of the platform's own network and the new node is placed there. Between
-      the two the installation has no gateway, and an enrolment is refused
-      `no_gateway`.
+      of the platform's own network and the new node is placed there, in one
+      transaction: the installation is not committed without a gateway.
     * `{:ok, {:would_move, …}}` with `dry_run: true`, and nothing written.
     * `{:ok, {:nothing, gateway}}`: no node has joined after the gateway's, so
       there is nothing to move to and nothing is removed. This is also what a
       second run answers.
     * `{:error, :no_gateway}`: there is no gateway and none was moved from.
-    * `{:error, :no_successor}`: an earlier run removed the old node's
-      listener, and the node it was to place is no longer there to place.
+    * `{:error, :no_successor}`: the old node's listener was removed before,
+      and no node that joined after it is there to place.
 
-  A run that removed the listener and could not place the new node answers
-  that placement's error. Run again, it finds the removal done and places the
-  node.
+  A run that cannot place the new node takes the removal back and answers
+  the placement's error: the old node is the gateway still. Where the old
+  node's listener was removed before, by some other act, `from` is `nil` and
+  the new node is placed.
   """
   @spec begin(dry_run: boolean()) ::
           {:ok, begun() | {:nothing, Node.t()}} | {:error, term()}
@@ -95,10 +97,12 @@ defmodule Sixnet.Overlay.GatewayMove do
   defp move(gateway, new) do
     actor = actor(Network.platform_id())
 
-    with :ok <- remove(actor, gateway && standing(Network.platform_id(), gateway.id)),
-         {:ok, _placed} <- Overlay.place_gateway(actor, new, Overlay.platform_organization()) do
-      {:ok, {:moved, %{from: gateway, to: new}}}
-    end
+    together(Network.platform_id(), fn ->
+      with :ok <- remove(actor, gateway && standing(Network.platform_id(), gateway.id)),
+           {:ok, _placed} <- Overlay.place_gateway(actor, new, Overlay.platform_organization()) do
+        {:ok, {:moved, %{from: gateway, to: new}}}
+      end
+    end)
   end
 
   defp remove(_actor, nil), do: :ok
@@ -107,8 +111,8 @@ defmodule Sixnet.Overlay.GatewayMove do
     with {:ok, _removed} <- Services.remove(actor, listener, @reason), do: :ok
   end
 
-  # The node whose listener an earlier run took out of the platform's own
-  # network, where that run did not get as far as placing the new one.
+  # The node whose listener was last taken out of the platform's own network,
+  # where nothing has been placed there since.
   defp moved_from do
     from(service in NodeService,
       join: node in Node,
@@ -198,8 +202,32 @@ defmodule Sixnet.Overlay.GatewayMove do
   end
 
   # One network's move: the old node's listener out and the gateway in, or
-  # neither. The placement's own writes are three transactions when it is
-  # called by itself and are this one here.
+  # neither. The listener is read again under the locks: one that another run
+  # removed meanwhile is not removed a second time.
+  defp moved(%NodeService{id: id}, %Network{} = network, %Node{} = gateway) do
+    move =
+      together(network.id, fn ->
+        with %NodeService{} = listener <-
+               Repo.one(where(standing(), [service], service.id == ^id)),
+             {:ok, _removed} <- Services.remove(actor(network.id), listener, @reason),
+             {:ok, _placed} <-
+               Overlay.place_gateway(actor(Network.platform_id()), gateway, network) do
+          {:ok, :removed}
+        else
+          nil -> {:ok, :gone}
+          {:error, reason} -> {:error, reason}
+        end
+      end)
+
+    case move do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # A removal and a placement in one network, as one transaction. The
+  # placement's own writes are three transactions when it is called by itself
+  # and are this one here.
   #
   # The locks are taken first and in the order every other writer takes them:
   # the placement's (`Sixnet.Overlay.Platform.placing/2`), then the
@@ -207,31 +235,12 @@ defmodule Sixnet.Overlay.GatewayMove do
   # removal alone would take the services' ledger and the placement after it
   # the grants', which is the other way round from a device that is enrolling
   # there. The placement inside asks for its lock again and has it already.
-  #
-  # The listener is read again under them: one that another run removed
-  # meanwhile is not removed a second time.
-  defp moved(%NodeService{id: id}, %Network{} = network, %Node{} = gateway) do
-    move =
-      AfterCommit.transact(fn ->
-        Platform.placing(network.id, fn ->
-          with :ok <- Grants.lock_organizations([network.id]),
-               %NodeService{} = listener <-
-                 Repo.one(where(standing(), [service], service.id == ^id)),
-               {:ok, _removed} <- Services.remove(actor(network.id), listener, @reason),
-               {:ok, _placed} <-
-                 Overlay.place_gateway(actor(Network.platform_id()), gateway, network) do
-            {:ok, :removed}
-          else
-            nil -> {:ok, :gone}
-            {:error, reason} -> {:error, reason}
-          end
-        end)
+  defp together(network_id, fun) do
+    AfterCommit.transact(fn ->
+      Platform.placing(network_id, fn ->
+        with :ok <- Grants.lock_organizations([network_id]), do: fun.()
       end)
-
-    case move do
-      {:ok, result} -> result
-      {:error, reason} -> {:error, reason}
-    end
+    end)
   end
 
   defp old_listeners(target, %Node{id: gateway}) do

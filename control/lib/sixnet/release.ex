@@ -206,8 +206,8 @@ defmodule Sixnet.Release do
   @doc """
   Names the node that joined with `gateway_move_key/1`'s key the installation's
   gateway: takes the old node's listener out of the platform's own network and
-  places the new node there. Run it with `dry_run: true` first, which says
-  which node it would name and writes nothing:
+  places the new node there, in one transaction. Run it with `dry_run: true`
+  first, which says which node it would name and writes nothing:
 
       bin/sixnet eval 'Sixnet.Release.gateway_move_begin(dry_run: true)'
       bin/sixnet eval 'Sixnet.Release.gateway_move_begin()'
@@ -253,8 +253,8 @@ defmodule Sixnet.Release do
                 "gateway_move_key/1 and start the new gateway with it."
 
       {:error, reason} ->
-        raise "The gateway was not moved: #{inspect(reason)}. If the old node's listener " <>
-                "was removed, running this again places the new node."
+        raise "The gateway was not moved, and the installation's gateway is as it was: " <>
+                refusal(reason)
     end
   end
 

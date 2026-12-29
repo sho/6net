@@ -3439,7 +3439,7 @@ lease_tried() {
 
 scenario_o() {
   local net north ada bob nora a b c file=$RUN/secrets/gateway-two.env key old new was now
-  local service service_n deadline pid
+  local service service_n deadline pid moved at
   net=$(net o-acme)
   north=$(net o-north)
   ada=$(person o-ada "$net")
@@ -3523,6 +3523,10 @@ scenario_o() {
   was=$(jq -er .enrollment.gateway_addr "$RUN/dev/o4.enrollment")
   ok "every organisation keeps the old node, and a device joins through it (${took}s)"
 
+  # A device that is away for the whole of its organisation's move.
+  device o8 "$net" "$ada"
+  stops o8
+
   # One organisation. Its old listener goes and the new node is placed in the
   # same act, so it is read at once and not waited for.
   moves "the moves are listed first, and none is made" 'gateway_move_out_of(:all, dry_run: true)' \
@@ -3536,6 +3540,7 @@ scenario_o() {
   ! grep -qF -- "$north" "$RUN/move.out" || fail "a move asked of one organisation named another"
   [ "$(gateway_of "$net")" = "$new" ] || fail "the organisation that was moved does not have the new node for its gateway"
   [ "$(gateway_of "$north")" = "$old" ] || fail "a move asked of one organisation took another's gateway"
+  moved=$SECONDS
   ok "its gateway is the new node as the command ends, and the other organisation's is the old one"
   flows "the stream between the two devices goes on" held
   reaches "and a device reaches its peer" o1 "$a" o2 "$b" 8080
@@ -3543,6 +3548,13 @@ scenario_o() {
   now=$(jq -er .enrollment.gateway_addr "$RUN/dev/o5.enrollment")
   [ "$now" != "$was" ] || fail "an enrolment after the move names the address the old gateway had"
   ok "a device joins through the new gateway, at its own address (${took}s)"
+  deadline=$((moved + 120))
+  until [ "$(jq -r .gateway_addr "$RUN/dev/o1/node.json")" = "$now" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "a device that was running was not told the new gateway's address within 120 s of the move"
+    sleep 1
+  done
+  ok "a device that was running holds a configuration that names the new gateway, $((SECONDS - moved)) s after the move"
 
   # Leases. The control plane asks one gateway for every lease, the one its
   # setting names, and a gateway reaches a service only in an organisation
@@ -3591,16 +3603,35 @@ scenario_o() {
   done
   device o7 "$net" "$ada"
   ok "with the old gateway stopped, a device joins (${took}s)"
+  at=$(revision o2)
+  api_ok PUT "/networks/$net/nodes/$(node o2)/services/9304" '{"kind": "api", "approve": true}' > /dev/null
+  told_after "$at" o2 "a service of its own was approved"
+  ok "and a device that ran through the move is told of a change to it"
+
+  # The device that was away comes back holding a configuration that names
+  # the old gateway, which is stopped.
+  resume o8
+  deadline=$((SECONDS + 90))
+  until [ "$(jq -r .gateway_addr "$RUN/dev/o8/node.json")" = "$now" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 1
+  done
+  if [ "$(jq -r .gateway_addr "$RUN/dev/o8/node.json")" = "$now" ]; then
+    note "a device that was away for the move, back after the old gateway stopped, holds a configuration that names the new gateway"
+  else
+    note "a device that was away for the move, back after the old gateway stopped, still names the old gateway after 90 s: $(tail -n 1 "$RUN/log/dev-o8.log" | cut -c1-200)"
+  fi
   flows "the stream between the two devices, open since before the move, and the lease through the new gateway go on" held lease-new
   reaches "and a device reaches its peer" o1 "$a" o2 "$b" 8080
 }
 
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
-# Scenario v runs after the others: it leaves an organisation without its
-# gateway. Scenario o runs last: it moves the gateway to another node and stops
-# the old one.
-ORDER="f a b c d e k l m n w g h i j p q r s u x t v o"
+# Scenario o runs after the others but v: it moves the gateway to another node
+# and stops the one the others restart and read the log of. Scenario v runs
+# last: it leaves an organisation without its gateway, and a device that joins
+# after that cannot enrol.
+ORDER="f a b c d e k l m n w g h i j p q r s u x t o v"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
