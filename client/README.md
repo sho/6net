@@ -2114,6 +2114,23 @@ a device removed.
     caller has gone, while there is more to take. Each such lease holds one
     slot, and its organization can hold no more of them than its number
     (next).
+  - A caller that goes without a word, its host stopped or its close lost
+    on the way, has not ended its direction, and none of the above sees it.
+    What does is keep-alive on the caller's connection, which the gateway
+    sets itself: with nothing passing, the caller is asked after 15 seconds
+    and every 15 seconds after, and one that has not answered nine times is
+    gone, two and a half minutes after the last thing heard from it. From
+    then it is a caller whose direction has ended, as above: a service that
+    says anything more, or ends its side, ends the lease there, and one that
+    says nothing has its ten minutes, so twelve and a half minutes at the
+    most. A caller whose reset was lost answers the first question, 15
+    seconds after. Keep-alive asks only where nothing is waiting to be
+    acknowledged. Where the gateway has sent such a caller something it
+    never acknowledged, the system sends that again and gives up by its own
+    count, which the gateway does not shorten: on Linux a quarter of an
+    hour or more as it comes (`net.ipv4.tcp_retries2`). A write that is
+    waiting on such a caller ends sooner, by the limit on a write, in ten
+    minutes.
 - **No organization can take every lease slot.** A gateway carries 64 leases
   at once. The leases to one organization's services may hold 32 of them,
   and the next is answered 429 and nothing else, as a lease is when all 64

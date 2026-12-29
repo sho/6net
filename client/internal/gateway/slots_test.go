@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -68,6 +69,9 @@ type several struct {
 	targets   map[string]Target
 	withdrawn map[string]bool
 	changed   func()
+	// panics has the directory panic when it is asked whether it keeps a
+	// lease.
+	panics bool
 }
 
 func services() *several {
@@ -96,7 +100,16 @@ func (s *several) Lookup(id string) (Target, error) {
 func (s *several) Keeps(id string, _ Target) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.panics {
+		panic("the directory could not even be asked")
+	}
 	return !s.withdrawn[id]
+}
+
+func (s *several) panicking(panics bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.panics = panics
 }
 
 func (s *several) Changed(f func()) { s.changed = f }
@@ -127,6 +140,9 @@ type door struct {
 	mu      sync.Mutex
 	far     []net.Conn
 	dialErr error
+	// onward, where it is set, is given each onward connection as it is
+	// dialled, and what it answers is the connection the gateway is given.
+	onward func(net.Conn) net.Conn
 }
 
 func newDoor(t *testing.T) *door {
@@ -144,7 +160,11 @@ func newDoor(t *testing.T) *door {
 		near, far := pair(t)
 		d.mu.Lock()
 		d.far = append(d.far, far)
+		onward := d.onward
 		d.mu.Unlock()
+		if onward != nil {
+			return onward(near), nil
+		}
 		return near, nil
 	}, d.log.logf)
 	d.lease.Grace = testGrace
@@ -688,4 +708,107 @@ type writerOf func(format string, args ...any)
 func (w writerOf) Write(b []byte) (int, error) {
 	w("%s", b)
 	return len(b), nil
+}
+
+// A directory that panics while the door asks it about its leases does not
+// leave the door locked. The directory is asked with the door's lock held,
+// and the server recovers from a panic in a request, so a lock still held
+// then would have the request's own slot wait for it for ever, and every
+// lease after it. The lease that was being asked for is not held, its slot
+// comes back, and the next one is granted.
+func TestADirectoryThatPanicsDoesNotLeaveTheDoorLocked(t *testing.T) {
+	d := newDoor(t)
+	d.lease.OrgSlots = 1
+
+	// Every listener the door binds, to see that one bound for a request
+	// that then panicked is not left bound.
+	var (
+		mu    sync.Mutex
+		bound []net.Listener
+	)
+	d.lease.listen = func(network, address string) (net.Listener, error) {
+		listener, err := net.Listen(network, address)
+		if err == nil {
+			mu.Lock()
+			bound = append(bound, listener)
+			mu.Unlock()
+		}
+		return listener, err
+	}
+
+	var said leaseLog
+	server := httptest.NewUnstartedServer(d.lease)
+	server.Config.ErrorLog = log.New(writerOf(said.logf), "", 0)
+	server.Start()
+	t.Cleanup(server.Close)
+
+	// No request here may wait for ever: one that waits for the lock is a
+	// failure, and not a test that never ends.
+	impatient := &http.Client{Timeout: 5 * time.Second}
+	ask := func() (*http.Response, error) {
+		request, err := http.NewRequest(http.MethodPost, server.URL+LeasePath,
+			strings.NewReader(fmt.Sprintf(`{"node_service_id":%q}`, acmeDatabase)))
+		if err != nil {
+			t.Fatalf("building the lease request: %v", err)
+		}
+		request.Header.Set("Authorization", "Bearer "+mintLeaseBearer(t, testSecret, time.Now(), acmeDatabase))
+		return impatient.Do(request)
+	}
+
+	d.directory.panicking(true)
+	for i := range 3 {
+		response, err := ask()
+		if err == nil {
+			response.Body.Close()
+			t.Fatalf("lease %d was answered %d by a request that panicked, want no answer", i+1, response.StatusCode)
+		}
+		var timeout interface{ Timeout() bool }
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatalf("lease %d was not answered at all in %s: the request is waiting, and what it waits for is the door's lock", i+1, impatient.Timeout)
+		}
+	}
+	if heard := said.String(); strings.Count(heard, "panic serving") != 3 {
+		t.Errorf("the server did not say that three requests panicked; it said:\n%s", heard)
+	}
+	mu.Lock()
+	listeners := slices.Clone(bound)
+	mu.Unlock()
+	if len(listeners) != 3 {
+		t.Fatalf("%d listener(s) were bound for three requests that panicked after binding one each", len(listeners))
+	}
+	for _, listener := range listeners {
+		if conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second); err == nil {
+			conn.Close()
+			t.Errorf("the listener at %s, bound for a request that panicked, is still bound", listener.Addr())
+		}
+	}
+
+	d.directory.panicking(false)
+	response, err := ask()
+	if err != nil {
+		t.Fatalf("after a directory that panicked, the next lease was not answered: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("after a directory that panicked, the next lease to an organization that may hold one was answered %d, want 200: "+
+			"the slots of the requests that panicked did not come back", response.StatusCode)
+	}
+
+	// The door can be looked at, and holds the one lease that was granted.
+	looked := make(chan [3]int, 1)
+	go func() {
+		d.lease.mu.Lock()
+		held := len(d.lease.leases)
+		d.lease.mu.Unlock()
+		looked <- [3]int{held, d.charged("acme"), d.taken()}
+	}()
+	select {
+	case got := <-looked:
+		if got != [3]int{1, 1, 1} {
+			t.Errorf("the door holds %d lease(s), acme %d slot(s) and %d taken in all; want 1, 1 and 1: "+
+				"a lease whose request panicked is not held", got[0], got[1], got[2])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the door's lock is still held")
+	}
 }

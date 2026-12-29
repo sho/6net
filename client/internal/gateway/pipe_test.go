@@ -276,18 +276,27 @@ func TestALeaseWhoseCallerHasNotEndedItsSideIsNotTouched(t *testing.T) {
 
 // floods writes to conn until a write fails, and answers how much went.
 func floods(conn net.Conn) *atomic.Int64 {
+	sent, _ := floodsUntil(conn)
+	return sent
+}
+
+// floodsUntil is floods, and also answers the error the writing ended with,
+// once it has.
+func floodsUntil(conn net.Conn) (*atomic.Int64, <-chan error) {
 	var sent atomic.Int64
+	ended := make(chan error, 1)
 	go func() {
 		chunk := make([]byte, 64<<10)
 		for {
 			n, err := conn.Write(chunk)
 			sent.Add(int64(n))
 			if err != nil {
+				ended <- err
 				return
 			}
 		}
 	}()
-	return &sent
+	return &sent, ended
 }
 
 // An end that takes nothing of what is waiting for it, for the whole of the
@@ -316,7 +325,7 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 			d := silent(t)
 			caller, service := d.open(acmeDatabase)
 
-			sent := floods(c.sends(caller, service))
+			sent, sending := floodsUntil(c.sends(caller, service))
 
 			settled(t, "the slot of a lease one end of which takes nothing comes back", func() bool {
 				return d.charged("acme") == 0 && d.taken() == 0
@@ -327,25 +336,145 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 			if sent.Load() == 0 {
 				t.Error("nothing was sent, so nothing was waiting to be taken")
 			}
-			// Both ends are closed. A caller that was taking nothing of an
-			// answer reads an error and not the end of the stream, once it
-			// has read what had reached it: the answer was cut short, and
-			// must not read as the whole of it. A caller that was sending
-			// is told by the write that fails, and what it reads after
-			// that is the system's to say, so only that its end is closed
-			// is asked of it.
+			// Both ends are closed, the caller's with a reset. A caller
+			// that was taking nothing of an answer reads an error and not
+			// the end of the stream, once it has read what had reached it:
+			// the answer was cut short, and must not read as the whole of
+			// it.
+			//
+			// A caller that was still sending when its lease was given up
+			// is told by its sending, which ends with an error. What it
+			// reads after that is not asked here, and this is the one
+			// case that is not: a connection hands the error of a reset
+			// to the first call that meets it, and on Linux only to that
+			// one, so the read that comes after the write that failed
+			// reads the end of the stream. A caller that has stopped
+			// sending and is waiting is the next test.
 			if c.callerReads {
 				if reset, err := readsAReset(caller, 10*time.Second); !reset {
 					t.Errorf("a caller that took nothing of what the service sent read %v when the lease was given up, "+
 						"want an error that is not the end of the stream", err)
 				}
-			} else if _, ended := ends(caller, 10*time.Second); !ended {
-				t.Error("the caller's end of a lease that was given up was left open")
+			} else {
+				select {
+				case err := <-sending:
+					t.Logf("the caller's sending ended with: %v", err)
+				case <-time.After(10 * time.Second):
+					t.Error("a caller that was sending when its lease was given up was not told: its sending has not ended")
+				}
+				_, read := readsAReset(caller, 10*time.Second)
+				t.Logf("and what it read after that ended with: %v", read)
+				var timeout interface{ Timeout() bool }
+				if errors.As(read, &timeout) && timeout.Timeout() {
+					t.Error("the caller's end of a lease that was given up was left open")
+				}
 			}
 			if _, ended := ends(service, 10*time.Second); !ended {
 				t.Error("the service's end of a lease that was given up was left open")
 			}
 		})
+	}
+}
+
+// deaf is a service that takes nothing of what is sent to it, however
+// little: a write to it waits for its deadline and has then written nothing.
+// What it says is read as it is, which is nothing. Its close takes a moment,
+// as a close that goes through the gateway's node does.
+type deaf struct {
+	net.Conn
+
+	mu      sync.Mutex
+	until   time.Time
+	changed chan struct{}
+
+	closed chan struct{}
+	once   sync.Once
+}
+
+func hardOfHearing(conn net.Conn) net.Conn {
+	return &deaf{Conn: conn, changed: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (d *deaf) Write([]byte) (int, error) {
+	for {
+		d.mu.Lock()
+		at, changed := d.until, d.changed
+		d.mu.Unlock()
+
+		var passes <-chan time.Time
+		if !at.IsZero() {
+			timer := time.NewTimer(time.Until(at))
+			defer timer.Stop()
+			passes = timer.C
+		}
+		select {
+		case <-passes:
+			return 0, deadline{}
+		case <-changed:
+		case <-d.closed:
+			return 0, net.ErrClosed
+		}
+	}
+}
+
+func (d *deaf) SetWriteDeadline(at time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.until = at
+	close(d.changed)
+	d.changed = make(chan struct{})
+	return nil
+}
+
+func (d *deaf) CloseWrite() error { return d.Conn.(*net.TCPConn).CloseWrite() }
+
+func (d *deaf) Close() error {
+	d.once.Do(func() { close(d.closed) })
+	err := d.Conn.Close()
+	time.Sleep(50 * time.Millisecond)
+	return err
+}
+
+// A caller whose request the service never took reads an error and not the
+// end of the stream when the gateway gives the lease up. The caller sent a
+// few bytes, all of which the gateway has read, and is waiting for its
+// answer: the end of the stream would be an answer of nothing, to a request
+// nobody had.
+//
+// Nothing is left unread at the gateway and nothing is on its way to the
+// caller, so what the caller reads is what the gateway closed it with and
+// nothing a system does of itself: a connection closed with something
+// unread is closed with a reset whatever was asked for.
+func TestACallerWhoseServiceTookNothingReadsAnErrorAndNotTheEndOfTheStream(t *testing.T) {
+	d := silent(t)
+	d.onward = hardOfHearing
+
+	caller := (&carrying{t: t}).connected(d.granted(acmeDatabase))
+	settled(t, "the lease dials onward", func() bool { return d.dialled() == 1 })
+
+	if _, err := caller.Write([]byte("a small request")); err != nil {
+		t.Fatalf("the caller's request was not sent: %v", err)
+	}
+
+	reset, err := readsAReset(caller, 10*time.Second)
+	if !reset {
+		t.Errorf("a caller whose request the service never took read %v when the lease was given up, "+
+			"want an error that is not the end of the stream", err)
+	}
+
+	settled(t, "the slot of a lease that was given up comes back", func() bool {
+		return d.charged("acme") == 0 && d.taken() == 0
+	})
+	want := "the service took nothing of what its caller sent for " + testSilence.String()
+	if said := d.log.String(); !strings.Contains(said, want) || strings.Count(said, "gateway: closed") != 1 {
+		t.Errorf("the gateway did not say, once, that the service took nothing. It said:\n%s\nwant a line with:\n%s", said, want)
+	}
+	// The service's end is closed too.
+	d.mu.Lock()
+	service := d.far[0]
+	d.mu.Unlock()
+	if _, ended := ends(service, 10*time.Second); !ended {
+		t.Error("the service's end of a lease that was given up was left open")
 	}
 }
 

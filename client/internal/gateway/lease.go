@@ -583,16 +583,24 @@ func (l *Lease) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	// The slot is this request's until a lease of its own holds it, and
-	// whatever ends the request first gives it back: a refusal below, or a
-	// panic, which net/http recovers from with the gateway still running.
-	handed := false
+	// whatever ends the request first gives it back, with the listener if
+	// one was bound: a refusal below, or a panic, which net/http recovers
+	// from with the gateway still running.
+	var (
+		handed   bool
+		listener net.Listener
+	)
 	defer func() {
-		if !handed {
-			l.give(org)
+		if handed {
+			return
 		}
+		if listener != nil {
+			_ = listener.Close()
+		}
+		l.give(org)
 	}()
 
-	listener, err := l.listen("tcp", netip.AddrPortFrom(local, 0).String())
+	listener, err = l.listen("tcp", netip.AddrPortFrom(local, 0).String())
 	if err != nil {
 		l.logf("gateway: binding a lease listener on %s: %v", local, err)
 		l.refuse(writer, http.StatusInternalServerError, "the lease listener could not be bound")
@@ -694,9 +702,49 @@ func (l *Lease) hold(ctx context.Context, held *carried, requester netip.Addr, e
 		if refusedCount > 0 {
 			l.logf("gateway: a lease bound to %s refused %d connection(s) from other sources", requester, refusedCount)
 		}
+		keptAlive(conn)
 		l.forward(ctx, held, conn)
 
 		return
+	}
+}
+
+// leaseKeepAlive is how the gateway asks a lease's caller whether it is
+// still there, when nothing has passed between them: after fifteen seconds
+// of nothing, every fifteen seconds, and a caller that has not answered nine
+// times is gone.
+//
+// It is what ends a lease whose caller went without a word: its host
+// stopped, or its close or its reset never reached the gateway. Such a
+// caller is found two and a half minutes after the last thing heard from
+// it, and from then it is a caller whose direction has ended (pipe.go). One
+// whose reset was lost answers the first question with a reset, fifteen
+// seconds after. Without it nothing would end such a lease while
+// nothing is being sent to its caller: a caller that says nothing is, to
+// every other rule here, a connection held open and idle, which is left
+// alone.
+//
+// It asks only where nothing is waiting to be acknowledged. Something sent
+// to a caller that has gone is sent again by the system, which gives up by
+// its own count and not by this one.
+//
+// These are the figures a listener gives a connection it accepts where it
+// is told nothing else. They are set here so that the bound does not rest
+// on what a listener happens to do, and a listener that was told to leave
+// keep-alive off does not take it away.
+var leaseKeepAlive = net.KeepAliveConfig{
+	Enable:   true,
+	Idle:     15 * time.Second,
+	Interval: 15 * time.Second,
+	Count:    9,
+}
+
+// keptAlive sets leaseKeepAlive on a caller's connection, where it is one
+// that has it: the caller's connection is a TCP connection the gateway
+// accepted.
+func keptAlive(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetKeepAliveConfig(leaseKeepAlive)
 	}
 }
 
