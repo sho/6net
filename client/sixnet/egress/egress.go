@@ -231,6 +231,11 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		if err := store.ClearRevoked(); err != nil {
 			say("%v", err)
 		}
+		// Nor is it one whose daemon stopped: a `6net serve` that once ran
+		// this device may have left its last word (state.Stopped).
+		if err := store.ClearStopped(); err != nil {
+			say("%v", err)
+		}
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
@@ -433,6 +438,11 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		// A served node is not a revoked one, and nothing else here writes
 		// status.json to replace the mark.
 		if err := store.ClearRevoked(); err != nil {
+			say("%v", err)
+		}
+		// Nor is it one whose daemon stopped: a `6net serve` that once ran
+		// this device may have left its last word (state.Stopped).
+		if err := store.ClearStopped(); err != nil {
 			say("%v", err)
 		}
 		say("config rev %d applied", document.Revision)

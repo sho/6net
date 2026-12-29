@@ -1947,6 +1947,115 @@ Which side to put right depends on which one is wrong.
   daemon, delete its state directory, and join again with a new enrollment
   and the right origin.
 
+### What `6net status` says of the daemon, and a daemon that stops
+
+`6net status --json` has one `state`, and `6net status` says the same in
+words:
+
+| `state` | What it is |
+|---|---|
+| `not_enrolled` | Nothing in the state directory. |
+| `enrolled` | An enrollment that has not been spent. The daemon has not joined. |
+| `joined` | An identity, and no status from a daemon. |
+| `live` | The daemon wrote a status. `stale` is `true` once that is 90 seconds old. |
+| `no_place` | The daemon is running and the device has no place in any organization. It goes `stale` as `live` does. |
+| `stopped` | The daemon ended, and said so as it did. `stopped` is why. Never `stale`. |
+| `revoked` | The daemon learned that the device was revoked, and ended. Never `stale`. |
+| `unreadable` | An identity this account may not open, and no status it can read. |
+
+A program that reads `state` must treat a value it does not know as a daemon
+that is not running normally. A later client can add one, as this one adds
+`stopped`.
+
+**A daemon that stops says so.** The last thing it does with the state
+directory is add its last word to `status.json`:
+
+    "stopped": {"at": "2026-12-29T10:00:00Z", "reason": "asked", "exit_code": 0}
+
+- `at` is when it stopped.
+- `"reason": "asked"` is a daemon that was told to stop: `systemctl stop`, a
+  SIGTERM, an interrupt. `exit_code` is 0. It is the same wherever the stop
+  found the daemon: serving, waiting for a place, or still joining. (Before
+  this, a daemon stopped while it was still joining ended with exit code 1.)
+- `"reason": "failed"` is a daemon that ended with an error, and `exit_code`
+  is the code its process ended with: 2 for a setting that will be as wrong
+  on the next start, 75 for what a restart may mend, 1 for anything else. The
+  error's own words are in the daemon's log and not in the file, which anyone
+  may read.
+
+`6net status` then says `stopped 3m0s ago, asked to stop`, or `failed with
+exit code 75`, with the organizations the device is in as the daemon last
+wrote them. `6net status --json` has `"state":"stopped"`, the same object
+under `stopped`, and `age_seconds` counted from `at`. It is never `stale`:
+nothing is meant to be writing it again.
+
+The rest of `status.json` is the last status the daemon wrote while it ran,
+and nothing in it is changed: its own `state` (none, or `no_place`), its
+`written_at`, its organizations. So `6net leave` counts the device's
+organizations from it as before. A client older than this one (`v0.3.3` and
+before) does not know the object, and its `6net status` says of the file
+exactly what it says of one a daemon left without a word: `live`, and stale
+once the status is 90 seconds old. A daemon that ended before it wrote any
+status leaves the object alone, with a `written_at` of year 1, which those
+clients take for no status at all, as before: `joined`.
+
+A daemon that starts takes the object out as soon as it holds the state
+directory, before anything else. The file is then the last status again,
+byte for byte, and until the daemon's first status `6net status` reads as it
+always has after a restart. A daemon older than this one does not take it
+out: after a downgrade, `6net status` of this client says `stopped` of a
+device whose older daemon is running, until that daemon's first status,
+which is written over the whole file.
+
+**A daemon that is killed, crashes or loses power writes nothing.** Its last
+status stays as it was: `live`, and `stale` once it is 90 seconds old. `stale`
+still asks what it asked before, whether the daemon is running, and `stopped`
+is only ever the daemon's own account. So does a stop that takes longer than
+the supervisor waits before it kills (`TimeoutStopSec` under systemd,
+`ExitTimeOut` under launchd): the word is written after the engine has
+closed, and a daemon killed while it closes has not written it.
+
+The word is written only by a program that holds the state directory:
+
+- A second daemon that is refused with 75 because the directory is in use
+  writes nothing, then or after. The file is the running daemon's.
+- A start that ends before it takes the directory (flags that do not go
+  together, the interface held by another device's daemon) takes it only to
+  write `failed` with its code, and writes nothing where it cannot take it.
+  So a `sudo 6net serve` that cannot start, typed while the daemon is
+  stopped, changes `asked` to `failed`: it is the last start.
+- A device that was revoked keeps `revoked`, and a device with no identity
+  yet has no status and gets none.
+
+Two commands read it besides `status`. `6net update`, watching the daemon
+come up on a new binary, does not count the word as a daemon that runs.
+Where the daemon came up on the new binary, wrote a status and ended, it
+says so with the code: `the daemon says it stopped (exit code 75)`. It says
+that only of a word it can know to be the new daemon's, which is one on a
+status that names the new version and was written after the update began.
+The daemon before writes a word too, as the update's restart stops it, and
+a word adds to the file without changing what is under it. So under a
+status of the daemon before, or with no status under it, the update says
+what it says with no word at all (`the daemon has written no status since it
+was restarted`), and adds that the file holds a word that may be the daemon
+before's, with its code. `6net net check` says that the daemon is not
+running, shows what it last observed as that and not as a current check,
+and exits 1, without waiting for the status to be 90 seconds old. It does
+not say to update a daemon that had made no probe when it stopped.
+
+A program that embeds the client and runs the daemon itself, with
+`sixnet.Client.Run`, writes the word as `6net serve` does, since that is
+what `6net serve` calls. The `exit_code` in it is the one `6net serve` ends
+with for the error `Run` returned, and not what the embedding program goes
+on to exit with, which `Run` cannot know.
+
+`6net-gateway` and the other ways a program runs a device (`sixnet/join`,
+`sixnet/egress`, `sixnet/embedded`) write no status, so they write no last
+word. `sixnet/join`, `sixnet/egress` and `sixnet/embedded` take one out,
+with the first document they apply, where a `6net serve` that once ran the
+device left it: a device they are running is not said to have stopped.
+`6net-gateway` takes none out.
+
 ### When a device is revoked
 
 The daemon stops and exits 3, which the systemd unit does not restart. It

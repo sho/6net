@@ -291,7 +291,11 @@ func update(ctx context.Context, out io.Writer, p sixnet.ProductConfig, c sixnet
 	}
 	if status.Update == nil {
 		reason := "the control plane advertises no update"
-		if status.State != sixnet.StateLive {
+		switch status.State {
+		case sixnet.StateLive:
+		case sixnet.StateStopped:
+			reason = "the daemon is not running, and what it last wrote down advertises no update"
+		default:
 			reason = "the daemon has written no status, so what the control plane advertises is not known"
 		}
 		_, err := fmt.Fprintf(out, "6net %s: %s\n", version.Connector, reason)

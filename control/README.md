@@ -1247,7 +1247,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
-| `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws their nodes' addresses there. A member removed while the network is closed is not restored when it reopens |
+| `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws the addresses their nodes had there by it. A device of theirs that is there by a [link](../docs/policy.md#links-between-organisations) keeps its address: that is the link's. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
 | `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. The network's gateway is placed with the first enrolment |
@@ -1295,7 +1295,9 @@ node: its networks, its owner, its name for it.
 | `DELETE /api/v1/enrollments/:enrollment_id` | Takes an enrolment back, whether or not a device has used it yet, with an optional `reason`: see [taking back an enrolment](#taking-back-an-enrolment) |
 
 `control_closed` is true when the tenant has closed every network the node could
-be served from. Its credential is still good, and whether to serve it is the
+be served from: for a machine's node the machine's network, and for any other
+every network it has a place of its own in. A network it is in by a
+[link](../docs/policy.md#links-between-organisations) is not one of them. Its credential is still good, and whether to serve it is the
 client's decision.
 
 `presence` is `last_seen_at`, `local_addresses`, `relayed`, `home_derp`, `capver`

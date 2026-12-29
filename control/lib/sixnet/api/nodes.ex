@@ -62,7 +62,8 @@ defmodule Sixnet.Api.Nodes do
   @doc """
   A node the tenant has, or had, across all of its networks. `network_ids` is
   the tenant's networks it has an address in, and `control_closed` whether the
-  tenant has closed every one it could be served from. `claim_expires_at` is
+  tenant has closed every one it could be served from: a network it is in by a
+  link alone is not one of those. `claim_expires_at` is
   when the tenant's claim on it lapses, or nil, and `claim_lapsed` whether it
   has: the tenant's own claim and nobody else's.
   """
@@ -162,7 +163,7 @@ defmodule Sixnet.Api.Nodes do
   presented it to. Answers who the node is, or `{:error, :invalid_credential}`:
   for a wrong or missing credential and for a revoked node alike.
 
-  A node whose networks are all closed is still who it says. `control_closed`
+  A node whose own networks are all closed is still who it says. `control_closed`
   is for the client to act on.
   """
   @spec verify_credential(Tenant.t(), term(), term()) :: {:ok, map()} | error()

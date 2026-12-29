@@ -25,8 +25,10 @@ defmodule Sixnet.Overlay.Roster do
   address there. A closed network answers `{:error, :organization_closed}`.
 
   `end_membership/2` ends the person's live membership of a network and
-  withdraws the addresses their nodes held there. While the network is
-  closed there is no live membership: the close ended them all at one
+  withdraws the addresses their nodes held there by it. The address of a
+  device that another network exports there over a link is the link's, and
+  stays (`Sixnet.Overlay.UserGrants`, "A place that is a link's"). While the
+  network is closed there is no live membership: the close ended them all at one
   instant, and a reopen restores exactly those. Ending one then moves its
   end from that instant to now, so a reopen leaves it ended.
 
@@ -40,8 +42,9 @@ defmodule Sixnet.Overlay.Roster do
   membership ends at the instant of the close, and every node with an
   address there is rendered again without it. No node is revoked and no
   address withdrawn, so `reopen_network/1` restores the memberships the
-  close ended and the network is as it was. A node whose every network is
-  closed is refused on the control channel until one reopens.
+  close ended and the network is as it was. A node whose every network of its
+  own is closed is refused on the control channel until one reopens; one it
+  is in by a link is not its own.
 
   Both take the network's row, then each member's lock in ascending id, then
   the network locks of every network those members are in: the order a join
