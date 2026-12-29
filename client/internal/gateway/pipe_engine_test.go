@@ -172,6 +172,37 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		}
 	})
 
+	// The node's own stack wakes a write that is waiting only when half of
+	// what it holds for the service has gone. A service that takes less than
+	// that in a limit is still taking.
+	t.Run("a service that takes slowly what its caller sends", func(t *testing.T) {
+		caller, far, said := open(t)
+
+		sent := floods(caller)
+		var took int64
+		little := make([]byte, 32<<10)
+		for range 16 {
+			time.Sleep(engineSilence / 4)
+			_ = far.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, err := io.ReadFull(far, little)
+			took += int64(n)
+			if err != nil {
+				t.Fatalf("the slow service's reading ended with %v after %d bytes; the gateway said:\n%s", err, took, said())
+			}
+		}
+		if said := said(); strings.Contains(said, "gateway: closed") {
+			t.Errorf("the gateway closed a lease whose service was taking what was sent, slowly:\n%s", said)
+		}
+		if sent.Load() <= took {
+			t.Errorf("%d bytes were sent and %d taken: the service was not behind, so nothing was waiting", sent.Load(), took)
+		}
+
+		// Over, so that the next lease is the only one.
+		_ = caller.Close()
+		_ = far.Close()
+		back(t)
+	})
+
 	t.Run("a lease that is idle with its caller there", func(t *testing.T) {
 		caller, far, said := open(t)
 

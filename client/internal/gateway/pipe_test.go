@@ -566,7 +566,7 @@ func TestAnEndThatTakesSlowlyIsKept(t *testing.T) {
 // read or a write that began late has the whole of it.
 func TestTheLimitIsCountedForEachWait(t *testing.T) {
 	near, far := pair(t)
-	w := watch{set: near.SetReadDeadline, quiet: testSilence}
+	w := reading(near, testSilence)
 
 	// A deadline armed for one wait is not armed again for the next, and
 	// fires before the second wait is the limit old.
@@ -598,6 +598,77 @@ func TestTheLimitIsCountedForEachWait(t *testing.T) {
 		t.Errorf("the wait was called over %s after it began, want %s", lasted.Round(time.Millisecond), testSilence)
 	}
 	_ = far
+}
+
+// A write that waits is woken only when a good part of what is queued for
+// its end has gone: on Linux, a third of a send buffer that is megabytes on
+// loopback. An end that takes less than that in a limit, and far more than
+// nothing, leaves the write waiting for the whole of the limit with room it
+// was not told of. Such a write is tried again, takes, and its end is kept.
+// (Where a waiting write is woken sooner, as on macOS, this passes without
+// the write having to be tried again.)
+func TestAWriteThatWasNotWokenIsTriedAgainBeforeItsEndIsGivenUp(t *testing.T) {
+	const limit = 500 * time.Millisecond
+
+	near, far := pair(t)
+
+	// The far end holds little itself, and no more as it goes on: what
+	// leaves the near end's queue is what the far end's reader took, and
+	// not what its kernel had room to take ahead of it.
+	_ = far.(*net.TCPConn).SetReadBuffer(32 << 10)
+
+	// Everything the connection and its far end will hold, with nobody
+	// reading: the next write has nowhere to go.
+	chunk := make([]byte, 4<<10)
+	for full := false; !full; {
+		_ = near.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		n, err := near.Write(chunk)
+		switch {
+		case err == nil:
+		case !timedOut(err):
+			t.Fatalf("filling the connection: %v", err)
+		default:
+			full = n == 0
+		}
+	}
+
+	// The far end takes 128 KB five times in each limit.
+	var took atomic.Int64
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		little := make([]byte, 128<<10)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(limit / 5):
+			}
+			_ = far.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, err := io.ReadFull(far, little)
+			took.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var why []stall
+	p := &piped{quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
+	out := writing(near, limit)
+
+	began := time.Now()
+	var wrote int64
+	for time.Since(began) < 4*limit {
+		if err := p.write(near, &out, chunk, callerTookNothing); err != nil || len(why) != 0 {
+			t.Fatalf("%s in, with its end having taken %d bytes, a write ended with %v and the lease was given up for %v; want neither: the end was taking what it was sent",
+				time.Since(began).Round(time.Millisecond), took.Load(), err, why)
+		}
+		wrote += int64(len(chunk))
+	}
+	if wrote == 0 || took.Load() == 0 {
+		t.Errorf("%d bytes were written and %d taken: nothing was shown", wrote, took.Load())
+	}
 }
 
 // scripted is a connection whose writes do what the test says, one after
@@ -717,8 +788,9 @@ func (s *scripted) Write(b []byte) (int, error) {
 }
 
 // A write is given up when it has taken nothing for the whole of the limit,
-// and for nothing less: one that takes a byte is progress however long it
-// took, and one whose deadline passes early has the rest of its time.
+// nothing again when it is tried once more after it, and for nothing less:
+// one that takes a byte is progress however long it took and whichever try
+// took it, and one whose deadline passes early has the rest of its time.
 func TestAWriteIsGivenUpOnlyWhenItTakesNothingForTheWholeLimit(t *testing.T) {
 	const limit = 100 * time.Millisecond
 
@@ -743,12 +815,34 @@ func TestAWriteIsGivenUpOnlyWhenItTakesNothingForTheWholeLimit(t *testing.T) {
 		"it takes some after most of the limit, and the rest after most of it again": {
 			writes: []write{{after: limit * 3 / 5, takes: 3, timeout: true}, {after: limit * 3 / 5, timeout: true}},
 		},
-		"it takes nothing for the whole of the limit": {
-			writes: []write{{after: limit / 2, timeout: true}, {after: limit * 3 / 5, timeout: true}},
+		"it takes nothing for the whole of the limit, nor when it is tried after it": {
+			writes: []write{{after: limit / 2, timeout: true}, {after: limit * 3 / 5, timeout: true}, {timeout: true}},
 			gaveUp: true,
 		},
-		"it takes some, and then nothing for the whole of the limit": {
-			writes: []write{{after: limit / 2, takes: 3, timeout: true}, {after: limit * 11 / 10, timeout: true}},
+		"it takes some, and then nothing for the whole of the limit, nor when it is tried after it": {
+			writes: []write{{after: limit / 2, takes: 3, timeout: true}, {after: limit * 11 / 10, timeout: true}, {timeout: true}},
+			gaveUp: true,
+		},
+		"it takes nothing for the whole of the limit, and everything when it is tried after it": {
+			writes: []write{{after: limit / 2, timeout: true}, {after: limit * 3 / 5, timeout: true}},
+		},
+		"tried after the limit it takes a byte, and from then it has the whole of the limit again": {
+			writes: []write{
+				{after: limit * 11 / 10, timeout: true}, {takes: 1, timeout: true},
+				{after: limit / 10, timeout: true}, {timeout: true}, {timeout: true},
+			},
+		},
+		"tried after the limit it takes a byte, and then nothing for the whole of it, and then a byte when it is tried": {
+			writes: []write{
+				{after: limit * 11 / 10, timeout: true}, {takes: 1, timeout: true},
+				{after: limit * 11 / 10, timeout: true}, {takes: 1, timeout: true},
+			},
+		},
+		"tried after the limit it takes a byte, and then nothing for the whole of it, nor when it is tried": {
+			writes: []write{
+				{after: limit * 11 / 10, timeout: true}, {takes: 1, timeout: true},
+				{after: limit * 11 / 10, timeout: true}, {timeout: true},
+			},
 			gaveUp: true,
 		},
 	} {
@@ -756,14 +850,17 @@ func TestAWriteIsGivenUpOnlyWhenItTakesNothingForTheWholeLimit(t *testing.T) {
 			var why []stall
 			conn := &scripted{writes: c.writes}
 			p := &piped{quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
-			out := watch{set: conn.SetWriteDeadline, quiet: limit}
+			out := writing(conn, limit)
 
 			sent := []byte("what the service sent")
 			err := p.write(conn, &out, sent, callerTookNothing)
 
-			if far := beyond(conn.ahead, limit); len(far) != 0 || len(conn.ahead) == 0 {
-				t.Errorf("of the %d deadlines the write set, these were for further off than the limit of %s: %v; want one or more, and none further",
-					len(conn.ahead), limit, far)
+			if far := beyond(conn.ahead, limit/writeTries); len(far) != 0 || len(conn.ahead) == 0 {
+				t.Errorf("of the %d deadlines the write set, these were for further off than a try of %s: %v; want one or more, and none further",
+					len(conn.ahead), limit/writeTries, far)
+			}
+			if len(conn.writes) != 0 {
+				t.Errorf("the write ended with %d of the tries it was to make not made", len(conn.writes))
 			}
 			if c.gaveUp {
 				if err == nil || len(why) != 1 || why[0] != callerTookNothing {
@@ -776,6 +873,89 @@ func TestAWriteIsGivenUpOnlyWhenItTakesNothingForTheWholeLimit(t *testing.T) {
 			}
 			if conn.took != len(sent) {
 				t.Errorf("%d bytes were taken of %d", conn.took, len(sent))
+			}
+		})
+	}
+}
+
+// unwoken is a connection with room for so many bytes, whose writes take what
+// there is room for and then wait for their deadline: one that is waiting is
+// not woken when room is made, and only the next write finds it.
+type unwoken struct {
+	net.Conn
+
+	mu    sync.Mutex
+	room  int
+	until time.Time
+}
+
+func (u *unwoken) SetWriteDeadline(at time.Time) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.until = at
+	return nil
+}
+
+func (u *unwoken) makes(room int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.room += room
+}
+
+func (u *unwoken) Write(b []byte) (int, error) {
+	u.mu.Lock()
+	until := u.until
+	if !time.Now().Before(until) {
+		u.mu.Unlock()
+		return 0, deadline{}
+	}
+	n := min(u.room, len(b))
+	u.room -= n
+	u.mu.Unlock()
+
+	if n == len(b) {
+		return n, nil
+	}
+	time.Sleep(time.Until(until))
+	return n, deadline{}
+}
+
+// An end that has stopped is given up a limit after its connection last had
+// room, and not up to two: what it took is counted from about when it was
+// taken, whether a write took it as it began to wait or the room was made
+// while the write waited.
+func TestAnEndThatStopsIsGivenUpALimitAfterItLastTook(t *testing.T) {
+	const limit = 2 * time.Second
+
+	for name, c := range map[string]struct {
+		room int           // there is, when the write begins
+		more time.Duration // after which there is room for a byte more
+	}{
+		"it took part of a write, and stopped":        {room: 5},
+		"it made room as a write waited, and stopped": {more: limit * 3 / 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var why []stall
+			conn := &unwoken{room: c.room}
+			p := &piped{quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
+			out := writing(conn, limit)
+
+			began := time.Now()
+			if c.more > 0 {
+				time.AfterFunc(c.more, func() { conn.makes(1) })
+			}
+			err := p.write(conn, &out, []byte("what the service sent"), callerTookNothing)
+			lasted := time.Since(began) - c.more
+
+			if err == nil || len(why) != 1 {
+				t.Fatalf("the write ended with %v and the lease was given up for %v, want an error and given up once", err, why)
+			}
+			// A limit, a try and the try after it are 2.4 s. Counted from
+			// the end of the wait it would be 3.4 s or more.
+			if lasted < limit || lasted > limit*8/5 {
+				t.Errorf("the end was given up %s after it last took anything, want %s and little more", lasted.Round(time.Millisecond), limit)
 			}
 		})
 	}
@@ -808,7 +988,7 @@ func TestAWriteThatAnswersACountItCannotHaveWrittenEndsWithAnError(t *testing.T)
 				var why []stall
 				conn := &scripted{writes: []write{c.write}}
 				p := &piped{quiet: quiet, giveUp: func(s stall) { why = append(why, s) }}
-				out := watch{set: conn.SetWriteDeadline, quiet: quiet}
+				out := writing(conn, quiet)
 
 				err := p.write(conn, &out, sent, callerTookNothing)
 				if !errors.Is(err, c.want) {
@@ -822,6 +1002,22 @@ func TestAWriteThatAnswersACountItCannotHaveWrittenEndsWithAnError(t *testing.T)
 				}
 			})
 		}
+
+		// The same of the try a write has after its limit.
+		t.Run(name+", when it is tried after the limit", func(t *testing.T) {
+			var why []stall
+			conn := &scripted{writes: []write{{after: limit * 11 / 10, timeout: true}, c.write}}
+			p := &piped{quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
+			out := writing(conn, limit)
+
+			err := p.write(conn, &out, sent, callerTookNothing)
+			if !errors.Is(err, c.want) || len(why) != 0 {
+				t.Errorf("the write ended with %v and the lease was given up for %v, want %v and not given up", err, why, c.want)
+			}
+			if len(conn.writes) != 0 || conn.took != 0 {
+				t.Errorf("the write was asked again after the count it could not have written: %d bytes were taken after it", conn.took)
+			}
+		})
 	}
 }
 
@@ -834,19 +1030,17 @@ func TestAWaitWhoseDeadlinePassesEarlyHasWhatIsLeftOfTheLimit(t *testing.T) {
 
 	t.Run("a write", func(t *testing.T) {
 		var why []stall
-		conn := &scripted{writes: []write{{after: limit * 3 / 5, timeout: true}, {after: limit / 2, timeout: true}}}
+		// Less than a try is left when the first deadline passes, so what is
+		// armed then is what is left. After it comes the one try more.
+		conn := &scripted{writes: []write{{after: limit * 19 / 20, timeout: true}, {after: limit / 10, timeout: true}, {timeout: true}}}
 		p := &piped{quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
-		out := watch{set: conn.SetWriteDeadline, quiet: limit}
-
-		// The deadline armed for an earlier write is still more than half
-		// the limit away, so it is left, and passes early.
-		out.until = time.Now().Add(limit * 3 / 5)
+		out := writing(conn, limit)
 
 		if err := p.write(conn, &out, []byte("what the service sent"), callerTookNothing); err == nil || len(why) != 1 {
 			t.Fatalf("the write ended with %v and the lease was given up for %v, want an error and given up once", err, why)
 		}
-		if late := conn.late(limit); len(late) != 0 || len(conn.armed) == 0 {
-			t.Errorf("of the %d deadlines armed once the write was waiting, these were for later than %s after it began: %v; want one or more, and none later",
+		if late := conn.late(limit); len(late) != 1 {
+			t.Errorf("of the %d deadlines armed once the write was waiting, these were for later than %s after it began: %v; want one, for the try after the limit",
 				len(conn.armed), limit, late)
 		}
 	})
@@ -856,7 +1050,7 @@ func TestAWaitWhoseDeadlinePassesEarlyHasWhatIsLeftOfTheLimit(t *testing.T) {
 		conn := &scripted{reads: []time.Duration{limit * 3 / 5, limit / 2}, over: make(chan struct{})}
 		p := &piped{service: conn, quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
 		p.ended.Store(true)
-		in := watch{set: conn.SetReadDeadline, quiet: limit}
+		in := reading(conn, limit)
 		in.until = time.Now().Add(limit * 3 / 5)
 
 		done := make(chan error, 1)
@@ -1019,7 +1213,7 @@ func TestTheServiceIsGivenUpOnlyWhenItSaysNothingForTheWholeLimit(t *testing.T) 
 			conn := &scripted{reads: c.reads, over: make(chan struct{})}
 			p := &piped{service: conn, quiet: limit, giveUp: func(s stall) { why = append(why, s) }}
 			p.ended.Store(true)
-			in := watch{set: conn.SetReadDeadline, quiet: limit}
+			in := reading(conn, limit)
 
 			done := make(chan error, 1)
 			go func() {

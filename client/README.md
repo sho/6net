@@ -2219,15 +2219,17 @@ a device removed.
   long it is. A service that says nothing for the whole ten minutes is
   closed, and the lease with it. The same time is the limit on a write: an
   end to which the gateway's own connection takes not one byte more for ten
-  minutes is not reading, and the lease is closed. What the gateway's
-  connection takes is not everything the end's program reads: a write that
-  is waiting is woken only when a good part of what is queued has gone, and
-  an end whose buffers are full takes more only in steps. So an end that is
-  behind has to take enough for the gateway's connection to accept more
-  inside the ten minutes. At ten minutes that is of the order of a hundred
-  bytes a second; the figure depends on the buffers of the systems at both
-  ends, and an end that takes less than it is closed as not reading. The
-  shorter the time, the more an end has to take, which is why
+  minutes is not reading, and the lease is closed. A write that is waiting
+  is tried again every minute (a tenth of the time), and once more when the
+  ten are over, and the lease is closed only if that takes nothing either;
+  so an end that has stopped is closed eleven minutes and a second, at the
+  most, after the gateway's connection last had room. What that connection
+  takes is not everything the end's program reads: an end whose buffers are
+  full makes room only in steps. So an end that is behind has to take enough
+  for the gateway's connection to accept more inside the ten minutes, and
+  one that takes less is closed as not reading. How much is enough depends
+  on the buffers of the systems at both ends. The shorter the time, the
+  faster an end has to be, which is why
   `OVERLAY_LEASE_SILENCE` may not be under a minute. A lease whose caller
   has not ended its direction is not closed for saying nothing, so a
   connection held open and idle stays open. The gateway closes such a lease
@@ -2270,8 +2272,8 @@ a device removed.
     never acknowledged, the system sends that again and gives up by its own
     count, which the gateway does not shorten: on Linux a quarter of an
     hour or more as it comes (`net.ipv4.tcp_retries2`). A write that is
-    waiting on such a caller ends sooner, by the limit on a write, in ten
-    minutes.
+    waiting on such a caller ends sooner, by the limit on a write, in eleven
+    minutes or so.
 - **No organization can take every lease slot.** A gateway carries 64 leases
   at once. The leases to one organization's services may hold 32 of them,
   and the next is answered 429 and nothing else, as a lease is when all 64
