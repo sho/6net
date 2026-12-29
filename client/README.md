@@ -2140,8 +2140,14 @@ a device removed.
   or address. The node says one line for each: `egress: closed <organization>
   [<address>]:<port> and the tunnels open through it: this node's document no
   longer names it`. Another organization's listener on the same node is left
-  alone, with its tunnels, and a listener that cannot be bound leaves the
-  others serving. A relay's work for a request that has no answer yet ends
+  alone, with its tunnels. A listener that cannot be bound leaves the others
+  serving, and the document is applied. The node says once, and again when the
+  reason is another, `egress: <organization> [<address>]:<port> is not bound,
+  and is tried again while this node's document names it: <reason>`, and it
+  tries again on each poll that finds nothing new, which on an idle node is
+  about twice a minute. That line is the only place it is said: `6net status`
+  lists the service as the document has it, approved, and does not say that it
+  is not bound. A relay's work for a request that has no answer yet ends
   when the relay is closed, and its dial to a destination has a time limit:
   ten seconds for each address the name resolved to. The list of IP literals
   in a node's document is given to every relay the node runs, with each
@@ -2156,9 +2162,8 @@ a device removed.
   tunnel that is open is not closed by a change to that list, nor by its host
   being taken off the organization's allowlist: both are asked when a tunnel
   is asked for, and not again. A node below the control plane's version floor
-  binds and closes no listener. This is the daemon's relay; `egress.RunRelay`
-  binds what the first document with an approved service names and does not
-  follow later documents.
+  binds and closes no listener. The daemon and `egress.RunRelay` keep all of
+  this alike: they run one set of relays.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and
@@ -2688,7 +2693,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
-- `sixnet/egress` — approved egress CONNECT relay (`RunRelay`) and loopback
+- `sixnet/egress` — approved egress CONNECT relays (`RunRelay`, which follows
+  each config document as the daemon does) and loopback
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
   product-specific `SiteRuntimeSocket`, `ProxyListenAddr`). Both end with
   `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.

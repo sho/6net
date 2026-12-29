@@ -21,7 +21,7 @@ type ServiceConfig struct {
 	State string
 }
 
-// Config is everything StartServices needs, in two halves.
+// Config is everything StartService needs, in two halves.
 //
 // The data half — Services and Addresses — is read straight off the node's
 // config document. The seam half is filled by the connector with the real
@@ -70,45 +70,6 @@ type Config struct {
 // whole reason the tsnet-shaped bind is behind an interface.
 type ListenerFactory interface {
 	Listen(addr netip.Addr, port uint16) (net.Listener, error)
-}
-
-// StartServices binds and serves every approved `egress` service in cfg, each
-// on its own overlay address, and returns the relays so the caller can drain
-// and Shutdown them on teardown.
-//
-// A declared-but-unapproved service is skipped in silence: it is not yet a
-// relay anyone selected, and serving it would be the node approving its own
-// exit. Any other kind is skipped too — this is the egress wiring, not the
-// gateway's service directory.
-//
-// When ctx is cancelled every relay's listener is closed and its in-flight
-// tunnels are force-closed, so the accept loop returns and the close reports
-// drain; the caller then WaitIdles the returned relays so a byte count is not
-// lost to exit.
-//
-// Every relay here lives and ends with the one ctx. A caller that has to end
-// one of them and leave the others serving starts each with StartService.
-func StartServices(ctx context.Context, cfg Config, factory ListenerFactory) ([]*Relay, error) {
-	var relays []*Relay
-
-	for _, svc := range cfg.Services {
-		if svc.Kind != "egress" || svc.State != "approved" {
-			continue
-		}
-
-		serving, err := StartService(cfg, factory, svc.Org, svc.Port)
-		if err != nil {
-			return relays, err
-		}
-		relays = append(relays, serving.Relay)
-
-		go func() {
-			<-ctx.Done()
-			serving.Stop()
-		}()
-	}
-
-	return relays, nil
 }
 
 // Serving is one relay that is bound and serving: the relay, and the listener
