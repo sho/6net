@@ -163,6 +163,10 @@ func TestAProcessThatHasNotStartedTheDaemonYetIsReadAgain(t *testing.T) {
 		},
 		"the name in brackets":   func() ([]string, error) { return []string{"(6net)"}, nil },
 		"the name and its blank": func() ([]string, error) { return []string{"(6net)", "", "", ""}, nil },
+		"the name, cut short":    func() ([]string, error) { return []string{"(6ne"}, nil },
+		"the name, its blank and what was there": func() ([]string, error) {
+			return []string{"(6net)", "", "", "--deserialize", "11", "--log-level", "info"}, nil
+		},
 		"none, as it changes": func() ([]string, error) {
 			return commandLine(77, func(string) ([]byte, error) { return nil, nil }, true, nil)
 		},
@@ -207,7 +211,7 @@ func TestAProcessThatHasNotStartedTheDaemonYetIsReadAgain(t *testing.T) {
 
 	// A command that is no stage of a start is read once.
 	slowStart(t, time.Minute, manager...)
-	for _, argv := range [][]string{asUnit, {"/usr/lib/systemd/systemd", "--user"}, {"(6net)", "serve"}, {"/bin/sh", "-c", "(true)"}} {
+	for _, argv := range [][]string{asUnit, {"/usr/lib/systemd/systemd", "--user"}, {"/srv/(6net)", "serve"}, {"/bin/sh", "-c", "(true)"}} {
 		looks := 0
 		got, err := Options{Process: func(int) ([]string, error) { looks++; return argv, nil }}.process(77)
 		if err != nil || looks != 1 || !slices.Equal(got, argv) {

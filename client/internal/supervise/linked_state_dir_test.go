@@ -120,7 +120,7 @@ func TestARunningServiceIsLeftByAnInstallThatNamesItsDirectoryByALink(t *testing
 }
 
 // What the last name of the path is decides it. Where the link leads does
-// not, and a slash after its name does not get past it. A link earlier in the
+// not, and a slash after its name makes no difference. A link earlier in the
 // path is one the daemon follows too.
 func TestWhichStateDirectoriesAreNamedByALink(t *testing.T) {
 	base := t.TempDir()

@@ -159,10 +159,7 @@ func OwnedByAnother(dir string) error {
 func openOwned(dir string) (*os.File, error) {
 	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		// What a link in the last place answers differs from one system to
-		// the next, so it is looked at and not read off the error.
-		var stat unix.Stat_t
-		if unix.Lstat(dir, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFLNK {
+		if isLink(dir) {
 			return nil, ErrLinkedDir
 		}
 		return nil, err
@@ -177,6 +174,14 @@ func openOwned(dir string) (*os.File, error) {
 		return nil, &OtherOwnerError{Dir: dir, UID: int(stat.Uid)}
 	}
 	return d, nil
+}
+
+// isLink reports whether the last name of dir is a symbolic link. What an open
+// that follows none answers for one differs from one system to the next, so it
+// is looked at and not read off the error.
+func isLink(dir string) bool {
+	var stat unix.Stat_t
+	return unix.Lstat(dir, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFLNK
 }
 
 // ErrOpenDir reports a state directory that its group, or everybody, may
@@ -326,20 +331,48 @@ func (s *Store) Held() error {
 // application that brings a node up again without having closed the one it
 // had would otherwise be told to stop a program, and it is that program.
 func Occupy(dir string) (release func(), err error) {
+	_, release, err = occupy(dir, 0)
+	return release, err
+}
+
+// OccupyNamed is Occupy for an install, which writes in the directory by its
+// name and starts a daemon on that name. The daemon takes its directory by no
+// link, and neither does this: one named by a link is ErrLinkedDir, and
+// nothing is made or written where it leads.
+//
+// The store it answers is on the directory that is held, and reads and deletes
+// through it (Opened). Its Held is ErrReplaced once the name leads anywhere
+// else. It is of no use after the release, which closes the directory.
+func OccupyNamed(dir string) (held *Store, release func(), err error) {
+	d, release, err := occupy(dir, unix.O_NOFOLLOW)
+	if err != nil {
+		return nil, nil, err
+	}
+	return Opened(d, dir), release, nil
+}
+
+// occupy is both. flags are O_NOFOLLOW, or none to follow a link.
+func occupy(dir string, flags int) (held *os.File, release func(), err error) {
 	if dir == "" {
-		return nil, errors.New("no state directory was given")
+		return nil, nil, errors.New("no state directory was given")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		if flags&unix.O_NOFOLLOW != 0 && isLink(dir) {
+			return nil, nil, ErrLinkedDir
+		}
+		return nil, nil, err
 	}
-	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|flags, 0)
 	if err != nil {
-		return nil, err
+		if flags&unix.O_NOFOLLOW != 0 && isLink(dir) {
+			return nil, nil, ErrLinkedDir
+		}
+		return nil, nil, err
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
 		d.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	which := occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
 	taken, err := take(d, unix.LOCK_EX)
@@ -349,15 +382,15 @@ func Occupy(dir string) (release func(), err error) {
 		ours := occupied.dirs[which]
 		occupied.Unlock()
 		if ours && errors.Is(err, ErrBusy) {
-			return nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed. Close that node before bringing one up again", err)
+			return nil, nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed. Close that node before bringing one up again", err)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	occupied.Lock()
 	occupied.dirs[which] = true
 	occupied.Unlock()
 	var once sync.Once
-	return func() {
+	return d, func() {
 		once.Do(func() {
 			// Forgotten before the lock is let go, so that nothing is told
 			// this program holds a directory that something else has taken

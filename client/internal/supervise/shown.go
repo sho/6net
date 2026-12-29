@@ -733,7 +733,10 @@ var managerCommand = func() []string {
 // service has before the service's program is started in it. That is, in
 // turn: the manager's own, whose child the process is; on a newer systemd
 // (257) that of systemd-executor, which sets the process up; and the
-// program's name in brackets with nothing after it.
+// program's name in brackets, written over the command line that was there:
+// cut short where that one was shorter, and with what is left of it after.
+// A unit starts a program by its whole path, so no daemon's command line
+// begins with a bracket.
 func notStarted(argv, manager []string) bool {
 	if len(argv) == 0 {
 		return false
@@ -744,8 +747,7 @@ func notStarted(argv, manager []string) bool {
 	if filepath.Base(argv[0]) == "systemd-executor" {
 		return true
 	}
-	bracketed := strings.HasPrefix(argv[0], "(") && strings.HasSuffix(argv[0], ")")
-	return bracketed && !slices.ContainsFunc(argv[1:], func(word string) bool { return word != "" })
+	return strings.HasPrefix(argv[0], "(")
 }
 
 // commandLine reads a process's command line from /proc by way of read, and

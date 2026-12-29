@@ -2746,17 +2746,19 @@ directory held:
    starts.
 4. It takes the state directory's lock. A stop that returned says less: the
    lock is the proof that the daemon, and anything else that runs the
-   device, has let go.
+   device, has let go. A name that is a link by then is refused.
 5. It reads the identity and its record again, now that no daemon is
    changing them, and refuses an enrollment the daemon has used, may have
    used, or has begun to join with since step 1, and, without
    `ReplaceIdentity`, any other over an identity earned since then. Then it
    looks at the enrollment again, for the time the stop took, and wants a
-   minute of life left.
+   minute of life left. A name that does not lead to the directory it holds is
+   refused last, before anything there is changed.
 6. It discards the identity, when it was told to.
-7. It stages the enrollment, gives it to the account the daemon runs as, and
-   clears it from where it came.
-8. It lets the lock go and starts the service.
+7. It stages the enrollment and gives it to the account the daemon runs as.
+8. It looks at the directory's name a last time, clears the enrollment from
+   where it came, lets the lock go and starts the service. Where the name no
+   longer leads to the directory it holds, the service is left stopped.
 
 Before, steps 6 and 7 were done under the daemon that was running, which was
 restarted after. That daemon went on as the node it had in memory over a
@@ -2766,7 +2768,10 @@ into it.
 The daemon does not start on a state directory that is itself a symbolic
 link, so no install puts a service on one, whatever is in the directory and
 whether or not there is anything to stage. Name the directory the link leads
-to. A link earlier in the path is followed.
+to. A link earlier in the path is followed. It is asked at step 1, before
+anything is written, and again once the directory is locked and before the
+service is started. An install with nothing to stage takes no lock, and asks
+again before it starts the service.
 
 The refusal of a second identity is a `*supervise.WouldReplaceError`
 (`errors.As`), which carries the state directory, the node the machine is,
@@ -3125,8 +3130,10 @@ daemon can come up on, and the error says what is left and what to run.
 | 2, the binary, a directory, the unit, systemd reading it, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
 | 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
 | 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 4 or 5, the directory's name is a link, or leads to another directory than the one that is held | As it was. | Told to start again if it was stopped. Its daemon starts on the directory the name leads to, and on none while it is a link. | `state.ErrLinkedDir` or `state.ErrReplaced`, plain. |
 | 4, the install is called off (its context ends) during the stop | As it was. | Started again, once the supervisor has let the service go. On macOS that is waited for on a context of the install's own, for up to 30 seconds, whatever became of the caller's. A label launchd still holds after that is the stop refused, the row for step 3. | Plain. |
 | 5, the enrollment was used for the identity that is there, or may have been, since step 1 | As it was: the identity is whole. | Started again. | `*supervise.UsedEnrollmentError` with `Late`, plain: 1. Delete the copy it names, or unset the variables. |
+| 5, not told to replace, the daemon has earned an identity with another enrollment since step 1 | As it was: the identity is whole. | Started again. | `*supervise.WouldReplaceError` with `Late`, plain: 1. |
 | 5, told to replace, with no identity there, a daemon has begun to join with the enrollment since step 1 | As it was. | Started again. | `supervise.ErrJoinBegun`, plain: 1. |
 | 5, what is by the identity's name cannot be read as one | As it was. | Started again. | Plain. |
 | 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
@@ -3135,7 +3142,8 @@ daemon can come up on, and the error says what is left and what to run.
 | 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
 | 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
 | 7, giving it to the daemon's account | The enrollment is staged, and is root's. | Left stopped. | Plain. Install again hands it over and starts the service. |
-| 7, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
+| 8, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and is where it came from as well. | Left stopped. | `state.ErrReplaced`, plain. Install again once the name leads to it. |
+| 8, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
 | 8, the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
 
 "As it was" is about what the directory holds. Step 2 makes the directory

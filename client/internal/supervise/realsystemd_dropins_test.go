@@ -76,6 +76,8 @@ func TestRealSystemdReadsADropInAsTheInstallDoes(t *testing.T) {
 		{name: "the key before any section", files: []file{{at: etc + "override.conf", text: "ExecStart=\nExecStart=/x\n[Service]\nEnvironment=A=b\n"}}},
 		{name: "the key on a line an Environment= runs on into", files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\nExecStart=\n"}}},
 		{name: "after a heading that does not end", files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b\n[Unit\nExecStart=\n"}}},
+		{name: "a heading that does not end, by the newer systemd's reading", may: true, files: []file{{at: etc + "override.conf", text: "# a comment \\\n[Unit\n[Service]\nEnvironment=A=b\n"}}},
+		{name: "a heading that does not end, by the older systemd's reading", may: true, files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\n# a comment\n[Unit\n"}}},
 		{name: "a heading that does not end, for every unit named 6net-", files: []file{{at: prefix + "override.conf", text: "[Unit\n"}}},
 		{name: "a name that starts with a dot", files: []file{{at: etc + ".a.conf", text: sets}}},
 		{name: "a name that does not end in .conf", files: []file{{at: etc + "override.conf.bak", text: sets}}},

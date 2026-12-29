@@ -763,15 +763,24 @@ func serviceName(label string) string {
 // wherever it leads and whoever made it (state.ErrLinkedDir). The daemon takes
 // its directory by no link (state.Exclusive), so a service installed on one
 // would not start. A link earlier in the path is followed, by both.
+//
+// It is asked before anything is written, and the directory is looked at again
+// before the service is started: here where there is nothing to stage, and by
+// the lock where there is (installStaged).
 func stateDirNoLink(dir string) error {
-	// A directory that is not there is made. One that cannot be looked at is
-	// for whatever reads it next to say.
-	info, err := os.Lstat(dir)
-	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
+	if !isLink(dir) {
 		return nil
 	}
 	return fmt.Errorf("supervise: refusing %s: %w. The daemon does not start on a state directory that is named by a link. "+
 		"Nothing was written, and nothing was stopped", dir, state.ErrLinkedDir)
+}
+
+// isLink reports whether the last name of dir is a symbolic link. A directory
+// that is not there is made, and one that cannot be looked at is for whatever
+// reads it next to say.
+func isLink(dir string) bool {
+	info, err := os.Lstat(dir)
+	return err == nil && info.Mode()&fs.ModeSymlink != 0
 }
 
 // Install puts the connector under this machine's supervisor and leaves it
@@ -935,8 +944,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
 	}
 
+	wrote := written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, sameDir: sameDir}
 	if staged != nil {
-		done, err := installStaged(ctx, opts, runner, p, *staged, written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, sameDir: sameDir})
+		done, err := installStaged(ctx, opts, runner, p, *staged, wrote)
 		if done == nil {
 			return err
 		}
@@ -966,6 +976,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return err
 	}
 
+	if isLink(opts.StateDir) {
+		return fmt.Errorf("supervise: not starting %s on %s: %w. The daemon does not start on a state directory that is named by a link. Nothing was stopped.%s",
+			opts.Label, opts.StateDir, state.ErrLinkedDir, wrote.stays(untouched))
+	}
 	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed, placed, opts.Out)
 	if err != nil {
 		return err

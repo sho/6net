@@ -200,6 +200,13 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 		"a vendor's with one, behind one for a shorter name": {files: []file{{at: prefix + "override.conf", text: harmless}, {at: vendor + "override.conf", text: "[Unit\n"}},
 			refused: vendor + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
 
+		// The two readings of a comment beside a line that runs on, each with
+		// a heading that only it comes to.
+		"a heading that does not end, by the newer systemd's reading": {files: []file{{at: etc + "override.conf", text: "# a comment \\\n[Unit\n" + harmless}},
+			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+		"a heading that does not end, by the older systemd's reading": {files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\n# a comment\n[Unit\n"}},
+			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+
 		"a heading that does not end, for a shorter name":           {files: []file{{at: prefix + "override.conf", text: "[Unit\n"}}},
 		"a heading that does not end, masked":                       {files: []file{{at: etc + "override.conf", text: harmless}, {at: vendor + "override.conf", text: "[Unit\n"}}},
 		"a bracket that is in a value and no heading":               {files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\n[Unit\n"}}},

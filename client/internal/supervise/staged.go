@@ -156,7 +156,8 @@ const (
 	// not start it, or found none and started none.
 	down
 	// startedHeld is a service started after they were written whose daemon
-	// cannot stay up: its directory is held by another program.
+	// cannot stay up: its directory is held by another program, or is not
+	// what its name leads to.
 	startedHeld
 )
 
@@ -237,16 +238,19 @@ const finishTime = 2 * time.Minute
 //  2. the daemon is stopped, if the service has one;
 //  3. the state directory's lock is taken, which is the proof that the
 //     daemon, and anything else that runs the device, has let go of it
-//     (state.Occupy): a stop that returned says less;
+//     (state.OccupyNamed): a stop that returned says less. The directory is
+//     the one its name leads to, by no link, and that is looked at again
+//     before step 5;
 //  4. the caller's context, the identity and its record, and the enrollment
 //     are looked at again, for the time the stop took: the daemon may have
 //     joined with this enrollment since they were read (UsedEnrollmentError),
 //     or have begun to (ErrJoinBegun), or have joined with another that this
 //     install was not told to replace (WouldReplaceError);
 //  5. the identity is discarded, when Options.ReplaceIdentity said so;
-//  6. the enrollment is staged, given to the account the daemon runs as, and
-//     cleared from where it came;
-//  7. the lock is let go and the service is started.
+//  6. the enrollment is staged and given to the account the daemon runs as;
+//  7. the directory's name is looked at again, and the enrollment is cleared
+//     from where it came;
+//  8. the lock is let go and the service is started.
 //
 // So nothing in the directory changes under a daemon that is running, which
 // would otherwise go on as the node it has in memory over a directory that
@@ -297,7 +301,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		}
 	}
 
-	release, err := state.Occupy(opts.StateDir)
+	occupied, release, err := state.OccupyNamed(opts.StateDir)
 	if err != nil {
 		if errors.Is(err, state.ErrBusy) {
 			was := "was not running"
@@ -306,6 +310,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			}
 			return nil, r.unchanged(fmt.Errorf("supervise: %w. It is not the installed service, which %s", err, was),
 				"Run install again once the directory is free.")
+		}
+		if notTheDirectory(err) {
+			return nil, r.elsewhere(err)
 		}
 		return nil, r.unchanged(fmt.Errorf("supervise: taking the state directory before anything in it is changed: %w", err), "")
 	}
@@ -332,7 +339,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// daemon that was stopped ran until then, and one that was joining on a
 	// staged copy of this enrollment may have earned an identity with it
 	// after settleEnrollment read the directory.
-	switch node, err := daemon.LoadNodeInPlace(); {
+	switch node, err := occupied.LoadNodeInPlace(); {
 	case err == nil:
 		if used := s.offer.usedFor(opts, node); used != nil {
 			used.Late = true
@@ -370,6 +377,12 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		free()
 		return nil, r.unchanged(err, anotherEnrollment(opts))
 	}
+	// What follows changes the directory, and what it writes it writes by the
+	// directory's name, so the name has to lead to the one that is held.
+	if err := occupied.Held(); err != nil {
+		free()
+		return nil, r.elsewhere(err)
+	}
 	// From here the install goes to its end whatever becomes of the caller.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTime)
 	defer cancel()
@@ -377,7 +390,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 
 	if s.discard {
 		before, listed := holds(opts.StateDir)
-		if err := daemon.ClearIdentity(); err != nil {
+		if err := occupied.ClearIdentity(); err != nil {
 			cause := fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
 			if after, again := holds(opts.StateDir); listed == nil && again == nil && after == before {
 				// Refused at the first thing it would have removed.
@@ -406,6 +419,12 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		return nil, fmt.Errorf("%w. The enrollment is staged in %s, where the daemon could not read it, so %s is left stopped%s. "+
 			"Run install again before the enrollment runs out at %s: it gives the directory to the daemon and starts it.%s",
 			err, opts.StateDir, opts.Label, r.discarded(), s.offer.enrollment.ExpiresAt, w.stays(down))
+	}
+	// The daemon is started on the name, so the name has to lead to what was
+	// staged. It is asked before the enrollment is cleared from where it came.
+	if err := occupied.Held(); err != nil {
+		return nil, fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
+			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, w.stays(down))
 	}
 	// Staged first and cleared second: material lost between the two steps
 	// is a re-login, material duplicated is a second copy of two secrets.
@@ -440,6 +459,26 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			s.offer.from, copyLeft, opts.StateDir, opts.Label, left, again)
 	}
 	return r.done, nil
+}
+
+// notTheDirectory reports whether err is the state directory's name not
+// leading to the directory itself: a link, or another directory than the one
+// that is held.
+func notTheDirectory(err error) bool {
+	return errors.Is(err, state.ErrLinkedDir) || errors.Is(err, state.ErrReplaced)
+}
+
+// elsewhere is the refusal of an install that has changed nothing in the state
+// directory, for that. The identity that was read is not known to be in what
+// the name leads to now, so nothing is said of it.
+func (r *stagedRun) elsewhere(err error) error {
+	r.s.node = nil
+	return r.unchanged(fmt.Errorf("supervise: looking at %s again before anything in it is changed: %w", r.opts.StateDir, err), theDirectoryItself(r.opts))
+}
+
+// theDirectoryItself is what to do about that.
+func theDirectoryItself(opts Options) string {
+	return fmt.Sprintf("Run install again once %s is the state directory itself, or name the directory that is.", opts.StateDir)
 }
 
 // run runs one of the supervisor's commands and keeps it for the summary.
@@ -608,7 +647,8 @@ func (r *stagedRun) stop() error {
 // daemon on this directory too (written.sameDir), and that is said only
 // then. And it is not said at all when the cause is a directory another
 // program holds: the daemon that was started cannot take the directory
-// either, and what is true is that it was told to start.
+// either, and what is true is that it was told to start. The same is so of a
+// name that does not lead to the directory itself (notTheDirectory).
 //
 // A cause that carries an exit code (a directory that is held is Temporary)
 // keeps it only when the service is as it should be. When the service could
@@ -653,6 +693,10 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 		// does anything else, finds it held, and ends as Temporary, which
 		// both supervisors start again.
 		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free.%s%s",
+			cause, kept, r.opts.Label, r.w.stays(startedHeld), advice)
+	}
+	if notTheDirectory(cause) {
+		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Its daemon starts on the directory that name leads to, and on none while it is a link.%s%s",
 			cause, kept, r.opts.Label, r.w.stays(startedHeld), advice)
 	}
 	on := "on what the directory held"
