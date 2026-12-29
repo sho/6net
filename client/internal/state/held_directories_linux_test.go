@@ -215,3 +215,40 @@ func TestTheSystemsLockTableNamesTheDirectoryThisProcessHolds(t *testing.T) {
 		}
 	}
 }
+
+// A directory that was deleted while a process held it is still held, and is
+// named as the system names it: by the path it had, and as deleted. One made
+// again by that path is another, which nothing holds.
+func TestADirectoryDeletedWhileItIsHeldIsNamedAsDeleted(t *testing.T) {
+	_, dir := stateDir(t)
+	release, err := Occupy(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	was, err := os.Stat(dir)
+	must(t, err)
+	if len(Holders(dir)) == 0 {
+		t.Skip("the system's lock table names nobody for a directory here (it reports another device for it than it is locked by)")
+	}
+	must(t, os.RemoveAll(dir))
+	must(t, os.Mkdir(dir, 0o700))
+
+	var named []string
+	for _, h := range HeldDirectories() {
+		if h.PID != os.Getpid() {
+			continue
+		}
+		if os.SameFile(h.Info, was) {
+			named = append(named, h.Path)
+		} else if h.Path == dir {
+			t.Errorf("this process is said to hold the directory that was made again")
+		}
+	}
+	if strings.Join(named, "\n") != dir+" (deleted)" {
+		t.Errorf("the deleted directory is named %q, want %q once", named, dir+" (deleted)")
+	}
+	if free, err := Unoccupied(dir); err != nil || !free {
+		t.Errorf("the directory that was made again: free %t, %v", free, err)
+	}
+}

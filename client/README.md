@@ -1163,15 +1163,15 @@ the daemon shares with the rest of the machine, is where the name leads for
 the daemon's root as for everybody's, and no look at names sees it. The
 lock does, where the daemon holds one. `6net serve` takes the lock on its
 state directory before it does anything else and keeps it until it ends, so
-on Linux a service that has a process is asked for that as well, by `leave`,
-`logout` and `uninstall`, when they decide whether the service is this
-directory's and again when they remove it: the lock on the open directory is
-tried once, shared, and let go at once. Held, the daemon is on the directory
-in hand. Free, the system's lock table (`/proc/locks`) is read for what the
-service's processes hold: when it names one of them as holding another state
-directory, the daemon is on that one. The command then says so, with the
-process and both directories, exits 1, and stops, removes and withdraws
-nothing.
+on Linux a service that has a process is asked for that as well, by `leave`
+and `logout`, when they decide whether the service is this directory's and
+again when they remove it: the lock on the open directory is tried once,
+shared, and let go at once. Held, the daemon is on the directory in hand.
+Free, the system's lock table (`/proc/locks`) is read for what the service's
+processes hold: when it names one of them as holding another state directory,
+the daemon is on that one. The command then says so, with the process and
+both directories, exits 1, and stops, removes and withdraws nothing.
+`6net uninstall` does not ask the lock: it goes by the names alone.
 
 It is refused on what the table shows and on nothing less. A directory that
 is free under a running daemon is not, by itself, a daemon on another
@@ -2748,16 +2748,20 @@ read.
 A drop-in that sets `ExecStart` is refused too, with
 `supervise.ErrUnitDropIn`, by an install that has an enrollment to stage.
 systemd starts the service with what the drop-in says, whatever the unit
-says. With the service stopped there is no process whose command line could
-show it, and the install went through: the identity in the directory it was
-given was discarded, the enrollment staged there, the summary said the
-service was now supervised, and the daemon systemd started was the drop-in's
-command, on whatever directory that names. Now the drop-ins are read before
-anything is written, with a unit there or none yet, and one that sets
-`ExecStart` is the refusal. It names the drop-in and says to remove it, or
-take `ExecStart` out of it, and run `systemctl daemon-reload`. A drop-in
-that sets anything else is passed over. An install with nothing to stage is
-not asked: it changes nothing in the state directory.
+says, and with the service stopped there is no process whose command line
+could show it. So the drop-ins are read before anything is written, with a
+unit there or none yet, and one that sets `ExecStart` is the refusal,
+whichever directory its command names. It names the drop-in and says to
+remove it, or take `ExecStart` out of it, and run `systemctl daemon-reload`.
+A drop-in that sets anything else is passed over. An install with nothing to
+stage is not asked: it changes nothing in the state directory.
+
+One of the unit's own drop-ins (those in `6net-connector.service.d`) that is
+a link leading nowhere, a directory or a link to a directory is refused at
+the same point and with the same error, in words of its own: `systemctl
+enable` refuses a unit that has one, and an install enables the unit once
+the service is stopped. The refusal names the drop-in and says to remove it.
+A link to `/dev/null` is no such thing: it is how a drop-in is masked.
 
 The drop-ins are read as systemd reads them, and no others, so that a
 machine that is in order is not refused:
@@ -2775,9 +2779,9 @@ machine that is in order is not refused:
   `ExecStart`, and the key on the line after `Environment=A=b \` is part of
   that value. The key in `[Unit]`, in `[Install]`, in a section a service
   has none of, or before any section, sets nothing.
-- **What sets nothing.** A link that leads nowhere, a directory with a
-  drop-in's name, and a link to `/dev/null`: systemd reads no command from
-  them.
+- **What sets nothing.** A link to `/dev/null`, and, in a directory that is
+  not the unit's own, a link that leads nowhere or a directory with a
+  drop-in's name: systemd reads no command from them, and enables the unit.
 - **What is refused because it cannot be read.** A regular file the caller
   may not read, anything else that is no file, and a file with a carriage
   return, a NUL or a byte-order mark in it, which systemd may read
@@ -2794,15 +2798,18 @@ machine that is in order is not refused:
 systemd reads the drop-ins of every name a unit has, and a unit gets a
 second name by a link to its file. Those are not found by the unit's own
 name, so where systemd can be asked it is asked which drop-ins it has read
-(`DropInPaths`), and any that the files did not give is read the same way. A
-drop-in it names that is not there any more is a refusal that says to run
-`systemctl daemon-reload`: systemd still starts the service by what was in
-it. Not being able to ask is a plain refusal, as it is for every other
-question an install puts to systemd. Two things are not found: a drop-in
-under another name of the unit where systemd cannot be asked at all (the
-units are under another root than this machine's), and one systemd will read
-by a name the unit does not have yet, by a link made where systemd has not
-read its units since, or where no unit is loaded.
+(`DropInPaths`), and any that the files did not give is read the same way, by
+the name the file has: systemd writes some names between quotes, with a
+backslash before a `$` or another backslash. A drop-in it names that is not
+there any more sets nothing: an install has systemd read its units again
+before it starts the service. Not being able to ask is a plain refusal, as it
+is for every other question an install puts to systemd. Three things are not
+found: a drop-in under another name of the unit where systemd cannot be asked
+at all (the units are under another root than this machine's); one systemd
+will read by a name the unit does not have yet, by a link made where systemd
+has not read its units since, or where no unit is loaded; and one of the
+unit's own that `systemctl enable` cannot parse, such as one with a section
+heading that does not end (`[Unit`).
 
 And the names are half of it. A name says where a path leads now, and not
 where it led when the daemon started. With `--state-dir /srv/link`, and the
@@ -2878,7 +2885,10 @@ the table has nothing for: one that takes no lock (the rows above), one in
 another process namespace, one on a file system that reports another device
 for a file than the one it is locked by (an overlay may), or on a machine
 with no such table. There the names are all there is, as before the lock
-was asked. launchd names no process to hold to a directory, and on macOS the
+was asked. A process that the unit's command had another daemon start, as a
+container's client does, is in another control group and is not known to be
+the service's: when what holds the directory is the service's own payload,
+stop the service and install again. launchd names no process to hold to a directory, and on macOS the
 install goes by the property list and the lock as before.
 
 Every install that has an enrollment to stage goes this way, with or without

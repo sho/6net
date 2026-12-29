@@ -186,6 +186,7 @@ func TestAnInstallRefusesAServiceWhoseDaemonHoldsAnotherDirectory(t *testing.T) 
 			}
 			says(t, err, "6net-connector.service is running (process 4242)", "nothing holds "+opts.StateDir,
 				fmt.Sprintf("the system's lock table names process %d, which is that service's, as holding %s", tc.holder, other),
+				"the path it names it by led to the other when the daemon started",
 				"the device the daemon runs would have nothing running it",
 				"Nothing of the installation was written, and nothing was stopped",
 				"`systemctl restart 6net-connector`", "or stop it, and run the install again")
@@ -282,8 +283,8 @@ func TestAnInstallAsksTheLockTableWhoHoldsTheDirectory(t *testing.T) {
 				t.Errorf("the refusal is ErrDaemonElsewhere, and the directory is held:\n%v", err)
 			}
 			says(t, err, "The system's lock table names process 999", "that is no process of the installed service",
-				"the service's daemon is process 4242", "was not started by it and is not in its control group",
-				"Nothing of the installation was written, and nothing was stopped", "Stop what holds the directory, and run install again")
+				"the service's main process is 4242", "was not started by it and is not in its control group",
+				"Nothing of the installation was written, and nothing was stopped", "Stop what holds the directory, or the service if it is the service that runs it, and run install again")
 			if len(tc.holders) == 2 {
 				says(t, err, "process 999 and process 1001")
 			}
@@ -503,4 +504,32 @@ func TestADropInIsNoRefusalWhereItChangesNothingAnInstallDoes(t *testing.T) {
 			t.Fatalf("Install: %v", err)
 		}
 	})
+}
+
+// A refusal over a daemon that was started with another command prints that
+// command, or the directory it names, and both are what the process was
+// given: the terminal's controls are taken out of them.
+func TestARefusalPrintsADaemonsCommandWithoutTerminalControls(t *testing.T) {
+	for name, tc := range map[string]struct {
+		argv []string
+		says string
+	}{
+		"a command that names no directory": {[]string{"/usr/local/bin/6net", "serve", "a\x1b[2J\rword"}, "was started with another command, which names no one directory (/usr/local/bin/6net serve a"},
+		"another directory":                 {[]string{"/usr/local/bin/6net", "serve", "--state-dir", "/srv/else\x1b[2J\rwhere", "--interface"}, "was started on /srv/else"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, node := replacing(t, "linux")
+			opts.Process = startedWith(tc.argv...)
+			unit, before := unitText(t, opts), everything(t, opts.StateDir)
+
+			err := Install(context.Background(), opts, runner)
+			says(t, err, tc.says, "Nothing was written, and nothing was stopped")
+			for _, r := range err.Error() {
+				if r < 32 || r >= 127 && r <= 159 {
+					t.Errorf("the refusal carries the control %#x: %q", r, err)
+				}
+			}
+			nothingDone(t, opts, runner, unit, before, node)
+		})
+	}
 }

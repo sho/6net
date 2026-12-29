@@ -45,6 +45,12 @@ func dropInFiles(root, unit string) ([]string, error) {
 	for _, base := range unitLoadPath {
 		dirs = append(dirs, filepath.Join(root, base, kind))
 	}
+	return firstOfEachName(dirs)
+}
+
+// firstOfEachName is every *.conf in the directories, one for each file
+// name, and the first of a name where several directories have one.
+func firstOfEachName(dirs []string) ([]string, error) {
 	var files []string
 	taken := map[string]bool{}
 	for _, dir := range dirs {
@@ -67,6 +73,59 @@ func dropInFiles(root, unit string) ([]string, error) {
 	return files, nil
 }
 
+// errDropInNoFile is a drop-in that leads to no file, in the place where
+// `systemctl enable` looks for one.
+var errDropInNoFile = errors.New("a drop-in has to be a file, or a link to one")
+
+// ownDropInsAreFiles is nil unless one of the unit's own drop-ins is a link
+// that leads nowhere or a directory (or a link to one).
+//
+// systemd starts a service that has such a drop-in, and reads no command from
+// it. `systemctl enable` refuses it: 239, 252 and 257 all do. An install
+// enables the unit when it starts the service, with the service stopped and
+// the enrollment staged, so it is refused before that.
+//
+// The unit's own are those in `<unit>.d`. Those are the only ones `systemctl
+// enable` looks at: the same link in the directory for a shorter name, for
+// every service or for another name of the unit is no obstacle, and is not
+// one here. It takes the first of each name along the load path, as the
+// reading of a drop-in does, so one that is masked is none either.
+func ownDropInsAreFiles(root, unit string) error {
+	var dirs []string
+	for _, base := range unitLoadPath {
+		dirs = append(dirs, filepath.Join(root, base, unit+".d"))
+	}
+	files, err := firstOfEachName(dirs)
+	if err != nil {
+		return err
+	}
+	for _, path := range files {
+		link, err := os.Lstat(path)
+		if err != nil {
+			// Gone since the directory was listed, or not to be looked at,
+			// which is the reader's to say (dropInSetsExecStart).
+			continue
+		}
+		isLink := link.Mode()&fs.ModeSymlink != 0
+		info, err := os.Stat(path)
+		switch {
+		case err != nil && isLink && leadsNowhere(err):
+			return fmt.Errorf("its drop-in %s is a link that leads nowhere: %w", terminal.Text(path), errDropInNoFile)
+		case err == nil && info.IsDir() && isLink:
+			return fmt.Errorf("its drop-in %s is a link to a directory: %w", terminal.Text(path), errDropInNoFile)
+		case err == nil && info.IsDir():
+			return fmt.Errorf("its drop-in %s is a directory: %w", terminal.Text(path), errDropInNoFile)
+		}
+	}
+	return nil
+}
+
+// leadsNowhere reports whether err, of following a link, says that there is
+// nothing at the end of it.
+func leadsNowhere(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
+}
+
 // errDropInGone is a drop-in that is not there at all.
 var errDropInGone = errors.New("it is not there")
 
@@ -75,10 +134,11 @@ var errDropInGone = errors.New("it is not there")
 //
 // What systemd cannot read sets nothing: a link that leads nowhere, a
 // directory with a file's name, and a link to /dev/null, which is how a
-// drop-in is masked. A regular file that cannot be read is an error, since
-// systemd, which is root, reads it. So is a file with a byte in it that one
-// systemd takes for the end of a line and another does not (oneReading),
-// and anything else that is no file.
+// drop-in is masked. (The first two are refused all the same where they stop
+// the unit from being enabled: ownDropInsAreFiles.) A regular file that
+// cannot be read is an error, since systemd, which is root, reads it. So is a
+// file with a byte in it that one systemd takes for the end of a line and
+// another does not (oneReading), and anything else that is no file.
 func dropInSetsExecStart(path string) (bool, error) {
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -88,7 +148,7 @@ func dropInSetsExecStart(path string) (bool, error) {
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		if leadsNowhere(err) {
 			// A link that leads to nothing: systemd finds no file to read.
 			return false, nil
 		}
@@ -248,13 +308,12 @@ var dropInProperties = []string{"DropInPaths"}
 // every file it read, so the ones it names are read here.
 //
 // It answers with what it read when it last read its units. A drop-in it
-// names that is not there any more is one it still starts the service by,
-// until it is told to read its units again: that is an error which says so.
+// names that is not there any more sets nothing: an install has systemd read
+// its units again before it starts the service.
 //
-// The paths come in one line with spaces between them, and a systemd writes
-// a path with a space in it in quotes, or as it is. A piece of the answer
-// that is no whole path, and no piece of a path that was read, is an error:
-// the file it is a piece of cannot be found to be read.
+// The paths come in one line with spaces between them (dropInPaths). A piece
+// of the answer that is no whole path, and no piece of a path that was read,
+// is an error: the file it is a piece of cannot be found to be read.
 func (o Options) loadedDropInsSetNoExecStart(unit string, read []string) error {
 	if o.Show == nil && o.onThisMachine() != nil {
 		return nil
@@ -282,22 +341,28 @@ func (o Options) loadedDropInsSetNoExecStart(unit string, read []string) error {
 	}
 	known := map[string]bool{}
 	for _, path := range read {
+		known[path] = true
 		for _, piece := range strings.Fields(path) {
 			known[piece] = true
 		}
 	}
-	for _, piece := range strings.Fields(listed) {
-		path := strings.Trim(piece, `"'`)
-		if known[piece] || known[path] {
+	paths, err := dropInPaths(listed)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if known[path] {
 			continue
 		}
 		if !filepath.IsAbs(path) {
-			return fmt.Errorf("systemd reads a drop-in for it whose name cannot be told from its answer, which has %q in it", terminal.Text(piece))
+			return fmt.Errorf("systemd reads a drop-in for it whose name cannot be told from its answer, which has %q in it", terminal.Text(path))
 		}
 		sets, err := dropInSetsExecStart(path)
 		switch {
 		case errors.Is(err, errDropInGone):
-			return fmt.Errorf("systemd reads its drop-in %s, which is not there now: it has not read its units since the file went, and starts the service by what was in it", terminal.Text(path))
+			// Gone since systemd read its units, which it does again before
+			// the install starts the service.
+			continue
 		case err != nil:
 			return fmt.Errorf("its drop-in %s, which systemd reads for it by another name of the unit, cannot be read to see whether it sets ExecStart: %w", terminal.Text(path), err)
 		case sets:
@@ -305,6 +370,65 @@ func (o Options) loadedDropInsSetNoExecStart(unit string, read []string) error {
 		}
 	}
 	return nil
+}
+
+// dropInPaths are the paths in systemd's answer to DropInPaths.
+//
+// A newer systemd (252 and 257) writes a path that has a character of the
+// shell's in it between double quotes. In those, a quote, a backslash, a `$`
+// and a backquote have a backslash before them, and a tab is `\t`. It writes
+// any other path as it is, and an older systemd (239) writes every path so. So
+// a backslash means itself in a path that is not between quotes, and what is
+// between them is read back to the name the file has.
+func dropInPaths(listed string) ([]string, error) {
+	var paths []string
+	for rest := strings.TrimLeft(listed, unitWhite); rest != ""; rest = strings.TrimLeft(rest, unitWhite) {
+		if rest[0] != '"' {
+			end := strings.IndexAny(rest, unitWhite)
+			if end < 0 {
+				end = len(rest)
+			}
+			paths = append(paths, rest[:end])
+			rest = rest[end:]
+			continue
+		}
+		path, after, ok := unquotePath(rest[1:])
+		if !ok {
+			return nil, fmt.Errorf("systemd reads a drop-in for it whose name cannot be told from its answer, which has %q in it", terminal.Text(rest))
+		}
+		paths = append(paths, path)
+		rest = after
+	}
+	return paths, nil
+}
+
+// unquotePath reads a path that systemd wrote between double quotes, from
+// after the first of them, and answers what follows the last. It is not ok
+// when the quotes do not end, or when an escape in them is none that is known
+// here.
+func unquotePath(quoted string) (path, rest string, ok bool) {
+	const letters, controls = "abfnrtv", "\a\b\f\n\r\t\v"
+	var name strings.Builder
+	for i := 0; i < len(quoted); i++ {
+		switch c := quoted[i]; c {
+		case '"':
+			return name.String(), quoted[i+1:], true
+		case '\\':
+			if i++; i == len(quoted) {
+				return "", "", false
+			}
+			if at := strings.IndexByte(letters, quoted[i]); at >= 0 {
+				name.WriteByte(controls[at])
+			} else if strings.IndexByte("\"\\$`", quoted[i]) >= 0 {
+				name.WriteByte(quoted[i])
+			} else {
+				return "", "", false
+			}
+		default:
+			name.WriteByte(c)
+		}
+	}
+	return "", "", false
 }
 
 // errDropInsUnasked is systemd not answering which drop-ins it reads.
