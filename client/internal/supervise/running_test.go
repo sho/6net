@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/supervise/systemdtest"
 )
@@ -134,6 +136,88 @@ func TestADaemonStartedBeforeTheUnitWasChangedIsARefusal(t *testing.T) {
 	}
 	if _, err := UnitStateDir(asRunning(o, says("MainPID=5\nActiveState=active\n"), started(asUnit))); err == nil {
 		t.Fatal("a userspace unit read with an interface daemon running")
+	}
+}
+
+// slowStart shortens the wait for a process to start the daemon's program,
+// and sets the manager's own command line.
+func slowStart(t *testing.T, wait time.Duration, manager ...string) {
+	t.Helper()
+	wasWait, wasStep, wasManager := programWait, programStep, managerCommand
+	programWait, programStep, managerCommand = wait, time.Millisecond, func() []string { return manager }
+	t.Cleanup(func() { programWait, programStep, managerCommand = wasWait, wasStep, wasManager })
+}
+
+// systemd names the service's process before the daemon's program is started
+// in it. Its command line is systemd's own until then, and is read again and
+// not taken for another command than the unit's.
+func TestAProcessThatHasNotStartedTheDaemonYetIsReadAgain(t *testing.T) {
+	const dir = "/var/lib/6net"
+	asUnit := []string{"/usr/local/bin/6net", "serve", "--state-dir", dir, "--interface"}
+	manager := []string{"/usr/lib/systemd/systemd", "--switched-root", "--system"}
+	running := func() (string, error) { return "MainPID=77\nActiveState=active\n", nil }
+	for name, before := range map[string]func() ([]string, error){
+		"the manager's own": func() ([]string, error) { return manager, nil },
+		"systemd-executor's": func() ([]string, error) {
+			return []string{"/usr/lib/systemd/systemd-executor", "--deserialize", "79"}, nil
+		},
+		"the name in brackets":   func() ([]string, error) { return []string{"(6net)"}, nil },
+		"the name and its blank": func() ([]string, error) { return []string{"(6net)", "", "", ""}, nil },
+		"none, as it changes": func() ([]string, error) {
+			return commandLine(77, func(string) ([]byte, error) { return nil, nil }, true, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unit := func(process func(int) ([]string, error)) Options {
+				o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: dir, Interface: true, BinaryPath: "/usr/local/bin/6net"}
+				installUnit(t, o)
+				return asRunning(o, running, process)
+			}
+			slowStart(t, time.Minute, manager...)
+			looks := 0
+			if got, err := UnitStateDir(unit(func(int) ([]string, error) {
+				if looks++; looks < 4 {
+					return before()
+				}
+				return asUnit, nil
+			})); err != nil || got != dir || looks != 4 {
+				t.Errorf("UnitStateDir = %q, %v after %d looks, want %s after 4", got, err, looks, dir)
+			}
+
+			// What it starts is held to the unit as ever.
+			looks = 0
+			_, err := UnitStateDir(unit(func(int) ([]string, error) {
+				if looks++; looks < 4 {
+					return before()
+				}
+				return []string{"/usr/local/bin/6net", "serve", "--state-dir", "/b", "--interface"}, nil
+			}))
+			says(t, err, "was started on /b")
+
+			// One that never starts it is refused for that, and is not said
+			// to run another command.
+			slowStart(t, 10*time.Millisecond, manager...)
+			_, err = UnitStateDir(unit(func(int) ([]string, error) { return before() }))
+			says(t, err, "process 77", "the command it was started with cannot be read")
+			if strings.Contains(err.Error(), "another command") {
+				t.Errorf("the refusal says the process was started with another command:\n%v", err)
+			}
+		})
+	}
+
+	// A command that is no stage of a start is read once.
+	slowStart(t, time.Minute, manager...)
+	for _, argv := range [][]string{asUnit, {"/usr/lib/systemd/systemd", "--user"}, {"(6net)", "serve"}, {"/bin/sh", "-c", "(true)"}} {
+		looks := 0
+		got, err := Options{Process: func(int) ([]string, error) { looks++; return argv, nil }}.process(77)
+		if err != nil || looks != 1 || !slices.Equal(got, argv) {
+			t.Errorf("%q read as %q (%v) in %d looks, want one", argv, got, err, looks)
+		}
+	}
+	// And so is one that cannot be read.
+	looks := 0
+	if _, err := (Options{Process: func(int) ([]string, error) { looks++; return nil, os.ErrPermission }}).process(77); !errors.Is(err, os.ErrPermission) || looks != 1 {
+		t.Errorf("a process that cannot be read: %v in %d looks, want one", err, looks)
 	}
 }
 

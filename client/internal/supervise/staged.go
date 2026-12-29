@@ -241,7 +241,8 @@ const finishTime = 2 * time.Minute
 //  4. the caller's context, the identity and its record, and the enrollment
 //     are looked at again, for the time the stop took: the daemon may have
 //     joined with this enrollment since they were read (UsedEnrollmentError),
-//     or have begun to (ErrJoinBegun);
+//     or have begun to (ErrJoinBegun), or have joined with another that this
+//     install was not told to replace (WouldReplaceError);
 //  5. the identity is discarded, when Options.ReplaceIdentity said so;
 //  6. the enrollment is staged, given to the account the daemon runs as, and
 //     cleared from where it came;
@@ -339,10 +340,15 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			free()
 			return nil, r.unchanged(used, used.remedy()+".")
 		}
-		if s.discard {
-			// The one that is discarded, and named as discarded.
-			s.node, r.s.node = &node, &node
+		r.s.node = &node
+		if !s.discard {
+			would := s.offer.wouldReplace(opts, node)
+			would.Late = true
+			free()
+			return nil, r.unchanged(would, "To keep that identity, run the install again with no enrollment on offer.")
 		}
+		// The one that is discarded, and named as discarded.
+		s.node = &node
 	case !state.IsNotEnrolled(err):
 		// Something is there that cannot be read: it is not discarded, and
 		// nothing is staged beside it.

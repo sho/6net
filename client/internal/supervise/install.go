@@ -1211,13 +1211,14 @@ func (o Options) notLoadedMasked(unitPath string) error {
 
 // ErrUnitDropIn is an install with an enrollment to stage refused because a
 // drop-in of the unit sets ExecStart, cannot be read to see that it sets
-// none, or is no file, which keeps systemd from enabling the unit. It is
+// none, or is one systemd does not enable the unit with: no file, or a file
+// with a section heading that does not end. It is
 // refused before anything is written or stopped (dropInsLeaveCommand).
 var ErrUnitDropIn = errors.New("a drop-in of the unit is in the way of the install")
 
 // dropInsLeaveCommand is nil unless a drop-in of the unit sets ExecStart, one
-// cannot be read to see whether it does, or one of the unit's own is a link
-// that leads nowhere or a directory (ownDropInsAreFiles). It is asked of an
+// cannot be read to see whether it does, or one of the unit's own is one that
+// systemd does not enable the unit with (ownDropInsEnable). It is asked of an
 // install that has an enrollment to stage, on Linux, before anything is
 // written, whether or not a unit is there yet: a drop-in needs none.
 //
@@ -1253,7 +1254,7 @@ func (o Options) dropInsLeaveCommand(unitPath string) error {
 	unit := filepath.Base(unitPath)
 	read, err := dropInsSetNoExecStart(o.Root, unit)
 	if err == nil {
-		err = ownDropInsAreFiles(o.Root, unit)
+		err = ownDropInsEnable(o.Root, unit)
 	}
 	if err == nil {
 		err = o.loadedDropInsSetNoExecStart(unit, read)
@@ -1264,10 +1265,14 @@ func (o Options) dropInsLeaveCommand(unitPath string) error {
 	case errors.Is(err, errDropInsUnasked):
 		// Plain, as systemd not answering is everywhere else in an install.
 		return fmt.Errorf("supervise: of the unit %s, %w. That is asked before an install with an enrollment writes anything. Nothing was written, and nothing was stopped", unit, err)
-	case errors.Is(err, errDropInNoFile):
+	case errors.Is(err, errDropInNoFile), errors.Is(err, errDropInHeading):
+		remedy := "Remove the drop-in"
+		if errors.Is(err, errDropInHeading) {
+			remedy = "End the heading, or remove the drop-in"
+		}
 		return fmt.Errorf("supervise: %w: of the unit %s, %v. `systemctl enable` refuses a unit with such a drop-in, so an install that stopped the service could not start it again. "+
-			"Nothing was written, and nothing was stopped. Remove the drop-in, run `systemctl daemon-reload`, and run the install again",
-			ErrUnitDropIn, unit, err)
+			"Nothing was written, and nothing was stopped. %s, run `systemctl daemon-reload`, and run the install again",
+			ErrUnitDropIn, unit, err, remedy)
 	}
 	return fmt.Errorf("supervise: %w: of the unit %s, %v. systemd starts the service with what a drop-in's ExecStart says, whatever the unit says, "+
 		"so an install that put an enrollment in %s and started the service could not say which daemon it had started, or on which directory. "+
@@ -1429,7 +1434,7 @@ func (o Options) startedOn(p platform, dir string) error {
 	}
 	same, err := sameDirectory(filepath.Clean(on), filepath.Clean(dir))
 	if err != nil {
-		return fmt.Errorf("supervise: %s is running (process %d) on %s, and whether that is %s, which its unit names, cannot be told: %w. %s", unit, pid, terminal.Text(on), dir, err, nothing)
+		return fmt.Errorf("supervise: %s is running (process %d) on %s, and whether that is %s, which its unit names, cannot be told: %w. %s", unit, pid, terminal.Text(on), dir, printable{err}, nothing)
 	}
 	if !same {
 		return fmt.Errorf("supervise: %w: %s names %s, and the daemon that is running (process %d) was started on %s: the unit was changed after that daemon was started, or a drop-in starts it on another directory. "+
@@ -1438,6 +1443,14 @@ func (o Options) startedOn(p platform, dir string) error {
 	}
 	return nil
 }
+
+// printable is an error that is printed without the terminal's controls, for
+// one whose text has a path in it that somebody else wrote. It is still the
+// error it was (errors.Is, errors.As).
+type printable struct{ error }
+
+func (e printable) Error() string { return terminal.Text(e.error.Error()) }
+func (e printable) Unwrap() error { return e.error }
 
 // stateDirFlag reads one word of a command for the flag that names the state
 // directory. Go's flag package takes one dash for two, so `-state-dir` is the
@@ -2234,10 +2247,7 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// case where the person's state directory is the daemon's. Whether that
 	// ends the handoff depends on whether the material is still alive.
 	//
-	// It is read as a file in that directory and nowhere else. The directory
-	// is the account's the daemon runs as, and that account can put a link by
-	// the file's name to any file on the machine: followed, root read the
-	// file the link led to and kept the link as what is staged
+	// It is read as a regular file in that directory, and no link is followed
 	// (state.Store.LoadStagedEnrollment).
 	staged, err := daemon.LoadStagedEnrollment()
 	switch {
@@ -2417,6 +2427,10 @@ func loadSourceEnrollment(opts Options, source string) (state.Enrollment, *os.Fi
 	}
 	if err != nil {
 		return none, nil, fmt.Errorf("supervise: reading %s: %w", source, err)
+	}
+	if dir.Mode()&fs.ModeSymlink != 0 && source == opts.StateDir {
+		return none, nil, fmt.Errorf("supervise: refusing %s: %w. A daemon does not start on a state directory that is named by a link. "+
+			"Nothing was written, and nothing was stopped", source, state.ErrLinkedDir)
 	}
 	person, err := sourceOwner(source, dir)
 	if err != nil {
@@ -2743,8 +2757,12 @@ func (e *OutdatedEnrollmentError) Error() string {
 // WouldReplaceError is an install refused because going on would replace the
 // identity this machine holds: its state directory has a node, a fresh
 // enrollment is on offer, and the install was not told to replace the one with
-// the other (Options.ReplaceIdentity). It is made by reading, before anything
-// is written or stopped.
+// the other (Options.ReplaceIdentity).
+//
+// It is looked for twice, as a used enrollment is (UsedEnrollmentError): by
+// reading, before anything is written or stopped, and with the daemon stopped
+// and the state directory held (Late), for an identity the daemon earned in
+// between.
 //
 // What it says names the option by what it does. How a person asks for it is
 // the calling program's to say, and a program that gives its user no way to
@@ -2763,15 +2781,25 @@ type WouldReplaceError struct {
 	// in it. After that it is no offer, and the same install is a reinstall
 	// that keeps the identity.
 	ExpiresAt string
+	// Late is a refusal of the second look. By then the install had written
+	// the unit, and had stopped the service if it was running: the error this
+	// one is wrapped in says what became of the service. Nothing in the state
+	// directory was changed.
+	Late bool
 }
 
 func (e *WouldReplaceError) Error() string {
+	unchanged := ", and nothing was changed"
+	if e.Late {
+		// What was done follows from whoever looked.
+		unchanged = ""
+	}
 	return fmt.Sprintf(
 		"supervise: %s already holds the identity of node %s, and %s offers a fresh enrollment — "+
-			"an install will not choose between two identities, and nothing was changed. It discards the node "+
+			"an install will not choose between two identities%s. It discards the node "+
 			"this machine is and joins the overlay as the one the new enrollment names only when it is told "+
 			"to replace the identity",
-		e.StateDir, terminal.Text(e.NodeID), e.Offered)
+		e.StateDir, terminal.Text(e.NodeID), e.Offered, unchanged)
 }
 
 // UsedEnrollmentError is an install refused because the enrollment it is
@@ -2898,15 +2926,20 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 		// The refusal carries what it names, and the directory the offer was
 		// read from is not going to be cleared: it is let go of here.
 		offered.close()
-		return nil, &WouldReplaceError{
-			StateDir:  opts.StateDir,
-			NodeID:    node.NodeID,
-			Offered:   offered.origin,
-			ExpiresAt: offered.enrollment.ExpiresAt,
-		}
+		return nil, offered.wouldReplace(opts, node)
 	}
 
 	return &staging{offer: *offered, discard: true, node: &node}, nil
+}
+
+// wouldReplace is the refusal to put the offer in the place of node.
+func (o offer) wouldReplace(opts Options, node state.Node) *WouldReplaceError {
+	return &WouldReplaceError{
+		StateDir:  opts.StateDir,
+		NodeID:    node.NodeID,
+		Offered:   o.origin,
+		ExpiresAt: o.enrollment.ExpiresAt,
+	}
 }
 
 // offeredEnrollment is the fresh material an install would have to discard this

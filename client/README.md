@@ -749,6 +749,11 @@ running on alike, since the unit speaks for neither while the two differ:
 
     the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) was started on /b: the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
 
+systemd names the process a moment before it starts the daemon's program in
+it, and `systemctl restart` returns in between. Until then the command line
+is systemd's own, so it is read again, for up to five seconds. A process that
+has not started the program by then is a refusal that says that.
+
 A service with no process, stopped or failed or between the two, has
 nothing to compare and goes on. A service systemd calls active with no
 process named is a refusal. macOS has no equal to this check: a plist that
@@ -2743,9 +2748,10 @@ directory held:
    device, has let go.
 5. It reads the identity and its record again, now that no daemon is
    changing them, and refuses an enrollment the daemon has used, may have
-   used, or has begun to join with since step 1. Then it looks at the
-   enrollment again, for the time the stop took, and wants a minute of life
-   left.
+   used, or has begun to join with since step 1, and, without
+   `ReplaceIdentity`, any other over an identity earned since then. Then it
+   looks at the enrollment again, for the time the stop took, and wants a
+   minute of life left.
 6. It discards the identity, when it was told to.
 7. It stages the enrollment, gives it to the account the daemon runs as, and
    clears it from where it came.
@@ -2768,6 +2774,12 @@ record does not say the one was claimed with the other. It says what its
 user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
 and install again, to become a new device; or install again once that
 enrollment has run out, to stay the device the machine is.
+
+It is looked for twice, at step 1 and at step 5, as a used enrollment is
+(below). An identity the daemon earned in between with another enrollment is
+refused at step 5 in the same way: the error says so (`Late`), nothing in the
+state directory was changed, and the service is started again on that
+identity.
 
 An enrollment that was used already for the identity that is there is
 refused before that, with or without `ReplaceIdentity`: a
@@ -2950,10 +2962,11 @@ A drop-in that sets anything else is passed over. An install with nothing to
 stage is not asked: it changes nothing in the state directory.
 
 One of the unit's own drop-ins (those in `6net-connector.service.d`) that is
-a link leading nowhere, a directory or a link to a directory is refused at
-the same point and with the same error, in words of its own: `systemctl
-enable` refuses a unit that has one, and an install enables the unit once
-the service is stopped. The refusal names the drop-in and says to remove it.
+a link leading nowhere, a directory, a link to a directory, or a file with a
+section heading that does not end (`[Unit`) is refused at the same point and
+with the same error, in words of its own: `systemctl enable` refuses a unit
+that has one, and an install enables the unit once the service is stopped.
+The refusal names the drop-in and says to remove it, or to end the heading.
 A link to `/dev/null` is no such thing: it is how a drop-in is masked.
 
 The drop-ins are read as systemd reads them, and no others, so that a
@@ -2996,13 +3009,11 @@ the name the file has: systemd writes some names between quotes, with a
 backslash before a `$` or another backslash. A drop-in it names that is not
 there any more sets nothing: an install has systemd read its units again
 before it starts the service. Not being able to ask is a plain refusal, as it
-is for every other question an install puts to systemd. Three things are not
+is for every other question an install puts to systemd. Two things are not
 found: a drop-in under another name of the unit where systemd cannot be asked
-at all (the units are under another root than this machine's); one systemd
-will read by a name the unit does not have yet, by a link made where systemd
-has not read its units since, or where no unit is loaded; and one of the
-unit's own that `systemctl enable` cannot parse, such as one with a section
-heading that does not end (`[Unit`).
+at all (the units are under another root than this machine's); and one
+systemd will read by a name the unit does not have yet, by a link made where
+systemd has not read its units since, or where no unit is loaded.
 
 And the names are half of it. A name says where a path leads now, and not
 where it led when the daemon started. With `--state-dir /srv/link`, and the
