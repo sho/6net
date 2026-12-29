@@ -1946,14 +1946,14 @@ a device removed.
   end of the stream: an answer cut short must not read as a whole one. A
   lease closed for a withdrawal reads the end of the stream, as above.
   `OVERLAY_LEASE_SILENCE` sets another time.
-- **No organisation can take every lease slot.** A gateway carries 64 leases
-  at once. The leases to one organisation's services may hold 32 of them,
+- **No organization can take every lease slot.** A gateway carries 64 leases
+  at once. The leases to one organization's services may hold 32 of them,
   and the next is answered 429 and nothing else, as a lease is when all 64
-  are taken. A lease is charged to the organisation of the service it is
+  are taken. A lease is charged to the organization of the service it is
   made to, from when it is asked for and whether or not its caller has
   connected. It is not charged to whoever asked for it: the lease API is not
   told on whose behalf a lease is asked. So the leases to a service the
-  platform owns are charged to the platform's organisation, whichever
+  platform owns are charged to the platform's organization, whichever
   customer each is for. `OVERLAY_LEASE_ORG_SLOTS` sets another number.
 - **A far end that is gone and not withdrawn.** None of this notices a host
   that has gone away with its access intact. With a lease's far host killed
@@ -2189,7 +2189,7 @@ else comes from the environment:
 | `OVERLAY_UPSTREAM` | The control plane's overlay listener, e.g. `http://control:24081`. Required. |
 | `OVERLAY_INGRESS_SECRET` | Shared with the control plane. Required. |
 | `OVERLAY_LEASE_ADDR` | Lease API bind, e.g. `0.0.0.0:8079`. Never an overlay address. Required. |
-| `OVERLAY_LEASE_ORG_SLOTS` | How many of the gateway's 64 lease slots the leases to one organisation's services may hold. A number from 1 to 64, and 32 where it is not set. Anything else is refused at boot ([below](#when-access-to-an-open-connection-is-withdrawn)). |
+| `OVERLAY_LEASE_ORG_SLOTS` | How many of the gateway's 64 lease slots the leases to one organization's services may hold. A number from 1 to 64, and 32 where it is not set. Anything else is refused at boot ([below](#when-access-to-an-open-connection-is-withdrawn)). |
 | `OVERLAY_LEASE_SILENCE` | How long a lease may go nowhere before the gateway closes it, as `10m` or `90s`: a second or more, and ten minutes where it is not set. Anything else is refused at boot ([below](#when-access-to-an-open-connection-is-withdrawn)). |
 | `OVERLAY_PREAUTH_KEY`, `OVERLAY_ENROLLMENT_ID`, `OVERLAY_NONCE` | First boot only. |
 | `OVERLAY_LEAVE_WITHDRAWN_OPEN` | `1` leaves a connection open when access to it is withdrawn, as gateways before this did. Unset or `0` closes it ([below](#when-access-to-an-open-connection-is-withdrawn)). Anything else is refused at boot. |
