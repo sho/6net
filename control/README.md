@@ -41,8 +41,15 @@ Migration `20261222000100` turns each organization's `/64` into the first
   recovers when its binary is replaced; it does not enrol again.
 
 The database is PostgreSQL 18. The migrations create the `btree_gist`
-extension, so the role that migrates must be allowed to. A pool of 5
-connections is the default (`POOL_SIZE`).
+extension, so the role that migrates must be allowed to.
+
+Each instance keeps a pool of `POOL_SIZE` connections to it, 10 unless set,
+and about two more outside the pool. The default used to be 5, so an instance
+that does not set `POOL_SIZE` now opens up to five more: before you deploy,
+check the server's `max_connections` against the number of instances. Where
+`POOL_SIZE` is set, nothing changes. The job queues can hold 6 connections at
+once between them. With a pool no larger than that, jobs that wait for one
+another can hold all of it, and `GET /healthz` and the API wait with them.
 
 Two listeners:
 
