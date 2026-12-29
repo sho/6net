@@ -28,6 +28,7 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeKey
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.WorldRevision
 
@@ -232,6 +233,52 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
       # node still carrying the old one is a node the head cannot look up.
       assert Repo.get!(Node, node_id).head_node_id == retried.head_node_id
     end
+
+    test "a head node id another node has is answered before the node is written", ctx do
+      {:ok, %{node_id: other_id}} = EnrollmentFlow.register(callback(issued(ctx.scope)))
+      other = Repo.get!(Node, other_id)
+      first = %{ctx.callback | head_node_id: other.head_node_id}
+
+      # Its first registration, which would insert its node.
+      {{:error, inserting}, queries} = queries(fn -> EnrollmentFlow.register(first) end)
+      refute writes_node?(queries)
+      assert %Enrollment{state: :issued, node_id: nil} = reload(ctx.enrollment)
+
+      # A later one, which would move the node it has.
+      assert {:ok, %{node_id: node_id}} = EnrollmentFlow.register(ctx.callback)
+      node = Repo.get!(Node, node_id)
+      {{:error, moving}, queries} = queries(fn -> EnrollmentFlow.register(first) end)
+      refute writes_node?(queries)
+      assert Repo.get!(Node, node_id) == node
+      assert Repo.get!(Node, other_id) == other
+
+      # Each is the error the index itself gives.
+      taken = %{name: "n", user_id: ctx.scope.id, head_node_id: other.head_node_id}
+      {:error, inserted} = %Node{} |> Node.changeset(taken) |> Repo.insert()
+      {:error, moved} = node |> Node.changeset(taken) |> Repo.update()
+
+      assert {inserting.errors, inserting.action} == {inserted.errors, inserted.action}
+      assert {moving.errors, moving.action} == {moved.errors, moved.action}
+      assert [head_node_id: _taken] = moving.errors
+    end
+
+    test "a head node id is looked up only where a node's changes", ctx do
+      {{:ok, %{node_id: node_id}}, queries} =
+        queries(fn -> EnrollmentFlow.register(ctx.callback) end)
+
+      assert Enum.count(queries, &looks_up_head_node_id?/1) == 1
+
+      node = Repo.get!(Node, node_id)
+      {{:ok, renamed}, queries} = queries(fn -> Nodes.rename(ctx.scope, node, "renamed") end)
+      assert renamed.head_node_id == node.head_node_id
+      assert writes_node?(queries)
+      refute Enum.any?(queries, &looks_up_head_node_id?/1)
+    end
+
+    defp writes_node?(queries), do: Enum.any?(queries, &(&1 =~ ~r/^(INSERT INTO|UPDATE) "nodes"/))
+
+    defp looks_up_head_node_id?(query),
+      do: query =~ ~r/^SELECT .* FROM "nodes" .* WHERE .*"head_node_id" = /
 
     test "a new head node id is refused once the enrollment is exchanged", ctx do
       assert {:ok, _answer} = EnrollmentFlow.register(ctx.callback)
