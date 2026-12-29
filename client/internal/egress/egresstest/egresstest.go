@@ -246,6 +246,39 @@ type Rig struct {
 	// was reached and waits for its context to end.
 	reached     chan struct{}
 	reachedOnce *sync.Once
+
+	// reports is how many close reports have reached the control plane, and
+	// mute says that it answers none of them.
+	reports int
+	mute    bool
+}
+
+// MuteReports has the control plane answer no close report from now on.
+func (r *Rig) MuteReports() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mute = true
+}
+
+// Reports is how many close reports have reached the control plane.
+func (r *Rig) Reports() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reports
+}
+
+// reported is a close report reaching the control plane.
+func (r *Rig) reported(request *http.Request) {
+	// Read whole, so that the server sees whoever sent it give up.
+	_, _ = io.Copy(io.Discard, request.Body)
+
+	r.mu.Lock()
+	r.reports++
+	mute := r.mute
+	r.mu.Unlock()
+	if mute {
+		<-request.Context().Done()
+	}
 }
 
 // HoldDials has every onward dial from now on wait for its context to end,
@@ -292,20 +325,24 @@ func New(t testing.TB) *Rig {
 		}
 	}()
 
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/overlay/egress/admit" {
-			fmt.Fprint(w, `{"decision": "admit", "fact_id": "a-fact"}`)
-		}
-	}))
-	t.Cleanup(control.Close)
-	admit := egress.NewAdmitClient(control.Client(), control.URL, "a-credential")
-
 	rig := &Rig{
 		t:       t,
 		bound:   map[netip.AddrPort]*listener{},
 		count:   map[netip.AddrPort]int{},
 		failing: map[netip.AddrPort]string{},
 	}
+
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/overlay/egress/admit":
+			fmt.Fprint(w, `{"decision": "admit", "fact_id": "a-fact"}`)
+		case "/overlay/egress/close":
+			rig.reported(r)
+		}
+	}))
+	t.Cleanup(control.Close)
+	admit := egress.NewAdmitClient(control.Client(), control.URL, "a-credential")
+
 	rig.Relays = &egress.Relays{
 		Listen: rig,
 		Log:    rig.Logf,

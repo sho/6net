@@ -2,6 +2,7 @@ package egress
 
 import (
 	"slices"
+	"sync"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -105,11 +106,19 @@ func (r *Relays) Retry() {
 
 // StopAll closes every listener and the tunnels open through it, as the node
 // does when it stops, and leaves nothing for Retry to bind.
+//
+// They are closed together, so the wait for close reports is the slowest
+// exit's and not the sum of them: stopWait at most, however many exits there
+// are.
 func (r *Relays) StopAll() {
 	r.unbound = nil
-	for _, l := range r.serving() {
-		r.stop(l)
+
+	var stopping sync.WaitGroup
+	for _, serving := range r.running {
+		stopping.Go(serving.Stop)
 	}
+	stopping.Wait()
+	clear(r.running)
 }
 
 // bind binds each listener and serves on it. cfg is the document's, so a

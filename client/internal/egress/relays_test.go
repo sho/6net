@@ -1,6 +1,7 @@
 package egress_test
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -268,4 +269,92 @@ func TestStoppingClosesEveryExit(t *testing.T) {
 	second.Ends("after the node stopped")
 	rig.Gone(inAcme, 8443, "an exit of a node that stopped")
 	rig.Gone(inBeta, 8443, "an exit of a node that stopped")
+}
+
+// The exits of a node that stops are closed together. Each waits for its
+// tunnels' close reports, and with a control plane that answers none of them
+// that is as long as a report has: many exits take about as long as one, and
+// every one of their reports is sent.
+func TestStoppingManyExitsTakesAboutAsLongAsStoppingOne(t *testing.T) {
+	stopped := func(exits int) time.Duration {
+		rig := egresstest.New(t)
+		rig.MuteReports()
+
+		var named []egresstest.Exit
+		for i := range exits {
+			named = append(named, egresstest.Exit{Org: fmt.Sprintf("org-%d", i), Address: fmt.Sprintf("fd06:6e7:0:%x::a", i+1), Port: 8443})
+		}
+		rig.Relays.Apply(document(named...))
+		var open []*egresstest.Tunnel
+		for _, exit := range named {
+			tunnel := rig.Open(exit.Address, 8443, "example.test:443")
+			tunnel.Flows("through " + exit.Org)
+			open = append(open, tunnel)
+		}
+
+		began := time.Now()
+		rig.Relays.StopAll()
+		took := time.Since(began)
+
+		for i, exit := range named {
+			open[i].Ends("after the node stopped, through " + exit.Org)
+			rig.Gone(exit.Address, 8443, "the exit of "+exit.Org+", on a node that stopped")
+		}
+		if reports := rig.Reports(); reports != exits {
+			t.Errorf("%d close report(s) were sent for %d exits with a tunnel each", reports, exits)
+		}
+		return took
+	}
+
+	one, many := stopped(1), stopped(6)
+	if one < time.Second {
+		t.Fatalf("one exit was stopped in %s, so nothing waited for a report and nothing is learned", one)
+	}
+	if many > one*3/2 {
+		t.Errorf("six exits were stopped in %s and one in %s: they were not stopped together", many.Round(time.Millisecond), one.Round(time.Millisecond))
+	}
+}
+
+// An exit that was withdrawn and is approved again is bound again, and an
+// exit that was closed is said to be once.
+func TestAnExitApprovedAgainIsBoundAgain(t *testing.T) {
+	rig := egresstest.New(t)
+
+	rig.Relays.Apply(document(acme, beta))
+	rig.Relays.Apply(document(acme))
+	rig.Gone(inBeta, 8443, "the exit whose approval was withdrawn")
+	rig.Relays.Apply(document(acme, beta))
+
+	rig.Open(inBeta, 8443, "example.test:443").Flows("through the exit that was approved again")
+	if binds := rig.Binds(inBeta, 8443); binds != 2 {
+		t.Errorf("the exit was bound %d time(s), want once for each approval", binds)
+	}
+	if said := rig.Said("egress: closed beta"); said != 1 {
+		t.Errorf("the node said %d times that it closed the exit, want once: %q", said, rig.Lines())
+	}
+}
+
+// Trying a missing exit again is about that exit alone. One that is serving
+// is not closed, bound again or said not to be bound.
+func TestTryingAMissingExitAgainLeavesAServingOneAlone(t *testing.T) {
+	rig := egresstest.New(t)
+	rig.Unbindable(inBeta, 8443, "not up")
+
+	rig.Relays.Apply(document(acme, beta))
+	held := rig.Open(inAcme, 8443, "example.test:443")
+	rig.Relays.Retry()
+	rig.Relays.Retry()
+
+	held.Flows("after the other exit was tried again")
+	if binds := rig.Binds(inAcme, 8443); binds != 1 {
+		t.Errorf("the exit that is serving was bound %d times, want once", binds)
+	}
+	for _, words := range []string{"egress: acme [" + inAcme + "]:8443 is not bound", "egress: closed acme"} {
+		if rig.Said(words) != 0 {
+			t.Errorf("the node said %q of an exit that is serving: %q", words, rig.Lines())
+		}
+	}
+	if binds := rig.Binds(inBeta, 8443); binds != 0 {
+		t.Errorf("the exit that cannot be bound was bound %d time(s), so nothing was tried again", binds)
+	}
 }
