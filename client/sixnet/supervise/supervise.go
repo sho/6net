@@ -45,6 +45,13 @@ var (
 	// holding another, which the error names. A service whose daemon the
 	// table shows on no other directory is not refused. Linux only.
 	ErrDaemonElsewhere = internal.ErrDaemonElsewhere
+	// ErrJoinBegun is an Install with Options.ReplaceIdentity refused because
+	// the state directory holds no identity yet, the enrollment on offer is
+	// staged there already, and a daemon has begun to join with it. It is
+	// made before anything is written or stopped, or, when the join began
+	// while the install ran, with the daemon stopped and before the state
+	// directory is changed: the service is then started again.
+	ErrJoinBegun = internal.ErrJoinBegun
 )
 
 type (
@@ -59,6 +66,21 @@ type (
 	// set. Its text names no command-line flag: a program that gives its
 	// user one says so itself, from what the error carries (errors.As).
 	WouldReplaceError = internal.WouldReplaceError
+	// UsedEnrollmentError is an Install refused because the enrollment it
+	// is offered was used already for the identity the machine holds, by
+	// the daemon's own record of it, or may have been. It is refused with
+	// or without Options.ReplaceIdentity, and carries which copy to delete
+	// (errors.As). It is made before anything is written or stopped, or,
+	// when the daemon joined with the enrollment while the install ran,
+	// with the daemon stopped and before the state directory is changed
+	// (Late): the service is then started again.
+	UsedEnrollmentError = internal.UsedEnrollmentError
+	// OutdatedEnrollmentError is an Install refused because the enrollment
+	// in its environment carries no date, a copy of it is staged in the
+	// state directory, and the date on that copy has passed. It is refused
+	// before anything is written, and carries the node the machine is, if
+	// it is one (errors.As).
+	OutdatedEnrollmentError = internal.OutdatedEnrollmentError
 )
 
 // Install installs and activates the connector's system service unit.

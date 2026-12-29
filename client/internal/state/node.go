@@ -1,10 +1,12 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 
 	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -108,6 +110,53 @@ func (s *Store) LoadNode() (Node, error) {
 			return Node{}, ErrNotEnrolled
 		}
 		return Node{}, err
+	}
+	if node.NodeCredential == "" {
+		return Node{}, ErrNotEnrolled
+	}
+	return node, nil
+}
+
+// ErrNodeNotAFile is an identity that is not a file in the state directory
+// itself: a symbolic link by its name, a directory, a pipe, a socket, or a
+// file that has another name as well.
+var ErrNodeNotAFile = errors.New("the identity is not a regular file in the state directory")
+
+// maxNode bounds what LoadNodeInPlace reads. An identity is a few hundred
+// bytes, and the gateway's CA certificates (Node.CAPEM) on top of them, which
+// are a few thousand more.
+const maxNode = 1 << 20
+
+// LoadNodeInPlace is LoadNode for a reader that is not the account the
+// directory belongs to: an install, which runs as root and reads the identity
+// in the directory of the account the daemon runs as.
+//
+// What it reads is a regular file in the directory itself, with the one name,
+// and no link is followed (readRegular). Anything else by the name is
+// ErrNodeNotAFile, and never ErrNotEnrolled: an install that took it for no
+// identity would stage an enrollment over one.
+//
+// A file that does not parse is said to be no identity, by where it stops
+// being one and with nothing of what is in it.
+func (s *Store) LoadNodeInPlace() (Node, error) {
+	path := filepath.Join(s.Dir, nodeFile)
+	data, err := s.readRegular(nodeFile, maxNode)
+	// readRegular answers the error itself, never one that wraps it.
+	other, notRegular := err.(*notRegularError)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return Node{}, ErrNotEnrolled
+	case notRegular:
+		return Node{}, fmt.Errorf("%w: %s is %s", ErrNodeNotAFile, path, other.kind)
+	case errors.Is(err, errTooLarge):
+		return Node{}, fmt.Errorf("%s is larger than any identity", path)
+	case err != nil:
+		return Node{}, err
+	}
+	// The default before the decode, as in LoadNode.
+	node := Node{LastRevision: NoRevision}
+	if err := json.Unmarshal(data, &node); err != nil {
+		return Node{}, fmt.Errorf("parsing %s: it is not an identity as this program writes one%s", path, whereInJSON(err))
 	}
 	if node.NodeCredential == "" {
 		return Node{}, ErrNotEnrolled
