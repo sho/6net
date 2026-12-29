@@ -219,7 +219,13 @@ defmodule Sixnet.Overlay.KindsTest do
         assert Kinds.reach(service) == reach
         assert Kinds.for_gateway?(service) == gateway?
         assert Kinds.for_others?(service) == others?
+        # Withdrawn, it may be entered again as another kind only where it
+        # says who reaches it: that is a kind its tenant put there.
+        assert Kinds.rekindable?(service) == (reach != :closed)
       end
+
+      refute Kinds.rekindable?(%{kind: "printer"})
+      refute Kinds.rekindable?("printer")
     end
 
     test "is carried only as a socket that is the gateway's alone" do
@@ -239,6 +245,7 @@ defmodule Sixnet.Overlay.KindsTest do
         assert Kinds.forwardable?(service) == Kinds.forwardable?(kind)
         assert Kinds.for_gateway?(service) == Kinds.for_gateway?(kind)
         assert Kinds.for_others?(service) == Kinds.for_others?(kind)
+        assert Kinds.rekindable?(service) == Kinds.rekindable?(kind)
       end
     end
 

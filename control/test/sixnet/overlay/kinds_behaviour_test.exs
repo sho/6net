@@ -740,20 +740,25 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     # that has the same pair. It must answer every question as that one was
     # recorded answering, but where the table below says otherwise: answers
     # that belong to the nine's own rows and are never carried.
-    @never_another_kind [withdrawn_then_a_desk_door_on_its_port: "409 port_taken"]
+    #
+    # A runner's door is the server's and its port is never another kind's. A
+    # service that says it is the gateway's alone was put by its tenant, and
+    # withdrawn, its port is taken by the one declaration that may take a
+    # withdrawn service's, as a withdrawn `api`'s or `ssh`'s is.
+    @a_tenants_to_take [withdrawn_then_a_desk_door_on_its_port: "200 declared"]
 
     for {reach, carry, twin, owner, apart} <- [
-          {"open", "none", "api, on a person's device", :person, @never_another_kind},
-          {"owner", "none", "ssh", :person, @never_another_kind},
-          {"gateway", "socket", "vmrunner", :machine, []},
+          {"open", "none", "api, on a person's device", :person, []},
+          {"owner", "none", "ssh", :person, []},
+          {"gateway", "socket", "vmrunner", :machine, @a_tenants_to_take},
           # The gateway's alone and not carried: as the runner's door, unmarked.
-          {"gateway", "none", "vmrunner", :machine, [forwardable: false]},
+          {"gateway", "none", "vmrunner", :machine, [forwardable: false] ++ @a_tenants_to_take},
           # A socket is the gateway's alone: beside any other reach it is not
           # carried, and the service is otherwise what its reach says.
-          {"open", "socket", "api, on a person's device", :person, @never_another_kind},
-          {"owner", "socket", "ssh", :person, @never_another_kind},
+          {"open", "socket", "api, on a person's device", :person, []},
+          {"owner", "socket", "ssh", :person, []},
           # A word for `carry` this release does not know is not `socket`.
-          {"gateway", "pipe", "vmrunner", :machine, [forwardable: false]}
+          {"gateway", "pipe", "vmrunner", :machine, [forwardable: false] ++ @a_tenants_to_take}
         ] do
       test "reach #{reach}, carry #{carry}: as #{twin}", ctx do
         {reach, carry, twin} = {unquote(reach), unquote(carry), unquote(twin)}
@@ -772,10 +777,10 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     # API's own door and approved in the one call: every pair of answers a
     # definition may hold. Nothing is written to the ledger by the test.
     for {reach, carry, twin, owner, apart} <- [
-          {"open", "none", "api, on a person's device", :person, @never_another_kind},
-          {"owner", "none", "ssh", :person, @never_another_kind},
-          {"gateway", "socket", "vmrunner", :machine, []},
-          {"gateway", "none", "vmrunner", :machine, [forwardable: false]}
+          {"open", "none", "api, on a person's device", :person, []},
+          {"owner", "none", "ssh", :person, []},
+          {"gateway", "socket", "vmrunner", :machine, @a_tenants_to_take},
+          {"gateway", "none", "vmrunner", :machine, [forwardable: false] ++ @a_tenants_to_take}
         ] do
       test "defined by the tenant with reach #{reach}, carry #{carry}, and put by it: as #{twin}",
            ctx do

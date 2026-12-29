@@ -33,10 +33,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
   def run(%{"tests" => []}, _network, _opts), do: {:ok, 0}
 
   def run(%{"tests" => tests} = policy, %Network{} = network, opts) when is_list(tests) do
+    places = places(policy, network, opts)
+
     failures =
       tests
       |> Enum.with_index()
-      |> Enum.flat_map(&run_one(&1, policy, network, opts))
+      |> Enum.flat_map(&run_one(&1, policy, places, opts))
 
     if failures == [] do
       {:ok, length(tests)}
@@ -50,11 +52,10 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp run_one(
          {%{"src" => src_sel, "proto" => proto, "accept" => accepts, "deny" => denies}, idx},
          policy,
-         network,
+         places,
          opts
        ) do
-    {aug_opts, src_cidrs, target_map} =
-      augment_for_test(src_sel, accepts ++ denies, policy, network, opts)
+    {aug_opts, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places, opts)
 
     # `allowed?/5` reads the edges whose source is one of `src_cidrs`, by the
     # same string, and no other edge: those are the ones built.
@@ -114,28 +115,30 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp proto_matches?(nil, proto), do: proto in [6, 17, 58]
   defp proto_matches?(e_proto, proto), do: e_proto == proto
 
-  defp augment_for_test(src_sel, targets, policy, network, opts) do
-    base_grants = Enum.filter(opts.grants, &(&1.status == :active))
-    base_claims = Map.get(opts, :claims, %{})
-    subjects_by_handle = Map.get(opts, :subjects_by_handle, %{})
+  # What every test starts from: the organization's places, each as a test's
+  # selectors read it. It is the same for every test of a run, so it is made
+  # once. A test adds the devices it synthesises to its own copy, and no test
+  # sees another's.
+  defp places(policy, network, opts) do
+    grants = Enum.filter(opts.grants, &(&1.status == :active))
+    claims = Map.get(opts, :claims, %{})
     links_by_id = Map.get(opts, :links_by_id, %{})
-    link_ceilings = Map.get(opts, :link_ceilings, %{})
-    hosts = Map.get(policy, "hosts", %{})
 
-    used_indices = MapSet.new(base_grants, & &1.host_index)
-
-    state = %{
-      grants: base_grants,
-      claims: base_claims,
+    %{
+      grants: grants,
+      endpoints: Enum.map(grants, &endpoint(&1, claims, links_by_id)),
+      claims: claims,
       links_by_id: links_by_id,
-      link_ceilings: link_ceilings,
-      used_indices: used_indices,
+      link_ceilings: Map.get(opts, :link_ceilings, %{}),
+      used_indices: MapSet.new(grants, & &1.host_index),
       next_synthetic: 0xFFFF_0000,
-      hosts: hosts,
-      subjects_by_handle: subjects_by_handle,
+      hosts: Map.get(policy, "hosts", %{}),
+      subjects_by_handle: Map.get(opts, :subjects_by_handle, %{}),
       network: network
     }
+  end
 
+  defp augment_for_test(src_sel, targets, state, opts) do
     {src_cidrs, state} = ensure_endpoint(src_sel, :src, state)
 
     {target_map, state} =
@@ -184,41 +187,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
   end
 
   defp matching_cidrs(selector, state) do
-    grants = state.grants
-    claims = state.claims
+    endpoints = state.endpoints
     hosts = state.hosts
-    links_by_id = state.links_by_id
-
-    endpoints =
-      Enum.map(grants, fn grant ->
-        %Postgrex.INET{address: addr_tuple} =
-          Prefix.address(grant.organization.overlay_prefix, grant.host_index)
-
-        claim = Map.get(claims, grant.node_id, %{})
-        link_info = grant.link_id && Map.get(links_by_id, grant.link_id)
-        provider_slug = link_info && link_info.provider_slug
-
-        source_label =
-          if provider_slug,
-            do: String.trim_trailing(grant.dns_label, "." <> provider_slug),
-            else: nil
-
-        %{
-          dns_label: grant.dns_label,
-          addr_tuple: addr_tuple,
-          cidr: "#{:inet.ntoa(addr_tuple)}/128",
-          user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
-          handle:
-            if(is_nil(grant.link_id),
-              do: claim[:handle] && String.downcase(claim[:handle]),
-              else: nil
-            ),
-          tags: MapSet.new(grant.tags || []),
-          link_id: grant.link_id,
-          link_provider_slug: provider_slug,
-          link_source_label: source_label
-        }
-      end)
 
     local = Enum.filter(endpoints, &is_nil(&1.link_id))
 
@@ -271,6 +241,38 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
         Enum.map(matched, & &1.cidr)
     end
+  end
+
+  # A place as a test's selectors read it: its address as an edge writes it,
+  # whose it is, its tags, and the link that brought it.
+  defp endpoint(%NodeGrant{} = grant, claims, links_by_id) do
+    %Postgrex.INET{address: addr_tuple} =
+      Prefix.address(grant.organization.overlay_prefix, grant.host_index)
+
+    claim = Map.get(claims, grant.node_id, %{})
+    link_info = grant.link_id && Map.get(links_by_id, grant.link_id)
+    provider_slug = link_info && link_info.provider_slug
+
+    source_label =
+      if provider_slug,
+        do: String.trim_trailing(grant.dns_label, "." <> provider_slug),
+        else: nil
+
+    %{
+      dns_label: grant.dns_label,
+      addr_tuple: addr_tuple,
+      cidr: "#{:inet.ntoa(addr_tuple)}/128",
+      user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
+      handle:
+        if(is_nil(grant.link_id),
+          do: claim[:handle] && String.downcase(claim[:handle]),
+          else: nil
+        ),
+      tags: MapSet.new(grant.tags || []),
+      link_id: grant.link_id,
+      link_provider_slug: provider_slug,
+      link_source_label: source_label
+    }
   end
 
   defp add_synthetic_for_selector(selector, state) do
@@ -370,11 +372,6 @@ defmodule Sixnet.Overlay.Policy.Tester do
       status: :active
     }
 
-    %Postgrex.INET{address: addr_tuple} =
-      Prefix.address(state.network.overlay_prefix, host_index)
-
-    cidr = "#{:inet.ntoa(addr_tuple)}/128"
-
     claims =
       if claim_info.user_id || claim_info.handle do
         Map.put(state.claims, node_id, %{user_id: claim_info.user_id, handle: claim_info.handle})
@@ -382,15 +379,20 @@ defmodule Sixnet.Overlay.Policy.Tester do
         state.claims
       end
 
+    # The new device is read as the places are, with the claim just made for
+    # it, and stands ahead of them as its grant does.
+    endpoint = endpoint(grant, claims, state.links_by_id)
+
     new_state = %{
       state
       | grants: [grant | state.grants],
+        endpoints: [endpoint | state.endpoints],
         claims: claims,
         used_indices: used,
         next_synthetic: next_syn
     }
 
-    {cidr, new_state}
+    {endpoint.cidr, new_state}
   end
 
   defp find_free_index(idx, used) do

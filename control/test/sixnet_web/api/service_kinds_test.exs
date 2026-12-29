@@ -74,12 +74,35 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
                  call!(ctx.credential, :put, "/service-kinds/k_#{reach}", 200, %{reach: reach})
       end
 
-      assert %{"carry" => "none"} =
+      # A port said as null is no port, which is how a definition reads back.
+      assert %{"carry" => "none", "port" => nil} =
                call!(ctx.credential, :put, "/service-kinds/said", 200, %{
                  reach: "open",
-                 carry: nil,
                  port: nil
                })
+    end
+
+    test "the definition is the body's: what the address says after ? is not read", ctx do
+      # With nothing in the body there is no reach, whatever the query says.
+      for query <- ["reach=open", "reach=gateway&carry=socket&port=9100"] do
+        assert call!(ctx.credential, :put, "/service-kinds/asked?#{query}", 422, %{}) ==
+                 %{"error" => "invalid"}
+      end
+
+      assert Repo.all(ServiceKind) == []
+
+      # And beside a body, the body's answers are the definition.
+      assert %{"name" => "asked", "reach" => "open", "carry" => "none", "port" => nil} =
+               call!(
+                 ctx.credential,
+                 :put,
+                 "/service-kinds/asked?reach=gateway&carry=socket&port=9100",
+                 200,
+                 %{reach: "open"}
+               )
+
+      assert [%ServiceKind{name: "asked", reach: :open, carry: :none, port: nil}] =
+               Repo.all(ServiceKind)
     end
 
     test "the same definition again is the one there is, and records nothing", ctx do
@@ -150,6 +173,13 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
             %{reach: ["open"]},
             %{reach: "open", carry: "pipe"},
             %{reach: "open", carry: true},
+            # Said, it is one of its two words: not null, false or nothing.
+            %{reach: "open", carry: nil},
+            %{reach: "open", carry: false},
+            %{reach: "open", carry: ""},
+            %{reach: "open", carry: 0},
+            %{reach: "open", carry: ["none"]},
+            %{reach: "gateway", carry: nil},
             %{reach: "open", port: 0},
             %{reach: "open", port: 65_536},
             %{reach: "open", port: -1},
@@ -393,7 +423,7 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
       end
     end
 
-    test "what belongs to other kinds is 422 invalid: a destination, an install, rekind, a door's word",
+    test "what belongs to other kinds is 422 invalid: a destination, an install, a door's word",
          ctx do
       define!(ctx, "printer", %{reach: "open"})
       node = machine_node!(ctx.credential, ctx.network)
@@ -401,7 +431,6 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
       for extra <- [
             %{destination: "10.0.0.5:5432"},
             %{desk_machine_id: UUIDv7.generate()},
-            %{rekind: true},
             %{approve: "desk_door"},
             %{approve: "yes"},
             %{rekind: "true"}
@@ -416,6 +445,13 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
       # Said as what they are when absent, they are no refusal.
       assert {200, %{"state" => "declared"}} =
                put(ctx, node, 9100, %{kind: "printer", rekind: false, approve: false})
+
+      # Nor is `rekind` on a port that holds nothing, as for one of the nine.
+      assert {200, %{"state" => "declared", "kind" => "printer"}} =
+               put(ctx, node, 9101, %{kind: "printer", rekind: true})
+
+      assert {200, %{"state" => "declared", "kind" => "api"}} =
+               put(ctx, node, 9102, %{kind: "api", rekind: true})
     end
 
     test "a word the tenant has not defined is 422 invalid, another tenant's included", ctx do
@@ -596,7 +632,7 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
 
   describe "the port of a withdrawn service of a tenant's kind" do
     for {reach, twin} <- [{"open", "api"}, {"owner", "ssh"}] do
-      test "reach #{reach}: it keeps its port for that kind, where a withdrawn #{twin} is anybody's again",
+      test "reach #{reach}: its page and the Allow keep it for that kind, where a withdrawn #{twin} is offered again",
            ctx do
         {reach, twin} = {unquote(reach), unquote(twin)}
         define!(ctx, "printer", %{reach: reach})
@@ -624,26 +660,7 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
               )
               |> short()
 
-            # As each of the nine, with and without the word that lets a
-            # withdrawn service become another kind.
-            as_others =
-              for other <- @nine, other != kind, rekind <- [false, true] do
-                answer = put(ctx, node, 9100, %{kind: other, rekind: rekind})
-                # Put back as it was for the next.
-                with {200, %{"id" => taken}} <- answer do
-                  call!(ctx.credential, :delete, "#{ctx.base}/services/#{taken}", 200)
-                end
-
-                {other, rekind, short(answer)}
-              end
-
-            {kind,
-             %{
-               page: page["kinds"],
-               withdrawn: page["withdrawn"]["kind"],
-               allow: allow,
-               as_others: as_others
-             }}
+            {kind, %{page: page["kinds"], withdrawn: page["withdrawn"]["kind"], allow: allow}}
           end
 
         own = answers["printer"]
@@ -651,19 +668,171 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
         assert own.withdrawn == "printer"
         assert own.allow == {409, "port_taken", "printer", true}
 
-        assert Enum.uniq(for {_other, _rekind, answer} <- own.as_others, do: answer) --
-                 [{409, "port_taken", "printer", true}, {422, "kind_not_allowed", nil, nil}] == []
-
-        assert {409, "port_taken", "printer", true} in for(
-                 {_o, _r, answer} <- own.as_others,
-                 do: answer
-               )
-
         # The twin, withdrawn: the page offers a kind, the Allow brings it back.
         its_twin = answers[twin]
         assert twin in its_twin.page
         assert {200, nil, nil, nil} = its_twin.allow
       end
+    end
+
+    test "an Allow names one of the nine: a tenant's own word is 422 invalid, wherever it is asked",
+         ctx do
+      define!(ctx, "printer", %{reach: "open"})
+      person = member!(ctx.credential, ctx.network)
+      as_person = acting(person)
+      from = node!(ctx.network, %{user_id: person})
+      node = node!(ctx.network, %{user_id: person})
+
+      # On a port that holds nothing, and on one whose `printer` was removed.
+      id = put!(ctx, node, 9101, %{kind: "printer", approve: true})
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+
+      for port <- [9100, 9101] do
+        refusal = refusal!(ctx, from, node, port)
+        allow = "#{ctx.base}/refusals/#{refusal}/allow"
+
+        for reach <- ~w(all_my_machines this_machine), word <- ~w(printer never_defined) do
+          assert call!(ctx.credential, :post, allow, 422, %{kind: word, reach: reach}, as_person) ==
+                   %{"error" => "invalid"},
+                 "#{port} #{word} #{reach}"
+        end
+      end
+
+      # Nothing was declared by any of them, and the free port takes an `api` by an Allow.
+      assert [%NodeService{id: ^id, kind: "printer", status: :removed}] =
+               Repo.all(NodeService |> where([s], s.node_id == ^node))
+
+      refusal = refusal!(ctx, from, node, 9100)
+
+      assert {200, nil, nil, nil} =
+               ctx.credential
+               |> call(
+                 :post,
+                 "#{ctx.base}/refusals/#{refusal}/allow",
+                 %{kind: "api", reach: "all_my_machines"},
+                 as_person
+               )
+               |> short()
+    end
+
+    # Each of the nine put on the port of a withdrawn `printer`, without the
+    # word that lets a withdrawn service become another kind and with it, and
+    # the same on the port of a withdrawn `api` of the same node. A port is
+    # used once, so each put finds the withdrawn service as it was left.
+    for reach <- ~w(open owner gateway), retired? <- [false, true] do
+      @tag reach: reach, retired: retired?
+      test "reach #{reach}#{if retired?, do: ", retired"}: without rekind it is kept for that kind, and with it another kind takes it as it takes a withdrawn api's",
+           %{reach: reach, retired: retired?} = ctx do
+        define!(ctx, "printer", %{reach: reach})
+        node = machine_node!(ctx.credential, ctx.network)
+
+        withdrawn =
+          for {other, at} <- Enum.with_index(@nine), kind <- ["printer", "api"], into: %{} do
+            port = 9200 + 2 * at + if(kind == "api", do: 1, else: 0)
+            id = put!(ctx, node, port, %{kind: kind, approve: true})
+            call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+            {{other, kind}, {port, id}}
+          end
+
+        if retired?, do: call!(ctx.credential, :delete, "/service-kinds/printer", 200)
+
+        for other <- @nine do
+          {port, id} = withdrawn[{other, "printer"}]
+          {beside, _id} = withdrawn[{other, "api"}]
+
+          # Without the word: kept, whatever is put. What a client never puts
+          # is refused before the port is read, as it is on a free port.
+          kept = short(put(ctx, node, port, %{kind: other}))
+
+          assert kept == {409, "port_taken", "printer", true} or
+                   (elem(kept, 0) != 200 and
+                      kept == short(put(ctx, node, 9300 + port, %{kind: other}))),
+                 "#{other}: #{inspect(kept)}"
+
+          assert %NodeService{kind: "printer", status: :removed, reach: ^reach} =
+                   Repo.get!(NodeService, id)
+
+          # With it: as the same put on the port of a withdrawn `api`.
+          taken = put(ctx, node, port, %{kind: other, rekind: true})
+
+          if other != "api" do
+            assert short(taken) ==
+                     ctx
+                     |> put(node, beside, %{kind: other, rekind: true})
+                     |> short()
+                     |> in_the_word_of("printer"),
+                   other
+          end
+
+          case taken do
+            {200, body} ->
+              # The same service, of the new kind, with no answer of the old.
+              assert %{"id" => ^id, "kind" => ^other, "state" => "declared"} = body
+
+              assert %NodeService{status: :declared, reach: nil, carry: nil} =
+                       Repo.get!(NodeService, id)
+
+              declared = List.last(events(id))
+              assert %{"kind" => ^other, "rekinded_from" => "printer"} = declared
+              refute Map.has_key?(declared, "reach") or Map.has_key?(declared, "carry")
+
+            {_refused, _body} ->
+              assert %NodeService{kind: "printer", status: :removed, reach: ^reach} =
+                       Repo.get!(NodeService, id)
+          end
+        end
+
+        # A machine's node takes an `api` and an `ssh`, so the port was taken.
+        for other <- ~w(api ssh) do
+          {_port, id} = withdrawn[{other, "printer"}]
+          assert %NodeService{status: :declared} = Repo.get!(NodeService, id)
+          assert service(ctx, id)["kind"] == other
+        end
+
+        # And put as itself: again while it is defined, never once retired.
+        {port, _id} = withdrawn[{"gateway", "printer"}]
+
+        assert short(put(ctx, node, port, %{kind: "printer"})) ==
+                 if(retired?,
+                   do: {409, "kind_retired", nil, nil},
+                   else: {200, nil, nil, nil}
+                 )
+      end
+    end
+
+    test "a retired kind's port is not kept for good: rekind takes it, and the service is the same one",
+         ctx do
+      define!(ctx, "oldkind", %{reach: "open"})
+      node = machine_node!(ctx.credential, ctx.network)
+      id = put!(ctx, node, 9100, %{kind: "oldkind", approve: true})
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      call!(ctx.credential, :delete, "/service-kinds/oldkind", 200)
+
+      assert put(ctx, node, 9100, %{kind: "oldkind"}) == {409, %{"error" => "kind_retired"}}
+
+      assert put(ctx, node, 9100, %{kind: "api"}) ==
+               {409, %{"error" => "port_taken", "kind" => "oldkind", "withdrawn" => true}}
+
+      assert {200, %{"id" => ^id, "kind" => "api", "state" => "approved"}} =
+               put(ctx, node, 9100, %{kind: "api", rekind: true, approve: true})
+
+      # From here it is an `api` as any other: removed, and put again.
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      assert {200, %{"id" => ^id, "kind" => "api"}} = put(ctx, node, 9100, %{kind: "api"})
+    end
+
+    test "a live one keeps its port, whatever the put says", ctx do
+      define!(ctx, "printer", %{reach: "open"})
+      node = machine_node!(ctx.credential, ctx.network)
+      id = put!(ctx, node, 9100, %{kind: "printer", approve: true})
+
+      for body <- [%{kind: "api"}, %{kind: "api", rekind: true}, %{kind: "ssh", rekind: true}] do
+        assert put(ctx, node, 9100, body) ==
+                 {409, %{"error" => "port_taken", "kind" => "printer", "destination" => nil}}
+      end
+
+      assert %NodeService{kind: "printer", status: :approved, reach: "open"} =
+               Repo.get!(NodeService, id)
     end
 
     test "put again as itself, it is entered again on its own history and waits for approval",
@@ -687,19 +856,86 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
       end
     end
 
-    test "as another of the tenant's kinds it is 409 port_taken, live or withdrawn", ctx do
+    test "as another of the tenant's kinds it is 409 port_taken, live or withdrawn, until the put says rekind",
+         ctx do
       define!(ctx, "printer", %{reach: "open"})
-      define!(ctx, "scanner", %{reach: "open"})
+      define!(ctx, "scanner", %{reach: "gateway", carry: "socket"})
       node = machine_node!(ctx.credential, ctx.network)
       id = put!(ctx, node, 9100, %{kind: "printer", approve: true})
 
-      assert put(ctx, node, 9100, %{kind: "scanner"}) ==
-               {409, %{"error" => "port_taken", "kind" => "printer", "destination" => nil}}
+      for body <- [%{kind: "scanner"}, %{kind: "scanner", rekind: true}] do
+        assert put(ctx, node, 9100, body) ==
+                 {409, %{"error" => "port_taken", "kind" => "printer", "destination" => nil}}
+      end
 
       call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
 
       assert put(ctx, node, 9100, %{kind: "scanner"}) ==
                {409, %{"error" => "port_taken", "kind" => "printer", "withdrawn" => true}}
+
+      # With the word: the same service, of the new kind and with its answers.
+      assert {200, %{"id" => ^id, "kind" => "scanner", "state" => "declared"}} =
+               put(ctx, node, 9100, %{kind: "scanner", rekind: true})
+
+      assert %NodeService{kind: "scanner", reach: "gateway", carry: "socket"} =
+               Repo.get!(NodeService, id)
+
+      assert %{"rekinded_from" => "printer", "reach" => "gateway", "carry" => "socket"} =
+               List.last(events(id))
+    end
+
+    # A tenant's kind put with `rekind` on the port of a withdrawn service of
+    # each kind a client may put on this node, and of another of its own.
+    for reach <- ~w(open owner gateway) do
+      @tag reach: reach
+      test "reach #{reach}: put with rekind, it takes the port of a withdrawn service as one of the nine does",
+           %{reach: reach} = ctx do
+        define!(ctx, "printer", %{reach: reach})
+        define!(ctx, "plotter", %{reach: "open"})
+        node = machine_node!(ctx.credential, ctx.network)
+
+        taken =
+          for {held, at} <- Enum.with_index(@nine ++ ["plotter"]),
+              {200, %{"id" => id}} <- [put(ctx, node, 9400 + at, %{kind: held, approve: true})] do
+            call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+
+            assert put(ctx, node, 9400 + at, %{kind: "printer"}) ==
+                     {409, %{"error" => "port_taken", "kind" => held, "withdrawn" => true}}
+
+            assert {200, %{"id" => ^id, "kind" => "printer", "state" => "approved"}} =
+                     put(ctx, node, 9400 + at, %{kind: "printer", rekind: true, approve: true})
+
+            assert %NodeService{kind: "printer", reach: ^reach, carry: "none", destination: nil} =
+                     Repo.get!(NodeService, id)
+
+            assert %{"rekinded_from" => ^held, "reach" => ^reach} =
+                     Enum.at(events(id), -2)
+
+            held
+          end
+
+        # The kinds a client puts on a machine's node, and the tenant's own.
+        assert "api" in taken and "ssh" in taken and "plotter" in taken, inspect(taken)
+        refute Enum.any?(~w(gateway vmrunner site_runtime), &(&1 in taken))
+      end
+    end
+
+    test "a retired kind takes no port with rekind either", ctx do
+      define!(ctx, "printer", %{reach: "open"})
+      node = machine_node!(ctx.credential, ctx.network)
+      id = put!(ctx, node, 9100, %{kind: "api", approve: true})
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      call!(ctx.credential, :delete, "/service-kinds/printer", 200)
+
+      for body <- [%{kind: "printer"}, %{kind: "printer", rekind: true}] do
+        assert {409, %{"error" => error}} = put(ctx, node, 9100, body)
+        assert error in ~w(kind_retired port_taken), inspect(body)
+      end
+
+      assert put(ctx, node, 9100, %{kind: "printer", rekind: true}) ==
+               {409, %{"error" => "kind_retired"}}
+
+      assert %NodeService{kind: :api, status: :removed} = Repo.get!(NodeService, id)
     end
   end
 
@@ -724,6 +960,11 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
     {200, %{"id" => id}} = put(ctx, node, port, body)
     id
   end
+
+  # What a port answers that holds a withdrawn service of this word, from what
+  # one that holds a withdrawn `api` answered.
+  defp in_the_word_of({409, "port_taken", "api", true}, word), do: {409, "port_taken", word, true}
+  defp in_the_word_of(answer, _word), do: answer
 
   # A reply as its status, error, the kind it names and whether it says withdrawn.
   defp short(%Plug.Conn{} = conn), do: short({conn.status, Jason.decode!(conn.resp_body)})

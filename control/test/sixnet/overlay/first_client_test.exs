@@ -105,6 +105,14 @@ defmodule Sixnet.Overlay.FirstClientTest do
       assert yes(&(FirstClient.put_by_a_client(&1) == :ok)) == Kinds.names() -- [:vmrunner]
     end
 
+    test "as a condition on a query, names the same kind" do
+      query = from(service in NodeService, where: ^FirstClient.where_runner())
+      {sql, [param]} = Ecto.Adapters.SQL.to_sql(:all, Sixnet.Repo, query)
+
+      assert sql =~ ~s("kind" = $1)
+      assert param == "vmrunner"
+    end
+
     test "is the one word a heartbeat is asked about before the table" do
       words = Enum.map(Kinds.names(), &Atom.to_string/1)
 
