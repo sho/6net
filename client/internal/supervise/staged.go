@@ -247,9 +247,11 @@ const finishTime = 2 * time.Minute
 //     or have begun to (ErrJoinBegun), or have joined with another that this
 //     install was not told to replace (WouldReplaceError);
 //  5. the identity is discarded, when Options.ReplaceIdentity said so;
-//  6. the enrollment is staged and given to the account the daemon runs as;
-//  7. the directory's name is looked at again, and the enrollment is cleared
-//     from where it came;
+//  6. the enrollment is staged in the directory that is held, the directory's
+//     name is looked at again, and the directory is given to the account the
+//     daemon runs as;
+//  7. the name is looked at once more, and the enrollment is cleared from
+//     where it came;
 //  8. the lock is let go and the service is started.
 //
 // So nothing in the directory changes under a daemon that is running, which
@@ -389,6 +391,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	r.ctx = finish
 
 	if s.discard {
+		if beforeDiscard != nil {
+			beforeDiscard()
+		}
 		before, listed := holds(opts.StateDir)
 		if err := occupied.ClearIdentity(); err != nil {
 			cause := fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
@@ -410,8 +415,14 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	if err := occupied.StageEnrollment(s.offer.enrollment); err != nil {
 		cause := fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
 		if !s.discard {
+			advice := "Run install again once the directory can be written."
+			if elsewhere := occupied.Held(); elsewhere != nil {
+				// The service is started on the name, and so not on what
+				// the directory held.
+				cause, advice = fmt.Errorf("%w (%w)", cause, elsewhere), theDirectoryItself(opts)
+			}
 			free()
-			return nil, r.unchanged(cause, "Run install again once the directory can be written.")
+			return nil, r.unchanged(cause, advice)
 		}
 		return nil, fmt.Errorf("%w. %s has been discarded and nothing is staged in its place, so %s is left stopped. "+
 			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
@@ -476,6 +487,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	}
 	return r.done, nil
 }
+
+// beforeDiscard is told that an install is about to discard the identity, with
+// the directory's name looked at. Nothing sets it but a test, as beforeStaging.
+var beforeDiscard func()
 
 // beforeStaging is told that an install is about to stage the enrollment,
 // with everything asked that it asks before. Nothing sets it but a test, which

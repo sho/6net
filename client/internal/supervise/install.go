@@ -951,7 +951,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// The state directory is there before it is given to whoever the daemon
 	// runs as, a first install's included: the enrolment is staged in it
 	// later, with the daemon stopped. Staging sets the mode it is kept at
-	// (state.Store.SaveEnrollment).
+	// (state.Store.StageEnrollment).
 	if staged != nil {
 		if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
 			return fmt.Errorf("supervise: creating %s: %w", opts.StateDir, err)
