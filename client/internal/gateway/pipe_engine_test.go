@@ -203,6 +203,86 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		back(t)
 	})
 
+	// upstream is the gateway's connection to the service of the one lease
+	// there is.
+	upstream := func(t *testing.T) (*carried, net.Conn) {
+		t.Helper()
+		o.lease.mu.Lock()
+		defer o.lease.mu.Unlock()
+		for held := range o.lease.leases {
+			if held.upstream != nil {
+				return held, held.upstream
+			}
+		}
+		t.Fatal("the gateway holds no lease with a service")
+		return nil, nil
+	}
+
+	// What a lease leaves behind when the gateway gives it up: nothing is
+	// queued at the gateway, and the service, when it reads again, reads an
+	// error after what had reached it, and not the end of a stream its
+	// caller did not end or that it was not given all of.
+	for name, c := range map[string]struct {
+		send func(t *testing.T, caller, far net.Conn)
+		// queues says the service is behind, with something queued for it.
+		queues bool
+	}{
+		"its service stopped reading what its caller is still sending": {
+			send: func(_ *testing.T, caller, _ net.Conn) { floods(caller) }, queues: true,
+		},
+		"its service stopped reading what its caller sent before it ended its side": {
+			send: func(t *testing.T, caller, _ net.Conn) {
+				sendsUntilFull(t, caller)
+				_ = caller.(*net.TCPConn).CloseWrite()
+			}, queues: true,
+		},
+		"its caller stopped reading what its service sent": {
+			send: func(t *testing.T, _, far net.Conn) { sendsUntilFull(t, far) },
+		},
+	} {
+		t.Run("a lease that is given up: "+name, func(t *testing.T) {
+			caller, far, _ := open(t)
+			_, conn := upstream(t)
+			queued := tsnodetest.Queued(t, conn)
+
+			c.send(t, caller, far)
+			if c.queues {
+				settled(t, "the gateway has a megabyte queued for the service", func() bool { return queued() >= 1<<20 })
+			}
+			back(t)
+			settled(t, "nothing is queued for the service of a lease that is over", func() bool { return queued() == 0 })
+
+			_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+			got, err := io.Copy(io.Discard, far)
+			if err == nil || timedOut(err) {
+				t.Errorf("the service read %d bytes and then %v (nil is the end of the stream), want a reset", got, err)
+			}
+			_ = far.Close()
+			_ = caller.Close()
+		})
+	}
+
+	// Where an end did end its side, or access was withdrawn, the service
+	// reads the end of the stream.
+	for name, ends := range map[string]func(caller net.Conn, held *carried){
+		"its caller ended its side": func(caller net.Conn, _ *carried) { _ = caller.(*net.TCPConn).CloseWrite() },
+		"its service was withdrawn": func(_ net.Conn, held *carried) { o.lease.sever(held) },
+	} {
+		t.Run("a service reads the end of the stream: "+name, func(t *testing.T) {
+			caller, far, _ := open(t)
+			held, _ := upstream(t)
+			ends(caller, held)
+
+			_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if got, err := io.Copy(io.Discard, far); got != 0 || err != nil {
+				t.Errorf("the service read %d bytes and then %v, want the end of the stream", got, err)
+			}
+			_ = far.Close()
+			_ = caller.Close()
+			back(t)
+		})
+	}
+
 	t.Run("a lease that is idle with its caller there", func(t *testing.T) {
 		caller, far, said := open(t)
 
@@ -238,4 +318,20 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 			t.Errorf("the gateway closed a lease whose service was answering:\n%s", said)
 		}
 	})
+}
+
+// sendsUntilFull writes to conn until nothing more is taken for a while.
+func sendsUntilFull(t *testing.T, conn net.Conn) {
+	t.Helper()
+	chunk := make([]byte, 64<<10)
+	for {
+		_ = conn.SetWriteDeadline(time.Now().Add(engineSilence / 4))
+		if _, err := conn.Write(chunk); err != nil {
+			if !timedOut(err) {
+				t.Fatalf("filling the connection: %v", err)
+			}
+			_ = conn.SetWriteDeadline(time.Time{})
+			return
+		}
+	}
 }

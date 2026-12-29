@@ -2253,10 +2253,18 @@ a device removed.
   `gateway: closed the lease to [address]:port from address in org (node
   service id): its caller had ended its side, and the service said nothing
   for 10m0s`, or `the service took nothing of what its caller sent`, or `its
-  caller took nothing of what the service sent`. The caller's end is closed
-  with a reset, so a caller that is still waiting reads an error and not the
-  end of the stream: an answer cut short must not read as a whole one. A
-  lease closed for a withdrawal reads the end of the stream, as above.
+  caller took nothing of what the service sent`. Both ends are closed with a
+  reset, because an answer or a request cut short must not read as a whole
+  one, and what the gateway had queued for either end is dropped with the
+  lease. The give-up itself tells neither end that the other has ended its
+  side. An end can still read what had reached it, and the first call on it
+  that meets the reset, a read or a write, gets the error. Only that call
+  gets it: after it a read says the end of the stream and a write fails, so
+  a program that reads and writes at once has to heed the error of either.
+  The reset is sent once. A service that is only waiting to read, and to
+  which that one packet is lost, learns of it at its next write or by its
+  own keep-alive. A lease closed for a withdrawal, or because the gateway
+  stops, reads the end of the stream at both ends, as above.
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
   What this does not do:

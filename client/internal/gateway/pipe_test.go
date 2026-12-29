@@ -1633,3 +1633,71 @@ func TestALeaseTheGatewayGivesUpIsClosedTowardsItsServiceThen(t *testing.T) {
 		t.Errorf("the gateway did not say that it gave the lease up, and why; it said:\n%s", said)
 	}
 }
+
+// told is a connection that keeps whether it was told that nothing more is
+// coming, and that takes nothing if it is deaf.
+type told struct {
+	net.Conn
+	deaf  bool
+	ended atomic.Bool
+}
+
+func (c *told) CloseWrite() error {
+	c.ended.Store(true)
+	return c.Conn.(*net.TCPConn).CloseWrite()
+}
+
+func (c *told) Write(b []byte) (int, error) {
+	if c.deaf {
+		time.Sleep(testSilence / writeTries)
+		return 0, deadline{}
+	}
+	return c.Conn.Write(b)
+}
+
+// Once the lease is given up neither end is told that nothing more is
+// coming, whichever of the two is closed first: closing one ends the copy
+// that was reading it, and that copy says nothing to the other.
+func TestNeitherEndOfALeaseGivenUpIsToldTheOtherHasEnded(t *testing.T) {
+	for name, want := range map[string]stall{
+		"the caller takes nothing":  callerTookNothing,
+		"the service takes nothing": serviceTookNothing,
+	} {
+		for _, first := range []string{"caller", "service"} {
+			t.Run(name+", and the "+first+" is closed first", func(t *testing.T) {
+				callersNear, callersFar := pair(t)
+				servicesNear, servicesFar := pair(t)
+				caller := &told{Conn: callersNear, deaf: want == callerTookNothing}
+				service := &told{Conn: servicesNear, deaf: want == serviceTookNothing}
+
+				sender := servicesFar
+				if want == serviceTookNothing {
+					sender = callersFar
+				}
+				if _, err := sender.Write([]byte("part")); err != nil {
+					t.Fatal(err)
+				}
+
+				var why stall
+				pipe(caller, service, testSilence, func(s stall) {
+					why = s
+					ends := []net.Conn{caller, service}
+					if first == "service" {
+						ends = []net.Conn{service, caller}
+					}
+					_ = ends[0].Close()
+					// Long enough for the copy that was reading it to end.
+					time.Sleep(200 * time.Millisecond)
+					_ = ends[1].Close()
+				})
+				if why != want {
+					t.Fatalf("the lease was given up for %v, want %v", why, want)
+				}
+				if caller.ended.Load() || service.ended.Load() {
+					t.Errorf("after the lease was given up the caller was told nothing more is coming: %v, and the service: %v; want neither",
+						caller.ended.Load(), service.ended.Load())
+				}
+			})
+		}
+	}
+}
