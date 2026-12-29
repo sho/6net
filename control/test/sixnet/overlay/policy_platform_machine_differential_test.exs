@@ -6,20 +6,20 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
   A machine of the platform's with a place in an organization and no gateway
   listener there is given nothing by that organization's policy
   (`Sixnet.Overlay.Policy.Compiler`). These tests compile every policy of a
-  generated installation (`Sixnet.GeneratedInstallation`) as it is compiled
-  now and as it was compiled before the rule, with no such machine known, and
-  hold the difference to four things:
+  generated installation (`Sixnet.GeneratedInstallation`) twice, with the
+  machines handed to the compiler and with none, and hold the difference to
+  four things:
 
-    * nothing is gained: every edge compiled now was compiled before, as many
-      times;
+    * nothing is gained: every edge of the first compile is in the second, as
+      many times;
     * everything lost has an end at such a machine, and nothing kept has;
-    * a policy compiled now is the policy compiled with the machine's place
-      taken away, edge for edge and in the same order: the machine is not
-      there, as far as a policy can tell;
-    * an organization with no such machine compiles as it did.
+    * the first compile is the policy compiled with the machine's place taken
+      away, edge for edge and in the same order: the machine is not there, as
+      far as a policy can tell;
+    * an organization with no such machine compiles the same both times.
 
-  The compile before the rule is the comparison, not a stored answer, so
-  nothing here says what a selector covers. In the installation `side` is the
+  The second compile is the comparison, not a stored answer, so nothing here
+  says what a selector covers. In the installation `side` is the
   organization with such a machine: `acme`'s gateway has a second place there,
   `side`'s policy names it by address at each end, in a rule of one protocol,
   a rule of every protocol and a rule to every port, a person of `side` has a
@@ -30,7 +30,7 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
   every node, the machine among them, the narrowed compile is the whole one's
   edges at that node: `Sixnet.Overlay.RenderTouchingTest` holds that with this
   rule in force. Here it is held that narrowing to the machine's own addresses
-  compiles nothing, where before the rule it compiled something.
+  compiles nothing, where with none handed in it compiles something.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -115,7 +115,7 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
       assert Compiler.compile(policy, away) == now,
              "the policy compiles otherwise than with the machine's place taken away"
 
-      # The compile a report makes as releases before the gateway's rule did
+      # The compile the gateway's report compares with (`:gateway_as_named`)
       # knows of no such machine, whatever it is handed.
       earlier = &Map.put(&1, :gateway_as_named, true)
 

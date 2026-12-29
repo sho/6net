@@ -6,9 +6,8 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
   That machine is the gateway's old node part way through a move. A move takes
   the old node's listener in a network and leaves its place there, with its
-  address and its label. Until this rule it was then a node like any other to
-  the network's policy: `*` took it in at both ends, and a rule written for
-  the gateway by address or label went on naming it.
+  address and its label. `*` leaves it out at both ends, and a rule written
+  for the gateway by address or label, which names it, opens nothing.
 
   Each case is asked through the API (`GET …/check`) and read in the World
   rendered for each end. The old node's World is read from the store: no
@@ -49,6 +48,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Warnings
+  alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
@@ -209,6 +209,31 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       end
 
     {here, there}
+  end
+
+  # What a node's config lists to lease, rendered now: the network and the
+  # kind of each service.
+  defp leases_in(node) do
+    assert :ok = perform_job(RenderWorker, %{"node_id" => node})
+    listed = Store.latest_config(node).rendered["leasable"]
+    Enum.sort(for %{"org" => slug, "kind" => kind} <- listed, do: {slug, kind})
+  end
+
+  defp slug(network), do: Repo.get!(Network, network).slug
+
+  # The person's claim on a device lapses, or is given an hour more.
+  defp claim_until!(tenant, device, :lapsed),
+    do: claim_expiry!(tenant, device, %{expires_at: "2020-01-01T00:00:00.000000Z", shorten: true})
+
+  defp claim_until!(tenant, device, :an_hour_from_now),
+    do: claim_expiry!(tenant, device, %{expires_at: DateTime.add(DateTime.utc_now(), 1, :hour)})
+
+  defp claim_expiry!(tenant, device, body) do
+    %{"claim_lapsed" => lapsed} =
+      call!(tenant.credential, :put, "/nodes/#{device}/claim-expiry", 200, body)
+
+    run_jobs()
+    lapsed
   end
 
   @nothing {[], []}
@@ -618,11 +643,10 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert at_both_ends(one, old, one.laptop) == @nothing
     end
 
-    # What the tenant's own reads say of it is what they said before this
-    # rule, less the paths: it is on the list of nodes with its address, its
-    # label and no service, and its World is not the tenant's to read. The
-    # tenant's device's World, which named it as the gateway, says nothing of
-    # it once it is not.
+    # What the tenant's own reads say of it: it is on the list of nodes with
+    # its address, its label and no service, and its World is not the tenant's
+    # to read. The tenant's device's World names the gateway, and says nothing
+    # of a machine that is not.
     test "is on the tenant's list of nodes as it was, and in no World the tenant reads",
          %{one: one, old: old} do
       nodes = "/networks/#{one.network}/nodes"
@@ -946,11 +970,66 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     end
   end
 
+  describe "the removal of a network's gateway listener" do
+    # No render is run by hand here either: what the removal queues is what
+    # takes the gateway's path to a service out of the World of each end. The
+    # network has no policy, and a device in it by a link, which holds no path
+    # in it: nothing but its place there says that it is owed a render.
+    test "queues a render of the old node, of each service's host, and of a device that is " <>
+           "there by a link, and the queue takes the gateway's path out of both Worlds",
+         %{one: one, old: old} do
+      port = 8443
+      consumer = export!(one, old)
+      host = machine_node!(one.credential, consumer)
+      service = "/networks/#{consumer}/nodes/#{host}/services/#{port}"
+      call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
+      run_jobs()
+
+      guest = Repo.get_by!(NodeGrant, node_id: one.laptop, organization_id: consumer)
+      assert guest.link_id != nil and guest.status == :active
+
+      refute Repo.exists?(
+               from(path in ReachGrant,
+                 join: service in NodeService,
+                 on: service.id == path.service_id,
+                 where: service.organization_id == ^consumer,
+                 where: path.grantee_node_id == ^one.laptop
+               )
+             )
+
+      [src, dst] = for node <- [old, host], do: address!(consumer, node) <> "/128"
+
+      # Whether the stored World of each end has the path.
+      stored = fn ->
+        for reader <- [old, host] do
+          Enum.any?(Store.latest_world(reader).rendered["filters"], fn filter ->
+            filter["src"] == src and filter["dst"] == dst and
+              (port in (filter["ports"] || []) or
+                 [port, port] in (filter["port_ranges"] || []))
+          end)
+        end
+      end
+
+      assert stored.() == [true, true]
+      assert all_enqueued(worker: RenderWorker) == []
+
+      {:ok, _removed} = Services.remove(actor(consumer), listener(consumer), "moving the gateway")
+
+      queued = for job <- all_enqueued(worker: RenderWorker), do: job.args["node_id"]
+      assert old in queued
+      assert host in queued
+      assert one.laptop in queued
+
+      run_jobs()
+      assert stored.() == [false, false]
+    end
+  end
+
   describe "the gateway's default path to an approved service" do
     # The gateway is given a way to each approved service others may reach,
-    # as a path of its own, and nothing ends that path when the gateway moves.
-    # It is drawn only for the gateway the network has now: the node the
-    # gateway moved away from keeps the row and reaches nothing by it.
+    # as a path of its own. The path is drawn only for the gateway the network
+    # has now, and only the gateway's config lists the service to lease,
+    # whoever holds the row.
     test "is the gateway's alone: the node it moved away from has it at neither end, by " <>
            "the check or on the map, with a policy and with none",
          %{one: one, two: two, old: old} do
@@ -1008,6 +1087,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
       assert seen.(one, old) == held
       assert seen.(two, old) == held
+      assert leases_in(old) == Enum.sort(for t <- [one, two], do: {slug(t.network), "api"})
       assert Grants.default_paths_beside_the_gateway() == []
 
       new = move!(one)
@@ -1022,6 +1102,20 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert seen.(one, new) == held
       # In the network it is still the gateway of, the old node has its path.
       assert seen.(two, old) == held
+
+      # And the tenant's service is the new gateway's alone to lease. What the
+      # old node is told of beside its own network's is what every node has a
+      # path to: the listener of the gateway itself.
+      platform = slug(Network.platform_id())
+
+      assert leases_in(old) ==
+               Enum.sort([
+                 {slug(two.network), "api"},
+                 {slug(one.network), "gateway"},
+                 {platform, "gateway"}
+               ])
+
+      assert leases_in(new) == [{slug(one.network), "api"}]
 
       # The same of a network with no policy, whose World is of the first
       # shape.
@@ -1040,7 +1134,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                  "not the gateway here, and is not drawn"
 
       assert printed =~
-               "; 1 default paths to a service are held by a node that is not the gateway there"
+               "; 1 default path to a service is held by a node that is not the gateway there"
     end
   end
 
@@ -1090,7 +1184,43 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                "the default path #{src} -> #{dst} api #{port} is held by node #{laptop}, which"
 
       assert printed =~
-               "; 1 default paths to a service are held by a node that is not the gateway there"
+               "; 1 default path to a service is held by a node that is not the gateway there"
+
+      # A second one, and they are counted as more than one.
+      other = "/networks/#{one.network}/nodes/#{one.server}/services/#{port + 1}"
+      %{"id" => id} = call!(one.credential, :put, other, 200, %{kind: "api", approve: true})
+
+      {:ok, _path} =
+        ReachGrants.grant_default(actor(one.network), one.laptop, Repo.get!(NodeService, id))
+
+      run_jobs()
+
+      assert capture_io(fn -> Release.policy_platform_machine_report() end) =~
+               "; 2 default paths to a service are held by a node that is not the gateway there"
+
+      # While the claim the holder's place stands on has lapsed, no render
+      # draws anything to it or from it, and there is nothing to list.
+      assert claim_until!(one, one.laptop, :lapsed)
+      assert Grants.default_paths_beside_the_gateway() == []
+
+      refute claim_until!(one, one.laptop, :an_hour_from_now)
+      assert length(Grants.default_paths_beside_the_gateway()) == 2
+    end
+
+    # The same at the other end: the service is on a device whose claim lapses.
+    test "is not listed while the claim on the service's own node has lapsed",
+         %{one: one, old: old} do
+      service = "/networks/#{one.network}/nodes/#{one.laptop}/services/8443"
+      call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
+      run_jobs()
+      move!(one)
+      assert [%{node_id: ^old}] = Grants.default_paths_beside_the_gateway()
+
+      assert claim_until!(one, one.laptop, :lapsed)
+      assert Grants.default_paths_beside_the_gateway() == []
+
+      refute claim_until!(one, one.laptop, :an_hour_from_now)
+      assert [%{node_id: ^old}] = Grants.default_paths_beside_the_gateway()
     end
   end
 
@@ -1118,6 +1248,16 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
       assert at_both_ends(one, old, one.server) == @nothing
       assert asked(one, old, one.server) == "refused, grant_expired"
+
+      # The old node holds its path still. The report has nothing of it: only
+      # the gateway's path to such a service is ever drawn, by any release.
+      %{"id" => id} =
+        call!(one.credential, :get, "/networks/#{one.network}/services", 200)["services"]
+        |> Enum.find(&(&1["port"] == @door))
+
+      assert Repo.get_by!(ReachGrant, service_id: id, grantee_node_id: old).status == :active
+      assert Grants.default_paths_beside_the_gateway() == []
+
       # The gateway the network has now holds the path, and is not named by
       # the rule: `was` is the old node's address.
       assert asked(one, new, one.server) == "allowed, platform_default"

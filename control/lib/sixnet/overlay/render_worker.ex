@@ -160,18 +160,24 @@ defmodule Sixnet.Overlay.RenderWorker do
       The gateway's approval is what ends it, and it re-renders every node in
       its organization (`Sixnet.Overlay.Services.approve/3`).
 
-      **During a gateway swap it keeps serving the previous World, and that is
-      the decision.** Removing an organization's gateway before its replacement
-      is approved puts every node in that tenant back into this state, and this
-      state writes nothing — so each node goes on serving the document it
-      already holds, pointing at a gateway that has gone. The alternative was
+      **During a gateway swap it goes on serving the World it holds, less what
+      has ended, and that is the decision.** Removing an organization's gateway
+      before its replacement is approved puts every node in that tenant back
+      into this state, and this state writes no whole document: each node goes
+      on serving the one it holds, which names a gateway that has gone, cut
+      down as below. The gateway's own way to the organization's services is
+      part of what has ended: it is drawn for an approved gateway and for
+      nobody else (`Sixnet.Overlay.Render`, "A default path to a service is the
+      gateway's"), so it goes at the node that was the gateway and at each
+      service's host, and the lease directory of that node's config keeps the
+      service until the node is rendered whole. The alternative was
       to render the absence: a World with no path to the mothership and no
       platform hostname, which takes every node in the tenant off the network
       for the length of the swap and takes with it the connection the operator
       is doing the swap over. Between a document that is stale and a document
       that is empty, the stale one is the one a node can still be reached on,
       and it is the one an operator can still fix. There is nothing honest to
-      render, so nothing is rendered.
+      put in, so nothing is put in.
 
       What that costs is silence, and the silence is what the later slices owe:
       S4's gateway backfill must not treat "every node already has a World" as
@@ -181,9 +187,9 @@ defmodule Sixnet.Overlay.RenderWorker do
       `awaiting_gateway` for exactly these nodes, on every pass, for as long as
       it lasts.
 
-      **What has ended is still taken away.** A node that waits goes on
-      holding the World it was last given, and that World must not carry what
-      has ended since. So a render of a waiting node works out the World it
+      **What has ended is taken away.** A node that waits holds the World it
+      was last given, and that World must not carry what has ended since. So a
+      render of a waiting node works out the World it
       would be given now, as far as that can be done without the gateway, and
       writes the held World again cut down to it
       (`Sixnet.Overlay.Render.within/3`): an address and its name where the

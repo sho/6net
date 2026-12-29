@@ -135,16 +135,13 @@ defmodule Sixnet.Overlay.Render do
   `Sixnet.Overlay.Grants.derive_platform_defaults/3` writes a
   `platform_default` path for two things only: a node's own way to the
   gateway's listener, and the gateway's way to an approved service, with the
-  node that was the organization's gateway then as its grantee. Nothing ends
-  the second kind when the gateway moves to another node, so the row outlives
-  what it was written for. It is drawn, in the filters and in `leasable`,
-  only while its grantee is the node with the organization's approved gateway
-  listener (`gateways/1`). The node a gateway moved away from keeps its place
-  and the row, and draws nothing by it: a machine of the platform's that is
-  not the gateway reaches no service of a tenant's. While an organization has
-  no approved gateway no such path is drawn, and a node that waits for one
-  loses the old gateway's rule to its listeners with everything else that has
-  ended (`Sixnet.Overlay.RenderWorker`, `:awaiting_gateway`).
+  organization's gateway as its grantee. The second is drawn, in the filters
+  and in `leasable`, only while its grantee is the node with the
+  organization's approved gateway listener (`gateways/1`), whatever row a node
+  holds: a machine of the platform's that is not the gateway reaches no
+  service of a tenant's. While an organization has no approved gateway no such
+  path is drawn, and a node that waits for one holds its World less that rule
+  (`Sixnet.Overlay.RenderWorker`, `:awaiting_gateway`).
 
   ## A path to a Sites computer or a runner's door is its own gateway's
 
