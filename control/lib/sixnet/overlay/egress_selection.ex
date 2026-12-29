@@ -17,13 +17,14 @@ defmodule Sixnet.Overlay.EgressSelection do
   ## What may be selected
 
   An approved `Sixnet.Overlay.NodeService` of kind `:egress`, declared in
-  the organization doing the selecting, **on a node that is still active**.
+  the organization doing the selecting, **on a node that is still active** and
+  that is there in its own right, not by a link.
   Anything else is `{:error, :service_not_selectable}` — including a service
   that does not exist. The rule lives here rather than in the database because
   `selected_service_id` is an ordinary foreign key and a `declared` relay in
   another tenant is a perfectly real row.
 
-  The four ways to fail are **one** refusal on purpose. Telling a caller that
+  The ways to fail are **one** refusal on purpose. Telling a caller that
   the relay it named exists but is not approved, or exists but belongs to
   somebody else, answers a question about a tenant it cannot see.
 
@@ -80,6 +81,7 @@ defmodule Sixnet.Overlay.EgressSelection do
   alias Sixnet.Ledger
   alias Sixnet.Overlay.Egress.Allowlist
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgEgressEvent
@@ -230,24 +232,70 @@ defmodule Sixnet.Overlay.EgressSelection do
     Ledger.lock_now(OrgEgressEvent.ledger_spec(), org_id, Repo, organization_id: org_id)
   end
 
+  @doc """
+  Whether the service the organization's selection already names may be named
+  again: `:ok`, or `{:error, :service_not_selectable}` for a relay on a node
+  that is in the organization by a link. It writes nothing and takes no lock.
+
+  For the door that finds it has nothing to write because the selection
+  already names the service. A node that is in an organization by a link takes
+  no service there (docs/policy.md, "Links between organisations"), so a relay
+  on one is refused when it is named, the stored selection included: the
+  selection stays as it is until the organization clears it or selects
+  another.
+
+  It asks that and nothing else of what `select_service/3` asks. Naming the
+  selection again is otherwise the decision already made, and is answered as
+  one whatever has become of the relay since.
+  """
+  @spec reselectable(Ecto.UUID.t() | nil, Ecto.UUID.t()) ::
+          :ok | {:error, :service_not_selectable}
+  def reselectable(nil, _org_id), do: :ok
+
+  def reselectable(service_id, org_id) do
+    by_a_link? =
+      Repo.exists?(
+        from(service in NodeService,
+          join: place in NodeGrant,
+          on:
+            place.node_id == service.node_id and
+              place.organization_id == service.organization_id and
+              not is_nil(place.link_id),
+          where: service.id == ^service_id,
+          where: service.organization_id == ^org_id
+        )
+      )
+
+    if by_a_link?, do: {:error, :service_not_selectable}, else: :ok
+  end
+
   # Deselecting names no service, so there is nothing to check.
   defp selectable(nil, _org_id), do: :ok
 
   # One query naming the only selectable shape, and one refusal for everything
-  # else: see the moduledoc on why the four ways to fail are not told apart.
+  # else: see the moduledoc on why the ways to fail are not told apart.
   # The node's own status is one of them — a revoked node's relay is a relay
-  # nothing can leave through, whatever the service row still says.
+  # nothing can leave through, whatever the service row still says. So is the
+  # node's place: a node that is in the organization by a link takes no service
+  # there (docs/policy.md, "Links between organisations"), and the render draws
+  # no exit through one, so selecting it would be choosing no exit at all.
   defp selectable(service_id, org_id) do
     selectable? =
       Repo.exists?(
         from(service in NodeService,
           join: node in Node,
           on: node.id == service.node_id,
+          left_join: by_a_link in NodeGrant,
+          on:
+            by_a_link.node_id == service.node_id and
+              by_a_link.organization_id == service.organization_id and
+              not is_nil(by_a_link.link_id),
           where: service.id == ^service_id,
           where: service.organization_id == ^org_id,
           where: service.kind == :egress,
           where: service.status == :approved,
-          where: node.status == :active
+          where: node.status == :active,
+          where: is_nil(by_a_link.id)
         )
       )
 
