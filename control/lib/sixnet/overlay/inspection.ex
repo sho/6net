@@ -340,7 +340,7 @@ defmodule Sixnet.Overlay.Inspection do
       enrollment_id: get_in(claimed, [node.id, :enrollment_id]),
       address: Render.address(grant),
       dns_label: grant.dns_label,
-      tags: grant.tags || [],
+      tags: NodeGrant.tags(grant),
       version: version(presence),
       capver: capver(presence),
       presence: presence_map(presence),
