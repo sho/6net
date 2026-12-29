@@ -49,6 +49,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Warnings
+  alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderWorker
@@ -1037,6 +1038,56 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}: the " <>
                  "default path #{from} -> #{to} api #{port} is held by node #{old}, which is " <>
                  "not the gateway here, and is not drawn"
+
+      assert printed =~
+               "; 1 default paths to a service are held by a node that is not the gateway there"
+    end
+  end
+
+  describe "a default path held by a node that was never a gateway" do
+    # No door writes one: `Sixnet.Overlay.Grants.derive_platform_defaults/3`
+    # names the gateway. A row that says otherwise, however it came to be
+    # there, is drawn for nobody, and the report lists it.
+    test "is drawn at neither end, and the report lists it", %{one: one} do
+      port = 8443
+      service = "/networks/#{one.network}/nodes/#{one.server}/services/#{port}"
+      %{"id" => id} = call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
+      run_jobs()
+
+      {:ok, _path} =
+        ReachGrants.grant_default(actor(one.network), one.laptop, Repo.get!(NodeService, id))
+
+      run_jobs()
+      [src, dst] = for node <- [one.laptop, one.server], do: cidr(one, node)
+
+      for reader <- [one.laptop, one.server] do
+        assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+
+        # The policy's own rule, `*` to every port, is what joins the two.
+        refute Enum.any?(Store.latest_world(reader).rendered["filters"], fn filter ->
+                 filter["src"] == src and filter["dst"] == dst and
+                   filter["port_ranges"] not in [nil, @all]
+               end)
+      end
+
+      call!(one.credential, :delete, "/networks/#{one.network}/policy", 200)
+      run_jobs()
+
+      check =
+        "/networks/#{one.network}/check?from=#{one.laptop}&to=#{one.server}&port=#{port}&proto=tcp"
+
+      assert %{"allowed" => false, "reason" => "grant_expired"} =
+               call!(one.credential, :get, check, 200)
+
+      laptop = one.laptop
+
+      assert [%{node_id: ^laptop, service: %NodeService{id: ^id}, from: ^src, to: ^dst}] =
+               Grants.default_paths_beside_the_gateway()
+
+      printed = capture_io(fn -> Release.policy_platform_machine_report() end)
+
+      assert printed =~
+               "the default path #{src} -> #{dst} api #{port} is held by node #{laptop}, which"
 
       assert printed =~
                "; 1 default paths to a service are held by a node that is not the gateway there"
