@@ -1974,9 +1974,11 @@ defmodule Sixnet.Overlay do
       machine key and AgentSocket are refused;
     * any other node (a person's, a sandbox's, or one whose machine is gone)
       serves only its own presence and updates across every organization it
-      holds a live grant in, so it is refused only when every one of them is
-      closed. Closing one of a person's organizations must not cut their
-      laptop off from the others. A node with no live grant is not refused.
+      holds a live grant of its own in, so it is refused only when every one
+      of them is closed. Closing one of a person's organizations must not cut
+      their laptop off from the others. A node with no live grant is not
+      refused. A place it holds by a link (`NodeGrant.link_id`) is not its
+      own: it neither admits the node nor has it refused.
 
   Nothing is revoked: clearing `closed_at` admits the same node and
   credential again.
