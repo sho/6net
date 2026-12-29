@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,6 +16,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"tailscale.com/tsnet"
+	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/wgengine/netstack"
 
 	"github.com/sho/6net/client/internal/version"
@@ -56,6 +59,39 @@ func TestANetstackWithoutItsStackIsRefused(t *testing.T) {
 
 	if _, err := gvisorStack(&netstack.Impl{}); err == nil || !strings.Contains(err.Error(), stackField) {
 		t.Errorf("a netstack with no stack in it was answered with %v, want a refusal that names the field", err)
+	}
+}
+
+// A node on a library without the field is refused as it starts, and not when
+// a connection has to be reset. The engine is a real one: the same server is
+// taken once the field is where the node looks.
+func TestANodeDoesNotStartOnALibraryWithoutTheField(t *testing.T) {
+	quietLibrary()
+	control := &testcontrol.Server{Logf: t.Logf}
+	control.HTTPTestServer = httptest.NewServer(control)
+	t.Cleanup(control.HTTPTestServer.Close)
+	srv := &tsnet.Server{Dir: t.TempDir(), Hostname: "no-field", ControlURL: control.HTTPTestServer.URL, AuthKey: "test", Logf: t.Logf}
+	t.Cleanup(func() { srv.Close() })
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned := stackField
+	t.Cleanup(func() { stackField = pinned })
+	stackField = "notThere"
+	node, err := New(srv)
+	if err == nil || node != nil {
+		t.Fatalf("New answered %v and %v on a library without the field, want a refusal", node, err)
+	}
+	for _, want := range []string{"notThere", version.Genscale} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
+	}
+
+	stackField = pinned
+	if _, err := New(srv); err != nil {
+		t.Errorf("the same server, with the field where the node looks: %v", err)
 	}
 }
 

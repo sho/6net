@@ -18,20 +18,22 @@ import (
 // Closing a connection the node dialled with a reset.
 //
 // A connection that is closed the ordinary way delivers what is queued on it
-// and then the end of the stream, for as long as its far end takes to read
-// them. One that is reset keeps nothing, and its far end reads an error. The
-// kernel's connections offer the choice (SetLinger). A gonet.TCPConn does
-// not, and neither does anything netstack.Impl exports: gVisor itself has it,
-// as Abort on the connection's endpoint, and the endpoint is found through
-// the gVisor stack that netstack.Impl keeps in a field it does not export.
+// and then the end of the stream. One that is reset keeps nothing, and its
+// far end reads an error. The kernel's connections offer the choice
+// (SetLinger). A gonet.TCPConn does not, and neither does anything
+// netstack.Impl exports: gVisor itself has it, as Abort on the connection's
+// endpoint, and the endpoint is found through the gVisor stack that
+// netstack.Impl keeps in a field it does not export.
 //
 // gvisorStack reads that field, and nothing else does. It is to be replaced
 // by an exported way to reset a connection in genscale, our fork of the
 // library, when the pin next moves; until then a node asks for the field as
 // it starts (AssertNetstack) and does not run without it.
 
-// stackField is the field of netstack.Impl that holds its gVisor stack.
-const stackField = "ipstack"
+// stackField is the field of netstack.Impl that holds its gVisor stack. It is
+// a variable for the test of a library that has no such field, and nothing
+// else sets it.
+var stackField = "ipstack"
 
 // gvisorStack is the gVisor stack under impl.
 func gvisorStack(impl *netstack.Impl) (*stack.Stack, error) {
