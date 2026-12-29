@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
@@ -17,15 +19,47 @@ import (
 // Whose slots a lease takes, how many one organization may hold, and that
 // each comes back when its lease is over, however it ends.
 
-// The services these tests lease to: two of one organization, one of
-// another, and one the platform owns, which callers of any organization are
-// given leases to.
+// The services these tests lease to: two of one organization, at two
+// addresses in it, one of another, and one the platform owns, which callers
+// of any organization are given leases to.
 const (
 	acmeDatabase  = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d01"
 	acmeCache     = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d02"
 	betaDatabase  = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d03"
 	platformsDoor = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d04"
 )
+
+// Where each of those organizations' services are: the eighth byte of an
+// address is its organization's, so each has a /80 of its own.
+const (
+	acmeHost     = 1
+	betaHost     = 2
+	platformHost = 3
+)
+
+// serviceAt is a service of the organization at host, under the label the
+// document gives it.
+func serviceAt(label string, host byte, port uint16) Target {
+	return Target{
+		Org:    label,
+		Source: netip.AddrFrom16([16]byte{0xfd, 0x06, 0x06, 0xe7, 0, 0, 0, host, 15: 1}),
+		Dest:   netip.AddrPortFrom(netip.AddrFrom16([16]byte{0xfd, 0x06, 0x06, 0xe7, 0, 0, 0, host, 15: 9}), port),
+	}
+}
+
+// another is the same service at another address in its organization.
+func another(target Target) Target {
+	address := target.Dest.Addr().As16()
+	address[14] = 1
+	target.Dest = netip.AddrPortFrom(netip.AddrFrom16(address), target.Dest.Port())
+	return target
+}
+
+// orgAt is the /80 of the organization at host, worked out here and not by
+// the code under test.
+func orgAt(host byte) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom16([16]byte{0xfd, 0x06, 0x06, 0xe7, 0, 0, 0, host}), 80)
+}
 
 // several is a directory of services in several organizations. It keeps
 // every lease until the test says a service was withdrawn.
@@ -37,19 +71,12 @@ type several struct {
 }
 
 func services() *several {
-	target := func(org string, host byte, port uint16) Target {
-		return Target{
-			Org:    org,
-			Source: netip.AddrFrom16([16]byte{0xfd, 0x06, 0x06, 0xe7, 0, 0, 0, host, 15: 1}),
-			Dest:   netip.AddrPortFrom(netip.AddrFrom16([16]byte{0xfd, 0x06, 0x06, 0xe7, 0, 0, 0, host, 15: 9}), port),
-		}
-	}
 	return &several{
 		targets: map[string]Target{
-			acmeDatabase:  target("acme", 1, 5432),
-			acmeCache:     target("acme", 1, 6379),
-			betaDatabase:  target("beta", 2, 5432),
-			platformsDoor: target("platform", 3, 7470),
+			acmeDatabase:  serviceAt("acme", acmeHost, 5432),
+			acmeCache:     another(serviceAt("acme", acmeHost, 6379)),
+			betaDatabase:  serviceAt("beta", betaHost, 5432),
+			platformsDoor: serviceAt("platform", platformHost, 7470),
 		},
 		withdrawn: map[string]bool{},
 	}
@@ -73,6 +100,13 @@ func (s *several) Keeps(id string, _ Target) bool {
 }
 
 func (s *several) Changed(f func()) { s.changed = f }
+
+// names has the directory answer target for id from now on.
+func (s *several) names(id string, target Target) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.targets[id] = target
+}
 
 func (s *several) withdraw(id string) {
 	s.mu.Lock()
@@ -141,6 +175,14 @@ func (d *door) ask(client *http.Client, id string) (int, leaseGranted) {
 		if len(body) != 0 {
 			d.t.Errorf("a lease refused with %d was refused with a body, %q: a refusal is a status and nothing else", response.StatusCode, body)
 		}
+		// Nothing else is nothing in a header either: a refusal says
+		// neither whose leases were counted nor how many.
+		for name, values := range response.Header {
+			if name != "Date" && name != "Content-Length" {
+				d.t.Errorf("a lease refused with %d was refused with the header %s: %q: a refusal is a status and nothing else",
+					response.StatusCode, name, values)
+			}
+		}
 		return response.StatusCode, leaseGranted{}
 	}
 	return response.StatusCode, granted(d.t, response)
@@ -182,12 +224,29 @@ func (d *door) dialled() int {
 // charged is how many slots the leases to that organization's services
 // hold, and taken how many are held in all.
 func (d *door) charged(org string) int {
-	d.lease.mu.Lock()
-	defer d.lease.mu.Unlock()
-	return d.lease.charged[org]
+	host, known := map[string]byte{"acme": acmeHost, "beta": betaHost, "platform": platformHost}[org]
+	if !known {
+		d.t.Fatalf("the test asks what %q is charged, which is none of the organizations it leases to", org)
+	}
+	return d.chargedAt(host)
 }
 
-func (d *door) taken() int { return len(d.lease.slots) }
+// chargedAt is how many slots the leases to the services of the
+// organization at host hold.
+func (d *door) chargedAt(host byte) int {
+	d.lease.mu.Lock()
+	defer d.lease.mu.Unlock()
+	return d.lease.charged[orgAt(host)]
+}
+
+// counted is how many organizations the door is keeping a count for.
+func (d *door) counted() int {
+	d.lease.mu.Lock()
+	defer d.lease.mu.Unlock()
+	return len(d.lease.charged)
+}
+
+func (d *door) taken() int { return d.lease.slotsTaken() }
 
 // No organization can take every slot. The leases to one organization's
 // services hold at most OrgSlots between them, and the next is answered 429
@@ -230,8 +289,8 @@ func TestNoOrganizationCanTakeEverySlot(t *testing.T) {
 // slots there are.
 func TestAnOrganizationMayHoldHalfTheSlots(t *testing.T) {
 	d := newDoor(t)
-	if d.lease.OrgSlots != 32 || cap(d.lease.slots) != 64 {
-		t.Fatalf("one organization may hold %d of %d slots, want 32 of 64", d.lease.OrgSlots, cap(d.lease.slots))
+	if d.lease.OrgSlots != 32 || d.lease.slots != 64 {
+		t.Fatalf("one organization may hold %d of %d slots, want 32 of 64", d.lease.OrgSlots, d.lease.slots)
 	}
 
 	// A door that was given no number holds to the same one.
@@ -255,7 +314,7 @@ func TestAnOrganizationMayHoldHalfTheSlots(t *testing.T) {
 func TestEverySlotTakenIsRefusedWhoeverHoldsThem(t *testing.T) {
 	d := newDoor(t)
 	d.lease.OrgSlots = 2
-	d.lease.slots = make(chan struct{}, 3)
+	d.lease.slots = 3
 	d.lease.TTL = time.Minute
 
 	d.granted(acmeDatabase)
@@ -360,11 +419,8 @@ func TestTheSlotComesBackHoweverALeaseEnds(t *testing.T) {
 			settled(t, "the slot of a lease that is over comes back", func() bool {
 				return d.charged("acme") == 0 && d.taken() == 0
 			})
-			d.lease.mu.Lock()
-			_, kept := d.lease.charged["acme"]
-			d.lease.mu.Unlock()
-			if kept {
-				t.Error("an organization that holds no slot is still counted")
+			if kept := d.counted(); kept != 0 {
+				t.Errorf("with no slot held, %d organization(s) are still counted", kept)
 			}
 
 			if strings.HasPrefix(name, "the gateway stops") {
@@ -382,4 +438,254 @@ func TestTheSlotComesBackHoweverALeaseEnds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// noAddress is a listener that says it is bound to nothing a lease can
+// answer with.
+type noAddress struct{ net.Listener }
+
+func (noAddress) Addr() net.Addr { return &net.UnixAddr{Name: "nowhere", Net: "unix"} }
+
+// A lease that is refused after its slot was taken, because its listener
+// could not be bound or was bound to no address, gives the slot back, the
+// organization's and the gateway's both. A slot that leaked there would be
+// one fewer for everybody for as long as the gateway ran.
+func TestALeaseWhoseListenerCannotBeBoundGivesItsSlotBack(t *testing.T) {
+	for name, c := range map[string]struct {
+		listen func(network, address string) (net.Listener, error)
+		status int
+		said   string
+	}{
+		"its listener cannot be bound": {
+			listen: func(string, string) (net.Listener, error) {
+				return nil, errors.New("too many open files")
+			},
+			status: http.StatusInternalServerError,
+			said:   "the lease listener could not be bound",
+		},
+		"its listener is bound to no address": {
+			listen: func(network, address string) (net.Listener, error) {
+				listener, err := net.Listen(network, address)
+				if err != nil {
+					return nil, err
+				}
+				return noAddress{listener}, nil
+			},
+			status: http.StatusServiceUnavailable,
+			said:   "the lease listener bound no address",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDoor(t)
+			d.lease.OrgSlots = 1
+			d.lease.listen = c.listen
+
+			// More times than there are slots: one that leaked each time
+			// would leave none.
+			for i := range leaseSlots + 1 {
+				if status, _ := d.ask(http.DefaultClient, acmeDatabase); status != c.status {
+					t.Fatalf("lease %d was answered %d, want %d", i+1, status, c.status)
+				}
+				if d.charged("acme") != 0 || d.taken() != 0 {
+					t.Fatalf("after lease %d was refused, acme holds %d slot(s) and %d are taken in all, want none",
+						i+1, d.charged("acme"), d.taken())
+				}
+			}
+			if said := d.log.String(); !strings.Contains(said, c.said) {
+				t.Errorf("the gateway did not say why it refused the lease; it said:\n%s", said)
+			}
+
+			d.lease.listen = net.Listen
+			if status, _ := d.ask(http.DefaultClient, acmeDatabase); status != http.StatusOK {
+				t.Errorf("with a listener that can be bound again, a lease to acme was answered %d, want 200", status)
+			}
+		})
+	}
+}
+
+// Which organization a lease is charged to is read from the address of its
+// service, the /80 it is in, and not from the label the document gives that
+// organization. The label is for a person to read: an organization that is
+// given another name is still one organization, and two organizations a
+// document gives one label, or none, are still two.
+func TestALeaseIsChargedByTheAddressOfItsServiceAndNotByItsLabel(t *testing.T) {
+	const (
+		renamed = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d05"
+		first   = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d06"
+		second  = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d07"
+	)
+
+	t.Run("two services of one organization under different labels count together", func(t *testing.T) {
+		d := newDoor(t)
+		d.lease.OrgSlots = 2
+		d.lease.TTL = time.Minute
+		d.directory.names(renamed, another(serviceAt("acme-as-it-is-called-now", acmeHost, 8080)))
+
+		d.granted(acmeDatabase)
+		d.granted(renamed)
+		if held, kept := d.chargedAt(acmeHost), d.counted(); held != 2 || kept != 1 {
+			t.Fatalf("two leases to one organization's services, under two labels, are charged %d to it, with %d organization(s) counted; want 2 and 1",
+				held, kept)
+		}
+		for _, id := range []string{acmeDatabase, renamed} {
+			if status, _ := d.ask(http.DefaultClient, id); status != http.StatusTooManyRequests {
+				t.Errorf("a third lease to that organization, under either label, was answered %d, want 429", status)
+			}
+		}
+		if said := d.log.String(); !strings.Contains(said, "leases to the services of acme hold as many slots") ||
+			!strings.Contains(said, "leases to the services of acme-as-it-is-called-now hold as many slots") {
+			t.Errorf("the gateway's line names the label of the service that was refused, for a person to read; it said:\n%s", said)
+		}
+	})
+
+	for name, label := range map[string]string{
+		"two organizations under one label count apart": "everybody",
+		"two organizations under no label count apart":  "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			const firstHost, secondHost = 4, 5
+
+			d := newDoor(t)
+			d.lease.OrgSlots = 2
+			d.lease.TTL = time.Minute
+			d.directory.names(first, serviceAt(label, firstHost, 5432))
+			d.directory.names(second, serviceAt(label, secondHost, 5432))
+
+			for _, id := range []string{first, second, first, second} {
+				d.granted(id)
+			}
+			if one, other, kept := d.chargedAt(firstHost), d.chargedAt(secondHost), d.counted(); one != 2 || other != 2 || kept != 2 {
+				t.Fatalf("two leases to each of two organizations are charged %d and %d, with %d organization(s) counted; want 2, 2 and 2",
+					one, other, kept)
+			}
+			for _, id := range []string{first, second} {
+				if status, _ := d.ask(http.DefaultClient, id); status != http.StatusTooManyRequests {
+					t.Errorf("a third lease to one of them was answered %d, want 429", status)
+				}
+			}
+		})
+	}
+}
+
+// A lease that ends gives back one slot, and one of its organization's
+// count, not more: with three held and one over, two are held, the
+// organization may be given one more, and the one after that is refused.
+func TestALeaseThatEndsGivesBackOneSlotAndNoMore(t *testing.T) {
+	d := newDoor(t)
+	d.lease.OrgSlots = 3
+	d.lease.TTL = time.Minute
+
+	caller, service := d.open(acmeDatabase)
+	d.open(acmeCache)
+	d.open(acmeDatabase)
+	d.open(betaDatabase)
+	if held, all := d.charged("acme"), d.taken(); held != 3 || all != 4 {
+		t.Fatalf("three leases to acme and one to beta hold %d of acme's slots and %d in all, want 3 and 4", held, all)
+	}
+
+	caller.Close()
+	service.Close()
+	settled(t, "the slot of the lease that is over comes back", func() bool { return d.taken() == 3 })
+	// Long enough for a second one to have gone with it, were it going to.
+	time.Sleep(50 * time.Millisecond)
+	if acme, beta, all := d.charged("acme"), d.charged("beta"), d.taken(); acme != 2 || beta != 1 || all != 3 {
+		t.Fatalf("with one of acme's three leases over, acme holds %d, beta %d and %d are taken in all; want 2, 1 and 3", acme, beta, all)
+	}
+
+	if status, _ := d.ask(http.DefaultClient, acmeCache); status != http.StatusOK {
+		t.Errorf("with two of its three slots held, a lease to acme was answered %d, want 200", status)
+	}
+	if status, _ := d.ask(http.DefaultClient, acmeCache); status != http.StatusTooManyRequests {
+		t.Errorf("with its three slots held again, a lease to acme was answered %d, want 429: the organization's number still holds", status)
+	}
+}
+
+// A slot given back twice does not hold the door, and takes nothing from
+// anybody: the numbers are counted under the door's lock and do not go
+// below nothing.
+func TestASlotGivenBackTwiceDoesNotHoldTheDoor(t *testing.T) {
+	d := newDoor(t)
+	d.lease.OrgSlots = 2
+
+	acme := orgAt(acmeHost)
+	if _, ok := d.lease.take(acme); !ok {
+		t.Fatal("a door with every slot free gave none")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.lease.give(acme)
+		d.lease.give(acme)
+		d.lease.give(orgAt(betaHost))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a slot given back a second time is still waiting to be given back, with the door's lock held")
+	}
+
+	if held, kept, all := d.chargedAt(acmeHost), d.counted(), d.taken(); held != 0 || kept != 0 || all != 0 {
+		t.Fatalf("after one slot was taken and given back twice, acme holds %d, %d organization(s) are counted and %d are taken in all; want none",
+			held, kept, all)
+	}
+	// The door still leases, and still holds an organization to its number.
+	d.lease.TTL = time.Minute
+	d.granted(acmeDatabase)
+	d.granted(acmeCache)
+	if status, _ := d.ask(http.DefaultClient, acmeDatabase); status != http.StatusTooManyRequests {
+		t.Errorf("a third lease to acme, which may hold two, was answered %d, want 429", status)
+	}
+}
+
+// A lease whose request ends in a panic after its slot was taken gives the
+// slot back. The server recovers from a panic in a request and goes on
+// serving, so a slot that was not given back there would be gone for as
+// long as the gateway ran.
+func TestALeaseWhoseRequestPanicsGivesItsSlotBack(t *testing.T) {
+	d := newDoor(t)
+	d.lease.OrgSlots = 1
+	d.lease.listen = func(string, string) (net.Listener, error) { panic("the lease's listener could not even be asked for") }
+
+	// A server of its own, so that what the server says of the panic is
+	// read here and not printed among the tests' results.
+	var said leaseLog
+	server := httptest.NewUnstartedServer(d.lease)
+	server.Config.ErrorLog = log.New(writerOf(said.logf), "", 0)
+	server.Start()
+	t.Cleanup(server.Close)
+
+	for i := range leaseSlots + 1 {
+		request, err := http.NewRequest(http.MethodPost, server.URL+LeasePath,
+			strings.NewReader(fmt.Sprintf(`{"node_service_id":%q}`, acmeDatabase)))
+		if err != nil {
+			t.Fatalf("building the lease request: %v", err)
+		}
+		request.Header.Set("Authorization", "Bearer "+mintLeaseBearer(t, testSecret, time.Now(), acmeDatabase))
+		response, err := http.DefaultClient.Do(request)
+		if err == nil {
+			response.Body.Close()
+			t.Fatalf("lease %d was answered %d by a request that panicked, want no answer", i+1, response.StatusCode)
+		}
+
+		settled(t, "the slot of a lease whose request panicked comes back", func() bool {
+			return d.charged("acme") == 0 && d.taken() == 0
+		})
+	}
+	if heard := said.String(); !strings.Contains(heard, "panic serving") {
+		t.Errorf("the server did not say that a request panicked, so none did; it said:\n%s", heard)
+	}
+
+	d.lease.listen = net.Listen
+	if status, _ := d.ask(http.DefaultClient, acmeDatabase); status != http.StatusOK {
+		t.Errorf("after requests that panicked, a lease to acme was answered %d, want 200", status)
+	}
+}
+
+// writerOf writes each thing written to it as one line to logf.
+type writerOf func(format string, args ...any)
+
+func (w writerOf) Write(b []byte) (int, error) {
+	w("%s", b)
+	return len(b), nil
 }

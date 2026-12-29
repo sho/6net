@@ -299,7 +299,8 @@ func TestReadEnvReadsTheLeaseDoorsSettingsWhereTheyAreSet(t *testing.T) {
 		wantSilence    time.Duration
 	}{
 		{slots: "48", silence: "5m", wantSlots: 48, wantSilence: 5 * time.Minute},
-		{slots: "1", silence: "1s", wantSlots: 1, wantSilence: time.Second},
+		{slots: "1", silence: "1m", wantSlots: 1, wantSilence: time.Minute},
+		{slots: "2", silence: "60s", wantSlots: 2, wantSilence: time.Minute},
 		{slots: "64", silence: "90s", wantSlots: 64, wantSilence: 90 * time.Second},
 		{slots: "16", wantSlots: 16},
 		{silence: "1h", wantSilence: time.Hour},
@@ -324,13 +325,13 @@ func TestReadEnvReadsTheLeaseDoorsSettingsWhereTheyAreSet(t *testing.T) {
 }
 
 // A number of slots that is none, or more than there are, or no number, and
-// a time that is too short to be one or is not a time, are the operator's
+// a time that is under a minute or is not a time, are the operator's
 // mistakes: each is refused at boot, by its variable's name, and none is
 // read as the default.
 func TestReadEnvRefusesALeaseDoorSettingThatIsNotOne(t *testing.T) {
 	for name, values := range map[string][]string{
 		VarLeaseOrgSlots: {"0", "-1", "65", "many", "32.5", " 32", "0x20"},
-		VarLeaseSilence:  {"0", "0s", "999ms", "-10m", "10", "ten minutes", "10 m"},
+		VarLeaseSilence:  {"0", "0s", "999ms", "1s", "30s", "59s", "59.999s", "0.9m", "-10m", "10", "ten minutes", "10 m"},
 	} {
 		for _, raw := range values {
 			env := environment()

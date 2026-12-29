@@ -22,11 +22,28 @@ import (
 // over.
 //
 // **A write that makes no progress for Silence closes the lease**, in either
-// direction: an end that has taken not one byte of what is waiting for it in
-// that time is not reading. An end that takes any, however slowly, is left
-// alone. This is also what ends a lease whose caller has gone while the
-// service was not reading: the gateway is then waiting to write, and is not
-// told that the caller left.
+// direction: an end to which the gateway's connection would take not one
+// byte more in that time is not reading. This is also what ends a lease
+// whose caller has gone while the service was not reading: the gateway is
+// then waiting to write, and is not told that the caller left.
+//
+// Progress is what the gateway's own connection to an end accepts, and that
+// is not everything the end's program reads. A write that is waiting is
+// woken only when a good part of what is queued has gone, and an end whose
+// buffers are full takes more only in steps. So an end has to take enough
+// for the gateway's connection to accept more within Silence: it is taking
+// slowly and is left alone if it does, and it is closed as not reading if it
+// does not. How much is enough depends on the buffers of the systems at both
+// ends; at ten minutes it is of the order of a hundred bytes a second. It is
+// why Silence may not be set under a minute (leaseSilenceMin).
+//
+// **Silence is counted from when the gateway took a byte, not from when the
+// far end got it.** A service that has sent a whole answer, which the gateway
+// took at once, and then says nothing, while its caller is still reading that
+// answer slowly, is silent from when it sent the last of it. If the caller
+// needs longer than Silence to take what the gateway and the connection hold,
+// the lease is closed under it, and what it had not read is gone: it reads an
+// error and not the end of the stream, so the answer is not taken for whole.
 //
 // **A lease whose caller has not ended its direction is not touched** for
 // saying nothing, nor is the service: a connection held open and idle, as one
@@ -179,6 +196,7 @@ func (p *piped) listen(in *watch, buf []byte) (int, error) {
 
 // write writes all of b to dst. A write that takes nothing for the whole of
 // the limit gives the lease up; one that takes some of it begins again.
+// What a write takes is what dst accepted (the top of this file).
 func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 	// When the wait for the next byte to be taken began. A deadline that
 	// passes early does not begin it again; a byte taken does.
@@ -192,6 +210,12 @@ func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 		}
 
 		n, err := dst.Write(b)
+		if n < 0 || n > len(b) {
+			// A connection that says it took more than it was given, or
+			// less than nothing, is wrong about how much it took, and what
+			// is left to write cannot be known from it.
+			return errWrote
+		}
 		b = b[n:]
 		if n > 0 {
 			start = time.Time{}
@@ -211,6 +235,10 @@ func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 	}
 	return nil
 }
+
+// errWrote is the error of a write that answered a count it cannot have
+// written. io.Copy answers an error for the same.
+var errWrote = errors.New("gateway: a write answered a count that is not one it was given")
 
 // done ends one direction: dst is told that nothing more is coming.
 func (p *piped) done(dst net.Conn, err error) {

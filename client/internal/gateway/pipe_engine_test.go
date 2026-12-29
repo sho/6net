@@ -100,7 +100,7 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 	}
 	back := func(t *testing.T) {
 		t.Helper()
-		settled(t, "the slot of a lease that is over comes back", func() bool { return len(o.lease.slots) == 0 })
+		settled(t, "the slot of a lease that is over comes back", func() bool { return o.lease.slotsTaken() == 0 })
 	}
 
 	t.Run("a service that says nothing after its caller's side has ended", func(t *testing.T) {

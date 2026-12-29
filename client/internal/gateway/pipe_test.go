@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -58,6 +59,12 @@ func TestALeaseWhoseCallerIsGoneIsNotHeldOpenByASilentService(t *testing.T) {
 			_ = caller.(*net.TCPConn).CloseWrite()
 		},
 		"the caller hung up": func(caller net.Conn) {
+			_ = caller.Close()
+		},
+		// The gateway reads an error and not the end of the stream, and the
+		// caller is as gone.
+		"the caller hung up with a reset": func(caller net.Conn) {
+			_ = caller.(*net.TCPConn).SetLinger(0)
 			_ = caller.Close()
 		},
 	} {
@@ -316,36 +323,53 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 			if sent.Load() == 0 {
 				t.Error("nothing was sent, so nothing was waiting to be taken")
 			}
-			// Both ends are closed: the one that was not reading reads an
-			// end once it reads what had reached it.
-			for _, conn := range []net.Conn{caller, service} {
-				if _, ended := ends(conn, 10*time.Second); !ended {
-					t.Error("an end of a lease that was given up was left open")
-				}
+			// Both ends are closed. The caller reads an error and not the
+			// end of the stream, once it has read what had reached it:
+			// what the service sent was cut short, and must not read as
+			// the whole of it.
+			if reset, err := readsAReset(caller, 10*time.Second); !reset {
+				t.Errorf("the caller of a lease that was given up read %v, want an error that is not the end of the stream", err)
+			}
+			if _, ended := ends(service, 10*time.Second); !ended {
+				t.Error("the service's end of a lease that was given up was left open")
 			}
 		})
 	}
 }
 
-// An end that takes what is waiting for it slowly is left alone: any
-// progress inside the limit is progress.
+// An end that takes what is waiting for it slowly is left alone, where
+// slowly is enough for the gateway's own connection to accept more inside
+// the limit (the top of pipe.go). The service sends as fast as it can and
+// the caller takes a megabyte ten times a second, for three limits: it is
+// always behind, and in each limit it takes several times what the
+// connection's buffers hold.
+//
+// The limit here is seconds and not the other tests' fraction of one. What
+// the gateway sees a slow end take comes in lumps, each a good part of a
+// buffer, and a limit short enough for one lump not to arrive inside it
+// closes a lease whose end was taking.
 func TestAnEndThatTakesSlowlyIsKept(t *testing.T) {
-	d := silent(t)
+	const (
+		limit = 2 * time.Second
+		every = 100 * time.Millisecond
+	)
+
+	d := newDoor(t)
+	d.lease.Silence = limit
 	caller, service := d.open(acmeDatabase)
-	_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
 
 	sent := floods(service)
 
-	// The caller takes a little, three times in each limit, for six limits.
 	var took int64
-	little := make([]byte, 256<<10)
-	for range 18 {
-		time.Sleep(testSilence / 3)
-		_ = caller.SetReadDeadline(time.Now().Add(5 * time.Second))
+	little := make([]byte, 1<<20)
+	for began := time.Now(); time.Since(began) < 3*limit; {
+		time.Sleep(every)
+		_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
 		n, err := io.ReadFull(caller, little)
 		took += int64(n)
 		if err != nil {
-			t.Fatalf("the slow caller's reading ended with %v after %d bytes", err, took)
+			t.Fatalf("the slow caller's reading ended with %v after %d bytes, %s in, of %d sent. The gateway said:\n%s",
+				err, took, time.Since(began).Round(time.Millisecond), sent.Load(), d.log.String())
 		}
 	}
 
@@ -415,12 +439,20 @@ type scripted struct {
 	// deadline set from then on.
 	called time.Time
 	armed  []time.Time
+
+	// ahead is how far off every deadline was when it was set, those set
+	// before the first read or write too.
+	ahead []time.Duration
 }
 
 type write struct {
 	after   time.Duration
 	takes   int
 	timeout bool
+
+	// answers is the count the write answers where it is not what it took:
+	// a connection that is wrong about how much it wrote.
+	answers *int
 }
 
 type deadline struct{}
@@ -433,10 +465,25 @@ func (s *scripted) SetWriteDeadline(at time.Time) error { return s.arm(at) }
 func (s *scripted) SetReadDeadline(at time.Time) error  { return s.arm(at) }
 
 func (s *scripted) arm(at time.Time) error {
+	s.ahead = append(s.ahead, time.Until(at))
 	if !s.called.IsZero() {
 		s.armed = append(s.armed, at)
 	}
 	return nil
+}
+
+// beyond answers the deadlines that were set for further off than limit. A
+// wait is given the limit and no more, whenever it begins, so none is: this
+// is what tells one limit from two without turning on how long anything
+// took.
+func beyond(ahead []time.Duration, limit time.Duration) []time.Duration {
+	var beyond []time.Duration
+	for _, off := range ahead {
+		if off > limit {
+			beyond = append(beyond, off.Round(time.Millisecond))
+		}
+	}
+	return beyond
 }
 
 func (s *scripted) asked() {
@@ -482,6 +529,9 @@ func (s *scripted) Write(b []byte) (int, error) {
 	time.Sleep(next.after)
 	n := min(next.takes, len(b))
 	s.took += n
+	if next.answers != nil {
+		n = *next.answers
+	}
 	if next.timeout {
 		return n, deadline{}
 	}
@@ -533,6 +583,10 @@ func TestAWriteIsGivenUpOnlyWhenItTakesNothingForTheWholeLimit(t *testing.T) {
 			sent := []byte("what the service sent")
 			err := p.write(conn, &out, sent, callerTookNothing)
 
+			if far := beyond(conn.ahead, limit); len(far) != 0 || len(conn.ahead) == 0 {
+				t.Errorf("of the %d deadlines the write set, these were for further off than the limit of %s: %v; want one or more, and none further",
+					len(conn.ahead), limit, far)
+			}
 			if c.gaveUp {
 				if err == nil || len(why) != 1 || why[0] != callerTookNothing {
 					t.Fatalf("the write ended with %v and the lease was given up for %v, want an error and given up once, its caller having taken nothing", err, why)
@@ -546,6 +600,50 @@ func TestAWriteIsGivenUpOnlyWhenItTakesNothingForTheWholeLimit(t *testing.T) {
 				t.Errorf("%d bytes were taken of %d", conn.took, len(sent))
 			}
 		})
+	}
+}
+
+// A write that answers a count it cannot have written ends its direction
+// with an error, as io.Copy's does, and is not gone on with: one that says
+// it wrote nothing and has no error to give is not a write that is done,
+// and one that says it wrote more than it was given, or less than nothing,
+// does not say how much is left. No real connection answers so. A copy that
+// went on would lose what was not written or, for a count too large, stop
+// the whole gateway, a copy being a goroutine nothing recovers.
+func TestAWriteThatAnswersACountItCannotHaveWrittenEndsWithAnError(t *testing.T) {
+	const limit = 100 * time.Millisecond
+
+	sent := []byte("what the service sent")
+	more, less := len(sent)+1, -1
+
+	for name, c := range map[string]struct {
+		write write
+		want  error
+	}{
+		"nothing, and no error":                          {write: write{}, want: io.ErrShortWrite},
+		"more than it was given":                         {write: write{answers: &more}, want: errWrote},
+		"more than it was given, as its deadline passes": {write: write{answers: &more, timeout: true}, want: errWrote},
+		"less than nothing":                              {write: write{answers: &less}, want: errWrote},
+	} {
+		for _, quiet := range []time.Duration{limit, 0} {
+			t.Run(fmt.Sprintf("%s, with a limit of %s", name, quiet), func(t *testing.T) {
+				var why []stall
+				conn := &scripted{writes: []write{c.write}}
+				p := &piped{quiet: quiet, giveUp: func(s stall) { why = append(why, s) }}
+				out := watch{set: conn.SetWriteDeadline, quiet: quiet}
+
+				err := p.write(conn, &out, sent, callerTookNothing)
+				if !errors.Is(err, c.want) {
+					t.Errorf("the write ended with %v, want %v", err, c.want)
+				}
+				if len(why) != 0 {
+					t.Errorf("the lease was given up for %v: an end that answers a wrong count has not been shown to take nothing", why)
+				}
+				if len(conn.writes) != 0 || conn.took != 0 {
+					t.Errorf("the write was asked again after the count it could not have written: %d bytes were taken after it", conn.took)
+				}
+			})
+		}
 	}
 }
 
@@ -614,6 +712,8 @@ type waiting struct {
 	deadline time.Time
 	changed  chan struct{}
 	passed   int
+	// ahead is how far off each deadline was when it was set.
+	ahead []time.Duration
 
 	reading chan struct{}
 	closed  chan struct{}
@@ -655,6 +755,7 @@ func (w *waiting) SetReadDeadline(at time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.deadline = at
+	w.ahead = append(w.ahead, time.Until(at))
 	close(w.changed)
 	w.changed = make(chan struct{})
 	return nil
@@ -709,10 +810,14 @@ func TestAReadThatWasWaitingWhenTheCallersDirectionEndedHasTheLimitOnce(t *testi
 	}
 
 	service.mu.Lock()
-	passed := service.passed
+	passed, ahead := service.passed, service.ahead
 	service.mu.Unlock()
 	if passed != 1 || len(why) != 1 || why[0] != serviceSilent {
 		t.Errorf("the lease was given up for %v after %d deadlines passed, want given up once, the service having said nothing, after one", why, passed)
+	}
+	// And that one was the limit off, not more: once is once.
+	if far := beyond(ahead, limit); len(far) != 0 || len(ahead) != 1 {
+		t.Errorf("the deadlines set on the service were %v off, these further than the limit of %s: %v; want one, and it no further", ahead, limit, far)
 	}
 }
 
@@ -767,6 +872,10 @@ func TestTheServiceIsGivenUpOnlyWhenItSaysNothingForTheWholeLimit(t *testing.T) 
 			case <-time.After(5 * time.Second):
 				close(conn.over)
 				t.Fatalf("the service said nothing for %s and the lease was not given up", time.Since(began).Round(time.Millisecond))
+			}
+			if far := beyond(conn.ahead, limit); len(far) != 0 || len(conn.ahead) == 0 {
+				t.Errorf("of the %d deadlines the listening set, these were for further off than the limit of %s: %v; want one or more, and none further",
+					len(conn.ahead), limit, far)
 			}
 		})
 	}
