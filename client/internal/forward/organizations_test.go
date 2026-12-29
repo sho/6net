@@ -550,6 +550,19 @@ func TestANameIsReadAsAnIdOrAsASlugByItsFormAndNeverAsBoth(t *testing.T) {
 		h.unbound("this node has no place in " + elseID)
 	})
 
+	t.Run("nor where no place says what its id is", func(t *testing.T) {
+		// A control service from before a place carried its id. A name of
+		// the form of an id is an id still, and no place answers to it:
+		// the place that bears the text as its slug is not looked at.
+		d := both()
+		for i := range d.Grants {
+			d.Grants[i].OrgID = ""
+		}
+		h := named(t, elseID)
+		h.apply(d)
+		h.unbound("this node has no place in " + elseID)
+	})
+
 	// The mirror: the forward names an organization by a slug that has the
 	// form of an id, and the other organization bears that text as its id.
 	// The name is an id, so it is the other's and never the first's: the

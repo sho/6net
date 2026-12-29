@@ -1643,11 +1643,10 @@ Unix socket on this machine.
   looked for among the ids of the device's organisations and nowhere else.
   Any other name is looked for among their slugs and nowhere else. An
   organisation whose slug has the form of an id is named by its id only.
-- **A forward that names no organisation was bound wherever its service
-  was.** It took the one service of its kind the config marked, in whichever
-  organisation that was. It is now the home organisation's alone, so a device
-  whose approved service is in another of its organisations binds nothing
-  until the forward names that organisation.
+- **A forward that names no organisation is the home organisation's alone.**
+  It does not go to wherever its service is: a device whose approved service
+  of the kind is in another of its organisations binds nothing until the
+  forward names that organisation.
 - An organisation other than the home is served only by a control plane that
   tells the device where that organisation's gateway is (`gateway_address` on
   the device's place there). Until it does, a forward that names such an
