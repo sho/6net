@@ -2082,11 +2082,96 @@ a device removed.
   lease the gateway's node closes by its own rules is closed towards its
   caller at once too, and gives up its slot, whether or not the caller hangs
   up.
+- **A lease that is going nowhere.** A lease whose caller is gone is not held
+  open by a silent service. Once the caller's direction has ended (it ended
+  its side or it hung up: the gateway reads the same end of the stream for
+  both), the service has ten minutes to say something, and ten minutes again
+  each time it does. An answer that keeps coming is not cut short, however
+  long it is. A service that says nothing for the whole ten minutes is
+  closed, and the lease with it. The same time is the limit on a write: an
+  end to which the gateway's own connection takes not one byte more for ten
+  minutes is not reading, and the lease is closed. What the gateway's
+  connection takes is not everything the end's program reads: a write that
+  is waiting is woken only when a good part of what is queued has gone, and
+  an end whose buffers are full takes more only in steps. So an end that is
+  behind has to take enough for the gateway's connection to accept more
+  inside the ten minutes. At ten minutes that is of the order of a hundred
+  bytes a second; the figure depends on the buffers of the systems at both
+  ends, and an end that takes less than it is closed as not reading. The
+  shorter the time, the more an end has to take, which is why
+  `OVERLAY_LEASE_SILENCE` may not be under a minute. A lease whose caller
+  has not ended its direction is not closed for saying nothing, so a
+  connection held open and idle stays open. The gateway closes such a lease
+  at both ends and says one line:
+  `gateway: closed the lease to [address]:port from address in org (node
+  service id): its caller had ended its side, and the service said nothing
+  for 10m0s`, or `the service took nothing of what its caller sent`, or `its
+  caller took nothing of what the service sent`. The caller's end is closed
+  with a reset, so a caller that is still waiting reads an error and not the
+  end of the stream: an answer cut short must not read as a whole one. A
+  lease closed for a withdrawal reads the end of the stream, as above.
+  `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
+
+  What this does not do:
+  - The ten minutes are counted from when the gateway took a byte, not from
+    when the far end got it. A caller ends its side; the service sends a
+    whole answer, which the gateway takes at once, and then holds the
+    connection and says nothing; the caller is still reading. If the caller
+    needs more than ten minutes to take what is waiting for it, the lease
+    is closed under it and what it had not read is gone. It reads an error
+    and not the end of the stream, so the answer is not taken for whole.
+  - A service that says a byte inside each ten minutes keeps a lease whose
+    caller ended its side and stays, for as long as it goes on. A service
+    that takes a trickle of what its caller sent keeps the lease after the
+    caller has gone, while there is more to take. Each such lease holds one
+    slot, and its organization can hold no more of them than its number
+    (next).
+  - A caller that goes without a word, its host stopped or its close lost
+    on the way, has not ended its direction, and none of the above sees it.
+    What does is keep-alive on the caller's connection, which the gateway
+    sets itself: with nothing passing, the caller is asked after 15 seconds
+    and every 15 seconds after, and one that has not answered nine times is
+    gone, two and a half minutes after the last thing heard from it. From
+    then it is a caller whose direction has ended, as above: a service that
+    says anything more, or ends its side, ends the lease there, and one that
+    says nothing has its ten minutes, so twelve and a half minutes at the
+    most. A caller whose reset was lost answers the first question, 15
+    seconds after. Keep-alive asks only where nothing is waiting to be
+    acknowledged. Where the gateway has sent such a caller something it
+    never acknowledged, the system sends that again and gives up by its own
+    count, which the gateway does not shorten: on Linux a quarter of an
+    hour or more as it comes (`net.ipv4.tcp_retries2`). A write that is
+    waiting on such a caller ends sooner, by the limit on a write, in ten
+    minutes.
+- **No organization can take every lease slot.** A gateway carries 64 leases
+  at once. The leases to one organization's services may hold 32 of them,
+  and the next is answered 429 and nothing else, as a lease is when all 64
+  are taken. A lease is charged to the organization of the service it is
+  made to, from when it is asked for and whether or not its caller has
+  connected. It is not charged to whoever asked for it: the lease API is not
+  told on whose behalf a lease is asked. Which organization a service is in
+  is read from its address, the /80 it is in, and not from the name the
+  gateway's document gives the organization.
+  `OVERLAY_LEASE_ORG_SLOTS` sets another number.
+
+  What this does not do:
+  - Two organizations can hold all 64 between them. Half is the largest
+    number that stops one organization, and the smallest that lets two.
+  - The leases to a service the platform owns are charged to the platform's
+    organization, whichever customer each is for. So one customer that holds
+    that organization's number is in the way of every other customer's
+    leases to the platform's services. A deployment whose leases mostly go
+    to services the platform owns should set `OVERLAY_LEASE_ORG_SLOTS` with
+    that in mind. Set to 64, it holds no organization to a number of its
+    own, only to the 64 there are.
+  - A lease nobody connects to holds its organization's slot for its ten
+    seconds, and nothing limits how often a caller asks for one.
 - **A far end that is gone and not withdrawn.** None of this notices a host
   that has gone away with its access intact. With a lease's far host killed
   for good, neither the caller nor the gateway was told anything for the 900
-  seconds it was watched. Such a lease ends when its caller closes it, when
-  the service is withdrawn, or when the gateway stops.
+  seconds it was watched. Such a lease ends at most ten minutes after its
+  caller closes it (the far host being a service that says nothing, above),
+  when the service is withdrawn, or when the gateway stops.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.
@@ -2315,6 +2400,8 @@ else comes from the environment:
 | `OVERLAY_UPSTREAM` | The control plane's overlay listener, e.g. `http://control:24081`. Required. |
 | `OVERLAY_INGRESS_SECRET` | Shared with the control plane. Required. |
 | `OVERLAY_LEASE_ADDR` | Lease API bind, e.g. `0.0.0.0:8079`. Never an overlay address. Required. |
+| `OVERLAY_LEASE_ORG_SLOTS` | How many of the gateway's 64 lease slots the leases to one organization's services may hold. A number from 1 to 64, and 32 where it is not set. Anything else is refused at boot ([below](#when-access-to-an-open-connection-is-withdrawn)). |
+| `OVERLAY_LEASE_SILENCE` | How long a lease may go nowhere before the gateway closes it, as `10m` or `90s`: a minute or more, and ten minutes where it is not set. Anything else is refused at boot ([below](#when-access-to-an-open-connection-is-withdrawn)). |
 | `OVERLAY_PREAUTH_KEY`, `OVERLAY_ENROLLMENT_ID`, `OVERLAY_NONCE` | First boot only. |
 | `OVERLAY_LEAVE_WITHDRAWN_OPEN` | `1` leaves a connection open when access to it is withdrawn, as gateways before this did. Unset or `0` closes it ([below](#when-access-to-an-open-connection-is-withdrawn)). Anything else is refused at boot. |
 

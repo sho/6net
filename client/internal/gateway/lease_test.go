@@ -665,7 +665,7 @@ func TestTwoConcurrentLeasesGetDifferentPorts(t *testing.T) {
 // the answer that means "ask again".
 func TestLeaseBoundsHowManyAreOutstanding(t *testing.T) {
 	lease := NewLease([][]byte{testSecret}, reachable(), newDialRecorder(nil).dial, nil)
-	lease.slots = make(chan struct{}, 1)
+	lease.slots = 1
 	server := leaseAPI(t, lease)
 
 	granted(t, askForLease(t, server, leasedService))
