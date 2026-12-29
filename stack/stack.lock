@@ -9,7 +9,7 @@
 
 # The head: 6net-dev/headscale, branch registry-v2.
 HEAD_REPO=https://github.com/6net-dev/headscale.git
-HEAD_COMMIT=27082948a5b0e44eef32bf9ff30db77c4340f99d
+HEAD_COMMIT=ebe5a8e72e246d963c649b841ff0a488d21cfcfb
 
 # The relay: gentility-ai/derpex. The commit is what the tag pointed at when
 # this was written. stack/run refuses a tag that has moved.

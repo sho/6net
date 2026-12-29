@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/sho/6net/client/internal/state"
 )
 
 // The same on a machine systemd runs, with nothing standing in for what the
@@ -82,7 +80,7 @@ func TestRealSystemdLogoutBesideADaemonRunByHandAsksTheAccountNothing(t *testing
 	if code != 75 {
 		t.Errorf("logout beside a daemon run by hand exited %d, want 75:\n%s", code, said)
 	}
-	for _, want := range []string{state.ErrBusy.Error(), "Nothing was removed, here or from your account"} {
+	for _, want := range []string{"is locked while its lock file (.lock) is free", "Nothing was removed, here or from your account"} {
 		if !strings.Contains(said, want) {
 			t.Errorf("logout did not say %q:\n%s", want, said)
 		}

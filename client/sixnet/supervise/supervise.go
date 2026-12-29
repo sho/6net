@@ -35,8 +35,9 @@ var (
 	// before anything is written or stopped, because a drop-in of the unit
 	// sets ExecStart, or cannot be read to see that it sets none (systemd
 	// would start what the drop-in says, whatever the unit says), or because
-	// one of the unit's own is a link that leads nowhere or a directory
-	// (systemd would not enable the unit). The error names the drop-in.
+	// one of the unit's own is a link that leads nowhere, a directory, or a
+	// file with a section heading that does not end (systemd would not enable
+	// the unit). The error names the drop-in.
 	ErrUnitDropIn = internal.ErrUnitDropIn
 	// ErrDaemonElsewhere is an Install with an enrollment to stage refused,
 	// before anything of the installation is written or stopped, because
@@ -65,6 +66,8 @@ type (
 	// the identity the machine holds, and Options.ReplaceIdentity was not
 	// set. Its text names no command-line flag: a program that gives its
 	// user one says so itself, from what the error carries (errors.As).
+	// One made with the daemon stopped, for an identity it earned while the
+	// install ran, says so (Late).
 	WouldReplaceError = internal.WouldReplaceError
 	// UsedEnrollmentError is an Install refused because the enrollment it
 	// is offered was used already for the identity the machine holds, by
@@ -84,6 +87,10 @@ type (
 )
 
 // Install installs and activates the connector's system service unit.
+//
+// A state directory that is itself a symbolic link is refused before anything
+// is written or stopped, as the daemon refuses one. The directory is looked at
+// again once it is locked, and before the service is started.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }

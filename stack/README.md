@@ -448,12 +448,16 @@ attempt, so a device whose answer did not arrive asks again as a new node key
 with a spent key. A test of the head was refused that way. The head the lock
 names lets such a device register again, with the key that made its node, while
 that key has not expired and nothing has been heard from the node, three times at
-most in one run of the head. Two cases are left, and in both it is the control
-plane's answer to the head that is lost. The control plane has then recorded a
-node key that the head has not, and the device's next attempt, under another, is
-refused: with `authkey is bound to a different machine` if it was the first
-registration, and with `node key rotation refused by the registry` if it was a
-later one.
+most in one run of the head.
+
+The answer that is lost can also be the control plane's to the head. The control
+plane may then have recorded a node key that the head has not. The head
+remembers the call and sends it again before the device's next one, so the
+device is let in under the node key it has by then. It remembers in memory, for
+an hour at most. A head that was restarted in between has forgotten, and the
+device's next attempt is then refused: with `authkey is bound to a different
+machine` if the call was the first registration, and with `node key rotation
+refused by the registry` if it was a later one.
 
 **A device that is refused while its sign-in has lapsed can be late with
 the configuration that follows (scenario s).** The control plane answers a

@@ -553,6 +553,8 @@ type wedgedLaunchd struct {
 	booted     bool
 	bootstraps int
 	done       chan struct{}
+	// writing is the daemon, for as long as it may still write its status.
+	writing sync.WaitGroup
 }
 
 func (w *wedgedLaunchd) calls() []string {
@@ -561,13 +563,16 @@ func (w *wedgedLaunchd) calls() []string {
 	return append([]string(nil), w.ran...)
 }
 
+// stop ends the daemon, and returns once it has written its last status: the
+// daemon is gone before the directory it writes to is.
 func (w *wedgedLaunchd) stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.done != nil {
 		close(w.done)
 		w.done = nil
 	}
+	w.mu.Unlock()
+	w.writing.Wait()
 }
 
 func (w *wedgedLaunchd) Run(ctx context.Context, name string, args ...string) error {
@@ -602,7 +607,9 @@ func (w *wedgedLaunchd) Output(_ context.Context, name string, args ...string) (
 		if w.bootstraps > 0 && w.done == nil {
 			done := make(chan struct{})
 			w.done = done
+			w.writing.Add(1)
 			go func() {
+				defer w.writing.Done()
 				for {
 					w.store.SaveStatus(state.Status{WrittenAt: time.Now(), Revision: 1, Connector: "0.4.0", PeerPaths: []state.PeerPath{}})
 					select {
