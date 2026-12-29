@@ -14,6 +14,7 @@ defmodule Sixnet.Overlay.PolicyTestsLinkDeviceTest do
 
   use SixnetWeb.ConnCase, async: true
 
+  import Ecto.Query
   import Sixnet.OrgLinkFixtures
   import SixnetWeb.ApiHelpers
 
@@ -59,7 +60,7 @@ defmodule Sixnet.Overlay.PolicyTestsLinkDeviceTest do
       policy: policy,
       link: "link:#{slug}/#{label}",
       # The device by each of its names but the link's.
-      names: ["[#{address}]", "theirs", guest.dns_label]
+      names: ["[#{address}]", "theirs", guest.dns_label, String.upcase(guest.dns_label)]
     })
   end
 
@@ -234,6 +235,71 @@ defmodule Sixnet.Overlay.PolicyTestsLinkDeviceTest do
     for port <- [41_000, 41_001, @exported] do
       assert answer(ctx, ctx.laptop, ["#{full}:#{port}"], []) == ["#{full}:#{port}"]
       assert answer(ctx, ctx.laptop, [], ["#{full}:#{port}"]) == :passes
+    end
+  end
+
+  # Index 0 is no device's, so the first range of the prefix is asked from 1.
+  test "a range from the prefix's own first address is asked of the addresses in it", ctx do
+    base = ctx.acme_org.overlay_prefix.address |> :inet.ntoa() |> to_string()
+    first = "[#{base}/126]"
+    source = Render.address(guest!(node!(ctx.acme, %{user_id: ctx.ada_id}), ctx.acme))
+
+    # 1 and 2 are the gateway and the laptop, and 3 is a link's device. No
+    # door of the organisation's ends its gateway's place: the rows are set.
+    places =
+      from(g in NodeGrant, where: g.organization_id == ^ctx.acme and g.host_index in [1, 2])
+
+    {2, _} = Repo.update_all(places, set: [status: :inactive])
+
+    assert answer(ctx, source, ["#{first}:41000", "#{first}:41001"], []) == :passes
+    assert answer(ctx, source, [], ["#{first}:41001"]) == ["#{first}:41001"]
+    assert answer(ctx, source, [], ["#{first}:#{@exported}"]) == :passes
+
+    # The address itself is one no device can have.
+    assert answer(ctx, source, ["[#{base}]:41001"], []) == ["[#{base}]:41001"]
+  end
+
+  # Only a test asks whose an ended place's address is, and there is a place
+  # for every device a link has ever brought.
+  test "the places links have made are read for a policy with tests and nothing else", ctx do
+    network = Repo.get!(Network, ctx.acme)
+    tests = [%{"src" => ctx.laptop, "accept" => ["[#{ctx.laptop}]:41000"]}]
+    save!(ctx, ctx.policy, 200)
+
+    assert reads(fn -> Policies.validate(network, Jason.encode!(ctx.policy)) end) == 0
+    assert reads(fn -> save!(ctx, ctx.policy, 200) end) == 0
+    assert reads(fn -> Policies.gateway_report() end) == 0
+    assert reads(fn -> Policies.platform_machine_report() end) == 0
+    tested = Map.put(ctx.policy, "tests", tests)
+    assert reads(fn -> Policies.validate(network, Jason.encode!(tested)) end) == 1
+  end
+
+  # How many times `run` read the places that are a link's.
+  defp reads(run) do
+    test = self()
+    name = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      name,
+      [:sixnet, :repo, :query],
+      fn _event, _measurements, %{query: query}, _config ->
+        if self() == test and
+             query =~ ~r/^SELECT \w+."host_index", \w+."dns_label" FROM "node_grants"/,
+           do: send(test, {name, query})
+      end,
+      nil
+    )
+
+    run.()
+    :telemetry.detach(name)
+    counted(name, 0)
+  end
+
+  defp counted(name, count) do
+    receive do
+      {^name, _query} -> counted(name, count + 1)
+    after
+      0 -> count
     end
   end
 end

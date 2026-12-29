@@ -3,8 +3,9 @@ defmodule Sixnet.Overlay.Policy.Tester do
   Evaluates the inline `tests` block of a validated network ACL policy.
 
   Runs against live organization grants AND synthesises ephemeral endpoints for
-  users, `tag:*` selectors, `hosts` aliases, `link:` targets, or IPv6 literals
-  named in a test that do not yet have an enrolled device.
+  users, `tag:*` selectors, `hosts` aliases, device names, or IPv6 literals
+  named in a test that do not yet have an enrolled device. A `link:` target is
+  answered by the devices the link brings, and is given none.
 
   A test is a question about one source: is there an edge from one of its
   addresses to one of a target's, on this port. So each test's compile is
@@ -59,7 +60,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   `opts` are `Sixnet.Overlay.Policy.Compiler.compile/2`'s, and with them:
     * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members.
-    * `:ended_link_places` — the `NodeGrant`s a link made here that have ended.
+    * `:link_places` — the `:host_index` and `:dns_label` of every place a link
+      has made here, those that have ended among them.
 
   Returns `{:ok, passed_count}` or `{:error, [diagnostic]}`.
   """
@@ -180,8 +182,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     claims = Map.get(opts, :claims, %{})
     links_by_id = Map.get(opts, :links_by_id, %{})
 
-    by_a_link =
-      Enum.filter(grants, & &1.link_id) ++ Map.get(opts, :ended_link_places, [])
+    by_a_link = Enum.filter(grants, & &1.link_id) ++ Map.get(opts, :link_places, [])
 
     %{
       grants: grants,
@@ -411,7 +412,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp add_synthetic_for_cidr(cidr_str, label, state) do
     with {:ok, addr_tuple, mask} <- Validator.parse_ipv6_cidr(cidr_str),
          {:ok, _prefix, first} <-
-           Prefix.locate(%Postgrex.INET{address: addr_tuple, netmask: 128}) do
+           Prefix.locate(%Postgrex.INET{address: first_in(addr_tuple, mask), netmask: 128}) do
       free = Enum.find(first..last_in(first, mask), &(&1 not in state.link_indices))
 
       cond do
@@ -432,6 +433,14 @@ defmodule Sixnet.Overlay.Policy.Tester do
       {:error, _} -> {nil, state}
     end
   end
+
+  # The first address of a range that a device could have. Host index 0 is
+  # nobody's, so a range that starts at the organization's own prefix starts
+  # at 1.
+  defp first_in({_, _, _, _, _, _, 0, 0} = address, mask) when mask < 128,
+    do: put_elem(address, 7, 1)
+
+  defp first_in(address, _mask), do: address
 
   # The last host index of the range `mask` long that `index` is in.
   defp last_in(index, mask) do
