@@ -488,7 +488,7 @@ defmodule Sixnet.Overlay.Nodes do
   append takes the node's subject lock. That is `Sixnet.Overlay`'s moduledoc
   rule — the node subject lock comes after every org lock — and this is the one
   call that would otherwise break it: taking `node_events:<id>` first and
-  reaching the four org ledgers afterwards puts a node lock underneath four org
+  reaching the org ledgers afterwards puts a node lock underneath their org
   locks in a context where every other writer holds the org lock first.
 
   The org set it locks — `S` — is **the orgs of the node's existing grants
