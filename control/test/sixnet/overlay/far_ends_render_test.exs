@@ -30,6 +30,7 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
 
   alias Sixnet.Actor
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.FarEndsWorker
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
@@ -845,15 +846,26 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert Enum.sort(Enum.drop(order, 2)) == Enum.sort([ctx.other, ctx.gateway])
     end
 
-    test "a node waiting as a far end is brought forward by a render of its own, queued in " <>
-           "a transaction",
+    # The far end's job was queued by the fan-out, outside any transaction,
+    # and a fact joins no job its own transaction did not queue. So the
+    # node's own render is a second job, taken first, and it cancels the one
+    # that waits behind.
+    test "a node waiting as a far end is given a render of its own by a fact, which is " <>
+           "taken before every far end",
          ctx do
       assert declared_by_heartbeat(ctx) == :declared
       assert priorities()[ctx.other] == 1
 
       path = "#{ctx.base}/nodes/#{ctx.other}/services/9100"
       call!(ctx.credential, :put, path, 200, %{kind: "api"})
-      assert priorities() == %{ctx.node => 0, ctx.gateway => 1, ctx.other => 0}
+
+      waiting =
+        for job <- all_enqueued(worker: RenderWorker), do: {job.args["node_id"], job.priority}
+
+      assert Enum.sort(waiting) ==
+               Enum.sort([{ctx.node, 0}, {ctx.gateway, 1}, {ctx.other, 0}, {ctx.other, 1}])
+
+      assert taken_in_order(1) |> Enum.take(2) |> Enum.sort() == Enum.sort([ctx.node, ctx.other])
     end
 
     # A sweep is not a fact. The reconciler's pass names a far end within its
@@ -1054,6 +1066,192 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     end
   end
 
+  describe "one fan-out for an event" do
+    setup ctx do
+      open_every_port(ctx)
+      run_queue()
+      {:ok, there: placed!()}
+    end
+
+    test "declared: the event's transaction queues its host's render and one fan-out for " <>
+           "the organization, and the fan-out queues the rest behind when it runs",
+         ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      assert queued_before_the_fan_out() == [ctx.node]
+      assert fan_outs() == [ctx.network]
+
+      # It is a job of the renders' queue, is not behind them, and is tried
+      # again if it fails.
+      assert [%Oban.Job{queue: "overlay", priority: 0, state: "available", max_attempts: 5}] =
+               all_enqueued(worker: FarEndsWorker)
+
+      assert fan_out() == 1
+      assert fan_outs() == []
+      assert priorities() == %{ctx.node => 0, ctx.other => 1, ctx.gateway => 1}
+    end
+
+    test "removed: its host and the gateway that held a path, and one fan-out", ctx do
+      id = door!(ctx)
+      call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+      run_queue()
+
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      assert queued_before_the_fan_out() == Enum.sort([ctx.node, ctx.gateway])
+      assert fan_outs() == [ctx.network]
+      assert priorities() == %{ctx.node => 0, ctx.gateway => 0, ctx.other => 1}
+    end
+
+    test "no fan-out where no far end is owed: an approval, a heartbeat that finds the " <>
+           "door standing, and a service that is for others",
+         ctx do
+      id = door!(ctx)
+      run_queue()
+
+      call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+      assert declared_by_heartbeat(ctx) == :approved
+      path = "#{ctx.base}/nodes/#{ctx.other}/services/9100"
+      %{"id" => api} = call!(ctx.credential, :put, path, 200, %{kind: "api"})
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{api}", 200)
+
+      assert fan_outs() == []
+    end
+
+    test "no fan-out under a policy that names the port in no rule", ctx do
+      policy!(ctx, ~s({ "acls": [ { "action": "accept", "src": ["*"], "dst": ["*:22"] } ] }))
+      run_queue()
+
+      assert declared_by_heartbeat(ctx) == :declared
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{door_id(ctx)}", 200)
+      assert fan_outs() == []
+      assert queued_before_the_fan_out() == [ctx.node]
+    end
+
+    test "a burst leaves one fan-out for each event and one render for each node: the " <>
+           "first that runs stands for the others that wait",
+         %{there: there} = ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{door_id(ctx)}", 200)
+      assert declared_by_heartbeat(ctx) == :declared
+
+      # Another organization's fan-out, which is no business of this one's.
+      open_every_port(there)
+      run_queue_keeping_the_fan_outs()
+      assert declared_by_heartbeat(there) == :declared
+
+      assert fan_outs() == Enum.sort([ctx.network, ctx.network, ctx.network, there.network])
+      [first, second, third] = fan_out_jobs(ctx.network)
+      [elsewhere] = fan_out_jobs(there.network)
+
+      # A job of another worker that names the organization too, which is
+      # nothing of a fan-out's.
+      bystander = Oban.insert!(ReconcileWorker.new(%{organization_id: ctx.network}))
+
+      assert :ok = FarEndsWorker.perform(first)
+      assert %Oban.Job{state: "available", cancelled_at: nil} = Repo.get!(Oban.Job, bystander.id)
+      Repo.delete!(bystander)
+
+      for behind <- [second, third] do
+        assert %Oban.Job{state: "cancelled", cancelled_at: %DateTime{}, meta: meta} =
+                 Repo.get!(Oban.Job, behind.id)
+
+        assert meta["absorbed_by"] == first.id
+      end
+
+      assert %Oban.Job{state: "available", meta: meta} = Repo.get!(Oban.Job, elsewhere.id)
+      refute is_map_key(meta, "absorbed_by")
+
+      # Nor does it stand for itself: its own row is the queue's to finish.
+      assert %Oban.Job{state: "available", cancelled_at: nil, meta: meta} =
+               Repo.get!(Oban.Job, first.id)
+
+      refute is_map_key(meta, "absorbed_by")
+
+      # One render a node, though three events owed each of them one.
+      Repo.delete!(first)
+      assert fan_outs() == [there.network]
+
+      # The other organization's host has its own render, and nothing more
+      # of that organization is queued until its fan-out runs.
+      renders = for job <- all_enqueued(worker: RenderWorker), do: job.args["node_id"]
+      assert Enum.sort(Enum.uniq(renders)) == Enum.sort([there.node | network(ctx)])
+      assert Enum.count(renders, &(&1 == ctx.other)) == 1
+      assert Enum.count(renders, &(&1 == ctx.gateway)) == 1
+    end
+
+    test "a run that stops before it has queued every node stands for none: the others " <>
+           "that wait are left to run for themselves",
+         ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{door_id(ctx)}", 200)
+      [first, second] = fan_out_jobs(ctx.network)
+
+      [own, _linked] = FarEndsWorker.steps()
+      stops = fn _org, _opts -> raise "the database went away" end
+
+      assert_raise RuntimeError, "the database went away", fn ->
+        FarEndsWorker.run(first, [own, stops])
+      end
+
+      for job <- [first, second] do
+        assert %Oban.Job{state: "available", cancelled_at: nil, meta: meta} =
+                 Repo.get!(Oban.Job, job.id)
+
+        refute is_map_key(meta, "absorbed_by")
+      end
+    end
+
+    test "a fan-out that comes to wait, or that a queue starts, while the nodes are being " <>
+           "queued is not stood for: only those that waited before the first node was",
+         ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{door_id(ctx)}", 200)
+      assert declared_by_heartbeat(ctx) == :declared
+      [first, waited, started] = fan_out_jobs(ctx.network)
+
+      # Between the organization's own nodes and the linked ones: a queue
+      # starts one of those that waited, and an event leaves another.
+      [own, linked] = FarEndsWorker.steps()
+
+      meanwhile = fn org, opts ->
+        Repo.update_all(from(job in Oban.Job, where: job.id == ^started.id),
+          set: [state: "executing"]
+        )
+
+        {:ok, _late} = FarEndsWorker.enqueue(org)
+        linked.(org, opts)
+      end
+
+      assert :ok = FarEndsWorker.run(first, [own, meanwhile])
+
+      assert %Oban.Job{state: "cancelled"} = Repo.get!(Oban.Job, waited.id)
+      assert %Oban.Job{state: "executing", cancelled_at: nil} = Repo.get!(Oban.Job, started.id)
+
+      late = List.last(fan_out_jobs(ctx.network))
+      refute late.id in [first.id, waited.id, started.id]
+      assert %Oban.Job{state: "available", cancelled_at: nil} = Repo.get!(Oban.Job, late.id)
+    end
+
+    test "a fan-out a queue has started is not stood for, and what it queues joins what waits",
+         ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{door_id(ctx)}", 200)
+
+      [first, second] = fan_out_jobs(ctx.network)
+
+      Repo.update_all(from(job in Oban.Job, where: job.id == ^second.id),
+        set: [state: "executing"]
+      )
+
+      assert :ok = FarEndsWorker.perform(first)
+      assert %Oban.Job{state: "executing", cancelled_at: nil} = Repo.get!(Oban.Job, second.id)
+      one_each = priorities_of_all()
+
+      assert :ok = FarEndsWorker.perform(second)
+      assert priorities_of_all() == one_each
+      assert Enum.sort(Map.keys(one_each)) == network(ctx)
+    end
+  end
+
   describe "across a link" do
     @describetag linked: true
 
@@ -1081,6 +1279,50 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert Renders.stale_node_ids(slack_seconds: 0) == []
       assert ranges(link.ada_laptop, to) == [[7460, 7469], [7471, 7480]]
       assert ranges(host, to) == [[7460, 7469], [7471, 7480]]
+    end
+
+    test "run again after it queued half its nodes, it leaves no node without a job and " <>
+           "none with two" do
+      %{link: link, host: host} = exported!("tcp:7460-7480")
+      body = %{version: "0.4.1", services: [%{kind: "vmrunner", port: @door}]}
+      assert beat(link.partner, host, node_credential!(host), body).status == 204
+
+      assert queued_before_the_fan_out() == [host]
+      [job] = all_enqueued(worker: FarEndsWorker)
+      org = job.args["organization_id"]
+
+      # The first attempt queues the organization's own nodes and stops
+      # before the other organization's.
+      [own, _linked] = FarEndsWorker.steps()
+      stops = fn _org, _opts -> raise "the database went away" end
+
+      assert_raise RuntimeError, "the database went away", fn ->
+        FarEndsWorker.fan_out(org, [own, stops])
+      end
+
+      half = priorities_of_all()
+      assert host in Map.keys(half)
+      assert link.ada_laptop not in Map.keys(half)
+
+      # The job is as it was: nothing was stood for, and it runs again.
+      assert %Oban.Job{state: "available"} = Repo.get!(Oban.Job, job.id)
+      assert :ok = FarEndsWorker.perform(job)
+
+      whole = priorities_of_all()
+      assert link.ada_laptop in Map.keys(whole)
+      assert whole[link.ada_laptop] == 1
+      assert Map.take(whole, Map.keys(half)) == half
+
+      # Every node the reconciler's comparison names for the event has one.
+      Repo.delete!(job)
+      owed = Enum.sort(Map.keys(whole))
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == owed
+
+      # And a second run once those renders have gone queues each again, once.
+      assert {:ok, again} = FarEndsWorker.fan_out(org)
+      assert Enum.sort(Enum.uniq(for job <- again, do: job.args["node_id"])) == owed
+      assert Enum.sort(Map.keys(priorities_of_all())) == owed
     end
 
     test "once the link is revoked: the other organization's nodes are neither queued nor " <>
@@ -1369,6 +1611,13 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     )
   end
 
+  # The id of the runner's door on the context's own machine.
+  defp door_id(ctx) do
+    Repo.one!(
+      from(s in NodeService, where: s.node_id == ^ctx.node and s.port == @door, select: s.id)
+    )
+  end
+
   # A runner's door declared, and every render it owed run.
   defp door!(ctx) do
     assert declared_by_heartbeat(ctx) == :declared
@@ -1377,15 +1626,57 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     Repo.one!(from(s in NodeService, where: s.port == @door, select: s.id))
   end
 
-  # The node of every render job waiting, each once, in order.
+  # The node of every render job waiting, each once, in order, once every
+  # fan-out an event left has run.
   defp queued do
+    fan_out()
+    queued_before_the_fan_out()
+  end
+
+  # The nodes the event's own transaction queued a render of.
+  defp queued_before_the_fan_out do
     for(%{args: args} <- all_enqueued(worker: RenderWorker), do: args["node_id"])
     |> Enum.uniq()
     |> Enum.sort()
   end
 
-  # The priority of every render job waiting, by its node. One job a node.
+  # The organizations an event left a fan-out waiting for, one for each job.
+  defp fan_outs do
+    Enum.sort(for job <- all_enqueued(worker: FarEndsWorker), do: job.args["organization_id"])
+  end
+
+  # The fan-out jobs that wait for an organization, oldest first.
+  defp fan_out_jobs(organization) do
+    all_enqueued(worker: FarEndsWorker)
+    |> Enum.filter(&(&1.args["organization_id"] == organization))
+    |> Enum.sort_by(& &1.id)
+  end
+
+  # The priority of every render job waiting, by its node, as the queue
+  # stands: no fan-out is run. One job a node.
+  defp priorities_of_all do
+    jobs = all_enqueued(worker: RenderWorker)
+    by_node = Map.new(jobs, &{&1.args["node_id"], &1.priority})
+    assert map_size(by_node) == length(jobs)
+    by_node
+  end
+
+  # Runs every fan-out that waits, as a queue would: the stored job, outside
+  # any transaction of the test's. Answers how many ran.
+  defp fan_out do
+    jobs = Enum.sort_by(all_enqueued(worker: FarEndsWorker), & &1.id)
+
+    for job <- jobs, Repo.get(Oban.Job, job.id).state != "cancelled" do
+      assert :ok = FarEndsWorker.perform(job)
+      Repo.delete!(job)
+    end
+    |> length()
+  end
+
+  # The priority of every render job waiting, by its node, once every
+  # fan-out has run. One job a node.
   defp priorities do
+    fan_out()
     jobs = all_enqueued(worker: RenderWorker)
     by_node = Map.new(jobs, &{&1.args["node_id"], &1.priority})
     assert map_size(by_node) == length(jobs)
@@ -1399,6 +1690,7 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
   # of the jobs it takes together, which a queue then runs side by side, it
   # promises no order.
   defp taken_in_order(cancelled \\ 0) do
+    fan_out()
     test = self()
     handler = "taken-#{System.unique_integer([:positive])}"
 
@@ -1429,6 +1721,15 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
   defp run_queue do
     for node <- queued(), do: assert(:ok = perform_job(RenderWorker, %{"node_id" => node}))
     Repo.delete_all(Oban.Job)
+    :ok
+  end
+
+  # Runs the render jobs that wait and no fan-out, and leaves the fan-outs.
+  defp run_queue_keeping_the_fan_outs do
+    for node <- queued_before_the_fan_out(),
+        do: assert(:ok = perform_job(RenderWorker, %{"node_id" => node}))
+
+    Repo.delete_all(from(job in Oban.Job, where: job.worker == "Sixnet.Overlay.RenderWorker"))
     :ok
   end
 

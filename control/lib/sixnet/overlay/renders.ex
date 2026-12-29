@@ -51,8 +51,9 @@ defmodule Sixnet.Overlay.Renders do
       service's kind and the policy as they are now. It reaches the nodes of
       every organization this one exports to over an active link as well,
       whose ceiling is compiled from the same ports.
-      `Sixnet.Overlay.Services` queues the same nodes in the transaction that
-      writes the event.
+      `Sixnet.Overlay.Services` leaves one job owed in the transaction that
+      writes the event, and that job queues the same nodes
+      (`Sixnet.Overlay.FarEndsWorker`).
 
   The other two are not events at all, and that is the point of them: they are
   the two ways a node's World can stop being true while every ledger stays
