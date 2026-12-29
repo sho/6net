@@ -226,6 +226,26 @@ address() { # DEVICE NETWORK: the device's address in that organisation
   api_ok GET "/networks/$2/nodes/$(node "$1")" | jq -er '.address'
 }
 
+# address_when_added DEVICE NETWORK: the address of a device that `6net join`
+# has just added to that organisation. Waited for: the command says "was
+# added" when the control plane has taken the enrolment, and the device is
+# among the organisation's nodes once its grant there has been made, which is
+# a moment later ("Its new addresses arrive in a moment"). Read once, straight
+# after the command, the node can be answered 404.
+address_when_added() {
+  local path began=$SECONDS deadline=$((SECONDS + ${ADDED_WAIT:-30}))
+  path=/networks/$2/nodes/$(node "$1")
+  until
+    api GET "$path" > "$RUN/api.out"
+    case $(cat "$RUN/api.status") in 2*) jq -e '.address | strings' "$RUN/api.out" > /dev/null 2>&1 ;; *) false ;; esac
+  do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$((SECONDS - began)) s after $1 was added, GET $path answered $(cat "$RUN/api.status") and no address: $(head -c 300 "$RUN/api.out")"
+    sleep 0.3
+  done
+  jq -r '.address' "$RUN/api.out"
+}
+
 listen() { # DEVICE ADDRESS PORT: serves "<device>:<port>" there
   [ "$(probe "$1" -o /dev/null -w '%{http_code}' -X POST -G http://probe/listen \
     --data-urlencode "addr=$2" --data-urlencode "port=$3" --data-urlencode "say=$1:$3")" = 200 ] ||
@@ -1485,7 +1505,7 @@ scenario_p() {
     fail "6net join did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p3.log" | cut -c1-400)"
   [ "$(jq -r .node_id "$RUN/dev/p3/node.json")" = "$node3" ] || fail "the device's identity changed"
   kill -0 "$pid3" 2> /dev/null || fail "the device's daemon stopped"
-  c2=$(address p3 "$net")
+  c2=$(address_when_added p3 "$net")
   holds p3 "$c" "$c2"
   ok "with --yes the enrolment the refusal left unused adds it: the same node and daemon, $c as before and now $c2"
   knows p3 2
@@ -1598,7 +1618,7 @@ scenario_r() {
   [ "$(jq -r .origin "$RUN/dev/r1/node.json")" = "$ACCOUNTS" ] ||
     fail "the device holds the origin $(jq -r .origin "$RUN/dev/r1/node.json"), and not the one it had, $ACCOUNTS"
   kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
-  a2=$(address r1 "$net")
+  a2=$(address_when_added r1 "$net")
   holds r1 "$a" "$a2"
   ok "a device that logged in is added with an organisation's enrolment and the organisation's origin: the same node and daemon, $a as before and now $a2"
   ok "it is told that it keeps the origin it has, and holds it still"
@@ -1670,7 +1690,7 @@ scenario_s() {
   api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "s1"}' > "$RUN/dev/s1.second"
   joins_too s1 "$RUN/dev/s1.second" "$ACCOUNTS" --yes
   [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
-  a2=$(address s1 "$net")
+  a2=$(address_when_added s1 "$net")
   holds s1 "$a" "$a2"
   knows s1 2
   listen s3 "$c" 8080
