@@ -7,6 +7,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
+  alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
@@ -140,6 +141,179 @@ defmodule Sixnet.Release do
       {:error, reason} ->
         raise "The gateway was not bootstrapped: #{inspect(reason)}"
     end
+  end
+
+  @doc """
+  Mints the key another node joins with to take the gateway over: the first
+  step of moving the gateway to another node. `docs/gateway-move.md` is the
+  whole procedure.
+
+      bin/sixnet eval 'Sixnet.Release.gateway_move_key("/run/gateway.env")'
+
+  The file is the same as `bootstrap_gateway/1` writes, and as much a secret:
+  only its owner can read it, and the key is never printed. The key joins one
+  node as the gateway's machine, once, within ten minutes. The node that
+  joins is given nothing until `gateway_move_begin/1` names it the gateway.
+
+  It refuses where there is no gateway (`bootstrap_gateway/1` stands the first
+  one up), where a node has already joined for the move, and where the file
+  exists. A key minted before and not used is ended when another is minted,
+  so one key is good at a time.
+  """
+  def gateway_move_key(path) when is_binary(path) do
+    case with_services(fn -> GatewayBootstrap.another(path) end) do
+      {:ok, {:minted, %{enrollment_id: id, expires_at: expires_at}}} ->
+        IO.puts("""
+        wrote #{path} (enrollment #{id})
+        Its key joins one node as the gateway's machine, once, before #{DateTime.to_iso8601(expires_at)}.
+        Start the new gateway with it, then run gateway_move_begin(dry_run: true).
+        """)
+
+      {:error, :no_gateway} ->
+        raise "There is no gateway to move. bootstrap_gateway/1 stands the first one up."
+
+      {:error, {:joined, node}} ->
+        raise "Node #{node.id} (#{node.name}, head node #{node.head_node_id}) has joined to " <>
+                "take the gateway already. Go on with gateway_move_begin/1. If it is not " <>
+                "the node you started, delete it at the head before minting another key."
+
+      {:error, :file_exists} ->
+        raise "#{path} exists. If its key is still good, start the new gateway with it. " <>
+                "If not, delete the file first: the key in it is ended when another is minted."
+
+      {:error, :key_outstanding} ->
+        raise "A key minted before for the gateway's machine could not be ended, so no " <>
+                "other was minted. Run this again."
+
+      {:error, :minted_beside} ->
+        raise "Another key was minted at the same time, and this one is ended. " <>
+                "Delete #{path}, and run this again, once."
+
+      {:error, reason} ->
+        raise "No key was minted: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Names the node that joined with `gateway_move_key/1`'s key the installation's
+  gateway: takes the old node's listener out of the platform's own network and
+  places the new node there. Run it with `dry_run: true` first, which says
+  which node it would name and writes nothing:
+
+      bin/sixnet eval 'Sixnet.Release.gateway_move_begin(dry_run: true)'
+      bin/sixnet eval 'Sixnet.Release.gateway_move_begin()'
+
+  Until a node has joined after the gateway's it removes nothing and says so,
+  and so does a second run. Every other network keeps the old node's listener
+  until `gateway_move_out_of/2`.
+  """
+  def gateway_move_begin(opts \\ []) do
+    case with_services(fn -> GatewayMove.begin(opts) end) do
+      {:ok, {:nothing, gateway}} ->
+        IO.puts(
+          "the gateway is node #{gateway.id} (#{gateway.name}), and no node has joined " <>
+            "after it. Nothing was removed."
+        )
+
+      {:ok, {done, %{from: from, to: to}}} ->
+        {removes, places} =
+          if done == :moved, do: {"removed", "placed"}, else: {"would remove", "would place"}
+
+        IO.puts(
+          Enum.join(
+            [
+              if(from,
+                do:
+                  "#{removes} the gateway listener of node #{from.id} (#{from.name}) " <>
+                    "in the platform's own network",
+                else: "the old node's listener was removed from the platform's own network before"
+              ),
+              "#{places} node #{to.id} (#{to.name}, head node #{to.head_node_id}, " <>
+                "joined #{DateTime.to_iso8601(to.inserted_at)}) there as the gateway"
+            ] ++ if(done == :moved, do: [], else: ["Nothing was changed."]),
+            "\n"
+          )
+        )
+
+      {:error, :no_gateway} ->
+        raise "There is no gateway to move. bootstrap_gateway/1 stands the first one up."
+
+      {:error, :no_successor} ->
+        raise "The old node's listener is removed from the platform's own network, and no " <>
+                "node that joined after it is there to place. Mint a key with " <>
+                "gateway_move_key/1 and start the new gateway with it."
+
+      {:error, reason} ->
+        raise "The gateway was not moved: #{inspect(reason)}. If the old node's listener " <>
+                "was removed, running this again places the new node."
+    end
+  end
+
+  @doc """
+  Removes the old node's gateway listener from one network, or from every
+  network with `:all`, so that the minute's job places the new gateway there.
+  `dry_run: true` lists what it would remove and writes nothing:
+
+      bin/sixnet eval 'Sixnet.Release.gateway_move_out_of(:all, dry_run: true)'
+      bin/sixnet eval 'Sixnet.Release.gateway_move_out_of("<network id>")'
+      bin/sixnet eval 'Sixnet.Release.gateway_move_out_of(:all)'
+
+  It prints a line for each listener, by network and node. It removes only the
+  listener of a node that is not the installation's gateway, so before
+  `gateway_move_begin/1`, and run a second time, it removes nothing and says
+  so. The old node keeps its place and its address in the network.
+  """
+  def gateway_move_out_of(target, opts \\ []) when target == :all or is_binary(target) do
+    case with_services(fn -> GatewayMove.out_of(target, opts) end) do
+      {:ok, %{gateway: gateway, steps: steps}} ->
+        count = fn result -> Enum.count(steps, &(&1.result == result)) end
+        failed = Enum.count(steps, &match?(%{result: {:error, _reason}}, &1))
+        kept = Enum.count(steps, &match?(%{result: {:kept, _reason}}, &1))
+
+        IO.puts(
+          Enum.join(
+            Enum.map(steps, &move_step/1) ++
+              [
+                "the gateway is node #{gateway.id} (#{gateway.name}): " <>
+                  "#{count.(:removed)} listeners removed, #{count.(:would_remove)} would be" <>
+                  if(kept > 0, do: ", #{kept} kept", else: "") <>
+                  if(failed > 0, do: ", #{failed} FAILED", else: "") <>
+                  if(steps == [], do: ". There is no other node's listener to remove.", else: "")
+              ],
+            "\n"
+          )
+        )
+
+        if failed > 0, do: raise("#{failed} listeners were not removed. Run it again.")
+
+      {:error, :no_gateway} ->
+        raise "The installation has no gateway, so nothing was removed. " <>
+                "gateway_move_begin/1 names the new node first."
+
+      {:error, :not_found} ->
+        raise "There is no network #{inspect(target)}."
+    end
+  end
+
+  defp move_step(%{network: network, node_id: node_id, result: result}) do
+    did =
+      case result do
+        :removed ->
+          "removed the gateway listener of node #{node_id}"
+
+        :would_remove ->
+          "would remove the gateway listener of node #{node_id}"
+
+        {:kept, :gateway_removed} ->
+          "kept the gateway listener of node #{node_id}: " <>
+            "the gateway's own listener here was removed before, and would not be placed again"
+
+        {:error, reason} ->
+          "FAILED to remove the gateway listener of node #{node_id}: " <>
+            inspect(reason)
+      end
+
+    "network #{network.id} (#{network.slug}): #{did}"
   end
 
   @doc """
