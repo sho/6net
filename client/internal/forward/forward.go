@@ -204,10 +204,9 @@ func orgWord(word string) bool {
 // one, and where the home cannot be told: the door is then announced without
 // it.
 //
-// withheld is why no door is announced at all, or "". A forward that names an
-// organization in which the document gives the node no place serves nobody,
-// and announced without an id its door would be declared in every other
-// organization the node is in.
+// withheld is why no door is announced at all, or "". The door of a forward
+// that names an organization is announced only while the document gives the
+// node one place there, at an address of 6net's.
 func (f *Forwarder) Announced(document *config.Document) (orgID, withheld string) {
 	if document == nil {
 		return "", ""

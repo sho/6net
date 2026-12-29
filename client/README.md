@@ -1687,7 +1687,9 @@ Unix socket on this machine.
   door.** Nothing is declared anywhere and nothing is bound, and the log says
   so once: `no door announced, this node has no place in ORG`. A slug spelt
   wrong reads the same, and so does an id where the control plane tells the
-  device no ids. Once the device is in that organisation, its next config has
+  device no ids. A slug that two of the device's organisations answer to
+  announces no door either, and nor does a place whose address is not one of
+  6net's: the log says which it is. Once the device is in that organisation, its next config has
   the door announced there; the daemon need not be started again.
 
 What userspace mode is not:
