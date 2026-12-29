@@ -1449,8 +1449,9 @@ it is declared and keeps them. Its `kind` is that word wherever a service is
 read, and no service has a field it did not have.
 
 - `approve: true` approves it in the same call, whatever its reach. A
-  `destination`, a `desk_machine_id`, `rekind: true` and `approve:
-  "desk_door"` are 422 `invalid`.
+  `destination`, a `desk_machine_id` and `approve: "desk_door"` are 422
+  `invalid`. `rekind: true` lets it take a port whose service of another kind
+  was removed, as it does for one of the nine.
 - Where the definition has a `port`, any other port is 422 `kind_port`.
 - It goes where the kind among the nine with the same reach goes. `open`, as
   `api`: a machine's node, a person's device, a case runtime's node. `owner`,
@@ -1470,12 +1471,13 @@ read, and no service has a field it did not have.
   until a put says otherwise. Put the service again to bring it back. Putting
   another kind there and allowing a refusal at that port are 409 `port_taken`
   with the word as `kind` and `withdrawn: true`, and the refusal's page offers
-  no kind for it. One of the nine put there with `rekind: true` takes the
-  port: the same service, by its `id`, becomes that kind, as a withdrawn `api`
-  does. That holds whether or not the kind has been retired since, and where
-  the deployment has turned tenants' kinds off. It is how the port of a retired
-  kind's removed service is used again: the kind itself takes no service any
-  more, there or anywhere.
+  no kind for it. Another kind put there with `rekind: true`, one of the nine
+  or another of the tenant's own, takes the port: the same service, by its
+  `id`, becomes that kind, as a withdrawn `api` does. That holds whether or
+  not the kind has been retired since, and where the deployment has turned
+  tenants' kinds off. It is how the port of a retired kind's removed service
+  is used again: the kind itself takes no service any more, there or
+  anywhere, with `rekind` or without.
 
 On [a device two tenants have](#one-device-two-tenants) each may put a service
 of its own kind, of the same name and on the same port: a service is one
