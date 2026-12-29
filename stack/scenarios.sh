@@ -36,6 +36,7 @@ title_s="a sign-in lapses and 6net login renews it: out of the person's organisa
 title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
 title_v="a place two devices shared ends, by a membership, a link or a path: nothing passes between them, and neither lists the other"
+title_w="the gateway is moved to another node by the operator's commands, under devices that run and devices that join"
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
@@ -127,7 +128,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait x-north x-south"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-acme w-north x-north x-south"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -2989,6 +2990,210 @@ scenario_v() {
 }
 
 # ---------------------------------------------------------------------------
+# w: the gateway is moved to another node, by docs/gateway-move.md and with
+# the commands it gives.
+
+# move COMMAND: one of the control plane's commands for a move, as an operator
+# runs it. What it printed is in $RUN/move.out.
+move() { control_eval "Sixnet.Release.$1" > "$RUN/move.out" 2>&1; }
+
+# moves WHAT COMMAND WORDS...: the command ends well, and printed each WORDS.
+moves() {
+  local what=$1 command=$2 words
+  shift 2
+  move "$command" ||
+    fail "$what: $command failed: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
+  for words in "$@"; do
+    grep -qF -- "$words" "$RUN/move.out" ||
+      fail "$what: $command did not say \"$words\": $(tail -n 3 "$RUN/move.out" | redact | cut -c1-400)"
+  done
+  ok "$what"
+}
+
+# gateway_of NETWORK: the node whose gateway listener stands in the
+# organisation, or nothing when it has none. No tenant is told which node its
+# gateway is, so this reads the stack's own control database.
+gateway_of() {
+  NETWORK=$1 control_eval '
+    {:ok, rows, _started} =
+      Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
+        repo.query!(
+          "SELECT node_id FROM node_services WHERE kind = $1 AND status = $2 AND organization_id = $3",
+          ["gateway", "approved", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
+        ).rows
+      end)
+    IO.puts(["gateway=" | Enum.map(List.flatten(rows), &Ecto.UUID.load!/1)])' 2> /dev/null |
+    sed -n 's/^gateway=//p'
+}
+
+# lease_tried NAME NETWORK SERVICE SECONDS: as leased, and a stream that does
+# not open in that time is said and not a failure. For what a lease does while
+# the control plane still names the old gateway's lease listener.
+lease_tried() {
+  local deadline=$((SECONDS + $4)) pid
+  until flowing "$1"; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    pid=$(cat "$RUN/pids/dev-$1-program" 2> /dev/null) || pid=
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null; then
+      api GET "/networks/$2/services/$3/lease-request" > "$RUN/streams/$1.lease"
+      if [ "$(cat "$RUN/api.status")" = 200 ]; then
+        "$RUN/bin/stackprobe" --lease "$RUN/streams/$1.lease" --name "$1" --streams "$RUN/streams" \
+          >> "$RUN/log/dev-$1-program.log" 2>&1 &
+        echo $! > "$RUN/pids/dev-$1-program"
+      fi
+    fi
+    sleep 1
+  done
+}
+
+scenario_w() {
+  local net north ada bob nora a b file=$RUN/secrets/gateway-two.env key old new was now service
+  local began deadline pid
+  net=$(net w-acme)
+  north=$(net w-north)
+  ada=$(person w-ada "$net")
+  bob=$(person w-bob "$net")
+  nora=$(person w-nora "$north")
+  device w1 "$net" "$ada"
+  device w2 "$net" "$bob"
+  device w3 "$north" "$nora"
+  a=$(address w1 "$net")
+  b=$(address w2 "$net")
+  mkdir -p "$RUN/streams"
+
+  # What is there before the move and should be there after it: a port one
+  # device shares with the other, a stream held open between them, and a
+  # stream through a gateway lease from a program on this machine.
+  listen w2 "$b" 8080
+  share w2 "$net" 8080 w1 > /dev/null
+  reaches "before the move a device reaches its peer" w1 "$a" w2 "$b" 8080
+  accepts w2 "$b" 9301
+  accepts w2 "$b" 9302
+  share w2 "$net" 9301 w1 > /dev/null
+  stream held w1 "$a" "$b" 9301
+  service=$(api_ok PUT "/networks/$net/nodes/$(node w2)/services/9302" '{"kind": "api", "approve": true}' | jq -er .id)
+  leased lease-old "$net" "$service"
+  flows "a stream between the two is open, and one through a gateway lease" held lease-old
+
+  moves "the report of what a move would take from each policy is printed" \
+    'gateway_move_report()' 'policies read'
+  moves "before a node has joined there is no node to name, and nothing is removed" \
+    'gateway_move_begin()' 'no node has joined after it. Nothing was removed.'
+  moves "nor is any organisation's listener" 'gateway_move_out_of(:all)' '0 listeners removed'
+
+  # The key, and the second gateway started with it.
+  moves "the key the new gateway joins with is minted" "gateway_move_key(\"$file\")" "wrote $file"
+  key=$(sed -n 's/^OVERLAY_PREAUTH_KEY=//p' "$file")
+  [ -n "$key" ] || fail "the file the key was to be in holds none"
+  ! grep -qF -- "$key" "$RUN/move.out" "$RUN/log/control.log" ||
+    fail "the key of the new gateway was printed or logged"
+  case $(ls -l "$file") in
+    -rw-------*) ;;
+    *) fail "the file the key is in can be read by others: $(ls -l "$file" | cut -c1-10)" ;;
+  esac
+  ok "it is in a file only its owner can read, and was neither printed nor logged"
+
+  mkdir -m 700 "$RUN/gateway-two"
+  launch_gateway "$file" gateway-two "$MOVE_LEASE_PORT"
+  deadline=$((SECONDS + 90))
+  until move 'gateway_move_begin(dry_run: true)' && grep -q '^would place node ' "$RUN/move.out"; do
+    kill -0 "$(cat "$RUN/pids/gateway-two")" 2> /dev/null ||
+      fail "the new gateway stopped before it had joined: $(tail -n 1 "$RUN/log/gateway-two.log" | redact | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "the new gateway did not join: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
+    sleep 1
+  done
+  rm -f "$file"
+  old=$(sed -n 's/^would remove the gateway listener of node \([0-9a-f-]*\) .*/\1/p' "$RUN/move.out")
+  new=$(sed -n 's/^would place node \([0-9a-f-]*\) .*/\1/p' "$RUN/move.out")
+  [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ] ||
+    fail "the dry run did not name the two nodes: $(cut -c1-300 "$RUN/move.out")"
+  grep -q 'Nothing was changed' "$RUN/move.out" || fail "the dry run did not say that nothing was changed"
+  [ "$(gateway_of "$net")" = "$old" ] || fail "the dry run changed the organisation's gateway"
+  ok "the new gateway joined with it; the dry run names the node it would remove and the node it would place, and changes nothing"
+
+  if move "gateway_move_key(\"$file\")"; then
+    fail "a second key was minted after a node had joined for the move"
+  fi
+  grep -q 'has joined to take the gateway already' "$RUN/move.out" && [ ! -e "$file" ] ||
+    fail "the second key was not refused for the node that joined: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
+  ok "a second key is refused once a node has joined"
+
+  # The new node is named. Every organisation still has the old one.
+  moves "the new node is named the gateway" 'gateway_move_begin()' \
+    "removed the gateway listener of node $old" "placed node $new"
+  moves "named again, nothing is done" \
+    'gateway_move_begin()' 'no node has joined after it. Nothing was removed.'
+  flows "both streams go on" held lease-old
+  device w4 "$net" "$ada"
+  was=$(jq -er .enrollment.gateway_addr "$RUN/dev/w4.enrollment")
+  ok "every organisation keeps the old node, and a device joins through it (${took}s)"
+
+  # One organisation, then the job's minute.
+  moves "the removals are listed first, and none is made" 'gateway_move_out_of(:all, dry_run: true)' \
+    "network $net (w-acme): would remove the gateway listener of node $old" \
+    "network $north (w-north): would remove the gateway listener of node $old" '0 listeners removed'
+  [ "$(gateway_of "$net")" = "$old" ] || fail "listing the removals changed the organisation's gateway"
+  moves "the old node's listener is removed from one organisation" "gateway_move_out_of(\"$net\")" \
+    "network $net (w-acme): removed the gateway listener of node $old" '1 listeners removed, 0 would be'
+  began=$SECONDS
+  ! grep -qF -- "$north" "$RUN/move.out" || fail "a removal asked of one organisation named another"
+  [ "$(gateway_of "$north")" = "$old" ] || fail "a removal asked of one organisation took another's gateway"
+  deadline=$((SECONDS + 110))
+  until [ "$(gateway_of "$net")" = "$new" ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "the new gateway was not placed in the organisation within 110 s of the removal"
+    sleep 2
+  done
+  ok "the control plane's job placed the new node there, $((SECONDS - began)) s after the removal"
+  flows "the stream between the two devices went on all the while" held
+  reaches "and a device reaches its peer" w1 "$a" w2 "$b" 8080
+  device w5 "$net" "$bob"
+  now=$(jq -er .enrollment.gateway_addr "$RUN/dev/w5.enrollment")
+  [ "$now" != "$was" ] || fail "an enrolment after the move names the address the old gateway had"
+  ok "a device joins through the new gateway, at its own address (${took}s)"
+
+  # Leases. The control plane names one gateway's lease listener.
+  if flowing lease-old; then
+    note "the lease opened through the old gateway still flows: $(ends lease-old)"
+  else
+    note "the lease opened through the old gateway ended: $(ends lease-old)"
+  fi
+  if lease_tried lease-between "$net" "$service" 20; then
+    note "a new lease opens while the control plane names the old gateway's lease listener"
+  else
+    note "no new lease opens while the control plane names the old gateway's lease listener: $(tail -n 1 "$RUN/log/dev-lease-between-program.log" 2> /dev/null | cut -c1-200)"
+  fi
+  sed "s|^OVERLAY_GATEWAY_LEASE_URL=.*|OVERLAY_GATEWAY_LEASE_URL=http://127.0.0.1:$MOVE_LEASE_PORT|" \
+    "$RUN/secrets/control.env" > "$RUN/secrets/control.env.new"
+  mv "$RUN/secrets/control.env.new" "$RUN/secrets/control.env"
+  restart_control
+  leased lease-new "$net" "$service"
+  ok "restarted naming the new gateway's lease listener, the control plane gives a lease that opens through it"
+
+  # The rest, and the old gateway stopped.
+  moves "the rest are removed when every organisation is asked for by name" 'gateway_move_out_of(:all)' \
+    "network $north (w-north): removed the gateway listener of node $old"
+  device w6 "$north" "$nora"
+  [ "$(gateway_of "$north")" = "$new" ] || fail "a device joined an organisation whose gateway is not the new node"
+  ok "an enrolment does not wait for the job: it places the new gateway, and the device joins through it (${took}s)"
+  moves "removed again, nothing is" 'gateway_move_out_of(:all)' \
+    "0 listeners removed, 0 would be. There is no other node's listener to remove."
+
+  pid=$(cat "$RUN/pids/gateway")
+  kill -TERM "$pid"
+  deadline=$((SECONDS + 20))
+  while kill -0 "$pid" 2> /dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the old gateway did not stop when told to"
+    sleep 0.2
+  done
+  device w7 "$net" "$ada"
+  ok "with the old gateway stopped, a device joins (${took}s)"
+  flows "the stream between the two devices, open since before the move, and the lease through the new gateway go on" held lease-new
+  reaches "and a device reaches its peer" w1 "$a" w2 "$b" 8080
+}
+
+# ---------------------------------------------------------------------------
 
 stop_devices() {
   local f
@@ -3049,7 +3254,7 @@ head_calls() {
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
 # Scenario v runs last: it leaves an organisation without its gateway.
-ORDER="f a b c d e k l m n g h i j p q r s u x t v"
+ORDER="f a b c d e k l m n g h i j p q r s u x t v w"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=

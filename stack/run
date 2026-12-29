@@ -250,13 +250,14 @@ pick_ports() {
   while [ "$try" -lt 100 ]; do
     base=$((20000 + (RANDOM % 900) * 10))
     ok=1
-    for i in 0 1 2 3 4 5 6 7 8 9 10 11 12; do port_free $((base + i)) || ok=; done
+    for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do port_free $((base + i)) || ok=; done
     if [ -n "$ok" ]; then
       PG_PORT=$base CONTROL_PORT=$((base + 1)) NODE_PORT=$((base + 2))
       HEAD_PORT=$((base + 3)) HEAD_METRICS_PORT=$((base + 4)) HEAD_GRPC_PORT=$((base + 5))
       LEASE_PORT=$((base + 6)) RELAY_PORT=$((base + 7)) STUN_PORT=$((base + 8))
       ACCOUNTS_PORT=$((base + 9)) MAIL_PORT=$((base + 10))
       SOCKS_PORT=$((base + 11)) LOCAL_PORT=$((base + 12))
+      MOVE_LEASE_PORT=$((base + 13))
       return
     fi
     try=$((try + 1))
@@ -459,10 +460,13 @@ start_relay() {
   wait_until 30 "the relay" http_ok "http://127.0.0.1:$RELAY_PORT/derp/probe"
 }
 
-# launch_gateway [FILE]: starts the gateway's process. FILE is the key it
-# joins with the first time. After that its state directory is its identity,
-# and it is started with none.
+# launch_gateway [FILE [NAME LEASE-PORT]]: starts a gateway's process. FILE is
+# the key it joins with the first time. After that its state directory is its
+# identity, and it is started with none. NAME is its directory, log and pid
+# file, and LEASE-PORT where it answers for leases: the stack's own gateway
+# when they are not given, and the second one of a move when they are.
 launch_gateway() {
+  local name=${2:-gateway} lease=${3:-$LEASE_PORT}
   (
     if [ -n "${1:-}" ]; then
       while IFS= read -r line; do
@@ -470,13 +474,13 @@ launch_gateway() {
       done < "$1"
     fi
     set -a
-    OVERLAY_HEAD_URL=$HEAD OVERLAY_HOSTNAME=gateway OVERLAY_STATE_DIR=$RUN/gateway
-    OVERLAY_UPSTREAM=http://127.0.0.1:$NODE_PORT OVERLAY_LEASE_ADDR=127.0.0.1:$LEASE_PORT
+    OVERLAY_HEAD_URL=$HEAD OVERLAY_HOSTNAME=gateway OVERLAY_STATE_DIR=$RUN/$name
+    OVERLAY_UPSTREAM=http://127.0.0.1:$NODE_PORT OVERLAY_LEASE_ADDR=127.0.0.1:$lease
     OVERLAY_INGRESS_SECRET=$(cat "$RUN/secrets/ingress")
     TS_DEBUG_USE_DERP_HTTP=1
     exec "$RUN/bin/6net-gateway"
-  ) >> "$RUN/log/gateway.log" 2>&1 &
-  echo $! > "$RUN/pids/gateway"
+  ) >> "$RUN/log/$name.log" 2>&1 &
+  echo $! > "$RUN/pids/$name"
   disown
 }
 
