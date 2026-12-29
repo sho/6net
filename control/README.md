@@ -653,9 +653,9 @@ node's listener there.
 The job leaves three things as they are. A listener that was removed on the
 node that still holds its place in the network: a removal is somebody's act,
 and nothing here undoes it. A network whose gateway listener is another
-node's: replacing it is a swap an operator makes. And an installation with no
-gateway, which is also the state part way through a move, until the
-platform's own network names the new node. The first two are logged at error
+node's: replacing it is a move, which an operator makes. And an installation
+with no gateway: somebody has to say which node it is, and a move leaves no
+such state. The first two are logged at error
 when first found, and `health` says which a network is in. Networks whose
 listener was removed cost a pass one question between them, and one error
 line each the first time: 1,500 of them are 1,500 lines from one pass.

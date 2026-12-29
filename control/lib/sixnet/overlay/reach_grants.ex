@@ -459,6 +459,27 @@ defmodule Sixnet.Overlay.ReachGrants do
   end
 
   @doc """
+  Withdraws every live `platform_default` path FROM one node in one
+  organization: what a node held there as the gateway, when a move of the
+  gateway takes that from it (`Sixnet.Overlay.GatewayMove`).
+
+  Asked between the removal of its listener and the placement of the next
+  gateway, so there is no gateway's listener there for one of these paths to
+  be the node's own way to: that way is opened by the placement, after this.
+  Paths of any other basis are other decisions' and stand.
+  """
+  @spec revoke_defaults_for_grantee_in_org(term(), Ecto.UUID.t(), Ecto.UUID.t(), String.t()) ::
+          {:ok, [ReachGrant.t()]} | {:error, term()}
+  def revoke_defaults_for_grantee_in_org(actor, node_id, org_id, reason) do
+    node_id
+    |> grantee_paths()
+    |> where([reach], reach.organization_id == ^org_id and reach.basis == :platform_default)
+    |> order_by([reach], asc: reach.inserted_at, asc: reach.id)
+    |> Repo.all()
+    |> revoke_each(actor, reason)
+  end
+
+  @doc """
   Withdraws every live path one decision opened — the paths carrying `basis`
   and `basis_ref` — because that decision was withdrawn.
 

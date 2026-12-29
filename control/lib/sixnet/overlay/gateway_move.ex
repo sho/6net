@@ -13,11 +13,12 @@ defmodule Sixnet.Overlay.GatewayMove do
        installation's gateway, and every network still holds the old node's
        listener;
     3. `out_of/2` moves a network, or all of them: it removes the old node's
-       listener there and places the new node. The old node keeps its place
-       there, with its address.
+       listener there, revokes the ways the old node had to services there as
+       the gateway, and places the new node, which is given them. The old
+       node keeps its place there, with its address.
 
-  In each network, the platform's own among them, the removal and the
-  placement are one transaction. So no network is committed without a
+  In each network, the platform's own among them, the removal, the
+  revocations and the placement are one transaction. So no network is committed without a
   gateway by a move: its nodes do not wait for one, and each is rendered with
   the new gateway's rules where it had the old one's. Where the placement is
   refused the removal is taken back with it, and the network is as it was.
@@ -47,6 +48,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Services
   alias Sixnet.Repo
 
@@ -107,8 +109,14 @@ defmodule Sixnet.Overlay.GatewayMove do
 
   defp remove(_actor, nil), do: :ok
 
-  defp remove(actor, %NodeService{} = listener) do
-    with {:ok, _removed} <- Services.remove(actor, listener, @reason), do: :ok
+  # The listener, and then the paths its node held as the gateway there. The
+  # paths are drawn for the gateway alone (`Sixnet.Overlay.Render`), so what
+  # this ends is the rows: none is left active that opens nothing.
+  defp remove(actor, %NodeService{node_id: node_id, organization_id: network} = listener) do
+    with {:ok, _removed} <- Services.remove(actor, listener, @reason),
+         {:ok, _revoked} <-
+           ReachGrants.revoke_defaults_for_grantee_in_org(actor, node_id, network, @reason),
+         do: :ok
   end
 
   # The node whose listener was last taken out of the platform's own network,
@@ -209,7 +217,7 @@ defmodule Sixnet.Overlay.GatewayMove do
       together(network.id, fn ->
         with %NodeService{} = listener <-
                Repo.one(where(standing(), [service], service.id == ^id)),
-             {:ok, _removed} <- Services.remove(actor(network.id), listener, @reason),
+             :ok <- remove(actor(network.id), listener),
              {:ok, _placed} <-
                Overlay.place_gateway(actor(Network.platform_id()), gateway, network) do
           {:ok, :removed}

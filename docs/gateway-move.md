@@ -26,22 +26,29 @@ nothing. Each can be run again: a second run finds nothing to do and says so.
 network. A device that enrols after its network is moved is told the new one.
 A device already there is given a World that has the new gateway's rule in
 place of the old one's, in one revision; it is not left without either.
+Connections between devices are not touched.
+
+**The gateway's ways to services.** The platform gives a network's gateway a
+way to each approved service others may reach. A move revokes the old node's
+and gives the new node its own, in the same transaction.
 
 **What a policy names.** A policy gives nothing to the old node once it is
 not the network's gateway, however a rule names it (see
-[`policy.md`](policy.md)). A rule that named the gateway by its address goes
-on naming the old node, and opens nothing. A rule from the gateway that named
-it by address gives the new node nothing until the rule names it. The report
-in step 1 lists every such entry.
+[`policy.md`](policy.md)). The old node keeps its address and its name in the
+network, and the new one is given others. So a rule written for the gateway,
+by its address or by its name there, goes on naming the old node and opens
+nothing, and gives the new node nothing until the tenant writes it to name
+that one. The report below lists every such entry.
 
 **Leases.** The service asks one gateway for every lease, the one
 `OVERLAY_GATEWAY_LEASE_URL` names, and a gateway reaches a service only in a
-network whose gateway it is. So a network's leases fail from the moment the
-network's gateway and the gateway the setting names are different nodes until
-they are the same again. FIGURE-LEASES
-
-Because leases to a tenant's services fail for that time, a move is announced
-to tenants beforehand.
+network whose gateway it is. So a new lease fails in a network while its
+gateway and the gateway the setting names are different nodes. The steps below
+make that time as short as it can be: the setting is changed after the new
+node is named and just before the networks are moved, so it runs, for each
+network, from the service's restart until that network is moved and the new
+gateway has been told of its services. With many networks the last one waits
+for the ones before it. A move is announced to tenants beforehand for this.
 
 ## Before you start
 
@@ -57,10 +64,10 @@ hand. `FAULT` is a path the move would open or would close elsewhere: do not
 go on, and report the line.
 
 **2. Tell the tenants.** Every tenant whose policy names the gateway's node
-at either end, with what stops working when its network is moved and what to
-name instead: the gateway by its tag or its name in the network, not by its
-address. And every tenant with a service it reaches by a lease, with the
-time.
+at either end, with what stops working when its network is moved, and that the
+rule is to name the new node once it is: its address and its name are on the
+network's list of nodes from then. And every tenant with a service it reaches
+by a lease, with the time.
 
 **3. A host for the new gateway**, with the settings the old one has, a state
 directory of its own, and an address the service can reach its lease listener
@@ -98,39 +105,65 @@ From here the new node is the installation's gateway: a network that gets its
 first device is given the new node. Every network that had the old node keeps
 it, and is served by it, until step 4. Delete the key's file.
 
-**3. Point leases at the new gateway.** Set `OVERLAY_GATEWAY_LEASE_URL` to the
-new gateway's lease listener and restart the service. FIGURE-ORDER
+**3. Point leases at the new gateway.** Have step 4's commands ready: from the
+restart until a network is moved, no new lease opens in it. Set
+`OVERLAY_GATEWAY_LEASE_URL` to the new gateway's lease listener and restart
+the service.
 
-**4. Move the networks.**
+Not before step 2, when no network can be moved to the new gateway yet. And
+not after step 4: every network would then be moved while the service still
+asked the old gateway for its leases, and all of them would wait for the
+restart.
+
+**4. Move the networks**, at once after the restart.
 
     bin/sixnet eval 'Sixnet.Release.gateway_move_out_of(:all, dry_run: true)'
     bin/sixnet eval 'Sixnet.Release.gateway_move_out_of("<network id>")'
     bin/sixnet eval 'Sixnet.Release.gateway_move_out_of(:all)'
 
-The dry run lists every network it would move. One network can be moved
-first, by its id, to see it work. `:all` is every network, and is asked for
-by that word: there is no default.
+The dry run lists every network it would move. `:all` is every network, and
+is asked for by that word: there is no default. One network can be moved
+first, by its id, to see it work; the others' leases wait that much longer.
+A network that is closed is moved like any other.
 
-In each network the old node's listener is removed and the new gateway is
-placed in one transaction, so no network is without a gateway at any moment
-between the two. Each prints a line:
+In each network the old node's listener is removed, the paths it held as the
+gateway are revoked and the new gateway is placed, in one transaction, so no
+network is without a gateway at any moment between the two. Each prints a line:
 
     network <id> (<slug>): removed the gateway listener of node <old>, and placed the gateway here
 
 and the last line counts them. The old node keeps its place and its address
 in each network; it is no longer the gateway there.
 
+The new gateway answers a device under a certificate that names its address in
+the device's network. It fetches one that names every address it holds, four
+times without waiting and then once a minute, so while many networks are
+moved a device in one of them may wait about a minute to be given its
+configuration, or to join. Its connections to other devices do not wait.
+
 **5. Check.** Run the last command again. It answers
 
     0 listeners removed, 0 would be. There is no other node's listener to remove.
 
-**6. Stop the old gateway.** FIGURE-OLD-NODE
+**6. Stop the old gateway**, once the devices that are online have been given
+the configuration that names the new one. A lease that is still open through
+the old gateway ends when it stops.
+
+A device that was off for the whole of the move still names the old gateway
+when it comes back. The client then looks for another gateway in the names
+its network map gives it. Try that on one such device before the old gateway
+is taken away for good.
 
 ## When a command does not finish
 
-**`gateway_move_begin/1` fails after it removed the old listener.** The
-installation then has no gateway, and an enrolment answers 409 `no_gateway`.
-Run it again: it finds the removal done and places the new node.
+**`gateway_move_begin/1` ends with an error.** It removes the old listener and
+places the new node in one transaction, so the old node is the installation's
+gateway still. Run it again.
+
+**The old node's listener was removed from the platform's own network by
+hand.** The installation then has no gateway, and an enrolment in a network
+that has none yet answers 409 `no_gateway`. Where a node has joined for the
+move, `gateway_move_begin/1` places it.
 
 **`gateway_move_out_of/2` prints `FAILED` for a network.** That network is as
 it was, with the old node for its gateway, and is named with the reason. The
@@ -156,7 +189,3 @@ was. Run it again: it moves the ones that are left.
 There is no command that undoes a move. The way back is another move: mint a
 key, start a gateway with it on whatever host, name it, and move the networks
 to it. The node a move came from is not gone back to.
-
-## What was measured
-
-FIGURE-MEASURED

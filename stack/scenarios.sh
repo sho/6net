@@ -2720,15 +2720,17 @@ denied() {
 # each minute where a network has none, and approves it. A removed one it
 # leaves as it is. Nothing a tenant may ask removes it, so this writes the row
 # in the stack's own control database, through the control plane's release.
-# The control plane is told nothing: each device in the organisation waits
-# for a gateway from its next render on, and holds until then what it held.
+# The approved one alone: where scenario o has moved the gateway, the listener
+# of the node it moved from is a row too, removed already. The control plane
+# is told nothing: each device in the organisation waits for a gateway from
+# its next render on, and holds until then what it held.
 gateway_removed() {
   NETWORK=$1 control_eval '
     {:ok, 1, _started} =
       Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
         repo.query!(
-          "UPDATE node_services SET status = $1 WHERE kind = $2 AND organization_id = $3",
-          ["removed", "gateway", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
+          "UPDATE node_services SET status = $1 WHERE kind = $2 AND status = $3 AND organization_id = $4",
+          ["removed", "gateway", "approved", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
         ).num_rows
       end)' > "$RUN/log/gateway-removed.log" 2>&1 ||
     fail "the gateway's service could not be marked removed: $(tail -n 1 "$RUN/log/gateway-removed.log" | cut -c1-260)"
@@ -2970,8 +2972,8 @@ scenario_v() {
   r=$(address v12 "$net")
   h1=$(address v10 "$hold")
   api_ok GET "/networks/$hold/services" > "$RUN/v-services.json"
-  gate_port=$(jq -er '.services[] | select(.kind == "gateway") | .port' "$RUN/v-services.json")
-  gate=$(api_ok GET "/networks/$hold/nodes/$(jq -er '.services[] | select(.kind == "gateway") | .node_id' "$RUN/v-services.json")" |
+  gate_port=$(jq -er '.services[] | select(.kind == "gateway" and .state == "approved") | .port' "$RUN/v-services.json")
+  gate=$(api_ok GET "/networks/$hold/nodes/$(jq -er '.services[] | select(.kind == "gateway" and .state == "approved") | .node_id' "$RUN/v-services.json")" |
     jq -er .address)
   listen v10 "$w1" 8080
   listen v9 "$p2" 8080
@@ -3624,9 +3626,9 @@ gateway_of() {
     sed -n 's/^gateway=//p'
 }
 
-# lease_tried NAME NETWORK SERVICE SECONDS: as leased, and a stream that does
-# not open in that time is said and not a failure. For what a lease does while
-# the control plane still names the old gateway's lease listener.
+# lease_tried NAME NETWORK SERVICE SECONDS: as leased, for that long, and
+# whether a stream opened is the answer. A stream that does not open is not a
+# failure here.
 lease_tried() {
   local deadline=$((SECONDS + $4)) pid
   until flowing "$1"; do
@@ -3734,70 +3736,63 @@ scenario_o() {
   device o8 "$net" "$ada"
   stops o8
 
-  # One organisation. Its old listener goes and the new node is placed in the
-  # same act, so it is read at once and not waited for.
+  # Leases. The control plane asks one gateway for every lease, the one its
+  # setting names, and a gateway reaches a service only in an organisation
+  # whose gateway it is. So the setting is changed first and the
+  # organisations are moved at once after it: a new lease fails between the
+  # two, and that is the whole of the time.
+  leased lease-begun "$net" "$service"
+  ok "a lease still opens through the old gateway"
+  sed "s|^OVERLAY_GATEWAY_LEASE_URL=.*|OVERLAY_GATEWAY_LEASE_URL=http://127.0.0.1:$MOVE_LEASE_PORT|" \
+    "$RUN/secrets/control.env" > "$RUN/secrets/control.env.new"
+  mv "$RUN/secrets/control.env.new" "$RUN/secrets/control.env"
+  grep -qF "$MOVE_LEASE_PORT" "$RUN/secrets/control.env" || fail "the control plane's lease setting was not changed"
+  restart_control
+  ! lease_tried lease-between "$net" "$service" 10 ||
+    fail "a lease opened through the new gateway in an organisation whose gateway is the old one"
+  flows "with the control plane restarted to ask the new gateway for leases, no new one opens yet, and the streams that are open go on" \
+    held lease-old lease-begun
+
+  # Every organisation. The old listener goes and the new node is placed in
+  # the same act, so it is read at once and not waited for. In a whole run
+  # these are the other scenarios' organisations too, and the new gateway
+  # fetches a certificate that names an address in each: four times at once
+  # and then once a minute, which the waits below allow for.
   moves "the moves are listed first, and none is made" 'gateway_move_out_of(:all, dry_run: true)' \
     "network $net (o-acme): would remove the gateway listener of node $old, and place the gateway here" \
     "network $north (o-north): would remove the gateway listener of node $old, and place the gateway here" \
     '0 listeners removed'
   [ "$(gateway_of "$net")" = "$old" ] || fail "listing the moves changed the organisation's gateway"
-  moves "one organisation is moved to the new node" "gateway_move_out_of(\"$net\")" \
+  moves "every organisation is moved to the new node" 'gateway_move_out_of(:all)' \
     "network $net (o-acme): removed the gateway listener of node $old, and placed the gateway here" \
-    '1 listeners removed, 0 would be'
-  ! grep -qF -- "$north" "$RUN/move.out" || fail "a move asked of one organisation named another"
-  [ "$(gateway_of "$net")" = "$new" ] || fail "the organisation that was moved does not have the new node for its gateway"
-  [ "$(gateway_of "$north")" = "$old" ] || fail "a move asked of one organisation took another's gateway"
+    "network $north (o-north): removed the gateway listener of node $old, and placed the gateway here"
   moved=$SECONDS
-  ok "its gateway is the new node as the command ends, and the other organisation's is the old one"
+  [ "$(gateway_of "$net")" = "$new" ] && [ "$(gateway_of "$north")" = "$new" ] ||
+    fail "an organisation that was moved does not have the new node for its gateway"
+  ok "the gateway of each is the new node as the command ends"
+  leased lease-new "$net" "$service"
+  leased lease-north "$north" "$service_n"
+  ok "in each a new lease opens through the new gateway, $((SECONDS - moved)) s after the move"
   flows "the stream between the two devices goes on" held
   reaches "and a device reaches its peer" o1 "$a" o2 "$b" 8080
+  if flowing lease-old; then
+    note "a lease opened through the old gateway before the move still flows: $(ends lease-old)"
+  else
+    note "a lease opened through the old gateway before the move ended: $(ends lease-old)"
+  fi
   device o5 "$net" "$bob"
   now=$(jq -er .enrollment.gateway_addr "$RUN/dev/o5.enrollment")
   [ "$now" != "$was" ] || fail "an enrolment after the move names the address the old gateway had"
   ok "a device joins through the new gateway, at its own address (${took}s)"
-  deadline=$((moved + 120))
+  deadline=$((moved + 180))
   until [ "$(jq -r .gateway_addr "$RUN/dev/o1/node.json")" = "$now" ]; do
     [ "$SECONDS" -lt "$deadline" ] ||
-      fail "a device that was running was not told the new gateway's address within 120 s of the move"
+      fail "a device that was running was not told the new gateway's address within 180 s of the move"
     sleep 1
   done
-  ok "a device that was running holds a configuration that names the new gateway, $((SECONDS - moved)) s after the move"
-
-  # Leases. The control plane asks one gateway for every lease, the one its
-  # setting names, and a gateway reaches a service only in an organisation
-  # whose gateway it is.
-  if flowing lease-old; then
-    note "the lease opened through the old gateway, in the organisation that was moved, still flows: $(ends lease-old)"
-  else
-    note "the lease opened through the old gateway, in the organisation that was moved, ended: $(ends lease-old)"
-  fi
-  if lease_tried lease-between "$net" "$service" 20; then
-    note "moved, and the control plane still naming the old gateway's lease listener: a new lease opens"
-  else
-    note "moved, and the control plane still naming the old gateway's lease listener: no new lease opens: $(tail -n 1 "$RUN/log/dev-lease-between-program.log" 2> /dev/null | cut -c1-200)"
-  fi
-  leased lease-north-old "$north" "$service_n"
-  ok "in the organisation not yet moved a lease opens through the old gateway"
-  sed "s|^OVERLAY_GATEWAY_LEASE_URL=.*|OVERLAY_GATEWAY_LEASE_URL=http://127.0.0.1:$MOVE_LEASE_PORT|" \
-    "$RUN/secrets/control.env" > "$RUN/secrets/control.env.new"
-  mv "$RUN/secrets/control.env.new" "$RUN/secrets/control.env"
-  restart_control
-  leased lease-new "$net" "$service"
-  ok "restarted naming the new gateway's lease listener, the control plane gives a lease that opens through it in the organisation that was moved"
-  if lease_tried lease-north-between "$north" "$service_n" 20; then
-    note "not yet moved, and the control plane naming the new gateway's lease listener: a new lease opens"
-  else
-    note "not yet moved, and the control plane naming the new gateway's lease listener: no new lease opens: $(tail -n 1 "$RUN/log/dev-lease-north-between-program.log" 2> /dev/null | cut -c1-200)"
-  fi
-
-  # The rest, and the old gateway stopped.
-  moves "the rest are moved when every organisation is asked for by name" 'gateway_move_out_of(:all)' \
-    "network $north (o-north): removed the gateway listener of node $old, and placed the gateway here"
-  [ "$(gateway_of "$north")" = "$new" ] || fail "the last organisation does not have the new node for its gateway"
-  leased lease-north-new "$north" "$service_n"
-  ok "moved, a lease opens there through the new gateway"
+  ok "a device that was running holds a configuration that names the new gateway, read $((SECONDS - moved)) s after the move"
   device o6 "$north" "$nora"
-  ok "and a device joins through it (${took}s)"
+  ok "a device joins the other organisation too (${took}s)"
   moves "moved again, nothing is" 'gateway_move_out_of(:all)' \
     "0 listeners removed, 0 would be. There is no other node's listener to remove."
 

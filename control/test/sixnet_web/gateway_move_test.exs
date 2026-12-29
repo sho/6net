@@ -37,12 +37,17 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.Services
   alias Sixnet.Release
   alias Sixnet.Repo
+
+  # The ledgers a move writes.
+  @ledgers [NodeGrantEvent, NodeServiceEvent, ReachGrantEvent]
 
   # An installation with its gateway, and a tenant with two networks, a device
   # in each.
@@ -154,7 +159,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   end
 
   defp ledgers,
-    do: for(event <- [NodeGrantEvent, NodeServiceEvent], do: Repo.aggregate(event, :count))
+    do: for(event <- @ledgers, do: Repo.aggregate(event, :count))
 
   defp live_keys do
     Repo.all(from(e in Enrollment, where: e.state in [:minting, :issued], select: e.id))
@@ -173,9 +178,9 @@ defmodule SixnetWeb.GatewayMoveTest do
     :ok
   end
 
-  # The facts the two ledgers a move writes hold for one network.
+  # The facts the ledgers a move writes hold for one network.
   defp facts(network) do
-    for ledger <- [NodeGrantEvent, NodeServiceEvent] do
+    for ledger <- @ledgers do
       Repo.aggregate(from(event in ledger, where: event.organization_id == ^network), :count)
     end
   end
@@ -187,6 +192,17 @@ defmodule SixnetWeb.GatewayMoveTest do
         where: service.organization_id == ^network,
         where: service.kind == :gateway and service.status == :approved,
         select: service.node_id
+      )
+    )
+  end
+
+  # Who holds the platform's own path to a service, by the rows.
+  defp holders(service) do
+    Repo.all(
+      from(path in ReachGrant,
+        where: path.service_id == ^service,
+        where: path.basis == :platform_default and path.status == :active,
+        select: path.grantee_node_id
       )
     )
   end
@@ -720,6 +736,7 @@ defmodule SixnetWeb.GatewayMoveTest do
          %{path: path, credential: credential, one: one, devices: devices} do
       device = Map.fetch!(devices, one)
       peer = device!(credential, one)
+      service!(credential, one, device, 8443)
       _new = joined!(path)
       begin()
       run_jobs()
@@ -729,7 +746,7 @@ defmodule SixnetWeb.GatewayMoveTest do
 
       out_of(one)
       queued = for job <- all_enqueued(worker: RenderWorker), do: job.args["node_id"]
-      assert Enum.count(queued, &(&1 == device)) == 1
+      for {node, _world} <- held, do: assert(Enum.count(queued, &(&1 == node)) == 1)
       run_jobs()
 
       {:ok, %{address: now}} = Grants.gateway_endpoint(one)
@@ -804,7 +821,12 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert Enum.map(networks, &gateway_of/1) == [new, old, new]
       assert facts(second) == before
 
-      # Run again, it is refused again and nothing else is left to move.
+      # Run again, it is refused again and nothing else is left to move. What
+      # the function returns names the network, for a caller that is not a
+      # person reading.
+      assert {:ok, %{steps: [%{network: %{id: ^second}, node_id: ^old, result: {:error, _}}]}} =
+               GatewayMove.out_of(:all)
+
       {printed, _raised} = failed(fn -> Release.gateway_move_out_of(:all) end)
       assert printed =~ "0 listeners removed, 0 would be, 1 FAILED"
       assert facts(second) == before
@@ -850,6 +872,102 @@ defmodule SixnetWeb.GatewayMoveTest do
 
       assert out_of(:all) =~ "2 listeners removed, 0 would be"
       assert approved_in(one) == new and approved_in(two) == new
+    end
+
+    test "gives the new node the old one's ways to services, and the old node keeps none " <>
+           "of them there",
+         %{path: path, old: old, credential: credential} = context do
+      %{one: one, two: two, devices: devices} = context
+
+      [in_one, in_two] =
+        for network <- [one, two],
+            do: service!(credential, network, Map.fetch!(devices, network), 8443)
+
+      new = joined!(path)
+      begin()
+      run_jobs()
+      assert holders(in_one) == [old] and holders(in_two) == [old]
+
+      out_of(one)
+      assert holders(in_one) == [new] and holders(in_two) == [old]
+      assert Grants.default_paths_beside_the_gateway() == []
+
+      # The old node's own way to the new gateway is a node's, and it has it.
+      assert old in holders(Grants.gateway_service(one).id)
+
+      # The gateway's node in a later move is given them again, on the row it
+      # had: here the old one, put back in one network by an operator.
+      :ok = remove!(one, new)
+      actor = Actor.system(:test, network_id: one)
+      attrs = %{organization_id: one, kind: :gateway, port: 443}
+      {:ok, _declared} = Services.declare_or_reenter(actor, Repo.get!(Node, old), attrs)
+      {:ok, _} = Platform.place_gateway(actor, Repo.get!(Node, old), Repo.get!(Network, one))
+      assert old in holders(in_one)
+    end
+
+    # The control plane gives what a lease is asked for with while the gateway
+    # of the network has a path to the service, whichever node that is.
+    test "goes on giving a lease's request while the old node is the network's gateway, " <>
+           "and once the new one is",
+         %{path: path, credential: credential, one: one, devices: devices} do
+      service = service!(credential, one, Map.fetch!(devices, one), 8443)
+      asked = "/networks/#{one}/services/#{service}/lease-request"
+      call!(credential, :get, asked, 200)
+
+      new = joined!(path)
+      begin()
+      run_jobs()
+      call!(credential, :get, asked, 200)
+
+      out_of(one)
+      call!(credential, :get, asked, 200)
+
+      # With no gateway in the network there is none to ask.
+      :ok = remove!(one, new)
+      assert call!(credential, :get, asked, 409) == %{"error" => "not_leasable"}
+    end
+
+    # What a run of `:all` after the new node is named leaves of the old one:
+    # its places. In a closed network too.
+    test "of every network leaves no listener of the old node's, no path it held as the " <>
+           "gateway, and nothing for the job or another run",
+         %{old: old, credential: credential} = context do
+      {new, [first, second, third] = networks} = begun!(context)
+
+      device = fn network ->
+        Repo.one!(
+          from(grant in NodeGrant,
+            where: grant.organization_id == ^network and grant.node_id not in ^[old, new],
+            select: grant.node_id
+          )
+        )
+      end
+
+      services =
+        for network <- networks, do: service!(credential, network, device.(network), 8443)
+
+      call!(credential, :put, "/networks/#{second}/closure", 200)
+      run_jobs()
+
+      assert out_of(:all) =~ "3 listeners removed, 0 would be"
+      run_jobs()
+
+      assert Enum.map([first, second, third], &approved_in/1) == [new, new, new]
+      assert Enum.map(services, &holders/1) == [[new], [new], [new]]
+
+      refute Repo.exists?(
+               from(service in NodeService,
+                 where: service.node_id == ^old and service.status != :removed
+               )
+             )
+
+      for network <- networks, do: assert(placed?(old, network))
+
+      before = ledgers()
+      minute!()
+      assert out_of(:all) =~ "0 listeners removed, 0 would be. There is no other node's listener"
+      assert begin() =~ "no node has joined after it. Nothing was removed."
+      assert ledgers() == before
     end
 
     # Two runs at once: the second has the lock when the first is done.

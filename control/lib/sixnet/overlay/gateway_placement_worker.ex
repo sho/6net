@@ -52,11 +52,9 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
       network is one error line when first found, so an operator who removes
       the listener in 1,500 networks has 1,500 lines from the next pass, and
       one question a pass after that.
-    * **A network whose gateway is another node's.** Replacing it is a swap an
-      operator makes.
-    * **An installation with no gateway**, which includes the time in a move
-      between the old node's listener leaving the platform's own network and
-      the new node's being placed there. Somebody has to say which node the
+    * **A network whose gateway is another node's.** Replacing it is a move,
+      which an operator makes (`Sixnet.Overlay.GatewayMove`).
+    * **An installation with no gateway.** Somebody has to say which node the
       gateway is.
 
   ## Beside an enrolment or a reconcile
