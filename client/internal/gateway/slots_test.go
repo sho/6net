@@ -740,10 +740,19 @@ func TestADirectoryThatPanicsDoesNotLeaveTheDoorLocked(t *testing.T) {
 	server := httptest.NewUnstartedServer(d.lease)
 	server.Config.ErrorLog = log.New(writerOf(said.logf), "", 0)
 	server.Start()
-	t.Cleanup(server.Close)
 
 	// No request here may wait for ever: one that waits for the lock is a
-	// failure, and not a test that never ends.
+	// failure, and not a test that never ends. Closing the server waits for
+	// every request it has, so a server with a request that will never end
+	// is left as it is.
+	waiting := false
+	t.Cleanup(func() {
+		if waiting {
+			server.CloseClientConnections()
+			return
+		}
+		server.Close()
+	})
 	impatient := &http.Client{Timeout: 5 * time.Second}
 	ask := func() (*http.Response, error) {
 		request, err := http.NewRequest(http.MethodPost, server.URL+LeasePath,
@@ -764,6 +773,7 @@ func TestADirectoryThatPanicsDoesNotLeaveTheDoorLocked(t *testing.T) {
 		}
 		var timeout interface{ Timeout() bool }
 		if errors.As(err, &timeout) && timeout.Timeout() {
+			waiting = true
 			t.Fatalf("lease %d was not answered at all in %s: the request is waiting, and what it waits for is the door's lock", i+1, impatient.Timeout)
 		}
 	}
@@ -786,6 +796,7 @@ func TestADirectoryThatPanicsDoesNotLeaveTheDoorLocked(t *testing.T) {
 	d.directory.panicking(false)
 	response, err := ask()
 	if err != nil {
+		waiting = true
 		t.Fatalf("after a directory that panicked, the next lease was not answered: %v", err)
 	}
 	defer response.Body.Close()

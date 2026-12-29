@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -307,16 +308,26 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 	for name, c := range map[string]struct {
 		sends func(caller, service net.Conn) net.Conn
 		said  string
-		// callerReads says the caller only reads, so what its reading ends
-		// with is what the gateway closed it with.
-		callerReads bool
+		// stops says the sending end stops sending, with what it sent still
+		// untaken, half a limit in, and waits.
+		stops bool
+		// callerWaits says the caller is only reading when the lease is
+		// given up, so what its reading ends with is what the gateway closed
+		// it with.
+		callerWaits bool
 	}{
 		"the caller takes nothing of what the service sends": {
 			sends:       func(_, service net.Conn) net.Conn { return service },
 			said:        "its caller took nothing of what the service sent for " + testSilence.String(),
-			callerReads: true,
+			callerWaits: true,
 		},
-		"the service takes nothing of what the caller sends": {
+		"the service takes nothing of what the caller sent, and the caller waits for its answer": {
+			sends:       func(caller, _ net.Conn) net.Conn { return caller },
+			said:        "the service took nothing of what its caller sent for " + testSilence.String(),
+			stops:       true,
+			callerWaits: true,
+		},
+		"the service takes nothing of what the caller is still sending": {
 			sends: func(caller, _ net.Conn) net.Conn { return caller },
 			said:  "the service took nothing of what its caller sent for " + testSilence.String(),
 		},
@@ -325,7 +336,23 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 			d := silent(t)
 			caller, service := d.open(acmeDatabase)
 
-			sent, sending := floodsUntil(c.sends(caller, service))
+			sender := c.sends(caller, service)
+			if c.stops {
+				_ = sender.SetWriteDeadline(time.Now().Add(testSilence / 2))
+			}
+			sent, sending := floodsUntil(sender)
+			if c.stops {
+				select {
+				case err := <-sending:
+					var timeout interface{ Timeout() bool }
+					if !errors.As(err, &timeout) || !timeout.Timeout() {
+						t.Fatalf("the caller's sending ended with %v before it stopped of itself, "+
+							"so it was not waiting when its lease was given up", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("the caller did not stop sending")
+				}
+			}
 
 			settled(t, "the slot of a lease one end of which takes nothing comes back", func() bool {
 				return d.charged("acme") == 0 && d.taken() == 0
@@ -337,28 +364,34 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 				t.Error("nothing was sent, so nothing was waiting to be taken")
 			}
 			// Both ends are closed, the caller's with a reset. A caller
-			// that was taking nothing of an answer reads an error and not
-			// the end of the stream, once it has read what had reached it:
-			// the answer was cut short, and must not read as the whole of
-			// it.
+			// that is waiting reads an error and not the end of the stream,
+			// once it has read what had reached it: one that was taking
+			// nothing of an answer, because the answer was cut short and
+			// must not read as the whole of it, and one that had sent what
+			// the service never took, because the end of the stream would be
+			// an answer to it.
 			//
-			// A caller that was still sending when its lease was given up
-			// is told by its sending, which ends with an error. What it
-			// reads after that is not asked here, and this is the one
-			// case that is not: a connection hands the error of a reset
-			// to the first call that meets it, and on Linux only to that
-			// one, so the read that comes after the write that failed
-			// reads the end of the stream. A caller that has stopped
-			// sending and is waiting is the next test.
-			if c.callerReads {
+			// One case is left in part to the caller's system, and it is
+			// this one alone: a caller that was in the middle of sending
+			// when its lease was given up. It has two calls on its
+			// connection, and a system hands the error of a reset to the
+			// first call that meets it. On Linux that is the sending, and
+			// the read that comes after reads the end of the stream; on
+			// macOS the sending ends with a broken pipe and the read is the
+			// one told of the reset. Nothing the gateway sends can change
+			// which of two calls on the caller's own connection is told, so
+			// what is asked is what holds on both: the sending ends with an
+			// error, and one of the two is told of a reset. Both are logged.
+			if c.callerWaits {
 				if reset, err := readsAReset(caller, 10*time.Second); !reset {
-					t.Errorf("a caller that took nothing of what the service sent read %v when the lease was given up, "+
+					t.Errorf("a caller that was waiting read %v when its lease was given up, "+
 						"want an error that is not the end of the stream", err)
 				}
 			} else {
+				var wrote error
 				select {
-				case err := <-sending:
-					t.Logf("the caller's sending ended with: %v", err)
+				case wrote = <-sending:
+					t.Logf("the caller's sending ended with: %v", wrote)
 				case <-time.After(10 * time.Second):
 					t.Error("a caller that was sending when its lease was given up was not told: its sending has not ended")
 				}
@@ -367,6 +400,10 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 				var timeout interface{ Timeout() bool }
 				if errors.As(read, &timeout) && timeout.Timeout() {
 					t.Error("the caller's end of a lease that was given up was left open")
+				}
+				if !errors.Is(wrote, syscall.ECONNRESET) && !errors.Is(read, syscall.ECONNRESET) {
+					t.Errorf("neither call of a caller that was sending when its lease was given up was told of a reset: "+
+						"its sending ended with %v and its reading with %v", wrote, read)
 				}
 			}
 			if _, ended := ends(service, 10*time.Second); !ended {
