@@ -242,8 +242,8 @@ defmodule Sixnet.Overlay.Renders do
   #   * every value under a key `port_ranges`, at any depth (`strict`, so that
   #     a value reached through a list is given once and not twice; it is
   #     silent about what has no such key);
-  #   * of such a value that is a list, each member; any other value has
-  #     none;
+  #   * of such a value that is a list, each member (`[*]`); any other value
+  #     has none;
   #   * of a member that is a list of two or more, the span from its first to
   #     its second. A first or a second that is itself a list stands for any
   #     of its own members, so the span runs from the least number in the
@@ -274,12 +274,8 @@ defmodule Sixnet.Overlay.Renders do
                       (SELECT max((n.value #>> '{}')::numeric)
                          FROM jsonb_array_elements(member.value -> 1) n
                         WHERE jsonb_typeof(n.value) = 'number') END AS last
-             FROM jsonb_path_query(DOCUMENT, 'strict $.**."port_ranges"', '{}', true)
-                    AS ranges(value)
-            CROSS JOIN LATERAL jsonb_array_elements(
-                    CASE WHEN jsonb_typeof(ranges.value) = 'array'
-                         THEN ranges.value
-                         ELSE '[]'::jsonb END) member
+             FROM jsonb_path_query(DOCUMENT, 'strict $.**."port_ranges"[*]', '{}', true)
+                    AS member(value)
            OFFSET 0) span
     WHERE span.first <= span.last)
   """
