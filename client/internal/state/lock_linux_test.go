@@ -99,7 +99,12 @@ func TestAStateDirectoryOnAReadOnlyFileSystem(t *testing.T) {
 		if withFile {
 			must(t, Exclusive(dir, func(*Store) error { return nil }))
 		}
-		must(t, unix.Mount("", base, "", unix.MS_REMOUNT|unix.MS_RDONLY, ""))
+		// The mount is made read-only, and not the file system under it:
+		// that is all a program in the directory can tell, and a container
+		// may do it where it may not do the other.
+		if err := unix.Mount("", base, "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY, ""); err != nil {
+			t.Skipf("the file system cannot be made read-only here: %v", err)
+		}
 		if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0o600); !errors.Is(err, unix.EROFS) {
 			t.Fatalf("a write on the file system that was mounted read-only = %v, want it refused as read-only", err)
 		}

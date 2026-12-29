@@ -108,7 +108,7 @@ func TestALockFilePlantedByAnotherAccountIsRefusedToRoot(t *testing.T) {
 	// Nor is that file with a second name: who may open it is decided by
 	// its owner and mode, which are as this would have made them.
 	t.Run("the directory owner's own file with a second name is taken", func(t *testing.T) {
-		dir := plant(t, stranger, 0o700, "umask 077 && : > .lock && ln .lock ../second")
+		dir := plant(t, stranger, 0o700, "umask 077 && : > .lock && ln .lock second")
 		var st unix.Stat_t
 		must(t, unix.Lstat(filepath.Join(dir, lockFile), &st))
 		if st.Nlink != 2 {

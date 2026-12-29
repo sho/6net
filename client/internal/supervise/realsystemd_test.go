@@ -936,7 +936,8 @@ const standInUnit = "SIXNET_TEST_UNIT"
 
 // recordStandIn adds a line to the record: the moment, what the unit the
 // daemon was started under set for it (standInUnit) between brackets, and
-// the names the state directory holds, in order.
+// the names the state directory holds, in order, but for the lock file
+// (lockFile), which whoever takes or asks the lock leaves there.
 func recordStandIn(moment, dir string) {
 	if _, err := os.Stat(filepath.Dir(standInRecord)); err != nil {
 		return
@@ -944,6 +945,9 @@ func recordStandIn(moment, dir string) {
 	entries, _ := os.ReadDir(dir)
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
+		if e.Name() == lockFile {
+			continue
+		}
 		names = append(names, e.Name())
 	}
 	f, err := os.OpenFile(standInRecord, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
