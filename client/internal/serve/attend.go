@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -178,13 +177,8 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 
 	admit := egress.NewAdmitClient(g, base, a.Identity.NodeCredential)
 
-	relay := &relays{
-		listen: egress.OverlayListeners{Node: a.Session.Node},
-		wire: func(document *config.Document) egress.Config {
-			return egress.NewConfig(document, a.Session.Node, admit)
-		},
-	}
-	defer relay.stopAll()
+	exits := egress.NewRelays(a.Session.Node, admit, logf)
+	defer exits.StopAll()
 
 	forwarder := forwarding(opts, a, logf)
 	if forwarder != nil {
@@ -216,9 +210,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		}
 
 		g.publish(next)
-		if err := carryOut(ctx, forwarder, document, relay, advertised, logf); err != nil {
-			return err
-		}
+		carryOut(ctx, forwarder, document, exits, advertised, logf)
 
 		// After the document has been acted on, so what a person reads is what
 		// this node is doing and not what it was about to try.
@@ -230,7 +222,10 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		logf("config rev %d applied", document.Revision)
 		floor.note(document.Update, version.Connector, logf)
 		return nil
-	}, refreshHook)
+	}, func(document *config.Document) {
+		refreshHook(document)
+		exits.Retry()
+	})
 }
 
 // follow runs the config channel: apply on every new document, and refresh on
@@ -264,26 +259,33 @@ func follow(
 }
 
 // carryOut makes this node serve what a document says: the forward alone on a
-// node that forwards, and the relay on every other. A forwarding node runs no
+// node that forwards, and its exit relays on every other. A forwarding node runs no
 // relay at all, so it is never an egress by what runs here, not only by what
 // the server approved.
 func carryOut(
 	ctx context.Context,
 	forwarder *forward.Forwarder,
 	document *config.Document,
-	relay *relays,
+	exits *egress.Relays,
 	advertised *advertisement,
 	logf func(string, ...any),
-) error {
+) {
 	if forwarder != nil {
 		forwarder.Apply(ctx, document)
 		// The door is advertised for the organization the forward is for,
 		// as this document places it. Read off every document, since the
 		// home a forward that names none follows can change.
 		advertised.doorIn(forwarder.OrgID(document))
-		return nil
+		return
 	}
-	return act(reconcile(document, relay.serving()), document, relay, advertised, logf)
+	if below := exits.Apply(document); below {
+		advertised.clear()
+		logf("this connector is below the mothership's capver floor: advertising nothing, serving on")
+		return
+	}
+	// Whatever this node offers, it goes on offering: a floor that rose and
+	// fell again leaves a node that can advertise once more.
+	advertised.restore()
 }
 
 // forwarding is the forwarder `--forward` asks for, or nil when it asks for
@@ -328,58 +330,6 @@ func offers(opts Options) []report.Service {
 		return nil
 	}
 	return []report.Service{{Kind: "egress", Port: opts.EgressPort}}
-}
-
-// act carries out one decision. Everything here is what reconcile decided, and
-// nothing here decides anything.
-//
-// Whatever the decision, the relays that go on serving are given the literals
-// this document allows: that list is a permission, it changes while a relay
-// runs, and a change to it alone is nothing to rebind for.
-func act(
-	d decision,
-	document *config.Document,
-	relay *relays,
-	advertised *advertisement,
-	logf func(string, ...any),
-) error {
-	if d.do == stopAdvertising {
-		advertised.clear()
-		logf("this connector is below the mothership's capver floor: advertising nothing, serving on")
-	} else {
-		// Whatever this node offers, it goes on offering: a floor that rose and
-		// fell again leaves a node that can advertise once more.
-		advertised.restore()
-	}
-
-	// Closed before anything is bound: an address and port that one listener
-	// gives up may be the one another is about to take.
-	for _, l := range d.stop {
-		relay.stop(l)
-		logf("egress: closed %s and the tunnels open through it: this node's document no longer names it", l)
-	}
-
-	if len(d.start) == 0 && !relay.up() {
-		return nil
-	}
-	cfg := relay.wire(document)
-
-	if relay.allow(cfg.LiteralAllow) {
-		logf("egress: the literals this node's exits may be asked for changed: %d now", len(cfg.LiteralAllow))
-	}
-
-	// One listener that cannot be bound is that listener's failure. The rest
-	// are bound and serve, and the error sends the document back to be tried
-	// again, when only what is still missing is bound.
-	var failed error
-	for _, l := range d.start {
-		if err := relay.start(cfg, l); err != nil {
-			failed = errors.Join(failed, err)
-			continue
-		}
-		logf("egress: serving %s", l)
-	}
-	return failed
 }
 
 // advertisement is what presence says this node offers. The heartbeat loop
@@ -431,97 +381,6 @@ func (s *advertisement) offered() []report.Service {
 		}
 	}
 	return offered
-}
-
-// relays is every relay this node runs: one for each listener, each ended by
-// itself.
-//
-// One for each listener, and not one generation for the whole set, because a
-// listener is one organization's exit. Ending them all to change one closed
-// the tunnels of every organization this node is an exit for whenever one of
-// them approved, withdrew or moved its service. A rebind of one listener is
-// still a stop and a start, because a listener is bound to one port on one
-// address and there is nothing to move.
-type relays struct {
-	// listen binds a listener, and wire turns a document into what a relay
-	// is built from. Both are the node's own outside a test.
-	listen egress.ListenerFactory
-	wire   func(*config.Document) egress.Config
-
-	running map[listener]*egress.Serving
-	// literals is the list of the last document acted on, which is the one
-	// every running relay has.
-	literals []string
-}
-
-// serving is the listeners that are bound, in the order reconcile compares
-// them in.
-func (r *relays) serving() []listener {
-	listeners := make([]listener, 0, len(r.running))
-	for l := range r.running {
-		listeners = append(listeners, l)
-	}
-	slices.SortFunc(listeners, inOrder)
-	return listeners
-}
-
-func (r *relays) up() bool { return len(r.running) > 0 }
-
-// start binds one listener and serves on it. cfg is the document's, so the
-// service is bound only if that document approves it, on the address that
-// document grants.
-func (r *relays) start(cfg egress.Config, l listener) error {
-	serving, err := egress.StartService(cfg, r.listen, l.org, l.port)
-	if err != nil {
-		return err
-	}
-
-	if r.running == nil {
-		r.running = map[listener]*egress.Serving{}
-	}
-	r.running[l] = serving
-	return nil
-}
-
-// stop closes one listener and the tunnels open through it, and waits for
-// their close reports, so a byte count is not lost to a rebind. The others
-// are not touched.
-func (r *relays) stop(l listener) {
-	serving, ok := r.running[l]
-	if !ok {
-		return
-	}
-	serving.Stop()
-	delete(r.running, l)
-}
-
-// stopAll closes every listener, as the node does when it stops.
-func (r *relays) stopAll() {
-	for _, l := range r.serving() {
-		r.stop(l)
-	}
-}
-
-// allow gives every running relay the literals a document allows, and says
-// whether that gave any of them another list than it had. A relay started
-// afterwards is started with the same document's list.
-//
-// It is one list for every relay, because a document carries one: the list
-// of the organization this node itself exits through (its `egress` block),
-// whichever organizations its relays serve. A document that carried a list
-// for each organization a relay serves would have to be given out here by
-// organization, each relay its own, and r.literals kept by organization.
-func (r *relays) allow(literals []string) bool {
-	changed := !slices.Equal(r.literals, literals)
-	r.literals = literals
-	if !changed || !r.up() {
-		return false
-	}
-
-	for _, serving := range r.running {
-		serving.Relay.SetLiteralAllow(literals)
-	}
-	return true
 }
 
 // status is what the heartbeat says: this node's own path to the overlay, and

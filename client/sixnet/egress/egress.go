@@ -75,11 +75,14 @@ func validateLoopbackListenAddr(addr string) (string, error) {
 }
 
 // The two things a mode has before it has a config loop: the overlay, and the
-// way to 6net over it. They are variables so that a test can run the whole of
-// a mode over an overlay and a gateway of its own; nothing else assigns them.
+// way to 6net over it. And what a relay's documents are carried out on: the
+// node's exits. They are variables so that a test can run the whole of a mode
+// over an overlay, a gateway and listeners of its own; nothing else assigns
+// them.
 var (
 	joinOverlay = enroll.Join
 	reach       = resolveIdentity
+	exitsOn     = internal.NewRelays
 )
 
 // RelayOptions configures a standalone egress relay session.
@@ -97,9 +100,15 @@ type RelayOptions struct {
 	LibraryLog func(format string, args ...any)
 }
 
-// RunRelay brings the node up on the overlay and serves every approved egress
-// CONNECT relay named by its config document until ctx is cancelled or a fatal
-// refusal occurs. In-flight close reports are drained before returning.
+// RunRelay brings the node up on the overlay and serves the approved egress
+// CONNECT relays its config document names, until ctx is cancelled or a fatal
+// refusal occurs. It follows every document, as the daemon does: one listener
+// for each approved service, closed with its tunnels when the document no
+// longer names it, and left alone by a change to another. One that cannot be
+// bound is said in Log and tried again on each poll that finds nothing new.
+//
+// Every listener and tunnel is closed before it returns, and the wait for the
+// tunnels' close reports is a few seconds at most for each listener.
 //
 // A revoked node ends with sixnet.ErrNodeRevoked as exitcodes.EnrollRefused,
 // whether the head or the config channel said so, and status.json says it too.
@@ -174,19 +183,18 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	defer client.CloseIdleConnections()
 	say("exchanged: node %s", stored.NodeID)
 
+	exits := exitsOn(node, internal.NewAdmitClient(client, base, stored.NodeCredential), say)
+
 	var wg sync.WaitGroup
-	var relays []*internal.Relay
 	defer func() {
 		cancel()
-		for _, r := range relays {
-			r.WaitIdle()
-		}
+		exits.StopAll()
 		wg.Wait()
 	}()
 
-	admit := internal.NewAdmitClient(client, base, stored.NodeCredential)
 	configs := config.New(base, stored, store, client)
 	configs.Log = say
+	configs.OnUnchanged = exits.Retry
 
 	presence := &report.Reporter{
 		BaseURL:    base,
@@ -208,23 +216,12 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	}
 	wg.Go(func() { counted.Run(runCtx) })
 
-	factory := internal.OverlayListeners{Node: node}
-	started := false
-
 	err = configs.Run(runCtx, func(document *config.Document) error {
 		if err := document.Adopt(node, store); err != nil {
 			return err
 		}
-		if !started {
-			startedRelays, err := internal.StartServices(runCtx, internal.NewConfig(document, node, admit), factory)
-			if err != nil {
-				return err
-			}
-			if len(startedRelays) > 0 {
-				relays = startedRelays
-				started = true
-				say("egress: serving %d relay(s)", len(relays))
-			}
+		if below := exits.Apply(document); below {
+			say("this connector is below the mothership's capver floor: it binds no exit and closes none")
 		}
 		// A served node is not a revoked one, and nothing else here writes
 		// status.json to replace the mark.
