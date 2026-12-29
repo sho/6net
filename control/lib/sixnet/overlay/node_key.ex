@@ -41,6 +41,21 @@ defmodule Sixnet.Overlay.NodeKey do
     |> validate_forwards_interval()
   end
 
+  @doc """
+  The changeset of an interval whose key is on record already: the error the
+  unique index gives, for a caller that has read the key and does not insert.
+  """
+  @spec on_record(map()) :: Ecto.Changeset.t()
+  def on_record(attrs) do
+    changeset = changeset(%__MODULE__{}, attrs)
+
+    %{error_message: message, error_type: type, constraint: name} =
+      Enum.find(changeset.constraints, &(&1.field == :node_key))
+
+    changeset = add_error(changeset, :node_key, message, constraint: type, constraint_name: name)
+    %{changeset | action: :insert}
+  end
+
   defp validate_forwards_interval(changeset) do
     active_from = get_field(changeset, :active_from)
     active_until = get_field(changeset, :active_until)

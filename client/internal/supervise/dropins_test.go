@@ -194,7 +194,7 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 		"something that is no file": {files: []file{{at: etc + "override.conf", link: "/dev/zero"}},
 			refused: etc + "override.conf", says: "cannot be read to see whether it sets ExecStart: it is neither a file nor a link to /dev/null"},
 		"a heading that does not end": {files: []file{{at: etc + "override.conf", text: harmless + "[Unit\nDescription=x\n"}},
-			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+			refused: etc + "override.conf", says: "has a section heading that does not end, on line 3:", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
 		"a heading that does not end, on the last line, which runs on": {files: []file{{at: etc + "override.conf", text: harmless + "[Unit\\"}},
 			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
 		"a vendor's with one, behind one for a shorter name": {files: []file{{at: prefix + "override.conf", text: harmless}, {at: vendor + "override.conf", text: "[Unit\n"}},
@@ -505,4 +505,86 @@ func TestTheDropInsSystemdListsAreHeldToTheOnesThatWereRead(t *testing.T) {
 	}
 	want.dropIns = nil
 	says(t, agrees(answer, want, neverTyped(t)), "that was not read here: "+d+"a$b.conf")
+}
+
+// The line of the heading that does not end is where a person finds it in the
+// file: the one it begins on, whatever is joined to it or was dropped before.
+func TestTheLineOfAHeadingThatDoesNotEnd(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text string
+		line int
+	}{
+		"none":                                  {"[Service]\nEnvironment=A=b\n", 0},
+		"an empty file":                         {"", 0},
+		"the first line":                        {"[Unit\n", 1},
+		"the last line, with no end":            {"[Service]\n\n[Unit", 3},
+		"one that runs on":                      {"[Service]\n[Unit\\\nx\n", 2},
+		"one that runs on to the end":           {"[Service]\n[Unit\\", 2},
+		"after a line that runs on":             {"[Service]\nEnvironment=A=b \\\nc\n[Unit\n", 4},
+		"after blanks that run on into it":      {"[Service]\n \\\n\t\\\n[Unit\n", 4},
+		"the first of two":                      {"[Service\n[Unit\n", 1},
+		"by the newer systemd's reading alone":  {"# a comment \\\n[Unit\n[Service]\n", 2},
+		"by the older systemd's reading alone":  {"[Service]\nEnvironment=A=b \\\n# a comment\n[Unit\n", 4},
+		"another in each, of which the newer's": {"# a comment \\\n[Unit\n[Service\n", 2},
+		"in a value, which is none":             {"[Service]\nEnvironment=A=b \\\n[Unit\n", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := headingUnclosed(tc.text); got != tc.line {
+				t.Errorf("headingUnclosed = %d, want %d, of:\n%s", got, tc.line, tc.text)
+			}
+		})
+	}
+}
+
+// Where systemd says the unit has changed on disk and a drop-in has a heading
+// that does not end, the refusal names the file and the line: reading the
+// units again is no remedy while the heading is there. Where there is none it
+// is, and where systemd says nothing of the kind the unit reads.
+func TestAUnitThatStaysChangedOnDiskSaysWhichHeadingToEnd(t *testing.T) {
+	const own, shorter = "/etc/systemd/system/6net-connector.service.d/override.conf", "/etc/systemd/system/6net-.service.d/override.conf"
+	for name, tc := range map[string]struct {
+		file  file
+		stale bool
+		says  []string
+	}{
+		"one of the unit's own":  {file{at: own, text: "[Service]\nLimitNOFILE=4096\n[Unit\n"}, true, []string{"on line 3", "End the heading with `]`, or remove the drop-in, run `systemctl daemon-reload` as root, and try again"}},
+		"for a shorter name":     {file{at: shorter, text: "[Unit\n"}, true, []string{"on line 1", "End the heading"}},
+		"no such heading":        {file{at: own, text: "[Service]\nLimitNOFILE=4096\n"}, true, nil},
+		"systemd holds it fresh": {file{at: own, text: "[Unit\n"}, false, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := Options{GOOS: "linux", Root: t.TempDir(), StateDir: "/var/lib/6net", Interface: true, BinaryPath: "/usr/local/bin/6net"}
+			installUnit(t, o)
+			path := tc.file.put(t, o.Root)
+			o = asRunning(o, func() (string, error) { return "MainPID=0\nActiveState=inactive\n", nil }, nil)
+			show := o.Show
+			o.Show = func(unit string, properties []string) (string, error) {
+				answer, err := show(unit, properties)
+				if tc.stale {
+					fresh := answer
+					answer = strings.Replace(answer, "NeedDaemonReload=no\n", "NeedDaemonReload=yes\n", 1)
+					if len(properties) > 2 && answer == fresh {
+						t.Fatalf("the answer has no NeedDaemonReload=no in it:\n%s", answer)
+					}
+				}
+				return answer, err
+			}
+			got, err := UnitStateDir(o)
+			if !tc.stale {
+				if err != nil || got != "/var/lib/6net" {
+					t.Fatalf("UnitStateDir = %q, %v", got, err)
+				}
+				return
+			}
+			const changed = "has changed on disk since systemd loaded it. Run `systemctl daemon-reload` as root, and try again"
+			if tc.says == nil {
+				says(t, err, changed)
+				return
+			}
+			says(t, err, append(tc.says, "its drop-in "+path+" has a section heading that does not end")...)
+			if strings.Contains(err.Error(), changed) {
+				t.Errorf("the refusal gives a reload as all there is to do:\n%v", err)
+			}
+		})
+	}
 }

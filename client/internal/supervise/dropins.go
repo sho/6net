@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -126,8 +127,12 @@ func ownDropInsEnable(root, unit string) error {
 		case err == nil && info.IsDir():
 			return fmt.Errorf("its drop-in %s is a directory: %w", terminal.Text(path), errDropInNoFile)
 		case err == nil && info.Mode().IsRegular():
-			if text, err := os.ReadFile(path); err == nil && headingUnclosed(string(text)) {
-				return fmt.Errorf("its drop-in %s has a section heading that does not end: %w", terminal.Text(path), errDropInHeading)
+			text, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			if line := headingUnclosed(string(text)); line > 0 {
+				return fmt.Errorf("its drop-in %s has a section heading that does not end, on line %d: %w", terminal.Text(path), line, errDropInHeading)
 			}
 		}
 	}
@@ -204,12 +209,30 @@ func readsAsExecStart(text string) bool {
 	return newer || older
 }
 
-// headingUnclosed reports whether systemd, by either of the same two
-// readings, comes to a section heading that does not end in `]`.
-func headingUnclosed(text string) bool {
+// headingUnclosed is the line, counted from 1, of the section heading that
+// does not end in `]` at which systemd, by either of the same two readings,
+// ends its reading of the text. It is 0 where neither comes to one, and the
+// newer systemd's where each comes to another.
+func headingUnclosed(text string) (line int) {
 	_, newer := parseDropIn(text, true)
 	_, older := parseDropIn(text, false)
-	return newer || older
+	return cmp.Or(newer, older)
+}
+
+// unendedHeading is the first of the drop-ins that has such a heading, and
+// its line. One that cannot be read is passed over. The path is "" where none
+// has one.
+func unendedHeading(dropIns []string) (path string, line int) {
+	for _, path := range dropIns {
+		text, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if line := headingUnclosed(string(text)); line > 0 {
+			return path, line
+		}
+	}
+	return "", 0
 }
 
 // unitWhite is what systemd strips from the ends of a line, a key and a
@@ -217,9 +240,9 @@ func headingUnclosed(text string) bool {
 const unitWhite = " \t\n\r"
 
 // parseDropIn is conf-parser.c's config_parse and parse_line, for two
-// questions: whether the text sets ExecStart, and whether the reading ended
-// at a section heading that does not end. commentsFirst is the reading of the
-// newer systemd.
+// questions: whether the text sets ExecStart, and at which line, counted from
+// 1, the reading ended at a section heading that does not end (0 when it did
+// not). commentsFirst is the reading of the newer systemd.
 //
 // A line that ends in a backslash that is not itself escaped runs on: the
 // backslash is read as a space and the next line is joined to it. `[name]`
@@ -233,8 +256,11 @@ const unitWhite = " \t\n\r"
 // What systemd makes of the value is not asked: an ExecStart it would then
 // refuse, or one that is empty and so takes the unit's own command away, is
 // an ExecStart that was set.
-func parseDropIn(text string, commentsFirst bool) (sets, unclosed bool) {
+func parseDropIn(text string, commentsFirst bool) (sets bool, unclosed int) {
 	section, joined, running := "", "", false
+	// at is the line that what is being put together begins on: the first
+	// with anything in it but white space.
+	at := 0
 	// parse is parse_line. The file is not read on after a heading that does
 	// not end.
 	parse := func(line string) {
@@ -244,7 +270,7 @@ func parseDropIn(text string, commentsFirst bool) (sets, unclosed bool) {
 		}
 		if line[0] == '[' {
 			if line[len(line)-1] != ']' {
-				unclosed = true
+				unclosed = at
 				return
 			}
 			switch name := line[1 : len(line)-1]; name {
@@ -260,12 +286,15 @@ func parseDropIn(text string, commentsFirst bool) (sets, unclosed bool) {
 			sets = true
 		}
 	}
-	for _, line := range strings.Split(text, "\n") {
+	for i, line := range strings.Split(text, "\n") {
 		if commentsFirst {
 			line = strings.TrimLeft(line, unitWhite)
 			if line != "" && (line[0] == '#' || line[0] == ';') {
 				continue
 			}
+		}
+		if strings.Trim(joined, unitWhite) == "" {
+			at = i + 1
 		}
 		if running {
 			line = joined + line
@@ -275,7 +304,7 @@ func parseDropIn(text string, commentsFirst bool) (sets, unclosed bool) {
 			continue
 		}
 		joined, running = "", false
-		if parse(line); unclosed {
+		if parse(line); unclosed > 0 {
 			return sets, unclosed
 		}
 	}

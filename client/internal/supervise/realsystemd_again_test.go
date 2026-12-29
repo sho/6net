@@ -13,11 +13,17 @@ import (
 
 // Under systemd, a state directory whose name leads to a link by the time the
 // service is stopped is refused with nothing changed on either side of it,
-// and one whose name does so once the enrollment is staged is refused before
-// the service is started.
+// and one whose name does so as the enrollment is staged, or once it is, is
+// refused before the service is started, with the enrollment in the directory
+// that was held.
 func TestRealSystemdInstallLooksAtTheStateDirectoryAgain(t *testing.T) {
-	for name, staged := range map[string]bool{"as the service is stopped": false, "once it is staged": true} {
+	for name, when := range map[string]struct{ staging, staged bool }{
+		"as the service is stopped": {},
+		"as it is staged":           {staging: true, staged: true},
+		"once it is staged":         {staged: true},
+	} {
 		t.Run(name, func(t *testing.T) {
+			staged := when.staged
 			m := machine(t).served(t, false)
 			e := elsewhere(t, m.dir, true)
 			t.Cleanup(func() {
@@ -34,15 +40,22 @@ func TestRealSystemdInstallLooksAtTheStateDirectoryAgain(t *testing.T) {
 				if strings.HasPrefix(line, "chown ") {
 					chowns++
 				}
-				if (!staged && line == m.c.stop) || (staged && chowns == 2) {
+				if (!staged && line == m.c.stop) || (staged && !when.staging && chowns == 2) {
 					e.swap(t)
 				}
 				return nil
 			}}
+			if when.staging {
+				beforeStaging = func() { e.swap(t) }
+				t.Cleanup(func() { beforeStaging = nil })
+			}
 			err = m.install(t, runner)
 			want, last, active := state.ErrLinkedDir, m.c.resume, "active"
 			if staged {
 				want, last, active = state.ErrReplaced, "chown -R root:root "+m.dir+" "+installLogs, "inactive"
+			}
+			if when.staging {
+				last = m.c.stop
 			}
 			if !e.done || !errors.Is(err, want) {
 				t.Fatalf("Install = %v (name changed: %t), want %v", err, e.done, want)

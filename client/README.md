@@ -733,7 +733,11 @@ Then systemd, with `systemctl show 6net-connector.service` for `LoadState`,
   state directory (the table below);
 - every drop-in systemd lists is one that was read above;
 - nothing has changed on disk since systemd loaded it. Where it has, the
-  refusal says to run `systemctl daemon-reload` and try again;
+  refusal says to run `systemctl daemon-reload` and try again. systemd 252 and
+  257 go on saying so of a unit with a drop-in that has a section heading that
+  does not end (`[Unit`), however often they read it: where one of the
+  drop-ins has such a heading, the refusal names the file and the line, and
+  says to end the heading or remove the drop-in, and then to reload;
 - the daemon that is running, when one is, was started with the command the
   unit has now (below).
 
@@ -2253,10 +2257,18 @@ a device removed.
   `gateway: closed the lease to [address]:port from address in org (node
   service id): its caller had ended its side, and the service said nothing
   for 10m0s`, or `the service took nothing of what its caller sent`, or `its
-  caller took nothing of what the service sent`. The caller's end is closed
-  with a reset, so a caller that is still waiting reads an error and not the
-  end of the stream: an answer cut short must not read as a whole one. A
-  lease closed for a withdrawal reads the end of the stream, as above.
+  caller took nothing of what the service sent`. Both ends are closed with a
+  reset, because an answer or a request cut short must not read as a whole
+  one, and what the gateway had queued for either end is dropped with the
+  lease. The give-up itself tells neither end that the other has ended its
+  side. An end can still read what had reached it, and the first call on it
+  that meets the reset, a read or a write, gets the error. Only that call
+  gets it: after it a read says the end of the stream and a write fails, so
+  a program that reads and writes at once has to heed the error of either.
+  The reset is sent once. A service that is only waiting to read, and to
+  which that one packet is lost, learns of it at its next write or by its
+  own keep-alive. A lease closed for a withdrawal, or because the gateway
+  stops, reads the end of the stream at both ends, as above.
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
   What this does not do:
@@ -2743,7 +2755,8 @@ daemon's state directory, and it does so with the daemon stopped and the
 directory held:
 
 1. It refuses what it can refuse by reading or by asking: a state directory
-   that is itself a symbolic link (below), a second identity
+   that is itself a symbolic link, or whose path goes through a link in
+   `/proc` that is each process's own (both below), a second identity
    without `ReplaceIdentity`, an enrollment that was used already for the
    identity that is there, one a daemon has begun to join with, where the
    install was told to replace an identity and there is none yet, an
@@ -2769,10 +2782,12 @@ directory held:
    minute of life left. A name that does not lead to the directory it holds is
    refused last, before anything there is changed.
 6. It discards the identity, when it was told to.
-7. It stages the enrollment and gives it to the account the daemon runs as.
-8. It looks at the directory's name a last time, clears the enrollment from
-   where it came, lets the lock go and starts the service. Where the name no
-   longer leads to the directory it holds, the service is left stopped.
+7. It stages the enrollment in the directory it holds, by what it opened and
+   not by the name, and gives it to the account the daemon runs as.
+8. It clears the enrollment from where it came, lets the lock go and starts
+   the service. The account and the daemon are given the directory's name, so
+   it looks at the name again before the one and before the other: where that
+   no longer leads to the directory it holds, the service is left stopped.
 
 Before, steps 6 and 7 were done under the daemon that was running, which was
 restarted after. That daemon went on as the node it had in memory over a
@@ -2786,6 +2801,14 @@ to. A link earlier in the path is followed. It is asked at step 1, before
 anything is written, and again once the directory is locked and before the
 service is started. An install with nothing to stage takes no lock, and asks
 again before it starts the service.
+
+A state directory whose path goes through a link in `/proc` that leads each
+process to something of its own is refused on Linux at step 1, by every
+install: `/proc/self/cwd/state`, or a path with a link in it that leads there
+(`/dev/fd/3/state` does). What the install finds by such a path, the daemon, with
+a working directory and files of its own, does not. The links are the ones
+`leave` does not follow (see "A link in `/proc`" above): a process's root
+there (`/proc/1/root`) is a path and is followed.
 
 The refusal of a second identity is a `*supervise.WouldReplaceError`
 (`errors.As`), which carries the state directory, the node the machine is,
@@ -2991,7 +3014,8 @@ a link leading nowhere, a directory, a link to a directory, or a file with a
 section heading that does not end (`[Unit`) is refused at the same point and
 with the same error, in words of its own: `systemctl enable` refuses a unit
 that has one, and an install enables the unit once the service is stopped.
-The refusal names the drop-in and says to remove it, or to end the heading.
+The refusal names the drop-in, and the line of such a heading, and says to
+remove it, or to end the heading.
 A link to `/dev/null` is no such thing: it is how a drop-in is masked.
 
 The drop-ins are read as systemd reads them, and no others, so that a

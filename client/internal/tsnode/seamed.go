@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"sync"
 
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
 	"tailscale.com/wgengine/filter"
@@ -97,4 +98,20 @@ func Held(conn net.Conn) bool {
 		return true
 	}
 	return false
+}
+
+// EndpointOf is the endpoint, in its node's gVisor stack, of a connection
+// that one of the node's dials gave and that is open: for a test that looks
+// at what the stack holds for the connection. It is nil for any other.
+func EndpointOf(conn net.Conn) stack.TransportEndpoint {
+	switch c := conn.(type) {
+	case halfHeld:
+		conn = c.Conn
+	case *held:
+		conn = c.Conn
+	}
+	if c, ok := conn.(resettable); ok {
+		return c.endpoint(c.stack.FindTransportEndpoint)
+	}
+	return nil
 }

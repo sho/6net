@@ -180,3 +180,52 @@ func TestRealSystemdInstallKeepsAJoinThatBeganWhileItRan(t *testing.T) {
 		t.Errorf("what is staged is %q, %v", e.EnrollmentID, err)
 	}
 }
+
+// Not told to replace: a daemon that earns its identity with another
+// enrollment while the install runs keeps it. The install finds it once the
+// daemon is stopped and the directory held, stages nothing beside it, and the
+// daemon is running again on it.
+func TestRealSystemdInstallLeavesAnIdentityEarnedWithAnotherEnrollment(t *testing.T) {
+	m := machine(t).served(t, false)
+	store := &state.Store{Dir: m.dir}
+	// The daemon runs, and has not joined.
+	if err := store.ClearNode(); err != nil {
+		t.Fatal(err)
+	}
+	m.opts.ReplaceIdentity = false
+	before := ""
+	runner := &between{before: func(line string) error {
+		if line == m.c.stop {
+			if err := store.StartClaims(m.node.NodeID, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr_before"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveNode(m.node); err != nil {
+				t.Fatal(err)
+			}
+			before = everything(t, m.dir)
+		}
+		return nil
+	}}
+	err := m.install(t, runner)
+	would := wouldReplace(t, err)
+	if !would.Late || would.StateDir != m.dir || would.NodeID != m.node.NodeID || would.Offered != "the OVERLAY_* environment" {
+		t.Errorf("the refusal carries %+v, want a late one for node %s in %s", *would, m.node.NodeID, m.dir)
+	}
+	plainFailure(t, err)
+	says(t, err, "the identity of node "+m.node.NodeID+" is whole", "was started again on the identity it had", "run the install again with no enrollment on offer")
+	if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
+		t.Errorf("the last command was %q, want %q", last, m.c.resume)
+	}
+	m.record(t, 3)
+	if state := is(t, "active"); state != "active" {
+		t.Errorf("the service is %s: %s", state, systemdSays(t))
+	}
+	whole(t, m.dir, m.node)
+	if _, err := store.LoadEnrollment(); !state.IsNoEnrollment(err) {
+		t.Errorf("an enrollment beside the identity: %v", err)
+	}
+	// The witness is what the daemon that was started wrote.
+	if got := strings.Replace(everything(t, m.dir), "\n"+m.dir+"/witness", "", 1); got != strings.Replace(before, "\n"+m.dir+"/witness", "", 1) {
+		t.Errorf("the state directory changed:\n%s\nwas:\n%s", got, before)
+	}
+}
