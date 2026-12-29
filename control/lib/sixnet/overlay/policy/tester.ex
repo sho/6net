@@ -3,17 +3,19 @@ defmodule Sixnet.Overlay.Policy.Tester do
   Evaluates the inline `tests` block of a validated network ACL policy.
 
   Runs against live organization grants AND synthesises ephemeral endpoints for
-  users, `tag:*` selectors, `hosts` aliases, `link:` targets, or IPv6 literals
-  named in a test that do not yet have an enrolled device.
+  users, `tag:*` selectors, `hosts` aliases, device names, or IPv6 literals
+  named in a test that do not yet have an enrolled device. A `link:` target is
+  answered by the devices the link brings, and is given none.
 
   A test is a question about one source: is there an edge from one of its
   addresses to one of a target's, on this port. So each test's compile is
-  asked for the edges at its source's addresses and no other
-  (`Sixnet.Overlay.Policy.Compiler.compile/2`, `:touching`). The addresses are
-  the strings an edge is written with: both are made from the same places,
-  the devices a test synthesises among them, by the same call. A test's
-  compile is its own because its synthesised devices are its own, and what it
-  costs grows with the devices there are, not with the pairs of them.
+  asked for the edges from its source's addresses and no other
+  (`Sixnet.Overlay.Policy.Compiler.compile_from/3`). The addresses are the
+  strings an edge is written with: both are made from the same places, the
+  devices a test synthesises among them, by the same call. The compiler reads
+  the policy and the places once a run (`prepare/2`). A test's compile is its
+  own because its synthesised devices are its own, and what it costs grows
+  with the devices there are, not with the pairs of them.
 
   A target a test denies is read to the last edge when the test holds. So a
   test that denies two or more reads its edges once, for those from its
@@ -34,6 +36,17 @@ defmodule Sixnet.Overlay.Policy.Tester do
   A person is one person by either name: a device synthesised for a member's
   `user:<id>` carries their handle, as one synthesised for the handle carries
   their id, and a rule that names them either way opens it.
+
+  No device is synthesised in the place of one that is there by a link. A
+  policy opens nothing at such a device but by a `link:` rule, within what the
+  other side exports, and nothing from it. So its address, a `hosts` alias of
+  that address and its own name there are answered as the device itself is: by
+  the edges compiled at it, and there are none once its place has ended. A
+  place's address and name are never given to another device, so they stay that
+  device's then. A place that becomes the device's own, as its person joins, is
+  a device of the organization's own from then on, under its own name. A range names none of these devices, in a test as in a rule:
+  one that no other device is in is given a device at an address in it that no
+  link's device has, and none if there is no such address.
   """
 
   alias Sixnet.Overlay.Network
@@ -47,6 +60,11 @@ defmodule Sixnet.Overlay.Policy.Tester do
   @doc """
   Runs every entry in `parsed_policy["tests"]`.
 
+  `opts` are `Sixnet.Overlay.Policy.Compiler.compile/2`'s, and with them:
+    * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members.
+    * `:link_places` — the `:host_index` and `:dns_label` of every place a link
+      has made here, those that have ended among them.
+
   Returns `{:ok, passed_count}` or `{:error, [diagnostic]}`.
   """
   @spec run(map(), Network.t(), map()) :: {:ok, non_neg_integer()} | {:error, [diagnostic()]}
@@ -54,11 +72,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   def run(%{"tests" => tests} = policy, %Network{} = network, opts) when is_list(tests) do
     places = places(policy, network, opts)
+    prepared = Compiler.prepare(policy, opts)
 
     failures =
       tests
       |> Enum.with_index()
-      |> Enum.flat_map(&run_one(&1, policy, places, opts))
+      |> Enum.flat_map(&run_one(&1, prepared, places))
 
     if failures == [] do
       {:ok, length(tests)}
@@ -71,33 +90,29 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   defp run_one(
          {%{"src" => src_sel, "proto" => proto, "accept" => accepts, "deny" => denies}, idx},
-         policy,
-         places,
-         opts
+         prepared,
+         places
        ) do
-    {aug_opts, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places, opts)
+    {made, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places)
 
     # A test reads the edges whose source is one of `src_cidrs`, by the same
     # string, and no other edge: those are the ones built.
-    sources = MapSet.new(src_cidrs)
-    edges = Compiler.compile(policy, Map.put(aug_opts, :touching, sources))
+    edges = Compiler.compile_from(prepared, made, MapSet.new(src_cidrs))
 
     # A target is asked of the edges one at a time, to the first that answers
     # it: a denied one, where the test holds, to the last. There are as many
     # edges as the source's rules reach devices, so a test that denies two or
-    # more keeps, in one pass, the edges from its source to an address one of
-    # its targets names, and asks each target of those. No edge a target could
-    # be answered by is left out, so `allowed?/5` says of the kept ones what
-    # it says of them all. The pass costs about what one denied target does,
-    # so a test that denies fewer is asked of the edges as they are.
+    # more keeps, in one pass, the edges to an address one of its targets
+    # names, and asks each target of those. No edge a target could be answered
+    # by is left out, so `allowed?/5` says of the kept ones what it says of
+    # them all. The pass costs about what one denied target does, so a test
+    # that denies fewer is asked of the edges as they are.
     asked =
       case denies do
         [_, _ | _] ->
           named = target_map |> Map.values() |> Enum.concat() |> MapSet.new()
 
-          Enum.filter(edges, fn {src, dst, _proto, _range} ->
-            MapSet.member?(sources, src) and MapSet.member?(named, dst)
-          end)
+          Enum.filter(edges, fn {_src, dst, _proto, _range} -> MapSet.member?(named, dst) end)
 
         _fewer ->
           edges
@@ -160,19 +175,21 @@ defmodule Sixnet.Overlay.Policy.Tester do
   # What every test starts from: the organization's places, each as a test's
   # selectors read it. It is the same for every test of a run, so it is made
   # once. A test adds the devices it synthesises to its own copy, and no test
-  # sees another's.
+  # sees another's. `made` is those devices, as the compiler takes them.
   defp places(policy, network, opts) do
     grants = Enum.filter(opts.grants, &(&1.status == :active))
     claims = Map.get(opts, :claims, %{})
     links_by_id = Map.get(opts, :links_by_id, %{})
 
+    by_a_link = Enum.filter(grants, & &1.link_id) ++ Map.get(opts, :link_places, [])
+
     %{
-      grants: grants,
+      made: %{grants: [], claims: %{}},
       endpoints: Enum.map(grants, &endpoint(&1, claims, links_by_id)),
-      claims: claims,
       links_by_id: links_by_id,
-      link_ceilings: Map.get(opts, :link_ceilings, %{}),
       used_indices: MapSet.new(grants, & &1.host_index),
+      link_indices: MapSet.new(by_a_link, & &1.host_index),
+      link_names: Map.new(by_a_link, &{&1.dns_label, &1.host_index}),
       next_synthetic: 0xFFFF_0000,
       hosts: Map.get(policy, "hosts", %{}),
       subjects_by_handle: Map.get(opts, :subjects_by_handle, %{}),
@@ -180,7 +197,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     }
   end
 
-  defp augment_for_test(src_sel, targets, state, opts) do
+  defp augment_for_test(src_sel, targets, state) do
     {src_cidrs, state} = ensure_endpoint(src_sel, :src, state)
 
     # Every target is looked up among the places and what was made for the
@@ -196,14 +213,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
         {Map.put(map, target, cidrs), %{st | endpoints: state.endpoints}}
       end)
 
-    aug_opts =
-      opts
-      |> Map.put(:grants, state.grants)
-      |> Map.put(:claims, state.claims)
-      |> Map.put(:links_by_id, state.links_by_id)
-      |> Map.put(:link_ceilings, state.link_ceilings)
-
-    {aug_opts, src_cidrs, target_map}
+    {state.made, src_cidrs, target_map}
   end
 
   defp ensure_endpoint(selector, role, state) do
@@ -363,13 +373,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
             )
 
           nil ->
-            syn_user_id = deterministic_uuid(lower)
-
-            add_synthetic_grant(
-              %{user_id: syn_user_id, handle: lower, dns_label: lower, tags: []},
-              nil,
-              state
-            )
+            add_synthetic_for_name(lower, state)
         end
     end
   end
@@ -380,24 +384,64 @@ defmodule Sixnet.Overlay.Policy.Tester do
     Enum.find_value(state.subjects_by_handle, fn {handle, %{id: id}} -> id == uuid && handle end)
   end
 
-  defp add_synthetic_for_cidr(cidr_str, label, state) do
-    case Validator.parse_ipv6_cidr(cidr_str) do
-      {:ok, addr_tuple, _mask} ->
-        case Prefix.locate(%Postgrex.INET{address: addr_tuple, netmask: 128}) do
-          {:ok, _prefix, host_index} ->
-            add_synthetic_grant(
-              %{user_id: nil, handle: nil, dns_label: label, tags: []},
-              host_index,
-              state
-            )
+  # A name that is no member's and no device's of the organization's own.
+  defp add_synthetic_for_name(name, state) do
+    case state.link_names do
+      %{^name => host_index} ->
+        {link_device_cidr(host_index, state), state}
 
-          {:error, _} ->
-            {nil, state}
-        end
-
-      {:error, _} ->
-        {nil, state}
+      _no_device ->
+        add_synthetic_grant(
+          %{user_id: deterministic_uuid(name), handle: name, dns_label: name, tags: []},
+          nil,
+          state
+        )
     end
+  end
+
+  defp add_synthetic_for_cidr(cidr_str, label, state) do
+    with {:ok, addr_tuple, mask} <- Validator.parse_ipv6_cidr(cidr_str),
+         {:ok, _prefix, first} <-
+           Prefix.locate(%Postgrex.INET{address: first_in(addr_tuple, mask), netmask: 128}) do
+      free = Enum.find(first..last_in(first, mask), &(&1 not in state.link_indices))
+
+      cond do
+        free ->
+          add_synthetic_grant(
+            %{user_id: nil, handle: nil, dns_label: label, tags: []},
+            free,
+            state
+          )
+
+        mask == 128 ->
+          {link_device_cidr(first, state), state}
+
+        true ->
+          {nil, state}
+      end
+    else
+      {:error, _} -> {nil, state}
+    end
+  end
+
+  # The first address of a range that a device could have. Host index 0 is
+  # nobody's, so a range that starts at the organization's own prefix starts
+  # at 1.
+  defp first_in({_, _, _, _, _, _, 0, 0} = address, mask) when mask < 128,
+    do: put_elem(address, 7, 1)
+
+  defp first_in(address, _mask), do: address
+
+  # The last host index of the range `mask` long that `index` is in.
+  defp last_in(index, mask) do
+    size = Integer.pow(2, 128 - mask)
+    min(index - rem(index, size) + size - 1, Prefix.max_host_index())
+  end
+
+  # The address of a device that is there by a link, as an edge writes it.
+  defp link_device_cidr(host_index, state) do
+    %Postgrex.INET{address: address} = Prefix.address(state.network.overlay_prefix, host_index)
+    "#{:inet.ntoa(address)}/128"
   end
 
   defp add_synthetic_grant(claim_info, forced_index, state) do
@@ -426,9 +470,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     claims =
       if claim_info.user_id || claim_info.handle do
-        Map.put(state.claims, node_id, %{user_id: claim_info.user_id, handle: claim_info.handle})
+        Map.put(state.made.claims, node_id, %{
+          user_id: claim_info.user_id,
+          handle: claim_info.handle
+        })
       else
-        state.claims
+        state.made.claims
       end
 
     # The new device is read as the places are, with the claim just made for
@@ -437,9 +484,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     new_state = %{
       state
-      | grants: [grant | state.grants],
+      | made: %{grants: [grant | state.made.grants], claims: claims},
         endpoints: [endpoint | state.endpoints],
-        claims: claims,
         used_indices: used,
         next_synthetic: next_syn
     }

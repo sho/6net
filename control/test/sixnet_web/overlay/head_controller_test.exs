@@ -12,15 +12,23 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
   use SixnetWeb.ConnCase, async: true
   use Oban.Testing, repo: Sixnet.Repo
 
+  import Ecto.Query, only: [from: 2]
   import Sixnet.OverlayFixtures
 
+  alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Head.Cursor
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
+  alias Sixnet.Tenants
 
   setup %{conn: conn} do
     scope = overlay_scope_fixture()
@@ -711,6 +719,172 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
 
       assert ctx.conn |> authed() |> post(~p"/overlay/head/rotate", body) |> response(204) == ""
       assert ctx.conn |> authed() |> post(~p"/overlay/head/rotate", body) |> response(204) == ""
+    end
+
+    defp rotate(ctx, registration, old_key, new_key) do
+      body = %{
+        "head_node_id" => registration["head_node_id"],
+        "old_key" => old_key,
+        "new_key" => new_key
+      }
+
+      ctx.conn |> authed() |> post(~p"/overlay/head/rotate", body)
+    end
+
+    # A node of the scope's organization, registered as the head registers one.
+    defp registered_node(ctx, scope) do
+      body = registration(issued(scope))
+
+      assert %{"node_id" => id} =
+               ctx.conn
+               |> authed()
+               |> post(~p"/overlay/head/register", body)
+               |> json_response(200)
+
+      {id, body}
+    end
+
+    # Everything a rotation writes: the nodes' events, their keys and renders.
+    defp recorded do
+      %{
+        events: Repo.aggregate(NodeEvent, :count),
+        keys:
+          Repo.all(
+            from(key in NodeKey,
+              order_by: [key.node_id, key.active_from],
+              select: {key.id, key.node_id, key.node_key, key.active_from, key.active_until}
+            )
+          ),
+        renders: length(all_enqueued(worker: RenderWorker))
+      }
+    end
+
+    defp tenant do
+      {:ok, tenant, _credential} = Tenants.create("tenant-#{unique()}")
+      tenant.id
+    end
+
+    # A person and their organization, both the tenant's.
+    defp scope_in(tenant_id) do
+      scope = overlay_scope_fixture()
+
+      for {schema, id} <- [{Network, network_of(scope).id}, {Subject, person_of(scope).id}] do
+        {1, _none} =
+          Repo.update_all(from(row in schema, where: row.id == ^id), set: [tenant_id: tenant_id])
+      end
+
+      scope
+    end
+
+    test "a rotation to the key the node has is a 204, and records nothing", ctx do
+      open = ctx.registration["node_key"]
+      before = recorded()
+
+      # Whichever key it says it is from: the node is where it asks it to be.
+      for old_key <- [open, "nodekey:#{unique()}"] do
+        assert ctx |> rotate(ctx.registration, old_key, open) |> response(204) == ""
+      end
+
+      assert recorded() == before
+    end
+
+    test "a rotation to a key on record is a 409 that says not whose, and records nothing",
+         ctx do
+      stub_head!()
+      ours = tenant()
+      scope = scope_in(ours)
+      stranger = scope_in(tenant())
+
+      {_id, node} = registered_node(ctx, scope)
+      {_id, neighbour} = registered_node(ctx, scope)
+      {_id, in_sister} = registered_node(ctx, scope_in(ours))
+      {_id, in_stranger} = registered_node(ctx, stranger)
+
+      {_id, moved} = registered_node(ctx, stranger)
+      moved_to = "nodekey:#{unique()}"
+      assert ctx |> rotate(moved, moved["node_key"], moved_to) |> response(204)
+
+      {removed_id, removed} = registered_node(ctx, scope)
+      Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
+
+      {:ok, %Node{status: :revoked}} =
+        Overlay.revoke_node(scope, Repo.get!(Node, removed_id), network_of(scope), "removed")
+
+      first = node["node_key"]
+      open = "nodekey:#{unique()}"
+      assert ctx |> rotate(node, first, open) |> response(204)
+
+      on_record = %{
+        "another node's of the organization" => neighbour["node_key"],
+        "another node's of the tenant, in another organization" => in_sister["node_key"],
+        "another node's, of another tenant" => in_stranger["node_key"],
+        "one another node has moved on from" => moved["node_key"],
+        "one another node has moved to" => moved_to,
+        "a removed node's" => removed["node_key"],
+        "one the node itself has moved on from" => first
+      }
+
+      before = recorded()
+
+      answers =
+        for {whose, key} <- on_record do
+          answer = rotate(ctx, node, open, key)
+          assert json_response(answer, 409) == %{"error" => "conflict"}, whose
+          assert recorded() == before, whose
+          answer.resp_body
+        end
+
+      assert [_one_answer] = Enum.uniq(answers)
+
+      # The node is where it was, and moves on to a key nobody has had.
+      next = "nodekey:#{unique()}"
+      assert ctx |> rotate(node, open, next) |> response(204)
+      assert %NodeKey{active_until: nil} = Repo.get_by!(NodeKey, node_key: next)
+    end
+
+    test "a rotation from a key the node does not have, to any key other than the one it has, is refused",
+         ctx do
+      {_id, other} = registered_node(ctx, ctx.scope)
+      first = ctx.registration["node_key"]
+      assert ctx |> rotate(ctx.registration, first, "nodekey:#{unique()}") |> response(204)
+      before = recorded()
+
+      for old_key <- [first, other["node_key"], "nodekey:#{unique()}"],
+          new_key <- [other["node_key"], "nodekey:#{unique()}"] do
+        assert ctx |> rotate(ctx.registration, old_key, new_key) |> json_response(409) ==
+                 %{"error" => "refused"}
+      end
+
+      assert recorded() == before
+    end
+
+    # A key that would close before it opened is an invalid row, and no unique
+    # constraint is what refuses it.
+    test "an invalid row that is no conflict is not answered as one", ctx do
+      open = "nodekey:#{unique()}"
+
+      {:ok, _appended} =
+        Ledger.append_now(
+          Repo,
+          NodeEvent.ledger_spec(),
+          ctx.node_id,
+          Actor.system(:overlay_head),
+          [
+            %{
+              kind: "key_rotated",
+              payload: %{"old_key" => ctx.registration["node_key"], "new_key" => open},
+              occurred_at: DateTime.add(DateTime.utc_now(), 60, :second)
+            }
+          ]
+        )
+
+      before = recorded()
+
+      assert_raise RuntimeError, ~r/a rotation was not recorded/, fn ->
+        rotate(ctx, ctx.registration, open, "nodekey:#{unique()}")
+      end
+
+      assert recorded() == before
     end
 
     test "a head node id nobody carries is a 404", ctx do
