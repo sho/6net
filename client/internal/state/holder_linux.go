@@ -40,25 +40,23 @@ func holderOf(d *os.File) (pid int, command string) {
 	return 0, ""
 }
 
-// holdersOf is every process the table names as holding a lock on d, in the
-// table's order: one for a lock that is exclusive, and as many as there are
-// for one that is shared.
-func holdersOf(d *os.File) []LockHolder {
-	var st unix.Stat_t
-	if unix.Fstat(int(d.Fd()), &st) != nil {
-		return nil
-	}
+// flockHeld is one line of the system's lock table that says a lock (flock)
+// is held: by which process, and on which file, by its device and inode.
+type flockHeld struct {
+	pid          int
+	major, minor uint64
+	inode        uint64
+}
+
+// flocksHeld are the locks (flock) the system's lock table says are held, in
+// the table's order, and none when it cannot be read.
+func flocksHeld() []flockHeld {
 	f, err := os.Open(procLocks)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	want := []string{
-		strconv.FormatUint(uint64(unix.Major(uint64(st.Dev))), 16),
-		strconv.FormatUint(uint64(unix.Minor(uint64(st.Dev))), 16),
-		strconv.FormatUint(st.Ino, 10),
-	}
-	var all []LockHolder
+	var all []flockHeld
 	lines := bufio.NewScanner(f)
 	for lines.Scan() {
 		// 1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
@@ -75,19 +73,116 @@ func holdersOf(d *os.File) []LockHolder {
 		// The device is written in hexadecimal with leading zeros.
 		major, err1 := strconv.ParseUint(at[0], 16, 64)
 		minor, err2 := strconv.ParseUint(at[1], 16, 64)
-		if err1 != nil || err2 != nil || at[2] != want[2] ||
-			strconv.FormatUint(major, 16) != want[0] || strconv.FormatUint(minor, 16) != want[1] {
+		inode, err3 := strconv.ParseUint(at[2], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil {
 			continue
 		}
 		n, err := strconv.Atoi(fields[4])
 		if err != nil || n <= 0 {
 			continue
 		}
+		all = append(all, flockHeld{pid: n, major: major, minor: minor, inode: inode})
+	}
+	return all
+}
+
+// on reports whether the line is about the file st is.
+func (l flockHeld) on(st *unix.Stat_t) bool {
+	return l.inode == st.Ino && l.major == uint64(unix.Major(uint64(st.Dev))) && l.minor == uint64(unix.Minor(uint64(st.Dev)))
+}
+
+// holdersOf is every process the table names as holding a lock on d, in the
+// table's order: one for a lock that is exclusive, and as many as there are
+// for one that is shared.
+func holdersOf(d *os.File) []LockHolder {
+	var st unix.Stat_t
+	if unix.Fstat(int(d.Fd()), &st) != nil {
+		return nil
+	}
+	var all []LockHolder
+	for _, line := range flocksHeld() {
+		if !line.on(&st) {
+			continue
+		}
 		// The name is the process's own word for itself, and any account
 		// can give a process any name: the terminal's controls are taken
 		// out of it here, before it is anybody's to print.
-		name, _ := os.ReadFile(filepath.Join(procDir, strconv.Itoa(n), "comm"))
-		all = append(all, LockHolder{PID: n, Command: terminal.Text(strings.TrimSpace(string(name)))})
+		name, _ := os.ReadFile(filepath.Join(procDir, strconv.Itoa(line.pid), "comm"))
+		all = append(all, LockHolder{PID: line.pid, Command: terminal.Text(strings.TrimSpace(string(name)))})
+	}
+	return all
+}
+
+// heldDirectories is HeldDirectories on Linux: the table's lines, each found
+// among the open descriptors of the process it names.
+func heldDirectories() []HeldDirectory {
+	byProcess := map[int][]flockHeld{}
+	var order []int
+	for _, line := range flocksHeld() {
+		if _, seen := byProcess[line.pid]; !seen {
+			order = append(order, line.pid)
+		}
+		byProcess[line.pid] = append(byProcess[line.pid], line)
+	}
+	var all []HeldDirectory
+	for _, pid := range order {
+		of := filepath.Join(procDir, strconv.Itoa(pid))
+		open, err := os.ReadDir(filepath.Join(of, "fd"))
+		if err != nil {
+			continue
+		}
+		for _, entry := range open {
+			descriptor := filepath.Join(of, "fd", entry.Name())
+			var st unix.Stat_t
+			if unix.Stat(descriptor, &st) != nil {
+				continue
+			}
+			locked := false
+			for _, line := range byProcess[pid] {
+				locked = locked || line.on(&st)
+			}
+			if !locked {
+				continue
+			}
+			// What the descriptor is open on, as the process names it.
+			name, err := os.Readlink(descriptor)
+			if err != nil {
+				continue
+			}
+			var dir string
+			switch st.Mode & unix.S_IFMT {
+			case unix.S_IFDIR:
+				dir = name
+			case unix.S_IFREG:
+				// A lock file is its directory's only by its name there:
+				// the file by that name in that directory, as the process
+				// finds it, is the one that is locked.
+				var named unix.Stat_t
+				if filepath.Base(name) != lockFile || unix.Lstat(filepath.Join(of, "root", name), &named) != nil ||
+					named.Dev != st.Dev || named.Ino != st.Ino {
+					continue
+				}
+				dir = filepath.Dir(name)
+			default:
+				continue
+			}
+			var info os.FileInfo
+			if dir == name {
+				info, err = os.Stat(descriptor)
+			} else {
+				info, err = os.Stat(filepath.Join(of, "root", dir))
+			}
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			known := false
+			for _, have := range all {
+				known = known || have.PID == pid && os.SameFile(have.Info, info)
+			}
+			if !known {
+				all = append(all, HeldDirectory{PID: pid, Path: terminal.Text(dir), Info: info})
+			}
+		}
 	}
 	return all
 }

@@ -54,3 +54,36 @@ func Holders(dir string) []LockHolder {
 	}
 	return all
 }
+
+// HeldDirectory is a directory the system's lock table names a process as
+// holding, as a 6net holds its state directory.
+type HeldDirectory struct {
+	// PID is the process the table names.
+	PID int
+	// Path is the directory as that process's own open descriptor names it.
+	Path string
+	// Info is the directory itself: its device and inode.
+	Info os.FileInfo
+}
+
+// HeldDirectories are the directories the system's lock table names
+// processes as holding the way a 6net holds its state directory: by a lock
+// (flock) on the directory itself, which every 6net that locks takes, or on
+// a lock file (.lock) in it, which a current one takes first.
+//
+// It is read through each process's own open descriptors, and nothing is
+// worked out from a name of this command's: a line of the table names a
+// process, a device and an inode, and the process's descriptors say which
+// of its open files that is. A lock on anything that is neither a directory
+// nor a file called .lock in one is passed over: a daemon with an interface
+// holds a lock on a file that is no state directory's, and may hold others.
+//
+// It is for one question: whether a service's daemon, over a state
+// directory that nothing holds, is known to hold another. It answers
+// nothing where that cannot be read: on a system that keeps no such table,
+// for a process in another process namespace, for one whose descriptors
+// this account may not read, on a file system that reports another device
+// for a file than the one it is locked by, and for a process that ended
+// between the two reads. So an empty answer is not knowing, and never that
+// a process holds nothing.
+func HeldDirectories() []HeldDirectory { return heldDirectories() }

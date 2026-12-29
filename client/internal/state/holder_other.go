@@ -10,3 +10,7 @@ func holderOf(*os.File) (pid int, command string) { return 0, "" }
 
 // holdersOf is every process that holds a lock on d: none here, as holderOf.
 func holdersOf(*os.File) []LockHolder { return nil }
+
+// heldDirectories are the directories processes hold: none here, as
+// holderOf.
+func heldDirectories() []HeldDirectory { return nil }
