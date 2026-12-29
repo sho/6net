@@ -87,20 +87,11 @@ const maxEnrollment = 64 << 10
 // account the directory belongs to: an install, which runs as root and reads
 // what is staged in the directory of the account the daemon runs as.
 //
-// What it reads is a regular file in the directory itself. A symbolic link by
-// the file's name is not followed, and is ErrEnrollmentNotAFile, as is
-// anything else there that is no regular file. The account whose directory
-// it is can put a link there to any file on the machine, and a reader that
-// followed it would read that file as root and take what it said for the
-// enrollment staged here. A file with more than one name is refused the same
-// way: a second name is how that account puts another file's contents here
-// with no link to follow, wherever the system lets it make one. A pipe is
-// not waited on, and a file larger than any enrollment is not read to its
-// end.
-//
-// A file that does not parse is said to be no enrollment, by where it stops
-// being one and with nothing of what is in it: the file is that account's,
-// and the sentence is printed for root.
+// What it reads is a regular file in the directory itself, with one name.
+// Anything else by the file's name is ErrEnrollmentNotAFile: no link is
+// followed, and no pipe is waited on. A file larger than any enrollment is
+// not read to its end. One that does not parse is said to be no enrollment
+// by where it stops being one, and with nothing of what is in it.
 func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
 	path := filepath.Join(s.Dir, enrollmentFile)
 	data, err := s.readRegular(enrollmentFile, maxEnrollment)

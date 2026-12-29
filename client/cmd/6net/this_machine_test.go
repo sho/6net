@@ -31,7 +31,12 @@ var asked struct{ installed, supervises, uninstall atomic.Int64 }
 // and a `logout` or `leave` went on to ask what that service runs. Nothing
 // in a test is about the machine's own service, and no test may uninstall
 // it: a test that needs a service hands the command one (machine).
+//
+// It sets the umask for the same reason: a temporary directory is made by the
+// umask of whoever runs the tests, and a state directory its group may write
+// in is refused (state.ErrOpenDir).
 func TestMain(m *testing.M) {
+	syscall.Umask(0o022)
 	// This program as a daemon that systemd starts, for the tests that
 	// install a service on a machine that is nobody's: `<path> serve
 	// --state-dir <dir>`, as the unit says. It takes no lock, as a daemon

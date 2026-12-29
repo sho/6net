@@ -68,6 +68,15 @@ func TestInstallSaysWhatA6netUserCanDoAboutAnIdentityInTheWay(t *testing.T) {
 	if said := installSays(&undated).Error(); !strings.Contains(said, "once that enrollment has run out") || strings.Contains(said, "after ,") {
 		t.Errorf("with no expiry to name, the refusal says:\n%s", said)
 	}
+
+	// One made after the daemon was stopped is said as the library says it,
+	// with what became of the service.
+	late := *refusal
+	late.Late = true
+	wrapped := fmt.Errorf("%w. The service was started again", &late)
+	if err := installSays(wrapped); err != wrapped {
+		t.Errorf("installSays reworded a refusal made after the daemon was stopped: %v", err)
+	}
 }
 
 // Where the daemon's record says the enrollment beside the identity is the

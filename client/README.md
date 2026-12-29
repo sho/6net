@@ -749,6 +749,11 @@ running on alike, since the unit speaks for neither while the two differ:
 
     the unit names the state directory /var/lib/6net, and the daemon that is running (process 812) was started on /b: the unit was changed and loaded after that daemon was started, and the service was not restarted. Restart the service (`systemctl restart 6net-connector`, as root) so that it runs what its unit says, or stop it (`systemctl stop 6net-connector`), and run this again
 
+systemd names the process a moment before it starts the daemon's program in
+it, and `systemctl restart` returns in between. Until then the command line
+is systemd's own, so it is read again, for up to five seconds. A process that
+has not started the program by then is a refusal that says that.
+
 A service with no process, stopped or failed or between the two, has
 nothing to compare and goes on. A service systemd calls active with no
 process named is a refusal. macOS has no equal to this check: a plist that
@@ -2737,7 +2742,8 @@ discarded for it (`Options.ReplaceIdentity`). That install changes the
 daemon's state directory, and it does so with the daemon stopped and the
 directory held:
 
-1. It refuses what it can refuse by reading or by asking: a second identity
+1. It refuses what it can refuse by reading or by asking: a state directory
+   that is itself a symbolic link (below), a second identity
    without `ReplaceIdentity`, an enrollment that was used already for the
    identity that is there, one a daemon has begun to join with, where the
    install was told to replace an identity and there is none yet, an
@@ -2754,21 +2760,32 @@ directory held:
    starts.
 4. It takes the state directory's lock. A stop that returned says less: the
    lock is the proof that the daemon, and anything else that runs the
-   device, has let go.
+   device, has let go. A name that is a link by then is refused.
 5. It reads the identity and its record again, now that no daemon is
    changing them, and refuses an enrollment the daemon has used, may have
-   used, or has begun to join with since step 1. Then it looks at the
-   enrollment again, for the time the stop took, and wants a minute of life
-   left.
+   used, or has begun to join with since step 1, and, without
+   `ReplaceIdentity`, any other over an identity earned since then. Then it
+   looks at the enrollment again, for the time the stop took, and wants a
+   minute of life left. A name that does not lead to the directory it holds is
+   refused last, before anything there is changed.
 6. It discards the identity, when it was told to.
-7. It stages the enrollment, gives it to the account the daemon runs as, and
-   clears it from where it came.
-8. It lets the lock go and starts the service.
+7. It stages the enrollment and gives it to the account the daemon runs as.
+8. It looks at the directory's name a last time, clears the enrollment from
+   where it came, lets the lock go and starts the service. Where the name no
+   longer leads to the directory it holds, the service is left stopped.
 
 Before, steps 6 and 7 were done under the daemon that was running, which was
 restarted after. That daemon went on as the node it had in memory over a
 directory that held another, and could write its key and its status back
 into it.
+
+The daemon does not start on a state directory that is itself a symbolic
+link, so no install puts a service on one, whatever is in the directory and
+whether or not there is anything to stage. Name the directory the link leads
+to. A link earlier in the path is followed. It is asked at step 1, before
+anything is written, and again once the directory is locked and before the
+service is started. An install with nothing to stage takes no lock, and asks
+again before it starts the service.
 
 The refusal of a second identity is a `*supervise.WouldReplaceError`
 (`errors.As`), which carries the state directory, the node the machine is,
@@ -2782,6 +2799,12 @@ record does not say the one was claimed with the other. It says what its
 user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
 and install again, to become a new device; or install again once that
 enrollment has run out, to stay the device the machine is.
+
+It is looked for twice, at step 1 and at step 5, as a used enrollment is
+(below). An identity the daemon earned in between with another enrollment is
+refused at step 5 in the same way: the error says so (`Late`), nothing in the
+state directory was changed, and the service is started again on that
+identity.
 
 An enrollment that was used already for the identity that is there is
 refused before that, with or without `ReplaceIdentity`: a
@@ -2964,10 +2987,11 @@ A drop-in that sets anything else is passed over. An install with nothing to
 stage is not asked: it changes nothing in the state directory.
 
 One of the unit's own drop-ins (those in `6net-connector.service.d`) that is
-a link leading nowhere, a directory or a link to a directory is refused at
-the same point and with the same error, in words of its own: `systemctl
-enable` refuses a unit that has one, and an install enables the unit once
-the service is stopped. The refusal names the drop-in and says to remove it.
+a link leading nowhere, a directory, a link to a directory, or a file with a
+section heading that does not end (`[Unit`) is refused at the same point and
+with the same error, in words of its own: `systemctl enable` refuses a unit
+that has one, and an install enables the unit once the service is stopped.
+The refusal names the drop-in and says to remove it, or to end the heading.
 A link to `/dev/null` is no such thing: it is how a drop-in is masked.
 
 The drop-ins are read as systemd reads them, and no others, so that a
@@ -3010,13 +3034,11 @@ the name the file has: systemd writes some names between quotes, with a
 backslash before a `$` or another backslash. A drop-in it names that is not
 there any more sets nothing: an install has systemd read its units again
 before it starts the service. Not being able to ask is a plain refusal, as it
-is for every other question an install puts to systemd. Three things are not
+is for every other question an install puts to systemd. Two things are not
 found: a drop-in under another name of the unit where systemd cannot be asked
-at all (the units are under another root than this machine's); one systemd
-will read by a name the unit does not have yet, by a link made where systemd
-has not read its units since, or where no unit is loaded; and one of the
-unit's own that `systemctl enable` cannot parse, such as one with a section
-heading that does not end (`[Unit`).
+at all (the units are under another root than this machine's); and one
+systemd will read by a name the unit does not have yet, by a link made where
+systemd has not read its units since, or where no unit is loaded.
 
 And the names are half of it. A name says where a path leads now, and not
 where it led when the daemon started. With `--state-dir /srv/link`, and the
@@ -3122,8 +3144,10 @@ daemon can come up on, and the error says what is left and what to run.
 | 2, the binary, a directory, the unit, systemd reading it, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
 | 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
 | 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
+| 4 or 5, the directory's name is a link, or leads to another directory than the one that is held | As it was. | Told to start again if it was stopped. Its daemon starts on the directory the name leads to, and on none while it is a link. | `state.ErrLinkedDir` or `state.ErrReplaced`, plain. |
 | 4, the install is called off (its context ends) during the stop | As it was. | Started again, once the supervisor has let the service go. On macOS that is waited for on a context of the install's own, for up to 30 seconds, whatever became of the caller's. A label launchd still holds after that is the stop refused, the row for step 3. | Plain. |
 | 5, the enrollment was used for the identity that is there, or may have been, since step 1 | As it was: the identity is whole. | Started again. | `*supervise.UsedEnrollmentError` with `Late`, plain: 1. Delete the copy it names, or unset the variables. |
+| 5, not told to replace, the daemon has earned an identity with another enrollment since step 1 | As it was: the identity is whole. | Started again. | `*supervise.WouldReplaceError` with `Late`, plain: 1. |
 | 5, told to replace, with no identity there, a daemon has begun to join with the enrollment since step 1 | As it was. | Started again. | `supervise.ErrJoinBegun`, plain: 1. |
 | 5, what is by the identity's name cannot be read as one | As it was. | Started again. | Plain. |
 | 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
@@ -3132,7 +3156,8 @@ daemon can come up on, and the error says what is left and what to run.
 | 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
 | 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
 | 7, giving it to the daemon's account | The enrollment is staged, and is root's. | Left stopped. | Plain. Install again hands it over and starts the service. |
-| 7, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
+| 8, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and is where it came from as well. | Left stopped. | `state.ErrReplaced`, plain. Install again once the name leads to it. |
+| 8, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
 | 8, the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
 
 "As it was" is about what the directory holds. Step 2 makes the directory
@@ -3217,8 +3242,8 @@ identity's own file there in its place, or remove what is there if it is not
 this machine's identity, and install again. It is never read as no identity.
 A file that does not parse is refused by where in it the reading stopped,
 and with nothing of what is in it. The daemon's own read of its identity
-follows a link. A state directory whose own path is a loop of links is
-refused as that.
+follows a link. A state directory whose path goes through a loop of links is
+refused as that. One that is itself a link is refused before it is read.
 
 The questions an install puts to the state directory's lock leave an empty
 lock file (`.lock`) in a directory that had none, as every program that
