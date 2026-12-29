@@ -310,6 +310,19 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
     end
   end
 
+  test "what one node leaves out is news though another left out the same", ctx do
+    other = join!(ctx.one, machine_enrollment!(ctx.one))
+    services = [door(%{org_id: network!(ctx.one.credential)})]
+
+    for host <- [ctx.host, other] do
+      assert [line] = left_out(fn -> assert {204, nil} = beats(host, services) end)
+      assert line =~ "node #{host.id} advertised"
+    end
+
+    for host <- [ctx.host, other],
+        do: assert(left_out(fn -> assert {204, nil} = beats(host, services) end) == [])
+  end
+
   test "what is left out is said when a place ends, though the heartbeat is the same", ctx do
     services = [door(%{org_id: ctx.two.network})]
     beat = fn -> left_out(fn -> assert {204, nil} = beats(ctx.host, services) end) end
