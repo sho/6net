@@ -3202,23 +3202,36 @@ heard() {
     jq -r --arg n "$(node "$2")" '.nodes[] | select(.node_id == $n) | .presence.last_seen_at // ""'
 }
 
-# no_door WHAT NETWORK DEVICE: the control plane hears two more heartbeats of
-# the device, and no runner's door of the device is declared there. A
+# doors_stay WHAT NETWORK DEVICE [DOOR]: the control plane hears two more
+# heartbeats of the device, and the runner's doors of the device declared
+# there are then that one, as "ID STATE", or none where no door is given. A
 # heartbeat is every half minute, so this is a minute at most of them, and two
 # minutes are given.
-no_door() {
-  local what=$1 last seen beats=0 deadline=$((SECONDS + 120)) found
-  last=$(heard "$2" "$3")
+#
+# What is counted is a heartbeat later than one that was read. The first read
+# may answer nothing, and what is read after it may be a heartbeat that was
+# there all along.
+doors_stay() {
+  local what=$1 want=${4:-} last="" seen beats=0 deadline=$((SECONDS + 120)) found
   until [ "$beats" -ge 2 ]; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$what: the control plane heard $beats heartbeat(s) of $3 in two minutes"
-    sleep 1
     seen=$(heard "$2" "$3")
-    [ -z "$seen" ] || [ "$seen" = "$last" ] || { beats=$((beats + 1)) last=$seen; }
+    if [ -n "$seen" ] && [ "$seen" != "$last" ]; then
+      [ -z "$last" ] || beats=$((beats + 1))
+      last=$seen
+    fi
+    [ "$beats" -ge 2 ] || sleep 1
   done
-  found=$(api_ok GET "/networks/$2/services?kind=vmrunner&node_id=$(node "$3")" | jq -r '(.services // .) | length')
-  [ "$found" = 0 ] || fail "$what: $found runner's door(s) of $3 are declared there"
+  found=$(api_ok GET "/networks/$2/services?kind=vmrunner&node_id=$(node "$3")" |
+    jq -r '(.services // .)[] | "\(.id) \(.state)"')
+  [ "$found" = "$want" ] ||
+    fail "$what: the runner's doors of $3 there are \"$(printf '%s' "$found" | tr '\n' ';')\", and not \"$want\""
   ok "$what"
 }
+
+# said_since LINES DEVICE: what the device's daemon has logged since its log
+# had that many lines.
+said_since() { tail -n "+$(($1 + 1))" "$RUN/log/dev-$2.log"; }
 
 # unbound DEVICE SPEC: waits for the machine to say that it binds nothing for
 # the forward.
@@ -3262,7 +3275,7 @@ turned_away() {
 
 scenario_w() {
   local north south socket door state a_n a_s c q ada quin pat open
-  local door_n door_s b_n b_s mine at unnamed named first
+  local door_n door_s b_n b_s mine at unnamed named first lines found
   north=$(net w-north)
   socket=$RUN/dev/w1.door
   mkdir -p "$RUN/streams"
@@ -3354,7 +3367,7 @@ scenario_w() {
   b_s=$(TENANT=other address_when_added w4 "$south")
   holds w4 "$b_n" "$b_s"
   told_after "$at" w4 "it has a place in the other tenant's organisation"
-  TENANT=other no_door "the other tenant holds the machine as its own too, and two heartbeats later no door is declared there: the door of a forward that names no organisation is its home organisation's alone" "$south" w4
+  TENANT=other doors_stay "the other tenant holds the machine as its own too, and two heartbeats later no door is declared there: the door of a forward that names no organisation is its home organisation's alone" "$south" w4
   door_of "$north" w4
   [ "$door $state" = "$door_n approved" ] || fail "the first tenant's door is $door, $state, and not $door_n, approved"
   flows "the first tenant's door stands, and its stream flows" w-north
@@ -3392,6 +3405,18 @@ scenario_w() {
   TENANT=other unreached "a lease from the other tenant's organisation, for its door, is given and reaches no program: the door the machine serves is the first tenant's" w-south-early "$south" "$door_s"
   kept "the machine bound the first tenant's door once, at its address there, and kept it through all of that" w4 "$first" "$b_n"
 
+  # The program is started as it was at first, with a forward that names no
+  # organisation, while the other tenant's door is approved. That door stays
+  # as it is, and no other is declared beside it.
+  stops w4
+  lines=$(wc -l < "$RUN/log/dev-w4.log")
+  carries w4 "$unnamed"
+  leased w-north-unnamed "$north" "$door_n"
+  TENANT=other doors_stay "started again with a forward that names no organisation, while the other tenant's door is approved: two heartbeats later that door is approved still, and no other is declared there" "$south" w4 "$door_s approved"
+  flows "and a stream through a lease from the organisation the machine joined first flows throughout" w-north-unnamed
+  [ "$(said_since "$lines" w4 | grep -e ': serving ' -e ': nothing bound' | tail -n 1 | grep -cF "forward $unnamed: serving [$b_n]:7470")" = 1 ] ||
+    fail "the machine's log does not end with the door bound at [$b_n]:7470: $(said_since "$lines" w4 | grep -F 'forward ' | tail -n 2 | cut -c1-300 | tr '\n' ';')"
+
   # The program is started again, with the forward that names the other
   # tenant's organisation. It is that organisation's door alone.
   stops w4
@@ -3417,12 +3442,21 @@ scenario_w() {
   # is for it: none is declared there or anywhere, the heartbeat is taken,
   # and the control plane's log says why.
   stops w1
+  lines=$(wc -l < "$RUN/log/dev-w1.log")
   carries w1 "vmrunner@$south=$socket"
   unbound w1 "vmrunner@$south=$socket"
-  TENANT=other no_door "a machine that is a person's device in the organisation its forward names declares no door there" "$south" w1
-  grep -qF "node $(node w1) advertised vmrunner for organization $south, where it may not be declared" "$RUN/log/control.log" ||
-    fail "the control plane's log does not say that w1 advertised a door where it may not be declared"
-  ok "and the control plane's log says that the door was advertised for an organisation where it may not be declared"
+  TENANT=other doors_stay "a machine that is a person's device in the organisation its forward names declares no door there" "$south" w1
+  # The control plane keeps when it heard a heartbeat that it refuses, so the
+  # machine is asked whether its own were taken.
+  [ "$(said_since "$lines" w1 | grep -cF 'presence ok')" = 1 ] ||
+    fail "none of w1's heartbeats was taken: $(said_since "$lines" w1 | grep -F 'report: ' | tail -n 1 | cut -c1-260)"
+  [ "$(said_since "$lines" w1 | grep -cF 'to a heartbeat')" = 0 ] ||
+    fail "a heartbeat of w1's was refused: $(said_since "$lines" w1 | grep -F 'to a heartbeat' | tail -n 1 | cut -c1-260)"
+  ok "and its heartbeats are taken"
+  found=$(grep -cF "node $(node w1) advertised vmrunner for organization $south, where it may not be declared" "$RUN/log/control.log" || true)
+  [ "$found" = 1 ] ||
+    fail "the control plane's log says $found times, and not once, that w1 advertised a door where it may not be declared"
+  ok "and the control plane's log says, once, that the door was advertised for an organisation where it may not be declared"
 }
 
 # ---------------------------------------------------------------------------
